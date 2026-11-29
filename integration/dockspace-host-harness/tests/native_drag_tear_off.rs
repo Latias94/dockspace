@@ -9,9 +9,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement, NativeCreateReadiness,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragTearOff,
+    DockspaceHostFrame, DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceSession,
+    HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
+    NativeCreateReadiness, NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragTearOff,
     NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
     NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
     NativeLocalPointerLocation, NativeLocalToDesktopHandoff, NativePointerButton,
@@ -38,6 +38,7 @@ struct Scene {
     artifact: SurfacePresentationArtifact,
     tab: DockspaceReceiverDescriptor,
     center: Option<DockspaceReceiverDescriptor>,
+    native_placement: Option<PhysicalRect>,
 }
 
 struct Fixture {
@@ -438,7 +439,13 @@ fn paint_item(
         .unwrap();
     let plan = frame.paint_plan(binding.surface()).unwrap().unwrap();
     let mut tab = None;
+    let mut native_placement = None;
     plan.visit_surface_program(|step| {
+        if let SurfacePaintProgramStep::DragPreview(preview) = step
+            && let DockspacePreviewVisual::Native { placement, .. } = preview.visual()
+        {
+            native_placement = Some(placement);
+        }
         if let SurfacePaintProgramStep::Operation {
             operation: SurfacePaintProgramOperation::Tab(record),
             ..
@@ -466,6 +473,7 @@ fn paint_item(
             artifact: output.presentation_artifact(),
             tab,
             center,
+            native_placement,
         },
         output,
     )
@@ -980,19 +988,38 @@ fn native_intent_does_not_promote_unknown_facts_or_foreign_capture() {
 }
 
 #[test]
-fn exact_source_release_delivery_preserves_the_existing_unknown_capture_contract() {
-    let mut fixture = Fixture::new();
-    let drag = fixture.start_drag();
-    let release = fixture
-        .outside(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
-            NativePointerHover::Foreign,
+fn exact_source_delivery_preserves_tear_off_through_unknown_capture() {
+    for hover in [NativePointerHover::OutsideAll, NativePointerHover::Foreign] {
+        let mut fixture = Fixture::new();
+        let drag = fixture.start_drag();
+        let moved = fixture.outside(
+            NativePointerEvent::Moved,
+            hover,
             NativePointerOwner::Unknown,
-        )
-        .with_native_tear_off(fixture.work_area(), Some(drag));
-    let effect = fixture.release_request(release);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
-    accept(effect);
+        );
+        let moved = if hover == NativePointerHover::Foreign {
+            moved.with_native_tear_off(fixture.work_area(), Some(drag))
+        } else {
+            moved
+        };
+        fixture.session.record_native_pointer(moved).unwrap();
+        assert!(fixture.present_source().take_native_effects().is_empty());
+        assert!(fixture.scene.native_placement.is_some(), "{hover:?}");
+
+        let release = fixture.outside(
+            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            hover,
+            NativePointerOwner::Unknown,
+        );
+        let release = if hover == NativePointerHover::Foreign {
+            release.with_native_tear_off(fixture.work_area(), Some(drag))
+        } else {
+            release
+        };
+        let effect = fixture.release_request(release);
+        assert_eq!(effect.drag_tear_off(), Some(drag));
+        accept(effect);
+    }
 }
 
 #[test]

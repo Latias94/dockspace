@@ -2563,9 +2563,22 @@ fn complete_owned_child_without_pointer_hit_test_control_cannot_route_or_tear_of
 }
 
 #[test]
-fn preserve_route_requires_independent_capture_and_exact_delivery_for_cross_drop_or_tearoff() {
+fn preserve_route_requires_exact_delivery_and_rejects_known_capture_loss() {
     for outside_all in [false, true] {
-        for missing_capture in [true, false] {
+        for (capture, exact_delivery, authorized) in [
+            (
+                Authority::Unknown(AuthorityUnavailableReason::NotReported),
+                true,
+                true,
+            ),
+            (
+                Authority::Unknown(AuthorityUnavailableReason::NotReported),
+                false,
+                false,
+            ),
+            (Authority::Known(PointerCaptureOwner::None), true, false),
+            (Authority::Known(PointerCaptureOwner::Foreign), true, false),
+        ] {
             let DesktopNativeFixture {
                 mut engine,
                 mut host,
@@ -2612,16 +2625,10 @@ fn preserve_route_requires_independent_capture_and_exact_delivery_for_cross_drop
                 Some(source_binding)
             );
             assert_eq!(engine.viewport().drag_route_effect(POINTER), None);
-            let (delivery, capture) = if missing_capture {
-                (
-                    Authority::Known(PointerEventDeliveryOwner::Native(source_binding.window())),
-                    Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                )
+            let delivery = if exact_delivery {
+                Authority::Known(PointerEventDeliveryOwner::Native(source_binding.window()))
             } else {
-                (
-                    Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                    Authority::Known(PointerCaptureOwner::Native(source_binding.window())),
-                )
+                Authority::Unknown(AuthorityUnavailableReason::NotReported)
             };
 
             for (previous, kind) in [
@@ -2663,11 +2670,11 @@ fn preserve_route_requires_independent_capture_and_exact_delivery_for_cross_drop
                         previous,
                     )
                 };
-                assert!(
+                assert_eq!(
                     transition.reduced_pointer_edges()[0]
                         .interaction_outcomes()
                         .iter()
-                        .all(|outcome| !matches!(
+                        .any(|outcome| matches!(
                             outcome,
                             InteractionOutcome::PreviewUpdated {
                                 preview: Some(_),
@@ -2675,19 +2682,21 @@ fn preserve_route_requires_independent_capture_and_exact_delivery_for_cross_drop
                             } | InteractionOutcome::DragDelivered { .. }
                                 | InteractionOutcome::ReleasePending { .. }
                         )),
-                    "Preserve cannot infer authority: outside_all={outside_all}, \
-                     missing_capture={missing_capture}, kind={kind:?}"
+                    authorized,
+                    "outside_all={outside_all}, delivery={delivery:?}, capture={capture:?}, kind={kind:?}"
                 );
-                assert!(engine.interaction().preview().is_none());
-                assert!(engine.pending_release_preview().is_none());
                 if engine.interaction().status() == InteractionStatus::Idle {
                     break;
                 }
             }
 
             assert_eq!(engine.interaction().status(), InteractionStatus::Idle);
-            assert_eq!(engine.workspace(), &before);
-            assert!(engine.viewport().native_create_sagas().next().is_none());
+            if !authorized {
+                assert!(engine.interaction().preview().is_none());
+                assert!(engine.pending_release_preview().is_none());
+                assert_eq!(engine.workspace(), &before);
+                assert!(engine.viewport().native_create_sagas().next().is_none());
+            }
             assert!(engine.viewport().effects().records().all(|(_, record)| {
                 !matches!(
                     record.request().effect(),

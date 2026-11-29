@@ -1191,10 +1191,11 @@ that supports native drag-out over foreign windows may attach
 `input.with_native_tear_off(work_area, drag)` to the actual move and release
 edges. The separate work-area capability never changes their hover facts.
 Release needs its own intent and exact desktop position. Unknown hover or
-framework occlusion inside a docking window cannot use this path. Existing
-delivery, capture, source, policy and recovery checks still apply; exact source
-release delivery may preserve a gesture when persistent native capture is
-unobservable, while known Foreign capture cancels it.
+framework occlusion inside a docking window cannot use this path. A move or
+release delivered to the exact source window may continue a gesture when
+persistent native capture is unobservable. Known foreign capture cancels the
+gesture. Known absent capture is valid only on a qualifying release, which
+reports capture after the button transition.
 
 For a provisional native window, retain `session.native_drag_tear_off()` as the
 opaque resource key and pass `Some(key)` with the edge. Only a committed

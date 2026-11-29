@@ -278,32 +278,23 @@ impl DockEngine {
             return false;
         }
         if self.viewport.drag_source_input(drag.owner.pointer())
-            == Some(crate::platform::NativeDragSourceInput::Preserve)
+            != Some(crate::platform::NativeDragSourceInput::Preserve)
         {
-            // Release reports capture after the button transition. Reuse the
-            // release gate for post-edge None after an unknown sample; ordinary
-            // motion still requires the retained exact capture owner.
-            if edge.delivery_owner()
-                != Authority::Known(PointerEventDeliveryOwner::Native(binding.window()))
-            {
-                return false;
-            }
-            if matches!(
-                edge.kind(),
-                PointerEdgeKind::ButtonReleased(PointerButton::Primary)
-                    | PointerEdgeKind::ContactEnded(PointerButton::Primary)
-            ) && edge.capture_owner() == Authority::Known(PointerCaptureOwner::None)
-            {
-                return matches!(
-                    self.journal_capture_action_gate(drag.owner, edge.capture_owner(), true),
-                    Ok(JournalCaptureActionGate::Authorized)
-                );
-            }
-            matches!(self.interaction.active_journal_capture_authority(),
-                Some(Authority::Known(PointerCaptureOwner::Native(current))) if current == binding.window())
-        } else {
-            true
+            return true;
         }
+        // Edge delivery proves the source even when persistent capture is unobservable.
+        // The journal gate also checks post-edge capture relinquishment on release.
+        let release = matches!(
+            edge.kind(),
+            PointerEdgeKind::ButtonReleased(PointerButton::Primary)
+                | PointerEdgeKind::ContactEnded(PointerButton::Primary)
+        );
+        edge.delivery_owner()
+            == Authority::Known(PointerEventDeliveryOwner::Native(binding.window()))
+            && matches!(
+                self.journal_capture_action_gate(drag.owner, edge.capture_owner(), release),
+                Ok(JournalCaptureActionGate::Authorized)
+            )
     }
 
     pub(super) fn physical_drag_preview_status(
