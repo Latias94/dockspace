@@ -2,13 +2,15 @@
 
 **A renderer-neutral docking engine for Rust editor UIs** — with official `egui` adapters and a three-tier integration kit for any immediate-mode or retained-mode UI framework.
 
+[crates.io](https://crates.io/crates/egui_dockspace) ·
+[docs.rs](https://docs.rs/egui_dockspace) ·
 [Live Web Demo](https://frankorz.com/dockspace/demo/egui/) ·
 [Homepage](https://frankorz.com/dockspace/) ·
 [Examples](docs/EXAMPLES.md) ·
 [Documentation](docs/README.md) ·
 [Changelog](CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly ready` · `egui 0.37` · `Pre-release`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly ready` · `egui 0.37` · `v0.1.0`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](screenshots/workbench.gif)
 
@@ -47,14 +49,12 @@ Browse [docs/EXAMPLES.md](docs/EXAMPLES.md) for all runnable examples (shared gr
 
 ## Quickstart
 
-Until `0.1.0` is published on crates.io, depend on a local checkout (path dependencies below):
-
 ### Option A — Use with `egui` (`egui_dockspace`)
 
 ```toml
 [dependencies]
-dockspace = { path = "../dockspace/crates/dockspace" }
-egui_dockspace = { path = "../dockspace/crates/egui_dockspace", features = ["wgpu"] }
+dockspace = "0.1"
+egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
 
@@ -86,7 +86,7 @@ Pass your `Documents` registry to `egui_dockspace::winit::run_native` (for full 
 
 ```toml
 [dependencies]
-dockspace = { path = "../dockspace/crates/dockspace" }
+dockspace = "0.1"
 ```
 
 Use `LogicalHost` to compile each frame into an owned `'static` `SurfaceDisplayList` (ideal for retained UIs like `iced`, `slint`, `dioxus`, `gpui`, or deferred GPU queues) or stream directly through `SurfaceProgramVisitor` (ideal for immediate-mode engines):

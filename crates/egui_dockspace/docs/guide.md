@@ -274,8 +274,8 @@ integrations is enabled:
 
 ```toml
 [dependencies]
-dockspace = { path = "../dockspace/crates/dockspace" }
-egui_dockspace = { path = "../dockspace/crates/egui_dockspace", features = ["wgpu"] }
+dockspace = "0.1"
+egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
 
@@ -299,7 +299,7 @@ The default backend features support X11 and Wayland. To build only one Linux
 backend, disable defaults and select it explicitly:
 
 ```toml
-egui_dockspace = { path = "../dockspace/crates/egui_dockspace", default-features = false, features = ["motion", "wgpu", "x11"] }
+egui_dockspace = { version = "0.1", default-features = false, features = ["motion", "wgpu", "x11"] }
 ```
 
 Replace `x11` with `wayland` for Wayland-only support. Add

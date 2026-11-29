@@ -2,13 +2,15 @@
 
 **Deterministic docking layouts for official `egui 0.37`** — backed by the renderer-neutral [`dockspace`](https://github.com/Latias94/dockspace/tree/main/crates/dockspace) core, with zero forks and first-class desktop + WebAssembly support.
 
+[crates.io](https://crates.io/crates/egui_dockspace) ·
+[docs.rs](https://docs.rs/egui_dockspace) ·
 [Live Web Demo](https://frankorz.com/dockspace/demo/egui/) ·
 [Homepage](https://frankorz.com/dockspace/) ·
 [Integration Guide](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/docs/guide.md) ·
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `Pre-release`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `v0.1.0`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
@@ -58,12 +60,12 @@ Complete-output hosts settle hit authority only after the renderer presents that
 
 ## Quickstart (`wgpu` Runner)
 
-Until `0.1.0` is published on crates.io, depend on a local checkout:
+Add `dockspace`, `egui_dockspace`, and `egui` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dockspace = { path = "../dockspace/crates/dockspace" }
-egui_dockspace = { path = "../dockspace/crates/egui_dockspace", features = ["wgpu"] }
+dockspace = "0.1"
+egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
 
