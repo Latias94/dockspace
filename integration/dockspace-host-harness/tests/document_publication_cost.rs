@@ -43,6 +43,13 @@ fn idle(session: &mut DockspaceSession) {
 }
 
 #[test]
+fn document_publication_does_not_copy_identity_history() {
+    // The process-wide allocator counts every test thread. Sample both paths
+    // from one test so the profiler runs and their setup cannot overlap.
+    idle_publication_allocations_do_not_grow_with_identity_history();
+    existing_key_resolution_during_suspension_does_not_copy_identity_history();
+}
+
 fn idle_publication_allocations_do_not_grow_with_identity_history() {
     let mut baseline = None;
     for history in [1, 128, 1_024, 16_384] {
@@ -63,7 +70,6 @@ fn idle_publication_allocations_do_not_grow_with_identity_history() {
     }
 }
 
-#[test]
 fn existing_key_resolution_during_suspension_does_not_copy_identity_history() {
     let mut baseline = None;
     for history in [1, 128, 1_024, 16_384] {
