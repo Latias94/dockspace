@@ -1197,8 +1197,15 @@ persistent native capture is unobservable. Known foreign capture cancels the
 gesture. Known absent capture is valid only on a qualifying release, which
 reports capture after the button transition.
 
-For a provisional native window, retain `session.native_drag_tear_off()` as the
-opaque resource key and pass `Some(key)` with the edge. Only a committed
+Read `session.native_drag_tear_off_preview()` after committing the host frame.
+It gives the current drag key, desktop placement, and dragged content without a
+surface paint plan. Item labels use the application's item registry. Group and
+layout payloads also expose their read-only subtree layout and selection. A
+cleared or in-surface preview has no native placement, so a provisional window
+can hide while the same drag continues.
+
+For a provisional native window, retain the preview's `key` and pass
+`Some(key)` with the edge. Only a committed
 `CreateWindow` request whose `drag_tear_off()` returns the same key may adopt
 that window. Move the same host-owned `(window_id, resources)` into
 `NativeWindows::insert` under the requested binding, then dispatch and report
@@ -1208,13 +1215,13 @@ an atomic press/move/release batch can request placement before a committed
 drag identity exists. The resulting create request still retains that original
 drag's identity.
 
-Pending input temporarily hides the drag projection. A release can also end
-the gesture before its preview has presented or the create effect is handled.
-Process committed effects before cleaning up provisional resources, and retain
-them while `has_pending_presentation()` or `has_pending_native_create()` still
-owns the handoff. Another drag's key cannot adopt the previous window. Host keys
-must include their physical incarnation or drain old callbacks before reuse;
-promotion never upgrades old input, geometry or output authority.
+The preview and `session.native_drag_tear_off_status(key)` describe committed
+state while later input is queued. Process committed effects first, then retain
+a still provisional resource while its status is `Active`, `PendingRelease`,
+or `PendingCreate`. Dispose of it when the key is `Retired` and raw callbacks
+have drained. Host keys must include their physical incarnation or drain old
+callbacks before reuse. Use current native facts and freshly presented output
+after adoption.
 
 The host owns window and renderer preparation. Native enrollment no longer
 selects a core preparation strategy. An engine may prepare its render target

@@ -98,6 +98,9 @@ pub use measurement::{
     UniformSurfaceMetrics,
 };
 pub use native::{
+    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview, NativeDragTearOffStatus,
+};
+pub use native::{
     HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeCreateReadiness,
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput, NativeGlobalFocus,
     NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativeInputBudget,

@@ -457,7 +457,7 @@ impl DockEngine {
                 return self.finish_journal_native_delivery(
                     cause,
                     focus_causal,
-                    crate::interaction::NativeDragTearOff::new(drag.owner.stream(), session),
+                    drag.tear_off_key(),
                     presentation.presented,
                     drag.payload.clone(),
                     pane_focus,

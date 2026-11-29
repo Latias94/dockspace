@@ -123,6 +123,27 @@ pub(crate) struct ActiveDrag {
 }
 
 impl ActiveDrag {
+    pub(crate) const fn tear_off_key(&self) -> NativeDragTearOff {
+        NativeDragTearOff::new(self.owner.stream(), self.session)
+    }
+
+    pub(crate) fn tear_off_source_geometry(
+        &self,
+    ) -> Option<(JournalDragSourceGeometry, LogicalPoint)> {
+        match &self.origin {
+            FrozenDragOrigin::Workspace => {
+                Some((self.journal_source_geometry?, self.initial_pointer?))
+            }
+            FrozenDragOrigin::Contained(origin) => Some((
+                JournalDragSourceGeometry {
+                    source_rect: origin.source_rect,
+                    minimum_size: origin.minimum_size,
+                },
+                origin.initial_pointer,
+            )),
+        }
+    }
+
     pub(crate) const fn preview(&self) -> Option<&PublishedPreview> {
         self.target.preview()
     }

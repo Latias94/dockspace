@@ -10,6 +10,7 @@ mod pointer;
 mod receiver;
 mod session;
 mod storage;
+mod tear_off;
 #[cfg(test)]
 mod tests;
 mod window_binding;
@@ -67,6 +68,9 @@ pub use pointer::{
     NativeSurfaceReceiverQuery,
 };
 pub use storage::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit};
+pub use tear_off::{
+    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview, NativeDragTearOffStatus,
+};
 pub use window_binding::NativeWindowBinding;
 pub use window_hit::{
     NativeRegionWindowHit, NativeWindowHit, NativeWindowHitPurpose, NativeWindowHitQuery,

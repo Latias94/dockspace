@@ -1625,6 +1625,16 @@ impl DockEngine {
         self.pending_mutation.is_some()
     }
 
+    pub(crate) fn has_pending_drag_release(
+        &self,
+        key: crate::interaction::NativeDragTearOff,
+    ) -> bool {
+        self.pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::drag_release)
+            .is_some_and(|pending| pending.drag.tear_off_key() == key)
+    }
+
     pub(crate) fn surface_requires_presentation(&self, surface: SurfaceId) -> bool {
         self.pending_presentation_targets()
             .any(|(target, _)| target == surface)

@@ -936,7 +936,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
     /// acknowledgement. It exists only after the core enters its active
     /// dragging phase and disappears with the terminal or cancelled gesture.
     #[must_use]
-    const fn drag_decoration(&self) -> Option<DockspaceDragDecoration<'frame>> {
+    pub const fn drag_decoration(&self) -> Option<DockspaceDragDecoration<'frame>> {
         self.drag_decoration
     }
 
@@ -1065,7 +1065,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
     /// remains visible while the pointer is between buttons or over a rejected
     /// target. The renderer must not infer active or disabled state from geometry.
     #[must_use]
-    fn drop_affordance(&self) -> Option<DropAffordancePaintRecord<'frame>> {
+    pub fn drop_affordance(&self) -> Option<DropAffordancePaintRecord<'frame>> {
         self.drop_affordance
             .map(|affordance| DropAffordancePaintRecord {
                 affordance,
@@ -1126,8 +1126,9 @@ impl<'frame> SurfacePaintPlan<'frame> {
         }
     }
 
+    /// Returns the drag preview represented by this paint plan.
     #[must_use]
-    fn drag_preview(&self) -> Option<DockspaceDragPreview<'frame>> {
+    pub fn drag_preview(&self) -> Option<DockspaceDragPreview<'frame>> {
         let preview = self.drag_preview?;
         let target = self
             .candidate
@@ -1153,7 +1154,9 @@ impl<'frame> SurfacePaintPlan<'frame> {
 
     /// Returns the exact contained resize preview which this surface must paint.
     #[must_use]
-    fn contained_transform_preview(&self) -> Option<DockspaceContainedTransformPreview<'frame>> {
+    pub fn contained_transform_preview(
+        &self,
+    ) -> Option<DockspaceContainedTransformPreview<'frame>> {
         let preview = self.contained_transform_preview?;
         let layout_projected = self.plan.contained_projection().is_some_and(|projection| {
             projection.owner == ContainedLayoutOwner::Transform(preview.token().session())

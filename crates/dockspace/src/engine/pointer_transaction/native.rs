@@ -99,10 +99,7 @@ impl DockEngine {
         };
         if intent
             .and_then(|intent| intent.drag)
-            .is_some_and(|identity| {
-                identity
-                    != crate::interaction::NativeDragTearOff::new(drag.owner.stream(), drag.session)
-            })
+            .is_some_and(|identity| identity != drag.tear_off_key())
         {
             return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Rejected));
         }
@@ -133,22 +130,8 @@ impl DockEngine {
                 PreviewResolutionStatus::NativePlacementUnavailable,
             ));
         };
-        let (source_geometry, initial_pointer) = match &drag.origin {
-            FrozenDragOrigin::Workspace => {
-                let (Some(source_geometry), Some(initial_pointer)) =
-                    (drag.journal_source_geometry, drag.initial_pointer)
-                else {
-                    return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Unavailable));
-                };
-                (source_geometry, initial_pointer)
-            }
-            FrozenDragOrigin::Contained(origin) => (
-                JournalDragSourceGeometry {
-                    source_rect: origin.source_rect,
-                    minimum_size: origin.minimum_size,
-                },
-                origin.initial_pointer,
-            ),
+        let Some((source_geometry, initial_pointer)) = drag.tear_off_source_geometry() else {
+            return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Unavailable));
         };
         let cursor_offset = match LogicalSize::new(
             initial_pointer.x() - source_geometry.source_rect.x(),

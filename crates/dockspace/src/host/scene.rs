@@ -12,7 +12,7 @@
 
 use std::convert::Infallible;
 
-use crate::geometry::{LogicalRect, LogicalSize};
+use crate::geometry::{LogicalRect, LogicalSize, PhysicalRect};
 use crate::model::{
     DockspaceAxis, FloatingPresentationId, ItemId, RootId, SurfaceId, TabKey, TabLabel,
 };
@@ -906,6 +906,15 @@ pub struct OwnedDragPreview {
 }
 
 impl OwnedDragPreview {
+    /// Returns the proposed desktop-physical placement for a native tear-off cue.
+    #[must_use]
+    pub const fn native_placement(&self) -> Option<PhysicalRect> {
+        match self.visual {
+            DockspacePreviewVisual::Native { placement, .. } => Some(placement),
+            DockspacePreviewVisual::Dock { .. } | DockspacePreviewVisual::Contained { .. } => None,
+        }
+    }
+
     /// Returns the surface-local logical preview rectangle for [`DockspacePreviewVisual::Dock`]
     /// and [`DockspacePreviewVisual::Contained`] previews, or `None` for desktop-native previews.
     #[must_use]

@@ -78,6 +78,10 @@ impl NativeCreateProposal {
         self.converted_main
     }
 
+    pub(crate) const fn drag_tear_off(&self) -> Option<crate::interaction::NativeDragTearOff> {
+        self.drag_tear_off
+    }
+
     pub(crate) fn drag_session(&self) -> Option<crate::interaction::DragSessionId> {
         self.drag_tear_off
             .map(crate::interaction::NativeDragTearOff::session)
