@@ -230,9 +230,9 @@ Run any example from the repository root (`workbench`, `winit`, `custom_winit`, 
 | [IDE workflows](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/ide_workflows.rs) | Dynamic `+` tabs, Hide/Show View menu, `AutoHideSingle`, `Ctrl+Tab`, `DragAndDrop` & event log | `cargo run -p egui_dockspace --example ide_workflows --features wgpu --locked` |
 | [Shared grid](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/shared_grid.rs) | Shared `Grid` row/column tracks & nested layout tabs | `cargo run -p egui_dockspace --example shared_grid --features wgpu --locked` |
 | [Workspace persistence](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/workspace_persistence.rs) | Draggable JSON layout autosave, presets & closed-pane recovery | `cargo run -p egui_dockspace --example workspace_persistence --features wgpu,serde --locked` |
-| [Basic panes](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/basic.rs) | Ordinary `eframe::App::ui` callback integration | `cargo run -p egui_dockspace --example basic --features example-app --locked` |
-| [Composable layouts](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/composable.rs) | Named nested layouts and bare panes (`eframe`) | `cargo run -p egui_dockspace --example composable --features example-app --locked` |
-| [Background save](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/background_save.rs) | Deferred close tokens & async save veto/approval (`eframe`) | `cargo run -p egui_dockspace --example background_save --features example-app --locked` |
+| [Basic panes](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/basic.rs) | Ordinary `eframe::App::ui` callback integration | `cargo run -p egui_dockspace --example basic --locked` |
+| [Composable layouts](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/composable.rs) | Named nested layouts and bare panes (`eframe`) | `cargo run -p egui_dockspace --example composable --locked` |
+| [Background save](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/background_save.rs) | Deferred close tokens & async save veto/approval (`eframe`) | `cargo run -p egui_dockspace --example background_save --locked` |
 
 For browser deployment, follow [integration/egui-web-demo](https://github.com/Latias94/dockspace/tree/main/integration/egui-web-demo) and the [browser startup guide](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/docs/guide.md#browser-startup-and-preferences).
 
@@ -248,8 +248,7 @@ For browser deployment, follow [integration/egui-web-demo](https://github.com/La
 | `wgpu` | Complete-output single-window desktop runner (`winit::run_native`) using official `wgpu`; implies `winit` |
 | `web` | Complete-output browser runner (`winit::run_web`) on `wasm32-unknown-unknown`; implies `wgpu` |
 | `accesskit` | System accessibility tree delivery and action input for the `winit` integration |
-| `example-app` | Enables `eframe` for the packaged callback examples |
-| `x11` *(default)* | X11 backend when a window integration (`winit` / `wgpu` / `example-app`) is enabled |
+| `x11` *(default)* | X11 backend when the `winit` or `wgpu` integration is enabled |
 | `wayland` *(default)* | Wayland backend when a window integration is enabled |
 | `wayland-csd-adwaita` *(default)* | Adwaita client-side decorations for the `winit` runner; implies `wayland` |
 | `native-render-support` | Internal sessionless seam for the unpublished `egui_dockspace_native` adapter |

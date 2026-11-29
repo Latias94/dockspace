@@ -18,30 +18,31 @@ features = ["native"]
 [features]
 default = ["rwh_06", "x11", "wayland", "wayland-csd-adwaita"]
 rwh_06 = ["winit/rwh_06"]
-x11 = ["winit/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
-wayland = ["winit/wayland", "winit/wayland-dlopen", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
+x11 = ["winit/x11"]
+wayland = ["winit/wayland", "winit/wayland-dlopen"]
 wayland-csd-adwaita = ["wayland", "winit/wayland-csd-adwaita"]
 native = ["native-windows", "native-geometry"]
 native-windows = []
 native-geometry = ["dep:thiserror"]
-example-app = ["dep:font8x8", "dep:softbuffer", "rwh_06"]
 
 [dependencies]
 dockspace.workspace = true
-font8x8 = { version = "0.3.1", optional = true }
-softbuffer = { version = "0.4.8", optional = true, default-features = false }
 thiserror = { workspace = true, optional = true }
 web-time = "1.1"
 winit.workspace = true
 
+[dev-dependencies]
+font8x8 = "0.3.1"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = { workspace = true, features = ["rwh_06"] }
+
 [[example]]
 name = "software"
-required-features = ["example-app"]
 test = true
 
 [[example]]
 name = "multiview"
-required-features = ["native-windows", "native-geometry", "example-app"]
+required-features = ["native"]
 test = true
 
 [lints]

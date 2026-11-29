@@ -49,10 +49,10 @@ Run either software-rendered `winit` host from the repository root (no UI framew
 
 ```sh
 # Single-window software host (tabs, splits, floating Inspector, zoom +/-, R to reset)
-cargo run -p dockspace_winit --example software --features example-app --locked
+cargo run -p dockspace_winit --example software --locked
 
 # Multi-OS-window host (N: child window, D: Dock Back, C: close & recover, Esc: exit)
-cargo run -p dockspace_winit --example multiview --features native,example-app --locked
+cargo run -p dockspace_winit --example multiview --features native --locked
 ```
 
 - **Single-window `software` host** ([`app.rs`](https://github.com/Latias94/dockspace/blob/main/crates/dockspace_winit/examples/software/app.rs), [`editor.rs`](https://github.com/Latias94/dockspace/blob/main/crates/dockspace_winit/examples/software/editor.rs), [`paint.rs`](https://github.com/Latias94/dockspace/blob/main/crates/dockspace_winit/examples/support/paint.rs)): draws the core's ordered surface program directly with `softbuffer` and a bitmap font. Hold **Shift** to float a tab, press **+/-** for UI zoom, **R** to restore layout, or **Escape** to cancel. Add `-- --smoke` for a finite synthetic-event check with real software presentation (requires a desktop session).
@@ -167,13 +167,12 @@ See the [engine host guide](https://github.com/Latias94/dockspace/blob/main/crat
 | Feature | Purpose | Default |
 | --- | --- | --- |
 | `rwh_06` | Raw window/display handle traits for application renderers | Yes |
-| `x11` | `winit` X11 backend; forwards X11 to `softbuffer` when enabled | Yes |
-| `wayland` | `winit` Wayland backend (dynamic loading); forwards to `softbuffer` when enabled | Yes |
+| `x11` | `winit` X11 backend | Yes |
+| `wayland` | `winit` Wayland backend with dynamic loading | Yes |
 | `wayland-csd-adwaita` | Optional Wayland client decorations; implies `wayland` | Yes |
 | `native-windows` | Shared native-window resource registry specialized for `winit::window::WindowId` | No |
 | `native-geometry` | Actual geometry observations and physical placement helpers | No |
 | `native` | Convenience combination of `native-windows` + `native-geometry` | No |
-| `example-app` | Software renderer, bitmap font, and raw-window-handle deps for examples | No |
 
 Use `default-features = false` to select a single Linux backend (macOS and Windows use their native backends and need neither `x11` nor `wayland`):
 

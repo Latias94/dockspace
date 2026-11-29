@@ -135,7 +135,7 @@ token on the UI thread. Success allows the close; failure or a stopped worker
 vetoes it. Stale completion cannot close a replacement layout. The example pauses
 editing while saving; applications that keep editing must also check their own
 document revision before allowing closure. Run it with
-`cargo run -p egui_dockspace --example background_save --features example-app`.
+`cargo run -p egui_dockspace --example background_save --locked`.
 It writes a new copy in the system temporary directory and uses no async runtime.
 
 ## Complete-output hosts
@@ -303,10 +303,9 @@ egui_dockspace = { version = "0.1", default-features = false, features = ["motio
 ```
 
 Replace `x11` with `wayland` for Wayland-only support. Add
-`wayland-csd-adwaita` for the winit runner's Adwaita client decorations. The same
-backend features apply to `winit` and the `example-app` eframe examples. On
-Windows and macOS, no Linux backend feature is required. These feature selectors
-do not enable a window integration on their own.
+`wayland-csd-adwaita` for the winit runner's Adwaita client decorations. The
+desktop `eframe` examples enable both Linux backends through a development
+dependency. Windows and macOS use their native backends.
 
 The [small editor](../examples/winit.rs) shows this setup without custom event-loop
 code. Configure window attributes through `NativeOptions::window`, and configure
@@ -945,9 +944,8 @@ Layout labels come from the core declaration, for example `.named("Tools")`;
 application `title`, `ui`, sizing and focus callbacks receive only real `ItemId`s.
 `view.item(item).is_active()` checks all ancestor tab choices. Its `.tabs()` and
 `.tab_index()` are optional and describe only the immediate inline owner; bare
-content has neither, even inside a layout tab. Run the `composable` example with
-the `example-app` feature to explore a named layout containing nested tabs and
-bare content.
+content has neither, even inside a layout tab. Run the `composable` example to
+explore a named layout containing nested tabs and bare content.
 
 Run the `shared_grid` example with the `wgpu` feature for a complete-output host
 with shared row and column drag resizing, bare cells, a regular tab group and a

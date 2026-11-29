@@ -71,7 +71,7 @@ jobs:
       - name: Build independent software host
         run: >-
           cargo build --package dockspace_winit --example software
-          --features example-app --locked
+          --locked
       - name: Exercise software output with synthetic winit input
         run: |
           xvfb-run -a --server-args="-screen 0 1280x1024x24" \

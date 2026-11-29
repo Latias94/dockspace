@@ -52,7 +52,7 @@ models presentation results without creating windows or submitting GPU work.
 For a real single-window host without a UI framework:
 
 ```sh
-cargo run -p dockspace_winit --example software --features example-app --locked
+cargo run -p dockspace_winit --example software --locked
 ```
 
 Drag tabs, resize dividers and move the floating Inspector. Hold **Shift** to
@@ -65,7 +65,7 @@ not automate physical OS input or provide a complete UI framework adapter.
 For native OS windows using stock winit and the same software renderer:
 
 ```sh
-cargo run -p dockspace_winit --example multiview --features native,example-app --locked
+cargo run -p dockspace_winit --example multiview --features native --locked
 ```
 
 Press **N** to detach Inspector, **D** to Dock Back, **C** to close the Child and
@@ -126,9 +126,9 @@ In **workspace_persistence**, drag tabs or resize splitters, save a named layout
 Smaller `eframe::App::ui` callback examples (teaching application workflows without complete-output drag docking):
 
 ```sh
-cargo run -p egui_dockspace --example basic --features example-app --locked
-cargo run -p egui_dockspace --example background_save --features example-app --locked
-cargo run -p egui_dockspace --example composable --features example-app --locked
+cargo run -p egui_dockspace --example basic --locked
+cargo run -p egui_dockspace --example background_save --locked
+cargo run -p egui_dockspace --example composable --locked
 ```
 
 In **background_save**, edit the document and close its tab. The application freezes editing, saves a new copy in the system temporary directory, then allows the original close. Failure keeps the pane open. The status strip shows the destination; the example does not overwrite an existing file.

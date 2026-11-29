@@ -192,7 +192,7 @@ jobs:
             libegl1 libgl1-mesa-dri libwayland-dev libxkbcommon-x11-0 openbox x11-utils xauth xvfb
       - name: Exercise renderer-neutral native window lifecycle
         run: |
-          cargo build --package dockspace_winit --example multiview --no-default-features --features x11,native,example-app --locked
+          cargo build --package dockspace_winit --example multiview --no-default-features --features x11,native --locked
           xvfb-run -a --server-args="-screen 0 1280x1024x24" python3 integration/egui-native-smoke/with_openbox.py -- target/debug/examples/multiview --smoke
       - name: Check native workspace formatting
         run: >-

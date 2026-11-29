@@ -99,8 +99,8 @@ or bypass package verification.
    [native qualification](PLATFORM_SUPPORT.md). Default and persistence consumers
    must both pass; keep platform claims within the verified scope.
 3. Inspect archive contents with `cargo package -p <crate> --all-features
-   --locked --list`. Include the core example and guide, the winit host README,
-   and the egui application examples and guide.
+   --locked --list`. Include the core example, the winit host README, and the
+   egui application examples. The READMEs link to the guides in this repository.
 4. Run the joint dry run from a clean checkout:
 
    ```sh
