@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use dockspace::model::TabGroupDockMode;
 use dockspace::runtime::{
-    DockspaceInteractionError, PointerDeviceKind, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerEvent, SurfacePointerId,
+    DockspaceInteractionError, HostPointerEvent, PointerButton, PointerCancelReason,
+    PointerDeviceKind, PointerId,
 };
 use egui::{Pos2, TouchDeviceId, TouchId, TouchPhase};
 
@@ -13,7 +13,7 @@ use super::stream::{GENERIC_POINTER, PointerSample};
 
 #[derive(Clone, Copy)]
 struct Contact {
-    pointer: SurfacePointerId,
+    pointer: PointerId,
     position: Pos2,
 }
 
@@ -42,7 +42,7 @@ impl TouchContacts {
         self.active.clear();
     }
 
-    pub(super) fn pointers(&self) -> impl Iterator<Item = SurfacePointerId> {
+    pub(super) fn pointers(&self) -> impl Iterator<Item = PointerId> {
         self.active.values().map(|contact| contact.pointer)
     }
 
@@ -66,14 +66,14 @@ impl TouchContacts {
                     .checked_add(1)
                     .ok_or(DockspaceInteractionError::PointerIdentityExhausted)?;
                 let contact = Contact {
-                    pointer: SurfacePointerId::new(next),
+                    pointer: PointerId::new(next),
                     position,
                 };
                 self.last_pointer = next;
                 self.active.insert(key, contact);
                 (
                     contact,
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 )
             }
             TouchPhase::Move => {
@@ -81,7 +81,7 @@ impl TouchContacts {
                     return Ok(None);
                 };
                 contact.position = position;
-                (*contact, SurfacePointerEvent::Moved)
+                (*contact, HostPointerEvent::Moved)
             }
             TouchPhase::End | TouchPhase::Cancel => {
                 let Some(mut contact) = self.active.remove(&key) else {
@@ -89,10 +89,10 @@ impl TouchContacts {
                 };
                 contact.position = position;
                 let event = if phase == TouchPhase::End {
-                    SurfacePointerEvent::ContactEnded(SurfacePointerButton::Primary)
+                    HostPointerEvent::ContactEnded(PointerButton::Primary)
                 } else {
-                    SurfacePointerEvent::StreamCancelled(
-                        SurfacePointerCancelReason::ExplicitPlatformCancellation,
+                    HostPointerEvent::StreamCancelled(
+                        PointerCancelReason::ExplicitPlatformCancellation,
                     )
                 };
                 (contact, event)
@@ -108,7 +108,7 @@ impl TouchContacts {
 
     pub(super) fn cancel_all(
         &mut self,
-        reason: SurfacePointerCancelReason,
+        reason: PointerCancelReason,
         docking_enabled: Option<bool>,
         group_dock_mode: Option<TabGroupDockMode>,
     ) -> Vec<PointerSample> {
@@ -117,8 +117,8 @@ impl TouchContacts {
 
     pub(super) fn cancel_where(
         &mut self,
-        mut should_cancel: impl FnMut(SurfacePointerId) -> bool,
-        reason: SurfacePointerCancelReason,
+        mut should_cancel: impl FnMut(PointerId) -> bool,
+        reason: PointerCancelReason,
         docking_enabled: Option<bool>,
         group_dock_mode: Option<TabGroupDockMode>,
     ) -> Vec<PointerSample> {
@@ -127,7 +127,7 @@ impl TouchContacts {
             .map(|(_, contact)| {
                 sample(
                     contact,
-                    SurfacePointerEvent::StreamCancelled(reason),
+                    HostPointerEvent::StreamCancelled(reason),
                     docking_enabled,
                     group_dock_mode,
                 )
@@ -146,7 +146,7 @@ impl TouchContacts {
                 position: None,
                 ..sample(
                     contact,
-                    SurfacePointerEvent::DockingEnabledChanged { enabled },
+                    HostPointerEvent::DockingEnabledChanged { enabled },
                     Some(enabled),
                     None,
                 )
@@ -164,7 +164,7 @@ impl TouchContacts {
                 position: None,
                 ..sample(
                     contact,
-                    SurfacePointerEvent::GroupDockModeChanged { mode },
+                    HostPointerEvent::GroupDockModeChanged { mode },
                     None,
                     Some(mode),
                 )
@@ -173,8 +173,8 @@ impl TouchContacts {
 
     pub(super) fn continuation(
         &self,
-        pointer: SurfacePointerId,
-        event: SurfacePointerEvent,
+        pointer: PointerId,
+        event: HostPointerEvent,
         docking_enabled: Option<bool>,
         group_dock_mode: Option<TabGroupDockMode>,
     ) -> Option<PointerSample> {
@@ -193,7 +193,7 @@ impl TouchContacts {
         self.active.values().copied().map(move |contact| {
             sample(
                 contact,
-                SurfacePointerEvent::CaptureChanged,
+                HostPointerEvent::CaptureChanged,
                 docking_enabled,
                 group_dock_mode,
             )
@@ -203,7 +203,7 @@ impl TouchContacts {
 
 fn sample(
     contact: Contact,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     docking_enabled: Option<bool>,
     group_dock_mode: Option<TabGroupDockMode>,
 ) -> PointerSample {

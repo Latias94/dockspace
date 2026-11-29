@@ -1407,14 +1407,14 @@ fn tracked_application_action_correlation_ignores_an_earlier_pointer_close_reque
         ROOT_ORIGIN_Y + source_point.y(),
     )
     .expect("the contained close desktop point is finite");
-    let pointer = NativePointerId::new(1);
+    let pointer = PointerId::new(1);
     let application =
         session.prepare_dock_root(ROOT, DockPlacement::Center(DockAnchor::Item(MAIN_ITEM)));
 
     session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(source_desktop),
                 NativePointerHover::Dock(root_binding.window()),
@@ -1427,7 +1427,7 @@ fn tracked_application_action_correlation_ignores_an_earlier_pointer_close_reque
     session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(source_desktop),
                 NativePointerHover::Dock(root_binding.window()),
@@ -1505,12 +1505,12 @@ pub(super) fn prepare_native_tear_off_release(
     )
     .expect("the source desktop point is finite");
     let outside = PhysicalPoint::new(1_000.0, 700.0).expect("the outside point is finite");
-    let pointer = NativePointerId::new(1);
+    let pointer = PointerId::new(1);
 
     session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(source_desktop),
                 NativePointerHover::Dock(root_binding.window()),
@@ -1596,7 +1596,7 @@ pub(super) fn prepare_native_tear_off_release(
     session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(outside),
                 NativePointerHover::OutsideAll,

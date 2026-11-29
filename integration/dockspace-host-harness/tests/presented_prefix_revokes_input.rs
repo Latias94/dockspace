@@ -10,11 +10,11 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockPresentationConfig, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession,
-    HostFrameReport, HostPointerInput, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
+    HostFrameReport, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
     NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
     NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
+    PaintedSurfaceOutput, PointerButton, PointerId, SurfacePresentationResult,
     SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
@@ -231,17 +231,17 @@ fn later_presented_output_revokes_old_receiver_until_its_prefix_is_committed() {
     input
         .submit_host_pointer_batch(
             [
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
             ]
             .map(|event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&old_second),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&old_second),
                 )
             }),
         )

@@ -409,11 +409,8 @@ fn submit_focus_reveal_input(
 fn establish_known_all_released_pointer_authority(fixture: &mut FocusRevealFixture) {
     let provider = fixture
         .engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global pointer provider must mint");
+        .create_test_native_pointer_provider(fixture.presentation_host, PointerEdgeSequence::new(0))
+        .expect("native pointer provider must mint");
     let checkpoint = PointerAuthorityCheckpoint::known(PointerEdgeSequence::new(0), Vec::new())
         .expect("empty complete pointer checkpoint must be canonical");
     let journal = PointerEdgeJournal::new(

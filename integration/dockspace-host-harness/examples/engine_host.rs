@@ -16,10 +16,9 @@ use dockspace::runtime::{
     DockspaceCloseOutcome, DockspaceFocusTarget, DockspaceManipulationFeedback,
     DockspaceManipulationFeedbackId, DockspaceManipulationStatus, DockspacePaneFocusObservation,
     DockspaceReceiverRole, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerInput, HostPointerRoute, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId, SurfacePresentationResult,
-    TabStripMetrics,
+    HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerRoute,
+    PointerButton, PointerCancelReason, PointerId, SurfaceMeasurementAnswer,
+    SurfaceMeasurementRequest, SurfacePresentationResult, TabStripMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -254,19 +253,17 @@ fn cancel_logical_press(
     frame
         .submit_host_pointer_batch(
             [
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerEvent::StreamCancelled(
-                    SurfacePointerCancelReason::ExplicitCancellation,
-                ),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitCancellation),
             ]
             .into_iter()
             .map(|event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
+                    HostPointerCapture::ProviderEndpoint,
                     facts,
                 )
             }),

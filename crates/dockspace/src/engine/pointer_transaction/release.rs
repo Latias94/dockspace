@@ -103,7 +103,7 @@ impl DockEngine {
                     )?);
                     return Ok(outcomes);
                 }
-                let position = journal_position_key(self, owner.stream(), edge);
+                let position = journal_position_key(self, edge);
                 // Release is always resolved against its own edge facts. This
                 // keeps same-point blocker/receiver changes from authorizing a
                 // cached preview, while the outside-all native route remains

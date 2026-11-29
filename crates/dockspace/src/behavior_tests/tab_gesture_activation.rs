@@ -11,8 +11,7 @@ use dockspace::input::intent::{
     Authority, PointerButton, PointerId, SurfacePointer, TabGestureSource,
 };
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerScope,
+    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -167,14 +166,9 @@ fn activate(
         .expect("gesture source has one exact pointer receiver");
     assert!(region.hit().contains(press.position()));
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must be admitted");
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must be admitted");
+    let mut frame = host.begin(engine);
     let sequence = PointerEdgeSequence::new(1);
     let journal = PointerEdgeJournal::new(
         PointerEdgeSequence::new(0),
@@ -183,16 +177,18 @@ fn activate(
             sequence,
             POINTER,
             PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press.position()),
-            },
+            support::host_local_pointer_location(
+                &frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(press.position()),
+            ),
             Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         )],
     )
     .expect("activation pointer journal is contiguous");
-    let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(&provider, journal)
+        .submit_host_pointer_journal(&provider, journal)
         .expect("activation pointer edge stages");
     let candidate = frame
         .pointer_receiver_candidates()

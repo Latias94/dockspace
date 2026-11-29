@@ -11,10 +11,10 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery, DockspaceManipulationStatus,
     DockspacePaneFocusRequest, DockspaceReceiverDescriptor, DockspaceRuntimeErrorKind,
-    DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute,
-    PointerDeviceKind, PointerEventMetadata, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+    PointerEventMetadata, PointerId, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -24,7 +24,7 @@ const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
 const FOURTH: ItemId = ItemId::new(4);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn session() -> DockspaceSession {
     let layout = DockspaceLayout::new([
@@ -159,11 +159,11 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
             .submit_host_pointer_batch([
                 HostPointerInput::new(
                     POINTER,
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
                     press,
                     press,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source),
                 )
                 .with_metadata(PointerEventMetadata::new(
                     PointerDeviceKind::Mouse,
@@ -171,11 +171,11 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                 )),
                 HostPointerInput::new(
                     POINTER,
-                    SurfacePointerEvent::Moved,
+                    HostPointerEvent::Moved,
                     HostPointerRoute::new(a, moved),
                     HostPointerRoute::new(b, target.center()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source).with_clear_hover_lane(&b),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source).with_clear_hover_lane(&b),
                 )
                 .with_metadata(PointerEventMetadata::new(
                     PointerDeviceKind::Mouse,
@@ -202,7 +202,7 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
         assert_eq!(request.position(), target.center());
         assert_eq!(
             request.event(),
-            SurfacePointerEvent::Continuation(request.token())
+            HostPointerEvent::Continuation(request.token())
         );
         let (_, focus_before) = paint(&mut session, source_item);
         assert_eq!(session.pointer_continuation(), Some(request));
@@ -223,8 +223,8 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                     request.event(),
                     HostPointerRoute::new(a, moved),
                     HostPointerRoute::new(b, request.position()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 )
                 .with_metadata(PointerEventMetadata::new(
                     PointerDeviceKind::Mouse,
@@ -239,7 +239,7 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                 let wake_before = session.pointer_continuation();
                 let mut foreign = session.begin_host_frame().unwrap();
                 let error = foreign
-                    .submit_host_pointer(continuation(SurfacePointerId::new(2)))
+                    .submit_host_pointer(continuation(PointerId::new(2)))
                     .unwrap_err();
                 assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
                 drop(foreign);
@@ -358,11 +358,11 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                     .submit_host_pointer(
                         HostPointerInput::new(
                             POINTER,
-                            SurfacePointerEvent::Moved,
+                            HostPointerEvent::Moved,
                             HostPointerRoute::new(a, moved),
                             HostPointerRoute::new(b, third_point),
-                            SurfacePointerCapture::ProviderEndpoint,
-                            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                            HostPointerCapture::ProviderEndpoint,
+                            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                         )
                         .with_metadata(PointerEventMetadata::new(
                             PointerDeviceKind::Mouse,
@@ -374,9 +374,9 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                 let wake = session.pointer_continuation().unwrap();
                 assert_eq!(wake.deadline(), Duration::from_millis(now + 150));
                 let facts = match failure {
-                    "blocked" => SurfacePointerReceiverFacts::unknown().with_blocked_hover(&b),
-                    "unknown" => SurfacePointerReceiverFacts::unknown(),
-                    "capture" => SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                    "blocked" => HostPointerReceiverFacts::unknown().with_blocked_hover(&b),
+                    "unknown" => HostPointerReceiverFacts::unknown(),
+                    "capture" => HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                     _ => unreachable!(),
                 };
                 let mut frame = session.begin_host_frame().unwrap();
@@ -388,9 +388,9 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                             HostPointerRoute::new(a, moved),
                             HostPointerRoute::new(b, third_point),
                             if failure == "capture" {
-                                SurfacePointerCapture::Foreign
+                                HostPointerCapture::Foreign
                             } else {
-                                SurfacePointerCapture::ProviderEndpoint
+                                HostPointerCapture::ProviderEndpoint
                             },
                             facts,
                         )
@@ -416,8 +416,8 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                                 wake.event(),
                                 HostPointerRoute::new(a, moved),
                                 HostPointerRoute::new(b, third_point),
-                                SurfacePointerCapture::ProviderEndpoint,
-                                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                                HostPointerCapture::ProviderEndpoint,
+                                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                             )
                             .with_metadata(PointerEventMetadata::new(
                                 PointerDeviceKind::Mouse,
@@ -454,11 +454,11 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                 .submit_host_pointer_batch(
                     [
                         (
-                            SurfacePointerEvent::Moved,
+                            HostPointerEvent::Moved,
                             if release_at_deadline { 160 } else { 162 },
                         ),
                         (
-                            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                            HostPointerEvent::ButtonReleased(PointerButton::Primary),
                             if release_at_deadline { 160 } else { 163 },
                         ),
                     ]
@@ -468,8 +468,8 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                             event,
                             HostPointerRoute::new(a, moved),
                             HostPointerRoute::new(b, content),
-                            SurfacePointerCapture::ProviderEndpoint,
-                            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                            HostPointerCapture::ProviderEndpoint,
+                            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                         )
                         .with_metadata(PointerEventMetadata::new(
                             PointerDeviceKind::Mouse,

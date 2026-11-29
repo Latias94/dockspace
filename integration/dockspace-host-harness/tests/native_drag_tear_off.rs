@@ -18,13 +18,13 @@ use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragPreviewKind, NativeDragTearOff,
     NativeDragTearOffStatus, NativeEffectAcknowledgement, NativeEffectOperation,
     NativeEffectRequest, NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativeLocalToDesktopHandoff, NativePointerButton,
-    NativePointerCancelReason, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-    NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement,
-    NativeWindowFacts, NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWindows, NativeWorkAreaBinding, NativeWorkAreaFacts, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata, SurfacePaintProgramOperation,
+    NativeLocalPointerLocation, NativeLocalToDesktopHandoff, NativePointerEvent,
+    NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
+    NativeSurfacePlacement, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWindows, NativeWorkAreaBinding, NativeWorkAreaFacts,
+    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton, PointerCancelReason,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintProgramOperation,
     SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
     SurfaceUnavailableReason, TearOffMode, UniformSurfaceMetrics,
 };
@@ -34,7 +34,7 @@ const HOST: SurfaceId = SurfaceId::new(1);
 const ROOT: RootId = RootId::new(1);
 const RETAINED: ItemId = ItemId::new(1);
 const MOVED: ItemId = ItemId::new(2);
-const POINTER: NativePointerId = NativePointerId::new(7);
+const POINTER: PointerId = PointerId::new(7);
 
 #[derive(Clone, Copy)]
 struct Scene {
@@ -161,7 +161,7 @@ impl Fixture {
 
     fn press_at(&mut self, point: LogicalPoint) -> NativePointerInput {
         self.input(
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPosition::Exact(
                 PhysicalPoint::new(root_bounds().x() + point.x(), root_bounds().y() + point.y())
                     .unwrap(),
@@ -233,7 +233,7 @@ impl Fixture {
 
     fn foreign_release(&mut self, drag: Option<NativeDragTearOff>) -> NativePointerInput {
         self.outside(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativePointerHover::Foreign,
             NativePointerOwner::None,
         )
@@ -718,7 +718,7 @@ fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint()
 
     let point = PhysicalPoint::new(outside_point().x() + 3.0, outside_point().y()).unwrap();
     let release = fixture.input(
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPosition::Exact(point),
         NativePointerHover::OutsideAll,
         NativePointerOwner::Unknown,
@@ -770,7 +770,7 @@ fn a_late_source_presentation_still_proves_the_same_native_cue() {
         .unwrap();
 
     let release = fixture.input(
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPosition::Exact(
             PhysicalPoint::new(outside_point().x() + 2.0, outside_point().y()).unwrap(),
         ),
@@ -815,7 +815,7 @@ fn an_old_source_output_cannot_settle_release_while_its_successor_drops() {
     assert!(finish(measured).take_native_effects().is_empty());
 
     let release = fixture.outside(
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativePointerHover::OutsideAll,
         NativePointerOwner::Unknown,
     );
@@ -960,7 +960,7 @@ fn declared_frame_insets_align_the_provisional_client_and_create_outer_rects() {
     assert!(content.y() <= 1056.0);
 
     let release = fixture.input(
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPosition::Exact(point),
         NativePointerHover::OutsideAll,
         NativePointerOwner::Unknown,
@@ -1007,7 +1007,7 @@ fn native_border_hysteresis_delays_reshow_but_preserves_exact_release() {
     }
 
     let release = fixture.input(
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPosition::Exact(PhysicalPoint::new(edge + 1.0, 320.0).unwrap()),
         NativePointerHover::OutsideAll,
         NativePointerOwner::Unknown,
@@ -1137,7 +1137,7 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
             root_bounds().y() + center.y(),
         )
         .unwrap();
-        let primary = NativePointerButton::Primary;
+        let primary = PointerButton::Primary;
         let source_point = point(source, child_bounds);
         let moved_in_child = PhysicalPoint::new(source_point.x() + 20.0, source_point.y()).unwrap();
         let pointer = |event, position, hovered: NativeSurfaceBinding, capture| {
@@ -1346,7 +1346,7 @@ fn foreign_release_without_fresh_intent_cancels_even_after_an_authorized_move() 
             assert!(fixture.present_source().take_native_effects().is_empty());
         }
         let release = fixture.outside(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativePointerHover::Foreign,
             NativePointerOwner::None,
         );
@@ -1377,7 +1377,7 @@ fn foreign_hover_over_a_dock_window_never_queries_the_covered_receiver() {
     let drag = fixture.start_drag();
     let release = fixture
         .input(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativeDesktopPosition::Exact(PhysicalPoint::new(420.0, 320.0).unwrap()),
             NativePointerHover::Foreign,
             NativePointerOwner::None,
@@ -1433,7 +1433,7 @@ fn explicit_native_intent_cannot_bypass_an_in_application_window_blocker() {
         let drag = fixture.start_drag();
         let release = fixture
             .input(
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 NativeDesktopPosition::Exact(PhysicalPoint::new(420.0, 320.0).unwrap()),
                 NativePointerHover::Dock(fixture.root.window()),
                 NativePointerOwner::None,
@@ -1482,7 +1482,7 @@ fn native_intent_does_not_promote_unknown_facts_or_foreign_capture() {
         let drag = fixture.start_drag();
         let release = fixture
             .input(
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 position,
                 hover,
                 capture,
@@ -1525,7 +1525,7 @@ fn exact_source_delivery_preserves_tear_off_through_unknown_capture() {
         assert!(fixture.scene.native_placement.is_some(), "{hover:?}");
 
         let release = fixture.outside(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             hover,
             NativePointerOwner::Unknown,
         );
@@ -1578,7 +1578,7 @@ fn native_tear_off_moves_selected_and_unselected_layout_tabs() {
         assert_eq!(split.children().count(), 2);
 
         let release = fixture.outside(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativePointerHover::OutsideAll,
             NativePointerOwner::None,
         );
@@ -1619,7 +1619,7 @@ fn missing_release_delivery_and_capture_cannot_authorize_native_placement() {
     let drag = fixture.start_drag();
     let release = NativePointerInput::new(
         POINTER,
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Exact(outside_point()),
             NativePointerHover::Foreign,
@@ -1702,7 +1702,7 @@ fn local_to_desktop_handoff_preserves_foreign_native_intent_in_one_batch() {
     let start = fixture.scene.tab.center();
     let press = NativePointerInput::new_local(
         POINTER,
-        NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+        NativePointerEvent::ButtonPressed(PointerButton::Primary),
         NativeLocalPointerLocation::Exact(capture(
             PhysicalPoint::new(start.x(), start.y()).unwrap(),
         )),
@@ -1755,9 +1755,7 @@ fn a_cancelled_drag_token_cannot_authorize_a_new_drag_of_the_same_pointer() {
     let before = fixture.session.version();
     let old = fixture.start_drag();
     let cancelled = fixture.outside(
-        NativePointerEvent::StreamCancelled(
-            NativePointerCancelReason::ExplicitPlatformCancellation,
-        ),
+        NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         NativePointerHover::Foreign,
         NativePointerOwner::None,
     );
@@ -1987,9 +1985,7 @@ fn programmatic_creation_does_not_borrow_a_previous_pointer_drag_identity() {
     let before = fixture.session.version();
     let drag = fixture.start_drag();
     let cancelled = fixture.outside(
-        NativePointerEvent::StreamCancelled(
-            NativePointerCancelReason::ExplicitPlatformCancellation,
-        ),
+        NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         NativePointerHover::Foreign,
         NativePointerOwner::None,
     );
@@ -2033,11 +2029,11 @@ fn failed_native_transfer_feedback_precedes_a_later_cancel_in_split_and_joined_f
             .flat_map(|(split, rollback)| {
                 [
                     (
-                        NativePointerCancelReason::ExplicitCancellation,
+                        PointerCancelReason::ExplicitCancellation,
                         DockspaceManipulationCancelReason::ExplicitCancellation,
                     ),
                     (
-                        NativePointerCancelReason::ExplicitPlatformCancellation,
+                        PointerCancelReason::ExplicitPlatformCancellation,
                         DockspaceManipulationCancelReason::PointerStreamCancelled,
                     ),
                 ]

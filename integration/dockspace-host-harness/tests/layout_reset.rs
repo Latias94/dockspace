@@ -660,8 +660,8 @@ fn terminal_reset_preserves_declared_identities_and_retries_without_old_authorit
 fn managed_native_prefix_and_reset_retry_share_one_publication_boundary() {
     use dockspace::runtime::{
         HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostErrorKind,
-        NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-        NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeReceiverAnswer, PointerId,
     };
 
     let mut session = session(single_pane_layout(FIRST));
@@ -694,7 +694,7 @@ fn managed_native_prefix_and_reset_retry_share_one_publication_boundary() {
     assert_eq!(session.version(), before);
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
+            PointerId::new(1),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
@@ -741,8 +741,8 @@ fn budgeted_native_prefix_rejects_reset_until_the_final_poll() {
     use dockspace::runtime::{
         NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostErrorKind,
         NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-        NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-        NativeReceiverAnswer,
+        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        PointerId,
     };
     use std::time::Duration;
 
@@ -759,7 +759,7 @@ fn budgeted_native_prefix_rejects_reset_until_the_final_poll() {
     let before = session.version();
     let recorded = session.native_input_recorded_count();
     let movement = NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -824,11 +824,10 @@ fn budgeted_native_terminal_reset_resumes_receivers_and_retries_one_publication_
     use dockspace::runtime::{
         HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
         NativeHostCapabilities, NativeHostCapability, NativeInputBudget, NativeMonotonicClock,
-        NativePointerButton, NativePointerEvent, NativePointerHover, NativePointerId,
-        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-        NativeReceiverPurpose, NativeReceiverQuery, NativeWindowFacts, NativeWindowHit,
-        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-        PointerDeviceKind, PointerEventMetadata,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+        NativeWindowFacts, NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
     };
     use std::time::Duration;
 
@@ -924,16 +923,16 @@ fn budgeted_native_terminal_reset_resumes_receivers_and_retries_one_publication_
             None,
         );
         let press = NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             location,
             NativePointerOwner::Native(old.window()),
             NativePointerOwner::Native(old.window()),
         )
         .with_metadata(metadata);
         let release = NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
             location,
             NativePointerOwner::Native(old.window()),
             NativePointerOwner::Native(old.window()),

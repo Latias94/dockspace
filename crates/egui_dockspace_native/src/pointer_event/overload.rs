@@ -9,9 +9,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster, NativeScrollDeviceId,
-    NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase,
-    NativeScrollSequenceId, NativeSurfaceBinding, SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster, NativeSurfaceBinding,
+    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    SurfaceUnavailableReason,
 };
 use eframe::egui::ViewportId;
 use winit::dpi::PhysicalPosition;
@@ -62,7 +62,7 @@ fn pan(phase: TouchPhase) -> WindowEvent {
 
 fn expected(pointer: u64, event: NativePointerEvent) -> NativePointerTranslation {
     NativePointerTranslation::Input(NativePointerInput::new(
-        NativePointerId::new(pointer),
+        PointerId::new(pointer),
         event,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -74,14 +74,14 @@ fn expected(pointer: u64, event: NativePointerEvent) -> NativePointerTranslation
     ))
 }
 
-fn scrolled(pointer: u64, phase: NativeScrollPhase) -> NativePointerTranslation {
+fn scrolled(pointer: u64, phase: ScrollPhase) -> NativePointerTranslation {
     expected(
         pointer,
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(pointer),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(pointer),
             phase,
-            NativeScrollMomentum::Unknown,
-            NativeScrollModifiers::Unknown,
+            ScrollMomentum::Unknown,
+            ScrollModifiers::Unknown,
         )),
     )
 }
@@ -185,7 +185,7 @@ fn binding_and_provider_terminals_reuse_all_button_contact_and_scroll_slots() {
         device.mouse.owned_button_capacity_bytes(),
         64 * NativeMouseState::button_slot_capacity_bytes()
     );
-    assert!((0..64).all(|button| !device.mouse.is_pressed(NativePointerButton::Other(button))));
+    assert!((0..64).all(|button| !device.mouse.is_pressed(PointerButton::Other(button))));
     assert_eq!(
         translator
             .devices
@@ -251,7 +251,7 @@ fn overload_discards_mouse_buttons_origins_and_capture_before_fresh_press() {
         translator.translate(&record(mouse(ElementState::Pressed)), |_| None),
         expected(
             old_identity + 1,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary)
+            NativePointerEvent::ButtonPressed(PointerButton::Primary)
         ),
     );
     assert!(!translator.references_binding(binding.window()));
@@ -259,7 +259,7 @@ fn overload_discards_mouse_buttons_origins_and_capture_before_fresh_press() {
         translator.translate(&record(mouse(ElementState::Released)), |_| None),
         expected(
             old_identity + 1,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary)
+            NativePointerEvent::ButtonReleased(PointerButton::Primary)
         ),
     );
     assert!(translator.can_coalesce_idle_cursor_moves());
@@ -273,7 +273,7 @@ fn overload_allows_hover_and_moved_only_discrete_wheel_without_a_start() {
         facts: PointerEventFacts::default(),
     });
     let discrete = record(wheel(TouchPhase::Moved));
-    let delta = NativeScrollDelta::Lines { x: 0.0, y: 2.0 };
+    let delta = ScrollDelta::Lines { x: 0.0, y: 2.0 };
     let mut translator = NativePointerTranslator::default();
     assert_eq!(
         translator.translate(&hover, |_| None),
@@ -281,7 +281,7 @@ fn overload_allows_hover_and_moved_only_discrete_wheel_without_a_start() {
     );
     assert_eq!(
         translator.translate(&discrete, |_| None),
-        scrolled(2, NativeScrollPhase::Discrete { delta })
+        scrolled(2, ScrollPhase::Discrete { delta })
     );
 
     translator.finish_overload_cancellation();
@@ -292,13 +292,13 @@ fn overload_allows_hover_and_moved_only_discrete_wheel_without_a_start() {
     );
     assert_eq!(
         translator.translate(&discrete, |_| None),
-        scrolled(4, NativeScrollPhase::Discrete { delta })
+        scrolled(4, ScrollPhase::Discrete { delta })
     );
     assert_eq!(translator.next_scroll_sequence, 0);
     // A scroll lane not seen before overload also accepts a Moved-only wheel.
     assert_eq!(
         translator.translate_for_test_device(&discrete, 99, |_| None),
-        scrolled(5, NativeScrollPhase::Discrete { delta }),
+        scrolled(5, ScrollPhase::Discrete { delta }),
     );
 }
 
@@ -308,10 +308,7 @@ fn overload_forgets_touch_enrolment_and_reuses_contact_with_a_new_pointer() {
     let start = record(touch(TouchPhase::Started));
     assert_eq!(
         translator.translate(&start, |_| None),
-        expected(
-            1,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary)
-        )
+        expected(1, NativePointerEvent::ButtonPressed(PointerButton::Primary))
     );
 
     translator.finish_overload_cancellation();
@@ -324,10 +321,7 @@ fn overload_forgets_touch_enrolment_and_reuses_contact_with_a_new_pointer() {
     }
     assert_eq!(
         translator.translate(&start, |_| None),
-        expected(
-            2,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary)
-        )
+        expected(2, NativePointerEvent::ButtonPressed(PointerButton::Primary))
     );
     assert_eq!(
         translator.translate(&record(touch(TouchPhase::Moved)), |_| None),
@@ -340,11 +334,11 @@ fn overload_ignores_old_phaseful_scroll_tails_and_starts_a_new_sequence() {
     for (event, delta) in [
         (
             wheel as fn(TouchPhase) -> WindowEvent,
-            NativeScrollDelta::Lines { x: 0.0, y: 2.0 },
+            ScrollDelta::Lines { x: 0.0, y: 2.0 },
         ),
         (
             pan as fn(TouchPhase) -> WindowEvent,
-            NativeScrollDelta::PhysicalPixels { x: 0.0, y: 2.0 },
+            ScrollDelta::PhysicalPixels { x: 0.0, y: 2.0 },
         ),
     ] {
         let mut translator = NativePointerTranslator::default();
@@ -353,8 +347,8 @@ fn overload_ignores_old_phaseful_scroll_tails_and_starts_a_new_sequence() {
             translator.translate(&start, |_| None),
             scrolled(
                 1,
-                NativeScrollPhase::Begin {
-                    sequence: NativeScrollSequenceId::new(1),
+                ScrollPhase::Begin {
+                    sequence: ScrollSequenceId::new(1),
                     delta: Some(delta)
                 }
             )
@@ -380,8 +374,8 @@ fn overload_ignores_old_phaseful_scroll_tails_and_starts_a_new_sequence() {
             translator.translate(&start, |_| None),
             scrolled(
                 2,
-                NativeScrollPhase::Begin {
-                    sequence: NativeScrollSequenceId::new(2),
+                ScrollPhase::Begin {
+                    sequence: ScrollSequenceId::new(2),
                     delta: Some(delta)
                 }
             )
@@ -390,8 +384,8 @@ fn overload_ignores_old_phaseful_scroll_tails_and_starts_a_new_sequence() {
             translator.translate(&record(event(TouchPhase::Moved)), |_| None),
             scrolled(
                 2,
-                NativeScrollPhase::Update {
-                    sequence: NativeScrollSequenceId::new(2),
+                ScrollPhase::Update {
+                    sequence: ScrollSequenceId::new(2),
                     delta
                 }
             )
@@ -419,10 +413,7 @@ fn overload_preserves_device_removal_gates_and_binding_retired_tail_policy() {
     );
     assert_eq!(
         translator.translate(&record(mouse(ElementState::Pressed)), |_| None),
-        expected(
-            2,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary)
-        )
+        expected(2, NativePointerEvent::ButtonPressed(PointerButton::Primary))
     );
 
     let binding = binding();

@@ -3,7 +3,7 @@
 //! Adapters use this module without owning or accessing the backend reducer
 //! directly. It supports revision-bound product actions,
 //! close decisions, complete measurement answers, exact paint settlement, and
-//! lossless host-local and surface-local pointer batches backed by concrete final-presentation
+//! lossless host-local pointer batches backed by concrete final-presentation
 //! authority.
 
 mod action_status;
@@ -58,7 +58,12 @@ use error_kind::{
 };
 use native::NativePlatformError;
 
-pub use crate::input::journal::{PointerDeviceKind, PointerEventMetadata};
+pub use crate::input::intent::{PointerButton, PointerId};
+pub use crate::input::journal::{PointerCancelReason, PointerDeviceKind, PointerEventMetadata};
+pub use crate::input::scroll::{
+    ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
+    ScrollPhase, ScrollSequenceId,
+};
 pub use crate::model::{
     DockMoveSource, DockMoveTarget, LogicalSurfaceRejection, NativeWindowPlacement,
     PreparedDockAction, PreparedTab, PreparedTabsGroup, WorkspaceVersion,
@@ -78,13 +83,9 @@ pub use focus::{
     DockspacePaneFocusRequest, PreparedPaneFocusObservation,
 };
 pub use interaction::{
-    DockspaceInteractionError, HostPointerHit, HostPointerInput, HostPointerRetirement,
-    HostPointerRoute, PresentedDockReceiver, PresentedDockspaceSurface, SurfacePointerButton,
-    SurfacePointerCancelReason, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerInput, SurfacePointerPosition, SurfacePointerReceiverFacts,
-    SurfacePointerRetirement, SurfaceScrollCancelReason, SurfaceScrollDelta, SurfaceScrollDeviceId,
-    SurfaceScrollEvent, SurfaceScrollModifiers, SurfaceScrollMomentum, SurfaceScrollPhase,
-    SurfaceScrollSequenceId,
+    DockspaceInteractionError, HostPointerCapture, HostPointerEvent, HostPointerHit,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRetirement, HostPointerRoute,
+    PresentedDockReceiver, PresentedDockspaceSurface,
 };
 use local_action::PreparedSurfaceActionAuthorityMismatch;
 pub use local_action::{
@@ -108,16 +109,14 @@ pub use native::{
     NativeInputStorageLimit, NativeLocalCoordinateError, NativeLocalCoordinates,
     NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
     NativeLocalPointerSample, NativeLocalReadiness, NativeLocalToDesktopHandoff,
-    NativeMonotonicClock, NativePointerButton, NativePointerCancelReason, NativePointerEvent,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerLocation,
-    NativePointerOwner, NativePointerRoster, NativePointerState, NativeProducerStorageLimit,
-    NativeProjectedScrollDelta, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeReportStorageLimit, NativeRootContinuation, NativeScrollCancelReason, NativeScrollDelta,
-    NativeScrollDeviceId, NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum,
-    NativeScrollPhase, NativeScrollReceiverChallenge, NativeScrollSequenceId, NativeSurfaceBinding,
-    NativeSurfaceCloseAction, NativeSurfaceCloseRejection, NativeSurfaceCloseRequest,
-    NativeSurfacePlacement, NativeSurfaceReceiverQuery, NativeWindowBinding, NativeWindowFacts,
-    NativeWindowHit, NativeWindowHitPurpose, NativeWindowHitQuery, NativeWindowInputState,
+    NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerLocation, NativePointerOwner, NativePointerRoster, NativePointerState,
+    NativeProducerStorageLimit, NativeProjectedScrollDelta, NativeReceiverAnswer,
+    NativeReceiverPurpose, NativeReceiverQuery, NativeReportStorageLimit, NativeRootContinuation,
+    NativeScrollReceiverChallenge, NativeSurfaceBinding, NativeSurfaceCloseAction,
+    NativeSurfaceCloseRejection, NativeSurfaceCloseRequest, NativeSurfacePlacement,
+    NativeSurfaceReceiverQuery, NativeWindowBinding, NativeWindowFacts, NativeWindowHit,
+    NativeWindowHitPurpose, NativeWindowHitQuery, NativeWindowInputState,
     NativeWindowPresentationState, NativeWorkAreaBinding, NativeWorkAreaFacts,
     NativeWorkAreaRoster,
 };
@@ -1439,31 +1438,30 @@ mod tests {
             .commit()
             .expect("runtime presentation observation commits");
         session
-            .enable_surface_pointer(surface)
-            .expect("runtime surface-local producer mints");
+            .enable_host_pointer()
+            .expect("runtime host-local producer mints");
         let lease = session
             .engine
             .pointer_provider()
             .expect("runtime retains the active producer lease");
 
         let retirement = session
-            .disable_surface_pointer()
+            .disable_host_pointer()
             .expect("runtime producer retires atomically")
             .expect("the active producer returns one retirement result");
-        assert_eq!(retirement.surface(), surface);
         assert!(!retirement.interaction_changed());
         assert!(retirement.repaint_required());
         assert_eq!(session.engine.pointer_provider(), None);
         assert!(session.pointer.is_none());
         assert_eq!(
             session
-                .disable_surface_pointer()
+                .disable_host_pointer()
                 .expect("repeated disable is an inert no-op"),
             None
         );
         assert!(matches!(
             session.engine.retire_pointer_provider(lease),
-            Err(EngineError::SurfaceLocalPointerProducerRequired)
+            Err(EngineError::HostLocalPointerProducerRequired)
         ));
     }
 

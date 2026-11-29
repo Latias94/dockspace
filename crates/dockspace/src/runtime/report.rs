@@ -9,8 +9,7 @@ use super::{
     DockspacePresentationTransitionResult, DockspaceSubmittedAction, DockspaceTouchEvent,
     HostCloseRequestOrigin, HostFrameReport, HostInputOutcome, HostSurfaceCommit,
     NativeEffectRequest, NativeSurfaceBinding, NativeSurfaceCloseRejection,
-    NativeSurfaceCloseRequest, PaintedSurfaceOutput, SurfacePointerId, SurfacePresentationCommit,
-    WorkspaceVersion,
+    NativeSurfaceCloseRequest, PaintedSurfaceOutput, SurfacePresentationCommit, WorkspaceVersion,
 };
 use crate::engine::event::{PresentationRehomeResult, WorkspaceEventKind};
 use crate::engine::transition::InputOutcome;
@@ -499,19 +498,19 @@ fn interaction_host_outcome(
         }
         InteractionOutcome::TouchArmed { pointer, surface } => {
             Some(HostInputOutcome::Touch(DockspaceTouchEvent::Armed {
-                pointer: SurfacePointerId::new(pointer.get()),
+                pointer: *pointer,
                 surface: *surface,
             }))
         }
         InteractionOutcome::TouchActivated { pointer, surface } => {
             Some(HostInputOutcome::Touch(DockspaceTouchEvent::Activated {
-                pointer: SurfacePointerId::new(pointer.get()),
+                pointer: *pointer,
                 surface: *surface,
             }))
         }
         InteractionOutcome::TouchYieldedToContent { pointer, surface } => Some(
             HostInputOutcome::Touch(DockspaceTouchEvent::YieldedToContent {
-                pointer: SurfacePointerId::new(pointer.get()),
+                pointer: *pointer,
                 surface: *surface,
             }),
         ),
@@ -523,13 +522,7 @@ fn interaction_host_outcome(
             position,
         } => Some(HostInputOutcome::Touch(
             DockspaceTouchEvent::ContextMenuRequested(DockspaceContextMenuRequest::new(
-                cause,
-                version,
-                SurfacePointerId::new(pointer.get()),
-                *surface,
-                *root,
-                *tab,
-                *position,
+                cause, version, *pointer, *surface, *root, *tab, *position,
             )),
         )),
         _ => None,

@@ -36,8 +36,8 @@ use crate::input::intent::{
 };
 use crate::input::journal::{
     DesktopRouteValidation, HostLocalPointerRoute, PointerCaptureOwner, PointerEventDeliveryOwner,
-    PointerInputLease, PointerProviderScope, PointerStreamId, ScrollCancelReason, ScrollPhase,
-    ScrollSequenceToken,
+    PointerInputLease, PointerProviderScope, PointerStreamId, ScrollCancelReason, ScrollEdgePhase,
+    ScrollSequenceId,
 };
 use crate::interaction::targeting::resolver::DropAffordance;
 use crate::interaction::targeting::targets::DropTargetId;

@@ -12,16 +12,15 @@ use crate::model::{
 use crate::policy::DockPolicy;
 use crate::runtime::{
     DockspaceHostFrame, DockspacePreviewVisual, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerInput, HostPointerRoute, HostWindowToken, NativeCloseState,
+    HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeCloseState,
     NativeGlobalFocus, NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerButton, NativePointerEvent, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-    NativeReceiverPurpose, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PointerDeviceKind, PointerEventMetadata,
-    SurfacePaintDisposition, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativeLocalPointerLocation, NativePointerEvent, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeSurfaceBinding,
+    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintDisposition,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 const HOST: SurfaceId = SurfaceId::new(1);
@@ -197,20 +196,20 @@ fn contained_modifier_only_pause_and_reenable_preserve_complete_moved_geometry()
     let mut drag = session.begin_host_frame().unwrap();
     drag.submit_host_pointer_batch([
         HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&source).with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&source).with_clear_hover_lane(&surface),
         ),
         HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::Moved,
+            PointerId::new(1),
+            HostPointerEvent::Moved,
             moved_route,
             moved_route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
         ),
     ])
     .unwrap();
@@ -221,12 +220,12 @@ fn contained_modifier_only_pause_and_reenable_preserve_complete_moved_geometry()
         let mut control = session.begin_host_frame().unwrap();
         control
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::DockingEnabledChanged { enabled },
+                PointerId::new(1),
+                HostPointerEvent::DockingEnabledChanged { enabled },
                 HostPointerRoute::Unknown,
                 HostPointerRoute::Unknown,
-                SurfacePointerCapture::Unknown,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::Unknown,
+                HostPointerReceiverFacts::unknown(),
             ))
             .unwrap();
         assert_eq!(contained_geometry(&mut control), expected);
@@ -269,7 +268,7 @@ fn local_native_input(
         )
         .unwrap();
     NativePointerInput::new_local(
-        NativePointerId::new(1),
+        PointerId::new(1),
         event,
         NativeLocalPointerLocation::Exact(sample),
         NativePointerOwner::Native(binding.window()),
@@ -352,20 +351,20 @@ fn group_mode_changes_keep_the_drag_source_and_release_the_previewed_composition
         let mut drag = session.begin_host_frame().unwrap();
         drag.submit_host_pointer_batch([
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 from,
                 from,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&source).with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&source).with_clear_hover_lane(&surface),
             ),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 to,
                 to,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             ),
         ])
         .unwrap();
@@ -380,12 +379,12 @@ fn group_mode_changes_keep_the_drag_source_and_release_the_previewed_composition
             let mut update = session.begin_host_frame().unwrap();
             update
                 .submit_host_pointer(HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::GroupDockModeChanged { mode },
+                    PointerId::new(1),
+                    HostPointerEvent::GroupDockModeChanged { mode },
                     HostPointerRoute::Unknown,
                     HostPointerRoute::Unknown,
-                    SurfacePointerCapture::Unknown,
-                    SurfacePointerReceiverFacts::unknown(),
+                    HostPointerCapture::Unknown,
+                    HostPointerReceiverFacts::unknown(),
                 ))
                 .unwrap();
             commit(update);
@@ -397,12 +396,12 @@ fn group_mode_changes_keep_the_drag_source_and_release_the_previewed_composition
             let mut update = session.begin_host_frame().unwrap();
             update
                 .submit_host_pointer(HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
                     to,
                     to,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                 ))
                 .unwrap();
             let plan = update.paint_plan(HOST).unwrap().unwrap();
@@ -429,12 +428,12 @@ fn group_mode_changes_keep_the_drag_source_and_release_the_previewed_composition
         let mut release = session.begin_host_frame().unwrap();
         release
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 to,
                 to,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             ))
             .unwrap();
         assert!(commit(release).workspace_changed());
@@ -574,7 +573,7 @@ fn focused_root_controls_child_magnetism_but_unfocused_binding_is_inert() {
     let press = local_native_input(
         &session,
         child,
-        NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+        NativePointerEvent::ButtonPressed(PointerButton::Primary),
         source.center(),
     );
     let moved = local_native_input(&session, child, NativePointerEvent::Moved, magnetic);
@@ -707,7 +706,7 @@ fn suspending_docking_restarts_hover_dwell_and_edge_scroll() {
         };
         drop(inspect);
         let receiver = session.bind_presented_receiver(&press).unwrap();
-        let pointer = SurfacePointerId::new(1);
+        let pointer = PointerId::new(1);
         let route = HostPointerRoute::new(source, receiver.center());
         let send = |session: &mut DockspaceSession, event, time| {
             let mut frame = session.begin_host_frame().unwrap();
@@ -718,8 +717,8 @@ fn suspending_docking_restarts_hover_dwell_and_edge_scroll() {
                         event,
                         HostPointerRoute::new(source, LogicalPoint::new(700.0, 500.0).unwrap()),
                         HostPointerRoute::new(target, point),
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&target),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&target),
                     )
                     .with_metadata(PointerEventMetadata::new(
                         PointerDeviceKind::Mouse,
@@ -750,32 +749,32 @@ fn suspending_docking_restarts_hover_dwell_and_edge_scroll() {
         frame
             .submit_host_pointer(HostPointerInput::new(
                 pointer,
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&receiver),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&receiver),
             ))
             .unwrap();
         commit(frame);
-        send(&mut session, SurfacePointerEvent::Moved, 10);
+        send(&mut session, HostPointerEvent::Moved, 10);
         let before = session.pointer_continuation().unwrap();
         assert_eq!(before.deadline(), Duration::from_millis(60));
         send(
             &mut session,
-            SurfacePointerEvent::DockingEnabledChanged { enabled: false },
+            HostPointerEvent::DockingEnabledChanged { enabled: false },
             20,
         );
-        send(&mut session, SurfacePointerEvent::Moved, 30);
+        send(&mut session, HostPointerEvent::Moved, 30);
         assert!(session.pointer_continuation().is_none());
         assert!(!send(&mut session, before.event(), 60).workspace_changed());
         send(
             &mut session,
-            SurfacePointerEvent::DockingEnabledChanged { enabled: true },
+            HostPointerEvent::DockingEnabledChanged { enabled: true },
             70,
         );
         assert!(session.pointer_continuation().is_none());
-        send(&mut session, SurfacePointerEvent::Moved, 80);
+        send(&mut session, HostPointerEvent::Moved, 80);
         let restarted = session.pointer_continuation().unwrap();
         assert_eq!(restarted.deadline(), Duration::from_millis(130));
         assert_ne!(restarted.token(), before.token());

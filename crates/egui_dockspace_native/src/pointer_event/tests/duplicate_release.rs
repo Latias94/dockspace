@@ -36,7 +36,7 @@ fn record(
 
 fn expected(event: NativePointerEvent) -> NativePointerTranslation {
     NativePointerTranslation::Input(NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         event,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -82,9 +82,9 @@ fn session(roster: NativePointerRoster) -> (DockspaceSession, NativeSurfaceBindi
 #[test]
 fn completed_mouse_buttons_ignore_every_late_release_and_accept_a_fresh_press() {
     for (button, native_button) in [
-        (MouseButton::Left, NativePointerButton::Primary),
-        (MouseButton::Right, NativePointerButton::Secondary),
-        (MouseButton::Other(7), NativePointerButton::Other(7)),
+        (MouseButton::Left, PointerButton::Primary),
+        (MouseButton::Right, PointerButton::Secondary),
+        (MouseButton::Other(7), PointerButton::Other(7)),
     ] {
         let mut translator = NativePointerTranslator::default();
         for cycle in 0..2 {
@@ -118,8 +118,8 @@ fn completed_mouse_buttons_ignore_every_late_release_and_accept_a_fresh_press() 
 fn the_first_release_of_a_button_held_at_host_enrollment_still_reaches_core() {
     let (mut session, binding) =
         session(NativePointerRoster::Exact(vec![NativePointerState::new(
-            NativePointerId::new(1),
-            [NativePointerButton::Primary],
+            PointerId::new(1),
+            [PointerButton::Primary],
             NativePointerOwner::None,
         )]));
     let mut translator = NativePointerTranslator::default();
@@ -227,7 +227,7 @@ fn overload_reset_late_release_settles_unknown_core_authority_once_then_accepts_
     commit(&mut session);
     assert!(
         translator
-            .mouse_press_for_pointer(NativePointerId::new(1))
+            .mouse_press_for_pointer(PointerId::new(1))
             .is_some()
     );
 
@@ -244,7 +244,7 @@ fn overload_reset_late_release_settles_unknown_core_authority_once_then_accepts_
     translator.finish_overload_cancellation();
     assert!(
         translator
-            .mouse_press_for_pointer(NativePointerId::new(1))
+            .mouse_press_for_pointer(PointerId::new(1))
             .is_none()
     );
 

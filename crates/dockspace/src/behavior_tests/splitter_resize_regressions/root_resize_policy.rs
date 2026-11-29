@@ -254,7 +254,7 @@ fn discarded_root_policy_change_preserves_resize_until_a_committed_change_cancel
     {
         let mut frame = host.begin(&engine);
         frame
-            .submit_surface_pointer_journal(&pointer.provider, empty_pointer_journal(&pointer))
+            .submit_host_pointer_journal(&pointer.provider, empty_pointer_journal(&pointer))
             .unwrap();
         frame
             .submit_pointer_receiver_receipts(
@@ -337,7 +337,7 @@ fn discarded_root_policy_change_preserves_resize_until_a_committed_change_cancel
     assert_eq!(engine.version(), expected);
     let mut receipt = pointer.provider.drain().unwrap();
     let retired = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .unwrap();
     assert!(!retired.interaction_changed());
     publish(

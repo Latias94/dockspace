@@ -17,22 +17,21 @@ use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery as Delivery,
     DockspaceManipulationStatus as Status, DockspacePaneFocusRequest, DockspaceReceiverDescriptor,
     DockspaceReceiverRole, DockspaceSession, DockspaceTouchEvent, HostFrameReport,
-    HostInputOutcome, HostPointerInput, HostPointerRoute, HostWindowToken,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
-    NativeHostCapabilities, NativeHostCapability, NativeLocalCoordinates, NativeLocalGeometry,
-    NativeLocalPointerFact, NativeLocalPointerLocation, NativeLocalPointerSample,
-    NativeLocalToDesktopHandoff, NativePointerButton as Button, NativePointerCancelReason,
+    HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeDesktopPointerLocation,
+    NativeDesktopPosition, NativeDragSourceInput, NativeHostCapabilities, NativeHostCapability,
+    NativeLocalCoordinates, NativeLocalGeometry, NativeLocalPointerFact,
+    NativeLocalPointerLocation, NativeLocalPointerSample, NativeLocalToDesktopHandoff,
     NativePointerCaptureRequest, NativePointerContinuation, NativePointerEvent as Event,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeScrollDelta, NativeScrollDeviceId, NativeScrollEvent, NativeScrollModifiers,
-    NativeScrollMomentum, NativeScrollPhase, NativeSurfaceBinding, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerDeviceKind as Device, PointerEventMetadata,
+    NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
+    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    PaintedSurfaceOutput, PointerButton as Button, PointerButton, PointerCancelReason,
+    PointerDeviceKind as Device, PointerEventMetadata, PointerId, ScrollDelta, ScrollDeviceId,
+    ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, SurfaceWork,
+    SurfaceWorkDeferred, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -41,7 +40,7 @@ const ROOT: RootId = RootId::new(1);
 const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
-const POINTER: NativePointerId = NativePointerId::new(17);
+const POINTER: PointerId = PointerId::new(17);
 const PRESS: Event = Event::ButtonPressed(Button::Primary);
 const RELEASE: Event = Event::ButtonReleased(Button::Primary);
 const END: Event = Event::ContactEnded(Button::Primary);
@@ -743,21 +742,21 @@ fn a_surface_owned_wake_is_never_projected_as_native_stationary_work() {
     frame
         .submit_host_pointer_batch([
             HostPointerInput::new(
-                SurfacePointerId::new(17),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(17),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 press,
                 press,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&source),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&source),
             )
             .with_metadata(at(Device::Mouse, 0)),
             HostPointerInput::new(
-                SurfacePointerId::new(17),
-                SurfacePointerEvent::Moved,
+                PointerId::new(17),
+                HostPointerEvent::Moved,
                 moved,
                 moved,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             )
             .with_metadata(at(Device::Mouse, 10)),
         ])
@@ -832,7 +831,7 @@ fn native_touch_long_press_arms_then_contact_end_delivers_before_its_reorder_out
         assert!(matches!(
             armed.inputs(),
             [HostInputOutcome::Touch(DockspaceTouchEvent::Armed { pointer, surface })]
-                if *pointer == SurfacePointerId::new(17) && *surface == SURFACE
+                if *pointer == PointerId::new(17) && *surface == SURFACE
         ));
         assert_eq!(session.native_input_recorded_count(), recorded);
         assert_eq!(session.version(), version);
@@ -917,7 +916,7 @@ fn native_touch_taps_inside_slop_and_yields_beyond_it_before_the_real_contact_en
                 assert!(matches!(
                     motion.inputs(),
                     [HostInputOutcome::Touch(DockspaceTouchEvent::YieldedToContent { pointer, surface })]
-                        if *pointer == SurfacePointerId::new(17) && *surface == SURFACE
+                        if *pointer == PointerId::new(17) && *surface == SURFACE
                 ));
                 assert!(!session.has_active_gesture());
                 assert!(session.native_pointer_continuation().is_none());
@@ -1288,13 +1287,13 @@ fn same_native_pointer_scroll_revokes_touch_deadline_and_observes_capture_loss()
                 .unwrap();
             reduce(&mut session, &scene);
             let request = session.native_pointer_continuation().unwrap();
-            let scroll = Event::Scrolled(NativeScrollEvent::new(
-                NativeScrollDeviceId::new(1),
-                NativeScrollPhase::Discrete {
-                    delta: NativeScrollDelta::Lines { x: 0.0, y: 1.0 },
+            let scroll = Event::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
                 },
-                NativeScrollMomentum::Unknown,
-                NativeScrollModifiers::Unknown,
+                ScrollMomentum::Unknown,
+                ScrollModifiers::Unknown,
             ));
             session
                 .record_native_pointer(observed_input(
@@ -1501,7 +1500,7 @@ fn native_continuation_cannot_borrow_another_pointer_or_reused_stream() {
             let pointer = if reused_stream {
                 POINTER
             } else {
-                NativePointerId::new(18)
+                PointerId::new(18)
             };
             let invalid = match request.local_coordinates() {
                 Some(coordinates) => NativePointerInput::new_local(
@@ -1981,7 +1980,7 @@ fn native_pointer_capture_request_rejects_foreign_sources_and_ends_on_cancel_or_
                     &session,
                     Lane::Desktop,
                     binding,
-                    Event::StreamCancelled(NativePointerCancelReason::ExplicitPlatformCancellation),
+                    Event::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                     target,
                     at(Device::Mouse, 20),
                 ))

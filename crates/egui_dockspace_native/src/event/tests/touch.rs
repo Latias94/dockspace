@@ -28,12 +28,12 @@ fn exact_touch_pair_uses_one_local_lane_even_with_finite_desktop_facts() {
     for (terminal, terminal_event) in [
         (
             TouchPhase::Ended,
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         ),
         (
             TouchPhase::Cancelled,
             NativePointerEvent::StreamCancelled(
-                dockspace::runtime::NativePointerCancelReason::ExplicitPlatformCancellation,
+                dockspace::runtime::PointerCancelReason::ExplicitPlatformCancellation,
             ),
         ),
     ] {
@@ -42,7 +42,7 @@ fn exact_touch_pair_uses_one_local_lane_even_with_finite_desktop_facts() {
             (
                 1,
                 TouchPhase::Started,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
             ),
             (2, TouchPhase::Moved, NativePointerEvent::Moved),
             (3, terminal, terminal_event),
@@ -77,7 +77,7 @@ fn exact_touch_pair_uses_one_local_lane_even_with_finite_desktop_facts() {
                     "touch cannot consult a desktop work area"
                 )),
                 NativePointerTranslation::Input(NativePointerInput::new_local(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     NativeLocalPointerLocation::Exact(sample),
                     delivery,
@@ -179,8 +179,8 @@ fn touch_local_pair_rejects_mismatched_or_non_finite_points_without_desktop_fall
             NativePointerTranslator::default()
                 .translate(&record, |_| panic!("invalid touch stays local")),
             NativePointerTranslation::Input(NativePointerInput::new_local(
-                NativePointerId::new(1),
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                PointerId::new(1),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 NativeLocalPointerLocation::Unknown,
                 NativePointerOwner::Native(binding.window()),
                 NativePointerOwner::Native(binding.window()),
@@ -277,8 +277,8 @@ fn touch_without_event_geometry_preserves_the_unknown_desktop_lane() {
         NativePointerTranslator::default()
             .translate(&record, |_| panic!("legacy touch has no desktop point")),
         NativePointerTranslation::Input(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
                 NativePointerHover::Unknown,
@@ -358,8 +358,8 @@ fn cloned_touch_retains_source_contact_time_and_pair_across_route_refresh() {
     let captured_at = std::time::Duration::from_millis(37);
     let expected = NativePointerTranslation::Input(
         NativePointerInput::new_local(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeLocalPointerLocation::Exact(original),
             NativePointerOwner::Native(binding.window()),
             NativePointerOwner::Native(binding.window()),
@@ -412,7 +412,7 @@ fn old_touch_pair_after_rebase_stays_unknown_and_contact_end_still_terminates() 
         (
             3,
             TouchPhase::Ended,
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         ),
     ] {
         let record = captured(
@@ -432,7 +432,7 @@ fn old_touch_pair_after_rebase_stays_unknown_and_contact_end_still_terminates() 
                 "old touch pair cannot fall back to desktop"
             )),
             NativePointerTranslation::Input(NativePointerInput::new_local(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 event,
                 NativeLocalPointerLocation::Unknown,
                 NativePointerOwner::Native(binding.window()),
@@ -479,8 +479,8 @@ fn old_touch_pair_after_rebase_stays_unknown_and_contact_end_still_terminates() 
     assert_eq!(
         translator.translate(&restart, |_| None),
         NativePointerTranslation::Input(NativePointerInput::new_local(
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             location,
             NativePointerOwner::Native(binding.window()),
             NativePointerOwner::Native(binding.window()),

@@ -6,7 +6,7 @@ mod duplicate_release;
 use super::mouse::{MouseTransition, mouse_press_transition};
 use super::scroll::NativeScrollState;
 use super::*;
-use dockspace::runtime::NativeScrollSequenceId;
+use dockspace::runtime::ScrollSequenceId;
 use winit::event::DeviceId;
 
 #[test]
@@ -38,7 +38,7 @@ fn mouse_press_transition_ignores_only_the_same_explicit_press_identity() {
 
 fn assert_read_only_mouse_device_lookup(
     translator: &NativePointerTranslator,
-    pointer: NativePointerId,
+    pointer: PointerId,
     expected: Option<DeviceId>,
 ) {
     let storage_and_watermarks = || {
@@ -60,7 +60,7 @@ fn assert_read_only_mouse_device_lookup(
 #[test]
 fn mouse_device_lookup_is_read_only_and_requires_active_primary() {
     let mut translator = NativePointerTranslator::default();
-    assert_read_only_mouse_device_lookup(&translator, NativePointerId::new(1), None);
+    assert_read_only_mouse_device_lookup(&translator, PointerId::new(1), None);
 
     let device = DeviceId::dummy();
     let key = NativeInputDeviceKey::Mouse(NativePhysicalDeviceKey::Winit(device));
@@ -69,7 +69,7 @@ fn mouse_device_lookup_is_read_only_and_requires_active_primary() {
     let routes = NativePointerRoutes::from_binding(None);
     assert_eq!(
         translator.device_mut(key).unwrap().mouse.observe(
-            NativePointerEvent::ButtonPressed(NativePointerButton::Secondary),
+            NativePointerEvent::ButtonPressed(PointerButton::Secondary),
             routes,
         ),
         MouseTransition::Forward
@@ -77,16 +77,16 @@ fn mouse_device_lookup_is_read_only_and_requires_active_primary() {
     assert_read_only_mouse_device_lookup(&translator, pointer, None);
     assert_eq!(
         translator.device_mut(key).unwrap().mouse.observe(
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             routes,
         ),
         MouseTransition::Forward
     );
     assert_read_only_mouse_device_lookup(&translator, pointer, Some(device));
-    assert_read_only_mouse_device_lookup(&translator, NativePointerId::new(u64::MAX), None);
+    assert_read_only_mouse_device_lookup(&translator, PointerId::new(u64::MAX), None);
     assert_eq!(
         translator.device_mut(key).unwrap().mouse.observe(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             routes,
         ),
         MouseTransition::Forward
@@ -96,12 +96,12 @@ fn mouse_device_lookup_is_read_only_and_requires_active_primary() {
             .device_mut(key)
             .unwrap()
             .mouse
-            .is_pressed(NativePointerButton::Secondary)
+            .is_pressed(PointerButton::Secondary)
     );
     assert_read_only_mouse_device_lookup(&translator, pointer, None);
     assert_eq!(
         translator.device_mut(key).unwrap().mouse.observe(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Secondary),
+            NativePointerEvent::ButtonReleased(PointerButton::Secondary),
             routes,
         ),
         MouseTransition::Forward
@@ -120,14 +120,14 @@ fn keyboard_cancellation_suppresses_only_the_exact_pointer_release_and_preserves
     let pointers = keys.map(|key| {
         let device = translator.device_mut(key).unwrap();
         device.mouse.observe(
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             routes,
         );
         device.pointer
     });
     let scroll_key = NativeInputDeviceKey::Scroll(NativePhysicalDeviceKey::Test(3));
     translator.device_mut(scroll_key).unwrap().scroll = NativeScrollState::Live {
-        sequence: NativeScrollSequenceId::new(7),
+        sequence: ScrollSequenceId::new(7),
         delivery: None,
     };
     let before = translator.owned_data_capacity_bytes();
@@ -137,7 +137,7 @@ fn keyboard_cancellation_suppresses_only_the_exact_pointer_release_and_preserves
     assert_eq!(translator.next_device_identity, next_identity);
     assert_eq!(
         translator.device_mut(keys[0]).unwrap().mouse.observe(
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             routes,
         ),
         MouseTransition::Ignore,
@@ -147,16 +147,16 @@ fn keyboard_cancellation_suppresses_only_the_exact_pointer_release_and_preserves
             .device_mut(keys[1])
             .unwrap()
             .mouse
-            .is_pressed(NativePointerButton::Primary)
+            .is_pressed(PointerButton::Primary)
     );
     assert!(matches!(translator.device_mut(scroll_key).unwrap().scroll,
-        NativeScrollState::Live { sequence, delivery: None } if sequence == NativeScrollSequenceId::new(7)));
+        NativeScrollState::Live { sequence, delivery: None } if sequence == ScrollSequenceId::new(7)));
     assert_eq!(
-        translator.device_mut(keys[0]).unwrap().mouse.press(
-            NativePointerButton::Primary,
-            routes,
-            None
-        ),
+        translator
+            .device_mut(keys[0])
+            .unwrap()
+            .mouse
+            .press(PointerButton::Primary, routes, None),
         MouseTransition::Forward,
         "the exact pointer can start another stream after cancellation",
     );
@@ -179,7 +179,7 @@ fn mouse_device_lookup_does_not_borrow_touch_scroll_or_test_devices() {
         let state = translator.device_mut(key).expect("device enrolls");
         // An active button cannot grant a different device lane mouse access.
         state.mouse.press(
-            NativePointerButton::Primary,
+            PointerButton::Primary,
             NativePointerRoutes::from_binding(None),
             None,
         );
@@ -193,7 +193,7 @@ fn mouse_device_lookup_does_not_borrow_touch_scroll_or_test_devices() {
         .device_mut(NativeInputDeviceKey::Mouse(physical))
         .expect("mouse enrolls separately");
     mouse.mouse.press(
-        NativePointerButton::Primary,
+        PointerButton::Primary,
         NativePointerRoutes::from_binding(None),
         None,
     );
@@ -251,7 +251,7 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
     let key = NativeInputDeviceKey::Mouse(NativePhysicalDeviceKey::Winit(device));
     let mouse = translator.device_mut(key).expect("mouse enrolls");
     mouse.mouse.press(
-        NativePointerButton::Primary,
+        PointerButton::Primary,
         NativePointerRoutes::from_binding(Some(binding.window())),
         None,
     );
@@ -262,7 +262,7 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
     assert!(matches!(
         translator.devices.get(&key),
         Some(NativePointerDeviceEntry::Live(state))
-            if !state.mouse.is_pressed(NativePointerButton::Primary)
+            if !state.mouse.is_pressed(PointerButton::Primary)
     ));
     assert_read_only_mouse_device_lookup(&translator, retired_pointer, None);
 
@@ -275,7 +275,7 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
 
     let mouse = translator.device_mut(key).expect("fresh mouse enrolls");
     mouse.mouse.press(
-        NativePointerButton::Primary,
+        PointerButton::Primary,
         NativePointerRoutes::from_binding(None),
         None,
     );
@@ -291,7 +291,7 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
         .device_mut(key)
         .expect("post-overload mouse enrolls");
     mouse.mouse.press(
-        NativePointerButton::Primary,
+        PointerButton::Primary,
         NativePointerRoutes::from_binding(None),
         None,
     );
@@ -393,7 +393,7 @@ fn owned_capacity_keeps_device_slots_charged_when_they_become_tombstones() {
             .expect("mouse remains enrolled")
             .mouse
             .observe(
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 routes,
             ),
         MouseTransition::Forward
@@ -406,7 +406,7 @@ fn owned_capacity_keeps_device_slots_charged_when_they_become_tombstones() {
             .expect("mouse remains enrolled")
             .mouse
             .observe(
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 routes,
             ),
         MouseTransition::Forward
@@ -429,7 +429,7 @@ fn owned_capacity_keeps_device_slots_charged_when_they_become_tombstones() {
         .device_mut(scroll)
         .expect("scroll device enrolls")
         .scroll = NativeScrollState::Live {
-        sequence: NativeScrollSequenceId::new(1),
+        sequence: ScrollSequenceId::new(1),
         delivery: None,
     };
     translator.finish_overload_cancellation();
@@ -464,7 +464,7 @@ fn idle_cursor_coalescing_stops_for_buttons_and_scroll() {
             .expect("test device enrolls")
             .mouse
             .observe(
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 routes,
             ),
         MouseTransition::Forward
@@ -477,7 +477,7 @@ fn idle_cursor_coalescing_stops_for_buttons_and_scroll() {
             .expect("test device remains enrolled")
             .mouse
             .observe(
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 routes,
             ),
         MouseTransition::Forward
@@ -488,7 +488,7 @@ fn idle_cursor_coalescing_stops_for_buttons_and_scroll() {
         .device_mut(device)
         .expect("test device remains enrolled")
         .scroll = NativeScrollState::Live {
-        sequence: NativeScrollSequenceId::new(1),
+        sequence: ScrollSequenceId::new(1),
         delivery: None,
     };
     assert!(!translator.can_coalesce_idle_cursor_moves());

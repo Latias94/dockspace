@@ -2,15 +2,15 @@ use super::support;
 use crate::ids::TabKey;
 
 use dockspace::engine::{CoreHostFrame, CoreHostFrameError, DockEngine, EngineError, EngineInput};
-use dockspace::geometry::{LogicalPoint, LogicalRect};
+use dockspace::geometry::LogicalRect;
 use dockspace::graph::command::WorkspaceCommand;
 use dockspace::graph::{Node, RootRecord, SurfacePresentation, Workspace};
 use dockspace::ids::{ItemId, NodeId, RootId, SourceSequence, StableInputSourceId, SurfaceId};
-use dockspace::input::intent::{Authority, PointerId};
+use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerId};
 use dockspace::input::journal::{
+    HostLocalPointerProvider, HostLocalPointerProviderError, PointerCancelReason,
     PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, PointerStreamCancelReason, SurfaceLocalPointerEndpoint,
-    SurfaceLocalPointerProvider, SurfaceLocalPointerProviderError, SurfaceLocalPointerScope,
+    PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverObservation, PointerReceiverReceiptBatch, PointerReceiverReceiptValidationError,
@@ -44,13 +44,10 @@ fn create_provider(
     engine: &mut DockEngine,
     host: &TestPresentationHost,
     committed_through: u64,
-) -> SurfaceLocalPointerProvider {
+) -> HostLocalPointerProvider {
     engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
+        .create_host_local_pointer_provider(
+            host.lease(),
             PointerEdgeSequence::new(committed_through),
         )
         .expect("property provider is admitted")
@@ -69,14 +66,10 @@ fn terminal_journal(previous: u64, pointers: &[u8]) -> PointerEdgeJournal {
             PointerEdge::new(
                 PointerEdgeSequence::new(sequence),
                 PointerId::new(u64::from(pointer)),
-                PointerEdgeKind::StreamCancelled(
-                    PointerStreamCancelReason::ExplicitPlatformCancellation,
-                ),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(
-                        LogicalPoint::new(f64::from(pointer), 8.0)
-                            .expect("property point is finite"),
-                    ),
+                PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
+                PointerEdgeLocation::HostLocal {
+                    manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+                    hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
                 },
                 Authority::Known(PointerCaptureOwner::None),
             )
@@ -95,7 +88,7 @@ fn terminal_journal(previous: u64, pointers: &[u8]) -> PointerEdgeJournal {
 
 fn submit_terminal_segment(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     pointers: &[u8],
     invalid_receipt: bool,
@@ -106,7 +99,7 @@ fn submit_terminal_segment(
         let through = edge.sequence();
         let segment = PointerEdgeJournal::new(previous, through, vec![edge])
             .expect("single property edge segment is contiguous");
-        frame.submit_surface_pointer_journal(provider, segment)?;
+        frame.submit_host_pointer_journal(provider, segment)?;
         let candidate = frame
             .pointer_receiver_candidates()
             .expect("property segment freezes candidates")
@@ -315,11 +308,11 @@ proptest! {
             vec![replay_edge],
         )
         .expect("replay edge segment is contiguous");
-        let replay_result = replay.submit_surface_pointer_journal(&provider, replay_journal);
+        let replay_result = replay.submit_host_pointer_journal(&provider, replay_journal);
         prop_assert!(matches!(
             replay_result,
-            Err(CoreHostFrameError::SurfaceLocalPointerProducerRejected {
-                source: SurfaceLocalPointerProviderError::CommittedWatermarkMismatch {
+            Err(CoreHostFrameError::HostLocalPointerProducerRejected {
+                source: HostLocalPointerProviderError::CommittedWatermarkMismatch {
                     lease,
                     committed_through: actual,
                     submitted_previous,
@@ -386,7 +379,7 @@ proptest! {
                 PointerEdgeSequence::new(committed_through),
             );
             let retirement = engine
-                .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+                .retire_quiesced_host_local_pointer_provider(&mut receipt)
                 .expect("live property provider retires and compacts");
             prop_assert!(retirement.repaint_required());
             prop_assert!(receipt.is_consumed());

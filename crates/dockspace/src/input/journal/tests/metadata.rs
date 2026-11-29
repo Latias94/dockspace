@@ -35,7 +35,7 @@ fn batch(previous: u64, edges: Vec<PointerEdge>) -> PointerEdgeJournal {
 #[test]
 fn metadata_time_is_provider_ordered_and_bad_suffix_preserves_every_ledger_frontier() {
     let mut ledger = PointerJournalLedger::new(domain(1));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     commit_candidate(
         &mut ledger,
@@ -82,7 +82,7 @@ fn metadata_time_is_provider_ordered_and_bad_suffix_preserves_every_ledger_front
 #[test]
 fn metadata_unknown_does_not_reset_clock_or_reclassify_a_live_stream() {
     let mut ledger = PointerJournalLedger::new(domain(2));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     let initial = commit_candidate(
         &mut ledger,
@@ -187,7 +187,7 @@ fn metadata_unknown_does_not_reset_clock_or_reclassify_a_live_stream() {
 #[test]
 fn metadata_overload_keeps_provider_clock_and_only_new_provider_can_reset_it() {
     let mut ledger = PointerJournalLedger::new(domain(3));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     commit_candidate(
         &mut ledger,
@@ -240,7 +240,7 @@ fn metadata_overload_keeps_provider_clock_and_only_new_provider_can_reset_it() {
     )
     .unwrap();
     ledger.retire_provider(lease).unwrap();
-    let successor = surface_local_provider(&mut ledger, 0);
+    let successor = host_local_provider(&mut ledger, 0);
     assert_ne!(successor.lease(), lease);
     commit_candidate(
         &mut ledger,
@@ -262,7 +262,7 @@ fn metadata_overload_keeps_provider_clock_and_only_new_provider_can_reset_it() {
 #[test]
 fn metadata_device_observation_without_time_does_not_invent_a_timestamp() {
     let mut ledger = PointerJournalLedger::new(domain(4));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     let metadata = PointerEventMetadata::untimed(PointerDeviceKind::Touch);
     let input = edge_for_pointer(

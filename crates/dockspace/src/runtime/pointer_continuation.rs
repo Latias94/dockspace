@@ -7,8 +7,7 @@ use crate::ids::SurfaceId;
 use crate::interaction::PointerContinuationRequest;
 
 use super::{
-    DockspaceHostFrame, DockspaceSession, PointerContinuationToken, SurfacePointerEvent,
-    SurfacePointerId,
+    DockspaceHostFrame, DockspaceSession, HostPointerEvent, PointerContinuationToken, PointerId,
 };
 
 /// One finite stationary action which the host may recheck at its deadline.
@@ -24,8 +23,8 @@ pub struct DockspacePointerContinuation {
 impl DockspacePointerContinuation {
     /// Returns the provider-local pointer whose existing stream owns this wake.
     #[must_use]
-    pub const fn pointer(self) -> SurfacePointerId {
-        SurfacePointerId::new(self.request.token.owner.pointer().get())
+    pub const fn pointer(self) -> PointerId {
+        self.request.token.owner.pointer()
     }
 
     /// Returns the earliest observation time which can execute this action.
@@ -54,8 +53,8 @@ impl DockspacePointerContinuation {
 
     /// Returns the explicit non-motion event for the normal pointer journal.
     #[must_use]
-    pub const fn event(self) -> SurfacePointerEvent {
-        SurfacePointerEvent::Continuation(self.request.token)
+    pub const fn event(self) -> HostPointerEvent {
+        HostPointerEvent::Continuation(self.request.token)
     }
 }
 

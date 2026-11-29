@@ -76,86 +76,28 @@ pub enum EngineError {
         #[source]
         source: PointerJournalLedgerError,
     },
-    /// A surface-local provider attempted to bypass its affine producer lifecycle.
-    #[error("surface-local pointer providers require the affine producer API")]
-    SurfaceLocalPointerProducerRequired,
+    /// A host-local provider attempted to bypass its affine producer lifecycle.
+    #[error("host-local pointer providers require the affine producer API")]
+    #[cfg(test)]
+    HostLocalPointerProducerRequired,
     /// A prepared host frame lost the exact producer attempt before publication.
-    #[error("prepared host frame lost its surface-local pointer producer attempt: {source}")]
-    SurfaceLocalPointerCommit {
+    #[error("prepared host frame lost its host-local pointer producer attempt: {source}")]
+    HostLocalPointerCommit {
         /// Exact producer-side validation failure.
         #[source]
-        source: SurfaceLocalPointerProviderError,
+        source: HostLocalPointerProviderError,
     },
     /// Every producer-side capability disappeared before the active lane retired.
-    #[error(
-        "surface-local pointer provider {provider:?} was abandoned; reclaim it before continuing"
-    )]
-    SurfaceLocalPointerProviderAbandoned {
+    #[error("host-local pointer provider {provider:?} was abandoned; reclaim it before continuing")]
+    HostLocalPointerProviderAbandoned {
         /// Exact active lease whose provider, frame guard, and drain receipt vanished.
         provider: PointerInputLease,
     },
-    /// A surface-local pointer provider named a host which does not own the surface output.
+    /// A host-local retirement attempted to delegate work that its local adapter cannot own.
     #[error(
-        "surface-local pointer host {host:?} cannot authorize surface {surface:?}; active presentation owner is {owner:?}"
+        "host-local pointer retirement produced {platform_effect_count} platform effects or a focus change ({focus_changed})"
     )]
-    PointerProviderSurfaceHostMismatch {
-        /// Host frozen into the pointer provider scope.
-        host: PresentationHostLease,
-        /// Logical surface whose presentation authority is owned elsewhere.
-        surface: SurfaceId,
-        /// Host which owns the current active presentation stream.
-        owner: PresentationHostLease,
-    },
-    /// A surface-local provider was requested before any presentation stream
-    /// owned the exact surface endpoint.
-    #[error(
-        "surface-local pointer host {host:?} cannot authorize surface {surface:?} before an active presentation stream exists"
-    )]
-    PointerProviderSurfaceAuthorityUnavailable {
-        /// Host requesting a local input lane.
-        host: PresentationHostLease,
-        /// Surface whose first concrete output has not established authority.
-        surface: SurfaceId,
-    },
-    /// A surface-local provider named a different endpoint incarnation from the
-    /// active presentation stream.
-    #[error(
-        "surface-local pointer endpoint {submitted:?} for host {host:?} and surface {surface:?} does not match active presentation endpoint {active:?}"
-    )]
-    PointerProviderSurfaceEndpointMismatch {
-        /// Host requesting a local input lane.
-        host: PresentationHostLease,
-        /// Surface shared by both endpoint descriptions.
-        surface: SurfaceId,
-        /// Endpoint supplied by the pointer producer.
-        submitted: SurfaceLocalPointerEndpoint,
-        /// Endpoint owned by the active presentation stream.
-        active: HostPresentationEndpoint,
-    },
-    /// The presentation stream currently owning a surface endpoint has not
-    /// crossed the final-presentation boundary for the retained hit graph.
-    #[error(
-        "surface-local pointer host {host:?} cannot authorize surface {surface:?}: active presentation {active_stream:?}/{active_endpoint:?} differs from presented interaction authority {presented_stream:?}/{presented_endpoint:?}"
-    )]
-    PointerProviderSurfacePresentationMismatch {
-        /// Host requesting a local input lane.
-        host: PresentationHostLease,
-        /// Surface whose active and finally presented streams disagree.
-        surface: SurfaceId,
-        /// Stream currently selected by the presentation ledger.
-        active_stream: HostPresentationStreamId,
-        /// Endpoint currently selected by the presentation ledger.
-        active_endpoint: HostPresentationEndpoint,
-        /// Stream which owns the retained interaction projection.
-        presented_stream: HostPresentationStreamId,
-        /// Endpoint which owns the retained interaction projection.
-        presented_endpoint: HostPresentationEndpoint,
-    },
-    /// A surface-local retirement attempted to delegate work that its local adapter cannot own.
-    #[error(
-        "surface-local pointer retirement produced {platform_effect_count} platform effects or a focus change ({focus_changed})"
-    )]
-    SurfaceLocalPointerRetirementExternalObligation {
+    HostLocalPointerRetirementExternalObligation {
         /// Number of platform effects that would require an external dispatcher.
         platform_effect_count: usize,
         /// Whether retirement would publish an adapter-visible focus delta.
@@ -226,11 +168,8 @@ pub enum EngineError {
         #[source]
         source: PointerReceiverGeometryError,
     },
-    /// A surface-local provider named an endpoint which the current core state
-    /// cannot admit.
-    #[error("pointer provider scope is unavailable: {detail}")]
-    PointerProviderScope { detail: String },
-    /// A frame froze a surface-local provider whose owning presentation host
+    /// A host-local provider named an endpoint which the current core state
+    /// A frame froze a host-local provider whose owning presentation host
     /// was not enrolled to report presentation facts in that frame.
     #[error(
         "pointer provider {provider:?} requires presentation host {host:?} outside the frozen frame scope"

@@ -8,9 +8,9 @@ use egui_dockspace::DockInputConfig;
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalToDesktopHandoff,
-    NativePointerButton, NativePointerCancelReason, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativeScrollDelta,
-    NativeWindowBinding, NativeWorkAreaBinding, PointerDeviceKind, PointerEventMetadata,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativeWindowBinding, NativeWorkAreaBinding, PointerButton, PointerCancelReason,
+    PointerDeviceKind, PointerEventMetadata, PointerId, ScrollDelta,
 };
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;
@@ -190,7 +190,7 @@ impl NativePointerTranslator {
             !matches!(
                 self.devices.get(&device),
                 Some(NativePointerDeviceEntry::Live(device))
-                    if device.mouse.is_pressed(NativePointerButton::Primary)
+                    if device.mouse.is_pressed(PointerButton::Primary)
             )
         }
     }
@@ -267,7 +267,7 @@ impl NativePointerTranslator {
                 )
             }
             WindowEvent::PanGesture { delta, phase, .. } => {
-                let delta = NativeScrollDelta::PhysicalPixels {
+                let delta = ScrollDelta::PhysicalPixels {
                     x: f64::from(delta.x),
                     y: f64::from(delta.y),
                 };
@@ -325,11 +325,11 @@ impl NativePointerTranslator {
             routes
         };
         let event = match touch.phase {
-            TouchPhase::Started => NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            TouchPhase::Started => NativePointerEvent::ButtonPressed(PointerButton::Primary),
             TouchPhase::Moved => NativePointerEvent::Moved,
-            TouchPhase::Ended => NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            TouchPhase::Ended => NativePointerEvent::ContactEnded(PointerButton::Primary),
             TouchPhase::Cancelled => NativePointerEvent::StreamCancelled(
-                NativePointerCancelReason::ExplicitPlatformCancellation,
+                PointerCancelReason::ExplicitPlatformCancellation,
             ),
         };
         let translation = self.input(device, event, record, routes, resolve_work_area);
@@ -370,7 +370,7 @@ impl NativePointerTranslator {
                 cancelled: native_input(
                     device.pointer,
                     NativePointerEvent::StreamCancelled(
-                        NativePointerCancelReason::ExplicitPlatformCancellation,
+                        PointerCancelReason::ExplicitPlatformCancellation,
                     ),
                     record,
                     routes,
@@ -385,7 +385,7 @@ impl NativePointerTranslator {
 }
 
 fn native_input(
-    pointer: NativePointerId,
+    pointer: PointerId,
     event: NativePointerEvent,
     record: &NativeWindowEventRecord,
     routes: NativePointerRoutes,
@@ -484,14 +484,14 @@ fn native_hover(route: NativePointerRouteSnapshot) -> NativePointerHover {
     }
 }
 
-fn native_button(button: MouseButton) -> NativePointerButton {
+fn native_button(button: MouseButton) -> PointerButton {
     match button {
-        MouseButton::Left => NativePointerButton::Primary,
-        MouseButton::Right => NativePointerButton::Secondary,
-        MouseButton::Middle => NativePointerButton::Middle,
-        MouseButton::Back => NativePointerButton::Other(u16::MAX - 1),
-        MouseButton::Forward => NativePointerButton::Other(u16::MAX),
-        MouseButton::Other(button) => NativePointerButton::Other(button),
+        MouseButton::Left => PointerButton::Primary,
+        MouseButton::Right => PointerButton::Secondary,
+        MouseButton::Middle => PointerButton::Middle,
+        MouseButton::Back => PointerButton::Other(u16::MAX - 1),
+        MouseButton::Forward => PointerButton::Other(u16::MAX),
+        MouseButton::Other(button) => PointerButton::Other(button),
     }
 }
 

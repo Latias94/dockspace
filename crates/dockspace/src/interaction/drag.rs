@@ -30,7 +30,6 @@ pub(crate) struct ArmedDrag {
 /// source scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum JournalDragThresholdOrigin {
-    SurfaceLocal(LogicalPoint),
     HostLocal {
         surface: SurfaceId,
         position: LogicalPoint,

@@ -67,7 +67,6 @@ Connect `MouseInput`, `RepaintScheduler`, and `SurfaceCoordinates` inside an exi
 ```rust,no_run
 use std::time::Instant;
 
-use dockspace::runtime::SurfacePointerPosition;
 use dockspace_winit::{MouseInput, RepaintScheduler, SurfaceCoordinates, backend};
 use backend::{
     application::ApplicationHandler,
@@ -102,7 +101,7 @@ impl ApplicationHandler for Host {
         }
         if let Some(sample) = self.mouse.on_window_event(&event) {
             let position = self.presented_coordinates.map_or(
-                SurfacePointerPosition::Unknown,
+                None,
                 |coordinates| sample.logical_position(coordinates).unwrap(),
             );
             // Route sample.event and position with your exact presented receiver/capture facts.
@@ -157,7 +156,7 @@ See the [engine host guide](https://github.com/Latias94/dockspace/blob/main/crat
 
 - **Authority stays in the host** — Pointer identities, receiver delivery/capture facts, exact output presentation reports (`Presented` / `Dropped`), touch, scroll, keyboard shortcuts, accessibility, and resource retirement remain host responsibilities. `MouseInput` samples supply no OS timestamp or delivery proof; submit each physical input once.
 - **Coordinate gaps & invalidations** — Route input using the coordinate mapping of the exact presented output. During a resize or scale gap, keep positions unknown while still forwarding releases and cancellations, and submit every position-invalidation sample through the ordinary input lane (withdraws stale hover without asserting pointer-outside-desktop). Call `mouse.invalidate_position()` whenever your own coordinate mapping changes and submit the returned sample.
-- **Modifier-only updates** — `ModifiersChanged` updates the modifier snapshot for later mouse samples and returns `None`. When modifiers control docking activation, evaluate your policy in the host's ordered stream, submit `SurfacePointerEvent::DockingEnabledChanged` for any active pointer gesture, and request a redraw.
+- **Modifier-only updates** — `ModifiersChanged` updates the modifier snapshot for later mouse samples and returns `None`. When modifiers control docking activation, evaluate your policy in the host's ordered stream, submit `HostPointerEvent::DockingEnabledChanged` for any active pointer gesture, and request a redraw.
 - **Repaint deadlines** — Forward repaint requests to `repaint.request(deadline)` on the event-loop thread; starting a frame clears satisfied deadlines while preserving future ones.
 - **Stock `winit` limits** — Stock `winit` supplies neither usable monitor work areas nor authoritative global cross-window hover/capture facts; physical cross-window dragging requires additional platform integration.
 

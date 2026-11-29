@@ -1,14 +1,14 @@
 //! Resize-invalidating measurements retain the exact gesture and sample they checked.
 
 use super::*;
-use crate::input::journal::{PointerDeviceKind, SurfaceLocalPointerProvider};
+use crate::input::journal::{HostLocalPointerProvider, PointerDeviceKind};
 use crate::interaction::ResizeSessionId;
 use crate::model::DockspaceGridShape;
 
 struct Fixture {
     engine: DockEngine,
     host: PresentationHostLease,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     owner: GestureOwner,
 }
 
@@ -61,17 +61,11 @@ fn fixture() -> Fixture {
         .unwrap();
     assert_eq!((grid.shape.rows, grid.shape.columns), (2, 3));
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .unwrap();
     let owner = GestureOwner::new(
         PointerStreamId::new(provider.lease(), TEST_POINTER, 1),
-        GestureLane::SurfaceLocal,
+        GestureLane::HostLocal,
     );
     Fixture {
         engine,
@@ -201,11 +195,10 @@ fn reject_without_effects(
 
 fn empty_pointer_frame(fixture: &Fixture) -> CoreHostFrame {
     let mut frame = begin_test_host_frame(&fixture.engine, fixture.host);
-    let watermark = fixture.provider.committed_through();
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &fixture.provider,
-            PointerEdgeJournal::new(watermark, watermark, Vec::new()).unwrap(),
+            empty_pointer_journal(fixture.provider.committed_through()),
         )
         .unwrap();
     frame

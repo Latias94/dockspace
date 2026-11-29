@@ -11,9 +11,8 @@ use dockspace::ids::{
 };
 use dockspace::input::intent::{Authority, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    HostLocalPointerProvider, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -40,7 +39,7 @@ const POINTER: PointerId = PointerId::new(1);
 
 #[derive(Debug)]
 struct TestPointerStream {
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     through: u64,
 }
 
@@ -74,14 +73,8 @@ fn create_pointer_stream(
     host: &TestPresentationHost,
 ) -> TestPointerStream {
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("the presentation fixture admits one surface-local pointer provider");
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("the presentation fixture admits one host-local pointer provider");
     TestPointerStream {
         provider,
         through: 0,
@@ -120,15 +113,18 @@ fn stage_pointer_edge(
             sequence,
             POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            support::host_local_pointer_location(
+                frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(position),
+            ),
             Authority::Known(capture),
         )],
     )
     .expect("one pointer edge is contiguous");
     frame
-        .submit_surface_pointer_journal(&pointer.provider, journal)
+        .submit_host_pointer_journal(&pointer.provider, journal)
         .expect("the pointer edge follows the provider watermark");
     pointer.through = sequence.get();
 
@@ -241,7 +237,7 @@ fn republish_surface_with_active_pointer(
         .expect("the replacement surface measurements prepare");
     let mut measurement_frame = host.begin(engine);
     measurement_frame
-        .submit_surface_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
+        .submit_host_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
         .expect("the measurement frame preserves the pointer watermark");
     measurement_frame
         .submit_pointer_receiver_receipts(
@@ -257,7 +253,7 @@ fn republish_surface_with_active_pointer(
 
     let mut paint_frame = host.begin(engine);
     paint_frame
-        .submit_surface_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
+        .submit_host_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
         .expect("the paint frame preserves the pointer watermark");
     paint_frame
         .submit_pointer_receiver_receipts(
@@ -270,7 +266,7 @@ fn republish_surface_with_active_pointer(
 
     let mut observation_frame = host.begin(engine);
     observation_frame
-        .submit_surface_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
+        .submit_host_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
         .expect("the observation frame preserves the pointer watermark");
     observation_frame
         .submit_pointer_receiver_receipts(

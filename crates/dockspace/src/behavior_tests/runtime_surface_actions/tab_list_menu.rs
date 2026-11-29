@@ -275,7 +275,7 @@ fn a_presented_sibling_tab_stays_operable_while_another_surface_toggles_its_list
                     .same_navigation_scope(&original_strip.unwrap())
             );
             let _ = paint(&mut session, SURFACE, SECOND, None);
-            session.enable_surface_pointer(SURFACE).unwrap();
+            session.enable_host_pointer().unwrap();
             let mut frame = session.begin_host_frame().unwrap();
             let plan = frame.paint_plan(TARGET_SURFACE).unwrap().unwrap();
             let menu = plan.tab_list_menus().next().unwrap();

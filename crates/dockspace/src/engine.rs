@@ -181,14 +181,14 @@ use crate::input::intent::{
     TabGestureSource,
 };
 use crate::input::journal::{
-    DesktopRouteFact, DesktopRoutePresentationError, DesktopRouteValidation, PointerCaptureOwner,
-    PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
-    PointerEventDeliveryOwner, PointerInputLease, PointerJournalLedger, PointerJournalLedgerError,
-    PointerProviderScope, PointerStreamId, ScrollDeliveryEndpoint, ScrollDelta, ScrollDeviceId,
-    ScrollEdge, ScrollPhase, ScrollSequenceToken, SurfaceLocalPointerDrainReceipt,
-    SurfaceLocalPointerEndpoint, SurfaceLocalPointerFrameCommit, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerProviderError, SurfaceLocalPointerQuiescenceDisposition,
-    SurfaceLocalPointerRetirementOutcome, SurfaceLocalPointerScope, ValidatedDesktopRoute,
+    DesktopRouteFact, DesktopRoutePresentationError, DesktopRouteValidation,
+    HostLocalPointerDrainReceipt, HostLocalPointerFrameCommit, HostLocalPointerProvider,
+    HostLocalPointerProviderError, HostLocalPointerQuiescenceDisposition,
+    HostLocalPointerRetirementOutcome, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence, PointerEventDeliveryOwner,
+    PointerInputLease, PointerJournalLedger, PointerJournalLedgerError, PointerProviderScope,
+    PointerStreamId, ScrollDeliveryEndpoint, ScrollDeviceId, ScrollEdge, ScrollEdgePhase,
+    ScrollSequenceId, ValidatedDesktopRoute, ValidatedScrollDelta,
 };
 use crate::input::presentation::{JournalPresentationSnapshot, JournalSurfacePresentation};
 use crate::input::receiver::{
@@ -577,9 +577,9 @@ pub enum CoreHostFrameError {
     /// pointer provider.
     #[error("host frame has no active pointer provider for a submitted pointer journal")]
     PointerJournalUnexpected,
-    /// A surface-local journal attempted to submit through a copied raw lease.
-    #[error("surface-local pointer provider {provider:?} requires its affine producer")]
-    SurfaceLocalPointerProducerRequired {
+    /// A host-local journal attempted to submit through a copied raw lease.
+    #[error("host-local pointer provider {provider:?} requires its affine producer")]
+    HostLocalPointerProducerRequired {
         /// Surface-local provider whose copied lease was rejected.
         provider: PointerInputLease,
     },
@@ -607,12 +607,12 @@ pub enum CoreHostFrameError {
         #[source]
         source: PointerJournalLedgerError,
     },
-    /// The affine surface-local producer rejected this frame attempt.
-    #[error("surface-local pointer producer rejected the host frame: {source}")]
-    SurfaceLocalPointerProducerRejected {
+    /// The affine host-local producer rejected this frame attempt.
+    #[error("host-local pointer producer rejected the host frame: {source}")]
+    HostLocalPointerProducerRejected {
         /// Exact producer-lifecycle rejection.
         #[source]
-        source: SurfaceLocalPointerProviderError,
+        source: HostLocalPointerProviderError,
     },
     /// Receiver questions are minted from the exact reducer prefix, so one
     /// challenge may carry at most one pointer edge.
@@ -834,7 +834,7 @@ pub struct CoreHostFrame {
     /// candidate before another receiver question can be minted.
     staged_pointer_journal: PointerJournalLedger,
     /// Producer-side guard retained until this exact frame commits or aborts.
-    surface_pointer_commit: Option<SurfaceLocalPointerFrameCommit>,
+    host_pointer_commit: Option<HostLocalPointerFrameCommit>,
     /// Interactive outputs visible after the latest accepted input prefix.
     /// Every refresh intersects presented authority with the current physical
     /// roster. Semantic inputs may revoke an output, but cannot retroactively
@@ -904,7 +904,7 @@ pub struct PreparedHostFrameCommit<'a> {
     candidate: DockEngine,
     transition: EngineTransition,
     backend_ingress_commit_guard: Option<BackendIngressCommitGuard>,
-    surface_pointer_commit: Option<SurfaceLocalPointerFrameCommit>,
+    host_pointer_commit: Option<HostLocalPointerFrameCommit>,
 }
 
 /// Fully reduced host-frame candidate which does not borrow its destination engine.
@@ -919,7 +919,7 @@ pub struct OwnedPreparedHostFrameCommit {
     candidate: DockEngine,
     transition: EngineTransition,
     backend_ingress_commit_guard: Option<BackendIngressCommitGuard>,
-    surface_pointer_commit: Option<SurfaceLocalPointerFrameCommit>,
+    host_pointer_commit: Option<HostLocalPointerFrameCommit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

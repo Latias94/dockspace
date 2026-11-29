@@ -8,10 +8,10 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostPointerInput, HostPointerRoute,
-    PointerDeviceKind, PointerEventMetadata, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostPointerCapture, HostPointerEvent,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+    PointerEventMetadata, PointerId, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -29,7 +29,7 @@ const THIRD: ItemId = ItemId::new(3);
 const FOURTH: ItemId = ItemId::new(4);
 const FIFTH: ItemId = ItemId::new(5);
 const SIXTH: ItemId = ItemId::new(6);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn commit(mut frame: DockspaceHostFrame<'_>) -> HostFrameReport {
     frame
@@ -194,11 +194,11 @@ fn stale_hover_after_migration(preserve_root: bool) {
         .submit_host_pointer_batch([
             HostPointerInput::new(
                 POINTER,
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 press,
                 press,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&source),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&source),
             )
             .with_metadata(PointerEventMetadata::new(
                 PointerDeviceKind::Mouse,
@@ -206,11 +206,11 @@ fn stale_hover_after_migration(preserve_root: bool) {
             )),
             HostPointerInput::new(
                 POINTER,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 HostPointerRoute::new(source_surface, moved),
                 HostPointerRoute::new(stale_target_surface, old_target_point),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&stale_target_surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&stale_target_surface),
             )
             .with_metadata(PointerEventMetadata::new(
                 PointerDeviceKind::Mouse,
@@ -236,11 +236,11 @@ fn stale_hover_after_migration(preserve_root: bool) {
     let result = frame.submit_host_pointer(
         HostPointerInput::new(
             POINTER,
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             HostPointerRoute::new(source_surface, moved),
             HostPointerRoute::new(stale_target_surface, old_target_point),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&stale_target_surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&stale_target_surface),
         )
         .with_metadata(PointerEventMetadata::new(
             PointerDeviceKind::Mouse,

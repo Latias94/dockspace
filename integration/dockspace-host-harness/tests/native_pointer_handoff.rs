@@ -20,14 +20,14 @@ use dockspace::runtime::{
     HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
     NativeHostCapability, NativeHostErrorKind, NativeLocalCoordinates, NativeLocalGeometry,
     NativeLocalPointerFact, NativeLocalPointerLocation, NativeLocalPointerSample,
-    NativeLocalToDesktopHandoff, NativePointerButton as Button, NativePointerEvent as Event,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput, PointerDeviceKind,
-    PointerEventMetadata, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    NativeLocalToDesktopHandoff, NativePointerEvent as Event, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement,
+    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind, PointerEventMetadata,
+    PointerId, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, SurfaceWork,
+    SurfaceWorkDeferred, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -39,8 +39,8 @@ const SECOND: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
 const OTHER: ItemId = ItemId::new(4);
 const FIFTH: ItemId = ItemId::new(5);
-const POINTER: NativePointerId = NativePointerId::new(17);
-const OTHER_POINTER: NativePointerId = NativePointerId::new(18);
+const POINTER: PointerId = PointerId::new(17);
+const OTHER_POINTER: PointerId = PointerId::new(18);
 
 fn geometry() -> NativeLocalGeometry {
     NativeLocalGeometry::new(
@@ -534,7 +534,7 @@ fn desktop(binding: NativeSurfaceBinding, event: Event, point: LogicalPoint) -> 
 }
 
 fn handoff(
-    pointer: NativePointerId,
+    pointer: PointerId,
     binding: NativeSurfaceBinding,
     event: Event,
     local: NativeLocalPointerSample,

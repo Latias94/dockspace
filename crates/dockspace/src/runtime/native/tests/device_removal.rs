@@ -18,7 +18,7 @@ fn device_removal_is_one_ordered_record_and_same_batch_pointer_input_can_follow(
     session
         .record_native_pointer(unknown_native_pointer_input(
             11,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
         .unwrap();
     let before = session.native_input_recorded_count();
@@ -32,7 +32,7 @@ fn device_removal_is_one_ordered_record_and_same_batch_pointer_input_can_follow(
     session
         .record_native_pointer(unknown_native_pointer_input(
             12,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
         .unwrap();
     let clock = NativeMonotonicClock::new(|| Duration::ZERO);
@@ -81,7 +81,7 @@ fn recorded_device_removal_drop_retries_without_publishing_reset_or_advancing_po
     session
         .record_native_pointer(unknown_native_pointer_input(
             11,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
         .unwrap();
     complete(

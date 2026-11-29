@@ -201,8 +201,8 @@ impl DockEngine {
         presentation_host: PresentationHostLease,
         observers: impl IntoIterator<Item = PresentationHostLease>,
     ) -> Result<CoreHostFramePrelude, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_surface_local_provider() {
-            return Err(EngineError::SurfaceLocalPointerProviderAbandoned { provider });
+        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+            return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
         let mut presentation_observers = BTreeSet::from([presentation_host]);
         for observer in observers {
@@ -385,14 +385,10 @@ impl CoreHostFrame {
         let pointer_provider = candidate.pointer_journal.active_lease();
         if let Some(provider) = pointer_provider {
             candidate.validate_pointer_provider_scope(provider.scope())?;
-        }
-        if let Some(host) = pointer_provider.and_then(|lease| lease.scope().local_host())
-            && host != presentation_host
-        {
-            return Err(EngineError::PointerProviderHostOutsideFrameScope {
-                provider: pointer_provider.expect("surface-local provider was present"),
-                host,
-            });
+            let host = provider.scope().host();
+            if host != presentation_host {
+                return Err(EngineError::PointerProviderHostOutsideFrameScope { provider, host });
+            }
         }
         let backend_ingress = candidate.backend_ingress.active();
         if let Some(ingress) = backend_ingress {
@@ -446,7 +442,7 @@ impl CoreHostFrame {
             pending_backend_ingress: None,
             pointer_provider,
             staged_pointer_journal: candidate.pointer_journal.clone(),
-            surface_pointer_commit: None,
+            host_pointer_commit: None,
             frozen_pointer_outputs: BTreeMap::new(),
             frozen_pointer_presentations: BTreeMap::new(),
             #[cfg(test)]

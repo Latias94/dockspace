@@ -5,16 +5,13 @@ use thiserror::Error;
 use super::{
     DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceRuntimeError, DockspaceSession,
 };
-use crate::engine::EngineError;
 use crate::geometry::{LogicalPoint, LogicalRect};
 use crate::ids::SurfaceId;
 use crate::input::intent::{Authority, AuthorityUnavailableReason, PointerButton, PointerId};
 use crate::input::journal::{
-    FiniteScrollVector, HostLocalPointerRoute, PhysicalScrollCoordinates, PointerCaptureOwner,
+    HostLocalPointerRoute, PhysicalScrollCoordinates, PointerCancelReason, PointerCaptureOwner,
     PointerDeviceKind, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, PointerStreamCancelReason, ScrollCancelReason, ScrollDeliveryEndpoint,
-    ScrollDelta, ScrollDeviceId, ScrollEdge, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    ScrollSequenceToken, SurfaceLocalPointerProvider,
+    PointerEdgeSequence, ScrollDeliveryEndpoint, ScrollEdge,
 };
 use crate::input::receiver::{
     PointerReceiverCandidate, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
@@ -22,6 +19,7 @@ use crate::input::receiver::{
     PointerReceiverProbeReceipt, PointerReceiverReceiptBatch, PointerReceiverUnknownReason,
     PresentedPointerReceiverObservation,
 };
+use crate::input::scroll::ScrollEvent;
 use crate::presentation::observation::{
     PresentedSurfaceAuthority, SurfacePresentationOutputTicket,
 };
@@ -135,7 +133,7 @@ impl PresentedDockReceiver {
         self.descriptor.bounds()
     }
 
-    /// Returns the receiver center in surface-local logical coordinates.
+    /// Returns the receiver center in host-local logical coordinates.
     #[must_use]
     pub const fn center(self) -> LogicalPoint {
         self.descriptor.center()
@@ -202,10 +200,10 @@ impl HostPointerHit {
     /// after preceding edges, including moving-source suppression. This does not
     /// infer capture, coordinates or event timing; the host supplies those facts.
     #[must_use]
-    pub fn unobstructed_receiver_facts(&self) -> SurfacePointerReceiverFacts<'_> {
+    pub fn unobstructed_receiver_facts(&self) -> HostPointerReceiverFacts<'_> {
         let facts = match self.delivery.as_ref() {
-            Some(receiver) => SurfacePointerReceiverFacts::delivery(receiver),
-            None => SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&self.surface),
+            Some(receiver) => HostPointerReceiverFacts::delivery(receiver),
+            None => HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&self.surface),
         };
         let facts = match self.drag_delivery.as_ref() {
             Some(receiver) => facts.with_drag_delivery(receiver),
@@ -219,41 +217,9 @@ impl HostPointerHit {
     }
 }
 
-/// Stable pointer identity owned by one renderer-neutral input provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SurfacePointerId(u64);
-
-impl SurfacePointerId {
-    /// Creates an identity from the host provider's stable representation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the host provider's stable representation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Renderer-neutral pointer button identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SurfacePointerButton {
-    /// Primary selection and drag button.
-    Primary,
-    /// Secondary context button.
-    Secondary,
-    /// Middle pointer button.
-    Middle,
-    /// Host-defined additional button.
-    Other(u16),
-}
-
 /// Event-time capture authority within one renderer-neutral input domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SurfacePointerCapture {
+pub enum HostPointerCapture {
     /// The provider endpoint frozen into this session owns capture.
     ProviderEndpoint,
     /// A receiver outside this dockspace owns capture.
@@ -264,214 +230,9 @@ pub enum SurfacePointerCapture {
     Unknown,
 }
 
-/// Event-time surface-local pointer position authority.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SurfacePointerPosition {
-    /// The host observed one exact logical point for this edge.
-    Known(LogicalPoint),
-    /// The host could not observe an event-time logical point.
-    Unknown,
-}
-
-/// Explicit lifecycle reason for terminating one pointer stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SurfacePointerCancelReason {
-    /// The adapter explicitly cancelled this manipulation.
-    ExplicitCancellation,
-    /// The physical or virtual device was removed.
-    DeviceRemoved,
-    /// The platform explicitly cancelled this stream.
-    ExplicitPlatformCancellation,
-    /// The exact surface or native endpoint which owned this stream retired.
-    BindingRetired,
-}
-
-/// Raw two-axis scroll delta retained until core selects the receiver.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SurfaceScrollDelta {
-    /// Native physical pixels.
-    PhysicalPixels {
-        /// Horizontal content movement.
-        x: f64,
-        /// Vertical content movement.
-        y: f64,
-    },
-    /// Renderer-independent logical points.
-    LogicalPoints {
-        /// Horizontal content movement.
-        x: f64,
-        /// Vertical content movement.
-        y: f64,
-    },
-    /// Provider line units.
-    Lines {
-        /// Horizontal content movement.
-        x: f64,
-        /// Vertical content movement.
-        y: f64,
-    },
-    /// Provider page units.
-    Pages {
-        /// Horizontal content movement.
-        x: f64,
-        /// Vertical content movement.
-        y: f64,
-    },
-}
-
-/// Explicit provider reason for cancelling a phaseful scroll sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SurfaceScrollCancelReason {
-    /// The platform explicitly cancelled the gesture.
-    PlatformCancelled,
-    /// The delivery binding retired while the physical sequence may still emit a terminal tail.
-    BindingRetired,
-    /// The scroll device was removed.
-    DeviceRemoved,
-    /// The provider reset its sequence namespace.
-    ProviderReset,
-}
-
-/// Provider-owned identity of one physical or virtual scroll device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SurfaceScrollDeviceId(u64);
-
-impl SurfaceScrollDeviceId {
-    /// Creates a scroll-device identity from the host provider representation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the host provider representation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Provider-owned monotonic identity of one smooth-scroll sequence.
-///
-/// Identities must increase across all phaseful scroll sequences submitted by the
-/// same pointer-provider lease, including sequences on different streams or devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SurfaceScrollSequenceId(u64);
-
-impl SurfaceScrollSequenceId {
-    /// Creates a sequence identity from the host provider representation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the host provider representation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Native phase and payload shape of one lossless scroll sample.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SurfaceScrollPhase {
-    /// One independent wheel step.
-    Discrete {
-        /// Raw sample delta.
-        delta: SurfaceScrollDelta,
-    },
-    /// Starts one provider-defined smooth sequence.
-    Begin {
-        /// Provider-owned sequence identity.
-        sequence: SurfaceScrollSequenceId,
-        /// Optional first sample.
-        delta: Option<SurfaceScrollDelta>,
-    },
-    /// Continues one provider-defined smooth sequence.
-    Update {
-        /// Provider-owned sequence identity.
-        sequence: SurfaceScrollSequenceId,
-        /// Raw continuation sample.
-        delta: SurfaceScrollDelta,
-    },
-    /// Terminates a smooth sequence after an optional final sample.
-    End {
-        /// Provider-owned sequence identity.
-        sequence: SurfaceScrollSequenceId,
-        /// Optional final sample.
-        delta: Option<SurfaceScrollDelta>,
-    },
-    /// Terminates a smooth sequence without applying another sample.
-    Cancel {
-        /// Provider-owned sequence identity.
-        sequence: SurfaceScrollSequenceId,
-        /// Explicit cancellation reason.
-        reason: SurfaceScrollCancelReason,
-    },
-}
-
-/// Direct-versus-momentum provenance for one scroll sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SurfaceScrollMomentum {
-    /// Direct user-controlled movement.
-    Direct,
-    /// Platform-generated momentum within the same sequence.
-    Momentum,
-}
-
-/// Exact event-time keyboard modifiers for one scroll sample.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct SurfaceScrollModifiers {
-    shift: bool,
-    control: bool,
-    alt: bool,
-    command: bool,
-}
-
-impl SurfaceScrollModifiers {
-    /// Creates one exact modifier snapshot.
-    #[must_use]
-    pub const fn new(shift: bool, control: bool, alt: bool, command: bool) -> Self {
-        Self {
-            shift,
-            control,
-            alt,
-            command,
-        }
-    }
-}
-
-/// One lossless wheel or trackpad sample.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SurfaceScrollEvent {
-    device: SurfaceScrollDeviceId,
-    phase: SurfaceScrollPhase,
-    momentum: SurfaceScrollMomentum,
-    modifiers: SurfaceScrollModifiers,
-}
-
-impl SurfaceScrollEvent {
-    /// Creates one exact scroll sample.
-    #[must_use]
-    pub const fn new(
-        device: SurfaceScrollDeviceId,
-        phase: SurfaceScrollPhase,
-        momentum: SurfaceScrollMomentum,
-        modifiers: SurfaceScrollModifiers,
-    ) -> Self {
-        Self {
-            device,
-            phase,
-            momentum,
-            modifiers,
-        }
-    }
-}
-
 /// One renderer-neutral pointer edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SurfacePointerEvent {
+pub enum HostPointerEvent {
     /// Enables or suspends docking without reporting motion or capture.
     ///
     /// The directive applies only to this provider's matching active pointer.
@@ -490,19 +251,19 @@ pub enum SurfacePointerEvent {
     /// Rechecks one core-issued stationary action with fresh receiver facts.
     Continuation(crate::interaction::PointerContinuationToken),
     /// One button became pressed.
-    ButtonPressed(SurfacePointerButton),
+    ButtonPressed(PointerButton),
     /// One button became released.
-    ButtonReleased(SurfacePointerButton),
+    ButtonReleased(PointerButton),
     /// A touch or pen contact released its button and ended its pointer identity.
-    ContactEnded(SurfacePointerButton),
+    ContactEnded(PointerButton),
     /// A buttonless pointer identity ended normally.
     StreamEnded,
     /// The provider observed a capture transition.
     CaptureChanged,
     /// The provider explicitly terminated the pointer stream.
-    StreamCancelled(SurfacePointerCancelReason),
+    StreamCancelled(PointerCancelReason),
     /// One lossless wheel or trackpad sample.
-    Scrolled(SurfaceScrollEvent),
+    Scrolled(ScrollEvent),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -522,22 +283,11 @@ enum ReceiverFact<'receiver> {
 /// edge; it does not prove an empty semantic lane. Keep unavailable evidence
 /// unknown and resolve click, drag, and hover independently.
 #[derive(Debug, Clone, Copy)]
-pub struct SurfacePointerReceiverFacts<'receiver> {
+pub struct HostPointerReceiverFacts<'receiver> {
     delivery: ReceiverFact<'receiver>,
     drag_delivery: Option<ReceiverFact<'receiver>>,
     scroll_delivery: Option<ReceiverFact<'receiver>>,
     hover: ReceiverFact<'receiver>,
-}
-
-/// One ordered surface-local edge and its independent framework facts.
-#[derive(Debug, Clone, Copy)]
-pub struct SurfacePointerInput<'receiver> {
-    pointer: SurfacePointerId,
-    event: SurfacePointerEvent,
-    position: SurfacePointerPosition,
-    capture: SurfacePointerCapture,
-    receivers: SurfacePointerReceiverFacts<'receiver>,
-    metadata: super::PointerEventMetadata,
 }
 
 /// Event-time route within one host's logical presentation domain.
@@ -586,12 +336,12 @@ impl HostPointerRoute {
 /// not replace the producer or transfer the gesture owner.
 #[derive(Debug, Clone, Copy)]
 pub struct HostPointerInput<'receiver> {
-    pointer: SurfacePointerId,
-    event: SurfacePointerEvent,
+    pointer: PointerId,
+    event: HostPointerEvent,
     manipulation: HostPointerRoute,
     hover: HostPointerRoute,
-    capture: SurfacePointerCapture,
-    receivers: SurfacePointerReceiverFacts<'receiver>,
+    capture: HostPointerCapture,
+    receivers: HostPointerReceiverFacts<'receiver>,
     metadata: super::PointerEventMetadata,
 }
 
@@ -599,12 +349,12 @@ impl<'receiver> HostPointerInput<'receiver> {
     /// Creates one event-time record in the host's total pointer order.
     #[must_use]
     pub const fn new(
-        pointer: SurfacePointerId,
-        event: SurfacePointerEvent,
+        pointer: PointerId,
+        event: HostPointerEvent,
         manipulation: HostPointerRoute,
         hover: HostPointerRoute,
-        capture: SurfacePointerCapture,
-        receivers: SurfacePointerReceiverFacts<'receiver>,
+        capture: HostPointerCapture,
+        receivers: HostPointerReceiverFacts<'receiver>,
     ) -> Self {
         Self {
             pointer,
@@ -625,35 +375,7 @@ impl<'receiver> HostPointerInput<'receiver> {
     }
 }
 
-impl<'receiver> SurfacePointerInput<'receiver> {
-    /// Creates one event-time input record.
-    #[must_use]
-    pub const fn new(
-        pointer: SurfacePointerId,
-        event: SurfacePointerEvent,
-        position: SurfacePointerPosition,
-        capture: SurfacePointerCapture,
-        receivers: SurfacePointerReceiverFacts<'receiver>,
-    ) -> Self {
-        Self {
-            pointer,
-            event,
-            position,
-            capture,
-            receivers,
-            metadata: super::PointerEventMetadata::unknown(),
-        }
-    }
-
-    /// Attaches device and monotonic event time without deriving receiver facts.
-    #[must_use]
-    pub const fn with_metadata(mut self, metadata: super::PointerEventMetadata) -> Self {
-        self.metadata = metadata;
-        self
-    }
-}
-
-impl<'receiver> SurfacePointerReceiverFacts<'receiver> {
+impl<'receiver> HostPointerReceiverFacts<'receiver> {
     /// Overrides only the drag-delivery lane with an exact receiver.
     #[must_use]
     pub const fn with_drag_delivery(mut self, receiver: &'receiver PresentedDockReceiver) -> Self {
@@ -872,15 +594,6 @@ pub enum DockspaceInteractionError {
     /// A product measurement answer used a value variant for another request kind.
     #[error("surface measurement answer does not match its core-derived request")]
     MeasurementAnswerMismatch,
-    /// A pointer provider is already active for another input domain.
-    #[error("a pointer provider is already active for another input domain")]
-    PointerProviderAlreadyActive,
-    /// The requested surface does not yet have final-presentation authority.
-    #[error("surface {surface} has no final-presentation authority")]
-    PresentationAuthorityUnavailable {
-        /// Requested surface.
-        surface: SurfaceId,
-    },
     /// No facade-owned pointer provider is active.
     #[error("no facade-owned pointer provider is active")]
     PointerProviderUnavailable,
@@ -893,7 +606,7 @@ pub enum DockspaceInteractionError {
     /// A core constructor rejected facade-owned canonical pointer data.
     #[error("facade-owned pointer protocol data violated an internal invariant")]
     PointerProtocolInvariant,
-    /// A pointer batch was already supplied for this host frame.
+    /// An adapter has already submitted its pointer input for this host frame.
     #[error("pointer input was already submitted for this host frame")]
     PointerInputAlreadySubmitted,
     /// The producer cannot stop while an uncommitted host frame owns its lane.
@@ -905,33 +618,6 @@ pub enum DockspaceInteractionError {
     /// One scroll sample contained a non-finite or structurally invalid value.
     #[error("surface scroll sample is structurally invalid")]
     InvalidScrollSample,
-}
-
-#[derive(Debug)]
-pub(super) struct RuntimePointerState {
-    provider: SurfaceLocalPointerProvider,
-    surface: Option<SurfaceId>,
-}
-
-impl RuntimePointerState {
-    pub(super) const fn new(
-        provider: SurfaceLocalPointerProvider,
-        surface: Option<SurfaceId>,
-    ) -> Self {
-        Self { provider, surface }
-    }
-
-    pub(super) fn committed_sequence(&self) -> u64 {
-        self.provider.committed_through().get()
-    }
-
-    const fn surface(&self) -> Option<SurfaceId> {
-        self.surface
-    }
-
-    const fn provider(&self) -> &SurfaceLocalPointerProvider {
-        &self.provider
-    }
 }
 
 /// Repaint work caused by retiring a host input domain.
@@ -962,41 +648,6 @@ impl HostPointerRetirement {
     }
 }
 
-/// Exact adapter work caused by retiring one surface-local pointer producer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use = "surface pointer retirement repaint work must be handled"]
-pub struct SurfacePointerRetirement {
-    surface: SurfaceId,
-    interaction_changed: bool,
-    repaint_required: bool,
-    manipulation_feedback: Vec<super::DockspaceManipulationFeedback>,
-}
-
-impl SurfacePointerRetirement {
-    /// Returns the surface whose producer lifetime ended.
-    #[must_use]
-    pub const fn surface(&self) -> SurfaceId {
-        self.surface
-    }
-
-    /// Returns whether the host must invalidate interaction decoration.
-    #[must_use]
-    pub const fn interaction_changed(&self) -> bool {
-        self.interaction_changed
-    }
-
-    /// Returns whether the host must rebuild this surface presentation.
-    #[must_use]
-    pub const fn repaint_required(&self) -> bool {
-        self.repaint_required
-    }
-
-    /// Returns committed terminal feedback from this retirement boundary.
-    pub fn manipulation_feedback(&self) -> &[super::DockspaceManipulationFeedback] {
-        &self.manipulation_feedback
-    }
-}
-
 impl DockspaceSession {
     /// Returns retained source coordinates for this exact active host pointer.
     ///
@@ -1007,7 +658,7 @@ impl DockspaceSession {
     #[must_use]
     pub fn host_pointer_manipulation_surface(
         &self,
-        pointer: SurfacePointerId,
+        pointer: PointerId,
     ) -> Option<PresentedDockspaceSurface> {
         host_pointer_manipulation_surface(&self.engine, pointer)
     }
@@ -1052,18 +703,14 @@ impl DockspaceSession {
     /// Returns an error if another input domain is active or the host retired.
     pub fn enable_host_pointer(&mut self) -> Result<(), DockspaceRuntimeError> {
         self.reconcile_pointer_provider()?;
-        if let Some(pointer) = self.pointer.as_ref() {
-            return if pointer.surface().is_none() {
-                Ok(())
-            } else {
-                Err(DockspaceInteractionError::PointerProviderAlreadyActive.into())
-            };
+        if self.pointer.is_some() {
+            return Ok(());
         }
         let provider = self.engine.create_host_local_pointer_provider(
             self.presentation_host,
             PointerEdgeSequence::new(0),
         )?;
-        self.pointer = Some(RuntimePointerState::new(provider, None));
+        self.pointer = Some(provider);
         Ok(())
     }
 
@@ -1071,91 +718,18 @@ impl DockspaceSession {
     ///
     /// # Errors
     ///
-    /// Returns an error while a frame owns the producer or another domain is active.
+    /// Returns an error while an uncommitted frame owns the producer.
     pub fn disable_host_pointer(
         &mut self,
     ) -> Result<Option<HostPointerRetirement>, DockspaceRuntimeError> {
-        if self
-            .pointer
-            .as_ref()
-            .is_some_and(|pointer| pointer.surface().is_some())
-        {
-            return Err(DockspaceInteractionError::PointerProviderAlreadyActive.into());
-        }
-        Ok(self.retire_pointer_provider()?.map(|(_, work)| work))
-    }
-    /// Enables one presented surface as the sole surface-local pointer endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error until an exact output for `surface` has crossed the
-    /// final-presentation observation boundary.
-    pub fn enable_surface_pointer(
-        &mut self,
-        surface: SurfaceId,
-    ) -> Result<(), DockspaceRuntimeError> {
-        self.reconcile_pointer_provider()?;
-        if let Some(pointer) = self.pointer.as_ref() {
-            return if pointer.surface() == Some(surface) {
-                Ok(())
-            } else {
-                Err(DockspaceInteractionError::PointerProviderAlreadyActive.into())
-            };
-        }
-        let provider = match self.engine.create_current_surface_local_pointer_provider(
-            self.presentation_host,
-            surface,
-            PointerEdgeSequence::new(0),
-        ) {
-            Ok(provider) => provider,
-            Err(
-                EngineError::PointerProviderSurfaceAuthorityUnavailable { .. }
-                | EngineError::PointerProviderSurfacePresentationMismatch { .. },
-            ) => {
-                return Err(
-                    DockspaceInteractionError::PresentationAuthorityUnavailable { surface }.into(),
-                );
-            }
-            Err(source) => return Err(source.into()),
-        };
-        self.pointer = Some(RuntimePointerState::new(provider, Some(surface)));
-        Ok(())
-    }
-
-    /// Disables and atomically retires the current surface-local pointer endpoint.
-    ///
-    /// The producer is drained before core retirement. A rejected retirement
-    /// restores the complete producer state so the caller can retry without
-    /// losing the committed watermark.
-    ///
-    /// # Errors
-    ///
-    /// Returns a core lifecycle error while leaving the producer active and
-    /// retryable.
-    pub fn disable_surface_pointer(
-        &mut self,
-    ) -> Result<Option<SurfacePointerRetirement>, DockspaceRuntimeError> {
-        if self
-            .pointer
-            .as_ref()
-            .is_some_and(|pointer| pointer.surface().is_none())
-        {
-            return Err(DockspaceInteractionError::PointerProviderAlreadyActive.into());
-        }
-        Ok(self
-            .retire_pointer_provider()?
-            .map(|(surface, work)| SurfacePointerRetirement {
-                surface: surface.expect("surface producer retains its endpoint"),
-                interaction_changed: work.interaction_changed,
-                repaint_required: work.repaint_required,
-                manipulation_feedback: work.manipulation_feedback,
-            }))
+        self.retire_pointer_provider()
     }
 
     pub(super) fn reconcile_pointer_provider(&mut self) -> Result<(), DockspaceRuntimeError> {
-        let stale = self.pointer.as_ref().is_some_and(|pointer| {
-            self.engine.pointer_provider() != Some(pointer.provider().lease())
-        });
+        let stale = self
+            .pointer
+            .as_ref()
+            .is_some_and(|pointer| self.engine.pointer_provider() != Some(pointer.lease()));
         if stale {
             let retired = self.retire_pointer_provider()?;
             debug_assert!(retired.is_some());
@@ -1165,47 +739,43 @@ impl DockspaceSession {
 
     fn retire_pointer_provider(
         &mut self,
-    ) -> Result<Option<(Option<SurfaceId>, HostPointerRetirement)>, DockspaceRuntimeError> {
-        let Some(pointer) = self.pointer.take() else {
+    ) -> Result<Option<HostPointerRetirement>, DockspaceRuntimeError> {
+        let Some(provider) = self.pointer.take() else {
             return Ok(None);
         };
-        let RuntimePointerState { provider, surface } = pointer;
         let mut receipt = match provider.drain() {
             Ok(receipt) => receipt,
             Err(error) => {
-                self.pointer = Some(RuntimePointerState::new(error.into_provider(), surface));
+                self.pointer = Some(error.into_provider());
                 return Err(DockspaceInteractionError::PointerFrameInFlight.into());
             }
         };
         match self
             .engine
-            .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+            .retire_quiesced_host_local_pointer_provider(&mut receipt)
         {
-            Ok(outcome) => Ok(Some((
-                surface,
-                HostPointerRetirement {
-                    interaction_changed: outcome.interaction_changed(),
-                    repaint_required: outcome.repaint_required(),
-                    manipulation_feedback: outcome
-                        .interaction_events()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, event)| {
-                            super::DockspaceManipulationFeedback::from_event(
-                                self.engine.authority_domain(),
-                                self.engine.last_reducer_tick(),
-                                index,
-                                event,
-                            )
-                        })
-                        .collect(),
-                },
-            ))),
+            Ok(outcome) => Ok(Some(HostPointerRetirement {
+                interaction_changed: outcome.interaction_changed(),
+                repaint_required: outcome.repaint_required(),
+                manipulation_feedback: outcome
+                    .interaction_events()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| {
+                        super::DockspaceManipulationFeedback::from_event(
+                            self.engine.authority_domain(),
+                            self.engine.last_reducer_tick(),
+                            index,
+                            event,
+                        )
+                    })
+                    .collect(),
+            })),
             Err(error) => {
                 let provider = receipt
                     .into_provider()
                     .expect("a rejected runtime pointer retirement preserves its drain proof");
-                self.pointer = Some(RuntimePointerState::new(provider, surface));
+                self.pointer = Some(provider);
                 Err(error.into())
             }
         }
@@ -1279,10 +849,9 @@ fn host_pointer_hit(
 
 fn host_pointer_manipulation_surface(
     engine: &crate::engine::DockEngine,
-    pointer: SurfacePointerId,
+    pointer: PointerId,
 ) -> Option<PresentedDockspaceSurface> {
-    let authority = engine
-        .host_local_manipulation_authority(crate::input::intent::PointerId::new(pointer.get()))?;
+    let authority = engine.host_local_manipulation_authority(pointer)?;
     Some(PresentedDockspaceSurface {
         surface: authority.surface(),
         output: authority.ticket(),
@@ -1318,16 +887,6 @@ fn bind_presented_receiver(
     PresentedDockspaceSurface::from_projection(projection).bind_receiver(descriptor)
 }
 
-struct RuntimePointerInput<'receiver> {
-    pointer: SurfacePointerId,
-    event: SurfacePointerEvent,
-    location: PointerEdgeLocation,
-    manipulation_surface: Option<SurfaceId>,
-    capture: SurfacePointerCapture,
-    receivers: SurfacePointerReceiverFacts<'receiver>,
-    metadata: super::PointerEventMetadata,
-}
-
 impl DockspaceHostFrame<'_> {
     /// Returns retained source coordinates for this exact active host pointer.
     ///
@@ -1337,7 +896,7 @@ impl DockspaceHostFrame<'_> {
     #[must_use]
     pub fn host_pointer_manipulation_surface(
         &self,
-        pointer: SurfacePointerId,
+        pointer: PointerId,
     ) -> Option<PresentedDockspaceSurface> {
         host_pointer_manipulation_surface(self.frame.candidate_engine(), pointer)
     }
@@ -1351,7 +910,7 @@ impl DockspaceHostFrame<'_> {
     pub fn host_pointer_hover_position(
         &self,
         surface: SurfaceId,
-    ) -> Option<(SurfacePointerId, LogicalPoint)> {
+    ) -> Option<(PointerId, LogicalPoint)> {
         let engine = self.frame.candidate_engine();
         let provider = engine.pointer_provider()?;
         provider.scope().host_local()?;
@@ -1372,10 +931,7 @@ impl DockspaceHostFrame<'_> {
         if position.hover_surface() != Some(surface) {
             return None;
         }
-        Some((
-            SurfacePointerId::new(drag.owner.pointer().get()),
-            position.logical_point()?,
-        ))
+        Some((drag.owner.pointer(), position.logical_point()?))
     }
 
     /// Returns the exact presented capability after this update's accepted observations.
@@ -1436,66 +992,6 @@ impl DockspaceHostFrame<'_> {
         )
     }
 
-    /// Submits one ordered surface-local edge.
-    ///
-    /// This is the one-element form of [`Self::submit_surface_pointer_batch`].
-    /// The input still carries an explicit pointer identity, position authority,
-    /// capture authority, and receiver facts.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no pointer provider is active or the edge violates
-    /// the frozen protocol.
-    pub fn submit_surface_pointer(
-        &mut self,
-        input: SurfacePointerInput<'_>,
-    ) -> Result<(), DockspaceRuntimeError> {
-        self.submit_surface_pointer_batch([input])
-    }
-
-    /// Submits one lossless, provider-ordered batch of surface-local edges.
-    ///
-    /// Sequence identities are assigned atomically in iterator order. Every
-    /// edge retains its own pointer, position, capture, scroll, and independent
-    /// receiver facts; no final-frame snapshot is used to reconstruct them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no pointer provider is active, the sequence is
-    /// exhausted, the batch is empty, or an edge and its receiver facts violate
-    /// the frozen protocol.
-    pub fn submit_surface_pointer_batch<'receiver>(
-        &mut self,
-        inputs: impl IntoIterator<Item = SurfacePointerInput<'receiver>>,
-    ) -> Result<(), DockspaceRuntimeError> {
-        let surface = self
-            .session
-            .pointer
-            .as_ref()
-            .and_then(RuntimePointerState::surface)
-            .ok_or(DockspaceInteractionError::PointerProviderUnavailable)?;
-        let inputs = inputs
-            .into_iter()
-            .map(|input| RuntimePointerInput {
-                pointer: input.pointer,
-                event: input.event,
-                location: PointerEdgeLocation::SurfaceLocal {
-                    position: match input.position {
-                        SurfacePointerPosition::Known(position) => Authority::Known(position),
-                        SurfacePointerPosition::Unknown => {
-                            Authority::Unknown(AuthorityUnavailableReason::NotReported)
-                        }
-                    },
-                },
-                manipulation_surface: Some(surface),
-                capture: input.capture,
-                receivers: input.receivers,
-                metadata: input.metadata,
-            })
-            .collect::<Vec<_>>();
-        self.submit_pointer_batch(inputs)
-    }
-
     /// Submits one edge in the host input domain.
     ///
     /// # Errors
@@ -1523,58 +1019,20 @@ impl DockspaceHostFrame<'_> {
         &mut self,
         inputs: impl IntoIterator<Item = HostPointerInput<'receiver>>,
     ) -> Result<(), DockspaceRuntimeError> {
-        let pointer = self
-            .session
-            .pointer
-            .as_ref()
-            .ok_or(DockspaceInteractionError::PointerProviderUnavailable)?;
-        if pointer.surface().is_some() {
-            return Err(DockspaceInteractionError::PointerProviderUnavailable.into());
-        }
-        let inputs = inputs
-            .into_iter()
-            .map(|input| RuntimePointerInput {
-                pointer: input.pointer,
-                event: input.event,
-                location: PointerEdgeLocation::HostLocal {
-                    manipulation: input.manipulation.authority(),
-                    hover: input.hover.authority(),
-                },
-                manipulation_surface: input.manipulation.surface(),
-                capture: input.capture,
-                receivers: input.receivers,
-                metadata: input.metadata,
-            })
-            .collect::<Vec<_>>();
-        self.submit_pointer_batch(inputs)
-    }
-
-    fn submit_pointer_batch(
-        &mut self,
-        inputs: Vec<RuntimePointerInput<'_>>,
-    ) -> Result<(), DockspaceRuntimeError> {
         self.ensure_semantic_input_allowed()?;
-        if self.pointer_input_submitted
-            && self
-                .session
-                .pointer
-                .as_ref()
-                .is_some_and(|pointer| pointer.surface().is_some())
-        {
-            return Err(DockspaceInteractionError::PointerInputAlreadySubmitted.into());
-        }
-        if inputs.is_empty() {
+        let mut inputs = inputs.into_iter().peekable();
+        if inputs.peek().is_none() {
             return Err(DockspaceInteractionError::PointerBatchEmpty.into());
         }
         let mut sequence = self
             .next_pointer_sequence
             .ok_or(DockspaceInteractionError::PointerProviderUnavailable)?;
-        let mut prepared = Vec::with_capacity(inputs.len());
+        let mut prepared = Vec::with_capacity(inputs.size_hint().0);
         for input in inputs {
             if matches!(
                 input.event,
-                SurfacePointerEvent::DockingEnabledChanged { .. }
-                    | SurfacePointerEvent::GroupDockModeChanged { .. }
+                HostPointerEvent::DockingEnabledChanged { .. }
+                    | HostPointerEvent::GroupDockModeChanged { .. }
             ) {
                 prepared.push((None, input));
                 continue;
@@ -1584,13 +1042,16 @@ impl DockspaceHostFrame<'_> {
                 .checked_add(1)
                 .ok_or(DockspaceInteractionError::PointerSequenceExhausted)?;
             let edge_sequence = PointerEdgeSequence::new(sequence);
-            let kind = self.surface_pointer_kind(input.manipulation_surface, input.event)?;
+            let kind = self.host_pointer_kind(input.manipulation.surface(), input.event)?;
             let edge = PointerEdge::new(
                 edge_sequence,
-                PointerId::new(input.pointer.get()),
+                input.pointer,
                 kind,
-                input.location,
-                surface_capture(input.capture),
+                PointerEdgeLocation::HostLocal {
+                    manipulation: input.manipulation.authority(),
+                    hover: input.hover.authority(),
+                },
+                host_capture(input.capture),
             )
             .with_metadata(input.metadata);
             let journal = PointerEdgeJournal::new(
@@ -1612,18 +1073,18 @@ impl DockspaceHostFrame<'_> {
                     .session
                     .pointer
                     .as_ref()
-                    .map(|pointer| pointer.provider().lease())
+                    .map(|pointer| pointer.lease())
                     .ok_or(DockspaceInteractionError::PointerProviderUnavailable)?;
-                let pointer = PointerId::new(input.pointer.get());
+                let pointer = input.pointer;
                 let command = match input.event {
-                    SurfacePointerEvent::DockingEnabledChanged { enabled } => {
+                    HostPointerEvent::DockingEnabledChanged { enabled } => {
                         crate::engine::EngineInput::UpdatePointerDockingEnabled {
                             provider,
                             pointer,
                             enabled,
                         }
                     }
-                    SurfacePointerEvent::GroupDockModeChanged { mode } => {
+                    HostPointerEvent::GroupDockModeChanged { mode } => {
                         crate::engine::EngineInput::UpdatePointerGroupDockMode {
                             provider,
                             pointer,
@@ -1656,42 +1117,34 @@ impl DockspaceHostFrame<'_> {
         Ok(())
     }
 
-    fn surface_pointer_kind(
+    fn host_pointer_kind(
         &self,
         surface: Option<SurfaceId>,
-        event: SurfacePointerEvent,
+        event: HostPointerEvent,
     ) -> Result<PointerEdgeKind, DockspaceRuntimeError> {
         Ok(match event {
-            SurfacePointerEvent::DockingEnabledChanged { .. }
-            | SurfacePointerEvent::GroupDockModeChanged { .. } => {
+            HostPointerEvent::DockingEnabledChanged { .. }
+            | HostPointerEvent::GroupDockModeChanged { .. } => {
                 unreachable!("targeting directives are semantic inputs, not pointer edges")
             }
-            SurfacePointerEvent::Moved => PointerEdgeKind::Moved,
-            SurfacePointerEvent::Continuation(token) => PointerEdgeKind::Continuation(token),
-            SurfacePointerEvent::ButtonPressed(button) => {
-                PointerEdgeKind::ButtonPressed(surface_button(button))
-            }
-            SurfacePointerEvent::ButtonReleased(button) => {
-                PointerEdgeKind::ButtonReleased(surface_button(button))
-            }
-            SurfacePointerEvent::ContactEnded(button) => {
-                PointerEdgeKind::ContactEnded(surface_button(button))
-            }
-            SurfacePointerEvent::StreamEnded => PointerEdgeKind::StreamEnded,
-            SurfacePointerEvent::CaptureChanged => PointerEdgeKind::CaptureChanged,
-            SurfacePointerEvent::StreamCancelled(reason) => {
-                PointerEdgeKind::StreamCancelled(surface_cancel_reason(reason))
-            }
-            SurfacePointerEvent::Scrolled(scroll) => {
-                PointerEdgeKind::Scrolled(self.surface_scroll_edge(surface, scroll)?)
+            HostPointerEvent::Moved => PointerEdgeKind::Moved,
+            HostPointerEvent::Continuation(token) => PointerEdgeKind::Continuation(token),
+            HostPointerEvent::ButtonPressed(button) => PointerEdgeKind::ButtonPressed(button),
+            HostPointerEvent::ButtonReleased(button) => PointerEdgeKind::ButtonReleased(button),
+            HostPointerEvent::ContactEnded(button) => PointerEdgeKind::ContactEnded(button),
+            HostPointerEvent::StreamEnded => PointerEdgeKind::StreamEnded,
+            HostPointerEvent::CaptureChanged => PointerEdgeKind::CaptureChanged,
+            HostPointerEvent::StreamCancelled(reason) => PointerEdgeKind::StreamCancelled(reason),
+            HostPointerEvent::Scrolled(scroll) => {
+                PointerEdgeKind::Scrolled(self.host_scroll_edge(surface, scroll)?)
             }
         })
     }
 
-    fn surface_scroll_edge(
+    fn host_scroll_edge(
         &self,
         surface: Option<SurfaceId>,
-        event: SurfaceScrollEvent,
+        event: ScrollEvent,
     ) -> Result<ScrollEdge, DockspaceRuntimeError> {
         let authority = surface
             .filter(|surface| {
@@ -1715,29 +1168,6 @@ impl DockspaceHostFrame<'_> {
             ),
             None => Authority::Unknown(AuthorityUnavailableReason::NotReported),
         };
-        let (sequence, phase, delta) = match event.phase {
-            SurfaceScrollPhase::Discrete { delta } => (None, ScrollPhase::Discrete, Some(delta)),
-            SurfaceScrollPhase::Begin { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Begin,
-                delta,
-            ),
-            SurfaceScrollPhase::Update { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Update,
-                Some(delta),
-            ),
-            SurfaceScrollPhase::End { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::End,
-                delta,
-            ),
-            SurfaceScrollPhase::Cancel { sequence, reason } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Cancel(surface_scroll_cancel_reason(reason)),
-                None,
-            ),
-        };
         let physical_coordinates = authority.and_then(|authority| {
             let binding = authority.binding()?;
             let coordinates = self
@@ -1751,27 +1181,12 @@ impl DockspaceHostFrame<'_> {
                 coordinates.coordinate_generation(),
             ))
         });
-        let delta = delta
-            .map(|delta| surface_scroll_delta(delta, physical_coordinates))
-            .transpose()?;
-        ScrollEdge::new(
-            ScrollDeviceId::new(event.device.get()),
-            sequence,
-            phase,
-            delta,
-            Authority::Known(match event.momentum {
-                SurfaceScrollMomentum::Direct => ScrollMomentum::Direct,
-                SurfaceScrollMomentum::Momentum => ScrollMomentum::Momentum,
-            }),
-            Authority::Known(ScrollModifiers::new(
-                event.modifiers.shift,
-                event.modifiers.control,
-                event.modifiers.alt,
-                event.modifiers.command,
-            )),
-            delivery,
-        )
-        .map_err(|_| DockspaceInteractionError::InvalidScrollSample.into())
+        let coordinates = physical_coordinates.map_or(
+            Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            Authority::Known,
+        );
+        ScrollEdge::from_event(event, delivery, coordinates)
+            .map_err(|_| DockspaceInteractionError::InvalidScrollSample.into())
     }
 
     pub(super) fn complete_pointer_input(&mut self) -> Result<(), DockspaceRuntimeError> {
@@ -1813,17 +1228,15 @@ impl DockspaceHostFrame<'_> {
             .session
             .pointer
             .as_ref()
-            .map(RuntimePointerState::provider)
             .ok_or(DockspaceInteractionError::PointerProviderUnavailable)?;
-        self.frame
-            .submit_surface_pointer_journal(provider, journal)?;
+        self.frame.submit_host_pointer_journal(provider, journal)?;
         Ok(())
     }
 
     fn pointer_observation(
         &self,
         candidate: &PointerReceiverCandidate,
-        facts: SurfacePointerReceiverFacts<'_>,
+        facts: HostPointerReceiverFacts<'_>,
     ) -> Result<PointerReceiverObservation, DockspaceRuntimeError> {
         if !candidate.receiver_is_applicable() {
             return Ok(PointerReceiverObservation::NotApplicable);
@@ -1899,74 +1312,15 @@ impl DockspaceHostFrame<'_> {
     }
 }
 
-const fn surface_button(button: SurfacePointerButton) -> PointerButton {
-    match button {
-        SurfacePointerButton::Primary => PointerButton::Primary,
-        SurfacePointerButton::Secondary => PointerButton::Secondary,
-        SurfacePointerButton::Middle => PointerButton::Middle,
-        SurfacePointerButton::Other(button) => PointerButton::Other(button),
-    }
-}
-
-const fn surface_capture(capture: SurfacePointerCapture) -> Authority<PointerCaptureOwner> {
+const fn host_capture(capture: HostPointerCapture) -> Authority<PointerCaptureOwner> {
     match capture {
-        SurfacePointerCapture::ProviderEndpoint => {
+        HostPointerCapture::ProviderEndpoint => {
             Authority::Known(PointerCaptureOwner::ProviderEndpoint)
         }
-        SurfacePointerCapture::Foreign => Authority::Known(PointerCaptureOwner::Foreign),
-        SurfacePointerCapture::None => Authority::Known(PointerCaptureOwner::None),
-        SurfacePointerCapture::Unknown => {
-            Authority::Unknown(AuthorityUnavailableReason::NotReported)
-        }
+        HostPointerCapture::Foreign => Authority::Known(PointerCaptureOwner::Foreign),
+        HostPointerCapture::None => Authority::Known(PointerCaptureOwner::None),
+        HostPointerCapture::Unknown => Authority::Unknown(AuthorityUnavailableReason::NotReported),
     }
-}
-
-const fn surface_cancel_reason(reason: SurfacePointerCancelReason) -> PointerStreamCancelReason {
-    match reason {
-        SurfacePointerCancelReason::ExplicitCancellation => {
-            PointerStreamCancelReason::ExplicitCancellation
-        }
-        SurfacePointerCancelReason::DeviceRemoved => PointerStreamCancelReason::DeviceRemoved,
-        SurfacePointerCancelReason::ExplicitPlatformCancellation => {
-            PointerStreamCancelReason::ExplicitPlatformCancellation
-        }
-        SurfacePointerCancelReason::BindingRetired => PointerStreamCancelReason::BindingRetired,
-    }
-}
-
-const fn surface_scroll_cancel_reason(reason: SurfaceScrollCancelReason) -> ScrollCancelReason {
-    match reason {
-        SurfaceScrollCancelReason::PlatformCancelled => ScrollCancelReason::PlatformCancelled,
-        SurfaceScrollCancelReason::BindingRetired => ScrollCancelReason::BindingRetired,
-        SurfaceScrollCancelReason::DeviceRemoved => ScrollCancelReason::DeviceRemoved,
-        SurfaceScrollCancelReason::ProviderReset => ScrollCancelReason::ProviderReset,
-    }
-}
-
-fn surface_scroll_delta(
-    delta: SurfaceScrollDelta,
-    coordinates: Option<PhysicalScrollCoordinates>,
-) -> Result<ScrollDelta, DockspaceRuntimeError> {
-    let (x, y) = match delta {
-        SurfaceScrollDelta::PhysicalPixels { x, y }
-        | SurfaceScrollDelta::LogicalPoints { x, y }
-        | SurfaceScrollDelta::Lines { x, y }
-        | SurfaceScrollDelta::Pages { x, y } => (x, y),
-    };
-    let vector = FiniteScrollVector::new(x, y)
-        .map_err(|_| DockspaceInteractionError::InvalidScrollSample)?;
-    Ok(match delta {
-        SurfaceScrollDelta::PhysicalPixels { .. } => ScrollDelta::PhysicalPixels {
-            delta: vector,
-            coordinates: coordinates.map_or_else(
-                || Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                Authority::Known,
-            ),
-        },
-        SurfaceScrollDelta::LogicalPoints { .. } => ScrollDelta::LogicalPoints(vector),
-        SurfaceScrollDelta::Lines { .. } => ScrollDelta::Lines(vector),
-        SurfaceScrollDelta::Pages { .. } => ScrollDelta::Pages(vector),
-    })
 }
 
 fn delivery_fact(
@@ -2292,29 +1646,29 @@ mod tests {
             PresentedDockReceiver::from_projection_region(projection, target.id()).unwrap();
         for (facts, expected) in [
             (
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&current),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&current),
                 PointerReceiverHoverHitDisposition::Dock(target.id()),
             ),
             (
-                SurfacePointerReceiverFacts::unknown().with_hover(&receiver),
+                HostPointerReceiverFacts::unknown().with_hover(&receiver),
                 PointerReceiverHoverHitDisposition::Dock(target.id()),
             ),
             (
-                SurfacePointerReceiverFacts::unknown().with_empty_hover_lane(&current),
+                HostPointerReceiverFacts::unknown().with_empty_hover_lane(&current),
                 PointerReceiverHoverHitDisposition::EmptyLane,
             ),
             (
-                SurfacePointerReceiverFacts::blocked_hover(&current),
+                HostPointerReceiverFacts::blocked_hover(&current),
                 PointerReceiverHoverHitDisposition::Blocked,
             ),
             (
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerReceiverFacts::unknown(),
                 PointerReceiverHoverHitDisposition::Unknown(
                     PointerReceiverUnknownReason::PresentationAuthorityUnavailable,
                 ),
             ),
             (
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&previous),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&previous),
                 PointerReceiverHoverHitDisposition::Unknown(
                     PointerReceiverUnknownReason::PresentationAuthorityUnavailable,
                 ),
@@ -2329,7 +1683,7 @@ mod tests {
                 assert_eq!(observation.point(), Some(point));
             }
         }
-        let clear = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&current);
+        let clear = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&current);
         let empty_point = LogicalPoint::new(900.0, 700.0).unwrap();
         assert_eq!(
             hover_fact(frame.view(), Some(surface), Some(empty_point), clear.hover)

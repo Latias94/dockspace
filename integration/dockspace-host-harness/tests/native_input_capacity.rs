@@ -6,8 +6,8 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceSession, HostInputOutcome, HostWindowToken, NativeDesktopPointerLocation,
     NativeDesktopPosition, NativeHostCapabilities, NativeHostErrorKind, NativeInputStorageLimit,
-    NativePointerButton, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, SurfaceUnavailableReason,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, PointerButton, PointerId, SurfaceUnavailableReason,
 };
 use std::num::NonZeroUsize;
 
@@ -468,7 +468,7 @@ fn bounded_native_host_retries_failed_enrollment_and_unaccepted_input_through_pu
     assert!(session.has_pending_native_input());
     assert_eq!(session.prepare_native_pointer_capacity().unwrap(), Some(0));
     let moved = NativePointerInput::new(
-        NativePointerId::new(7),
+        PointerId::new(7),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -567,8 +567,8 @@ fn one_public_binding_terminal_fact_fits_one_slot_after_five_independent_pressed
     let binding = *binding;
     let press = |pointer| {
         NativePointerInput::new(
-            NativePointerId::new(pointer),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(pointer),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
                 NativePointerHover::Unknown,

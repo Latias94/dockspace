@@ -209,9 +209,9 @@ fn fractional_split_and_contained_layouts_do_not_emit_unaligned_debug_overlays()
 #[test]
 fn ordered_pointer_transport_preserves_explicit_batch_clock_and_unknown_samples() {
     use dockspace::runtime::{
-        DockspaceRuntimeErrorKind, HostPointerInput, HostPointerRoute, PointerDeviceKind,
-        PointerEventMetadata, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-        SurfacePointerReceiverFacts,
+        DockspaceRuntimeErrorKind, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
+        PointerId,
     };
 
     let context = Context::default();
@@ -250,12 +250,12 @@ fn ordered_pointer_transport_preserves_explicit_batch_clock_and_unknown_samples(
     let error = frame
         .submit_host_pointer(
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 HostPointerRoute::Unknown,
                 HostPointerRoute::Unknown,
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::unknown(),
             )
             .with_metadata(PointerEventMetadata::new(
                 PointerDeviceKind::Unknown,
@@ -338,8 +338,7 @@ fn stationary_hover_selects_at_its_deadline_across_repainted_outputs_and_keeps_d
         }
         {
             use dockspace::runtime::{
-                HostPointerInput, HostPointerRoute, SurfacePointerCapture,
-                SurfacePointerReceiverFacts,
+                HostPointerCapture, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
             };
             let surface = dockspace.session.presented_surface(SURFACE).unwrap();
             let mut unknown_clock = dockspace.session.begin_host_frame().unwrap();
@@ -356,8 +355,8 @@ fn stationary_hover_selects_at_its_deadline_across_repainted_outputs_and_keeps_d
                         .unwrap(),
                     ),
                     HostPointerRoute::new(surface, wake.position()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                 ))
                 .unwrap();
             unknown_clock

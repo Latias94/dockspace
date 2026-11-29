@@ -7,9 +7,9 @@ use dockspace::{
     geometry::{LogicalRect, LogicalSize},
     model::{ItemId, TabKey, TabLabel},
     runtime::{
-        DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceUpdate,
-        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
-        SurfacePointerButton, SurfacePointerCancelReason, SurfacePointerEvent, TabStripMetrics,
+        DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceUpdate, HostPointerEvent,
+        PointerButton, PointerCancelReason, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Request, TabStripMetrics,
     },
 };
 use open_gpui::{
@@ -546,7 +546,7 @@ impl DockspaceElement {
             if input::queue(
                 &mut shared.borrow_mut(),
                 serial,
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 event.position,
                 geometry,
                 &hitboxes,
@@ -571,7 +571,7 @@ impl DockspaceElement {
             if input::queue(
                 &mut shared.borrow_mut(),
                 serial,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 event.position,
                 geometry,
                 &hitboxes,
@@ -592,7 +592,7 @@ impl DockspaceElement {
             if input::queue(
                 &mut shared.borrow_mut(),
                 serial,
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 event.position,
                 geometry,
                 &hitboxes,
@@ -619,7 +619,7 @@ impl DockspaceElement {
             if input::queue(
                 &mut shared.borrow_mut(),
                 serial,
-                SurfacePointerEvent::DockingEnabledChanged { enabled },
+                HostPointerEvent::DockingEnabledChanged { enabled },
                 position,
                 geometry,
                 &hitboxes,
@@ -646,9 +646,7 @@ impl DockspaceElement {
             input::queue(
                 &mut shared.borrow_mut(),
                 serial,
-                SurfacePointerEvent::StreamCancelled(
-                    SurfacePointerCancelReason::ExplicitCancellation,
-                ),
+                HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitCancellation),
                 window.mouse_position(),
                 geometry,
                 &hitboxes,
@@ -678,8 +676,8 @@ impl DockspaceElement {
             input::queue(
                 &mut host,
                 serial,
-                SurfacePointerEvent::StreamCancelled(
-                    SurfacePointerCancelReason::ExplicitPlatformCancellation,
+                HostPointerEvent::StreamCancelled(
+                    PointerCancelReason::ExplicitPlatformCancellation,
                 ),
                 position,
                 geometry,

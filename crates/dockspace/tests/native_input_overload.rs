@@ -6,8 +6,8 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceSession, HostInputOutcome, NativeDesktopPointerLocation, NativeDesktopPosition,
     NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, SurfaceUnavailableReason,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, PointerId,
+    SurfaceUnavailableReason,
 };
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ fn overload_terminal_remains_available_after_the_entire_ordinary_input_budget_is
     session
         .record_native_pointer_sequence((0..256).map(|_| {
             NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,

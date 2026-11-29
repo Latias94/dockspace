@@ -1,4 +1,10 @@
 use super::*;
+use crate::presentation::observation::PresentationLedger;
+
+fn native_scope(domain: EngineAuthorityDomainId) -> PointerProviderScope {
+    let host = PresentationLedger::new(domain).create_host().unwrap();
+    PointerProviderScope::NativeJoined(host)
+}
 
 fn journal(previous: u64, pointer: u64, kind: PointerEdgeKind) -> PointerEdgeJournal {
     let sequence = PointerEdgeSequence::new(previous + 1);
@@ -23,12 +29,10 @@ fn journal(previous: u64, pointer: u64, kind: PointerEdgeKind) -> PointerEdgeJou
 
 #[test]
 fn overload_revokes_capture_and_old_candidates_without_resetting_identity_or_watermark() {
-    let mut ledger = PointerJournalLedger::new(EngineAuthorityDomainId::new_for_test(701));
+    let domain = EngineAuthorityDomainId::new_for_test(701);
+    let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
-        .create_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
+        .create_provider(native_scope(domain), PointerEdgeSequence::new(0))
         .unwrap();
     let mut old_streams = Vec::new();
     for (previous, pointer) in [(0, 1), (1, 2)] {
@@ -97,10 +101,7 @@ fn overload_rejects_a_foreign_or_retired_lease_without_clearing_live_state() {
     let domain = EngineAuthorityDomainId::new_for_test(702);
     let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
-        .create_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
+        .create_provider(native_scope(domain), PointerEdgeSequence::new(0))
         .unwrap();
     let prepared = ledger
         .prepare_candidate(
@@ -110,20 +111,18 @@ fn overload_rejects_a_foreign_or_retired_lease_without_clearing_live_state() {
         .unwrap();
     ledger.commit_prepared(prepared).unwrap();
     let before = ledger.clone();
+    let foreign_domain = EngineAuthorityDomainId::new_for_test(703);
     let foreign = PointerInputLease::new(
-        EngineAuthorityDomainId::new_for_test(703),
+        foreign_domain,
         lease.incarnation(),
-        PointerProviderScope::DesktopGlobal,
+        native_scope(foreign_domain),
     );
     assert!(ledger.cancel_live_streams_for_reset(foreign).is_err());
     assert_eq!(ledger, before);
 
     ledger.retire_provider(lease).unwrap();
     let successor = ledger
-        .create_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(1),
-        )
+        .create_provider(lease.scope(), PointerEdgeSequence::new(1))
         .unwrap();
     let prepared = ledger
         .prepare_candidate(
@@ -140,12 +139,10 @@ fn overload_rejects_a_foreign_or_retired_lease_without_clearing_live_state() {
 #[test]
 fn overload_roster_resync_recovers_complete_authority_without_fabricating_release() {
     for still_held in [false, true] {
-        let mut ledger = PointerJournalLedger::new(EngineAuthorityDomainId::new_for_test(704));
+        let domain = EngineAuthorityDomainId::new_for_test(704);
+        let mut ledger = PointerJournalLedger::new(domain);
         let lease = ledger
-            .create_provider(
-                PointerProviderScope::DesktopGlobal,
-                PointerEdgeSequence::new(0),
-            )
+            .create_provider(native_scope(domain), PointerEdgeSequence::new(0))
             .unwrap();
         let prepared = ledger
             .prepare_candidate(
@@ -220,12 +217,10 @@ fn overload_roster_resync_recovers_complete_authority_without_fabricating_releas
 #[test]
 fn overload_roster_resync_accepts_fresh_watermark_after_press_release_but_rejects_stale_and_foreign()
  {
-    let mut ledger = PointerJournalLedger::new(EngineAuthorityDomainId::new_for_test(705));
+    let domain = EngineAuthorityDomainId::new_for_test(705);
+    let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
-        .create_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
+        .create_provider(native_scope(domain), PointerEdgeSequence::new(0))
         .unwrap();
     let prepared = ledger
         .prepare_candidate(
@@ -262,10 +257,11 @@ fn overload_roster_resync_accepts_fresh_watermark_after_press_release_but_reject
         ledger.prepare_candidate(lease, checkpoint(1)),
         Err(PointerJournalLedgerError::JournalReplay { .. })
     ));
+    let foreign_domain = EngineAuthorityDomainId::new_for_test(706);
     let foreign = PointerInputLease::new(
-        EngineAuthorityDomainId::new_for_test(706),
+        foreign_domain,
         lease.incarnation(),
-        PointerProviderScope::DesktopGlobal,
+        native_scope(foreign_domain),
     );
     assert!(matches!(
         ledger.prepare_candidate(foreign, checkpoint(3)),

@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::geometry::PhysicalPoint;
+use crate::input::journal::{DesktopDockRoute, DesktopRouteFact, PointerEventDeliveryOwner};
 use crate::model::{DockPlacement, DockspaceActionOutcome, DockspaceActionRejection};
 use crate::runtime::DockspaceSession;
 
@@ -2135,26 +2137,18 @@ fn product_native_root_to_contained_waits_for_presented_target_before_transfer()
     let version_before_press = fixture.engine.version();
     let provider = fixture
         .engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                fixture.presentation_host,
-                SurfaceLocalPointerEndpoint::Logical(TARGET_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("the target surface pointer provider mints");
+        .create_host_local_pointer_provider(fixture.presentation_host, PointerEdgeSequence::new(0))
+        .expect("the target presentation host's pointer provider mints");
     let mut press = begin_test_host_frame(&fixture.engine, fixture.presentation_host);
+    let journal = host_pointer_journal(
+        &press,
+        TARGET_SURFACE,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        target_point,
+    );
     press
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    target_point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("the unrelated primary press stages");
     let projection = press
         .view()
@@ -2183,17 +2177,15 @@ fn product_native_root_to_contained_waits_for_presented_target_before_transfer()
             .expect("the primary press receipt batch is exact"),
         )
         .expect("the primary press receipt stages");
+    let journal = host_pointer_journal(
+        &press,
+        TARGET_SURFACE,
+        1,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        target_point,
+    );
     press
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                1,
-                [(
-                    PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                    target_point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("the unrelated primary release stages");
     let release_candidate = press
         .pointer_receiver_candidates()
@@ -2254,11 +2246,11 @@ fn product_native_root_to_contained_waits_for_presented_target_before_transfer()
     }));
     let mut drain = provider
         .drain()
-        .expect("the committed surface-local producer drains");
+        .expect("the committed host-local producer drains");
     let retirement = fixture
         .engine
-        .retire_quiesced_surface_local_pointer_provider(&mut drain)
-        .expect("the drained surface-local producer retires");
+        .retire_quiesced_host_local_pointer_provider(&mut drain)
+        .expect("the drained host-local producer retires");
     assert!(!retirement.interaction_changed());
     assert!(retirement.repaint_required());
     assert_eq!(
@@ -2903,8 +2895,58 @@ fn root_presentation_transitions_share_one_pending_reservation() {
     assert!(different_root.platform_effects().is_empty());
 }
 
+fn native_source_pointer_journal(
+    frame: &CoreHostFrame,
+    previous: u64,
+    kind: PointerEdgeKind,
+    point: LogicalPoint,
+) -> PointerEdgeJournal {
+    let view = frame.view();
+    let projection = view
+        .interaction_projection(SOURCE_SURFACE)
+        .expect("the native source must have a presented output");
+    let authority = projection.authority();
+    let binding = authority.binding().expect("the source output is native");
+    let coordinates = view
+        .viewport()
+        .registry()
+        .placement_record(binding)
+        .and_then(|record| record.coordinates())
+        .expect("the native source has current placement coordinates");
+    let client = coordinates
+        .surface_client_geometry()
+        .surface_to_client(point)
+        .expect("the source point maps to the native client");
+    let origin = coordinates
+        .content_bounds()
+        .expect("the native source has desktop content bounds")
+        .min();
+    let desktop = PhysicalPoint::new(origin.x() + client.x(), origin.y() + client.y())
+        .expect("the native source point maps to the desktop");
+    let route = DesktopRouteFact::dock(DesktopDockRoute::new(
+        binding,
+        authority.coordinate_generation(),
+        desktop,
+        point,
+    ));
+    let previous = PointerEdgeSequence::new(previous);
+    let sequence = previous
+        .checked_next()
+        .expect("test pointer sequence must advance");
+    let edge = PointerEdge::new_with_delivery(
+        sequence,
+        TEST_POINTER,
+        kind,
+        PointerEdgeLocation::Desktop { route },
+        Authority::Known(PointerEventDeliveryOwner::Native(binding.window())),
+        Authority::Known(PointerCaptureOwner::Native(binding.window())),
+    );
+    PointerEdgeJournal::new(previous, sequence, vec![edge])
+        .expect("the native source pointer edge must be contiguous")
+}
+
 #[test]
-fn active_surface_local_drag_rejects_programmatic_native_tear_off_atomically() {
+fn active_native_drag_rejects_programmatic_native_tear_off_atomically() {
     let mut policy = DockPolicy::default();
     policy.set_allow_native_surfaces(true);
     let mut fixture = background_fixture(policy);
@@ -2935,29 +2977,19 @@ fn active_surface_local_drag_rejects_programmatic_native_tear_off_atomically() {
         .expect("the drag threshold crossing point must be finite");
     let version = fixture.engine.version();
     let workspace_before = fixture.engine.workspace().clone();
-    let binding = background_source_binding(&fixture);
     let provider = fixture
         .engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                fixture.presentation_host,
-                SurfaceLocalPointerEndpoint::Native(binding),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_test_native_pointer_provider(fixture.presentation_host, PointerEdgeSequence::new(0))
         .expect("the native source pointer provider mints");
     let mut frame = begin_test_host_frame(&fixture.engine, fixture.presentation_host);
+    let journal = native_source_pointer_journal(
+        &frame,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        point,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_pointer_journal(provider, journal)
         .expect("the source tab press stages");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -2985,11 +3017,9 @@ fn active_surface_local_drag_rejects_programmatic_native_tear_off_atomically() {
             .expect("the tab press receipt batch is exact"),
         )
         .expect("the tab press receipt stages");
+    let journal = native_source_pointer_journal(&frame, 1, PointerEdgeKind::Moved, moved);
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(1, [(PointerEdgeKind::Moved, moved)]),
-        )
+        .submit_pointer_journal(provider, journal)
         .expect("the threshold crossing move stages");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -3043,10 +3073,7 @@ fn active_surface_local_drag_rejects_programmatic_native_tear_off_atomically() {
 
     let mut frame = begin_test_host_frame(&fixture.engine, fixture.presentation_host);
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(provider.committed_through().get(), []),
-        )
+        .submit_pointer_journal(provider, empty_pointer_journal(PointerEdgeSequence::new(2)))
         .expect("the tear-off frame stages the active producer's empty checkpoint");
     frame
         .submit_pointer_receiver_receipts(
@@ -3214,29 +3241,19 @@ fn pending_native_create_reserves_complete_source_root_for_shared_and_public_com
             .region(region)
             .expect("the source tab receiver remains present"),
     );
-    let binding = background_source_binding(&fixture);
     let provider = fixture
         .engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                fixture.presentation_host,
-                SurfaceLocalPointerEndpoint::Native(binding),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_test_native_pointer_provider(fixture.presentation_host, PointerEdgeSequence::new(0))
         .expect("the reserved native source pointer provider mints");
     let mut frame = begin_test_host_frame(&fixture.engine, fixture.presentation_host);
+    let journal = native_source_pointer_journal(
+        &frame,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        point,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_pointer_journal(provider, journal)
         .expect("the competing source tab press stages");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -3328,10 +3345,7 @@ fn pending_native_create_reserves_complete_source_root_for_shared_and_public_com
 
     let mut frame = begin_test_host_frame(&fixture.engine, fixture.presentation_host);
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(provider.committed_through().get(), []),
-        )
+        .submit_pointer_journal(provider, empty_pointer_journal(PointerEdgeSequence::new(1)))
         .expect("the command frame stages the active producer's empty checkpoint");
     frame
         .submit_pointer_receiver_receipts(

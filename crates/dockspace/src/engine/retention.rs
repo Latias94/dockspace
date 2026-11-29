@@ -51,7 +51,7 @@ impl DockEngine {
         let pointer_host = self
             .pointer_journal
             .active_lease()
-            .and_then(|lease| lease.scope().local_host());
+            .map(|lease| lease.scope().host());
         let candidates = self
             .presentation_authority
             .presentation
@@ -300,7 +300,7 @@ impl DockEngine {
         let retired_pointer_provider = candidate
             .pointer_journal
             .active_lease()
-            .filter(|provider| provider.scope().local_host() == Some(host));
+            .filter(|provider| provider.scope().host() == host);
         if let Some(provider) = retired_pointer_provider {
             candidate
                 .pointer_journal

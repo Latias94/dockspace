@@ -18,11 +18,11 @@ use dockspace::runtime::{
     HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
     NativeHostCapability, NativeHostErrorKind, NativeLocalCoordinateError, NativeLocalCoordinates,
     NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativeLocalPointerSample, NativePointerButton as Button, NativePointerEvent as Event,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePaintProgramOperation as Operation,
+    NativeLocalPointerSample, NativePointerEvent as Event, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose,
+    NativeReceiverQuery, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput,
+    PointerButton as Button, PointerId, SurfacePaintProgramOperation as Operation,
     SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
     SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
 };
@@ -34,7 +34,7 @@ const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
 const OTHER: ItemId = ItemId::new(4);
-const POINTER: NativePointerId = NativePointerId::new(17);
+const POINTER: PointerId = PointerId::new(17);
 
 fn size(width: f64, height: f64) -> PhysicalSize {
     PhysicalSize::new(width, height).unwrap()

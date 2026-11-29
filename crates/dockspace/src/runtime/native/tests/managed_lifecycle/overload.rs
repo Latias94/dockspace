@@ -225,8 +225,8 @@ fn pressed_session() -> (DockspaceSession, NativeSurfaceBinding, PresentedReceiv
         .expect("the source desktop point is finite");
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(desktop),
                 NativePointerHover::Dock(binding.window()),
@@ -261,7 +261,7 @@ fn native_input(
     point: LogicalPoint,
 ) -> NativePointerInput {
     NativePointerInput::new(
-        NativePointerId::new(pointer),
+        PointerId::new(pointer),
         event,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Exact(
@@ -345,7 +345,7 @@ fn backend_reset_then_same_pointer_press_rebinds_the_presented_receiver_in_one_b
             .record_native_pointer(native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 receiver.center(),
             ))
             .unwrap();
@@ -399,7 +399,7 @@ fn overload_cancel_allows_a_held_pointer_to_press_again_with_a_fresh_stream() {
         .record_native_pointer(native_input(
             binding,
             1,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             receiver.center(),
         ))
         .expect("a held pointer may start over without an invented release");
@@ -503,14 +503,14 @@ fn overload_cancel_ends_gesture_and_owned_and_suppressed_scroll_idempotently() {
                 .expect("the overflowing strip publishes a real scroll receiver")
         };
         let begin = |token| {
-            NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                NativeScrollDeviceId::new(1),
-                NativeScrollPhase::Begin {
-                    sequence: NativeScrollSequenceId::new(token),
+            NativePointerEvent::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Begin {
+                    sequence: ScrollSequenceId::new(token),
                     delta: None,
                 },
-                NativeScrollMomentum::Direct,
-                NativeScrollModifiers::Exact {
+                ScrollMomentum::Direct,
+                ScrollModifiers::Exact {
                     shift: false,
                     control: false,
                     alt: false,
@@ -523,7 +523,7 @@ fn overload_cancel_ends_gesture_and_owned_and_suppressed_scroll_idempotently() {
                 native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonPressed(PointerButton::Primary),
                     tab.center(),
                 ),
                 native_input(binding, 2, begin(41), scroll_receiver.center()),
@@ -654,7 +654,7 @@ fn overload_cancel_restores_durable_contained_projection_without_changing_worksp
             native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 receiver.center(),
             ),
             native_input(binding, 1, NativePointerEvent::Moved, moved),
@@ -817,14 +817,14 @@ fn overload_cancel_preserves_delivered_contained_release_and_its_successor_outpu
                 native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonPressed(PointerButton::Primary),
                     receiver.center(),
                 ),
                 native_input(binding, 1, NativePointerEvent::Moved, moved),
                 native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonReleased(PointerButton::Primary),
                     moved,
                 ),
             ])
@@ -869,14 +869,14 @@ fn overload_cancel_preserves_a_release_accepted_earlier_in_the_same_frame() {
             native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 receiver.center(),
             ),
             native_input(binding, 1, NativePointerEvent::Moved, moved),
             native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 moved,
             ),
         ])
@@ -956,14 +956,14 @@ fn overload_cancel_preserves_delivered_drag_release_and_its_successor_output() {
                 native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonPressed(PointerButton::Primary),
                     receiver.center(),
                 ),
                 native_input(binding, 1, NativePointerEvent::Moved, target.center()),
                 native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonReleased(PointerButton::Primary),
                     target.center(),
                 ),
             ])
@@ -1099,8 +1099,8 @@ fn overload_roster_resync_restores_authority_only_after_commit_and_real_release(
         ));
         let roster = if still_held {
             NativePointerRoster::Exact(vec![NativePointerState::new(
-                NativePointerId::new(1),
-                [NativePointerButton::Primary],
+                PointerId::new(1),
+                [PointerButton::Primary],
                 NativePointerOwner::Native(binding.window()),
             )])
         } else {
@@ -1148,7 +1148,7 @@ fn overload_roster_resync_restores_authority_only_after_commit_and_real_release(
                 .record_native_pointer(native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonReleased(PointerButton::Primary),
                     receiver.center(),
                 ))
                 .unwrap();
@@ -1168,7 +1168,7 @@ fn overload_roster_resync_restores_authority_only_after_commit_and_real_release(
                 .record_native_pointer(native_input(
                     binding,
                     1,
-                    NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                    NativePointerEvent::ButtonPressed(PointerButton::Primary),
                     receiver.center(),
                 ))
                 .unwrap();
@@ -1225,13 +1225,13 @@ fn overload_roster_resync_recovers_after_later_press_and_release() {
             native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 receiver.center(),
             ),
             native_input(
                 binding,
                 1,
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 receiver.center(),
             ),
         ])

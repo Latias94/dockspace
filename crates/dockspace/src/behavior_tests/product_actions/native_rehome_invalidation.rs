@@ -4,10 +4,10 @@ use super::*;
 
 use crate::geometry::PhysicalPoint;
 use crate::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton,
-    NativePointerCancelReason, NativePointerEvent, NativePointerHover, NativePointerId,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
     NativePointerInput, NativePointerOwner, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeSurfacePlacement, NativeWindowHit, PaintedSurfaceOutput,
+    NativeSurfacePlacement, NativeWindowHit, PaintedSurfaceOutput, PointerButton,
+    PointerCancelReason, PointerId,
 };
 
 const TARGET_SURFACE: SurfaceId = SurfaceId::new(40);
@@ -131,10 +131,10 @@ fn assert_fresh_drag_on_survivor(session: &mut DockspaceSession, root: NativeSur
         .unwrap();
     commit_managed_native_frame(session);
     let moved = PhysicalPoint::new(position.x() + 35.0, position.y() + 45.0).unwrap();
-    let pointer = NativePointerId::new(1);
+    let pointer = PointerId::new(1);
     for (event, position) in [
         (
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             PhysicalPoint::new(position.x(), position.y()).unwrap(),
         ),
         (NativePointerEvent::Moved, moved),
@@ -184,9 +184,7 @@ fn assert_fresh_drag_on_survivor(session: &mut DockspaceSession, root: NativeSur
     session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::StreamCancelled(
-                NativePointerCancelReason::ExplicitPlatformCancellation,
-            ),
+            NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
                 NativePointerHover::Unknown,

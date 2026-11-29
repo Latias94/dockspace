@@ -2,9 +2,8 @@
 
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativePointerEvent, NativeScrollCancelReason, NativeScrollDelta, NativeScrollEvent,
-    NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase, NativeScrollSequenceId,
-    NativeWindowBinding, NativeWorkAreaBinding,
+    NativePointerEvent, NativeWindowBinding, NativeWorkAreaBinding, ScrollCancelReason,
+    ScrollDelta, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
 };
 use winit::event::{MouseScrollDelta, TouchPhase, WindowEvent};
 
@@ -21,7 +20,7 @@ pub(super) enum NativeScrollState {
     Idle,
     /// One winit phaseful sequence still maps to a live core sequence.
     Live {
-        sequence: NativeScrollSequenceId,
+        sequence: ScrollSequenceId,
         delivery: Option<NativeWindowBinding>,
     },
     /// Core closed the provider tail; ignore late phases from that binding.
@@ -34,7 +33,7 @@ impl NativePointerTranslator {
     pub(super) fn scroll(
         &mut self,
         device: NativeInputDeviceKey,
-        delta: NativeScrollDelta,
+        delta: ScrollDelta,
         phase: TouchPhase,
         record: &NativeWindowEventRecord,
         routes: NativePointerRoutes,
@@ -53,7 +52,7 @@ impl NativePointerTranslator {
         };
         let modifiers = match record.event() {
             WindowEvent::MouseWheel { facts, .. } => native_modifiers(facts),
-            WindowEvent::PanGesture { .. } => NativeScrollModifiers::Unknown,
+            WindowEvent::PanGesture { .. } => ScrollModifiers::Unknown,
             _ => unreachable!("scroll translation only receives wheel or pan records"),
         };
         let delivery = exact_delivery_binding(routes.delivery());
@@ -77,22 +76,22 @@ impl NativePointerTranslator {
                 sequence: next_sequence,
                 delivery,
             };
-            let cancelled = NativeScrollEvent::new(
+            let cancelled = ScrollEvent::new(
                 device.scroll_device,
-                NativeScrollPhase::Cancel {
+                ScrollPhase::Cancel {
                     sequence: active_sequence,
-                    reason: NativeScrollCancelReason::PlatformCancelled,
+                    reason: ScrollCancelReason::PlatformCancelled,
                 },
-                NativeScrollMomentum::Unknown,
-                NativeScrollModifiers::Unknown,
+                ScrollMomentum::Unknown,
+                ScrollModifiers::Unknown,
             );
-            let started = NativeScrollEvent::new(
+            let started = ScrollEvent::new(
                 device.scroll_device,
-                NativeScrollPhase::Begin {
+                ScrollPhase::Begin {
                     sequence: next_sequence,
                     delta: Some(delta),
                 },
-                NativeScrollMomentum::Unknown,
+                ScrollMomentum::Unknown,
                 modifiers,
             );
             return NativePointerTranslation::Restart {
@@ -119,10 +118,10 @@ impl NativePointerTranslator {
         };
         device.scroll = next_state;
 
-        let event = NativeScrollEvent::new(
+        let event = ScrollEvent::new(
             device.scroll_device,
             phase,
-            NativeScrollMomentum::Unknown,
+            ScrollMomentum::Unknown,
             modifiers,
         );
         NativePointerTranslation::Input(native_input(
@@ -138,15 +137,15 @@ impl NativePointerTranslator {
 fn translate_scroll_phase(
     state: NativeScrollState,
     phase: TouchPhase,
-    delta: NativeScrollDelta,
+    delta: ScrollDelta,
     event_delivery: Option<NativeWindowBinding>,
     next_scroll_sequence: &mut u64,
-) -> Option<(NativeScrollPhase, NativeScrollState)> {
+) -> Option<(ScrollPhase, NativeScrollState)> {
     match (state, phase) {
         (NativeScrollState::Idle | NativeScrollState::Retired { .. }, TouchPhase::Started) => {
             let sequence = allocate_scroll_sequence(next_scroll_sequence)?;
             Some((
-                NativeScrollPhase::Begin {
+                ScrollPhase::Begin {
                     sequence,
                     delta: Some(delta),
                 },
@@ -160,20 +159,20 @@ fn translate_scroll_phase(
             NativeScrollState::Live { sequence, delivery },
             TouchPhase::Started | TouchPhase::Moved,
         ) => Some((
-            NativeScrollPhase::Update { sequence, delta },
+            ScrollPhase::Update { sequence, delta },
             NativeScrollState::Live { sequence, delivery },
         )),
         (NativeScrollState::Live { sequence, .. }, TouchPhase::Ended) => Some((
-            NativeScrollPhase::End {
+            ScrollPhase::End {
                 sequence,
                 delta: Some(delta),
             },
             NativeScrollState::Idle,
         )),
         (NativeScrollState::Live { sequence, .. }, TouchPhase::Cancelled) => Some((
-            NativeScrollPhase::Cancel {
+            ScrollPhase::Cancel {
                 sequence,
-                reason: NativeScrollCancelReason::PlatformCancelled,
+                reason: ScrollCancelReason::PlatformCancelled,
             },
             NativeScrollState::Idle,
         )),
@@ -182,36 +181,32 @@ fn translate_scroll_phase(
                 delivery: Some(retired),
             },
             TouchPhase::Moved,
-        ) if event_delivery.is_some() && event_delivery != Some(retired) => Some((
-            NativeScrollPhase::Discrete { delta },
-            NativeScrollState::Idle,
-        )),
+        ) if event_delivery.is_some() && event_delivery != Some(retired) => {
+            Some((ScrollPhase::Discrete { delta }, NativeScrollState::Idle))
+        }
         (NativeScrollState::Retired { .. }, _) => None,
-        (NativeScrollState::Idle, TouchPhase::Moved) => Some((
-            NativeScrollPhase::Discrete { delta },
-            NativeScrollState::Idle,
-        )),
-        (NativeScrollState::Idle, TouchPhase::Ended) => (!is_zero_delta(delta)).then_some((
-            NativeScrollPhase::Discrete { delta },
-            NativeScrollState::Idle,
-        )),
+        (NativeScrollState::Idle, TouchPhase::Moved) => {
+            Some((ScrollPhase::Discrete { delta }, NativeScrollState::Idle))
+        }
+        (NativeScrollState::Idle, TouchPhase::Ended) => (!is_zero_delta(delta))
+            .then_some((ScrollPhase::Discrete { delta }, NativeScrollState::Idle)),
         (NativeScrollState::Idle, TouchPhase::Cancelled) => None,
     }
 }
 
-fn allocate_scroll_sequence(next_scroll_sequence: &mut u64) -> Option<NativeScrollSequenceId> {
+fn allocate_scroll_sequence(next_scroll_sequence: &mut u64) -> Option<ScrollSequenceId> {
     let next = next_scroll_sequence.checked_add(1)?;
     *next_scroll_sequence = next;
-    Some(NativeScrollSequenceId::new(next))
+    Some(ScrollSequenceId::new(next))
 }
 
-pub(super) fn delta_value(delta: &MouseScrollDelta) -> Option<NativeScrollDelta> {
+pub(super) fn delta_value(delta: &MouseScrollDelta) -> Option<ScrollDelta> {
     let delta = match delta {
-        MouseScrollDelta::LineDelta(x, y) => NativeScrollDelta::Lines {
+        MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines {
             x: f64::from(*x),
             y: f64::from(*y),
         },
-        MouseScrollDelta::PixelDelta(position) => NativeScrollDelta::PhysicalPixels {
+        MouseScrollDelta::PixelDelta(position) => ScrollDelta::PhysicalPixels {
             x: position.x,
             y: position.y,
         },
@@ -219,29 +214,29 @@ pub(super) fn delta_value(delta: &MouseScrollDelta) -> Option<NativeScrollDelta>
     scroll_delta_is_finite(delta).then_some(delta)
 }
 
-pub(super) fn scroll_delta_is_finite(delta: NativeScrollDelta) -> bool {
+pub(super) fn scroll_delta_is_finite(delta: ScrollDelta) -> bool {
     match delta {
-        NativeScrollDelta::PhysicalPixels { x, y }
-        | NativeScrollDelta::LogicalPoints { x, y }
-        | NativeScrollDelta::Lines { x, y }
-        | NativeScrollDelta::Pages { x, y } => x.is_finite() && y.is_finite(),
+        ScrollDelta::PhysicalPixels { x, y }
+        | ScrollDelta::LogicalPoints { x, y }
+        | ScrollDelta::Lines { x, y }
+        | ScrollDelta::Pages { x, y } => x.is_finite() && y.is_finite(),
     }
 }
 
-fn is_zero_delta(delta: NativeScrollDelta) -> bool {
+fn is_zero_delta(delta: ScrollDelta) -> bool {
     match delta {
-        NativeScrollDelta::PhysicalPixels { x, y }
-        | NativeScrollDelta::LogicalPoints { x, y }
-        | NativeScrollDelta::Lines { x, y }
-        | NativeScrollDelta::Pages { x, y } => x == 0.0 && y == 0.0,
+        ScrollDelta::PhysicalPixels { x, y }
+        | ScrollDelta::LogicalPoints { x, y }
+        | ScrollDelta::Lines { x, y }
+        | ScrollDelta::Pages { x, y } => x == 0.0 && y == 0.0,
     }
 }
 
-fn native_modifiers(facts: &winit::event::PointerEventFacts) -> NativeScrollModifiers {
+fn native_modifiers(facts: &winit::event::PointerEventFacts) -> ScrollModifiers {
     facts
         .modifiers
-        .map_or(NativeScrollModifiers::Unknown, |modifiers| {
-            NativeScrollModifiers::Exact {
+        .map_or(ScrollModifiers::Unknown, |modifiers| {
+            ScrollModifiers::Exact {
                 shift: modifiers.shift_key(),
                 control: modifiers.control_key(),
                 alt: modifiers.alt_key(),

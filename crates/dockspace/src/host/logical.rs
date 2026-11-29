@@ -17,24 +17,23 @@ use crate::model::{
 use crate::policy::DockPolicy;
 use crate::runtime::{
     DockPresentationConfig, DockspacePaneFocusRequest, DockspaceRuntimeError, DockspaceSession,
-    DockspaceSubmittedAction, HostFrameReport, HostPointerInput, HostPointerRoute,
-    PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata, PreparedPaneFocusObservation,
-    SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintProgramVisitError,
-    SurfacePointerButton, SurfacePointerCancelReason, SurfacePointerCapture, SurfacePointerEvent,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationBatchReportError,
-    SurfacePresentationResult, SurfaceScrollDelta, SurfaceScrollDeviceId, SurfaceScrollEvent,
-    SurfaceScrollModifiers, SurfaceScrollMomentum, SurfaceScrollPhase, SurfaceWork,
-    SurfaceWorkDeferred,
+    DockspaceSubmittedAction, HostFrameReport, HostPointerCapture, HostPointerEvent,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput,
+    PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
+    PreparedPaneFocusObservation, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+    ScrollMomentum, ScrollPhase, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+    SurfacePaintProgramVisitError, SurfacePresentationBatchReportError, SurfacePresentationResult,
+    SurfaceWork, SurfaceWorkDeferred,
 };
 
 use super::measure::SurfaceMeasurer;
 use super::scene::{SurfaceDisplayList, SurfaceProgramVisitor};
 
 /// Default primary mouse pointer identity used by [`LogicalPointerEvent::mouse`].
-pub const DEFAULT_MOUSE_POINTER: SurfacePointerId = SurfacePointerId::new(1);
+pub const DEFAULT_MOUSE_POINTER: PointerId = PointerId::new(1);
 
 /// Default scroll device identity used by [`LogicalPointerEvent::wheel`].
-pub const DEFAULT_SCROLL_DEVICE: SurfaceScrollDeviceId = SurfaceScrollDeviceId::new(1);
+pub const DEFAULT_SCROLL_DEVICE: ScrollDeviceId = ScrollDeviceId::new(1);
 
 /// Framework occlusion proof for a logical pointer event.
 ///
@@ -55,29 +54,29 @@ pub enum PointerClearance {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogicalPointerEvent {
     /// Stable pointer stream identifier.
-    pub pointer: SurfacePointerId,
+    pub pointer: PointerId,
     /// Logical surface currently under the pointer (or receiving the edge).
     pub surface: SurfaceId,
     /// Surface-local logical coordinates at event time, if known.
     pub position: Option<LogicalPoint>,
     /// Pointer button, motion, scroll, or cancellation edge.
-    pub event: SurfacePointerEvent,
+    pub event: HostPointerEvent,
     /// Explicit framework occlusion proof at `position`.
     pub clearance: PointerClearance,
     /// Observed capture ownership within this host's input domain.
-    pub capture: SurfacePointerCapture,
+    pub capture: HostPointerCapture,
     /// Device kind, monotonic timestamp, and docking-enablement metadata.
     pub metadata: PointerEventMetadata,
 }
 
 impl LogicalPointerEvent {
     /// Creates an untimed mouse event on [`DEFAULT_MOUSE_POINTER`] with
-    /// [`SurfacePointerCapture::None`].
+    /// [`HostPointerCapture::None`].
     #[must_use]
     pub const fn mouse(
         surface: SurfaceId,
         position: Option<LogicalPoint>,
-        event: SurfacePointerEvent,
+        event: HostPointerEvent,
         clearance: PointerClearance,
     ) -> Self {
         Self {
@@ -86,7 +85,7 @@ impl LogicalPointerEvent {
             position,
             event,
             clearance,
-            capture: SurfacePointerCapture::None,
+            capture: HostPointerCapture::None,
             metadata: PointerEventMetadata::untimed(PointerDeviceKind::Mouse),
         }
     }
@@ -98,12 +97,7 @@ impl LogicalPointerEvent {
         position: LogicalPoint,
         clearance: PointerClearance,
     ) -> Self {
-        Self::mouse(
-            surface,
-            Some(position),
-            SurfacePointerEvent::Moved,
-            clearance,
-        )
+        Self::mouse(surface, Some(position), HostPointerEvent::Moved, clearance)
     }
 
     /// Creates an untimed mouse button-press event on [`DEFAULT_MOUSE_POINTER`].
@@ -111,13 +105,13 @@ impl LogicalPointerEvent {
     pub const fn pressed(
         surface: SurfaceId,
         position: LogicalPoint,
-        button: SurfacePointerButton,
+        button: PointerButton,
         clearance: PointerClearance,
     ) -> Self {
         Self::mouse(
             surface,
             Some(position),
-            SurfacePointerEvent::ButtonPressed(button),
+            HostPointerEvent::ButtonPressed(button),
             clearance,
         )
     }
@@ -127,13 +121,13 @@ impl LogicalPointerEvent {
     pub const fn released(
         surface: SurfaceId,
         position: LogicalPoint,
-        button: SurfacePointerButton,
+        button: PointerButton,
         clearance: PointerClearance,
     ) -> Self {
         Self::mouse(
             surface,
             Some(position),
-            SurfacePointerEvent::ButtonReleased(button),
+            HostPointerEvent::ButtonReleased(button),
             clearance,
         )
     }
@@ -144,48 +138,48 @@ impl LogicalPointerEvent {
     pub const fn wheel(
         surface: SurfaceId,
         position: LogicalPoint,
-        delta: SurfaceScrollDelta,
+        delta: ScrollDelta,
         clearance: PointerClearance,
     ) -> Self {
         Self::scroll(
             surface,
             Some(position),
-            SurfaceScrollEvent::new(
+            ScrollEvent::new(
                 DEFAULT_SCROLL_DEVICE,
-                SurfaceScrollPhase::Discrete { delta },
-                SurfaceScrollMomentum::Direct,
-                SurfaceScrollModifiers::new(false, false, false, false),
+                ScrollPhase::Discrete { delta },
+                ScrollMomentum::Direct,
+                ScrollModifiers::new(false, false, false, false),
             ),
             clearance,
         )
     }
 
-    /// Creates a scroll event carrying an explicit lossless [`SurfaceScrollEvent`].
+    /// Creates a scroll event carrying an explicit lossless [`ScrollEvent`].
     #[must_use]
     pub const fn scroll(
         surface: SurfaceId,
         position: Option<LogicalPoint>,
-        scroll: SurfaceScrollEvent,
+        scroll: ScrollEvent,
         clearance: PointerClearance,
     ) -> Self {
         Self::mouse(
             surface,
             position,
-            SurfacePointerEvent::Scrolled(scroll),
+            HostPointerEvent::Scrolled(scroll),
             clearance,
         )
     }
 
     /// Overrides the pointer stream identity.
     #[must_use]
-    pub const fn with_pointer(mut self, pointer: SurfacePointerId) -> Self {
+    pub const fn with_pointer(mut self, pointer: PointerId) -> Self {
         self.pointer = pointer;
         self
     }
 
     /// Overrides capture ownership for this edge.
     #[must_use]
-    pub const fn with_capture(mut self, capture: SurfacePointerCapture) -> Self {
+    pub const fn with_capture(mut self, capture: HostPointerCapture) -> Self {
         self.capture = capture;
         self
     }
@@ -437,10 +431,9 @@ impl LogicalHost {
             let facts = match (hit.as_ref(), blocked_surface.as_ref(), item.clearance) {
                 (Some(hit), _, PointerClearance::Unobstructed) => hit.unobstructed_receiver_facts(),
                 (_, Some(surface), PointerClearance::Blocked) => {
-                    SurfacePointerReceiverFacts::blocked_hover(surface)
-                        .with_blocked_delivery(surface)
+                    HostPointerReceiverFacts::blocked_hover(surface).with_blocked_delivery(surface)
                 }
-                _ => SurfacePointerReceiverFacts::unknown(),
+                _ => HostPointerReceiverFacts::unknown(),
             };
             let hover_route = hit
                 .zip(item.position)
@@ -474,7 +467,7 @@ impl LogicalHost {
     /// UI frameworks can use this to maintain pointer capture and avoid letting
     /// unrelated widgets steal drag input while docking owns the gesture.
     #[must_use]
-    pub fn active_manipulation_surface(&self, pointer: SurfacePointerId) -> Option<SurfaceId> {
+    pub fn active_manipulation_surface(&self, pointer: PointerId) -> Option<SurfaceId> {
         self.session
             .host_pointer_manipulation_surface(pointer)
             .map(|surface| surface.surface())
@@ -482,7 +475,7 @@ impl LogicalHost {
 
     /// Returns whether `pointer` currently owns an active docking manipulation.
     #[must_use]
-    pub fn has_active_manipulation(&self, pointer: SurfacePointerId) -> bool {
+    pub fn has_active_manipulation(&self, pointer: PointerId) -> bool {
         self.active_manipulation_surface(pointer).is_some()
     }
 
@@ -499,7 +492,7 @@ impl LogicalHost {
         &mut self,
         surface: SurfaceId,
         position: LogicalPoint,
-        delta: SurfaceScrollDelta,
+        delta: ScrollDelta,
         clearance: PointerClearance,
     ) -> Result<HostFrameReport, DockspaceRuntimeError> {
         self.submit_pointer(LogicalPointerEvent::wheel(
@@ -514,15 +507,15 @@ impl LogicalHost {
     /// Returns any host-frame or pointer submission error.
     pub fn cancel_pointer(
         &mut self,
-        pointer: SurfacePointerId,
+        pointer: PointerId,
         surface: SurfaceId,
-        reason: SurfacePointerCancelReason,
+        reason: PointerCancelReason,
     ) -> Result<HostFrameReport, DockspaceRuntimeError> {
         self.submit_pointer(
             LogicalPointerEvent::mouse(
                 surface,
                 None,
-                SurfacePointerEvent::StreamCancelled(reason),
+                HostPointerEvent::StreamCancelled(reason),
                 PointerClearance::Unknown,
             )
             .with_pointer(pointer),

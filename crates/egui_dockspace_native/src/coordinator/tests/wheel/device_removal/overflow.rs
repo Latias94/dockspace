@@ -18,12 +18,11 @@ use super::super::super::{
 };
 use super::super::{
     DeviceId, HostRecord, ModifiersState, MouseScrollDelta, NativeDesktopPointerLocation,
-    NativeDesktopPosition, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerTranslation, NativeReceiverAnswer,
-    NativeScrollDelta, NativeScrollDeviceId, NativeScrollEvent, NativeScrollModifiers,
-    NativeScrollMomentum, NativeScrollPhase, NativeSurfaceBinding, NativeWindowEventRecord,
-    PhysicalPoint, PhysicalPosition, PointerEventFacts, PointerWindowRoute,
-    SurfaceUnavailableReason, TouchPhase, ViewportId, WindowEvent, WindowId, egui,
+    NativeDesktopPosition, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerTranslation, NativeReceiverAnswer, NativeSurfaceBinding,
+    NativeWindowEventRecord, PhysicalPoint, PhysicalPosition, PointerEventFacts, PointerId,
+    PointerWindowRoute, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
+    ScrollPhase, SurfaceUnavailableReason, TouchPhase, ViewportId, WindowEvent, WindowId, egui,
 };
 use crate::coordinator::NativeCoordinator;
 use crate::event::NativeDeviceRemovalRecord;
@@ -196,15 +195,15 @@ fn expected(
     binding: NativeSurfaceBinding,
     point: LogicalPoint,
     identity: u64,
-    phase: NativeScrollPhase,
+    phase: ScrollPhase,
 ) -> NativePointerTranslation {
     NativePointerTranslation::Input(NativePointerInput::new(
-        NativePointerId::new(identity),
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(identity),
+        PointerId::new(identity),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(identity),
             phase,
-            NativeScrollMomentum::Unknown,
-            NativeScrollModifiers::Exact {
+            ScrollMomentum::Unknown,
+            ScrollModifiers::Exact {
                 shift: false,
                 control: false,
                 alt: false,
@@ -257,14 +256,14 @@ fn device_removal_retries_then_scrolls_the_overflowing_strip_with_a_fresh_identi
     commit(&mut native, None);
     let mut strip = present(&mut native, binding);
     let point = strip.receiver.center();
-    let delta = NativeScrollDelta::Lines { x: 0.0, y: -1.0 };
+    let delta = ScrollDelta::Lines { x: 0.0, y: -1.0 };
     let record = wheel(&native, 1, point, TouchPhase::Moved, -1.0);
     assert_eq!(
         native
             .pointer_translator
             .clone()
             .translate(&record, |_| None),
-        expected(binding, point, 1, NativeScrollPhase::Discrete { delta }),
+        expected(binding, point, 1, ScrollPhase::Discrete { delta }),
     );
     apply(&mut native, binding, &strip, record);
     strip = present(&mut native, binding);
@@ -306,7 +305,7 @@ fn device_removal_retries_then_scrolls_the_overflowing_strip_with_a_fresh_identi
             .pointer_translator
             .clone()
             .translate(&record, |_| None),
-        expected(binding, point, 2, NativeScrollPhase::Discrete { delta }),
+        expected(binding, point, 2, ScrollPhase::Discrete { delta }),
         "a wheel-only Moved must enroll a fresh native pointer and scroll identity",
     );
     apply(&mut native, binding, &strip, record);

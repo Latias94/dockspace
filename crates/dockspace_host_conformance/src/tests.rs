@@ -17,26 +17,23 @@ use dockspace::runtime::{
     DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
     DockspaceRuntimeError, DockspaceSession, DockspaceVisualKind, DropAffordanceTargetPaintRecord,
     DropGuidePaintRecord, HostCloseRequestOrigin, HostFrameReport, HostInputOutcome,
-    HostSurfaceCommitStatus, HostWindowToken, HostWorkAreaToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeEffectOutbox, NativeEffectRequest, NativeGlobalFocus,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerButton,
-    NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose,
-    NativeReceiverQuery, NativeRegionWindowHit, NativeScrollDelta, NativeScrollDeviceId,
-    NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase,
-    NativeScrollReceiverChallenge, NativeScrollSequenceId, NativeSurfaceBinding,
+    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, HostSurfaceCommitStatus, HostWindowToken, HostWorkAreaToken,
+    NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition,
+    NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectOutbox, NativeEffectRequest,
+    NativeGlobalFocus, NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+    NativeRegionWindowHit, NativeScrollReceiverChallenge, NativeSurfaceBinding,
     NativeWindowBinding, NativeWindowClientGeometry, NativeWindowFacts, NativeWindowFactsSample,
     NativeWindowHit, NativeWindowInputState, NativeWindowObservationOutbox, NativeWindowPlacement,
     NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster, PanePaintRecord,
-    PresentedDockReceiver, PresentedDockspaceSurface, SplitterJunctionPaintRecord,
+    PointerButton, PointerCancelReason, PointerId, PresentedDockReceiver,
+    PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+    ScrollMomentum, ScrollPhase, ScrollSequenceId, SplitterJunctionPaintRecord,
     SplitterPaintRecord, SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer,
     SurfaceMeasurementRequest, SurfacePaintPlan, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId, SurfacePointerInput,
-    SurfacePointerPosition, SurfacePointerReceiverFacts, SurfacePresentationArtifact,
-    SurfacePresentationResult, SurfaceScrollDelta, SurfaceScrollDeviceId, SurfaceScrollEvent,
-    SurfaceScrollModifiers, SurfaceScrollMomentum, SurfaceScrollPhase, SurfaceScrollSequenceId,
+    SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
     SurfaceSplitterAdjustment, SurfaceUnavailableReason, TabBarPaintRecord, TabPaintRecord,
     TabStripMetrics, UniformSurfaceMetrics, compile_native_window_facts, resolve_region_window_hit,
 };
@@ -670,8 +667,8 @@ impl MagneticJourneyFixture {
         });
         host.observe_painted_outputs(paint);
         host.session
-            .enable_surface_pointer(SURFACE)
-            .expect("the L03 surface admits one local pointer provider");
+            .enable_host_pointer()
+            .expect("the L03 host admits one pointer provider");
 
         Self {
             host,
@@ -724,15 +721,16 @@ impl MagneticJourneyFixture {
 
     fn submit_press(&mut self) {
         let source = self.source();
-        let press = source.center();
+        let route = HostPointerRoute::new(self.surface(), source.center());
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(press),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    route,
+                    route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source),
                 ))
                 .expect("the shared L03 source receives one press");
         });
@@ -744,14 +742,16 @@ impl MagneticJourneyFixture {
         let press = source.center();
         let moved = LogicalPoint::new(press.x() + 24.0, press.y() + 24.0)
             .expect("the shared L03 threshold point is finite");
+        let route = HostPointerRoute::new(surface, moved);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(moved),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
+                    route,
+                    route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::empty_hover_lane(&surface),
                 ))
                 .expect("the shared L03 threshold move starts one drag");
         });
@@ -759,14 +759,16 @@ impl MagneticJourneyFixture {
 
     fn submit_target_move(&mut self, point: LogicalPoint) {
         let surface = self.surface();
+        let route = HostPointerRoute::new(surface, point);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(point),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
+                    route,
+                    route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::empty_hover_lane(&surface),
                 ))
                 .expect("the ordinary L03 pane point reports a known-empty hover result");
         });
@@ -774,14 +776,16 @@ impl MagneticJourneyFixture {
 
     fn submit_release(&mut self, point: LogicalPoint) -> HostFrameReport {
         let surface = self.surface();
+        let route = HostPointerRoute::new(surface, point);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(point),
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                    route,
+                    route,
+                    HostPointerCapture::None,
+                    HostPointerReceiverFacts::empty_hover_lane(&surface),
                 ))
                 .expect("the shared L03 release uses the current pane observation");
         })
@@ -793,36 +797,43 @@ impl MagneticJourneyFixture {
         let press = source.center();
         let moved = LogicalPoint::new(press.x() + 24.0, press.y() + 24.0)
             .expect("the shared L03 threshold point is finite");
+        let press_route = HostPointerRoute::new(surface, press);
+        let moved_route = HostPointerRoute::new(surface, moved);
+        let target_route = HostPointerRoute::new(surface, point);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer_batch([
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                        SurfacePointerPosition::Known(press),
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::delivery(&source),
+                .submit_host_pointer_batch([
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                        press_route,
+                        press_route,
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::delivery(&source),
                     ),
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::Moved,
-                        SurfacePointerPosition::Known(moved),
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::Moved,
+                        moved_route,
+                        moved_route,
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::empty_hover_lane(&surface),
                     ),
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::Moved,
-                        SurfacePointerPosition::Known(point),
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::Moved,
+                        target_route,
+                        target_route,
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::empty_hover_lane(&surface),
                     ),
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                        SurfacePointerPosition::Known(point),
-                        SurfacePointerCapture::None,
-                        SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                        target_route,
+                        target_route,
+                        HostPointerCapture::None,
+                        HostPointerReceiverFacts::empty_hover_lane(&surface),
                     ),
                 ])
                 .expect("the shared L03 burst preserves press, motion, and release order");
@@ -831,22 +842,25 @@ impl MagneticJourneyFixture {
 
     fn submit_final_move_and_release(&mut self, point: LogicalPoint) -> HostFrameReport {
         let surface = self.surface();
+        let route = HostPointerRoute::new(surface, point);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer_batch([
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::Moved,
-                        SurfacePointerPosition::Known(point),
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                .submit_host_pointer_batch([
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::Moved,
+                        route,
+                        route,
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::empty_hover_lane(&surface),
                     ),
-                    SurfacePointerInput::new(
-                        SurfacePointerId::new(1),
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                        SurfacePointerPosition::Known(point),
-                        SurfacePointerCapture::None,
-                        SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                    HostPointerInput::new(
+                        PointerId::new(1),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                        route,
+                        route,
+                        HostPointerCapture::None,
+                        HostPointerReceiverFacts::empty_hover_lane(&surface),
                     ),
                 ])
                 .expect("the final L03 move and release share one public input batch");
@@ -2396,38 +2410,42 @@ fn private_multi_surface_fixture_unknown_owner_cannot_start_a_drag() {
     fixture
         .host
         .session
-        .enable_surface_pointer(SURFACE)
-        .expect("the presented source admits one surface-local pointer provider");
+        .enable_host_pointer()
+        .expect("the fixture enrolls its host pointer provider");
     let source = fixture.current_source_tab();
     let surface = fixture
         .host
         .session
         .presented_surface(SURFACE)
         .expect("the source surface remains presented");
+    let route = HostPointerRoute::new(surface, source.center());
     let before = fixture.host.version();
     fixture.host.run(|frame| {
         frame
-            .submit_surface_pointer_batch([
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(42),
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(source.center()),
-                    SurfacePointerCapture::Unknown,
-                    SurfacePointerReceiverFacts::delivery(&source),
+            .submit_host_pointer_batch([
+                HostPointerInput::new(
+                    PointerId::new(42),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    route,
+                    route,
+                    HostPointerCapture::Unknown,
+                    HostPointerReceiverFacts::delivery(&source),
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(42),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(source.center()),
-                    SurfacePointerCapture::Unknown,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerInput::new(
+                    PointerId::new(42),
+                    HostPointerEvent::Moved,
+                    route,
+                    route,
+                    HostPointerCapture::Unknown,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(42),
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(source.center()),
-                    SurfacePointerCapture::Unknown,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerInput::new(
+                    PointerId::new(42),
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                    route,
+                    route,
+                    HostPointerCapture::Unknown,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                 ),
             ])
             .expect("unknown capture is recorded as fail-closed owner evidence");
@@ -2581,12 +2599,12 @@ fn private_multi_surface_fixture_target_destruction_preserves_the_source_drag() 
         target_bounds.y() + target_point.y(),
     )
     .expect("the target desktop point is valid");
-    let pointer = NativePointerId::new(77);
+    let pointer = PointerId::new(77);
     host.session
         .record_native_pointer_batch([
             NativePointerInput::new(
                 pointer,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Exact(source_desktop),
                     NativePointerHover::Dock(source_binding.window()),
@@ -2753,7 +2771,7 @@ fn private_multi_surface_fixture_target_destruction_preserves_the_source_drag() 
     host.session
         .record_native_pointer(NativePointerInput::new(
             pointer,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(target_desktop),
                 NativePointerHover::Dock(source_binding.window()),
@@ -2901,8 +2919,8 @@ fn pointer_close_host() -> (DeterministicHost, DockspaceReceiverDescriptor) {
     });
     host.observe_painted_outputs(paint);
     host.session
-        .enable_surface_pointer(SURFACE)
-        .expect("the presented surface admits pointer input");
+        .enable_host_pointer()
+        .expect("the close fixture enrolls its host pointer provider");
     (
         host,
         close.expect("the close receiver is part of the public paint plan"),
@@ -2921,15 +2939,16 @@ fn press_pointer_close(
         .session
         .presented_surface(SURFACE)
         .expect("the close surface remains presented");
-    let point = receiver.center();
+    let route = HostPointerRoute::new(surface, receiver.center());
     let pressed = host.run(|frame| {
         frame
-            .submit_surface_pointer(SurfacePointerInput::new(
-                SurfacePointerId::new(77),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(point),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&receiver),
+            .submit_host_pointer(HostPointerInput::new(
+                PointerId::new(77),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                route,
+                route,
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&receiver),
             ))
             .expect("the exact close receiver accepts the press");
     });
@@ -2942,14 +2961,15 @@ fn submit_pointer_close_release(
     receiver: PresentedDockReceiver,
     surface: PresentedDockspaceSurface,
 ) {
-    let point = receiver.center();
+    let route = HostPointerRoute::new(surface, receiver.center());
     frame
-        .submit_surface_pointer(SurfacePointerInput::new(
-            SurfacePointerId::new(77),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-            SurfacePointerPosition::Known(point),
-            SurfacePointerCapture::None,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_empty_hover_lane(&surface),
+        .submit_host_pointer(HostPointerInput::new(
+            PointerId::new(77),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
+            route,
+            route,
+            HostPointerCapture::None,
+            HostPointerReceiverFacts::delivery(&receiver).with_empty_hover_lane(&surface),
         ))
         .expect("one release supplies delivery and hover facts together");
 }
@@ -2959,14 +2979,15 @@ fn submit_pointer_close_contact_end(
     receiver: PresentedDockReceiver,
     surface: PresentedDockspaceSurface,
 ) {
-    let point = receiver.center();
+    let route = HostPointerRoute::new(surface, receiver.center());
     frame
-        .submit_surface_pointer(SurfacePointerInput::new(
-            SurfacePointerId::new(77),
-            SurfacePointerEvent::ContactEnded(SurfacePointerButton::Primary),
-            SurfacePointerPosition::Known(point),
-            SurfacePointerCapture::None,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_empty_hover_lane(&surface),
+        .submit_host_pointer(HostPointerInput::new(
+            PointerId::new(77),
+            HostPointerEvent::ContactEnded(PointerButton::Primary),
+            route,
+            route,
+            HostPointerCapture::None,
+            HostPointerReceiverFacts::delivery(&receiver).with_empty_hover_lane(&surface),
         ))
         .expect("one contact end supplies delivery and hover facts together");
 }
@@ -3341,6 +3362,9 @@ fn runtime_paint_plan_exposes_complete_stable_renderer_geometry() {
 #[test]
 fn dropped_output_retires_without_granting_interaction_authority() {
     let mut host = DeterministicHost::new(tabs_layout([A]));
+    host.session
+        .enable_host_pointer()
+        .expect("the host pointer provider can enroll before the first output");
     let bounds = LogicalRect::new(0.0, 0.0, 640.0, 360.0).expect("the fixture bounds are valid");
     let minimum = LogicalSize::new(0.0, 0.0).expect("the fixture minimum is valid");
     let metrics = UniformSurfaceMetrics::new(bounds, minimum, 72.0)
@@ -3364,60 +3388,16 @@ fn dropped_output_retires_without_granting_interaction_authority() {
     let mut outputs = paint.take_painted_outputs();
     assert_eq!(outputs.len(), 1, "the fixture paints one exact output");
     let output = outputs.pop().expect("the checked output exists");
+    assert!(host.session.presented_surface(SURFACE).is_none());
     host.session
         .report_surface_presentation(output, SurfacePresentationResult::Dropped)
         .expect("the renderer may authoritatively drop an output");
     host.run(|_| {});
 
-    let error = host
-        .session
-        .enable_surface_pointer(SURFACE)
-        .expect_err("a dropped output grants no interaction authority");
-    assert!(matches!(
-        error.interaction_error(),
-        Some(
-            dockspace::runtime::DockspaceInteractionError::PresentationAuthorityUnavailable {
-                surface: SURFACE
-            }
-        )
-    ));
-}
-
-#[test]
-fn surface_pointer_waits_for_the_current_endpoint_to_be_presented() {
-    let mut host = DeterministicHost::new(tabs_layout([A]));
-    let bounds = LogicalRect::new(0.0, 0.0, 640.0, 360.0).expect("the fixture bounds are valid");
-    let minimum = LogicalSize::new(0.0, 0.0).expect("the fixture minimum is valid");
-    let metrics = UniformSurfaceMetrics::new(bounds, minimum, 72.0)
-        .expect("the fixture measurements are valid");
-    host.run(|frame| {
-        frame
-            .measure_surface(SURFACE, metrics)
-            .expect("the logical surface measurements are complete");
-    });
-    let logical = host.run(|frame| {
-        assert!(
-            frame
-                .paint_plan(SURFACE)
-                .expect("the logical paint phase is available")
-                .is_some()
-        );
-        frame
-            .confirm_surface_program(SURFACE)
-            .expect("the logical output was painted");
-    });
-    let error = host
-        .session
-        .enable_surface_pointer(SURFACE)
-        .expect_err("an unsettled output grants no interaction authority");
-    assert!(matches!(
-        error.interaction_error(),
-        Some(DockspaceInteractionError::PresentationAuthorityUnavailable { surface: SURFACE })
-    ));
-    host.observe_painted_outputs(logical);
-    host.session
-        .enable_surface_pointer(SURFACE)
-        .expect("the finally presented logical endpoint admits pointer input");
+    assert!(
+        host.session.presented_surface(SURFACE).is_none(),
+        "a dropped output grants no interaction authority"
+    );
 }
 
 #[test]
@@ -3793,8 +3773,8 @@ impl InteractionFixture {
         });
         host.observe_painted_outputs(paint);
         host.session
-            .enable_surface_pointer(SURFACE)
-            .expect("the observed surface admits one local pointer provider");
+            .enable_host_pointer()
+            .expect("the interaction fixture enrolls its host pointer provider");
 
         Self {
             host,
@@ -3818,36 +3798,43 @@ impl InteractionFixture {
             .expect("the target receiver belongs to the current presented output")
     }
 
+    fn surface(&self) -> PresentedDockspaceSurface {
+        self.host
+            .session
+            .presented_surface(SURFACE)
+            .expect("the fixture surface remains presented")
+    }
+
     fn begin_drag_without_target(&mut self) {
         let source = self.current_source();
         let press = source.center();
+        let press_route = HostPointerRoute::new(self.surface(), press);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(press),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    press_route,
+                    press_route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source),
                 ))
                 .expect("the source tab receives the press");
         });
 
-        let surface = self
-            .host
-            .session
-            .presented_surface(SURFACE)
-            .expect("the surface remains presented");
+        let surface = self.surface();
         let moved = LogicalPoint::new(press.x() + 24.0, press.y() + 24.0)
             .expect("the threshold-crossing point is valid");
+        let moved_route = HostPointerRoute::new(surface, moved);
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(moved),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
+                    moved_route,
+                    moved_route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::empty_hover_lane(&surface),
                 ))
                 .expect("the threshold move has an exact known-empty hover result");
         });
@@ -3855,14 +3842,16 @@ impl InteractionFixture {
 
     fn preview_target(&mut self) {
         let target = self.current_target();
+        let route = HostPointerRoute::new(self.surface(), target.center());
         self.host.run(|frame| {
             frame
-                .submit_surface_pointer(SurfacePointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(target.center()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::hover(&target),
+                .submit_host_pointer(HostPointerInput::new(
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
+                    route,
+                    route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::hover(&target),
                 ))
                 .expect("the target receives one exact hover edge");
         });
@@ -3955,41 +3944,42 @@ impl InteractionFixture {
 fn runtime_pointer_batch_preserves_order_and_explicit_cancellation() {
     let mut fixture = InteractionFixture::new();
     let source = fixture.current_source();
-    let surface = fixture
-        .host
-        .session
-        .presented_surface(SURFACE)
-        .expect("the surface remains presented");
+    let surface = fixture.surface();
     let press = source.center();
     let moved = LogicalPoint::new(press.x() + 24.0, press.y() + 24.0)
         .expect("the threshold-crossing point is valid");
+    let press_route = HostPointerRoute::new(surface, press);
+    let moved_route = HostPointerRoute::new(surface, moved);
     let before = fixture.host.version();
 
     fixture.host.run(|frame| {
         frame
-            .submit_surface_pointer_batch([
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(7),
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(press),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source),
+            .submit_host_pointer_batch([
+                HostPointerInput::new(
+                    PointerId::new(7),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    press_route,
+                    press_route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source),
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(7),
-                    SurfacePointerEvent::Moved,
-                    SurfacePointerPosition::Known(moved),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&surface),
+                HostPointerInput::new(
+                    PointerId::new(7),
+                    HostPointerEvent::Moved,
+                    moved_route,
+                    moved_route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::empty_hover_lane(&surface),
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(7),
-                    SurfacePointerEvent::StreamCancelled(
-                        SurfacePointerCancelReason::ExplicitPlatformCancellation,
+                HostPointerInput::new(
+                    PointerId::new(7),
+                    HostPointerEvent::StreamCancelled(
+                        PointerCancelReason::ExplicitPlatformCancellation,
                     ),
-                    SurfacePointerPosition::Known(moved),
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::unknown(),
+                    moved_route,
+                    moved_route,
+                    HostPointerCapture::None,
+                    HostPointerReceiverFacts::unknown(),
                 ),
             ])
             .expect("one batch preserves press, move, then cancellation order");
@@ -4012,35 +4002,37 @@ fn runtime_pointer_batch_preserves_order_and_explicit_cancellation() {
 fn runtime_pointer_batch_prevalidates_before_reducing_any_prefix() {
     let mut fixture = InteractionFixture::new();
     let source = fixture.current_source();
-    let press = source.center();
+    let route = HostPointerRoute::new(fixture.surface(), source.center());
     let before = fixture.host.version();
 
     fixture.host.run(|frame| {
         let error = frame
-            .submit_surface_pointer_batch([
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(9),
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerPosition::Known(press),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&source),
+            .submit_host_pointer_batch([
+                HostPointerInput::new(
+                    PointerId::new(9),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    route,
+                    route,
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&source),
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(9),
-                    SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                        SurfaceScrollDeviceId::new(4),
-                        SurfaceScrollPhase::Discrete {
-                            delta: SurfaceScrollDelta::Lines {
+                HostPointerInput::new(
+                    PointerId::new(9),
+                    HostPointerEvent::Scrolled(ScrollEvent::new(
+                        ScrollDeviceId::new(4),
+                        ScrollPhase::Discrete {
+                            delta: ScrollDelta::Lines {
                                 x: f64::NAN,
                                 y: 0.0,
                             },
                         },
-                        SurfaceScrollMomentum::Direct,
-                        SurfaceScrollModifiers::default(),
+                        ScrollMomentum::Direct,
+                        ScrollModifiers::default(),
                     )),
-                    SurfacePointerPosition::Known(press),
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::unknown(),
+                    route,
+                    HostPointerRoute::Unknown,
+                    HostPointerCapture::None,
+                    HostPointerReceiverFacts::unknown(),
                 ),
             ])
             .expect_err("the invalid second edge rejects the complete public batch");
@@ -4048,6 +4040,10 @@ fn runtime_pointer_batch_prevalidates_before_reducing_any_prefix() {
             error.interaction_error(),
             Some(DockspaceInteractionError::InvalidScrollSample)
         ));
+        assert!(
+            !frame.has_active_gesture(),
+            "the valid press was never reduced"
+        );
     });
 
     assert_eq!(fixture.host.version(), before);
@@ -4098,77 +4094,87 @@ fn runtime_pointer_batch_routes_discrete_and_smooth_scroll_to_the_core_owner() {
     });
     host.observe_painted_outputs(paint);
     host.session
-        .enable_surface_pointer(SURFACE)
-        .expect("the presented surface admits a local pointer provider");
+        .enable_host_pointer()
+        .expect("the scroll fixture enrolls its host pointer provider");
     let receiver = host
         .session
         .bind_presented_receiver(
             &scroll_receiver.expect("the overflow strip exposes a scroll receiver"),
         )
         .expect("the scroll receiver belongs to the presented output");
+    let surface = host
+        .session
+        .presented_surface(SURFACE)
+        .expect("the scroll surface remains presented");
+    let route = HostPointerRoute::new(surface, receiver.center());
+    let receivers = HostPointerReceiverFacts::unknown().with_scroll_delivery(&receiver);
 
-    let smooth = SurfaceScrollSequenceId::new(1);
+    let smooth = ScrollSequenceId::new(1);
     host.run(|frame| {
         frame
-            .submit_surface_pointer_batch([
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(11),
-                    SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                        SurfaceScrollDeviceId::new(3),
-                        SurfaceScrollPhase::Discrete {
-                            delta: SurfaceScrollDelta::Lines { x: -1.0, y: 0.0 },
+            .submit_host_pointer_batch([
+                HostPointerInput::new(
+                    PointerId::new(11),
+                    HostPointerEvent::Scrolled(ScrollEvent::new(
+                        ScrollDeviceId::new(3),
+                        ScrollPhase::Discrete {
+                            delta: ScrollDelta::Lines { x: -1.0, y: 0.0 },
                         },
-                        SurfaceScrollMomentum::Direct,
-                        SurfaceScrollModifiers::default(),
+                        ScrollMomentum::Direct,
+                        ScrollModifiers::default(),
                     )),
-                    SurfacePointerPosition::Known(receiver.center()),
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    route,
+                    HostPointerRoute::Unknown,
+                    HostPointerCapture::None,
+                    receivers,
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(12),
-                    SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                        SurfaceScrollDeviceId::new(4),
-                        SurfaceScrollPhase::Begin {
+                HostPointerInput::new(
+                    PointerId::new(12),
+                    HostPointerEvent::Scrolled(ScrollEvent::new(
+                        ScrollDeviceId::new(4),
+                        ScrollPhase::Begin {
                             sequence: smooth,
-                            delta: Some(SurfaceScrollDelta::Lines { x: -0.5, y: 0.0 }),
+                            delta: Some(ScrollDelta::Lines { x: -0.5, y: 0.0 }),
                         },
-                        SurfaceScrollMomentum::Direct,
-                        SurfaceScrollModifiers::default(),
+                        ScrollMomentum::Direct,
+                        ScrollModifiers::default(),
                     )),
-                    SurfacePointerPosition::Known(receiver.center()),
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    route,
+                    HostPointerRoute::Unknown,
+                    HostPointerCapture::None,
+                    receivers,
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(12),
-                    SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                        SurfaceScrollDeviceId::new(4),
-                        SurfaceScrollPhase::Update {
+                HostPointerInput::new(
+                    PointerId::new(12),
+                    HostPointerEvent::Scrolled(ScrollEvent::new(
+                        ScrollDeviceId::new(4),
+                        ScrollPhase::Update {
                             sequence: smooth,
-                            delta: SurfaceScrollDelta::Lines { x: -0.5, y: 0.0 },
+                            delta: ScrollDelta::Lines { x: -0.5, y: 0.0 },
                         },
-                        SurfaceScrollMomentum::Direct,
-                        SurfaceScrollModifiers::default(),
+                        ScrollMomentum::Direct,
+                        ScrollModifiers::default(),
                     )),
-                    SurfacePointerPosition::Unknown,
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    HostPointerRoute::Unknown,
+                    HostPointerRoute::Unknown,
+                    HostPointerCapture::None,
+                    receivers,
                 ),
-                SurfacePointerInput::new(
-                    SurfacePointerId::new(12),
-                    SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                        SurfaceScrollDeviceId::new(4),
-                        SurfaceScrollPhase::End {
+                HostPointerInput::new(
+                    PointerId::new(12),
+                    HostPointerEvent::Scrolled(ScrollEvent::new(
+                        ScrollDeviceId::new(4),
+                        ScrollPhase::End {
                             sequence: smooth,
                             delta: None,
                         },
-                        SurfaceScrollMomentum::Direct,
-                        SurfaceScrollModifiers::default(),
+                        ScrollMomentum::Direct,
+                        ScrollModifiers::default(),
                     )),
-                    SurfacePointerPosition::Unknown,
-                    SurfacePointerCapture::None,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    HostPointerRoute::Unknown,
+                    HostPointerRoute::Unknown,
+                    HostPointerCapture::None,
+                    receivers,
                 ),
             ])
             .expect("the exact scroll receiver consumes discrete and phaseful samples");
@@ -4202,16 +4208,18 @@ fn ogc_03_release_on_first_target_hit_commits_without_a_painted_preview() {
     let mut fixture = InteractionFixture::new();
     fixture.begin_drag_without_target();
     let target = fixture.current_target();
+    let route = HostPointerRoute::new(fixture.surface(), target.center());
     let before = fixture.host.version();
 
     let mut released = fixture.host.run(|frame| {
         frame
-            .submit_surface_pointer(SurfacePointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(target.center()),
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::hover(&target),
+            .submit_host_pointer(HostPointerInput::new(
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                route,
+                route,
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::hover(&target),
             ))
             .expect("the first target hit is reported exactly on release");
     });
@@ -4253,15 +4261,16 @@ fn ogc_03_cached_or_stale_receiver_cannot_authorize_release() {
         .into_iter()
         .map(|item| item_snapshot(cached.host.view(), item))
         .collect::<Vec<_>>();
-    let point = cached.current_target().center();
+    let route = HostPointerRoute::new(cached.surface(), cached.current_target().center());
     cached.host.run(|frame| {
         frame
-            .submit_surface_pointer(SurfacePointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(point),
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::unknown(),
+            .submit_host_pointer(HostPointerInput::new(
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                route,
+                route,
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::unknown(),
             ))
             .expect("absence of a current hover fact is represented as unknown");
     });
@@ -4284,14 +4293,16 @@ fn ogc_03_cached_or_stale_receiver_cannot_authorize_release() {
         .into_iter()
         .map(|item| item_snapshot(stale.host.view(), item))
         .collect::<Vec<_>>();
+    let route = HostPointerRoute::new(stale.surface(), old_target.center());
     stale.host.run(|frame| {
         frame
-            .submit_surface_pointer(SurfacePointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(old_target.center()),
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::hover(&old_target),
+            .submit_host_pointer(HostPointerInput::new(
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                route,
+                route,
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::hover(&old_target),
             ))
             .expect("the facade converts a stale concrete receiver into fail-closed evidence");
     });
@@ -4312,15 +4323,17 @@ fn ogc_03_current_painted_preview_commits_exactly_once() {
     fixture.preview_target();
     fixture.paint_preview();
     let target = fixture.current_target();
+    let route = HostPointerRoute::new(fixture.surface(), target.center());
 
     let released = fixture.host.run(|frame| {
         frame
-            .submit_surface_pointer(SurfacePointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(target.center()),
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::hover(&target),
+            .submit_host_pointer(HostPointerInput::new(
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
+                route,
+                route,
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::hover(&target),
             ))
             .expect("the current receiver reports release over the painted preview");
     });
@@ -4377,13 +4390,15 @@ fn ogc_03_current_painted_preview_commits_exactly_once() {
 #[test]
 fn ogc_04_stale_window_facts_revoke_receiver_authority_and_require_repaint() {
     let mut fixture = InteractionFixture::new();
-    let retirement = fixture
-        .host
-        .session
-        .disable_surface_pointer()
-        .expect("the surface-local provider retires before desktop enrollment")
-        .expect("the fixture owns one surface-local provider");
-    assert_eq!(retirement.surface(), SURFACE);
+    assert!(
+        fixture
+            .host
+            .session
+            .disable_host_pointer()
+            .expect("the host pointer provider retires before desktop enrollment")
+            .is_some(),
+        "the fixture owns one host pointer provider"
+    );
     let binding = fixture.attach_native_surface();
     let _presented_target = fixture.current_target();
     let before = fixture.host.version();
@@ -4542,8 +4557,8 @@ fn managed_native_pointer_uses_synchronous_product_receiver_resolution() {
     );
     host.session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             location,
             NativePointerOwner::Native(binding.window()),
             NativePointerOwner::Native(binding.window()),
@@ -4551,8 +4566,8 @@ fn managed_native_pointer_uses_synchronous_product_receiver_resolution() {
         .expect("the press records without exposing a sequence");
     host.session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             location,
             NativePointerOwner::Native(binding.window()),
             NativePointerOwner::None,
@@ -4700,37 +4715,37 @@ fn managed_native_scroll_keeps_delivery_owner_when_hover_position_is_unknown() {
         NativePointerHover::Dock(binding.window()),
         None,
     );
-    let modifiers = NativeScrollModifiers::Exact {
+    let modifiers = ScrollModifiers::Exact {
         shift: false,
         control: false,
         alt: false,
         command: false,
     };
-    let smooth = NativeScrollSequenceId::new(1);
+    let smooth = ScrollSequenceId::new(1);
     for (location, phase) in [
         (
             exact,
-            NativeScrollPhase::Discrete {
-                delta: NativeScrollDelta::Lines { x: -1.0, y: 0.0 },
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::Lines { x: -1.0, y: 0.0 },
             },
         ),
         (
             exact,
-            NativeScrollPhase::Begin {
+            ScrollPhase::Begin {
                 sequence: smooth,
-                delta: Some(NativeScrollDelta::Lines { x: -0.5, y: 0.0 }),
+                delta: Some(ScrollDelta::Lines { x: -0.5, y: 0.0 }),
             },
         ),
         (
             continuation,
-            NativeScrollPhase::Update {
+            ScrollPhase::Update {
                 sequence: smooth,
-                delta: NativeScrollDelta::Lines { x: -0.5, y: 0.0 },
+                delta: ScrollDelta::Lines { x: -0.5, y: 0.0 },
             },
         ),
         (
             continuation,
-            NativeScrollPhase::End {
+            ScrollPhase::End {
                 sequence: smooth,
                 delta: None,
             },
@@ -4738,11 +4753,11 @@ fn managed_native_scroll_keeps_delivery_owner_when_hover_position_is_unknown() {
     ] {
         host.session
             .record_native_pointer(NativePointerInput::new(
-                NativePointerId::new(21),
-                NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                    NativeScrollDeviceId::new(4),
+                PointerId::new(21),
+                NativePointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(4),
                     phase,
-                    NativeScrollMomentum::Direct,
+                    ScrollMomentum::Direct,
                     modifiers,
                 )),
                 location,
@@ -4846,7 +4861,7 @@ fn unowned_native_scroll_fails_closed_without_receiver_queries() {
         .configure_managed_native_capabilities(full_managed_capabilities())
         .expect("the managed backend capabilities configure");
     let exact = PhysicalPoint::new(16.0, 24.0).expect("the desktop point is valid");
-    let modifiers = NativeScrollModifiers::Exact {
+    let modifiers = ScrollModifiers::Exact {
         shift: false,
         control: false,
         alt: false,
@@ -4871,13 +4886,13 @@ fn unowned_native_scroll_fails_closed_without_receiver_queries() {
     ] {
         host.session
             .record_native_pointer(NativePointerInput::new(
-                NativePointerId::new(31),
-                NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                    NativeScrollDeviceId::new(7),
-                    NativeScrollPhase::Discrete {
-                        delta: NativeScrollDelta::Lines { x: 0.0, y: -1.0 },
+                PointerId::new(31),
+                NativePointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(7),
+                    ScrollPhase::Discrete {
+                        delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
                     },
-                    NativeScrollMomentum::Direct,
+                    ScrollMomentum::Direct,
                     modifiers,
                 )),
                 NativeDesktopPointerLocation::new(position, hover, None),

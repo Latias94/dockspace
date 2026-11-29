@@ -9,10 +9,10 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery as Delivery,
     DockspaceManipulationStatus as Status, DockspacePreviewVisual, DockspaceSession,
-    HostFrameReport, HostPointerInput, HostPointerRoute, SurfacePaintDisposition,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostFrameReport, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerId, SurfacePaintDisposition,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -382,31 +382,29 @@ fn window_dpi_and_framebuffer_density_are_independent_for_cross_surface_batches(
                 let press_route = HostPointerRoute::new(a, press);
                 let edge = |event| {
                     HostPointerInput::new(
-                        SurfacePointerId::new(1),
+                        PointerId::new(1),
                         event,
                         HostPointerRoute::new(a, manipulation),
                         HostPointerRoute::new(b, mapped_hover),
-                        SurfacePointerCapture::ProviderEndpoint,
+                        HostPointerCapture::ProviderEndpoint,
                         // This host draws bare pane content and proves its lane
                         // clear; core chooses the magnetic target at this point.
-                        SurfacePointerReceiverFacts::delivery(&source).with_clear_hover_lane(&b),
+                        HostPointerReceiverFacts::delivery(&source).with_clear_hover_lane(&b),
                     )
                 };
                 let mut frame = session.begin_host_frame().unwrap();
                 frame
                     .submit_host_pointer_batch([
                         HostPointerInput::new(
-                            SurfacePointerId::new(1),
-                            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                            PointerId::new(1),
+                            HostPointerEvent::ButtonPressed(PointerButton::Primary),
                             press_route,
                             press_route,
-                            SurfacePointerCapture::ProviderEndpoint,
-                            SurfacePointerReceiverFacts::delivery(&source),
+                            HostPointerCapture::ProviderEndpoint,
+                            HostPointerReceiverFacts::delivery(&source),
                         ),
-                        edge(SurfacePointerEvent::Moved),
-                        edge(SurfacePointerEvent::ButtonReleased(
-                            SurfacePointerButton::Primary,
-                        )),
+                        edge(HostPointerEvent::Moved),
+                        edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
                     ])
                     .unwrap();
                 let (mut released, previews, commands) = paint(frame, mapping, mode);

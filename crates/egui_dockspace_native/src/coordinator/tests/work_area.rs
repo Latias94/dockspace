@@ -1,7 +1,7 @@
 use dockspace::geometry::{PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton, NativePointerEvent,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
+    NativePointerInput, NativePointerOwner, PointerButton, PointerId,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -104,8 +104,8 @@ fn outside_all_translation_uses_the_exact_committed_work_area() {
     let mut translator = NativePointerTranslator::default();
     let actual = translator.translate(&record, |point| native.work_area_for_point(point));
     let expected = NativePointerInput::new(
-        NativePointerId::new(1),
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        PointerId::new(1),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Exact(point),
             NativePointerHover::OutsideAll,

@@ -12,8 +12,8 @@ fn device_removal_reopens_an_idle_discrete_wheel_with_a_fresh_identity() {
         let window = WindowId::from(91);
         let wheel = phaseful_scroll_record(1, window, binding, TouchPhase::Moved, -1.0);
         let mut translator = NativePointerTranslator::default();
-        let discrete = NativeScrollPhase::Discrete {
-            delta: NativeScrollDelta::Lines { x: 0.0, y: -1.0 },
+        let discrete = ScrollPhase::Discrete {
+            delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
         };
         assert_eq!(
             translator.translate(&wheel, |_| None),
@@ -32,8 +32,8 @@ fn device_removal_reopens_an_idle_discrete_wheel_with_a_fresh_identity() {
         assert_eq!(
             translator.translate(&wheel, |_| None),
             NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-                NativePointerId::new(identity),
-                NativeScrollDeviceId::new(identity),
+                PointerId::new(identity),
+                ScrollDeviceId::new(identity),
                 Some(binding),
                 discrete,
             )),
@@ -66,11 +66,11 @@ fn device_removal_reopens_discrete_wheel_after_a_completed_phaseful_sequence() {
                 |_| None,
             ),
             NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-                NativePointerId::new(2),
-                NativeScrollDeviceId::new(2),
+                PointerId::new(2),
+                ScrollDeviceId::new(2),
                 Some(binding),
-                NativeScrollPhase::Discrete {
-                    delta: NativeScrollDelta::Lines { x: 0.0, y: -1.0 },
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
                 },
             )),
             "completed {terminal:?} has no phaseful tail to quarantine",

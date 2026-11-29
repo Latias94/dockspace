@@ -7,11 +7,10 @@ use std::time::Duration;
 use dockspace::geometry::LogicalPoint;
 use dockspace::model::{ItemId, SurfaceId, TabGroupDockMode};
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspacePointerContinuation, DockspaceRuntimeError, HostPointerInput,
-    HostPointerRoute, PointerDeviceKind, PointerEventMetadata, PresentedDockReceiver,
-    PresentedDockspaceSurface, SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationArtifact,
-    SurfacePresentationCommit,
+    DockspaceHostFrame, DockspacePointerContinuation, DockspaceRuntimeError, HostPointerCapture,
+    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton,
+    PointerDeviceKind, PointerEventMetadata, PointerId, PresentedDockReceiver,
+    PresentedDockspaceSurface, SurfacePresentationArtifact, SurfacePresentationCommit,
 };
 use egui::{AreaState, Context, Id, LayerId, Pos2, Rect, Ui, WidgetRect, WidgetRects};
 
@@ -398,13 +397,13 @@ impl<'a> PointerReceivers<'a> {
         if !recovery.retained_position_is_current(pointer)
             || events.iter().any(|sample| {
                 sample.pointer == pointer
-                    && (sample.event == SurfacePointerEvent::Moved
+                    && (sample.event == HostPointerEvent::Moved
                         || ends_primary_gesture(sample.event))
             })
         {
             return None;
         }
-        let sample = streams.sample(pointer, SurfacePointerEvent::Moved)?;
+        let sample = streams.sample(pointer, HostPointerEvent::Moved)?;
         let position = sample.position?;
         // Revoke only from matching, newly observed blocking evidence.
         (logical_point(position) == Some(retained_point) && !self.is_clear_at(scene, position))
@@ -482,7 +481,7 @@ impl<'a> PointerReceivers<'a> {
             for edge in &edges {
                 if !matches!(
                     edge.event,
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary)
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary)
                 ) {
                     continue;
                 }
@@ -517,9 +516,9 @@ impl<'a> PointerReceivers<'a> {
         retain_frame_owner: &mut bool,
     ) -> Edge {
         let capture = if self.foreign_drag {
-            SurfacePointerCapture::Foreign
+            HostPointerCapture::Foreign
         } else {
-            SurfacePointerCapture::None
+            HostPointerCapture::None
         };
         let mut edge = Edge {
             pointer: sample.pointer,
@@ -537,8 +536,8 @@ impl<'a> PointerReceivers<'a> {
         };
         if matches!(
             sample.event,
-            SurfacePointerEvent::DockingEnabledChanged { .. }
-                | SurfacePointerEvent::GroupDockModeChanged { .. }
+            HostPointerEvent::DockingEnabledChanged { .. }
+                | HostPointerEvent::GroupDockModeChanged { .. }
         ) {
             // Modifier markers carry no coordinate or receiver observation.
             return edge;
@@ -554,7 +553,7 @@ impl<'a> PointerReceivers<'a> {
             .host_pointer_manipulation_surface(sample.pointer)
             .filter(|source| self.coordinates_supported && source.surface() == surface);
         if frame_owner.is_some()
-            && sample.event == SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary)
+            && sample.event == HostPointerEvent::ButtonPressed(PointerButton::Primary)
         {
             *retain_frame_owner = false;
         }
@@ -581,9 +580,9 @@ impl<'a> PointerReceivers<'a> {
 
 #[derive(Clone, Copy)]
 struct Edge {
-    pointer: SurfacePointerId,
+    pointer: PointerId,
     device: PointerDeviceKind,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     point: Option<LogicalPoint>,
     surface: Option<PresentedDockspaceSurface>,
     manipulation_surface: Option<PresentedDockspaceSurface>,
@@ -592,7 +591,7 @@ struct Edge {
     blocked: bool,
     docking_enabled: Option<bool>,
     group_dock_mode: Option<TabGroupDockMode>,
-    capture: SurfacePointerCapture,
+    capture: HostPointerCapture,
 }
 
 struct PreparedPointerEdges {
@@ -630,7 +629,7 @@ fn pointer_input(edge: &Edge, observed_at: Option<Duration>) -> HostPointerInput
         .map_or(HostPointerRoute::Unknown, |(surface, point)| {
             HostPointerRoute::new(surface, point)
         });
-    let mut facts = SurfacePointerReceiverFacts::unknown();
+    let mut facts = HostPointerReceiverFacts::unknown();
     if let Some(surface) = edge.surface.as_ref() {
         if edge.blocked {
             facts = facts

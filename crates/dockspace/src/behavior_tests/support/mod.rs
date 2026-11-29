@@ -10,11 +10,13 @@ use dockspace::engine::{
     CoreHostPresentationFrame, DockEngine, EngineError, EngineInput, HostPresentationDisposition,
     HostPresentationUnavailableReason,
 };
-use dockspace::geometry::{LogicalRect, LogicalSize};
+use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use dockspace::ids::{SourceSequence, StableInputSourceId, SurfaceId};
 use dockspace::input::ingress::BackendIngressRecorder;
-use dockspace::input::intent::{Authority, AuthorityUnavailableReason};
-use dockspace::input::journal::{PointerEdgeJournal, PointerEdgeSequence};
+use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerId};
+use dockspace::input::journal::{
+    HostLocalPointerRoute, PointerEdgeJournal, PointerEdgeLocation, PointerEdgeSequence,
+};
 use dockspace::input::receiver::PointerReceiverReceiptBatch;
 use dockspace::platform::viewport::{
     CapabilityObservationGeneration, InventoryObservationGeneration, WorkAreaObservationGeneration,
@@ -32,9 +34,44 @@ use dockspace::presentation::observation::{
     HostPresentationCaptureGeneration, HostPresentationEmission, HostPresentationObservation,
     HostPresentationObservationEntry, HostPresentationObservationOutcome, HostPresentationOutput,
     HostPresentationProgress, HostPresentationStreamId, HostPresentationStreamObservation,
-    PresentationHostLease, PresentationHostRetirementReason,
+    PresentationHostLease, PresentationHostRetirementReason, PresentedSurfaceAuthority,
 };
 use dockspace::presentation::scene::{PresentationPlan, SurfaceScene, SurfaceSceneStamp};
+
+/// Binds a single-surface test event to the sealed frame's presentation.
+pub(super) fn host_local_pointer_location(
+    frame: &CoreHostFrame,
+    surface: SurfaceId,
+    pointer: PointerId,
+    position: Authority<LogicalPoint>,
+) -> PointerEdgeLocation {
+    let (manipulation, hover) = match position {
+        Authority::Known(point) => {
+            let engine = frame.candidate_engine();
+            let current = engine
+                .interaction_projection(surface)
+                .map(|projection| projection.authority());
+            let to_route = |authority: Option<PresentedSurfaceAuthority>| {
+                authority.map_or(
+                    Authority::Unknown(AuthorityUnavailableReason::SurfaceUnavailable),
+                    |authority| Authority::Known(HostLocalPointerRoute::new(authority, point)),
+                )
+            };
+            // An active gesture can retain its source coordinates while its output is invalidated.
+            let manipulation = current.or_else(|| {
+                engine
+                    .host_local_manipulation_authority(pointer)
+                    .filter(|authority| authority.surface() == surface)
+            });
+            (to_route(manipulation), to_route(current))
+        }
+        Authority::Unknown(reason) => (Authority::Unknown(reason), Authority::Unknown(reason)),
+    };
+    PointerEdgeLocation::HostLocal {
+        manipulation,
+        hover,
+    }
+}
 
 pub fn known_capability_observation(
     generation: u64,

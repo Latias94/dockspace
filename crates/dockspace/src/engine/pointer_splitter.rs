@@ -391,20 +391,6 @@ impl DockEngine {
                 }
                 Ok(route.position())
             }
-            (
-                PointerProviderScope::SurfaceLocal(scope),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
-            ) => {
-                if scope.surface() != resize.surface {
-                    return Err(InteractionRejection::SplitterGestureSurfaceMismatch {
-                        expected: resize.surface,
-                        actual: scope.surface(),
-                    });
-                }
-                Ok(point)
-            }
             (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::NativeLocal { .. }) => {
                 super::pointer_proof::validated_native_local_route(self, edge)
                     .filter(|route| route.binding().surface() == resize.surface)
@@ -415,10 +401,7 @@ impl DockEngine {
                         },
                     )
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEdgeLocation::Desktop { route },
-            ) => {
+            (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { route }) => {
                 let Authority::Known(position) = route.position() else {
                     return Err(
                         InteractionRejection::SplitterGestureCoordinateAuthorityUnavailable {
@@ -441,16 +424,6 @@ impl DockEngine {
                     }
                 })
             }
-            (
-                PointerProviderScope::SurfaceLocal(scope),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Unknown(_),
-                },
-            ) if scope.surface() == resize.surface => Err(
-                InteractionRejection::SplitterGestureCoordinateAuthorityUnavailable {
-                    surface: resize.surface,
-                },
-            ),
             _ => Err(
                 InteractionRejection::SplitterGestureCoordinateAuthorityUnavailable {
                     surface: resize.surface,

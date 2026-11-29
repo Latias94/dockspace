@@ -70,10 +70,7 @@ impl DockEngine {
             self.pointer_provider() == Some(provider)
                 && owner.lease() == provider
                 && owner.pointer() == pointer
-                && matches!(
-                    provider.scope(),
-                    PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_)
-                )
+                && matches!(provider.scope(), PointerProviderScope::HostLocal(_))
         });
         let changed = if let Some(owner) = owner {
             self.update_gesture_docking_enabled(cause, owner, enabled, interaction_events)?
@@ -189,10 +186,7 @@ impl DockEngine {
             self.pointer_provider() == Some(provider)
                 && owner.lease() == provider
                 && owner.pointer() == pointer
-                && matches!(
-                    provider.scope(),
-                    PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_)
-                )
+                && matches!(provider.scope(), PointerProviderScope::HostLocal(_))
         });
         let changed = match owner {
             Some(owner) => self.update_gesture_group_dock_mode(cause, owner, mode, events)?,
@@ -250,9 +244,7 @@ impl DockEngine {
                 PointerEdgeKind::StreamCancelled(reason) => self.terminate_journal_stream(
                     cause,
                     stream,
-                    if reason
-                        == crate::input::journal::PointerStreamCancelReason::ExplicitCancellation
-                    {
+                    if reason == crate::input::journal::PointerCancelReason::ExplicitCancellation {
                         InteractionCancelReason::ExplicitCancellation
                     } else {
                         InteractionCancelReason::PointerStreamCancelled
@@ -447,8 +439,7 @@ impl DockEngine {
             PointerEdgeKind::StreamCancelled(reason) => self.terminate_journal_stream(
                 cause,
                 stream,
-                if reason == crate::input::journal::PointerStreamCancelReason::ExplicitCancellation
-                {
+                if reason == crate::input::journal::PointerCancelReason::ExplicitCancellation {
                     InteractionCancelReason::ExplicitCancellation
                 } else {
                     InteractionCancelReason::PointerStreamCancelled
@@ -636,11 +627,8 @@ impl DockEngine {
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<Vec<crate::engine::transition::ReducedPointerEdge>, EngineError> {
         let (stamp, provider, journal, candidates, receipts, handoff) = protocol.into_parts();
-        // A SurfaceLocal lease freezes a native endpoint, including its window
-        // incarnation. The host frame can span a platform or workspace
-        // transition, so creation-time validation is not sufficient here.
-        // Revalidate at every causal journal segment before any current output
-        // or receipt can be joined to the old lease.
+        // Earlier records can revoke the presentation host. Revalidate the
+        // provider before joining this segment with any current output.
         self.validate_pointer_provider_scope(provider.scope())?;
         let prepared = self
             .pointer_journal

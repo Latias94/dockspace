@@ -8,11 +8,11 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken,
     NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition, NativeEffectOperation,
-    NativeInputStorageLimit, NativePointerButton, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeReportStorageLimit, NativeWindowFacts,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReportStorageLimit,
+    NativeWindowFacts, NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    PointerButton, PointerId, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use std::num::NonZeroUsize;
 
@@ -194,7 +194,7 @@ fn input_fixture(effect_slots: usize) -> InputFixture {
     let work_area = session.native_work_area(HostWorkAreaToken::new(1)).unwrap();
     for (event, point, hover, area) in [
         (
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             PhysicalPoint::new(center.x(), center.y()).unwrap(),
             NativePointerHover::Dock(binding.window()),
             None,
@@ -208,7 +208,7 @@ fn input_fixture(effect_slots: usize) -> InputFixture {
     ] {
         session
             .record_native_pointer(NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 event,
                 NativeDesktopPointerLocation::new(NativeDesktopPosition::Exact(point), hover, area),
                 NativePointerOwner::Native(binding.window()),

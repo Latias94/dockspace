@@ -13,12 +13,12 @@ use dockspace::runtime::{
     ContainedResizeDirection, DockspaceHostFrame, DockspaceManipulationDelivery,
     DockspaceManipulationStatus, DockspacePaneFocusRequest, DockspacePreviewVisual,
     DockspaceRuntimeErrorKind, DockspaceSession, DockspaceTouchEvent, DockspaceVisualKind,
-    HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute, PointerDeviceKind,
-    PointerEventMetadata, PresentedDockReceiver, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceScrollDelta, SurfaceScrollDeviceId, SurfaceScrollEvent, SurfaceScrollModifiers,
-    SurfaceScrollMomentum, SurfaceScrollPhase, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+    PointerEventMetadata, PointerId, PresentedDockReceiver, ScrollDelta, ScrollDeviceId,
+    ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -26,10 +26,9 @@ const SURFACE: SurfaceId = SurfaceId::new(1);
 const ROOT: RootId = RootId::new(1);
 const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
-const PRESS: SurfacePointerEvent =
-    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary);
-const END: SurfacePointerEvent = SurfacePointerEvent::ContactEnded(SurfacePointerButton::Primary);
+const POINTER: PointerId = PointerId::new(1);
+const PRESS: HostPointerEvent = HostPointerEvent::ButtonPressed(PointerButton::Primary);
+const END: HostPointerEvent = HostPointerEvent::ContactEnded(PointerButton::Primary);
 
 fn session() -> DockspaceSession {
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
@@ -118,7 +117,7 @@ fn paint(
 fn touch_input<'receiver>(
     session: &DockspaceSession,
     receiver: &'receiver PresentedDockReceiver,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     point: LogicalPoint,
     millis: Option<u64>,
 ) -> HostPointerInput<'receiver> {
@@ -128,8 +127,8 @@ fn touch_input<'receiver>(
         event,
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(receiver),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(receiver),
     )
     .with_metadata(millis.map_or_else(
         || PointerEventMetadata::untimed(PointerDeviceKind::Touch),
@@ -166,7 +165,7 @@ fn inactive_tab_tap_waits_within_slop_and_selects_once_on_early_contact_end() {
     let input = touch_input(
         &session,
         &receiver,
-        SurfacePointerEvent::Moved,
+        HostPointerEvent::Moved,
         moved,
         Some(100),
     );
@@ -369,7 +368,7 @@ fn touch_movement_yields_to_content_and_untimed_touch_can_still_tap() {
         let input = touch_input(
             &session,
             &receiver,
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             moved,
             Some(10),
         );
@@ -398,18 +397,18 @@ fn touch_movement_yields_to_content_and_untimed_touch_can_still_tap() {
         let route = HostPointerRoute::new(surface, moved);
         let scroll = HostPointerInput::new(
             POINTER,
-            SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                SurfaceScrollDeviceId::new(1),
-                SurfaceScrollPhase::Discrete {
-                    delta: SurfaceScrollDelta::LogicalPoints { x: 0.0, y: 16.0 },
+            HostPointerEvent::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::LogicalPoints { x: 0.0, y: 16.0 },
                 },
-                SurfaceScrollMomentum::Direct,
-                SurfaceScrollModifiers::new(false, false, false, false),
+                ScrollMomentum::Direct,
+                ScrollModifiers::new(false, false, false, false),
             )),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )
         .with_metadata(PointerEventMetadata::new(
             PointerDeviceKind::Touch,
@@ -615,11 +614,11 @@ fn armed_touch_splitter_and_contained_releases_deliver_once_before_presentation(
         let route = HostPointerRoute::new(surface, moved);
         let input = HostPointerInput::new(
             POINTER,
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
         )
         .with_metadata(PointerEventMetadata::new(
             PointerDeviceKind::Touch,
@@ -667,8 +666,8 @@ fn armed_touch_splitter_and_contained_releases_deliver_once_before_presentation(
             END,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
         )
         .with_metadata(PointerEventMetadata::new(
             PointerDeviceKind::Touch,
@@ -912,15 +911,15 @@ fn armed_touch_first_move_and_contact_end_batch_commits_source_activation_once()
         let route = HostPointerRoute::new(surface, target);
         let mut frame = session.begin_host_frame().unwrap();
         frame
-            .submit_host_pointer_batch([(SurfacePointerEvent::Moved, 360), (END, 361)].map(
+            .submit_host_pointer_batch([(HostPointerEvent::Moved, 360), (END, 361)].map(
                 |(event, millis)| {
                     HostPointerInput::new(
                         POINTER,
                         event,
                         route,
                         route,
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                     )
                     .with_metadata(PointerEventMetadata::new(
                         PointerDeviceKind::Touch,

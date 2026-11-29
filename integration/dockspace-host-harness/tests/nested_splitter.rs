@@ -11,19 +11,20 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockPresentationConfig, DockspaceControlId, DockspaceHostFrame,
     DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PresentedDockReceiver, PresentedDockspaceSurface,
-    SplitterPaintRecord, SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
-    SurfacePaintPlan, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult as Disposition,
-    SurfaceSplitterAdjustment, SurfaceUnavailableReason, TabStripMetrics,
+    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostPointerCapture,
+    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PaintedSurfaceOutput, PointerButton as Button, PointerId, PresentedDockReceiver,
+    PresentedDockspaceSurface, SplitterPaintRecord, SurfaceMeasurementAnswer as Answer,
+    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult as Disposition, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
+    TabStripMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const ROOT: RootId = RootId::new(1);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 const A: ItemId = ItemId::new(1);
 const B: ItemId = ItemId::new(2);
 const C: ItemId = ItemId::new(3);
@@ -421,8 +422,8 @@ impl PointerSample {
 
     fn input(&self, event: Event) -> HostPointerInput<'_> {
         let facts = self.click.as_ref().map_or_else(
-            || SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&self.surface),
-            SurfacePointerReceiverFacts::delivery,
+            || HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&self.surface),
+            HostPointerReceiverFacts::delivery,
         );
         let facts = self.drag.as_ref().map_or_else(
             || facts.with_empty_drag_delivery_lane(&self.surface),
@@ -435,9 +436,9 @@ impl PointerSample {
             route,
             route,
             if matches!(event, Event::ButtonReleased(Button::Primary)) {
-                SurfacePointerCapture::None
+                HostPointerCapture::None
             } else {
-                SurfacePointerCapture::ProviderEndpoint
+                HostPointerCapture::ProviderEndpoint
             },
             facts.with_clear_hover_lane(&self.surface),
         )

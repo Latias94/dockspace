@@ -337,12 +337,6 @@ impl DockEngine {
                         surface: transform.surface,
                     },
                 ),
-            (
-                PointerProviderScope::SurfaceLocal(scope),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
-            ) if scope.surface() == transform.surface => Ok(point),
             (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::NativeLocal { .. }) => {
                 super::pointer_proof::validated_native_local_route(self, edge)
                     .filter(|route| route.binding().surface() == transform.surface)
@@ -353,10 +347,7 @@ impl DockEngine {
                         },
                     )
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEdgeLocation::Desktop { route },
-            ) => {
+            (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { route }) => {
                 let Authority::Known(position) = route.position() else {
                     return Err(
                         InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
@@ -807,12 +798,7 @@ mod tests {
                     Some(route),
                     "the exact active source retains its press-bound coordinate proof"
                 );
-                let stream = frame
-                    .candidate
-                    .interaction
-                    .active_stream()
-                    .expect("same stream");
-                let position = journal_position_key(&frame.candidate, stream, &edge);
+                let position = journal_position_key(&frame.candidate, &edge);
                 assert!(
                     position.hover_probe().is_none(),
                     "source continuation must not refresh the stale hover authority"
@@ -874,7 +860,7 @@ mod tests {
                 );
             }
             frame
-                .submit_surface_pointer_journal(
+                .submit_host_pointer_journal(
                     &provider,
                     PointerEdgeJournal::new(
                         PointerEdgeSequence::new(index),

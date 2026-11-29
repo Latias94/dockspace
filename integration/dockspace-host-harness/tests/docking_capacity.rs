@@ -11,12 +11,11 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceDropDirection as Direction, DockspaceGuideScope as Scope, DockspaceHostFrame,
     DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerInput, HostPointerRoute, PaneOverflowPolicy, PointerDeviceKind,
-    PointerEventMetadata, SurfaceMeasurementAnswer as Answer,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PaneOverflowPolicy, PointerButton as Button, PointerCancelReason,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfaceMeasurementAnswer as Answer,
     SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCancelReason,
-    SurfacePointerCapture, SurfacePointerEvent as Event, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
     TabStripMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
@@ -25,7 +24,7 @@ const SOURCE: SurfaceId = SurfaceId::new(1);
 const TARGET: SurfaceId = SurfaceId::new(2);
 const SOURCE_ANCHOR: ItemId = ItemId::new(100);
 const TARGET_ANCHOR: ItemId = ItemId::new(200);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn bounds(width: f64, height: f64) -> LogicalRect {
     LogicalRect::new(0.0, 0.0, width, height).unwrap()
@@ -385,8 +384,8 @@ fn press(session: &mut DockspaceSession, descriptor: DockspaceReceiverDescriptor
                 Event::ButtonPressed(Button::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
             )
             .with_metadata(PointerEventMetadata::untimed(PointerDeviceKind::Mouse)),
         )
@@ -406,8 +405,8 @@ fn target_edge(session: &mut DockspaceSession, event: Event, aim: LogicalPoint) 
                 event,
                 HostPointerRoute::new(source, point(850.0, 550.0)),
                 HostPointerRoute::new(target, aim),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&target),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&target),
             )
             .with_metadata(PointerEventMetadata::untimed(PointerDeviceKind::Mouse)),
         )
@@ -682,8 +681,8 @@ fn zero_area_target_revokes_drop_preview_and_recovers_without_losing_the_drag_so
                 Event::Moved,
                 HostPointerRoute::new(source, point(850.0, 550.0)),
                 HostPointerRoute::Unknown,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             ))
             .unwrap();
         assert!(!commit(frame).workspace_changed());
@@ -698,11 +697,11 @@ fn zero_area_target_revokes_drop_preview_and_recovers_without_losing_the_drag_so
     frame
         .submit_host_pointer(HostPointerInput::new(
             POINTER,
-            Event::StreamCancelled(SurfacePointerCancelReason::ExplicitCancellation),
+            Event::StreamCancelled(PointerCancelReason::ExplicitCancellation),
             HostPointerRoute::Unknown,
             HostPointerRoute::Unknown,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         ))
         .unwrap();
     assert!(!commit(frame).workspace_changed());

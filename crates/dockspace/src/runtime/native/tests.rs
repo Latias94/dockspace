@@ -11,9 +11,10 @@ use crate::policy::DockPolicy;
 use crate::runtime::native_effect::{NativeEffectDropQueue, NativeEffectRequest};
 use crate::runtime::{
     DockspaceSemanticOutput, HostFrameReport, NativeDispatchFailure, NativeReceiverPurpose,
-    NativeReceiverQuery, PaintedSurfaceOutput, PresentedDockspaceSurface, SurfacePaintPlan,
-    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceProgramExecutionReceipt,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativeReceiverQuery, PaintedSurfaceOutput, PointerButton, PresentedDockspaceSurface,
+    ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+    ScrollSequenceId, SurfacePaintPlan, SurfacePaintProgramStep, SurfacePresentationResult,
+    SurfaceProgramExecutionReceipt, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 mod binding_retired;
@@ -1836,7 +1837,7 @@ fn empty_managed_frame_does_not_synthesize_pointer_or_backend_input() {
 
 fn unknown_native_pointer_input(pointer: u64, event: NativePointerEvent) -> NativePointerInput {
     NativePointerInput::new(
-        NativePointerId::new(pointer),
+        PointerId::new(pointer),
         event,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -1854,16 +1855,16 @@ fn native_pointer_batch_rejects_malformed_facts_before_exact_retry() {
     let first = unknown_native_pointer_input(11, NativePointerEvent::Moved);
     let invalid_second = unknown_native_pointer_input(
         12,
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(5),
-            NativeScrollPhase::Discrete {
-                delta: NativeScrollDelta::Lines {
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(5),
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::Lines {
                     x: f64::NAN,
                     y: 1.0,
                 },
             },
-            NativeScrollMomentum::Direct,
-            NativeScrollModifiers::Unknown,
+            ScrollMomentum::Direct,
+            ScrollModifiers::Unknown,
         )),
     );
     let valid_second = unknown_native_pointer_input(12, NativePointerEvent::StreamEnded);
@@ -1998,7 +1999,7 @@ fn managed_pointer_enrollment_accepts_explicit_unknown_authority() {
         .enable_managed_native_host(NativePointerRoster::Unknown)
         .expect("explicit unavailable authority enrolls atomically");
     let input = NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -2025,8 +2026,8 @@ fn invalid_native_pointer_roster_is_rejected_before_provider_enrollment() {
     )
     .expect("the native session initializes");
     let duplicate = NativePointerState::new(
-        NativePointerId::new(1),
-        [NativePointerButton::Primary, NativePointerButton::Primary],
+        PointerId::new(1),
+        [PointerButton::Primary, PointerButton::Primary],
         NativePointerOwner::None,
     );
     let error = session

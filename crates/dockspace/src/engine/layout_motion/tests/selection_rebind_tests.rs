@@ -1,8 +1,8 @@
 use super::*;
 
 use crate::runtime::{
-    HostPointerInput, HostPointerRoute, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts,
+    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
 };
 
 fn moving_session() -> DockspaceSession {
@@ -84,12 +84,12 @@ fn cancelling_a_tab_press_mid_motion_restores_a_complete_docking_partition() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
         )])
         .unwrap();
     frame
@@ -106,14 +106,12 @@ fn cancelling_a_tab_press_mid_motion_restores_a_complete_docking_partition() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::StreamCancelled(
-                SurfacePointerCancelReason::ExplicitPlatformCancellation,
-            ),
+            PointerId::new(1),
+            HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )])
         .unwrap();
     frame

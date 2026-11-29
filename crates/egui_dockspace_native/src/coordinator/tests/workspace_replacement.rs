@@ -5,9 +5,8 @@ use std::num::NonZeroUsize;
 use dockspace::close::CloseDecision;
 use dockspace::runtime::{
     NativeCloseDisposition, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerOwner, NativeProducerStorageLimit, NativeReportStorageLimit,
-    NativeSurfaceCloseAction,
+    NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerOwner,
+    NativeProducerStorageLimit, NativeReportStorageLimit, NativeSurfaceCloseAction, PointerId,
 };
 
 use super::*;
@@ -205,7 +204,7 @@ fn snapshot_ack_from_an_earlier_partial_prefix_settles_before_the_final_reset() 
         .session
         .record_native_pointer_sequence((0..256).map(|_| {
             NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,

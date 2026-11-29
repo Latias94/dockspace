@@ -9,9 +9,9 @@ use dockspace::{
     },
     policy::{CloseCapability, DockPolicy},
     runtime::{
-        DockspaceHostFrame, DockspaceSession, HostFrameReport, HostPointerInput, HostPointerRoute,
-        PointerDeviceKind, PointerEventMetadata, SurfacePointerCancelReason, SurfacePointerCapture,
-        SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts,
+        DockspaceHostFrame, DockspaceSession, HostFrameReport, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
     },
 };
 use dockspace_winit::{MouseInput, SurfaceCoordinates, backend::event::WindowEvent};
@@ -19,7 +19,7 @@ use dockspace_winit::{MouseInput, SurfaceCoordinates, backend::event::WindowEven
 use super::{AppResult, paint};
 
 pub(super) const SURFACE: SurfaceId = SurfaceId::new(1);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 pub(super) fn layout() -> AppResult<DockspaceLayout> {
     Ok(DockspaceLayout::new([DockspaceSurfaceLayout::new(
@@ -76,18 +76,15 @@ pub(super) fn window_input(
     event: &WindowEvent,
 ) -> AppResult<Option<HostFrameReport>> {
     let (event, position, docking_enabled) = if let Some(sample) = mouse.on_window_event(event) {
-        let position = match coordinates
+        let position = coordinates
             .map(|coordinates| sample.logical_position(coordinates))
             .transpose()?
-        {
-            Some(dockspace::runtime::SurfacePointerPosition::Known(point)) => Some(point),
-            Some(dockspace::runtime::SurfacePointerPosition::Unknown) | None => None,
-        };
+            .flatten();
         (sample.event, position, !sample.modifiers.shift_key())
     } else if let WindowEvent::ModifiersChanged(modifiers) = event {
         let enabled = !modifiers.state().shift_key();
         (
-            SurfacePointerEvent::DockingEnabledChanged { enabled },
+            HostPointerEvent::DockingEnabledChanged { enabled },
             None,
             enabled,
         )
@@ -101,7 +98,7 @@ pub(super) fn window_input(
 /// Winit delivery proves local input; it does not imply native pointer capture.
 pub(super) fn input(
     session: &mut DockspaceSession,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     position: Option<LogicalPoint>,
     docking_enabled: bool,
 ) -> AppResult<HostFrameReport> {
@@ -111,7 +108,7 @@ pub(super) fn input(
     });
     let facts = hit
         .as_ref()
-        .map_or_else(SurfacePointerReceiverFacts::unknown, |hit| {
+        .map_or_else(HostPointerReceiverFacts::unknown, |hit| {
             hit.unobstructed_receiver_facts()
         });
     let route = hit
@@ -130,7 +127,7 @@ pub(super) fn input(
             event,
             manipulation,
             route,
-            SurfacePointerCapture::None,
+            HostPointerCapture::None,
             facts,
         )
         .with_metadata(
@@ -144,7 +141,7 @@ pub(super) fn input(
 pub(super) fn cancel(session: &mut DockspaceSession) -> AppResult<HostFrameReport> {
     input(
         session,
-        SurfacePointerEvent::StreamCancelled(SurfacePointerCancelReason::ExplicitCancellation),
+        HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitCancellation),
         None,
         true,
     )

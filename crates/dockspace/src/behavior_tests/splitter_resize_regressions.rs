@@ -21,9 +21,8 @@ use dockspace::ids::{
 };
 use dockspace::input::intent::{Authority, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerRetirementDisposition, SurfaceLocalPointerScope,
+    HostLocalPointerProvider, HostLocalPointerRetirementDisposition, PointerCaptureOwner,
+    PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -48,7 +47,7 @@ const INPUT_SOURCE: StableInputSourceId = StableInputSourceId::new(0x51_7e_22);
 
 #[derive(Debug)]
 struct TestPointerStream {
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     through: u64,
 }
 
@@ -195,14 +194,8 @@ fn create_pointer_stream(
     host: &support::TestPresentationHost,
 ) -> TestPointerStream {
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider is admitted");
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider is admitted");
     TestPointerStream {
         provider,
         through: 0,
@@ -241,15 +234,18 @@ fn stage_pointer_edge(
             sequence,
             POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            support::host_local_pointer_location(
+                frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(position),
+            ),
             Authority::Known(capture),
         )],
     )
     .expect("single pointer edge is contiguous");
     frame
-        .submit_surface_pointer_journal(&pointer.provider, journal)
+        .submit_host_pointer_journal(&pointer.provider, journal)
         .expect("pointer edge follows the provider watermark");
     pointer.through = sequence.get();
 
@@ -332,7 +328,7 @@ fn submit_input_with_idle_pointer(
     let mut stream = support::TestInputStream::resume(engine, INPUT_SOURCE);
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
+        .submit_host_pointer_journal(&pointer.provider, empty_pointer_journal(pointer))
         .expect("semantic frame preserves the pointer watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -395,7 +391,7 @@ fn journal_splitter_cancel_preserves_the_durable_layout() {
         &mut host,
         &mut pointer,
         PointerEdgeKind::StreamCancelled(
-            dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation,
+            dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation,
         ),
         moved,
         None,
@@ -488,19 +484,26 @@ fn close_root(
             CloseCommitOutcome::RootClosed { root: actual, .. }
         ) if *actual == root
     )));
+    assert_eq!(engine.pointer_provider(), Some(pointer.provider.lease()));
     let mut receipt = pointer
         .provider
         .drain()
         .expect("closed-root pointer producer has no in-flight host frame");
+    assert_eq!(
+        receipt.committed_through(),
+        PointerEdgeSequence::new(pointer.through)
+    );
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
-        .expect("closed-root pointer producer compacts at its committed watermark");
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
+        .expect("the host producer retires at its committed watermark");
     assert_eq!(
         retirement.disposition(),
-        SurfaceLocalPointerRetirementDisposition::CompactedPreviouslyRetired
+        HostLocalPointerRetirementDisposition::RetiredActive
     );
-    assert!(!retirement.repaint_required());
+    assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
+    assert!(receipt.is_consumed());
+    assert_eq!(engine.pointer_provider(), None);
     committed
 }
 

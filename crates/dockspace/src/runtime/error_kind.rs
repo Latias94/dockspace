@@ -4,7 +4,7 @@ use crate::engine::{
     CoreHostFrameError, EngineError, PointerReceiverGeometryError, SurfaceContributionPrepareError,
 };
 use crate::input::ingress::BackendIngressError;
-use crate::input::journal::{PointerJournalLedgerError, SurfaceLocalPointerProviderError};
+use crate::input::journal::{HostLocalPointerProviderError, PointerJournalLedgerError};
 use crate::input::receiver::PointerReceiverAttemptError;
 use crate::platform::provider::PlatformObservationAuthorityError;
 use crate::presentation::compiler::{PresentationCompilationError, SceneCompilationError};
@@ -39,7 +39,7 @@ pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> Dockspa
         Error::BackendIngressRejected { source } => backend_ingress_error_kind(source),
         Error::InputPrefixReductionFailed { source } => engine_error_kind(source),
         Error::PointerJournalRejected { source } => pointer_journal_error_kind(source),
-        Error::SurfaceLocalPointerProducerRejected { source } => {
+        Error::HostLocalPointerProducerRejected { source } => {
             surface_pointer_provider_error_kind(*source)
         }
         Error::PointerReceiverAttempt { source } => pointer_receiver_attempt_error_kind(*source),
@@ -66,7 +66,7 @@ pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> Dockspa
         | Error::SurfaceOutsideRoster { .. }
         | Error::InputAfterPresentation
         | Error::PointerJournalUnexpected
-        | Error::SurfaceLocalPointerProducerRequired { .. }
+        | Error::HostLocalPointerProducerRequired { .. }
         | Error::PointerJournalMissingBeforePresentation { .. }
         | Error::PointerJournalProviderMismatch { .. }
         | Error::PointerJournalMustBeEdgewise
@@ -152,20 +152,18 @@ const fn pointer_journal_error_kind(
         | PointerJournalLedgerError::StreamIncarnationExhausted
         | PointerJournalLedgerError::LedgerVersionExhausted => DockspaceRuntimeErrorKind::Internal,
         PointerJournalLedgerError::ProviderAlreadyActive { .. }
-        | PointerJournalLedgerError::SurfaceLocalQuiescenceReceiptConsumed { .. }
-        | PointerJournalLedgerError::SurfaceLocalProducerNotAbandoned { .. } => {
+        | PointerJournalLedgerError::HostLocalQuiescenceReceiptConsumed { .. }
+        | PointerJournalLedgerError::HostLocalProducerNotAbandoned { .. } => {
             DockspaceRuntimeErrorKind::OperationConflict
         }
-        PointerJournalLedgerError::ForeignSurfaceLocalHost { .. }
-        | PointerJournalLedgerError::ForeignHostLocalHost { .. }
+        PointerJournalLedgerError::ForeignHostLocalHost { .. }
         | PointerJournalLedgerError::ForeignNativeJoinedHost { .. }
-        | PointerJournalLedgerError::ForeignSurfaceLocalBinding { .. }
         | PointerJournalLedgerError::ForeignLease { .. }
         | PointerJournalLedgerError::UnknownLease { .. }
         | PointerJournalLedgerError::RetiredLease { .. }
         | PointerJournalLedgerError::CompactedLease { .. }
-        | PointerJournalLedgerError::SurfaceLocalQuiescenceScopeMismatch { .. }
-        | PointerJournalLedgerError::SurfaceLocalQuiescenceWatermarkMismatch { .. }
+        | PointerJournalLedgerError::HostLocalQuiescenceScopeMismatch { .. }
+        | PointerJournalLedgerError::HostLocalQuiescenceWatermarkMismatch { .. }
         | PointerJournalLedgerError::JournalReplay { .. }
         | PointerJournalLedgerError::JournalAhead { .. }
         | PointerJournalLedgerError::ConflictingAuthorityCheckpoint { .. }
@@ -196,20 +194,20 @@ const fn pointer_journal_error_kind(
 }
 
 const fn surface_pointer_provider_error_kind(
-    error: SurfaceLocalPointerProviderError,
+    error: HostLocalPointerProviderError,
 ) -> DockspaceRuntimeErrorKind {
     match error {
-        SurfaceLocalPointerProviderError::FrameAttemptExhausted { .. }
-        | SurfaceLocalPointerProviderError::FrameSubmissionLost { .. } => {
+        HostLocalPointerProviderError::FrameAttemptExhausted { .. }
+        | HostLocalPointerProviderError::FrameSubmissionLost { .. } => {
             DockspaceRuntimeErrorKind::Internal
         }
-        SurfaceLocalPointerProviderError::FrameSubmissionInFlight { .. }
-        | SurfaceLocalPointerProviderError::DrainReceiptConsumed { .. } => {
+        HostLocalPointerProviderError::FrameSubmissionInFlight { .. }
+        | HostLocalPointerProviderError::DrainReceiptConsumed { .. } => {
             DockspaceRuntimeErrorKind::OperationConflict
         }
-        SurfaceLocalPointerProviderError::CommittedWatermarkMismatch { .. }
-        | SurfaceLocalPointerProviderError::FrameProviderMismatch { .. }
-        | SurfaceLocalPointerProviderError::FrameWatermarkMismatch { .. } => {
+        HostLocalPointerProviderError::CommittedWatermarkMismatch { .. }
+        | HostLocalPointerProviderError::FrameProviderMismatch { .. }
+        | HostLocalPointerProviderError::FrameWatermarkMismatch { .. } => {
             DockspaceRuntimeErrorKind::HostProtocol
         }
     }
@@ -358,7 +356,7 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
             DockspaceRuntimeErrorKind::OperationConflict
         }
         EngineError::PointerJournal { source } => pointer_journal_error_kind(source),
-        EngineError::SurfaceLocalPointerCommit { source } => {
+        EngineError::HostLocalPointerCommit { source } => {
             surface_pointer_provider_error_kind(*source)
         }
         EngineError::BackendIngress { source } => backend_ingress_error_kind(source),
@@ -370,19 +368,15 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
         EngineError::PointerReceiverGeometry { source } => {
             pointer_receiver_geometry_error_kind(*source)
         }
-        EngineError::SurfaceLocalPointerProviderAbandoned { .. }
-        | EngineError::PointerProviderSurfaceHostMismatch { .. }
-        | EngineError::PointerProviderSurfaceAuthorityUnavailable { .. }
-        | EngineError::PointerProviderSurfaceEndpointMismatch { .. }
-        | EngineError::PointerProviderSurfacePresentationMismatch { .. }
+        EngineError::HostLocalPointerProviderAbandoned { .. }
         | EngineError::PresentationHostRetired { .. }
         | EngineError::PresentationHostRetiredCompacted { .. }
         | EngineError::GlobalFocusBindingUnavailable { .. } => {
             DockspaceRuntimeErrorKind::OperationConflict
         }
-        EngineError::SurfaceLocalPointerProducerRequired
-        | EngineError::PointerReceiverReceipt { .. }
-        | EngineError::PointerProviderScope { .. }
+        #[cfg(test)]
+        EngineError::HostLocalPointerProducerRequired => DockspaceRuntimeErrorKind::HostProtocol,
+        EngineError::PointerReceiverReceipt { .. }
         | EngineError::PointerProviderHostOutsideFrameScope { .. }
         | EngineError::HostFramePointerProviderStale { .. }
         | EngineError::HostFramePointerJournalMissing { .. }
@@ -415,7 +409,7 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
         | EngineError::PresentationRootIdentityExhausted
         | EngineError::PresentationFloatingIdentityExhausted
         | EngineError::PresentationLedger { .. }
-        | EngineError::SurfaceLocalPointerRetirementExternalObligation { .. }
+        | EngineError::HostLocalPointerRetirementExternalObligation { .. }
         | EngineError::BackendIngressProviderMismatch { .. }
         | EngineError::JournalPresentationSnapshot { .. }
         | EngineError::PointerInteractionInvariant { .. }
@@ -503,11 +497,9 @@ pub(super) const fn interaction_error_kind(
         DockspaceInteractionError::PointerProviderUnavailable => {
             DockspaceRuntimeErrorKind::Unsupported
         }
-        DockspaceInteractionError::PointerProviderAlreadyActive
-        | DockspaceInteractionError::PresentationAuthorityUnavailable { .. }
-        | DockspaceInteractionError::SurfaceNotPaintable { .. }
-        | DockspaceInteractionError::PointerInputAlreadySubmitted
+        DockspaceInteractionError::SurfaceNotPaintable { .. }
         | DockspaceInteractionError::EncodingPassUnavailable
+        | DockspaceInteractionError::PointerInputAlreadySubmitted
         | DockspaceInteractionError::PointerFrameInFlight => {
             DockspaceRuntimeErrorKind::OperationConflict
         }

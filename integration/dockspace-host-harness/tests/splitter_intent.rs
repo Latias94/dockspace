@@ -7,11 +7,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostPointerInput, HostPointerRoute, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, TabStripMetrics,
+    DockspaceSession, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerId,
+    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, TabStripMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -104,26 +104,26 @@ fn review_zero_displacement_splitter_click_preserves_durable_intent() {
     let bound = session.bind_presented_receiver(&receiver).unwrap();
     let surface = session.presented_surface(SURFACE).unwrap();
     let route = HostPointerRoute::new(surface, receiver.center());
-    let facts = SurfacePointerReceiverFacts::delivery(&bound)
+    let facts = HostPointerReceiverFacts::delivery(&bound)
         .with_drag_delivery(&bound)
         .with_clear_hover_lane(&surface);
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             ),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::None,
+                HostPointerCapture::None,
                 facts,
             ),
         ])

@@ -11,12 +11,11 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockPresentationConfig, DockspaceHostFrame, DockspacePointerContinuation,
     DockspaceReceiverDescriptor, DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport,
-    HostPointerInput, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
-    PresentedDockReceiver, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceScrollDelta, SurfaceScrollDeviceId, SurfaceScrollEvent, SurfaceScrollModifiers,
-    SurfaceScrollMomentum, SurfaceScrollPhase, SurfaceScrollSequenceId, SurfaceUnavailableReason,
+    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    PresentedDockReceiver, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+    ScrollMomentum, ScrollPhase, ScrollSequenceId, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
     UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
@@ -25,8 +24,8 @@ const SOURCE: SurfaceId = SurfaceId::new(1);
 const TARGET: SurfaceId = SurfaceId::new(2);
 const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
-const SEQUENCE: SurfaceScrollSequenceId = SurfaceScrollSequenceId::new(1);
+const POINTER: PointerId = PointerId::new(1);
+const SEQUENCE: ScrollSequenceId = ScrollSequenceId::new(1);
 
 fn target_items() -> impl Iterator<Item = ItemId> {
     (10..18).map(ItemId::new)
@@ -131,12 +130,12 @@ fn present(session: &mut DockspaceSession, outputs: Vec<dockspace::runtime::Pain
 }
 
 fn timed_input<'receiver>(
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     source: dockspace::runtime::PresentedDockspaceSurface,
     moved: LogicalPoint,
     target: dockspace::runtime::PresentedDockspaceSurface,
     point: LogicalPoint,
-    facts: SurfacePointerReceiverFacts<'receiver>,
+    facts: HostPointerReceiverFacts<'receiver>,
     millis: u64,
 ) -> HostPointerInput<'receiver> {
     HostPointerInput::new(
@@ -144,7 +143,7 @@ fn timed_input<'receiver>(
         event,
         HostPointerRoute::new(source, moved),
         HostPointerRoute::new(target, point),
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
         facts,
     )
     .with_metadata(PointerEventMetadata::new(
@@ -154,7 +153,7 @@ fn timed_input<'receiver>(
 }
 
 fn scroll_input<'receiver>(
-    phase: SurfaceScrollPhase,
+    phase: ScrollPhase,
     target: dockspace::runtime::PresentedDockspaceSurface,
     point: LogicalPoint,
     receiver: &'receiver PresentedDockReceiver,
@@ -163,16 +162,16 @@ fn scroll_input<'receiver>(
     let route = HostPointerRoute::new(target, point);
     HostPointerInput::new(
         POINTER,
-        SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-            SurfaceScrollDeviceId::new(1),
+        HostPointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(1),
             phase,
-            SurfaceScrollMomentum::Direct,
-            SurfaceScrollModifiers::new(false, false, false, false),
+            ScrollMomentum::Direct,
+            ScrollModifiers::new(false, false, false, false),
         )),
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(receiver),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(receiver),
     )
     .with_metadata(PointerEventMetadata::new(
         PointerDeviceKind::Unknown,
@@ -237,21 +236,21 @@ fn fixture() -> (DockspaceSession, LogicalPoint, LogicalPoint, FrameSnapshot) {
     frame
         .submit_host_pointer_batch([
             timed_input(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 a,
                 source.center(),
                 a,
                 source.center(),
-                SurfacePointerReceiverFacts::delivery(&source),
+                HostPointerReceiverFacts::delivery(&source),
                 0,
             ),
             timed_input(
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 a,
                 moved,
                 b,
                 edge,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 10,
             ),
         ])
@@ -299,19 +298,19 @@ fn review_unrelated_blocked_scroll_preserves_the_drag_owner_continuation() {
     frame
         .submit_host_pointer(
             HostPointerInput::new(
-                SurfacePointerId::new(2),
-                SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                    SurfaceScrollDeviceId::new(2),
-                    SurfaceScrollPhase::Discrete {
-                        delta: SurfaceScrollDelta::LogicalPoints { x: 0.0, y: 10.0 },
+                PointerId::new(2),
+                HostPointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(2),
+                    ScrollPhase::Discrete {
+                        delta: ScrollDelta::LogicalPoints { x: 0.0, y: 10.0 },
                     },
-                    SurfaceScrollMomentum::Direct,
-                    SurfaceScrollModifiers::new(false, false, false, false),
+                    ScrollMomentum::Direct,
+                    ScrollModifiers::new(false, false, false, false),
                 )),
                 route,
                 route,
-                SurfacePointerCapture::None,
-                SurfacePointerReceiverFacts::unknown()
+                HostPointerCapture::None,
+                HostPointerReceiverFacts::unknown()
                     .with_blocked_delivery(&source)
                     .with_blocked_hover(&source),
             )
@@ -342,9 +341,9 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(scroll_input(
-            SurfaceScrollPhase::Begin {
+            ScrollPhase::Begin {
                 sequence: SEQUENCE,
-                delta: Some(SurfaceScrollDelta::LogicalPoints { x: 0.0, y: 0.0 }),
+                delta: Some(ScrollDelta::LogicalPoints { x: 0.0, y: 0.0 }),
             },
             b,
             edge,
@@ -360,11 +359,11 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
 
     let a = session.presented_surface(SOURCE).unwrap();
     let b = session.presented_surface(TARGET).unwrap();
-    let clear = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b);
+    let clear = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b);
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(timed_input(
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             a,
             moved,
             b,
@@ -387,7 +386,7 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             60,
         ))
         .unwrap();
@@ -399,7 +398,7 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(scroll_input(
-            SurfaceScrollPhase::End {
+            ScrollPhase::End {
                 sequence: SEQUENCE,
                 delta: None,
             },
@@ -418,12 +417,12 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(timed_input(
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             a,
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             80,
         ))
         .unwrap();
@@ -437,8 +436,8 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(scroll_input(
-            SurfaceScrollPhase::Discrete {
-                delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
             },
             b,
             edge,
@@ -465,7 +464,7 @@ fn manual_smooth_scroll_owner_cancels_edge_wakes_without_ending_drag() {
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             140,
         ))
         .unwrap();
@@ -487,7 +486,7 @@ fn manual_scroll_refreshes_the_other_surface_whose_drag_preview_was_cleared() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(scroll_input(
-            SurfaceScrollPhase::Begin {
+            ScrollPhase::Begin {
                 sequence: SEQUENCE,
                 delta: None,
             },
@@ -503,12 +502,12 @@ fn manual_scroll_refreshes_the_other_surface_whose_drag_preview_was_cleared() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(timed_input(
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             a,
             moved,
             a,
             source_target,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&a),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&a),
             30,
         ))
         .unwrap();
@@ -533,9 +532,9 @@ fn manual_scroll_refreshes_the_other_surface_whose_drag_preview_was_cleared() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(scroll_input(
-            SurfaceScrollPhase::Update {
+            ScrollPhase::Update {
                 sequence: SEQUENCE,
-                delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+                delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
             },
             b,
             edge,
@@ -715,21 +714,21 @@ fn two_strip_fixture() -> (
     frame
         .submit_host_pointer_batch([
             timed_input(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 a,
                 source.center(),
                 a,
                 source.center(),
-                SurfacePointerReceiverFacts::delivery(&source),
+                HostPointerReceiverFacts::delivery(&source),
                 0,
             ),
             timed_input(
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 a,
                 moved,
                 b,
                 edge,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 10,
             ),
         ])
@@ -750,19 +749,19 @@ fn manual_strip_scroll<'receiver>(
 ) -> HostPointerInput<'receiver> {
     let route = HostPointerRoute::new(target, receiver.center());
     HostPointerInput::new(
-        SurfacePointerId::new(2),
-        SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-            SurfaceScrollDeviceId::new(2),
-            SurfaceScrollPhase::Discrete {
-                delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+        PointerId::new(2),
+        HostPointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(2),
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
             },
-            SurfaceScrollMomentum::Direct,
-            SurfaceScrollModifiers::new(false, false, false, false),
+            ScrollMomentum::Direct,
+            ScrollModifiers::new(false, false, false, false),
         )),
         route,
         route,
-        SurfacePointerCapture::None,
-        SurfacePointerReceiverFacts::delivery(receiver),
+        HostPointerCapture::None,
+        HostPointerReceiverFacts::delivery(receiver),
     )
     .with_metadata(PointerEventMetadata::new(
         PointerDeviceKind::Unknown,
@@ -817,7 +816,7 @@ fn sibling_strip_scroll_rebinds_the_stationary_wake_only_after_the_new_output_is
             moved,
             old_b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&old_b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&old_b),
             60,
         ))
         .unwrap();
@@ -854,7 +853,7 @@ fn sibling_strip_scroll_rebinds_the_stationary_wake_only_after_the_new_output_is
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             60,
         ))
         .unwrap();
@@ -871,7 +870,7 @@ fn sibling_strip_scroll_rebinds_the_stationary_wake_only_after_the_new_output_is
         moved,
         b,
         edge,
-        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&old_b),
+        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&old_b),
         60,
     )) {
         Ok(()) => assert_eq!(inspect_two_strips(&mut stale).bars, scrolled.bars),
@@ -890,7 +889,7 @@ fn sibling_strip_scroll_rebinds_the_stationary_wake_only_after_the_new_output_is
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             60,
         ))
         .unwrap();
@@ -959,7 +958,7 @@ fn changing_the_stationary_strip_geometry_revokes_it_during_a_sibling_recompile(
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             60,
         ))
         .unwrap();
@@ -1000,7 +999,7 @@ fn manual_scrolling_of_the_stationary_strip_cannot_rebind_its_old_wake() {
             moved,
             b,
             edge,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
             60,
         ))
         .unwrap();

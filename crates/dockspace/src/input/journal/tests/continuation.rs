@@ -44,7 +44,7 @@ fn token(owner: PointerStreamId) -> PointerContinuationToken {
 #[test]
 fn continuation_requires_existing_exact_stream_and_rejects_suffix_atomically() {
     let mut ledger = PointerJournalLedger::new(domain(41));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     let initial = commit_candidate(
         &mut ledger,
@@ -112,7 +112,7 @@ fn continuation_requires_existing_exact_stream_and_rejects_suffix_atomically() {
 #[test]
 fn continuation_keeps_buttons_clock_and_stream_until_a_real_terminal_edge() {
     let mut ledger = PointerJournalLedger::new(domain(42));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     let initial = commit_candidate(
         &mut ledger,
@@ -204,7 +204,7 @@ fn continuation_keeps_buttons_clock_and_stream_until_a_real_terminal_edge() {
 #[test]
 fn capture_acquisition_cannot_create_or_replace_a_stream_and_retries_atomically() {
     let mut ledger = PointerJournalLedger::new(domain(43));
-    let provider = surface_local_provider(&mut ledger, 0);
+    let provider = host_local_provider(&mut ledger, 0);
     let lease = provider.lease();
     let initial = commit_candidate(
         &mut ledger,

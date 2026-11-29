@@ -11,12 +11,12 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSemanticOutput, DockspaceSession, HostFrameReport,
     HostInputOutcome, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerButton,
-    NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, SurfacePaintDisposition, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerEvent,
+    NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton,
+    PointerId, SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -473,12 +473,12 @@ fn a_desktop_pointer_cannot_borrow_local_geometry_without_a_real_desktop_origin(
     session
         .record_native_pointer_batch(
             [
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
             ]
             .map(|event| {
                 NativePointerInput::new(
-                    NativePointerId::new(17),
+                    PointerId::new(17),
                     event,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(point),

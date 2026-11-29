@@ -8,8 +8,8 @@ use dockspace::close::plan::{ClosePlanLookup, ClosePlanPhase};
 use dockspace::engine::event::ReductionCause;
 use dockspace::engine::transition::{InputOutcome, PresentationHostRetirementOutcome};
 use dockspace::engine::{
-    CoreHostFrame, CoreHostFrameError, DockEngine, EngineError, EngineInput,
-    PointerReceiverGeometryError,
+    BackendIngressProgress, CoreHostFrame, CoreHostFrameError, DockEngine, EngineError,
+    EngineInput, PointerReceiverGeometryError,
 };
 use dockspace::geometry::{LogicalPoint, LogicalRect, PhysicalRect, ScaleFactor};
 use dockspace::graph::{Axis, ContainedFloating, Node, RootRecord, SurfacePresentation, Workspace};
@@ -20,16 +20,18 @@ use dockspace::input::intent::{
     Authority, AuthorityUnavailableReason, CloseSceneTarget, PointerButton, PointerId,
 };
 use dockspace::input::journal::{
-    FiniteScrollVector, PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind,
-    PointerEdgeLocation, PointerEdgeSequence, ScrollDeliveryEndpoint, ScrollDelta, ScrollDeviceId,
-    ScrollEdge, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceToken,
-    SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider, SurfaceLocalPointerScope,
+    FiniteScrollVector, HostLocalPointerProvider, NativeLocalPointerRoute,
+    NativeSurfacePointerRoute, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence, PointerEventDeliveryOwner,
+    ScrollDeliveryEndpoint, ScrollDeviceId, ScrollEdge, ScrollEdgePhase, ScrollModifiers,
+    ScrollMomentum, ScrollSequenceId, ValidatedScrollDelta,
 };
 use dockspace::input::receiver::{
-    PointerReceiverCandidate, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
-    PointerReceiverHoverHit, PointerReceiverHoverHitDisposition, PointerReceiverObservation,
-    PointerReceiverProbe, PointerReceiverProbeReceipt, PointerReceiverProbeRequest,
-    PointerReceiverReceipt, PointerReceiverReceiptBatch, PointerReceiverReceiptValidationError,
+    NativeWindowHitReceipt, PointerReceiverCandidate, PointerReceiverDelivery,
+    PointerReceiverDeliveryDisposition, PointerReceiverHoverHit,
+    PointerReceiverHoverHitDisposition, PointerReceiverObservation, PointerReceiverProbe,
+    PointerReceiverProbeReceipt, PointerReceiverProbeRequest, PointerReceiverReceipt,
+    PointerReceiverReceiptBatch, PointerReceiverReceiptValidationError,
     PointerReceiverUnknownReason, PresentedPointerReceiverObservation,
 };
 use dockspace::interaction::targeting::targets::DropTargetId;
@@ -323,69 +325,67 @@ fn overflowing_tab_profile() -> MeasurementProfile {
     }
 }
 
-fn press_journal(previous: u64) -> PointerEdgeJournal {
+fn local_pointer_location(
+    frame: &CoreHostFrame,
+    position: Authority<LogicalPoint>,
+) -> PointerEdgeLocation {
+    support::host_local_pointer_location(frame, SURFACE, PointerId::new(7), position)
+}
+
+fn press_journal(frame: &CoreHostFrame, previous: u64) -> PointerEdgeJournal {
     press_at_journal(
+        frame,
         previous,
         LogicalPoint::new(96.0, 24.0).expect("test point is valid"),
     )
 }
 
-fn press_at_journal(previous: u64, position: LogicalPoint) -> PointerEdgeJournal {
-    let sequence = PointerEdgeSequence::new(previous + 1);
-    PointerEdgeJournal::new(
-        PointerEdgeSequence::new(previous),
-        sequence,
-        vec![PointerEdge::new(
-            sequence,
-            PointerId::new(7),
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        )],
+fn press_at_journal(
+    frame: &CoreHostFrame,
+    previous: u64,
+    position: LogicalPoint,
+) -> PointerEdgeJournal {
+    pointer_edge_journal(
+        previous,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        local_pointer_location(frame, Authority::Known(position)),
+        Authority::Known(PointerCaptureOwner::None),
     )
-    .expect("test pointer journal is contiguous")
 }
 
-fn release_journal(previous: u64, position: Authority<LogicalPoint>) -> PointerEdgeJournal {
-    button_release_journal(previous, PointerButton::Primary, position)
+fn release_journal(
+    frame: &CoreHostFrame,
+    previous: u64,
+    position: Authority<LogicalPoint>,
+) -> PointerEdgeJournal {
+    button_release_journal(frame, previous, PointerButton::Primary, position)
 }
 
 fn button_release_journal(
+    frame: &CoreHostFrame,
     previous: u64,
     button: PointerButton,
     position: Authority<LogicalPoint>,
 ) -> PointerEdgeJournal {
-    let sequence = PointerEdgeSequence::new(previous + 1);
-    PointerEdgeJournal::new(
-        PointerEdgeSequence::new(previous),
-        sequence,
-        vec![PointerEdge::new(
-            sequence,
-            PointerId::new(7),
-            PointerEdgeKind::ButtonReleased(button),
-            PointerEdgeLocation::SurfaceLocal { position },
-            Authority::Known(PointerCaptureOwner::None),
-        )],
+    pointer_edge_journal(
+        previous,
+        PointerEdgeKind::ButtonReleased(button),
+        local_pointer_location(frame, position),
+        Authority::Known(PointerCaptureOwner::None),
     )
-    .expect("test pointer journal is contiguous")
 }
 
-fn moved_journal(previous: u64, position: Authority<LogicalPoint>) -> PointerEdgeJournal {
-    let sequence = PointerEdgeSequence::new(previous + 1);
-    PointerEdgeJournal::new(
-        PointerEdgeSequence::new(previous),
-        sequence,
-        vec![PointerEdge::new(
-            sequence,
-            PointerId::new(7),
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal { position },
-            Authority::Known(PointerCaptureOwner::None),
-        )],
+fn moved_journal(
+    frame: &CoreHostFrame,
+    previous: u64,
+    position: Authority<LogicalPoint>,
+) -> PointerEdgeJournal {
+    pointer_edge_journal(
+        previous,
+        PointerEdgeKind::Moved,
+        local_pointer_location(frame, position),
+        Authority::Known(PointerCaptureOwner::None),
     )
-    .expect("test pointer journal is contiguous")
 }
 
 fn pointer_edge_journal(
@@ -410,20 +410,21 @@ fn pointer_edge_journal(
 }
 
 fn local_scroll_edge(
+    frame: &CoreHostFrame,
     sequence: u64,
     point: LogicalPoint,
     endpoint: ScrollDeliveryEndpoint,
-    phase: ScrollPhase,
-    token: Option<ScrollSequenceToken>,
-    delta: Option<ScrollDelta>,
+    phase: ScrollEdgePhase,
+    token: Option<ScrollSequenceId>,
+    delta: Option<ValidatedScrollDelta>,
 ) -> PointerEdge {
     let scroll = ScrollEdge::new(
         ScrollDeviceId::new(1),
         token,
         phase,
         delta,
-        Authority::Known(ScrollMomentum::Direct),
-        Authority::Known(ScrollModifiers::default()),
+        ScrollMomentum::Direct,
+        ScrollModifiers::default(),
         Authority::Known(endpoint),
     )
     .expect("test scroll edge has a legal phase shape");
@@ -431,31 +432,30 @@ fn local_scroll_edge(
         PointerEdgeSequence::new(sequence),
         PointerId::new(7),
         PointerEdgeKind::Scrolled(scroll),
-        PointerEdgeLocation::SurfaceLocal {
-            position: Authority::Known(point),
-        },
+        local_pointer_location(frame, Authority::Known(point)),
         Authority::Known(PointerCaptureOwner::None),
     )
 }
 
-fn line_delta(x: f64, y: f64) -> ScrollDelta {
-    ScrollDelta::Lines(FiniteScrollVector::new(x, y).expect("test scroll delta is finite"))
+fn line_delta(x: f64, y: f64) -> ValidatedScrollDelta {
+    ValidatedScrollDelta::Lines(FiniteScrollVector::new(x, y).expect("test scroll delta is finite"))
 }
 
 fn submit_exact_scroll_edge(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
-    edge: PointerEdge,
+    make_edge: impl FnOnce(&CoreHostFrame) -> PointerEdge,
     region: dockspace::presentation::hit::PresentationHitRegionId,
 ) -> dockspace::engine::transition::EngineTransition {
+    let mut frame = host.begin(engine);
+    let edge = make_edge(&frame);
     let through = edge.sequence();
     let journal = PointerEdgeJournal::new(PointerEdgeSequence::new(previous), through, vec![edge])
         .expect("single scroll-edge journal is contiguous");
-    let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("scroll edge journal stages");
     let projection = frame
         .view()
@@ -491,12 +491,21 @@ fn empty_journal(watermark: u64) -> PointerEdgeJournal {
 
 fn submit_pointer_edge_with_observation(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
-    journal: PointerEdgeJournal,
+    provider: &HostLocalPointerProvider,
+    previous: u64,
+    kind: PointerEdgeKind,
+    point: LogicalPoint,
+    capture: Authority<PointerCaptureOwner>,
     observation: PointerReceiverObservation,
 ) {
+    let journal = pointer_edge_journal(
+        previous,
+        kind,
+        local_pointer_location(frame, Authority::Known(point)),
+        capture,
+    );
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("single pointer edge prepares");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -519,44 +528,22 @@ fn submit_pointer_edge_with_observation(
 fn create_local_provider(
     engine: &mut DockEngine,
     host: &TestPresentationHost,
-) -> SurfaceLocalPointerProvider {
+) -> HostLocalPointerProvider {
     engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
         .expect("test local pointer provider is admitted")
-}
-
-fn create_native_provider(
-    engine: &mut DockEngine,
-    host: &TestPresentationHost,
-    binding: ViewportBinding,
-) -> SurfaceLocalPointerProvider {
-    engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Native(binding),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("native surface-local pointer provider is admitted")
 }
 
 fn submit_input_with_empty_journal(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     source: StableInputSourceId,
     input: EngineInput,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("active provider publishes its complete empty journal");
     frame
         .submit_pointer_receiver_receipts(
@@ -616,7 +603,7 @@ fn interaction(
 fn arm_journal_close(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     region: dockspace::presentation::hit::PresentationHitRegionId,
     point: LogicalPoint,
 ) -> ClickSessionId {
@@ -626,14 +613,14 @@ fn arm_journal_close(
 fn arm_journal_close_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     region: dockspace::presentation::hit::PresentationHitRegionId,
     point: LogicalPoint,
     previous: u64,
 ) -> ClickSessionId {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(previous, point))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, previous, point))
         .expect("close press journal stages");
     let projection = frame
         .view()
@@ -676,14 +663,14 @@ fn arm_journal_close_after(
 fn submit_dock_press_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     region: dockspace::presentation::hit::PresentationHitRegionId,
     point: LogicalPoint,
     previous: u64,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(previous, point))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, previous, point))
         .expect("dock press journal stages");
     let projection = frame
         .view()
@@ -717,20 +704,18 @@ fn submit_dock_press_after(
 fn submit_unknown_capture_release_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     point: LogicalPoint,
     previous: u64,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 previous,
                 PointerEdgeKind::ContactEnded(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
+                local_pointer_location(&frame, Authority::Known(point)),
                 Authority::Unknown(AuthorityUnavailableReason::NotReported),
             ),
         )
@@ -790,16 +775,16 @@ fn assert_unknown_capture_release_cancelled_once(
 fn release_journal_click(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     point: LogicalPoint,
     disposition: PointerReceiverDeliveryDisposition,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
-            release_journal(previous, Authority::Known(point)),
+            release_journal(&frame, previous, Authority::Known(point)),
         )
         .expect("click release follows the provider watermark");
     let projection = frame
@@ -899,7 +884,7 @@ fn point_inside_click_region(
 fn submit_exact_click_edge(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     pressed: bool,
     region: dockspace::presentation::hit::PresentationHitRegionId,
@@ -912,7 +897,7 @@ fn submit_exact_click_edge(
 fn stage_exact_click_edge(
     engine: &DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     pressed: bool,
     region: dockspace::presentation::hit::PresentationHitRegionId,
@@ -927,40 +912,31 @@ fn stage_exact_click_edge(
 fn stage_exact_click_edge_with_completion(
     engine: &DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     pressed: bool,
     region: dockspace::presentation::hit::PresentationHitRegionId,
     point: LogicalPoint,
     complete_frame: fn(&DockEngine, &mut CoreHostFrame),
 ) -> CoreHostFrame {
-    let sequence = PointerEdgeSequence::new(previous + 1);
     let edge_kind = if pressed {
         PointerEdgeKind::ButtonPressed(PointerButton::Primary)
     } else {
         PointerEdgeKind::ButtonReleased(PointerButton::Primary)
     };
-    let journal = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(previous),
-        sequence,
-        vec![PointerEdge::new(
-            sequence,
-            PointerId::new(7),
-            edge_kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(point),
-            },
-            Authority::Known(if pressed {
-                PointerCaptureOwner::ProviderEndpoint
-            } else {
-                PointerCaptureOwner::None
-            }),
-        )],
-    )
-    .expect("single click edge journal is contiguous");
     let mut frame = host.begin(engine);
+    let journal = pointer_edge_journal(
+        previous,
+        edge_kind,
+        local_pointer_location(&frame, Authority::Known(point)),
+        Authority::Known(if pressed {
+            PointerCaptureOwner::ProviderEndpoint
+        } else {
+            PointerCaptureOwner::None
+        }),
+    );
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("click edge journal follows the provider watermark");
     let projection = frame
         .view()
@@ -992,7 +968,7 @@ fn stage_exact_click_edge_with_completion(
 fn open_overflow_menu_through_journal(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-) -> SurfaceLocalPointerProvider {
+) -> HostLocalPointerProvider {
     let provider = create_local_provider(engine, host);
     let (control, point) = point_inside_click_region(engine, |kind| {
         matches!(
@@ -1031,13 +1007,13 @@ fn open_overflow_menu_through_journal(
 fn republish_open_overflow_menu(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: SurfaceLocalPointerProvider,
-) -> SurfaceLocalPointerProvider {
+    provider: HostLocalPointerProvider,
+) -> HostLocalPointerProvider {
     let mut receipt = provider
         .drain()
         .expect("the idle popup producer has no frame in flight");
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("idle provider retirement is valid");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -1054,12 +1030,12 @@ fn republish_open_overflow_menu(
 fn commit_empty_pointer_journal(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     watermark: u64,
 ) {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("empty journal must continue from the committed release watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -1137,13 +1113,23 @@ fn ordered_smooth_scroll_locks_one_tab_strip_and_updates_core_offset() {
         projection.authority().coordinate_generation(),
     )
     .expect("headless delivery endpoint matches the presentation host");
-    let token = ScrollSequenceToken::new(41);
+    let token = ScrollSequenceId::new(41);
     let begin = submit_exact_scroll_edge(
         &mut engine,
         &mut host,
         &provider,
         0,
-        local_scroll_edge(1, point, endpoint, ScrollPhase::Begin, Some(token), None),
+        |frame| {
+            local_scroll_edge(
+                frame,
+                1,
+                point,
+                endpoint,
+                ScrollEdgePhase::Begin,
+                Some(token),
+                None,
+            )
+        },
         region_id,
     );
     let first = begin.reduced_pointer_edges()[0].interaction_outcomes();
@@ -1158,14 +1144,17 @@ fn ordered_smooth_scroll_locks_one_tab_strip_and_updates_core_offset() {
         &mut host,
         &provider,
         1,
-        local_scroll_edge(
-            2,
-            point,
-            endpoint,
-            ScrollPhase::Update,
-            Some(token),
-            Some(line_delta(-1.0, 0.0)),
-        ),
+        |frame| {
+            local_scroll_edge(
+                frame,
+                2,
+                point,
+                endpoint,
+                ScrollEdgePhase::Update,
+                Some(token),
+                Some(line_delta(-1.0, 0.0)),
+            )
+        },
         region_id,
     );
     assert!(matches!(
@@ -1177,10 +1166,18 @@ fn ordered_smooth_scroll_locks_one_tab_strip_and_updates_core_offset() {
                 && application.offset() == 40.0
     ));
 
-    let end_edge = local_scroll_edge(3, point, endpoint, ScrollPhase::End, Some(token), None);
     let mut end_frame = host.begin(&engine);
+    let end_edge = local_scroll_edge(
+        &end_frame,
+        3,
+        point,
+        endpoint,
+        ScrollEdgePhase::End,
+        Some(token),
+        None,
+    );
     end_frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &provider,
             PointerEdgeJournal::new(
                 PointerEdgeSequence::new(2),
@@ -1223,7 +1220,7 @@ fn ordered_smooth_scroll_locks_one_tab_strip_and_updates_core_offset() {
         .drain()
         .expect("the completed scroll producer has no frame in flight");
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("completed scroll provider can retire");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -1285,30 +1282,36 @@ fn smooth_scroll_rejects_token_replacement_until_the_active_sequence_terminates(
         projection.authority().coordinate_generation(),
     )
     .expect("headless delivery endpoint matches the presentation host");
-    let active_token = ScrollSequenceToken::new(41);
-    let replacement_token = ScrollSequenceToken::new(42);
+    let active_token = ScrollSequenceId::new(41);
+    let replacement_token = ScrollSequenceId::new(42);
 
     submit_exact_scroll_edge(
         &mut engine,
         &mut host,
         provider,
         0,
-        local_scroll_edge(
-            1,
-            point,
-            endpoint,
-            ScrollPhase::Begin,
-            Some(active_token),
-            None,
-        ),
+        |frame| {
+            local_scroll_edge(
+                frame,
+                1,
+                point,
+                endpoint,
+                ScrollEdgePhase::Begin,
+                Some(active_token),
+                None,
+            )
+        },
         region_id,
     );
 
+    let version_before_rejection = engine.version();
+    let mut replacement = host.begin(&engine);
     let replacement_edge = local_scroll_edge(
+        &replacement,
         2,
         point,
         endpoint,
-        ScrollPhase::Begin,
+        ScrollEdgePhase::Begin,
         Some(replacement_token),
         None,
     );
@@ -1318,10 +1321,8 @@ fn smooth_scroll_rejects_token_replacement_until_the_active_sequence_terminates(
         vec![replacement_edge],
     )
     .expect("replacement begin journal is contiguous");
-    let version_before_rejection = engine.version();
-    let mut replacement = host.begin(&engine);
     replacement
-        .submit_surface_pointer_journal(provider, replacement_journal)
+        .submit_host_pointer_journal(provider, replacement_journal)
         .expect("replacement begin stages before ordered reduction");
     let projection = replacement
         .view()
@@ -1359,14 +1360,17 @@ fn smooth_scroll_rejects_token_replacement_until_the_active_sequence_terminates(
         &mut host,
         provider,
         1,
-        local_scroll_edge(
-            2,
-            point,
-            endpoint,
-            ScrollPhase::Update,
-            Some(active_token),
-            Some(line_delta(-1.0, 0.0)),
-        ),
+        |frame| {
+            local_scroll_edge(
+                frame,
+                2,
+                point,
+                endpoint,
+                ScrollEdgePhase::Update,
+                Some(active_token),
+                Some(line_delta(-1.0, 0.0)),
+            )
+        },
         region_id,
     );
     assert!(matches!(
@@ -1781,7 +1785,7 @@ fn point_inside_contained_close(
 fn begin_journal_drag(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     source_region: dockspace::presentation::hit::PresentationHitRegionId,
     press: LogicalPoint,
     target: LogicalPoint,
@@ -1789,7 +1793,7 @@ fn begin_journal_drag(
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, 0, press))
         .expect("press edge freezes one receiver challenge");
     let projection = frame
         .view()
@@ -1817,7 +1821,7 @@ fn begin_journal_drag(
         .expect("press receipt reduces before the move challenge");
 
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(target)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 1, Authority::Known(target)))
         .expect("move edge follows the reduced press prefix");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -1839,7 +1843,7 @@ fn begin_journal_drag(
 fn paint_active_journal_drag(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
 ) {
     paint_active_journal_drag_after(engine, host, provider, 2);
 }
@@ -1847,12 +1851,12 @@ fn paint_active_journal_drag(
 fn paint_active_journal_drag_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     watermark: u64,
 ) {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("paint frame preserves the provider watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -1867,14 +1871,17 @@ fn paint_active_journal_drag_after(
 fn update_journal_drag_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     target: LogicalPoint,
     target_disposition: PointerReceiverHoverHitDisposition,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(previous, Authority::Known(target)))
+        .submit_host_pointer_journal(
+            provider,
+            moved_journal(&frame, previous, Authority::Known(target)),
+        )
         .expect("move follows the committed watermark");
     let projection = frame
         .view()
@@ -1906,7 +1913,7 @@ fn update_journal_drag_after(
 fn release_journal_drag(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     target: LogicalPoint,
     target_disposition: PointerReceiverHoverHitDisposition,
 ) -> dockspace::engine::transition::EngineTransition {
@@ -1916,16 +1923,16 @@ fn release_journal_drag(
 fn release_journal_drag_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     target: LogicalPoint,
     target_disposition: PointerReceiverHoverHitDisposition,
 ) -> dockspace::engine::transition::EngineTransition {
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
-            release_journal(previous, Authority::Known(target)),
+            release_journal(&frame, previous, Authority::Known(target)),
         )
         .expect("release follows the committed watermark");
     let candidate = frame
@@ -1971,7 +1978,7 @@ fn release_journal_drag_after(
 fn republish_surface_with_active_provider(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     watermark: u64,
 ) {
     let token = engine
@@ -1985,7 +1992,7 @@ fn republish_surface_with_active_provider(
         .expect("fresh staging measurements prepare");
     let mut measurement_frame = host.begin(engine);
     measurement_frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("measurement frame preserves the provider watermark");
     measurement_frame
         .submit_pointer_receiver_receipts(
@@ -2001,7 +2008,7 @@ fn republish_surface_with_active_provider(
 
     let mut paint_frame = host.begin(engine);
     paint_frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("paint frame preserves the provider watermark");
     paint_frame
         .submit_pointer_receiver_receipts(
@@ -2014,7 +2021,7 @@ fn republish_surface_with_active_provider(
 
     let mut observation_frame = host.begin(engine);
     observation_frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("observation frame preserves the provider watermark");
     observation_frame
         .submit_pointer_receiver_receipts(
@@ -2057,14 +2064,10 @@ fn resolved_journal_preview_cannot_authorize_an_unknown_release_hover() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -2075,14 +2078,10 @@ fn resolved_journal_preview_cannot_authorize_an_unknown_release_hover() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        target,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 target_hover,
@@ -2091,14 +2090,12 @@ fn resolved_journal_preview_cannot_authorize_an_unknown_release_hover() {
         ),
     );
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 2,
                 PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(target),
-                },
+                local_pointer_location(&frame, Authority::Known(target)),
                 Authority::Known(PointerCaptureOwner::None),
             ),
         )
@@ -2266,7 +2263,7 @@ fn inactive_tab_continuation_preserves_visible_target_authority_then_commits() {
 }
 
 #[test]
-fn surface_local_splitter_press_move_release_commits_stream_owned_resize() {
+fn host_local_splitter_press_move_release_commits_stream_owned_resize() {
     let (workspace, split) = splitter_workspace();
     let mut engine = DockEngine::new(workspace, DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
@@ -2291,14 +2288,10 @@ fn surface_local_splitter_press_move_release_commits_stream_owned_resize() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -2309,27 +2302,19 @@ fn surface_local_splitter_press_move_release_commits_stream_owned_resize() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(released),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        released,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut frame);
@@ -2389,7 +2374,7 @@ fn unavailable_sibling_preserves_pressed_click_until_an_unknown_source_release()
         .expect("sibling unavailability prepares");
     let mut revoke_frame = host.begin(&engine);
     revoke_frame
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("revocation frame preserves the press watermark");
     revoke_frame
         .submit_pointer_receiver_receipts(
@@ -2421,7 +2406,10 @@ fn unavailable_sibling_preserves_pressed_click_until_an_unknown_source_release()
 
     let mut release_frame = host.begin(&engine);
     release_frame
-        .submit_surface_pointer_journal(provider, release_journal(1, Authority::Known(point)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&release_frame, 1, Authority::Known(point)),
+        )
         .expect("matching release journal stages");
     let release_candidate = release_frame
         .pointer_receiver_candidates()
@@ -2474,7 +2462,7 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
 
     let mut press_frame = host.begin(&engine);
     press_frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press))
+        .submit_host_pointer_journal(provider, press_at_journal(&press_frame, 0, press))
         .expect("splitter press journal stages");
     let press_candidate = press_frame
         .pointer_receiver_candidates()
@@ -2518,7 +2506,7 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
 
     let mut emit_frame = host.begin(&engine);
     emit_frame
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("paint pass preserves the press watermark");
     emit_frame
         .submit_pointer_receiver_receipts(
@@ -2542,7 +2530,7 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
         .seal(&engine)
         .expect("revocation frame seals after observations");
     revoke_frame
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("revocation frame preserves the press watermark");
     revoke_frame
         .submit_pointer_receiver_receipts(
@@ -2581,7 +2569,10 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
         .seal(&engine)
         .expect("release frame seals after observations");
     release_frame
-        .submit_surface_pointer_journal(provider, release_journal(1, Authority::Known(released)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&release_frame, 1, Authority::Known(released)),
+        )
         .expect("matching release journal stages");
     let release_candidate = release_frame
         .pointer_receiver_candidates()
@@ -2620,7 +2611,7 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
 
     let mut watermark_probe = host.begin(&engine);
     watermark_probe
-        .submit_surface_pointer_journal(provider, empty_journal(2))
+        .submit_host_pointer_journal(provider, empty_journal(2))
         .expect("accepted release advances the provider watermark");
     watermark_probe
         .submit_pointer_receiver_receipts(
@@ -2633,7 +2624,7 @@ fn unknown_sibling_preserves_resize_until_an_unknown_source_release() {
 }
 
 #[test]
-fn surface_local_splitter_press_release_uses_the_release_position_without_a_move() {
+fn host_local_splitter_press_release_uses_the_release_position_without_a_move() {
     let (workspace, split) = splitter_workspace();
     let mut engine = DockEngine::new(workspace, DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
@@ -2657,14 +2648,10 @@ fn surface_local_splitter_press_release_uses_the_release_position_without_a_move
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -2675,14 +2662,10 @@ fn surface_local_splitter_press_release_uses_the_release_position_without_a_move
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(released),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        1,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        released,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut frame);
@@ -2704,7 +2687,7 @@ fn surface_local_splitter_press_release_uses_the_release_position_without_a_move
 }
 
 #[test]
-fn surface_local_tab_close_requires_a_matching_release() {
+fn host_local_tab_close_requires_a_matching_release() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
@@ -2714,7 +2697,7 @@ fn surface_local_tab_close_requires_a_matching_release() {
     let (close, point) = point_inside_tab_close(projection, ItemId::new(1));
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, point))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, 0, point))
         .expect("close press freezes one receiver candidate");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -2755,7 +2738,10 @@ fn surface_local_tab_close_requires_a_matching_release() {
     let release_projection = interaction(&engine);
     let mut release_frame = host.begin(&engine);
     release_frame
-        .submit_surface_pointer_journal(provider, release_journal(1, Authority::Known(point)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&release_frame, 1, Authority::Known(point)),
+        )
         .expect("matching close release follows the press watermark");
     let release_candidate = release_frame
         .pointer_receiver_candidates()
@@ -2906,7 +2892,10 @@ fn journal_close_move_out_and_back_release_inside_still_activates() {
     let move_projection = interaction(&engine);
     let mut move_frame = host.begin(&engine);
     move_frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(outside)))
+        .submit_host_pointer_journal(
+            provider,
+            moved_journal(&move_frame, 1, Authority::Known(outside)),
+        )
         .expect("move follows the press watermark");
     let candidate = move_frame
         .pointer_receiver_candidates()
@@ -3048,9 +3037,14 @@ fn journal_close_non_primary_release_does_not_consume_the_pressed_click() {
 
     let mut secondary = host.begin(&engine);
     secondary
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
-            button_release_journal(1, PointerButton::Secondary, Authority::Known(point)),
+            button_release_journal(
+                &secondary,
+                1,
+                PointerButton::Secondary,
+                Authority::Known(point),
+            ),
         )
         .expect("secondary release follows the provider watermark");
     let candidate = secondary
@@ -3110,7 +3104,7 @@ fn journal_close_release_inside_does_not_activate_after_press_on_another_receive
     let (other_receiver, press_point) = point_inside_tab(projection, ItemId::new(1));
     let mut press = host.begin(&engine);
     press
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press_point))
+        .submit_host_pointer_journal(provider, press_at_journal(&press, 0, press_point))
         .expect("press on another receiver freezes one candidate");
     let candidate = press
         .pointer_receiver_candidates()
@@ -3174,11 +3168,10 @@ fn invalid_close_release_receipt_rolls_back_session_and_watermark_before_exact_r
     let before_version = engine.version();
     let before_workspace = engine.workspace().clone();
 
-    let release_projection = interaction(&engine);
-    let journal = release_journal(1, Authority::Known(point));
     let mut failed = host.begin(&engine);
+    let journal = release_journal(&failed, 1, Authority::Known(point));
     failed
-        .submit_surface_pointer_journal(provider, journal.clone())
+        .submit_host_pointer_journal(provider, journal.clone())
         .expect("release journal stages provisionally");
     let candidate = failed
         .pointer_receiver_candidates()
@@ -3186,7 +3179,7 @@ fn invalid_close_release_receipt_rolls_back_session_and_watermark_before_exact_r
         .candidates()[0]
         .clone();
     let unexpected_hover = PointerReceiverHoverHit::new(
-        release_projection,
+        failed.view().interaction_projection(SURFACE).unwrap(),
         point,
         PointerReceiverHoverHitDisposition::EmptyLane,
     )
@@ -3225,11 +3218,11 @@ fn invalid_close_release_receipt_rolls_back_session_and_watermark_before_exact_r
     );
     assert_eq!(engine.active_close_plans().count(), 0);
 
-    let retry_projection = interaction(&engine);
     let mut retry = host.begin(&engine);
     retry
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("failed frame left the provider watermark at the press sequence");
+    let retry_projection = retry.view().interaction_projection(SURFACE).unwrap();
     let retry_candidate = retry
         .pointer_receiver_candidates()
         .expect("retry candidate roster exists")
@@ -3295,7 +3288,7 @@ fn journal_close_does_not_reuse_a_vetoed_terminal_plan() {
     };
 
     let mut veto = host.begin(&engine);
-    veto.submit_surface_pointer_journal(provider, empty_journal(2))
+    veto.submit_host_pointer_journal(provider, empty_journal(2))
         .expect("veto frame preserves the pointer watermark");
     veto.submit_pointer_receiver_receipts(
         PointerReceiverReceiptBatch::new(Vec::<PointerReceiverReceipt>::new())
@@ -3428,7 +3421,7 @@ fn surface_cancellation_cannot_cancel_a_gesture_owned_by_another_surface() {
 #[test]
 fn native_cancellation_requires_the_exact_current_viewport_incarnation() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
-    let mut host = TestPresentationHost::new(&mut engine);
+    let mut host = TestPresentationHost::new_joined(&mut engine);
     let stale = register_native_viewport(&mut engine, &mut host);
     support::submit_input(
         &mut engine,
@@ -3443,25 +3436,87 @@ fn native_cancellation_requires_the_exact_current_viewport_incarnation() {
         .expect("the logical viewport remains registered")
         .binding();
     assert_ne!(current, stale);
+    assert_eq!(current.token(), stale.token());
     publish_native_snapshot(&mut engine, &mut host, current);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
-    let provider = create_native_provider(&mut engine, &host, current);
-    let provider = &provider;
-    let projection = interaction(&engine);
-    let (close, point) = point_inside_tab_close(projection, ItemId::new(1));
-    let session = arm_journal_close(&mut engine, &mut host, provider, close, point);
+    let (close, point) = point_inside_tab_close(interaction(&engine), ItemId::new(1));
+    let coordinates = engine
+        .native_local_coordinate_snapshot(host.lease(), current)
+        .expect("current native presentation has exact client coordinates");
+    let client_point = coordinates
+        .surface_client_geometry()
+        .surface_to_client(point)
+        .expect("close receiver point maps into the native client");
+    let start = PointerEdgeSequence::new(0);
+    let through = PointerEdgeSequence::new(1);
+    let press = PointerEdgeJournal::new(
+        start,
+        through,
+        vec![PointerEdge::new_with_delivery(
+            through,
+            PointerId::new(7),
+            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+            PointerEdgeLocation::NativeLocal {
+                route: Authority::Known(NativeLocalPointerRoute::new(
+                    current.window(),
+                    coordinates.window_coordinates().coordinate_generation(),
+                    client_point,
+                )),
+            },
+            Authority::Known(PointerEventDeliveryOwner::Native(current.window())),
+            Authority::Known(PointerCaptureOwner::Native(current.window())),
+        )],
+    )
+    .expect("native close press is contiguous");
+    let (mut frame, progress) = host.begin_joined_pointer_frame(&engine, [], press);
+    assert_eq!(progress, BackendIngressProgress::ReceiverReceiptsRequired);
+    let candidate = &frame.pointer_receiver_candidates().unwrap().candidates()[0];
+    let probe = candidate
+        .native_window()
+        .expect("a native client hit is required");
+    assert_eq!(probe.window(), current.window());
+    let projection = frame.view().interaction_projection(SURFACE).unwrap();
+    let delivery =
+        PointerReceiverDelivery::new(projection, PointerReceiverDeliveryDisposition::Dock(close))
+            .expect("current native output owns the close receiver");
+    let observation = exact_candidate_observation(candidate, Some(delivery), None);
+    let native_hit = NativeWindowHitReceipt::Surface {
+        route: NativeSurfacePointerRoute::new(
+            current,
+            coordinates.coordinate_generation(),
+            client_point,
+            point,
+        ),
+        output: projection.output_ticket(),
+        authority: projection.authority(),
+    };
+    let receipts = PointerReceiverReceiptBatch::new([
+        candidate.receipt_with_native_hit(observation, native_hit)
+    ])
+    .expect("joined close press has one exact receipt");
+    assert_eq!(
+        frame
+            .submit_backend_pointer_receiver_receipts(receipts)
+            .unwrap(),
+        BackendIngressProgress::Complete
+    );
+    complete(&engine, &mut frame);
+    host.finish(frame, &mut engine);
+    let InteractionStatus::Pressed { session } = engine.interaction().status() else {
+        panic!("native close press must arm one click session");
+    };
     let expected = engine.version();
 
-    let rejected = submit_input_with_empty_journal(
+    let rejected = support::submit_input(
         &mut engine,
         &mut host,
-        provider,
         StableInputSourceId::new(93),
         EngineInput::CancelActiveInteraction {
             expected,
             delivery: GestureCancelDelivery::NativeBinding(stale),
         },
-    );
+    )
+    .expect("stale native cancellation reduces");
     assert!(matches!(
         rejected.reduced_inputs()[0].outcome(),
         InputOutcome::InteractionProcessed {
@@ -3478,16 +3533,16 @@ fn native_cancellation_requires_the_exact_current_viewport_incarnation() {
         InteractionStatus::Pressed { session }
     );
 
-    let accepted = submit_input_with_empty_journal(
+    let accepted = support::submit_input(
         &mut engine,
         &mut host,
-        provider,
         StableInputSourceId::new(94),
         EngineInput::CancelActiveInteraction {
             expected,
             delivery: GestureCancelDelivery::NativeBinding(current),
         },
-    );
+    )
+    .expect("current native cancellation reduces");
     assert!(matches!(
         accepted.reduced_inputs()[0].outcome(),
         InputOutcome::InteractionProcessed {
@@ -3515,24 +3570,15 @@ fn assert_close_terminal_edge_cancels(
     let (close, point) = point_inside_tab_close(projection, ItemId::new(1));
     arm_journal_close(&mut engine, &mut host, provider, close, point);
 
-    let sequence = PointerEdgeSequence::new(2);
-    let journal = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(1),
-        sequence,
-        vec![PointerEdge::new(
-            sequence,
-            PointerId::new(7),
-            kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(point),
-            },
-            capture,
-        )],
-    )
-    .expect("terminal edge journal is contiguous");
     let mut frame = host.begin(&engine);
+    let journal = pointer_edge_journal(
+        1,
+        kind,
+        local_pointer_location(&frame, Authority::Known(point)),
+        capture,
+    );
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("terminal edge follows the press watermark");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -3586,29 +3632,21 @@ fn journal_close_stream_cancel_prevents_a_successor_release_from_settling_it() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::StreamCancelled(
-                dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation,
-            ),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(point),
-            },
-            Authority::Known(PointerCaptureOwner::None),
+        1,
+        PointerEdgeKind::StreamCancelled(
+            dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation,
         ),
+        point,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(point),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        point,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut frame);
@@ -3646,7 +3684,7 @@ fn retiring_click_provider_or_host_cancels_pressed_state() {
         .drain()
         .expect("the committed close producer has no frame in flight");
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("provider retirement succeeds");
     assert!(retirement.interaction_changed());
     assert_eq!(engine.interaction().status(), InteractionStatus::Idle);
@@ -3673,7 +3711,7 @@ fn click_survives_a_new_emission_with_the_same_requirement_and_coordinates() {
 
     let mut emission = host.begin(&engine);
     emission
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("emission preserves the active provider watermark");
     emission
         .submit_pointer_receiver_receipts(
@@ -3785,14 +3823,10 @@ fn presented_journal_preview_preserves_the_active_drag_until_release() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -3804,14 +3838,10 @@ fn presented_journal_preview_preserves_the_active_drag_until_release() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        target,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 target_hover,
@@ -3858,7 +3888,7 @@ fn presented_journal_preview_preserves_the_active_drag_until_release() {
 
     let mut paint_frame = host.begin(&engine);
     paint_frame
-        .submit_surface_pointer_journal(provider, empty_journal(2))
+        .submit_host_pointer_journal(provider, empty_journal(2))
         .expect("paint frame preserves the provider watermark");
     paint_frame
         .submit_pointer_receiver_receipts(
@@ -3885,14 +3915,12 @@ fn presented_journal_preview_preserves_the_active_drag_until_release() {
 
     let mut release_frame = host.begin(&engine);
     release_frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 2,
                 PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(target),
-                },
+                local_pointer_location(&release_frame, Authority::Known(target)),
                 Authority::Known(PointerCaptureOwner::None),
             ),
         )
@@ -3959,14 +3987,10 @@ fn journal_partial_subtree_known_none_uses_core_reserved_contained_identity() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -3977,14 +4001,10 @@ fn journal_partial_subtree_known_none_uses_core_reserved_contained_identity() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        target,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 target_hover,
@@ -4016,7 +4036,7 @@ fn journal_partial_subtree_known_none_uses_core_reserved_contained_identity() {
 
     let mut paint_frame = host.begin(&engine);
     paint_frame
-        .submit_surface_pointer_journal(provider, empty_journal(2))
+        .submit_host_pointer_journal(provider, empty_journal(2))
         .expect("paint frame preserves the provider watermark");
     paint_frame
         .submit_pointer_receiver_receipts(
@@ -4029,14 +4049,12 @@ fn journal_partial_subtree_known_none_uses_core_reserved_contained_identity() {
 
     let mut release_frame = host.begin(&engine);
     release_frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 2,
                 PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(target),
-                },
+                local_pointer_location(&release_frame, Authority::Known(target)),
                 Authority::Known(PointerCaptureOwner::None),
             ),
         )
@@ -4477,14 +4495,10 @@ fn journal_contained_preview_paint_preserves_resize_until_release() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -4495,14 +4509,10 @@ fn journal_contained_preview_paint_preserves_resize_until_release() {
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut gesture_frame);
@@ -4529,7 +4539,7 @@ fn journal_contained_preview_paint_preserves_resize_until_release() {
 
     let mut paint_frame = host.begin(&engine);
     paint_frame
-        .submit_surface_pointer_journal(provider, empty_journal(2))
+        .submit_host_pointer_journal(provider, empty_journal(2))
         .expect("paint frame preserves the provider watermark");
     paint_frame
         .submit_pointer_receiver_receipts(
@@ -4561,14 +4571,10 @@ fn journal_contained_preview_paint_preserves_resize_until_release() {
     submit_pointer_edge_with_observation(
         &mut release_frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        moved,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut release_frame);
@@ -4612,14 +4618,10 @@ fn journal_contained_title_drag_is_owned_by_the_pointer_stream() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -4634,14 +4636,10 @@ fn journal_contained_title_drag_is_owned_by_the_pointer_stream() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 move_hover,
@@ -4703,7 +4701,7 @@ fn journal_contained_close_requires_a_matching_release() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, point))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, 0, point))
         .expect("contained close press freezes one receiver candidate");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -4748,7 +4746,10 @@ fn journal_contained_close_requires_a_matching_release() {
     let release_projection = interaction(&engine);
     let mut release_frame = host.begin(&engine);
     release_frame
-        .submit_surface_pointer_journal(provider, release_journal(1, Authority::Known(point)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&release_frame, 1, Authority::Known(point)),
+        )
         .expect("contained close release follows the press watermark");
     let release_candidate = release_frame
         .pointer_receiver_candidates()
@@ -4816,7 +4817,7 @@ fn journal_contained_close_requires_a_matching_release() {
 }
 
 #[test]
-fn surface_local_tab_press_subthreshold_move_release_is_ticket_causal() {
+fn host_local_tab_press_subthreshold_move_release_is_ticket_causal() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
@@ -4834,14 +4835,10 @@ fn surface_local_tab_press_subthreshold_move_release_is_ticket_causal() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -4856,14 +4853,10 @@ fn surface_local_tab_press_subthreshold_move_release_is_ticket_causal() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 moved_hover,
@@ -4874,14 +4867,10 @@ fn surface_local_tab_press_subthreshold_move_release_is_ticket_causal() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        moved,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut frame);
@@ -5128,7 +5117,7 @@ fn authoritative_selected_menu_row_closes_without_workspace_advance() {
         .drain()
         .expect("the idle menu producer has no frame in flight");
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("idle provider retirement is valid");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -5370,14 +5359,12 @@ fn menu_row_wins_over_a_claimed_frame_blocker_without_advancing_watermark() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 0,
                 PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(row_point),
-                },
+                local_pointer_location(&frame, Authority::Known(row_point)),
                 Authority::Known(PointerCaptureOwner::ProviderEndpoint),
             ),
         )
@@ -5481,7 +5468,7 @@ fn policy_change_after_authoritative_control_press_cancels_atomically() {
     ));
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("policy frame preserves the committed pointer watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -5513,7 +5500,7 @@ fn policy_change_after_authoritative_control_press_cancels_atomically() {
 
     let mut watermark_probe = host.begin(&engine);
     watermark_probe
-        .submit_surface_pointer_journal(provider, empty_journal(1))
+        .submit_host_pointer_journal(provider, empty_journal(1))
         .expect("policy cancellation neither replays nor skips the provider watermark");
     watermark_probe
         .submit_pointer_receiver_receipts(
@@ -5526,7 +5513,7 @@ fn policy_change_after_authoritative_control_press_cancels_atomically() {
 }
 
 #[test]
-fn surface_local_tab_exact_threshold_move_begins_drag() {
+fn host_local_tab_exact_threshold_move_begins_drag() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
@@ -5543,14 +5530,10 @@ fn surface_local_tab_exact_threshold_move_begins_drag() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 delivery,
@@ -5562,14 +5545,10 @@ fn surface_local_tab_exact_threshold_move_begins_drag() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 hover,
@@ -5599,7 +5578,7 @@ fn surface_local_tab_exact_threshold_move_begins_drag() {
 }
 
 #[test]
-fn surface_local_tab_wrong_receiver_region_rejects_atomically() {
+fn host_local_tab_wrong_receiver_region_rejects_atomically() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
@@ -5624,23 +5603,15 @@ fn surface_local_tab_wrong_receiver_region_rejects_atomically() {
     let before_version = engine.version();
     let before_interaction = engine.interaction().clone();
 
-    let journal = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(0),
-        PointerEdgeSequence::new(1),
-        vec![PointerEdge::new(
-            PointerEdgeSequence::new(1),
-            PointerId::new(7),
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        )],
-    )
-    .expect("journal is contiguous");
     let mut failed = host.begin(&engine);
+    let journal = pointer_edge_journal(
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        local_pointer_location(&failed, Authority::Known(press)),
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
+    );
     failed
-        .submit_surface_pointer_journal(provider, journal.clone())
+        .submit_host_pointer_journal(provider, journal.clone())
         .expect("journal prepares");
     let failed_candidate = failed
         .pointer_receiver_candidates()
@@ -5683,7 +5654,7 @@ fn surface_local_tab_wrong_receiver_region_rejects_atomically() {
     let retry_projection = interaction(&engine);
     let mut retry = host.begin(&engine);
     retry
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("failed receipt did not advance the journal watermark");
     let retry_candidate = retry
         .pointer_receiver_candidates()
@@ -5726,7 +5697,7 @@ fn host_frame_commits_journal_only_after_exact_receipts() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&frame, 0))
         .expect("first journal is accepted provisionally");
     assert_eq!(
         frame
@@ -5752,7 +5723,7 @@ fn host_frame_commits_journal_only_after_exact_receipts() {
     ));
 
     let mut next = host.begin(&engine);
-    next.submit_surface_pointer_journal(provider, empty_journal(1))
+    next.submit_host_pointer_journal(provider, empty_journal(1))
         .expect("committed journal advanced the provider watermark");
     next.submit_pointer_receiver_receipts(
         PointerReceiverReceiptBatch::new(Vec::<PointerReceiverReceipt>::new())
@@ -5785,7 +5756,7 @@ fn host_frame_preserves_semantic_and_pointer_journal_arrival_order() {
                 .expect("semantic input stages before the journal");
         }
         frame
-            .submit_surface_pointer_journal(provider, press_journal(0))
+            .submit_host_pointer_journal(provider, press_journal(&frame, 0))
             .expect("pointer journal stages at its arrival position");
         if !semantic_first {
             frame
@@ -5842,7 +5813,7 @@ fn empty_pointer_checkpoint_does_not_consume_a_raw_causal_ordinal() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(0))
+        .submit_host_pointer_journal(provider, empty_journal(0))
         .expect("empty provider checkpoint stages");
     frame
         .submit_pointer_receiver_receipts(
@@ -5876,7 +5847,7 @@ fn semantic_input_is_rejected_while_pointer_receipt_is_pending() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&frame, 0))
         .expect("pointer challenge is staged");
 
     assert_eq!(
@@ -5942,13 +5913,17 @@ fn same_frame_menu_open_does_not_authorize_an_unpresented_popup_backdrop() {
         )
         .expect("menu activation is sequenced before the pointer edge");
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(0, Authority::Known(point)))
-        .expect("same-frame pointer segment remains bound to the sealed output");
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 0, Authority::Known(point)))
+        .expect("same-frame move follows the pointer watermark");
     let candidate = frame
         .pointer_receiver_candidates()
         .expect("move freezes one receiver candidate")
         .candidates()[0]
         .clone();
+    assert_eq!(
+        candidate.probes(),
+        PointerReceiverProbeRequest::NotApplicable
+    );
     let hover = frame
         .view()
         .resolve_hover_drop_receiver(SURFACE, point)
@@ -5960,11 +5935,9 @@ fn same_frame_menu_open_does_not_authorize_an_unpresented_popup_backdrop() {
     );
     frame
         .submit_pointer_receiver_receipts(
-            PointerReceiverReceiptBatch::new([candidate.receipt(exact_candidate_observation(
-                &candidate,
-                None,
-                Some(hover),
-            ))])
+            PointerReceiverReceiptBatch::new([
+                candidate.receipt(PointerReceiverObservation::NotApplicable)
+            ])
             .expect("move receipt set is exact"),
         )
         .expect("sealed receipt stages");
@@ -6032,7 +6005,7 @@ fn scene_semantics_coexist_with_pointer_provider() {
         )
         .expect("scene-bound semantic input is valid with a pointer provider");
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(0))
+        .submit_host_pointer_journal(provider, empty_journal(0))
         .expect("provider publishes its complete empty journal");
     frame
         .submit_pointer_receiver_receipts(
@@ -6158,7 +6131,7 @@ fn clipped_menu_row_remains_reachable_through_prepared_navigation() {
         )
         .expect("the presented full row roster permits keyboard focus despite pointer clipping");
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(0))
+        .submit_host_pointer_journal(provider, empty_journal(0))
         .expect("the provider publishes its complete empty continuation");
     frame
         .submit_pointer_receiver_receipts(
@@ -6201,7 +6174,7 @@ fn host_frame_interleaves_pointer_segments_with_semantic_facts() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&frame, 0))
         .expect("press segment stages first");
     frame
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &frame))
@@ -6216,7 +6189,7 @@ fn host_frame_interleaves_pointer_segments_with_semantic_facts() {
 
     let moved = LogicalPoint::new(320.0, 254.0).expect("finite move point");
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(moved)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 1, Authority::Known(moved)))
         .expect("move segment is contiguous with the press segment");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -6258,15 +6231,16 @@ fn incomplete_later_pointer_segment_keeps_every_segment_uncommitted() {
 
     let mut incomplete = host.begin(&engine);
     incomplete
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&incomplete, 0))
         .expect("first segment stages");
     incomplete
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &incomplete))
         .expect("first segment receipts stage");
     incomplete
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             moved_journal(
+                &incomplete,
                 1,
                 Authority::Known(LogicalPoint::new(320.0, 254.0).expect("finite move point")),
             ),
@@ -6283,7 +6257,7 @@ fn incomplete_later_pointer_segment_keeps_every_segment_uncommitted() {
 
     let mut retry = host.begin(&engine);
     retry
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&retry, 0))
         .expect("failed later segment did not advance the first segment watermark");
     retry
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &retry))
@@ -6314,14 +6288,10 @@ fn same_segment_drag_release_revalidates_the_move_target_with_a_release_hover_pr
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -6338,14 +6308,10 @@ fn same_segment_drag_release_revalidates_the_move_target_with_a_release_hover_pr
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(moved),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 move_hover,
@@ -6355,14 +6321,12 @@ fn same_segment_drag_release_revalidates_the_move_target_with_a_release_hover_pr
     );
 
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             pointer_edge_journal(
                 2,
                 PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(moved),
-                },
+                local_pointer_location(&frame, Authority::Known(moved)),
                 Authority::Known(PointerCaptureOwner::None),
             ),
         )
@@ -6422,7 +6386,10 @@ fn known_hover_must_echo_the_exact_edge_point() {
     republish_surface_with_active_provider(&mut engine, &mut host, provider, 2);
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(2, Authority::Known(edge_point)))
+        .submit_host_pointer_journal(
+            provider,
+            moved_journal(&frame, 2, Authority::Known(edge_point)),
+        )
         .expect("active drag move is provisional");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -6480,9 +6447,10 @@ fn unknown_local_point_requests_typed_hover_and_clears_target_authority() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             moved_journal(
+                &frame,
                 2,
                 Authority::Unknown(AuthorityUnavailableReason::CoordinateUnavailable),
             ),
@@ -6534,21 +6502,17 @@ fn transition_preserves_stream_incarnation_for_cancel_then_same_pointer_reuse() 
     let provider = create_local_provider(&mut engine, &host);
     let provider = &provider;
     let point = LogicalPoint::new(96.0, 24.0).expect("test point is valid");
-    let reason = dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation;
+    let reason = dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation;
 
     let mut frame = host.begin(&engine);
     for previous in [0, 1] {
         submit_pointer_edge_with_observation(
             &mut frame,
             provider,
-            pointer_edge_journal(
-                previous,
-                PointerEdgeKind::StreamCancelled(reason),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
-                Authority::Known(PointerCaptureOwner::None),
-            ),
+            previous,
+            PointerEdgeKind::StreamCancelled(reason),
+            point,
+            Authority::Known(PointerCaptureOwner::None),
             PointerReceiverObservation::NotApplicable,
         );
     }
@@ -6585,7 +6549,7 @@ fn stream_cancellation_terminates_an_active_drag_exactly_once() {
     let (source_tab, press) = point_inside_inactive_tab(projection);
     let (target_region, target) = point_inside_center_target(projection, target_tabs);
     let cancel_reason =
-        dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation;
+        dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation;
 
     let mut frame = host.begin(&engine);
     let press_delivery = PointerReceiverDelivery::new(
@@ -6596,14 +6560,10 @@ fn stream_cancellation_terminates_an_active_drag_exactly_once() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -6620,14 +6580,10 @@ fn stream_cancellation_terminates_an_active_drag_exactly_once() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        target,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 target_hover,
@@ -6638,27 +6594,19 @@ fn stream_cancellation_terminates_an_active_drag_exactly_once() {
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::StreamCancelled(cancel_reason),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        2,
+        PointerEdgeKind::StreamCancelled(cancel_reason),
+        target,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut frame,
         provider,
-        pointer_edge_journal(
-            3,
-            PointerEdgeKind::StreamCancelled(cancel_reason),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::None),
-        ),
+        3,
+        PointerEdgeKind::StreamCancelled(cancel_reason),
+        target,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut frame);
@@ -6719,14 +6667,10 @@ fn assert_authoritative_capture_loss_terminates_active_drag(capture_owner: Point
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(press),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 press_delivery,
@@ -6743,14 +6687,10 @@ fn assert_authoritative_capture_loss_terminates_active_drag(capture_owner: Point
     submit_pointer_edge_with_observation(
         &mut gesture_frame,
         provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-        ),
+        1,
+        PointerEdgeKind::Moved,
+        target,
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::HoverHit(
                 target_hover,
@@ -6775,58 +6715,42 @@ fn assert_authoritative_capture_loss_terminates_active_drag(capture_owner: Point
     let active_stream = gesture_transition.reduced_pointer_edges()[1].stream();
 
     let cancel_reason =
-        dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation;
+        dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation;
     let mut terminal_frame = host.begin(&engine);
     submit_pointer_edge_with_observation(
         &mut terminal_frame,
         provider,
-        pointer_edge_journal(
-            2,
-            PointerEdgeKind::CaptureChanged,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(capture_owner),
-        ),
+        2,
+        PointerEdgeKind::CaptureChanged,
+        target,
+        Authority::Known(capture_owner),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut terminal_frame,
         provider,
-        pointer_edge_journal(
-            3,
-            PointerEdgeKind::CaptureChanged,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(capture_owner),
-        ),
+        3,
+        PointerEdgeKind::CaptureChanged,
+        target,
+        Authority::Known(capture_owner),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut terminal_frame,
         provider,
-        pointer_edge_journal(
-            4,
-            PointerEdgeKind::StreamCancelled(cancel_reason),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(capture_owner),
-        ),
+        4,
+        PointerEdgeKind::StreamCancelled(cancel_reason),
+        target,
+        Authority::Known(capture_owner),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut terminal_frame,
         provider,
-        pointer_edge_journal(
-            5,
-            PointerEdgeKind::CaptureChanged,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(target),
-            },
-            Authority::Known(capture_owner),
-        ),
+        5,
+        PointerEdgeKind::CaptureChanged,
+        target,
+        Authority::Known(capture_owner),
         PointerReceiverObservation::NotApplicable,
     );
     complete(&engine, &mut terminal_frame);
@@ -6896,7 +6820,7 @@ fn missing_receipts_do_not_consume_the_journal_watermark() {
 
     let mut failed = host.begin(&engine);
     failed
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&failed, 0))
         .expect("journal prepares before receipts");
     complete(&engine, &mut failed);
     assert_eq!(
@@ -6908,7 +6832,7 @@ fn missing_receipts_do_not_consume_the_journal_watermark() {
 
     let mut retry = host.begin(&engine);
     retry
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&retry, 0))
         .expect("failed frame did not advance the watermark");
     retry
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &retry))
@@ -6927,7 +6851,7 @@ fn failed_frame_receipts_cannot_replay_into_a_new_attempt() {
 
     let mut abandoned = host.begin(&engine);
     abandoned
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&abandoned, 0))
         .expect("journal prepares before receipts");
     let stale_receipts = primary_press_receipts(&engine, &abandoned);
     complete(&engine, &mut abandoned);
@@ -6938,7 +6862,7 @@ fn failed_frame_receipts_cannot_replay_into_a_new_attempt() {
 
     let mut replay = host.begin(&engine);
     replay
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&replay, 0))
         .expect("retry has the same uncommitted provider sequence");
     assert!(
         matches!(
@@ -6956,7 +6880,7 @@ fn failed_frame_receipts_cannot_replay_into_a_new_attempt() {
 
     let mut retry = host.begin(&engine);
     retry
-        .submit_surface_pointer_journal(provider, press_journal(0))
+        .submit_host_pointer_journal(provider, press_journal(&retry, 0))
         .expect("rejected replay left the provider watermark unchanged");
     retry
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &retry))
@@ -6966,15 +6890,13 @@ fn failed_frame_receipts_cannot_replay_into_a_new_attempt() {
 }
 
 #[test]
-fn semantically_identical_new_emission_does_not_invalidate_frame_begin_receipt() {
+fn same_plan_reemission_accepts_the_exact_frame_begin_receipt() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
+    let previous = interaction(&engine).authority();
 
-    // Produce a later concrete emission for the same ready candidate. The
-    // following host frame observes that newer emission before it reduces the
-    // pointer journal. The receipt still describes the exact frame-begin output
-    // and remains valid because scene, coordinates, and endpoint did not change.
+    // The next input frame observes a new emission for the same ready output.
     let emit = host.begin(&engine);
     let emit = support::complete_host_frame_with_current_outputs(&engine, emit);
     host.finish_presentation(emit, &mut engine);
@@ -6982,12 +6904,19 @@ fn semantically_identical_new_emission_does_not_invalidate_frame_begin_receipt()
     let provider = &provider;
 
     let mut frame = host.begin(&engine);
+    let current = frame
+        .view()
+        .interaction_projection(SURFACE)
+        .unwrap()
+        .authority();
+    assert_ne!(current.emission(), previous.emission());
+    assert!(current.same_interaction_semantics(previous));
     frame
-        .submit_surface_pointer_journal(provider, press_journal(0))
-        .expect("journal prepares against the prior interactive authority");
+        .submit_host_pointer_journal(provider, press_journal(&frame, 0))
+        .expect("the press binds to the newly observed emission");
     frame
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &frame))
-        .expect("prior authority can form a structurally valid receipt");
+        .expect("the delivery receipt uses the same newly observed emission");
     complete(&engine, &mut frame);
     let transition = host.finish(frame, &mut engine);
     assert!(matches!(
@@ -6997,7 +6926,7 @@ fn semantically_identical_new_emission_does_not_invalidate_frame_begin_receipt()
 }
 
 #[test]
-fn retiring_a_surface_local_presentation_host_retires_its_pointer_provider() {
+fn retiring_a_host_local_presentation_host_retires_its_pointer_provider() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
     publish_surface(&mut engine, &mut host, SURFACE, bounds());
@@ -7016,91 +6945,6 @@ fn retiring_a_surface_local_presentation_host_retires_its_pointer_provider() {
 }
 
 #[test]
-fn native_surface_local_provider_retires_when_its_binding_is_reincarnated() {
-    let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
-    let mut host = TestPresentationHost::new(&mut engine);
-    let binding_a = register_native_viewport(&mut engine, &mut host);
-    publish_native_snapshot(&mut engine, &mut host, binding_a);
-    publish_surface(&mut engine, &mut host, SURFACE, bounds());
-    let provider_a = create_native_provider(&mut engine, &host, binding_a);
-
-    let mut arm = host.begin(&engine);
-    arm.submit_surface_pointer_journal(&provider_a, press_journal(0))
-        .expect("A1 press journal is valid");
-    arm.submit_pointer_receiver_receipts(primary_press_receipts(&engine, &arm))
-        .expect("A1 press receipt is exact");
-    complete(&engine, &mut arm);
-    host.finish(arm, &mut engine);
-    assert!(matches!(
-        engine.interaction().status(),
-        InteractionStatus::Armed { .. }
-    ));
-
-    let mut rebind = host.begin(&engine);
-    rebind
-        .submit_surface_pointer_journal(&provider_a, empty_journal(1))
-        .expect("the rebind frame preserves the A1 provider watermark");
-    rebind
-        .submit_pointer_receiver_receipts(
-            PointerReceiverReceiptBatch::new(Vec::<PointerReceiverReceipt>::new())
-                .expect("an empty journal has no receiver receipts"),
-        )
-        .expect("the empty A1 segment reduces before the rebind");
-    support::TestInputStream::resume(&engine, WORKSPACE_REBIND_SOURCE)
-        .append(&mut rebind, EngineInput::ReplaceWorkspace(workspace()))
-        .expect("workspace reincarnation follows the last accepted A1 segment");
-    complete(&engine, &mut rebind);
-    let transition = host.finish(rebind, &mut engine);
-
-    let binding_b = engine
-        .viewport()
-        .viewport(SURFACE)
-        .expect("the native surface remains registered after workspace replacement")
-        .binding();
-    assert_ne!(binding_b, binding_a);
-    assert_eq!(binding_b.surface(), binding_a.surface());
-    assert_eq!(binding_b.token(), binding_a.token());
-    assert!(binding_b.incarnation() > binding_a.incarnation());
-    assert_eq!(engine.pointer_provider(), None);
-    assert_eq!(engine.interaction().status(), InteractionStatus::Idle);
-    assert!(transition.reduced_pointer_edges().is_empty());
-    assert_eq!(
-        provider_a.committed_through(),
-        PointerEdgeSequence::new(1),
-        "the final committed A1 frame advances its producer watermark",
-    );
-    let provider_a_lease = provider_a.lease();
-    let mut provider_a_receipt = provider_a
-        .drain()
-        .expect("the retired A1 producer has no frame in flight");
-    let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut provider_a_receipt)
-        .expect("the already-retired A1 producer compacts through its exact drain proof");
-    assert!(!retirement.repaint_required());
-    assert!(!retirement.interaction_changed());
-    assert!(provider_a_receipt.is_consumed());
-
-    publish_native_snapshot(&mut engine, &mut host, binding_b);
-    publish_surface(&mut engine, &mut host, SURFACE, bounds());
-    let provider_b = create_native_provider(&mut engine, &host, binding_b);
-    assert_ne!(provider_b.lease(), provider_a_lease);
-
-    let mut successor = host.begin(&engine);
-    successor
-        .submit_surface_pointer_journal(&provider_b, press_journal(0))
-        .expect("A2 press journal is valid");
-    successor
-        .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &successor))
-        .expect("A2 press receipt is exact");
-    complete(&engine, &mut successor);
-    host.finish(successor, &mut engine);
-    assert!(matches!(
-        engine.interaction().status(),
-        InteractionStatus::Armed { .. }
-    ));
-}
-
-#[test]
 fn retiring_a_pointer_provider_atomically_cancels_its_gesture_and_unblocks_the_successor() {
     let mut engine = DockEngine::new(workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
@@ -7109,7 +6953,7 @@ fn retiring_a_pointer_provider_atomically_cancels_its_gesture_and_unblocks_the_s
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(&retired, press_journal(0))
+        .submit_host_pointer_journal(&retired, press_journal(&frame, 0))
         .expect("press journal is valid");
     frame
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &frame))
@@ -7131,7 +6975,7 @@ fn retiring_a_pointer_provider_atomically_cancels_its_gesture_and_unblocks_the_s
         .drain()
         .expect("the retiring producer has no frame in flight");
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("exact live provider retirement succeeds");
     assert_eq!(engine.interaction().status(), InteractionStatus::Idle);
     assert!(retirement.interaction_changed());
@@ -7140,7 +6984,7 @@ fn retiring_a_pointer_provider_atomically_cancels_its_gesture_and_unblocks_the_s
     let tick_after_retirement = engine.last_reducer_tick();
     assert!(
         engine
-            .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+            .retire_quiesced_host_local_pointer_provider(&mut receipt)
             .is_err(),
         "one affine drain receipt cannot be consumed twice"
     );
@@ -7150,7 +6994,7 @@ fn retiring_a_pointer_provider_atomically_cancels_its_gesture_and_unblocks_the_s
     assert_ne!(successor.lease(), retired_lease);
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(&successor, press_journal(0))
+        .submit_host_pointer_journal(&successor, press_journal(&frame, 0))
         .expect("successor press journal is valid");
     frame
         .submit_pointer_receiver_receipts(primary_press_receipts(&engine, &frame))
@@ -7175,7 +7019,7 @@ fn later_segment_candidates_follow_the_exact_reduced_receiver_prefix() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press))
+        .submit_host_pointer_journal(provider, press_at_journal(&frame, 0, press))
         .expect("press journal stages");
     let press_candidate = frame
         .pointer_receiver_candidates()
@@ -7196,7 +7040,7 @@ fn later_segment_candidates_follow_the_exact_reduced_receiver_prefix() {
         .expect("blocked press receipt reduces the private input prefix");
 
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(press)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 1, Authority::Known(press)))
         .expect("move follows the reduced press prefix");
     let move_candidate = &frame
         .pointer_receiver_candidates()
@@ -7220,7 +7064,7 @@ fn idle_move_and_release_request_no_receiver_probes() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(0, Authority::Known(point)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 0, Authority::Known(point)))
         .expect("idle move stages");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -7240,7 +7084,10 @@ fn idle_move_and_release_request_no_receiver_probes() {
         )
         .expect("idle move reduces");
     frame
-        .submit_surface_pointer_journal(provider, release_journal(1, Authority::Known(point)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&frame, 1, Authority::Known(point)),
+        )
         .expect("idle release follows the move");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -7300,7 +7147,7 @@ fn dragging_move_requests_hover_and_release_consumes_the_latched_target() {
 
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(2, Authority::Known(target)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 2, Authority::Known(target)))
         .expect("active drag move stages");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -7323,7 +7170,10 @@ fn dragging_move_requests_hover_and_release_consumes_the_latched_target() {
         )
         .expect("active drag move reduces");
     frame
-        .submit_surface_pointer_journal(provider, release_journal(3, Authority::Known(target)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&frame, 3, Authority::Known(target)),
+        )
         .expect("active drag release follows the move");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -7358,7 +7208,7 @@ fn dragging_move_requests_hover_and_release_consumes_the_latched_target() {
 type CommittedDragReleaseFixture = (
     DockEngine,
     TestPresentationHost,
-    SurfaceLocalPointerProvider,
+    HostLocalPointerProvider,
     NodeId,
 );
 
@@ -7399,7 +7249,10 @@ fn committed_drag_release_fixture() -> CommittedDragReleaseFixture {
     .expect("new target hover is bound to the presented output");
 
     frame
-        .submit_surface_pointer_journal(&provider, moved_journal(2, Authority::Known(target)))
+        .submit_host_pointer_journal(
+            &provider,
+            moved_journal(&frame, 2, Authority::Known(target)),
+        )
         .expect("move to the new target stages");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -7416,7 +7269,10 @@ fn committed_drag_release_fixture() -> CommittedDragReleaseFixture {
         .expect("move publishes the new preview");
 
     frame
-        .submit_surface_pointer_journal(&provider, release_journal(3, Authority::Known(target)))
+        .submit_host_pointer_journal(
+            &provider,
+            release_journal(&frame, 3, Authority::Known(target)),
+        )
         .expect("release follows the move");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -7508,7 +7364,7 @@ fn active_drag_rejects_a_painted_claim_without_its_preview_token() {
     let version = engine.version();
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(&provider, empty_journal(2))
+        .submit_host_pointer_journal(&provider, empty_journal(2))
         .expect("preview painting preserves the active provider watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -7564,7 +7420,7 @@ fn move_then_release_with_new_preview_commits_before_presentation() {
         .seal(&engine)
         .expect("unknown release-observation frame seals");
     unknown_frame
-        .submit_surface_pointer_journal(&provider, empty_journal(4))
+        .submit_host_pointer_journal(&provider, empty_journal(4))
         .expect("unknown observation preserves the release watermark");
     unknown_frame
         .submit_pointer_receiver_receipts(
@@ -7580,7 +7436,7 @@ fn move_then_release_with_new_preview_commits_before_presentation() {
 
     let mut settle_frame = host.begin(&engine);
     settle_frame
-        .submit_surface_pointer_journal(&provider, empty_journal(4))
+        .submit_host_pointer_journal(&provider, empty_journal(4))
         .expect("settlement frame preserves the consumed release watermark");
     settle_frame
         .submit_pointer_receiver_receipts(
@@ -7607,7 +7463,7 @@ fn move_then_release_with_new_preview_commits_before_presentation() {
     for _ in 0..2 {
         let mut frame = host.begin(&engine);
         frame
-            .submit_surface_pointer_journal(&provider, empty_journal(4))
+            .submit_host_pointer_journal(&provider, empty_journal(4))
             .unwrap();
         frame
             .submit_pointer_receiver_receipts(
@@ -7642,7 +7498,7 @@ fn terminal_not_presented_output_preserves_the_committed_release() {
         .seal(&engine)
         .expect("not-presented release-observation frame seals");
     frame
-        .submit_surface_pointer_journal(&provider, empty_journal(4))
+        .submit_host_pointer_journal(&provider, empty_journal(4))
         .expect("terminal observation preserves the release watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -7728,7 +7584,7 @@ fn policy_change_preserves_an_already_committed_release() {
     let mut policy = engine.policy().clone();
     policy.set_close_capability(CloseCapability::Disabled);
     frame
-        .submit_surface_pointer_journal(&provider, empty_journal(4))
+        .submit_host_pointer_journal(&provider, empty_journal(4))
         .expect("policy frame preserves the release watermark");
     frame
         .submit_pointer_receiver_receipts(
@@ -7788,7 +7644,7 @@ fn new_authoritative_press_preserves_the_already_committed_release() {
         PointerReceiverDelivery::new(projection, PointerReceiverDeliveryDisposition::Dock(source))
             .expect("replacement tab receives the press");
     frame
-        .submit_surface_pointer_journal(&provider, press_at_journal(4, point))
+        .submit_host_pointer_journal(&provider, press_at_journal(&frame, 4, point))
         .expect("replacement press journal stages");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -7831,11 +7687,8 @@ fn new_authoritative_press_preserves_the_already_committed_release() {
     );
 }
 
-fn committed_contained_transform_release_fixture() -> (
-    DockEngine,
-    TestPresentationHost,
-    SurfaceLocalPointerProvider,
-) {
+fn committed_contained_transform_release_fixture()
+-> (DockEngine, TestPresentationHost, HostLocalPointerProvider) {
     let mut engine =
         DockEngine::new(contained_workspace(), DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
@@ -7865,7 +7718,10 @@ fn committed_contained_transform_release_fixture() -> (
     submit_pointer_edge_with_observation(
         &mut press_frame,
         &provider,
-        press_at_journal(0, press),
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::Presented(
             PresentedPointerReceiverObservation::new([PointerReceiverProbeReceipt::Delivery(
                 delivery,
@@ -7881,13 +7737,19 @@ fn committed_contained_transform_release_fixture() -> (
     submit_pointer_edge_with_observation(
         &mut release_frame,
         &provider,
-        moved_journal(1, Authority::Known(moved)),
+        1,
+        PointerEdgeKind::Moved,
+        moved,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     submit_pointer_edge_with_observation(
         &mut release_frame,
         &provider,
-        release_journal(2, Authority::Known(moved)),
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        moved,
+        Authority::Known(PointerCaptureOwner::None),
         PointerReceiverObservation::NotApplicable,
     );
     let mut release_frame = release_frame
@@ -7958,7 +7820,7 @@ fn contained_move_then_release_with_new_preview_commits_before_presentation() {
 
     let mut settle_frame = host.begin(&engine);
     settle_frame
-        .submit_surface_pointer_journal(&provider, empty_journal(3))
+        .submit_host_pointer_journal(&provider, empty_journal(3))
         .expect("settlement frame preserves the release watermark");
     settle_frame
         .submit_pointer_receiver_receipts(
@@ -8043,7 +7905,7 @@ fn resizing_move_and_release_request_no_fresh_receiver_probes() {
 
     let mut press_frame = host.begin(&engine);
     press_frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press))
+        .submit_host_pointer_journal(provider, press_at_journal(&press_frame, 0, press))
         .expect("splitter press journal stages");
     let press_candidate = press_frame
         .pointer_receiver_candidates()
@@ -8083,7 +7945,7 @@ fn resizing_move_and_release_request_no_fresh_receiver_probes() {
     let released = LogicalPoint::new(press.x() + 48.0, press.y()).expect("release point is finite");
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(moved)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 1, Authority::Known(moved)))
         .expect("active resize move stages");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -8103,7 +7965,10 @@ fn resizing_move_and_release_request_no_fresh_receiver_probes() {
         )
         .expect("active resize move reduces");
     frame
-        .submit_surface_pointer_journal(provider, release_journal(2, Authority::Known(released)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&frame, 2, Authority::Known(released)),
+        )
         .expect("active resize release follows the move");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -8145,7 +8010,7 @@ fn contained_transform_move_and_release_request_no_fresh_receiver_probes() {
 
     let mut press_frame = host.begin(&engine);
     press_frame
-        .submit_surface_pointer_journal(provider, press_at_journal(0, press))
+        .submit_host_pointer_journal(provider, press_at_journal(&press_frame, 0, press))
         .expect("contained resize press journal stages");
     let press_candidate = press_frame
         .pointer_receiver_candidates()
@@ -8183,7 +8048,7 @@ fn contained_transform_move_and_release_request_no_fresh_receiver_probes() {
     let released = LogicalPoint::new(press.x() + 48.0, press.y()).expect("release point is finite");
     let mut frame = host.begin(&engine);
     frame
-        .submit_surface_pointer_journal(provider, moved_journal(1, Authority::Known(moved)))
+        .submit_host_pointer_journal(provider, moved_journal(&frame, 1, Authority::Known(moved)))
         .expect("active contained transform move stages");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -8203,7 +8068,10 @@ fn contained_transform_move_and_release_request_no_fresh_receiver_probes() {
         )
         .expect("active contained transform move reduces");
     frame
-        .submit_surface_pointer_journal(provider, release_journal(2, Authority::Known(released)))
+        .submit_host_pointer_journal(
+            provider,
+            release_journal(&frame, 2, Authority::Known(released)),
+        )
         .expect("active contained transform release follows the move");
     let release_candidate = frame
         .pointer_receiver_candidates()

@@ -9,9 +9,6 @@ impl DockEngine {
         desktop_route: Option<DesktopRouteValidation>,
     ) -> Result<JournalDragThresholdOrigin, EngineError> {
         match edge.location() {
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            } => Ok(JournalDragThresholdOrigin::SurfaceLocal(position)),
             PointerEdgeLocation::HostLocal { .. } => {
                 let route = self.journal_host_local_manipulation(edge).ok_or(
                     EngineError::ReductionCauseInvariant {
@@ -58,10 +55,7 @@ impl DockEngine {
                     source_scale,
                 })
             }
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Unknown(_),
-            }
-            | PointerEdgeLocation::NativeLocalToDesktop { .. } => {
+            PointerEdgeLocation::NativeLocalToDesktop { .. } => {
                 Err(EngineError::ReductionCauseInvariant {
                     detail: "journal press receiver has no authoritative local point",
                 })
@@ -76,16 +70,6 @@ impl DockEngine {
         source_logical_threshold: f64,
     ) -> bool {
         let (delta_x, delta_y, threshold) = match (origin, edge.location()) {
-            (
-                JournalDragThresholdOrigin::SurfaceLocal(initial),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(current),
-                },
-            ) => (
-                current.x() - initial.x(),
-                current.y() - initial.y(),
-                source_logical_threshold,
-            ),
             (
                 JournalDragThresholdOrigin::HostLocal {
                     surface,
@@ -302,7 +286,7 @@ impl DockEngine {
                 detail: format!("{source:?}"),
             }
         })?;
-        let position = journal_position_key(self, owner.stream(), edge);
+        let position = journal_position_key(self, edge);
         if !self.drag_source_presentation_allows_targeting(drag) {
             if let Some(evaluation) = Self::drag_exit_without_source_presentation(
                 drag,

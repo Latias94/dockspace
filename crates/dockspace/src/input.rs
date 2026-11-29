@@ -9,3 +9,4 @@ pub(crate) mod intent;
 pub(crate) mod journal;
 pub(crate) mod presentation;
 pub(crate) mod receiver;
+pub(crate) mod scroll;

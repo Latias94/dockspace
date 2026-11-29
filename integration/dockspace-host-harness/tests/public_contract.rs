@@ -8,16 +8,15 @@ use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
     DockspaceManipulationStatus as Status, DockspacePreviewVisual, DockspaceReceiverDescriptor,
     DockspaceReceiverRole, DockspaceRuntimeError, DockspaceSession, DockspaceVisualId,
-    DockspaceVisualKind, HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute,
-    PaintedSurfaceOutput, PresentedDockReceiver, PresentedDockspaceSurface,
+    DockspaceVisualKind, HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput,
+    PointerButton, PointerId, PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta,
+    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
     SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintDisposition,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult as ResultKind, SurfaceScrollDelta,
-    SurfaceScrollDeviceId, SurfaceScrollEvent, SurfaceScrollModifiers, SurfaceScrollMomentum,
-    SurfaceScrollPhase, SurfaceUnavailableReason, TabGroupDragRegionKind, TabListMenuMetrics,
-    TabStripControlKind, TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement,
-    TabStripMetrics, UniformSurfaceMetrics,
+    SurfacePresentationResult as ResultKind, SurfaceUnavailableReason, TabGroupDragRegionKind,
+    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+    TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -337,12 +336,12 @@ fn host_pointer_other_surface_press_dismisses_popup_without_activating_the_tab_o
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&target),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&target),
         ))
         .unwrap();
     frame
@@ -395,18 +394,18 @@ fn host_pointer_blocked_foreign_or_stale_delivery_cannot_dismiss_another_surface
         }
         let route = HostPointerRoute::new(b, target.center());
         let facts = if scenario == "blocked" {
-            SurfacePointerReceiverFacts::unknown().with_blocked_delivery(&b)
+            HostPointerReceiverFacts::unknown().with_blocked_delivery(&b)
         } else {
-            SurfacePointerReceiverFacts::delivery(&delivery)
+            HostPointerReceiverFacts::delivery(&delivery)
         };
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             ))
             .unwrap();
@@ -452,19 +451,19 @@ fn host_pointer_other_surface_drag_only_press_dismisses_popup_without_starting_g
 
         // Unknown click delivery is independent of an exact Dock drag receiver.
         let facts = if framework_blocked {
-            SurfacePointerReceiverFacts::unknown().with_blocked_delivery(&b)
+            HostPointerReceiverFacts::unknown().with_blocked_delivery(&b)
         } else {
-            SurfacePointerReceiverFacts::unknown().with_drag_delivery(&grip)
+            HostPointerReceiverFacts::unknown().with_drag_delivery(&grip)
         };
         let route = HostPointerRoute::new(b, grip.center());
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             ))
             .unwrap();
@@ -538,19 +537,19 @@ fn host_pointer_other_surface_wheel_preserves_popup_and_underlying_strip_offset(
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-                SurfaceScrollDeviceId::new(1),
-                SurfaceScrollPhase::Discrete {
-                    delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+            PointerId::new(1),
+            HostPointerEvent::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
                 },
-                SurfaceScrollMomentum::Direct,
-                SurfaceScrollModifiers::new(false, false, false, false),
+                ScrollMomentum::Direct,
+                ScrollModifiers::new(false, false, false, false),
             )),
             route,
             route,
-            SurfacePointerCapture::None,
-            SurfacePointerReceiverFacts::delivery(&scroll),
+            HostPointerCapture::None,
+            HostPointerReceiverFacts::delivery(&scroll),
         ))
         .unwrap();
     frame
@@ -1204,33 +1203,31 @@ impl HostPointerScene {
     fn press(&self) -> HostPointerInput<'_> {
         let route = HostPointerRoute::new(self.a, self.source.center());
         HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&self.source),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&self.source),
         )
     }
 
-    fn target_edge(&self, event: SurfacePointerEvent) -> HostPointerInput<'_> {
+    fn target_edge(&self, event: HostPointerEvent) -> HostPointerInput<'_> {
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::new(self.a, self.moved),
             HostPointerRoute::new(self.b, self.target.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&self.source).with_hover(&self.target),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&self.source).with_hover(&self.target),
         )
     }
 
     fn batch(&self) -> [HostPointerInput<'_>; 3] {
         [
             self.press(),
-            self.target_edge(SurfacePointerEvent::Moved),
-            self.target_edge(SurfacePointerEvent::ButtonReleased(
-                SurfacePointerButton::Primary,
-            )),
+            self.target_edge(HostPointerEvent::Moved),
+            self.target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
         ]
     }
 }
@@ -1333,7 +1330,7 @@ fn prepare_surface_retains_cross_surface_preview_geometry_without_measuring_the_
     let before = session.version();
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.press(), scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let plan = frame
         .prepare_surface_with::<DockspaceRuntimeError>(B, |_| {
@@ -1486,7 +1483,7 @@ fn host_pointer_input_only_preview_cancel_and_repress_allow_independent_prepare_
     let before = session.version();
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.press(), scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let mut preview = false;
     let mut guides = false;
@@ -1524,8 +1521,8 @@ fn host_pointer_input_only_preview_cancel_and_repress_allow_independent_prepare_
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([
-            scene.target_edge(SurfacePointerEvent::StreamCancelled(
-                dockspace::runtime::SurfacePointerCancelReason::ExplicitCancellation,
+            scene.target_edge(HostPointerEvent::StreamCancelled(
+                dockspace::runtime::PointerCancelReason::ExplicitCancellation,
             )),
             scene.press(),
         ])
@@ -1609,10 +1606,8 @@ fn host_pointer_input_only_preview_cancel_and_repress_allow_independent_prepare_
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([
-            scene.target_edge(SurfacePointerEvent::Moved),
-            scene.target_edge(SurfacePointerEvent::ButtonReleased(
-                SurfacePointerButton::Primary,
-            )),
+            scene.target_edge(HostPointerEvent::Moved),
+            scene.target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
         ])
         .unwrap();
     let mut released = frame.commit().unwrap();
@@ -1662,10 +1657,7 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         let before = session.version();
         let mut frame = session.begin_host_frame().unwrap();
         frame
-            .submit_host_pointer_batch([
-                scene.press(),
-                scene.target_edge(SurfacePointerEvent::Moved),
-            ])
+            .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
             .unwrap();
         let plan = frame.paint_plan(B).unwrap().unwrap();
         let mut old_guides = false;
@@ -1697,8 +1689,8 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([
-                scene.target_edge(SurfacePointerEvent::StreamCancelled(
-                    dockspace::runtime::SurfacePointerCancelReason::ExplicitCancellation,
+                scene.target_edge(HostPointerEvent::StreamCancelled(
+                    dockspace::runtime::PointerCancelReason::ExplicitCancellation,
                 )),
                 scene.press(),
             ])
@@ -1793,10 +1785,8 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([
-                scene.target_edge(SurfacePointerEvent::Moved),
-                scene.target_edge(SurfacePointerEvent::ButtonReleased(
-                    SurfacePointerButton::Primary,
-                )),
+                scene.target_edge(HostPointerEvent::Moved),
+                scene.target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
             ])
             .unwrap();
         let mut released = frame.commit().unwrap();
@@ -1880,7 +1870,7 @@ fn host_pointer_report_repaints_source_and_both_targets_when_hover_changes_surfa
     let before = session.version();
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.press(), scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let mut started = frame.commit().unwrap();
     assert_eq!(started.repaint_surfaces(), &[A, B]);
@@ -1900,7 +1890,7 @@ fn host_pointer_report_repaints_source_and_both_targets_when_hover_changes_surfa
     scene.target = next_target.target;
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let mut moved = frame.commit().unwrap();
     assert_eq!(
@@ -1951,12 +1941,12 @@ fn host_pointer_report_cancel_repaints_a_blocked_destinations_ghost() {
         .submit_host_pointer_batch([
             scene.press(),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 HostPointerRoute::new(scene.a, scene.moved),
                 HostPointerRoute::new(scene.b, scene.target.center()),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::blocked_hover(&scene.b),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::blocked_hover(&scene.b),
             ),
         ])
         .unwrap();
@@ -1995,14 +1985,14 @@ fn host_pointer_report_cancel_repaints_a_blocked_destinations_ghost() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::StreamCancelled(
-                dockspace::runtime::SurfacePointerCancelReason::ExplicitCancellation,
+            PointerId::new(1),
+            HostPointerEvent::StreamCancelled(
+                dockspace::runtime::PointerCancelReason::ExplicitCancellation,
             ),
             HostPointerRoute::new(source, scene.moved),
             HostPointerRoute::new(target, scene.target.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )])
         .unwrap();
     let mut cancelled = frame.commit().unwrap();
@@ -2036,7 +2026,7 @@ fn host_pointer_report_ignores_unchanged_and_provenance_only_drag_frames() {
     let before = session.version();
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.press(), scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let recordings = record_host_pointer_surfaces(&mut frame);
     assert_target_preview(&recordings[1]);
@@ -2211,12 +2201,12 @@ fn host_pointer_new_press_and_dropped_successor_cannot_undo_an_ordinary_release(
     let mut press = session.begin_host_frame().unwrap();
     press
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&second),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&second),
         ))
         .unwrap();
     press
@@ -2258,12 +2248,12 @@ fn host_pointer_new_press_and_dropped_successor_cannot_undo_an_ordinary_release(
 
     let mut end = session.begin_host_frame().unwrap();
     end.submit_host_pointer(HostPointerInput::new(
-        SurfacePointerId::new(1),
-        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+        PointerId::new(1),
+        HostPointerEvent::ButtonReleased(PointerButton::Primary),
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(&second),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(&second),
     ))
     .unwrap();
     end.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
@@ -2458,12 +2448,12 @@ fn host_pointer_old_group_grip_rejects_unseen_members_but_current_item_stays_usa
     let moved = LogicalPoint::new(grip.center().x() + 32.0, grip.center().y()).unwrap();
     let target_edge = |event| {
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::new(scene.a, moved),
             HostPointerRoute::new(scene.b, scene.target.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown()
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown()
                 .with_drag_delivery(&grip)
                 .with_hover(&scene.target),
         )
@@ -2472,17 +2462,15 @@ fn host_pointer_old_group_grip_rejects_unseen_members_but_current_item_stays_usa
     stale_press
         .submit_host_pointer_batch([
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_drag_delivery(&grip),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_drag_delivery(&grip),
             ),
-            target_edge(SurfacePointerEvent::Moved),
-            target_edge(SurfacePointerEvent::ButtonReleased(
-                SurfacePointerButton::Primary,
-            )),
+            target_edge(HostPointerEvent::Moved),
+            target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
         ])
         .unwrap();
     stale_press
@@ -2647,20 +2635,20 @@ fn host_pointer_wrong_manipulation_surface_and_hover_motion_do_not_cross_source_
         .submit_host_pointer_batch([
             scene.press(),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 HostPointerRoute::new(scene.b, LogicalPoint::new(700.0, 500.0).unwrap()),
                 HostPointerRoute::new(scene.b, scene.target.center()),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::hover(&scene.target),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::hover(&scene.target),
             ),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 HostPointerRoute::new(scene.a, scene.source.center()),
                 HostPointerRoute::new(scene.b, scene.target.center()),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::hover(&scene.target),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::hover(&scene.target),
             ),
         ])
         .unwrap();
@@ -2685,22 +2673,20 @@ fn host_pointer_unknown_hover_cannot_create_an_outside_all_drop() {
     let (mut session, scene) = host_pointer_fixture();
     let unknown_hover = |event| {
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::new(scene.a, LogicalPoint::new(1200.0, 900.0).unwrap()),
             HostPointerRoute::Unknown,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )
     };
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([
             scene.press(),
-            unknown_hover(SurfacePointerEvent::Moved),
-            unknown_hover(SurfacePointerEvent::ButtonReleased(
-                SurfacePointerButton::Primary,
-            )),
+            unknown_hover(HostPointerEvent::Moved),
+            unknown_hover(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
         ])
         .unwrap();
     let recordings = record_host_pointer_surfaces(&mut frame);
@@ -2728,7 +2714,7 @@ fn host_pointer_unknown_release_on_current_target_clears_preview_without_poisoni
     let before = session.version();
     let mut frame = session.begin_host_frame().unwrap();
     frame
-        .submit_host_pointer_batch([scene.press(), scene.target_edge(SurfacePointerEvent::Moved)])
+        .submit_host_pointer_batch([scene.press(), scene.target_edge(HostPointerEvent::Moved)])
         .unwrap();
     let recordings = record_host_pointer_surfaces(&mut frame);
     assert_target_preview(&recordings[1]);
@@ -2754,12 +2740,12 @@ fn host_pointer_unknown_release_on_current_target_clears_preview_without_poisoni
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             HostPointerRoute::new(scene.a, scene.moved),
             HostPointerRoute::new(scene.b, scene.target.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )])
         .unwrap();
     let recordings = record_host_pointer_surfaces(&mut frame);
@@ -2809,17 +2795,17 @@ fn host_pointer_unknown_release_on_current_target_clears_preview_without_poisoni
     frame
         .submit_host_pointer_batch(
             [
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
             ]
             .map(|event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&receiver),
                 )
             }),
         )
@@ -2878,9 +2864,7 @@ fn host_pointer_dropped_frame_retries_the_batch_and_duplicate_release_cannot_del
     assert_eq!(session.view().item(FIRST).unwrap().surface(), B);
 
     let mut repeated = session.begin_host_frame().unwrap();
-    let duplicate = scene.target_edge(SurfacePointerEvent::ButtonReleased(
-        SurfacePointerButton::Primary,
-    ));
+    let duplicate = scene.target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary));
     if repeated.submit_host_pointer_batch([duplicate]).is_ok() {
         repeated
             .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
@@ -2955,23 +2939,23 @@ fn host_pointer_stale_route_cannot_borrow_a_current_receiver() {
     let receiver = session.bind_presented_receiver(&descriptor).unwrap();
     let input = |event, surface| {
         HostPointerInput::new(
-            SurfacePointerId::new(2),
+            PointerId::new(2),
             event,
             HostPointerRoute::new(surface, receiver.center()),
             HostPointerRoute::new(surface, receiver.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver),
         )
     };
     let mut stale = session.begin_host_frame().unwrap();
     if stale
         .submit_host_pointer_batch([
             input(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 scene.a,
             ),
             input(
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 scene.a,
             ),
         ])
@@ -2995,11 +2979,11 @@ fn host_pointer_stale_route_cannot_borrow_a_current_receiver() {
     retry
         .submit_host_pointer_batch([
             input(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 current,
             ),
             input(
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 current,
             ),
         ])
@@ -3066,16 +3050,14 @@ fn host_pointer_stale_and_foreign_manipulation_cannot_cross_an_armed_source_thre
             .submit_host_pointer_batch([
                 scene.press(),
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
                     HostPointerRoute::new(invalid, LogicalPoint::new(700.0, 500.0).unwrap()),
                     HostPointerRoute::new(scene.b, scene.target.center()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::hover(&scene.target),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::hover(&scene.target),
                 ),
-                scene.target_edge(SurfacePointerEvent::ButtonReleased(
-                    SurfacePointerButton::Primary,
-                )),
+                scene.target_edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
             ])
             .unwrap();
         let recordings = record_host_pointer_surfaces(&mut frame);
@@ -3124,12 +3106,12 @@ fn host_pointer_stale_and_foreign_hover_cannot_authorize_a_captured_drop() {
         assert_eq!(invalid.surface(), scene.b.surface());
         let invalid_hover = |event| {
             HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 HostPointerRoute::new(scene.a, scene.moved),
                 HostPointerRoute::new(invalid, scene.target.center()),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::hover(&scene.target),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::hover(&scene.target),
             )
         };
         let before = session.version();
@@ -3137,10 +3119,8 @@ fn host_pointer_stale_and_foreign_hover_cannot_authorize_a_captured_drop() {
         frame
             .submit_host_pointer_batch([
                 scene.press(),
-                invalid_hover(SurfacePointerEvent::Moved),
-                invalid_hover(SurfacePointerEvent::ButtonReleased(
-                    SurfacePointerButton::Primary,
-                )),
+                invalid_hover(HostPointerEvent::Moved),
+                invalid_hover(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
             ])
             .unwrap();
         let recordings = record_host_pointer_surfaces(&mut frame);
@@ -3211,20 +3191,20 @@ fn host_pointer_current_route_cannot_refresh_stale_hover_facts() {
             );
             let facts = match fact_kind {
                 "clear" => {
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&stale_surface)
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&stale_surface)
                 }
-                "candidate" => SurfacePointerReceiverFacts::hover(&stale_receiver),
-                "no_receiver" => SurfacePointerReceiverFacts::empty_hover_lane(&stale_surface),
-                "blocked" => SurfacePointerReceiverFacts::blocked_hover(&stale_surface),
+                "candidate" => HostPointerReceiverFacts::hover(&stale_receiver),
+                "no_receiver" => HostPointerReceiverFacts::empty_hover_lane(&stale_surface),
+                "blocked" => HostPointerReceiverFacts::blocked_hover(&stale_surface),
                 _ => unreachable!(),
             };
             let edge = |event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     HostPointerRoute::new(scene.a, scene.moved),
                     HostPointerRoute::new(scene.b, scene.target.center()),
-                    SurfacePointerCapture::ProviderEndpoint,
+                    HostPointerCapture::ProviderEndpoint,
                     facts,
                 )
             };
@@ -3233,10 +3213,8 @@ fn host_pointer_current_route_cannot_refresh_stale_hover_facts() {
             frame
                 .submit_host_pointer_batch([
                     scene.press(),
-                    edge(SurfacePointerEvent::Moved),
-                    edge(SurfacePointerEvent::ButtonReleased(
-                        SurfacePointerButton::Primary,
-                    )),
+                    edge(HostPointerEvent::Moved),
+                    edge(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
                 ])
                 .unwrap();
             let recordings = record_host_pointer_surfaces(&mut frame);
@@ -3280,14 +3258,14 @@ fn host_pointer_wrong_winner_suffix_rolls_back_its_valid_prefix_and_retries_once
         failed
             .submit_host_pointer_batch([
                 scene.press(),
-                scene.target_edge(SurfacePointerEvent::Moved),
+                scene.target_edge(HostPointerEvent::Moved),
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                    PointerId::new(1),
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary),
                     HostPointerRoute::new(scene.a, scene.moved),
                     HostPointerRoute::new(scene.b, scene.target.center()),
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::empty_hover_lane(&scene.b),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::empty_hover_lane(&scene.b),
                 ),
             ])
             .is_err(),

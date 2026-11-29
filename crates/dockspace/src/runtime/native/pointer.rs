@@ -9,53 +9,12 @@ use crate::ids::SurfaceId;
 use crate::input::intent::{Authority, AuthorityUnavailableReason, PointerButton, PointerId};
 use crate::input::journal::{
     DesktopRouteFact, DesktopWorkAreaRoute, FiniteScrollVector, NativeLocalPointerRoute,
-    PointerAuthorityCheckpoint, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
-    PointerEdgeKind, PointerEdgeLocation, PointerEventDeliveryOwner, PointerStateObservation,
-    PointerStreamCancelReason, ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEdge,
-    ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceToken,
+    PointerAuthorityCheckpoint, PointerCancelReason, PointerCaptureOwner, PointerEdge,
+    PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEventDeliveryOwner,
+    PointerStateObservation, ScrollEdge,
 };
+use crate::input::scroll::ScrollEvent;
 use crate::presentation::hit::PresentationPointerLane;
-
-/// Stable pointer identity supplied by a native host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct NativePointerId(u64);
-
-impl NativePointerId {
-    /// Creates one host-owned pointer identity.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub(super) const fn into_core(self) -> PointerId {
-        PointerId::new(self.0)
-    }
-}
-
-/// Pointer button identity reported at event time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NativePointerButton {
-    /// Primary selection and docking button.
-    Primary,
-    /// Secondary button.
-    Secondary,
-    /// Middle button.
-    Middle,
-    /// Host-defined additional button.
-    Other(u16),
-}
-
-impl NativePointerButton {
-    pub(super) const fn into_core(self) -> PointerButton {
-        match self {
-            Self::Primary => PointerButton::Primary,
-            Self::Secondary => PointerButton::Secondary,
-            Self::Middle => PointerButton::Middle,
-            Self::Other(button) => PointerButton::Other(button),
-        }
-    }
-}
 
 /// One native pointer lifecycle edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,32 +27,19 @@ pub enum NativePointerEvent {
     /// Core starts a new stationary interval without executing its old deadline.
     CaptureAcquired(crate::interaction::PointerContinuationToken),
     /// One button became pressed.
-    ButtonPressed(NativePointerButton),
+    ButtonPressed(PointerButton),
     /// One button became released while the pointer remains live.
-    ButtonReleased(NativePointerButton),
+    ButtonReleased(PointerButton),
     /// A contact ended and released one button.
-    ContactEnded(NativePointerButton),
+    ContactEnded(PointerButton),
     /// A buttonless pointer stream ended normally.
     StreamEnded,
     /// The provider observed a capture transition.
     CaptureChanged,
     /// The host cancelled the stream for the supplied reason.
-    StreamCancelled(NativePointerCancelReason),
+    StreamCancelled(PointerCancelReason),
     /// One lossless wheel or trackpad sample.
-    Scrolled(NativeScrollEvent),
-}
-
-/// Typed reason why a native host ended one pointer stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativePointerCancelReason {
-    /// The application or its configured control explicitly cancelled the gesture.
-    ExplicitCancellation,
-    /// The host observed a device-removal boundary and invalidated this stream.
-    DeviceRemoved,
-    /// The platform explicitly cancelled this stream.
-    ExplicitPlatformCancellation,
-    /// The exact native binding which owned this stream retired.
-    BindingRetired,
+    Scrolled(ScrollEvent),
 }
 
 /// Event-time desktop position authority.
@@ -134,8 +80,8 @@ pub enum NativePointerOwner {
 /// Complete native pointer state observed at enrollment or overload recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePointerState {
-    pointer: NativePointerId,
-    pressed_buttons: Vec<NativePointerButton>,
+    pointer: PointerId,
+    pressed_buttons: Vec<PointerButton>,
     capture: NativePointerOwner,
 }
 
@@ -143,8 +89,8 @@ impl NativePointerState {
     /// Creates one pointer entry in the provider's complete state roster.
     #[must_use]
     pub fn new(
-        pointer: NativePointerId,
-        pressed_buttons: impl IntoIterator<Item = NativePointerButton>,
+        pointer: PointerId,
+        pressed_buttons: impl IntoIterator<Item = PointerButton>,
         capture: NativePointerOwner,
     ) -> Self {
         Self {
@@ -154,11 +100,11 @@ impl NativePointerState {
         }
     }
 
-    pub(super) const fn pointer(&self) -> NativePointerId {
+    pub(super) const fn pointer(&self) -> PointerId {
         self.pointer
     }
 
-    pub(super) fn pressed_buttons(&self) -> &[NativePointerButton] {
+    pub(super) fn pressed_buttons(&self) -> &[PointerButton] {
         &self.pressed_buttons
     }
 
@@ -186,200 +132,6 @@ pub enum NativePointerRoster {
     Exact(Vec<NativePointerState>),
     /// The host cannot currently observe a complete pointer roster.
     Unknown,
-}
-
-/// Provider-owned identity of one native scroll device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct NativeScrollDeviceId(u64);
-
-impl NativeScrollDeviceId {
-    /// Creates one stable device identity in the provider namespace.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub(super) const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Monotonic identity of one explicitly phaseful native scroll sequence.
-///
-/// Identities must increase across all phaseful scroll sequences submitted by the
-/// same managed-native pointer-provider lease, including sequences on different
-/// streams or devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct NativeScrollSequenceId(u64);
-
-impl NativeScrollSequenceId {
-    /// Creates one sequence identity in the provider namespace.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub(super) const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Lossless two-axis scroll delta in the platform-reported unit.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NativeScrollDelta {
-    /// Physical pixels tied to the exact native delivery binding and coordinate generation.
-    PhysicalPixels {
-        /// Horizontal delta in physical pixels.
-        x: f64,
-        /// Vertical delta in physical pixels.
-        y: f64,
-    },
-    /// Logical points in the delivery surface coordinate system.
-    LogicalPoints {
-        /// Horizontal delta in surface logical points.
-        x: f64,
-        /// Vertical delta in surface logical points.
-        y: f64,
-    },
-    /// Platform-defined line increments.
-    Lines {
-        /// Horizontal delta in line units.
-        x: f64,
-        /// Vertical delta in line units.
-        y: f64,
-    },
-    /// Platform-defined page increments.
-    Pages {
-        /// Horizontal delta in page units.
-        x: f64,
-        /// Vertical delta in page units.
-        y: f64,
-    },
-}
-
-/// Native phase and payload shape of one scroll sample.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NativeScrollPhase {
-    /// One standalone wheel sample.
-    Discrete {
-        /// Scroll delta reported for the wheel tick.
-        delta: NativeScrollDelta,
-    },
-    /// Starts a smooth sequence and may carry its first delta.
-    Begin {
-        /// Sequence identity shared across this smooth scroll gesture.
-        sequence: NativeScrollSequenceId,
-        /// Optional initial scroll delta delivered with sequence start.
-        delta: Option<NativeScrollDelta>,
-    },
-    /// Continues a smooth sequence.
-    Update {
-        /// Sequence identity of the active smooth scroll gesture.
-        sequence: NativeScrollSequenceId,
-        /// Scroll delta delivered for this update sample.
-        delta: NativeScrollDelta,
-    },
-    /// Ends a smooth sequence and may carry its final delta.
-    End {
-        /// Sequence identity of the completed smooth scroll gesture.
-        sequence: NativeScrollSequenceId,
-        /// Optional terminal scroll delta delivered with sequence end.
-        delta: Option<NativeScrollDelta>,
-    },
-    /// Cancels a smooth sequence for an explicit platform reason.
-    Cancel {
-        /// Sequence identity of the cancelled smooth scroll gesture.
-        sequence: NativeScrollSequenceId,
-        /// Explicit platform cause of cancellation.
-        reason: NativeScrollCancelReason,
-    },
-}
-
-/// Explicit native reason for cancelling a phaseful scroll sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativeScrollCancelReason {
-    /// The platform cancelled the gesture.
-    PlatformCancelled,
-    /// The exact native binding retired.
-    BindingRetired,
-    /// The host observed a device-removal boundary and invalidated this sequence.
-    DeviceRemoved,
-    /// The provider reset its sequence namespace.
-    ProviderReset,
-}
-
-/// Direct-versus-momentum authority captured with one native sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativeScrollMomentum {
-    /// Direct user-controlled movement.
-    Direct,
-    /// Platform-generated momentum in the same sequence.
-    Momentum,
-    /// The platform did not expose event-time momentum provenance.
-    Unknown,
-}
-
-/// Event-time modifier authority captured with one native sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativeScrollModifiers {
-    /// Exact modifier state at the event boundary.
-    Exact {
-        /// Shift was pressed.
-        shift: bool,
-        /// Control was pressed.
-        control: bool,
-        /// Alt was pressed.
-        alt: bool,
-        /// The platform command modifier was pressed.
-        command: bool,
-    },
-    /// The platform did not expose event-time modifier state.
-    Unknown,
-}
-
-/// One native scroll sample carried by the desktop pointer journal.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NativeScrollEvent {
-    device: NativeScrollDeviceId,
-    phase: NativeScrollPhase,
-    momentum: NativeScrollMomentum,
-    modifiers: NativeScrollModifiers,
-}
-
-impl NativeScrollEvent {
-    /// Creates one lossless native scroll sample.
-    #[must_use]
-    pub const fn new(
-        device: NativeScrollDeviceId,
-        phase: NativeScrollPhase,
-        momentum: NativeScrollMomentum,
-        modifiers: NativeScrollModifiers,
-    ) -> Self {
-        Self {
-            device,
-            phase,
-            momentum,
-            modifiers,
-        }
-    }
-
-    pub(super) const fn device(self) -> NativeScrollDeviceId {
-        self.device
-    }
-
-    pub(super) const fn phase(self) -> NativeScrollPhase {
-        self.phase
-    }
-
-    pub(super) const fn momentum(self) -> NativeScrollMomentum {
-        self.momentum
-    }
-
-    pub(super) const fn modifiers(self) -> NativeScrollModifiers {
-        self.modifiers
-    }
 }
 
 /// Event-time location and hover facts for one desktop-global edge.
@@ -476,7 +228,7 @@ struct NativePointerTearOffIntent {
 /// runtime, never supplied by the adapter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativePointerInput {
-    pointer: NativePointerId,
+    pointer: PointerId,
     event: NativePointerEvent,
     location: NativePointerLocation,
     delivery: NativePointerOwner,
@@ -489,7 +241,7 @@ impl NativePointerInput {
     /// Creates one complete event-time desktop native input fact.
     #[must_use]
     pub const fn new(
-        pointer: NativePointerId,
+        pointer: PointerId,
         event: NativePointerEvent,
         location: NativeDesktopPointerLocation,
         delivery: NativePointerOwner,
@@ -512,7 +264,7 @@ impl NativePointerInput {
     /// release and cancellation can still settle the existing pointer stream.
     #[must_use]
     pub const fn new_local(
-        pointer: NativePointerId,
+        pointer: PointerId,
         event: NativePointerEvent,
         location: NativeLocalPointerLocation,
         delivery: NativePointerOwner,
@@ -535,7 +287,7 @@ impl NativePointerInput {
     /// not inspect the current gesture or grant permission to change its lane.
     #[must_use]
     pub const fn new_handoff(
-        pointer: NativePointerId,
+        pointer: PointerId,
         event: NativePointerEvent,
         packet: NativeLocalToDesktopHandoff,
         delivery: NativePointerOwner,
@@ -583,7 +335,7 @@ impl NativePointerInput {
 
     /// Returns the pointer that produced this packet.
     #[must_use]
-    pub const fn pointer(self) -> NativePointerId {
+    pub const fn pointer(self) -> PointerId {
         self.pointer
     }
 
@@ -1002,27 +754,19 @@ impl RuntimeNativeState {
             NativePointerEvent::Moved => PointerEdgeKind::Moved,
             NativePointerEvent::Continuation(token) => PointerEdgeKind::Continuation(token),
             NativePointerEvent::CaptureAcquired(token) => PointerEdgeKind::CaptureAcquired(token),
-            NativePointerEvent::ButtonPressed(button) => {
-                PointerEdgeKind::ButtonPressed(button.into_core())
-            }
-            NativePointerEvent::ButtonReleased(button) => {
-                PointerEdgeKind::ButtonReleased(button.into_core())
-            }
-            NativePointerEvent::ContactEnded(button) => {
-                PointerEdgeKind::ContactEnded(button.into_core())
-            }
+            NativePointerEvent::ButtonPressed(button) => PointerEdgeKind::ButtonPressed(button),
+            NativePointerEvent::ButtonReleased(button) => PointerEdgeKind::ButtonReleased(button),
+            NativePointerEvent::ContactEnded(button) => PointerEdgeKind::ContactEnded(button),
             NativePointerEvent::StreamEnded => PointerEdgeKind::StreamEnded,
             NativePointerEvent::CaptureChanged => PointerEdgeKind::CaptureChanged,
-            NativePointerEvent::StreamCancelled(reason) => {
-                PointerEdgeKind::StreamCancelled(native_pointer_cancel_reason(reason))
-            }
+            NativePointerEvent::StreamCancelled(reason) => PointerEdgeKind::StreamCancelled(reason),
             NativePointerEvent::Scrolled(scroll) => {
                 PointerEdgeKind::Scrolled(Self::scroll_edge(scroll)?)
             }
         };
         let mut edge = PointerEdge::new_with_delivery(
             sequence,
-            input.pointer().into_core(),
+            input.pointer(),
             kind,
             location,
             delivery,
@@ -1042,7 +786,7 @@ impl RuntimeNativeState {
                     | PointerEdgeKind::CaptureAcquired(_)
             ) || intent.drag.is_some_and(|drag| {
                 drag.stream().lease() != self.recorder.lease().pointer_provider()
-                    || drag.stream().pointer() != input.pointer().into_core()
+                    || drag.stream().pointer() != input.pointer()
             }) {
                 return Err(NativePlatformError::InvalidPointerFacts);
             }
@@ -1068,62 +812,13 @@ impl RuntimeNativeState {
             .map_err(|_| NativePlatformError::ProtocolInvariant)
     }
 
-    fn scroll_edge(event: NativeScrollEvent) -> Result<ScrollEdge, NativePlatformError> {
-        // The exact presentation endpoint belongs to the reducer ordinal. A
-        // platform snapshot earlier in this same batch may replace its binding
-        // or coordinate generation, so the recorder must not copy the previous
-        // published projection here.
-        let delivery = Authority::Unknown(AuthorityUnavailableReason::NotReported);
-        let (sequence, phase, delta) = match event.phase() {
-            NativeScrollPhase::Discrete { delta } => (None, ScrollPhase::Discrete, Some(delta)),
-            NativeScrollPhase::Begin { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Begin,
-                delta,
-            ),
-            NativeScrollPhase::Update { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Update,
-                Some(delta),
-            ),
-            NativeScrollPhase::End { sequence, delta } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::End,
-                delta,
-            ),
-            NativeScrollPhase::Cancel { sequence, reason } => (
-                Some(ScrollSequenceToken::new(sequence.get())),
-                ScrollPhase::Cancel(native_scroll_cancel_reason(reason)),
-                None,
-            ),
-        };
-        let delta = delta.map(native_scroll_delta).transpose()?;
-        let momentum = match event.momentum() {
-            NativeScrollMomentum::Direct => Authority::Known(ScrollMomentum::Direct),
-            NativeScrollMomentum::Momentum => Authority::Known(ScrollMomentum::Momentum),
-            NativeScrollMomentum::Unknown => {
-                Authority::Unknown(AuthorityUnavailableReason::NotReported)
-            }
-        };
-        let modifiers = match event.modifiers() {
-            NativeScrollModifiers::Exact {
-                shift,
-                control,
-                alt,
-                command,
-            } => Authority::Known(ScrollModifiers::new(shift, control, alt, command)),
-            NativeScrollModifiers::Unknown => {
-                Authority::Unknown(AuthorityUnavailableReason::NotReported)
-            }
-        };
-        ScrollEdge::new(
-            ScrollDeviceId::new(event.device().get()),
-            sequence,
-            phase,
-            delta,
-            momentum,
-            modifiers,
-            delivery,
+    fn scroll_edge(event: ScrollEvent) -> Result<ScrollEdge, NativePlatformError> {
+        // Earlier platform snapshots in this batch may replace delivery or
+        // coordinate authority. Core resolves both at the reducer ordinal.
+        ScrollEdge::from_event(
+            event,
+            Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            Authority::Unknown(AuthorityUnavailableReason::NotReported),
         )
         .map_err(|_| NativePlatformError::InvalidPointerFacts)
     }
@@ -1284,21 +979,6 @@ impl RuntimeNativeState {
     }
 }
 
-const fn native_pointer_cancel_reason(
-    reason: NativePointerCancelReason,
-) -> PointerStreamCancelReason {
-    match reason {
-        NativePointerCancelReason::ExplicitCancellation => {
-            PointerStreamCancelReason::ExplicitCancellation
-        }
-        NativePointerCancelReason::DeviceRemoved => PointerStreamCancelReason::DeviceRemoved,
-        NativePointerCancelReason::ExplicitPlatformCancellation => {
-            PointerStreamCancelReason::ExplicitPlatformCancellation
-        }
-        NativePointerCancelReason::BindingRetired => PointerStreamCancelReason::BindingRetired,
-    }
-}
-
 pub(super) fn compile_initial_pointer_authority(
     roster: NativePointerRoster,
 ) -> Result<PointerAuthorityCheckpoint, NativePlatformError> {
@@ -1347,17 +1027,10 @@ fn compile_pointer_authority(
         NativePointerRoster::Exact(states) => {
             let mut observations = Vec::with_capacity(states.len());
             for state in states {
-                let mut buttons = Vec::with_capacity(state.pressed_buttons().len());
-                buttons.extend(
-                    state
-                        .pressed_buttons()
-                        .iter()
-                        .copied()
-                        .map(NativePointerButton::into_core),
-                );
+                let buttons = state.pressed_buttons().to_vec();
                 let capture = resolve_capture(state.capture())?;
                 observations.push(
-                    PointerStateObservation::new(state.pointer().into_core(), buttons, capture)
+                    PointerStateObservation::new(state.pointer(), buttons, capture)
                         .map_err(|_| NativePlatformError::InvalidPointerFacts)?,
                 );
             }
@@ -1369,35 +1042,6 @@ fn compile_pointer_authority(
             AuthorityUnavailableReason::NotReported,
         )),
     }
-}
-
-const fn native_scroll_cancel_reason(reason: NativeScrollCancelReason) -> ScrollCancelReason {
-    match reason {
-        NativeScrollCancelReason::PlatformCancelled => ScrollCancelReason::PlatformCancelled,
-        NativeScrollCancelReason::BindingRetired => ScrollCancelReason::BindingRetired,
-        NativeScrollCancelReason::DeviceRemoved => ScrollCancelReason::DeviceRemoved,
-        NativeScrollCancelReason::ProviderReset => ScrollCancelReason::ProviderReset,
-    }
-}
-
-fn native_scroll_delta(delta: NativeScrollDelta) -> Result<ScrollDelta, NativePlatformError> {
-    let (x, y) = match delta {
-        NativeScrollDelta::PhysicalPixels { x, y }
-        | NativeScrollDelta::LogicalPoints { x, y }
-        | NativeScrollDelta::Lines { x, y }
-        | NativeScrollDelta::Pages { x, y } => (x, y),
-    };
-    let vector =
-        FiniteScrollVector::new(x, y).map_err(|_| NativePlatformError::InvalidPointerFacts)?;
-    Ok(match delta {
-        NativeScrollDelta::PhysicalPixels { .. } => ScrollDelta::PhysicalPixels {
-            delta: vector,
-            coordinates: Authority::Unknown(AuthorityUnavailableReason::NotReported),
-        },
-        NativeScrollDelta::LogicalPoints { .. } => ScrollDelta::LogicalPoints(vector),
-        NativeScrollDelta::Lines { .. } => ScrollDelta::Lines(vector),
-        NativeScrollDelta::Pages { .. } => ScrollDelta::Pages(vector),
-    })
 }
 
 #[cfg(test)]
@@ -1505,7 +1149,7 @@ mod handoff_tests {
         let metadata =
             PointerEventMetadata::new(PointerDeviceKind::Mouse, Duration::from_millis(9));
         let input = NativePointerInput::new_handoff(
-            NativePointerId::new(11),
+            PointerId::new(11),
             NativePointerEvent::Moved,
             packet,
             NativePointerOwner::Native((binding).window()),
@@ -1560,7 +1204,7 @@ mod handoff_tests {
         let (mut session, binding, sample) = fixture();
         let (_, foreign_binding, foreign_sample) = fixture();
         let valid = NativePointerInput::new_local(
-            NativePointerId::new(11),
+            PointerId::new(11),
             NativePointerEvent::Moved,
             NativeLocalPointerLocation::Exact(sample),
             NativePointerOwner::Native((binding).window()),
@@ -1575,7 +1219,7 @@ mod handoff_tests {
             NativeLocalToDesktopHandoff::new(sample, desktop(foreign_binding)),
         ] {
             let invalid = NativePointerInput::new_handoff(
-                NativePointerId::new(11),
+                PointerId::new(11),
                 NativePointerEvent::Moved,
                 packet,
                 NativePointerOwner::Native((binding).window()),
@@ -1591,7 +1235,7 @@ mod handoff_tests {
             assert_eq!(native.recorder.pointer_through(), through);
         }
         let corrected = NativePointerInput::new_handoff(
-            NativePointerId::new(11),
+            PointerId::new(11),
             NativePointerEvent::Moved,
             NativeLocalToDesktopHandoff::new(sample, desktop(binding)),
             NativePointerOwner::Native((binding).window()),
@@ -1624,11 +1268,11 @@ mod capacity_tests {
                 (0..count)
                     .map(|index| {
                         NativePointerState::new(
-                            NativePointerId::new(index),
+                            PointerId::new(index),
                             [
-                                NativePointerButton::Primary,
-                                NativePointerButton::Secondary,
-                                NativePointerButton::Other(7),
+                                PointerButton::Primary,
+                                PointerButton::Secondary,
+                                PointerButton::Other(7),
                             ],
                             NativePointerOwner::None,
                         )

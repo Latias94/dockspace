@@ -9,9 +9,8 @@ use dockspace::graph::{Axis, Node, RootRecord, SurfacePresentation, Workspace};
 use dockspace::ids::{ItemId, NodeId, RootId, SurfaceId};
 use dockspace::input::intent::{Authority, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    HostLocalPointerProvider, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverCandidate, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
@@ -41,7 +40,7 @@ struct Fixture {
     engine: DockEngine,
     host: support::TestPresentationHost,
     tabs: NodeId,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     watermark: u64,
 }
 
@@ -61,14 +60,8 @@ impl Fixture {
             rect(0.0, 0.0, 400.0, 300.0),
         );
         let provider = engine
-            .create_surface_local_pointer_provider(
-                SurfaceLocalPointerScope::new(
-                    host.lease(),
-                    SurfaceLocalPointerEndpoint::Logical(SURFACE),
-                ),
-                PointerEdgeSequence::new(0),
-            )
-            .expect("surface-local pointer provider must be admitted");
+            .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+            .expect("host-local pointer provider must be admitted");
         Self {
             engine,
             host,
@@ -99,14 +92,8 @@ impl Fixture {
             rect(0.0, 0.0, 400.0, 300.0),
         );
         let provider = engine
-            .create_surface_local_pointer_provider(
-                SurfaceLocalPointerScope::new(
-                    host.lease(),
-                    SurfaceLocalPointerEndpoint::Logical(SURFACE),
-                ),
-                PointerEdgeSequence::new(0),
-            )
-            .expect("surface-local pointer provider must be admitted");
+            .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+            .expect("host-local pointer provider must be admitted");
         (
             Self {
                 engine,
@@ -255,7 +242,7 @@ fn source_tab(fixture: &Fixture) -> (PresentationHitRegionId, LogicalPoint) {
 fn edge_journal(
     previous: u64,
     kind: PointerEdgeKind,
-    position: LogicalPoint,
+    location: PointerEdgeLocation,
     capture: PointerCaptureOwner,
 ) -> PointerEdgeJournal {
     let sequence = PointerEdgeSequence::new(previous + 1);
@@ -266,9 +253,7 @@ fn edge_journal(
             sequence,
             POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            location,
             Authority::Known(capture),
         )],
     )
@@ -309,10 +294,12 @@ fn submit_edge(
     delivery_region: Option<PresentationHitRegionId>,
 ) -> EngineTransition {
     let mut frame = fixture.host.begin(&fixture.engine);
+    let location =
+        support::host_local_pointer_location(&frame, SURFACE, POINTER, Authority::Known(position));
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &fixture.provider,
-            edge_journal(fixture.watermark, kind, position, capture),
+            edge_journal(fixture.watermark, kind, location, capture),
         )
         .expect("pointer edge must stage");
     let candidate = frame
@@ -401,7 +388,7 @@ fn paint_active_drag(fixture: &mut Fixture) {
     let watermark = PointerEdgeSequence::new(fixture.watermark);
     let mut frame = fixture.host.begin(&fixture.engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &fixture.provider,
             PointerEdgeJournal::new(watermark, watermark, Vec::new())
                 .expect("empty journal preserves the watermark"),
@@ -855,7 +842,7 @@ fn leaving_the_activation_and_stream_cancellation_clear_the_affordance() {
     let cancelled = submit_edge(
         &mut fixture,
         PointerEdgeKind::StreamCancelled(
-            dockspace::input::journal::PointerStreamCancelReason::ExplicitPlatformCancellation,
+            dockspace::input::journal::PointerCancelReason::ExplicitPlatformCancellation,
         ),
         passive,
         PointerCaptureOwner::None,

@@ -9,13 +9,13 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, DockspaceSubmittedAction,
-    HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute, HostWindowToken,
-    NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PresentedDockReceiver, PresentedDockspaceSurface,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
+    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
+    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
+    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    PaintedSurfaceOutput, PointerButton, PointerId, PresentedDockReceiver,
+    PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
     UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
@@ -167,17 +167,17 @@ fn click(
     frame
         .submit_host_pointer_batch(
             [
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
             ]
             .map(|event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&receiver),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&receiver),
                 )
             }),
         )

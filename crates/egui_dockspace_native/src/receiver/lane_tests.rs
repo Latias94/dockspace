@@ -8,11 +8,11 @@ use dockspace::model::{
 use dockspace::runtime::{
     DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceReceiverRole,
     DockspaceSession, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativePointerButton, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+    NativeWorkAreaRoster, PointerButton, PointerId, SurfacePaintProgramOperation,
+    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use egui_dockspace::DockStyle;
 
@@ -219,7 +219,7 @@ impl SplitterFixture {
         .unwrap();
         self.session
             .record_native_pointer(NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 event,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Exact(physical),
@@ -293,7 +293,7 @@ fn real_splitter_hit_padding_keeps_click_occlusion_separate_from_resize_delivery
                     let before_version = fixture.session.version();
                     let (_, answers) = fixture.pointer(
                         point,
-                        NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                        NativePointerEvent::ButtonPressed(PointerButton::Primary),
                         &trace,
                     );
                     assert!(
@@ -316,7 +316,7 @@ fn real_splitter_hit_padding_keeps_click_occlusion_separate_from_resize_delivery
                     fixture.pointer(moved, NativePointerEvent::Moved, &trace);
                     let (released, _) = fixture.pointer(
                         moved,
-                        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                        NativePointerEvent::ButtonReleased(PointerButton::Primary),
                         &trace,
                     );
                     assert!(released.workspace_changed(), "{trace}: {released:?}");

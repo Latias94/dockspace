@@ -14,12 +14,12 @@ use dockspace::runtime::{
     DockspaceEventKind, DockspaceHostFrame, DockspaceManipulationDelivery,
     DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceRuntimeError,
     DockspaceRuntimeErrorKind, DockspaceSemanticOutput, DockspaceSession, DockspaceUpdate,
-    HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
-    PointerDeviceKind, PointerEventMetadata, SurfacePaintPlan,
+    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork,
-    SurfaceWorkDeferred, UniformSurfaceMetrics,
+    SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -108,12 +108,12 @@ fn measure_and_emit(
 
 fn unknown_move(millis: u64) -> HostPointerInput<'static> {
     HostPointerInput::new(
-        SurfacePointerId::new(1),
-        SurfacePointerEvent::Moved,
+        PointerId::new(1),
+        HostPointerEvent::Moved,
         HostPointerRoute::Unknown,
         HostPointerRoute::Unknown,
-        SurfacePointerCapture::Unknown,
-        SurfacePointerReceiverFacts::unknown(),
+        HostPointerCapture::Unknown,
+        HostPointerReceiverFacts::unknown(),
     )
     .with_metadata(PointerEventMetadata::new(
         PointerDeviceKind::Mouse,
@@ -221,17 +221,17 @@ fn suspended_pointer_update_keeps_late_output_terminals_pending_until_its_succes
             let route = HostPointerRoute::new(surface, receiver.center());
             let click = || {
                 [
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 ]
                 .map(|event| {
                     HostPointerInput::new(
-                        SurfacePointerId::new(1),
+                        PointerId::new(1),
                         event,
                         route,
                         route,
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::delivery(&receiver),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::delivery(&receiver),
                     )
                 })
             };
@@ -364,17 +364,17 @@ fn suspended_pointer_update_keeps_late_output_terminals_pending_until_its_succes
             fresh
                 .submit_host_pointer_batch(
                     [
-                        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
                     ]
                     .map(|event| {
                         HostPointerInput::new(
-                            SurfacePointerId::new(1),
+                            PointerId::new(1),
                             event,
                             current_route,
                             current_route,
-                            SurfacePointerCapture::ProviderEndpoint,
-                            SurfacePointerReceiverFacts::delivery(&current_receiver),
+                            HostPointerCapture::ProviderEndpoint,
+                            HostPointerReceiverFacts::delivery(&current_receiver),
                         )
                     }),
                 )
@@ -965,7 +965,7 @@ fn ordinary_splitter_terminal_commits_while_an_output_occupies_the_only_slot() {
     let inflight = only_output(&mut painted.commit().unwrap());
     let point = source.center();
     let moved = LogicalPoint::new(point.x() + 30.0, point.y()).unwrap();
-    let facts = SurfacePointerReceiverFacts::delivery(&source)
+    let facts = HostPointerReceiverFacts::delivery(&source)
         .with_drag_delivery(&source)
         .with_clear_hover_lane(&surface);
     let mut release = session.begin_host_frame().unwrap();
@@ -973,46 +973,46 @@ fn ordinary_splitter_terminal_commits_while_an_output_occupies_the_only_slot() {
         .submit_host_pointer_batch(
             [
                 (
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
                     point,
                 ),
-                (SurfacePointerEvent::Moved, moved),
+                (HostPointerEvent::Moved, moved),
             ]
             .map(|(event, point)| {
                 let route = HostPointerRoute::new(surface, point);
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
+                    HostPointerCapture::ProviderEndpoint,
                     facts,
                 )
             }),
         )
         .unwrap();
     let source_only = release
-        .host_pointer_manipulation_surface(SurfacePointerId::new(1))
+        .host_pointer_manipulation_surface(PointerId::new(1))
         .unwrap();
     assert_eq!(source_only, surface);
     assert!(
         release
-            .host_pointer_manipulation_surface(SurfacePointerId::new(2))
+            .host_pointer_manipulation_surface(PointerId::new(2))
             .is_none()
     );
     release
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             HostPointerRoute::new(source_only, moved),
             HostPointerRoute::Unknown,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         ))
         .unwrap();
     assert!(
         release
-            .host_pointer_manipulation_surface(SurfacePointerId::new(1))
+            .host_pointer_manipulation_surface(PointerId::new(1))
             .is_none()
     );
     release.measure_surface(A, metrics(800.0, 96.0)).unwrap();

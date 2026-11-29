@@ -8,12 +8,12 @@ use dockspace::runtime::{
     DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspaceSession,
     HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeCloseState,
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
-    NativeHostCapability, NativePointerButton, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeReceiverQuery, NativeSurfaceBinding, NativeWindowFacts,
-    NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationArtifact,
-    SurfacePresentationResult, UniformSurfaceMetrics,
+    NativeHostCapability, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverQuery,
+    NativeSurfaceBinding, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster, PaintedSurfaceOutput,
+    PointerButton, PointerId, SurfacePresentationArtifact, SurfacePresentationResult,
+    UniformSurfaceMetrics,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -166,10 +166,10 @@ fn revoked_native_release_settles_its_output_without_reviving_the_cancelled_muta
     let start = PhysicalPoint::new(100.0 + center.x(), 80.0 + center.y())
         .expect("valid source desktop point");
     let outside = PhysicalPoint::new(1000.0, 700.0).expect("valid outside point");
-    let pointer = NativePointerId::new(1);
+    let pointer = PointerId::new(1);
     for (event, point, hover, area, capture) in [
         (
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             start,
             NativePointerHover::Dock(binding.window()),
             None,
@@ -183,7 +183,7 @@ fn revoked_native_release_settles_its_output_without_reviving_the_cancelled_muta
             NativePointerOwner::Native(binding.window()),
         ),
         (
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             outside,
             NativePointerHover::OutsideAll,
             Some(work_area),

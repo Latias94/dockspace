@@ -310,9 +310,8 @@ fn live_layout_restore_requires_an_explicit_committed_unlock_and_preserves_rules
 fn locked_tab_pointer_press_selects_without_arming_a_drag_or_changing_arrangement() {
     use dockspace::geometry::LogicalPoint;
     use dockspace::runtime::{
-        HostPointerInput, HostPointerRoute, SurfacePointerButton, SurfacePointerCapture,
-        SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts,
-        SurfacePresentationResult,
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerId, SurfacePresentationResult,
     };
     use dockspace_host_harness::RecordingRenderer;
 
@@ -345,29 +344,29 @@ fn locked_tab_pointer_press_selects_without_arming_a_drag_or_changing_arrangemen
             LogicalPoint::new(receiver.center().x() + travel, receiver.center().y()).unwrap(),
         );
         let press = HostPointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             origin,
             origin,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver),
         );
         let tail = [
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::Moved,
+                PointerId::new(1),
+                HostPointerEvent::Moved,
                 moved,
                 moved,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             ),
             HostPointerInput::new(
-                SurfacePointerId::new(1),
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 moved,
                 moved,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             ),
         ];
         let mut frame = session.begin_host_frame().unwrap();

@@ -29,7 +29,7 @@ use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerBut
 use dockspace::input::journal::{
     DesktopDockRoute, DesktopRouteFact, DesktopWorkAreaRoute, NativeSurfacePointerRoute,
     PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, PointerEventDeliveryOwner, PointerInputLease, PointerProviderScope,
+    PointerEdgeSequence, PointerEventDeliveryOwner, PointerInputLease,
 };
 use dockspace::input::receiver::{
     NativeWindowHitReceipt, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
@@ -1256,15 +1256,15 @@ fn arm_journal_drag(fixture: &mut Fixture, source: NativeDragSource) -> ActiveJo
         fixture
             .engine
             .pointer_provider()
-            .expect("joined backend must retain its desktop-global pointer provider")
+            .expect("joined backend must retain its native pointer provider")
     } else {
         fixture
             .engine
-            .create_pointer_provider(
-                PointerProviderScope::DesktopGlobal,
+            .create_test_native_pointer_provider(
+                fixture.presentation_host.lease(),
                 PointerEdgeSequence::new(fixture.pointer_sequence),
             )
-            .expect("desktop-global pointer provider must be admitted")
+            .expect("native pointer provider must be admitted")
     };
     let press = pointer_journal(
         fixture.pointer_sequence,

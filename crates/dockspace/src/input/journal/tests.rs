@@ -59,23 +59,28 @@ fn host(domain: EngineAuthorityDomainId) -> PresentationHostLease {
         .expect("presentation host")
 }
 
-fn desktop_lease(domain: EngineAuthorityDomainId, incarnation: u64) -> PointerInputLease {
-    PointerInputLease::new(domain, incarnation, PointerProviderScope::DesktopGlobal)
+fn native_joined_scope(domain: EngineAuthorityDomainId) -> PointerProviderScope {
+    PointerProviderScope::NativeJoined(host(domain))
 }
 
-fn surface_local_provider(
+fn native_joined_lease(host: PresentationHostLease, incarnation: u64) -> PointerInputLease {
+    PointerInputLease::new(
+        host.authority_domain(),
+        incarnation,
+        PointerProviderScope::NativeJoined(host),
+    )
+}
+
+fn host_local_provider(
     ledger: &mut PointerJournalLedger,
     committed_through: u64,
-) -> SurfaceLocalPointerProvider {
-    let scope = PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-        host(ledger.authority_domain),
-        SurfaceLocalPointerEndpoint::Logical(SurfaceId::new(9)),
-    ));
+) -> HostLocalPointerProvider {
+    let scope = PointerProviderScope::HostLocal(host(ledger.authority_domain));
     let committed_through = PointerEdgeSequence::new(committed_through);
     let lease = ledger
         .create_provider(scope, committed_through)
-        .expect("surface-local provider");
-    SurfaceLocalPointerProvider::new(lease, committed_through)
+        .expect("host-local provider");
+    HostLocalPointerProvider::new(lease, committed_through)
 }
 
 fn route_capabilities() -> PlatformCapabilities {
@@ -182,8 +187,9 @@ fn desktop_location(hovered: Authority<PointerWindow>) -> PointerEdgeLocation {
 }
 
 fn local_location() -> PointerEdgeLocation {
-    PointerEdgeLocation::SurfaceLocal {
-        position: Authority::Known(LogicalPoint::new(10.0, 20.0).expect("finite logical point")),
+    PointerEdgeLocation::HostLocal {
+        manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+        hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
     }
 }
 
@@ -412,8 +418,9 @@ fn capture_change_preserves_unknown_capture_authority() {
 #[test]
 fn tickets_include_the_exact_provider_incarnation() {
     let sequence = PointerEdgeSequence::new(11);
-    let first_lease = desktop_lease(domain(1), 1);
-    let next_lease = desktop_lease(domain(1), 2);
+    let host = host(domain(1));
+    let first_lease = native_joined_lease(host, 1);
+    let next_lease = native_joined_lease(host, 2);
     let first = PointerEdgeTicket::new(first_lease, sequence);
     let next = PointerEdgeTicket::new(next_lease, sequence);
 
@@ -426,8 +433,8 @@ fn tickets_include_the_exact_provider_incarnation() {
 #[test]
 fn tickets_from_foreign_engine_domains_are_distinct() {
     let sequence = PointerEdgeSequence::new(11);
-    let local = PointerEdgeTicket::new(desktop_lease(domain(1), 1), sequence);
-    let foreign = PointerEdgeTicket::new(desktop_lease(domain(2), 1), sequence);
+    let local = PointerEdgeTicket::new(native_joined_lease(host(domain(1)), 1), sequence);
+    let foreign = PointerEdgeTicket::new(native_joined_lease(host(domain(2)), 1), sequence);
 
     assert_ne!(local, foreign);
     assert_eq!(local.authority_domain(), domain(1));
@@ -438,14 +445,14 @@ fn ledger_allows_only_one_live_pointer_provider() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let first = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(10),
         )
         .expect("first provider");
 
     assert_eq!(
         ledger.create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(10),
         ),
         Err(PointerJournalLedgerError::ProviderAlreadyActive { active: first })
@@ -454,7 +461,7 @@ fn ledger_allows_only_one_live_pointer_provider() {
     ledger.retire_provider(first).expect("retire first");
     let second = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(10),
         )
         .expect("successor provider");
@@ -467,7 +474,7 @@ fn ledger_advances_one_exact_watermark_across_host_frames() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -506,7 +513,7 @@ fn preparation_is_pure_and_a_rejected_receipt_can_retry_the_same_interval() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -553,7 +560,7 @@ fn an_empty_prepared_interval_cannot_be_replayed_after_another_commit() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(5),
         )
         .expect("provider");
@@ -594,7 +601,7 @@ fn retiring_a_provider_invalidates_every_prepared_interval() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -619,7 +626,7 @@ fn prepared_journal_cannot_cross_to_an_equivalent_but_distinct_ledger() {
     let mut source = PointerJournalLedger::new(authority_domain);
     let source_lease = source
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(source.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("source provider");
@@ -630,7 +637,7 @@ fn prepared_journal_cannot_cross_to_an_equivalent_but_distinct_ledger() {
     let mut target = PointerJournalLedger::new(authority_domain);
     let target_lease = target
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(target.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("target provider");
@@ -663,7 +670,7 @@ fn prepare_revalidates_a_structurally_complete_journal_before_freezing_it() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -702,24 +709,20 @@ fn prepare_revalidates_a_structurally_complete_journal_before_freezing_it() {
 }
 
 #[test]
-fn surface_local_scope_is_frozen_across_committed_watermarks() {
+fn host_local_scope_is_frozen_across_committed_watermarks() {
     let authority_domain = domain(1);
     let presentation_host = host(authority_domain);
-    let endpoint = SurfaceLocalPointerEndpoint::Logical(SurfaceId::new(9));
-    let local = SurfaceLocalPointerScope::new(presentation_host, endpoint);
-    let scope = PointerProviderScope::SurfaceLocal(local);
+    let scope = PointerProviderScope::HostLocal(presentation_host);
     let mut ledger = PointerJournalLedger::new(authority_domain);
 
-    assert_eq!(local.host(), presentation_host);
-    assert_eq!(local.surface(), SurfaceId::new(9));
-    assert_eq!(local.endpoint(), endpoint);
-    assert_eq!(endpoint.surface(), SurfaceId::new(9));
-    assert_eq!(endpoint.native_binding(), None);
-    assert_eq!(scope.surface_local(), Some(local));
+    assert_eq!(scope.host(), presentation_host);
+    assert_eq!(scope.host(), presentation_host);
+    assert_eq!(scope.host_local(), Some(presentation_host));
+    assert!(scope.is_local());
 
     let lease = ledger
         .create_provider(scope, PointerEdgeSequence::new(0))
-        .expect("surface-local provider");
+        .expect("host-local provider");
     let first = commit_candidate(&mut ledger, lease, local_moved_journal(0, 2))
         .expect("first local journal");
     let second = commit_candidate(&mut ledger, lease, local_moved_journal(2, 3))
@@ -745,36 +748,36 @@ fn surface_local_scope_is_frozen_across_committed_watermarks() {
 }
 
 #[test]
-fn lost_surface_local_frame_attempt_rejects_before_core_publication() {
+fn lost_host_local_frame_attempt_rejects_before_core_publication() {
     let mut ledger = PointerJournalLedger::new(domain(1));
-    let provider = surface_local_provider(&mut ledger, 7);
+    let provider = host_local_provider(&mut ledger, 7);
     let lease = provider.lease();
     let mut commit = provider
         .begin_frame_submission(PointerEdgeSequence::new(7), PointerEdgeSequence::new(8))
         .expect("the exact producer reserves one frame attempt");
-    lock_surface_local_pointer_state(&provider.state).in_flight = None;
+    lock_host_local_pointer_state(&provider.state).in_flight = None;
     let mut core_published = false;
 
     assert_eq!(
         commit.publish_with(|| core_published = true),
-        Err(SurfaceLocalPointerProviderError::FrameSubmissionLost { lease, attempt: 1 })
+        Err(HostLocalPointerProviderError::FrameSubmissionLost { lease, attempt: 1 })
     );
     assert!(!core_published);
     assert_eq!(provider.committed_through(), PointerEdgeSequence::new(7));
 }
 
 #[test]
-fn active_surface_local_quiescence_compacts_without_a_detailed_tombstone() {
+fn active_host_local_quiescence_compacts_without_a_detailed_tombstone() {
     let mut ledger = PointerJournalLedger::new(domain(1));
-    let provider = surface_local_provider(&mut ledger, 7);
+    let provider = host_local_provider(&mut ledger, 7);
     let lease = provider.lease();
     let receipt = provider
         .drain()
         .expect("provider has no host-frame submission in flight");
 
     assert_eq!(
-        ledger.retire_quiesced_surface_local(&receipt),
-        Ok(SurfaceLocalPointerQuiescenceDisposition::RetiredActive)
+        ledger.retire_quiesced_host_local(&receipt),
+        Ok(HostLocalPointerQuiescenceDisposition::RetiredActive)
     );
     assert_eq!(ledger.active_lease(), None);
     let retention = ledger.retention_manifest();
@@ -789,9 +792,9 @@ fn active_surface_local_quiescence_compacts_without_a_detailed_tombstone() {
 }
 
 #[test]
-fn surface_local_quiescence_compacts_a_previously_retired_lease_without_touching_successor() {
+fn host_local_quiescence_compacts_a_previously_retired_lease_without_touching_successor() {
     let mut ledger = PointerJournalLedger::new(domain(1));
-    let provider = surface_local_provider(&mut ledger, 3);
+    let provider = host_local_provider(&mut ledger, 3);
     let retired = provider.lease();
     ledger
         .retire_provider(retired)
@@ -799,11 +802,11 @@ fn surface_local_quiescence_compacts_a_previously_retired_lease_without_touching
     let receipt = provider
         .drain()
         .expect("retired provider has no host-frame submission in flight");
-    let successor = surface_local_provider(&mut ledger, 11).lease();
+    let successor = host_local_provider(&mut ledger, 11).lease();
 
     assert_eq!(
-        ledger.retire_quiesced_surface_local(&receipt),
-        Ok(SurfaceLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired)
+        ledger.retire_quiesced_host_local(&receipt),
+        Ok(HostLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired)
     );
     assert_eq!(ledger.active_lease(), Some(successor));
     let retention = ledger.retention_manifest();
@@ -813,9 +816,9 @@ fn surface_local_quiescence_compacts_a_previously_retired_lease_without_touching
 }
 
 #[test]
-fn rejected_surface_local_quiescence_preserves_the_exact_active_watermark() {
+fn rejected_host_local_quiescence_preserves_the_exact_active_watermark() {
     let mut ledger = PointerJournalLedger::new(domain(1));
-    let provider = surface_local_provider(&mut ledger, 4);
+    let provider = host_local_provider(&mut ledger, 4);
     let lease = provider.lease();
     commit_candidate(&mut ledger, lease, local_moved_journal(4, 5))
         .expect("core advances beyond the producer's stale watermark");
@@ -825,9 +828,9 @@ fn rejected_surface_local_quiescence_preserves_the_exact_active_watermark() {
     let before = ledger.clone();
 
     assert_eq!(
-        ledger.retire_quiesced_surface_local(&receipt),
+        ledger.retire_quiesced_host_local(&receipt),
         Err(
-            PointerJournalLedgerError::SurfaceLocalQuiescenceWatermarkMismatch {
+            PointerJournalLedgerError::HostLocalQuiescenceWatermarkMismatch {
                 lease,
                 committed_through: PointerEdgeSequence::new(5),
                 submitted: PointerEdgeSequence::new(4),
@@ -839,19 +842,16 @@ fn rejected_surface_local_quiescence_preserves_the_exact_active_watermark() {
 }
 
 #[test]
-fn surface_local_provider_rejects_foreign_host_and_binding_before_minting() {
+fn host_local_provider_rejects_foreign_host_before_minting() {
     let local_domain = domain(1);
     let foreign_domain = domain(2);
     let mut ledger = PointerJournalLedger::new(local_domain);
     let foreign_host = host(foreign_domain);
-    let foreign_host_scope = PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-        foreign_host,
-        SurfaceLocalPointerEndpoint::Logical(SurfaceId::new(7)),
-    ));
+    let foreign_host_scope = PointerProviderScope::HostLocal(foreign_host);
 
     assert_eq!(
         ledger.create_provider(foreign_host_scope, PointerEdgeSequence::new(0)),
-        Err(PointerJournalLedgerError::ForeignSurfaceLocalHost {
+        Err(PointerJournalLedgerError::ForeignHostLocalHost {
             host: foreign_host,
             expected: local_domain,
             submitted: foreign_domain,
@@ -861,73 +861,53 @@ fn surface_local_provider_rejects_foreign_host_and_binding_before_minting() {
     assert_eq!(ledger.last_incarnation, PointerProviderIncarnation(0));
 
     let local_host = host(local_domain);
-    let foreign_binding = binding(foreign_domain, 7, 70);
-    let foreign_binding_scope = PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-        local_host,
-        SurfaceLocalPointerEndpoint::Native(foreign_binding),
-    ));
-    assert_eq!(
-        ledger.create_provider(foreign_binding_scope, PointerEdgeSequence::new(0)),
-        Err(PointerJournalLedgerError::ForeignSurfaceLocalBinding {
-            binding: foreign_binding,
-            expected: local_domain,
-            submitted: foreign_domain,
-        })
-    );
-    assert!(ledger.active.is_none());
-    assert_eq!(ledger.last_incarnation, PointerProviderIncarnation(0));
-
-    let local_binding = binding(local_domain, 7, 70);
-    let endpoint = SurfaceLocalPointerEndpoint::Native(local_binding);
-    let valid_scope =
-        PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(local_host, endpoint));
+    let valid_scope = PointerProviderScope::HostLocal(local_host);
     let lease = ledger
         .create_provider(valid_scope, PointerEdgeSequence::new(0))
         .expect("valid local provider after rejected candidates");
     assert_eq!(lease.incarnation(), 1);
-    assert_eq!(endpoint.surface(), SurfaceId::new(7));
-    assert_eq!(endpoint.native_binding(), Some(local_binding));
+    assert_eq!(lease.scope(), valid_scope);
 }
 
 #[test]
 fn location_scope_mismatch_is_atomic_in_both_directions() {
     let authority_domain = domain(1);
     let mut ledger = PointerJournalLedger::new(authority_domain);
-    let desktop = ledger
+    let presentation_host = host(authority_domain);
+    let native = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(presentation_host),
             PointerEdgeSequence::new(0),
         )
-        .expect("desktop provider");
+        .expect("native joined provider");
 
     assert_eq!(
-        commit_candidate(&mut ledger, desktop, local_moved_journal(0, 1)),
+        commit_candidate(&mut ledger, native, local_moved_journal(0, 1)),
         Err(PointerJournalLedgerError::LocationScopeMismatch {
-            lease: desktop,
+            lease: native,
             sequence: PointerEdgeSequence::new(1),
-            submitted: PointerEdgeLocationLane::SurfaceLocal,
+            submitted: PointerEdgeLocationLane::HostLocal,
         })
     );
     assert_eq!(
         ledger.active,
         Some(ActivePointerProvider {
             last_observed_at: None,
-            lease: desktop,
+            lease: native,
             committed_through: PointerEdgeSequence::new(0),
         })
     );
-    commit_candidate(&mut ledger, desktop, moved_journal(0, 1))
-        .expect("desktop watermark was not advanced by rejection");
+    commit_candidate(&mut ledger, native, moved_journal(0, 1))
+        .expect("native watermark was not advanced by rejection");
     ledger
-        .retire_provider(desktop)
-        .expect("retire desktop provider");
+        .retire_provider(native)
+        .expect("retire native provider");
 
-    let local_scope = PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-        host(authority_domain),
-        SurfaceLocalPointerEndpoint::Logical(SurfaceId::new(5)),
-    ));
     let local = ledger
-        .create_provider(local_scope, PointerEdgeSequence::new(10))
+        .create_provider(
+            PointerProviderScope::HostLocal(presentation_host),
+            PointerEdgeSequence::new(10),
+        )
         .expect("local provider");
     assert_eq!(
         commit_candidate(&mut ledger, local, moved_journal(10, 11)),
@@ -953,12 +933,13 @@ fn location_scope_mismatch_is_atomic_in_both_directions() {
 fn capture_owner_is_fail_closed_against_the_provider_scope() {
     let authority_domain = domain(1);
     let mut ledger = PointerJournalLedger::new(authority_domain);
-    let desktop = ledger
+    let presentation_host = host(authority_domain);
+    let native = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(presentation_host),
             PointerEdgeSequence::new(0),
         )
-        .expect("desktop provider");
+        .expect("native joined provider");
     let desktop_endpoint_capture = PointerEdgeJournal::new(
         PointerEdgeSequence::new(0),
         PointerEdgeSequence::new(1),
@@ -972,9 +953,9 @@ fn capture_owner_is_fail_closed_against_the_provider_scope() {
     .expect("complete desktop journal");
 
     assert_eq!(
-        commit_candidate(&mut ledger, desktop, desktop_endpoint_capture),
+        commit_candidate(&mut ledger, native, desktop_endpoint_capture),
         Err(PointerJournalLedgerError::CaptureScopeMismatch {
-            lease: desktop,
+            lease: native,
             sequence: PointerEdgeSequence::new(1),
             submitted: PointerCaptureOwner::ProviderEndpoint,
         })
@@ -994,9 +975,9 @@ fn capture_owner_is_fail_closed_against_the_provider_scope() {
     )
     .expect("complete foreign capture journal");
     assert_eq!(
-        commit_candidate(&mut ledger, desktop, foreign_capture),
+        commit_candidate(&mut ledger, native, foreign_capture),
         Err(PointerJournalLedgerError::ForeignCaptureBinding {
-            lease: desktop,
+            lease: native,
             sequence: PointerEdgeSequence::new(1),
             binding: foreign_binding.window(),
             expected: authority_domain,
@@ -1016,19 +997,18 @@ fn capture_owner_is_fail_closed_against_the_provider_scope() {
         )],
     )
     .expect("complete exact native capture journal");
-    commit_candidate(&mut ledger, desktop, valid_desktop_capture)
-        .expect("desktop provider may report an exact local-domain native binding");
+    commit_candidate(&mut ledger, native, valid_desktop_capture)
+        .expect("a joined native provider may report an exact local-domain native binding");
     ledger
-        .retire_provider(desktop)
-        .expect("retire desktop provider");
+        .retire_provider(native)
+        .expect("retire native provider");
 
-    let local_scope = PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-        host(authority_domain),
-        SurfaceLocalPointerEndpoint::Native(local_binding),
-    ));
     let local = ledger
-        .create_provider(local_scope, PointerEdgeSequence::new(10))
-        .expect("native-backed surface-local provider");
+        .create_provider(
+            PointerProviderScope::HostLocal(presentation_host),
+            PointerEdgeSequence::new(10),
+        )
+        .expect("host-local provider");
     let forged_native_capture = PointerEdgeJournal::new(
         PointerEdgeSequence::new(10),
         PointerEdgeSequence::new(11),
@@ -1061,7 +1041,7 @@ fn capture_owner_is_fail_closed_against_the_provider_scope() {
     )
     .expect("complete endpoint capture journal");
     commit_candidate(&mut ledger, local, endpoint_capture)
-        .expect("surface-local provider reports its frozen endpoint symbolically");
+        .expect("host-local provider reports its frozen endpoint symbolically");
 }
 
 #[test]
@@ -1074,7 +1054,7 @@ fn native_capture_identity_preserves_window_incarnation_across_token_reuse() {
     let mut ledger = PointerJournalLedger::new(authority_domain);
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("desktop provider");
@@ -1120,7 +1100,7 @@ fn desktop_route_from_another_engine_domain_is_rejected_before_watermark_commit(
     let mut ledger = PointerJournalLedger::new(local_domain);
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(4),
         )
         .expect("desktop provider");
@@ -1169,7 +1149,7 @@ fn cancellation_and_pointer_reuse_in_one_batch_get_distinct_streams() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1182,9 +1162,7 @@ fn cancellation_and_pointer_reuse_in_one_batch_get_distinct_streams() {
             edge(1, PointerEdgeKind::Moved, location, capture),
             edge(
                 2,
-                PointerEdgeKind::StreamCancelled(
-                    PointerStreamCancelReason::ExplicitPlatformCancellation,
-                ),
+                PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                 location,
                 capture,
             ),
@@ -1214,7 +1192,7 @@ fn normal_terminal_release_retires_touch_stream_without_becoming_cancellation() 
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1298,7 +1276,7 @@ fn terminal_release_with_another_pressed_button_is_rejected_atomically() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1358,7 +1336,7 @@ fn authority_checkpoint_is_rejected_after_the_first_pointer_edge() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1447,7 +1425,7 @@ fn complete_authority_rejects_invalid_button_transitions_atomically() {
         let mut ledger = PointerJournalLedger::new(domain(1));
         let lease = ledger
             .create_provider(
-                PointerProviderScope::DesktopGlobal,
+                native_joined_scope(ledger.authority_domain),
                 PointerEdgeSequence::new(0),
             )
             .expect("provider");
@@ -1486,7 +1464,7 @@ fn buttonless_stream_end_rejects_known_pressed_buttons_atomically() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1527,7 +1505,7 @@ fn pointer_local_cancellation_preserves_complete_button_authority() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1545,9 +1523,7 @@ fn pointer_local_cancellation_preserves_complete_button_authority() {
             ),
             edge(
                 2,
-                PointerEdgeKind::StreamCancelled(
-                    PointerStreamCancelReason::ExplicitPlatformCancellation,
-                ),
+                PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                 location,
                 capture,
             ),
@@ -1575,7 +1551,7 @@ fn ten_thousand_terminal_touch_contacts_leave_no_active_streams() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1624,7 +1600,7 @@ fn interleaved_pointers_retain_independent_monotonic_streams() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1639,9 +1615,7 @@ fn interleaved_pointers_retain_independent_monotonic_streams() {
             edge_for_pointer(
                 3,
                 7,
-                PointerEdgeKind::StreamCancelled(
-                    PointerStreamCancelReason::ExplicitPlatformCancellation,
-                ),
+                PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                 location,
                 capture,
             ),
@@ -1671,7 +1645,7 @@ fn failed_commit_and_retry_do_not_consume_stream_incarnations() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1680,9 +1654,7 @@ fn failed_commit_and_retry_do_not_consume_stream_incarnations() {
         PointerEdgeSequence::new(1),
         vec![edge(
             1,
-            PointerEdgeKind::StreamCancelled(
-                PointerStreamCancelReason::ExplicitPlatformCancellation,
-            ),
+            PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
             desktop_location(Authority::Known(PointerWindow::None)),
             Authority::Known(PointerCaptureOwner::None),
         )],
@@ -1716,7 +1688,7 @@ fn candidate_clone_commits_stream_state_without_mutating_the_source_snapshot() {
     let mut source = PointerJournalLedger::new(domain(1));
     let lease = source
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(source.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1743,7 +1715,7 @@ fn replay_and_ahead_candidates_are_rejected_atomically() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1777,12 +1749,12 @@ fn foreign_unknown_and_retired_leases_are_typed_rejections() {
     let mut ledger = PointerJournalLedger::new(local_domain);
     let active = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(5),
         )
         .expect("provider");
-    let foreign = desktop_lease(domain(2), active.incarnation());
-    let unknown = desktop_lease(local_domain, 99);
+    let foreign = native_joined_lease(host(domain(2)), active.incarnation());
+    let unknown = native_joined_lease(active.scope().host(), 99);
 
     assert_eq!(
         commit_candidate(&mut ledger, foreign, moved_journal(5, 5)),
@@ -1874,7 +1846,7 @@ fn retention_accounts_for_the_live_provider_and_device_stream_index() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -1935,7 +1907,7 @@ fn retirement_rejections_preserve_the_active_lease_and_watermark() {
     let mut ledger = PointerJournalLedger::new(local_domain);
     let first = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(5),
         )
         .expect("first provider");
@@ -1945,8 +1917,8 @@ fn retirement_rejections_preserve_the_active_lease_and_watermark() {
         lease: first,
         committed_through: PointerEdgeSequence::new(7),
     };
-    let foreign = desktop_lease(domain(2), first.incarnation());
-    let unknown = desktop_lease(local_domain, 99);
+    let foreign = native_joined_lease(host(domain(2)), first.incarnation());
+    let unknown = native_joined_lease(first.scope().host(), 99);
 
     assert_eq!(
         ledger.retire_provider(foreign),
@@ -1970,7 +1942,7 @@ fn retirement_rejections_preserve_the_active_lease_and_watermark() {
         .expect("retire exact first lease");
     let successor = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(20),
         )
         .expect("successor provider");
@@ -2005,7 +1977,7 @@ fn successor_incarnation_cannot_collide_with_old_tickets_or_streams() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let first_lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("first provider");
@@ -2020,7 +1992,7 @@ fn successor_incarnation_cannot_collide_with_old_tickets_or_streams() {
 
     let next_lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("successor provider");
@@ -2046,7 +2018,7 @@ fn provider_incarnation_counter_never_wraps() {
 
     assert_eq!(
         ledger.create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         ),
         Err(PointerJournalLedgerError::ProviderIncarnationExhausted)
@@ -2063,7 +2035,7 @@ fn stream_incarnation_exhaustion_is_atomic() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(0),
         )
         .expect("provider");
@@ -2098,7 +2070,7 @@ fn empty_candidate_succeeds_without_fabricating_an_edge_ticket() {
     let mut ledger = PointerJournalLedger::new(domain(1));
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            native_joined_scope(ledger.authority_domain),
             PointerEdgeSequence::new(5),
         )
         .expect("provider");

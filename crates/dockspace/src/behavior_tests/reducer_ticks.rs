@@ -15,9 +15,8 @@ use dockspace::ids::{
 };
 use dockspace::input::intent::{Authority, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    HostLocalPointerProvider, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -512,19 +511,14 @@ fn explicit_unavailable_roster_frames_are_boundaries_without_input_progress() {
 fn create_resize_pointer_provider(
     engine: &mut DockEngine,
     host: &TestPresentationHost,
-) -> SurfaceLocalPointerProvider {
+) -> HostLocalPointerProvider {
     engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(RESIZE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
         .expect("resize pointer provider is admitted")
 }
 
 fn pointer_edge_journal(
+    frame: &CoreHostFrame,
     previous: u64,
     kind: PointerEdgeKind,
     position: LogicalPoint,
@@ -538,9 +532,12 @@ fn pointer_edge_journal(
             sequence,
             RESIZE_POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            support::host_local_pointer_location(
+                frame,
+                RESIZE_SURFACE,
+                RESIZE_POINTER,
+                Authority::Known(position),
+            ),
             Authority::Known(capture),
         )],
     )
@@ -549,12 +546,12 @@ fn pointer_edge_journal(
 
 fn stage_pointer_edge(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     journal: PointerEdgeJournal,
     delivery: Option<PointerReceiverDeliveryDisposition>,
 ) {
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("resize pointer edge follows the provider watermark");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -666,15 +663,17 @@ fn pointer_interaction_uses_tick_start_policy_before_configuration_phase() {
         .expect("tick-start policy exposes an active splitter receiver");
     let provider = create_resize_pointer_provider(&mut engine, &host);
     let mut begin_frame = host.begin(&engine);
+    let press_journal = pointer_edge_journal(
+        &begin_frame,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        PointerCaptureOwner::ProviderEndpoint,
+    );
     stage_pointer_edge(
         &mut begin_frame,
         &provider,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            press,
-            PointerCaptureOwner::ProviderEndpoint,
-        ),
+        press_journal,
         Some(PointerReceiverDeliveryDisposition::Dock(region)),
     );
     complete_host_frame(&engine, &mut begin_frame);
@@ -690,17 +689,14 @@ fn pointer_interaction_uses_tick_start_policy_before_configuration_phase() {
     let update_point = LogicalPoint::new(press.x() + available * 0.25 - before, press.y())
         .expect("update point is valid");
     let mut frame = host.begin(&engine);
-    stage_pointer_edge(
-        &mut frame,
-        &provider,
-        pointer_edge_journal(
-            1,
-            PointerEdgeKind::Moved,
-            update_point,
-            PointerCaptureOwner::ProviderEndpoint,
-        ),
-        None,
+    let move_journal = pointer_edge_journal(
+        &frame,
+        1,
+        PointerEdgeKind::Moved,
+        update_point,
+        PointerCaptureOwner::ProviderEndpoint,
     );
+    stage_pointer_edge(&mut frame, &provider, move_journal, None);
     append(
         &mut frame,
         SOURCE_A,
@@ -746,7 +742,7 @@ fn pointer_interaction_uses_tick_start_policy_before_configuration_phase() {
         PointerEdgeSequence::new(2)
     );
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut provider_receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut provider_receipt)
         .expect("retiring the first provider releases its already-cancelled resize authority");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -754,15 +750,17 @@ fn pointer_interaction_uses_tick_start_policy_before_configuration_phase() {
     assert_eq!(active_resize_region(&engine, splitter), None);
     let successor = create_resize_pointer_provider(&mut engine, &host);
     let mut rejected_frame = host.begin(&engine);
+    let press_journal = pointer_edge_journal(
+        &rejected_frame,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+        PointerCaptureOwner::None,
+    );
     stage_pointer_edge(
         &mut rejected_frame,
         &successor,
-        pointer_edge_journal(
-            0,
-            PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-            press,
-            PointerCaptureOwner::None,
-        ),
+        press_journal,
         Some(PointerReceiverDeliveryDisposition::EmptyLane),
     );
     complete_host_frame(&engine, &mut rejected_frame);
@@ -782,7 +780,7 @@ fn pointer_interaction_uses_tick_start_policy_before_configuration_phase() {
         PointerEdgeSequence::new(1)
     );
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut successor_receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut successor_receipt)
         .expect("idle successor provider retires at its committed watermark");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());

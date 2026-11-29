@@ -7,7 +7,7 @@ impl CoreHostFrame {
     ///
     /// The returned commit capability keeps the original engine exclusively
     /// borrowed. Dropping it rolls back the complete frame. Commit still
-    /// validates the affine surface-local producer attempt before publishing.
+    /// validates the affine host-local producer attempt before publishing.
     #[cfg(test)]
     pub fn prepare<'a>(
         self,
@@ -155,14 +155,14 @@ impl PreparedHostFrameCommit<'_> {
     /// # Errors
     ///
     /// Returns a typed producer error without changing the destination engine
-    /// if the affine surface-local frame attempt is no longer exact.
+    /// if the affine host-local frame attempt is no longer exact.
     pub fn commit(self) -> Result<EngineTransition, EngineError> {
         let Self {
             engine,
             candidate,
             transition,
             backend_ingress_commit_guard,
-            surface_pointer_commit,
+            host_pointer_commit,
         } = self;
         match backend_ingress_commit_guard {
             Some(guard) => guard
@@ -171,16 +171,13 @@ impl PreparedHostFrameCommit<'_> {
                         engine,
                         candidate,
                         transition,
-                        surface_pointer_commit,
+                        host_pointer_commit,
                     )
                 })
                 .map_err(|source| EngineError::BackendIngress { source })?,
-            None => publish_prepared_host_candidate(
-                engine,
-                candidate,
-                transition,
-                surface_pointer_commit,
-            ),
+            None => {
+                publish_prepared_host_candidate(engine, candidate, transition, host_pointer_commit)
+            }
         }
     }
 }
@@ -228,7 +225,7 @@ impl OwnedPreparedHostFrameCommit {
             candidate,
             transition,
             backend_ingress_commit_guard,
-            surface_pointer_commit,
+            host_pointer_commit,
         } = self;
         match backend_ingress_commit_guard {
             Some(guard) => guard
@@ -237,16 +234,13 @@ impl OwnedPreparedHostFrameCommit {
                         engine,
                         candidate,
                         transition,
-                        surface_pointer_commit,
+                        host_pointer_commit,
                     )
                 })
                 .map_err(|source| EngineError::BackendIngress { source })?,
-            None => publish_prepared_host_candidate(
-                engine,
-                candidate,
-                transition,
-                surface_pointer_commit,
-            ),
+            None => {
+                publish_prepared_host_candidate(engine, candidate, transition, host_pointer_commit)
+            }
         }
     }
 }
@@ -255,13 +249,13 @@ fn publish_prepared_host_candidate(
     engine: &mut DockEngine,
     mut candidate: DockEngine,
     transition: EngineTransition,
-    surface_pointer_commit: Option<SurfaceLocalPointerFrameCommit>,
+    host_pointer_commit: Option<HostLocalPointerFrameCommit>,
 ) -> Result<EngineTransition, EngineError> {
     candidate.mark_runtime_boundary_published();
-    if let Some(mut commit) = surface_pointer_commit {
+    if let Some(mut commit) = host_pointer_commit {
         let previous = commit
             .publish_with(|| std::mem::replace(engine, candidate))
-            .map_err(|source| EngineError::SurfaceLocalPointerCommit { source })?;
+            .map_err(|source| EngineError::HostLocalPointerCommit { source })?;
         drop(previous);
     } else {
         *engine = candidate;

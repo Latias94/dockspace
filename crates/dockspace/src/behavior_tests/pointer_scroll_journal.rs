@@ -6,11 +6,10 @@ use dockspace::graph::{Node, RootRecord, SurfacePresentation, Workspace};
 use dockspace::ids::{ItemId, RootId, SurfaceId};
 use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerId};
 use dockspace::input::journal::{
-    FiniteScrollVector, PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind,
-    PointerEdgeLocation, PointerEdgeSequence, ScrollCancelReason, ScrollDeliveryEndpoint,
-    ScrollDelta, ScrollDeviceId, ScrollEdge, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    ScrollSequenceToken, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    FiniteScrollVector, HostLocalPointerProvider, PointerCaptureOwner, PointerEdge,
+    PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
+    ScrollCancelReason, ScrollDeliveryEndpoint, ScrollDeviceId, ScrollEdge, ScrollEdgePhase,
+    ScrollModifiers, ScrollMomentum, ScrollSequenceId, ValidatedScrollDelta,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -83,7 +82,7 @@ fn measurement_profile() -> MeasurementProfile {
 struct ScrollFixture {
     engine: DockEngine,
     host: TestPresentationHost,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     region: PresentationHitRegionId,
     point: LogicalPoint,
     endpoint: ScrollDeliveryEndpoint,
@@ -133,14 +132,8 @@ impl ScrollFixture {
             (region.id(), point, endpoint)
         };
         let provider = engine
-            .create_surface_local_pointer_provider(
-                SurfaceLocalPointerScope::new(
-                    host.lease(),
-                    SurfaceLocalPointerEndpoint::Logical(SURFACE),
-                ),
-                PointerEdgeSequence::new(0),
-            )
-            .expect("surface-local scroll provider is admitted");
+            .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+            .expect("host-local scroll provider is admitted");
         Self {
             engine,
             host,
@@ -154,11 +147,11 @@ impl ScrollFixture {
 
     fn scroll_edge(
         &self,
-        sequence: u64,
+        frame: &CoreHostFrame,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         endpoint: ScrollDeliveryEndpoint,
         modifiers: ScrollModifiers,
     ) -> PointerEdge {
@@ -167,36 +160,39 @@ impl ScrollFixture {
             token,
             phase,
             delta,
-            Authority::Known(ScrollMomentum::Direct),
-            Authority::Known(modifiers),
+            ScrollMomentum::Direct,
+            modifiers,
             Authority::Known(endpoint),
         )
         .expect("scroll edge has a legal phase shape");
         PointerEdge::new(
-            PointerEdgeSequence::new(sequence),
+            PointerEdgeSequence::new(self.watermark + 1),
             POINTER,
             PointerEdgeKind::Scrolled(scroll),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(self.point),
-            },
+            support::host_local_pointer_location(
+                frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(self.point),
+            ),
             Authority::Known(PointerCaptureOwner::None),
         )
     }
 
     fn submit_known(
         &mut self,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
     ) -> dockspace::engine::transition::EngineTransition {
         self.submit_known_for_device(ScrollDeviceId::new(1), phase, token, delta)
     }
 
     fn try_submit_known(
         &mut self,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
     ) -> Result<dockspace::engine::transition::EngineTransition, CoreHostFrameError> {
         self.try_submit_with_receipt_and_modifiers_and_inspect(
             ScrollDeviceId::new(1),
@@ -213,9 +209,9 @@ impl ScrollFixture {
     fn submit_known_for_device(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
     ) -> dockspace::engine::transition::EngineTransition {
         self.submit_with_disposition(
             device,
@@ -229,9 +225,9 @@ impl ScrollFixture {
     fn submit_with_disposition(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         disposition: PointerReceiverDeliveryDisposition,
     ) -> dockspace::engine::transition::EngineTransition {
         self.submit_with_receipt(
@@ -246,9 +242,9 @@ impl ScrollFixture {
 
     fn submit_unknown_at_endpoint(
         &mut self,
-        phase: ScrollPhase,
-        token: ScrollSequenceToken,
-        delta: ScrollDelta,
+        phase: ScrollEdgePhase,
+        token: ScrollSequenceId,
+        delta: ValidatedScrollDelta,
         endpoint: ScrollDeliveryEndpoint,
     ) -> dockspace::engine::transition::EngineTransition {
         self.submit_with_receipt(
@@ -265,9 +261,9 @@ impl ScrollFixture {
     fn submit_with_receipt(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         endpoint: ScrollDeliveryEndpoint,
         disposition: Option<PointerReceiverDeliveryDisposition>,
     ) -> dockspace::engine::transition::EngineTransition {
@@ -286,9 +282,9 @@ impl ScrollFixture {
     fn submit_with_receipt_and_modifiers(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         endpoint: ScrollDeliveryEndpoint,
         disposition: Option<PointerReceiverDeliveryDisposition>,
         modifiers: ScrollModifiers,
@@ -309,9 +305,9 @@ impl ScrollFixture {
     fn submit_with_receipt_and_modifiers_and_inspect(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         endpoint: ScrollDeliveryEndpoint,
         disposition: Option<PointerReceiverDeliveryDisposition>,
         modifiers: ScrollModifiers,
@@ -334,25 +330,25 @@ impl ScrollFixture {
     fn try_submit_with_receipt_and_modifiers_and_inspect(
         &mut self,
         device: ScrollDeviceId,
-        phase: ScrollPhase,
-        token: Option<ScrollSequenceToken>,
-        delta: Option<ScrollDelta>,
+        phase: ScrollEdgePhase,
+        token: Option<ScrollSequenceId>,
+        delta: Option<ValidatedScrollDelta>,
         endpoint: ScrollDeliveryEndpoint,
         disposition: Option<PointerReceiverDeliveryDisposition>,
         modifiers: ScrollModifiers,
         inspect: impl FnOnce(&dockspace::input::receiver::PointerReceiverCandidate),
     ) -> Result<dockspace::engine::transition::EngineTransition, CoreHostFrameError> {
         let sequence = self.watermark + 1;
-        let edge = self.scroll_edge(sequence, device, phase, token, delta, endpoint, modifiers);
+        let mut frame = self.host.begin(&self.engine);
+        let edge = self.scroll_edge(&frame, device, phase, token, delta, endpoint, modifiers);
         let journal = PointerEdgeJournal::new(
             PointerEdgeSequence::new(self.watermark),
             PointerEdgeSequence::new(sequence),
             vec![edge],
         )
         .expect("single-edge scroll journal is contiguous");
-        let mut frame = self.host.begin(&self.engine);
         frame
-            .submit_surface_pointer_journal(&self.provider, journal)
+            .submit_host_pointer_journal(&self.provider, journal)
             .expect("scroll journal stages");
         let candidate = frame
             .pointer_receiver_candidates()
@@ -393,13 +389,17 @@ impl ScrollFixture {
 
     fn end_pointer_stream(&mut self) -> dockspace::engine::transition::EngineTransition {
         let sequence = self.watermark + 1;
+        let mut frame = self.host.begin(&self.engine);
         let edge = PointerEdge::new(
             PointerEdgeSequence::new(sequence),
             POINTER,
             PointerEdgeKind::StreamEnded,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(self.point),
-            },
+            support::host_local_pointer_location(
+                &frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(self.point),
+            ),
             Authority::Known(PointerCaptureOwner::None),
         );
         let journal = PointerEdgeJournal::new(
@@ -408,9 +408,8 @@ impl ScrollFixture {
             vec![edge],
         )
         .expect("terminal pointer journal is contiguous");
-        let mut frame = self.host.begin(&self.engine);
         frame
-            .submit_surface_pointer_journal(&self.provider, journal)
+            .submit_host_pointer_journal(&self.provider, journal)
             .expect("terminal pointer journal stages");
         let candidate = frame
             .pointer_receiver_candidates()
@@ -434,7 +433,7 @@ impl ScrollFixture {
     fn stage_empty_pointer(&self, frame: &mut CoreHostFrame) {
         let watermark = PointerEdgeSequence::new(self.watermark);
         frame
-            .submit_surface_pointer_journal(
+            .submit_host_pointer_journal(
                 &self.provider,
                 PointerEdgeJournal::new(watermark, watermark, Vec::new())
                     .expect("empty pointer journal preserves its watermark"),
@@ -482,8 +481,8 @@ impl ScrollFixture {
     }
 }
 
-fn line_delta(x: f64, y: f64) -> ScrollDelta {
-    ScrollDelta::Lines(FiniteScrollVector::new(x, y).expect("scroll delta is finite"))
+fn line_delta(x: f64, y: f64) -> ValidatedScrollDelta {
+    ValidatedScrollDelta::Lines(FiniteScrollVector::new(x, y).expect("scroll delta is finite"))
 }
 
 fn scroll_terminal_reasons(
@@ -502,17 +501,21 @@ fn scroll_terminal_reasons(
 #[test]
 fn smooth_continuation_freezes_its_receiver_without_a_pointer_position() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
 
     let sequence = fixture.watermark + 1;
     let scroll = ScrollEdge::new(
         ScrollDeviceId::new(1),
         Some(token),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(line_delta(-1.0, 0.0)),
-        Authority::Known(ScrollMomentum::Direct),
-        Authority::Known(ScrollModifiers::default()),
+        ScrollMomentum::Direct,
+        ScrollModifiers::default(),
         Authority::Known(fixture.endpoint),
     )
     .expect("smooth continuation is valid");
@@ -520,8 +523,9 @@ fn smooth_continuation_freezes_its_receiver_without_a_pointer_position() {
         PointerEdgeSequence::new(sequence),
         POINTER,
         PointerEdgeKind::Scrolled(scroll),
-        PointerEdgeLocation::SurfaceLocal {
-            position: Authority::Unknown(AuthorityUnavailableReason::CoordinateUnavailable),
+        PointerEdgeLocation::HostLocal {
+            manipulation: Authority::Unknown(AuthorityUnavailableReason::CoordinateUnavailable),
+            hover: Authority::Unknown(AuthorityUnavailableReason::CoordinateUnavailable),
         },
         Authority::Known(PointerCaptureOwner::None),
     );
@@ -533,7 +537,7 @@ fn smooth_continuation_freezes_its_receiver_without_a_pointer_position() {
     .expect("continuation journal is contiguous");
     let mut frame = fixture.host.begin(&fixture.engine);
     frame
-        .submit_surface_pointer_journal(&fixture.provider, journal)
+        .submit_host_pointer_journal(&fixture.provider, journal)
         .expect("continuation stages");
 
     let candidate = &frame
@@ -570,8 +574,12 @@ fn smooth_continuation_freezes_its_receiver_without_a_pointer_position() {
 #[test]
 fn exact_ready_output_without_the_locked_receiver_terminates_smooth_scroll() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    let began = fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    let began = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
     assert!(matches!(
         began.reduced_pointer_edges()[0].interaction_outcomes(),
         [
@@ -618,8 +626,12 @@ fn exact_ready_output_without_the_locked_receiver_terminates_smooth_scroll() {
 #[test]
 fn semantically_identical_emission_refresh_preserves_smooth_scroll_owner() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
 
     let emitted = fixture.emit_current_surface();
     assert!(scroll_terminal_reasons(&emitted).is_empty());
@@ -627,7 +639,7 @@ fn semantically_identical_emission_refresh_preserves_smooth_scroll_owner() {
     assert!(scroll_terminal_reasons(&observed).is_empty());
 
     let update = fixture.submit_known(
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(-1.0, 0.0)),
     );
@@ -646,7 +658,7 @@ fn semantically_identical_emission_refresh_preserves_smooth_scroll_owner() {
     let observed = fixture.observe_emission();
     assert!(scroll_terminal_reasons(&observed).is_empty());
 
-    let ended = fixture.submit_known(ScrollPhase::End, Some(token), None);
+    let ended = fixture.submit_known(ScrollEdgePhase::End, Some(token), None);
     assert!(matches!(
         ended.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -661,16 +673,16 @@ fn semantically_identical_emission_refresh_preserves_smooth_scroll_owner() {
 #[test]
 fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    let began = fixture.submit_known(ScrollPhase::Begin, Some(token), None);
+    let token = ScrollSequenceId::new(41);
+    let began = fixture.submit_known(ScrollEdgePhase::Begin, Some(token), None);
     let first_session = match began.reduced_pointer_edges()[0].interaction_outcomes() {
         [InteractionOutcome::Scroll(ScrollReductionOutcome::Began { session, .. })] => *session,
         outcomes => panic!("smooth scroll must freeze its begin receiver, got {outcomes:?}"),
     };
     let second = fixture.submit_known_for_device(
         ScrollDeviceId::new(2),
-        ScrollPhase::Begin,
-        Some(ScrollSequenceToken::new(42)),
+        ScrollEdgePhase::Begin,
+        Some(ScrollSequenceId::new(42)),
         None,
     );
     let second_session = match second.reduced_pointer_edges()[0].interaction_outcomes() {
@@ -680,7 +692,7 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
 
     let first_continuation = fixture.submit_known_for_device(
         ScrollDeviceId::new(1),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(0.0, 0.0)),
     );
@@ -705,8 +717,11 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
         )));
     }
 
-    let successor =
-        fixture.submit_known(ScrollPhase::Begin, Some(ScrollSequenceToken::new(43)), None);
+    let successor = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(ScrollSequenceId::new(43)),
+        None,
+    );
     assert!(matches!(
         successor.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -716,8 +731,8 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
 
     let version_before_delayed_tail = fixture.engine.version();
     let retention_before_delayed_tail = fixture.engine.runtime_retention_manifest();
-    for phase in [ScrollPhase::Update, ScrollPhase::End] {
-        let delta = matches!(phase, ScrollPhase::Update).then(|| line_delta(1.0, 0.0));
+    for phase in [ScrollEdgePhase::Update, ScrollEdgePhase::End] {
+        let delta = matches!(phase, ScrollEdgePhase::Update).then(|| line_delta(1.0, 0.0));
         assert!(matches!(
             fixture.try_submit_known(phase, Some(token), delta),
             Err(CoreHostFrameError::InputPrefixReductionFailed { .. })
@@ -730,8 +745,8 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
     }
 
     let successor_update = fixture.submit_known(
-        ScrollPhase::Update,
-        Some(ScrollSequenceToken::new(43)),
+        ScrollEdgePhase::Update,
+        Some(ScrollSequenceId::new(43)),
         Some(line_delta(0.0, 0.0)),
     );
     assert!(matches!(
@@ -741,7 +756,7 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
         ))]
     ));
     let successor_end =
-        fixture.submit_known(ScrollPhase::End, Some(ScrollSequenceToken::new(43)), None);
+        fixture.submit_known(ScrollEdgePhase::End, Some(ScrollSequenceId::new(43)), None);
     assert!(matches!(
         successor_end.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -766,7 +781,7 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
         PointerEdgeSequence::new(watermark)
     );
     let retired = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("provider retirement remains valid after the stream terminal");
     assert!(!retired.interaction_changed());
     assert!(receipt.is_consumed());
@@ -783,14 +798,14 @@ fn pointer_stream_end_rejects_delayed_scroll_tail_without_harming_successor() {
 #[test]
 fn smooth_scroll_end_without_delta_terminates_its_frozen_owner() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    let began = fixture.submit_known(ScrollPhase::Begin, Some(token), None);
+    let token = ScrollSequenceId::new(41);
+    let began = fixture.submit_known(ScrollEdgePhase::Begin, Some(token), None);
     let session = match began.reduced_pointer_edges()[0].interaction_outcomes() {
         [InteractionOutcome::Scroll(ScrollReductionOutcome::Began { session, .. })] => *session,
         outcomes => panic!("smooth scroll must freeze its begin receiver, got {outcomes:?}"),
     };
 
-    let ended = fixture.submit_known(ScrollPhase::End, Some(token), None);
+    let ended = fixture.submit_known(ScrollEdgePhase::End, Some(token), None);
     assert!(matches!(
         ended.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -806,8 +821,12 @@ fn smooth_scroll_end_without_delta_terminates_its_frozen_owner() {
 #[test]
 fn zero_deltas_keep_the_smooth_scroll_receiver_locked() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    let began = fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(0.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    let began = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(0.0, 0.0)),
+    );
     let session = match began.reduced_pointer_edges()[0].interaction_outcomes() {
         [
             InteractionOutcome::Scroll(ScrollReductionOutcome::Began { session, .. }),
@@ -816,7 +835,11 @@ fn zero_deltas_keep_the_smooth_scroll_receiver_locked() {
         outcomes => panic!("zero-delta begin must freeze its receiver, got {outcomes:?}"),
     };
 
-    let update = fixture.submit_known(ScrollPhase::Update, Some(token), Some(line_delta(0.0, 0.0)));
+    let update = fixture.submit_known(
+        ScrollEdgePhase::Update,
+        Some(token),
+        Some(line_delta(0.0, 0.0)),
+    );
     assert!(matches!(
         update.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(ScrollReductionOutcome::Applied(application))]
@@ -826,7 +849,7 @@ fn zero_deltas_keep_the_smooth_scroll_receiver_locked() {
     ));
 
     let directional = fixture.submit_known(
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(-1.0, 0.0)),
     );
@@ -840,12 +863,16 @@ fn zero_deltas_keep_the_smooth_scroll_receiver_locked() {
 #[test]
 fn semantic_termination_waits_for_the_provider_terminal_without_reopening() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
 
     let terminated = fixture.submit_with_disposition(
         ScrollDeviceId::new(1),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(1.0, 0.0)),
         PointerReceiverDeliveryDisposition::EmptyLane,
@@ -862,7 +889,7 @@ fn semantic_termination_waits_for_the_provider_terminal_without_reopening() {
 
     let late_update = fixture.submit_with_receipt_and_modifiers_and_inspect(
         ScrollDeviceId::new(1),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(1.0, 0.0)),
         fixture.endpoint,
@@ -883,7 +910,7 @@ fn semantic_termination_waits_for_the_provider_terminal_without_reopening() {
         "an already terminated semantic session must not resume"
     );
 
-    let provider_terminal = fixture.submit_known(ScrollPhase::End, Some(token), None);
+    let provider_terminal = fixture.submit_known(ScrollEdgePhase::End, Some(token), None);
     assert!(
         provider_terminal.reduced_pointer_edges()[0]
             .interaction_outcomes()
@@ -891,8 +918,11 @@ fn semantic_termination_waits_for_the_provider_terminal_without_reopening() {
         "the provider terminal consumes the tombstone without a second semantic terminal"
     );
 
-    let successor =
-        fixture.submit_known(ScrollPhase::Begin, Some(ScrollSequenceToken::new(42)), None);
+    let successor = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(ScrollSequenceId::new(42)),
+        None,
+    );
     assert!(matches!(
         successor.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -904,8 +934,12 @@ fn semantic_termination_waits_for_the_provider_terminal_without_reopening() {
 #[test]
 fn binding_retirement_waits_for_the_physical_scroll_terminal() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    let began = fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    let began = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
     let session = match began.reduced_pointer_edges()[0].interaction_outcomes() {
         [
             InteractionOutcome::Scroll(ScrollReductionOutcome::Began { session, .. }),
@@ -915,7 +949,7 @@ fn binding_retirement_waits_for_the_physical_scroll_terminal() {
     };
 
     let retired = fixture.submit_known(
-        ScrollPhase::Cancel(ScrollCancelReason::BindingRetired),
+        ScrollEdgePhase::Cancel(ScrollCancelReason::BindingRetired),
         Some(token),
         None,
     );
@@ -932,8 +966,11 @@ fn binding_retirement_waits_for_the_physical_scroll_terminal() {
         )] if *actual == session
     ));
 
-    let late_update =
-        fixture.submit_known(ScrollPhase::Update, Some(token), Some(line_delta(1.0, 0.0)));
+    let late_update = fixture.submit_known(
+        ScrollEdgePhase::Update,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
     assert!(
         late_update.reduced_pointer_edges()[0]
             .interaction_outcomes()
@@ -941,7 +978,7 @@ fn binding_retirement_waits_for_the_physical_scroll_terminal() {
         "a late provider tail cannot reopen the retired binding owner"
     );
 
-    let provider_terminal = fixture.submit_known(ScrollPhase::End, Some(token), None);
+    let provider_terminal = fixture.submit_known(ScrollEdgePhase::End, Some(token), None);
     assert!(
         provider_terminal.reduced_pointer_edges()[0]
             .interaction_outcomes()
@@ -949,8 +986,11 @@ fn binding_retirement_waits_for_the_physical_scroll_terminal() {
         "the physical terminal only consumes the retired-tail tombstone"
     );
 
-    let successor =
-        fixture.submit_known(ScrollPhase::Begin, Some(ScrollSequenceToken::new(42)), None);
+    let successor = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(ScrollSequenceId::new(42)),
+        None,
+    );
     assert!(matches!(
         successor.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -962,17 +1002,21 @@ fn binding_retirement_waits_for_the_physical_scroll_terminal() {
 #[test]
 fn provider_reset_consumes_a_retired_binding_tail() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
 
     fixture.submit_known(
-        ScrollPhase::Cancel(ScrollCancelReason::BindingRetired),
+        ScrollEdgePhase::Cancel(ScrollCancelReason::BindingRetired),
         Some(token),
         None,
     );
 
     let reset = fixture.submit_known(
-        ScrollPhase::Cancel(ScrollCancelReason::ProviderReset),
+        ScrollEdgePhase::Cancel(ScrollCancelReason::ProviderReset),
         Some(token),
         None,
     );
@@ -983,8 +1027,11 @@ fn provider_reset_consumes_a_retired_binding_tail() {
         "provider reset consumes the retired tail without a second semantic terminal"
     );
 
-    let successor =
-        fixture.submit_known(ScrollPhase::Begin, Some(ScrollSequenceToken::new(42)), None);
+    let successor = fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(ScrollSequenceId::new(42)),
+        None,
+    );
     assert!(matches!(
         successor.reduced_pointer_edges()[0].interaction_outcomes(),
         [InteractionOutcome::Scroll(
@@ -996,12 +1043,16 @@ fn provider_reset_consumes_a_retired_binding_tail() {
 #[test]
 fn framework_reserved_update_releases_the_owned_derivative_until_provider_terminal() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(1.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(1.0, 0.0)),
+    );
 
     let modified = fixture.submit_with_receipt_and_modifiers_and_inspect(
         ScrollDeviceId::new(1),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(1.0, 0.0)),
         fixture.endpoint,
@@ -1027,7 +1078,7 @@ fn framework_reserved_update_releases_the_owned_derivative_until_provider_termin
 
     let late_update = fixture.submit_with_receipt_and_modifiers_and_inspect(
         ScrollDeviceId::new(1),
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(1.0, 0.0)),
         fixture.endpoint,
@@ -1049,7 +1100,7 @@ fn framework_reserved_update_releases_the_owned_derivative_until_provider_termin
 
     let terminal = fixture.submit_with_receipt(
         ScrollDeviceId::new(1),
-        ScrollPhase::End,
+        ScrollEdgePhase::End,
         Some(token),
         None,
         fixture.endpoint,
@@ -1065,8 +1116,12 @@ fn framework_reserved_update_releases_the_owned_derivative_until_provider_termin
 #[test]
 fn zero_delta_endpoint_change_terminates_and_cannot_be_hidden_by_a_return_to_origin() {
     let mut fixture = ScrollFixture::new();
-    let token = ScrollSequenceToken::new(41);
-    fixture.submit_known(ScrollPhase::Begin, Some(token), Some(line_delta(0.0, 0.0)));
+    let token = ScrollSequenceId::new(41);
+    fixture.submit_known(
+        ScrollEdgePhase::Begin,
+        Some(token),
+        Some(line_delta(0.0, 0.0)),
+    );
     let changed_endpoint = ScrollDeliveryEndpoint::new(
         fixture.host.lease(),
         SURFACE,
@@ -1080,7 +1135,7 @@ fn zero_delta_endpoint_change_terminates_and_cannot_be_hidden_by_a_return_to_ori
     .expect("the changed endpoint stays in the same authority domain");
 
     let changed = fixture.submit_unknown_at_endpoint(
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         token,
         line_delta(0.0, 0.0),
         changed_endpoint,
@@ -1096,7 +1151,7 @@ fn zero_delta_endpoint_change_terminates_and_cannot_be_hidden_by_a_return_to_ori
     ));
 
     let returned = fixture.submit_known(
-        ScrollPhase::Update,
+        ScrollEdgePhase::Update,
         Some(token),
         Some(line_delta(-1.0, 0.0)),
     );
@@ -1106,7 +1161,7 @@ fn zero_delta_endpoint_change_terminates_and_cannot_be_hidden_by_a_return_to_ori
             .is_empty(),
         "returning to the original endpoint cannot resurrect a terminated session"
     );
-    let terminal = fixture.submit_known(ScrollPhase::End, Some(token), None);
+    let terminal = fixture.submit_known(ScrollEdgePhase::End, Some(token), None);
     assert!(
         terminal.reduced_pointer_edges()[0]
             .interaction_outcomes()

@@ -3,9 +3,9 @@
 use dockspace::{
     geometry::LogicalPoint,
     runtime::{
-        DockspaceHostFrame, HostPointerHit, HostPointerInput, HostPointerRoute, PointerDeviceKind,
-        PointerEventMetadata, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-        SurfacePointerReceiverFacts,
+        DockspaceHostFrame, HostPointerCapture, HostPointerEvent, HostPointerHit, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
+        PointerId,
     },
 };
 use open_gpui::{ElementGeometry, HitboxId, Modifiers, Pixels, Point, Window};
@@ -15,12 +15,12 @@ use crate::HostState;
 /// Owned event-time facts; delayed input never re-hits a newer layout.
 #[derive(Clone, Copy)]
 pub(super) struct QueuedPointer {
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     manipulation: HostPointerRoute,
     hover: HostPointerRoute,
     hit: Option<HostPointerHit>,
     clear: bool,
-    capture: SurfacePointerCapture,
+    capture: HostPointerCapture,
     metadata: PointerEventMetadata,
 }
 
@@ -29,20 +29,20 @@ impl QueuedPointer {
         let surface = self.hit.map(HostPointerHit::surface);
         let facts = if self.clear {
             self.hit.as_ref().map_or_else(
-                SurfacePointerReceiverFacts::unknown,
+                HostPointerReceiverFacts::unknown,
                 HostPointerHit::unobstructed_receiver_facts,
             )
         } else {
             surface
                 .as_ref()
-                .map_or_else(SurfacePointerReceiverFacts::unknown, |surface| {
-                    SurfacePointerReceiverFacts::unknown()
+                .map_or_else(HostPointerReceiverFacts::unknown, |surface| {
+                    HostPointerReceiverFacts::unknown()
                         .with_blocked_delivery(surface)
                         .with_blocked_hover(surface)
                 })
         };
         frame.submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             self.event,
             self.manipulation,
             self.hover,
@@ -57,7 +57,7 @@ impl QueuedPointer {
 pub(super) fn queue(
     host: &mut HostState,
     serial: u64,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     position: Point<Pixels>,
     geometry: ElementGeometry,
     hitboxes: &[HitboxId],
@@ -71,7 +71,7 @@ pub(super) fn queue(
     let clear = hitboxes
         .iter()
         .any(|hitbox| hitbox.window_point_target_rank(position, window) == Some(0));
-    let cancellation = matches!(event, SurfacePointerEvent::StreamCancelled(_));
+    let cancellation = matches!(event, HostPointerEvent::StreamCancelled(_));
     if !captured && !clear && !cancellation {
         return false;
     }
@@ -91,7 +91,7 @@ pub(super) fn queue(
     let manipulation = captured
         .then(|| {
             host.session
-                .host_pointer_manipulation_surface(SurfacePointerId::new(1))
+                .host_pointer_manipulation_surface(PointerId::new(1))
         })
         .flatten()
         .filter(|source| source.surface() == host.surface)
@@ -108,9 +108,9 @@ pub(super) fn queue(
         hit,
         clear,
         capture: if captured {
-            SurfacePointerCapture::ProviderEndpoint
+            HostPointerCapture::ProviderEndpoint
         } else {
-            SurfacePointerCapture::None
+            HostPointerCapture::None
         },
         metadata: PointerEventMetadata::new(PointerDeviceKind::Mouse, host.observed_at())
             .with_docking_enabled(host.config.input.docking_enabled(modifiers)),

@@ -10,18 +10,18 @@ fn measured_source_keeps_motion_without_authorizing_blocked_or_unknown_targets()
         let moved = offset(start, 64.0, 32.0);
         let route = HostPointerRoute::new(surface, moved);
         let facts = if blocked {
-            SurfacePointerReceiverFacts::unknown().with_blocked_hover(&surface)
+            HostPointerReceiverFacts::unknown().with_blocked_hover(&surface)
         } else {
-            SurfacePointerReceiverFacts::unknown()
+            HostPointerReceiverFacts::unknown()
         };
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::Moved,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             )])
             .unwrap();
@@ -46,18 +46,18 @@ fn measured_source_keeps_motion_without_authorizing_blocked_or_unknown_targets()
         let surface = session.presented_surface(SURFACE).unwrap();
         let route = HostPointerRoute::new(surface, moved);
         let facts = if blocked {
-            SurfacePointerReceiverFacts::unknown().with_blocked_hover(&surface)
+            HostPointerReceiverFacts::unknown().with_blocked_hover(&surface)
         } else {
-            SurfacePointerReceiverFacts::unknown()
+            HostPointerReceiverFacts::unknown()
         };
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
-                Event::ButtonReleased(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                Event::ButtonReleased(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             )])
             .unwrap();
@@ -110,12 +110,12 @@ fn measuring_another_surface_still_refreshes_the_active_contained_source() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::Moved,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         )])
         .unwrap();
     assert_eq!(
@@ -171,12 +171,12 @@ fn same_frame_measurement_after_contained_move_or_resize_compiles_once_and_retai
                         offset(start, f64::from(index), f64::from(index) * 0.5),
                     );
                     HostPointerInput::new(
-                        SurfacePointerId::new(1),
+                        PointerId::new(1),
                         Event::Moved,
                         route,
                         route,
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                     )
                 }))
                 .unwrap();

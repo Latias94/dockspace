@@ -1,6 +1,6 @@
 //! Renderer-neutral touch arbitration events and context-menu requests.
 
-use super::{SurfacePointerId, WorkspaceVersion};
+use super::{PointerId, WorkspaceVersion};
 use crate::engine::event::ReductionCause;
 use crate::geometry::LogicalPoint;
 use crate::ids::{ItemId, RootId, SurfaceId, TabKey};
@@ -11,21 +11,21 @@ pub enum DockspaceTouchEvent {
     /// One touch pointer was armed for core-owned interaction.
     Armed {
         /// Provider-local pointer identity.
-        pointer: SurfacePointerId,
+        pointer: PointerId,
         /// Logical surface which owns the interaction.
         surface: SurfaceId,
     },
     /// One touch release activated its receiver or completed without a change.
     Activated {
         /// Provider-local pointer identity.
-        pointer: SurfacePointerId,
+        pointer: PointerId,
         /// Logical surface which owns the interaction.
         surface: SurfaceId,
     },
     /// One touch pointer yielded its interaction to application content.
     YieldedToContent {
         /// Provider-local pointer identity.
-        pointer: SurfacePointerId,
+        pointer: PointerId,
         /// Logical surface whose content receives the interaction.
         surface: SurfaceId,
     },
@@ -38,7 +38,7 @@ pub enum DockspaceTouchEvent {
 pub struct DockspaceContextMenuRequest {
     cause: ReductionCause,
     version: WorkspaceVersion,
-    pointer: SurfacePointerId,
+    pointer: PointerId,
     surface: SurfaceId,
     root: RootId,
     tab: Option<TabKey>,
@@ -49,7 +49,7 @@ impl DockspaceContextMenuRequest {
     pub(super) const fn new(
         cause: ReductionCause,
         version: WorkspaceVersion,
-        pointer: SurfacePointerId,
+        pointer: PointerId,
         surface: SurfaceId,
         root: RootId,
         tab: Option<TabKey>,
@@ -74,7 +74,7 @@ impl DockspaceContextMenuRequest {
 
     /// Returns the provider-local pointer which requested the menu.
     #[must_use]
-    pub const fn pointer(self) -> SurfacePointerId {
+    pub const fn pointer(self) -> PointerId {
         self.pointer
     }
 

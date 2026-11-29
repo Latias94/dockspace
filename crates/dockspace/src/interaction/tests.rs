@@ -113,7 +113,10 @@ fn click_start_fixture() -> (ClickStart, Arc<FrozenClickAction>) {
         })
         .expect("compiled control must publish one click region")
         .id();
-    let lease = PointerInputLease::new(authority, 1, PointerProviderScope::DesktopGlobal);
+    let host = PresentationLedger::new(authority)
+        .create_host()
+        .expect("test click presentation host must mint");
+    let lease = PointerInputLease::new(authority, 1, PointerProviderScope::NativeJoined(host));
     let owner = GestureOwner::new(
         PointerStreamId::new(lease, PointerId::new(14), 1),
         GestureLane::Desktop,
@@ -138,7 +141,13 @@ fn click_start_fixture() -> (ClickStart, Arc<FrozenClickAction>) {
             coordinates: SurfaceCoordinateCapture::Headless {
                 authority_generation: CoordinateGeneration::new(1),
             },
-            presentation: frozen_presentation(surface, epoch),
+            presentation: FrozenPresentationAuthority::new(
+                PresentedSurfaceAuthority::mint_observed_for_test(
+                    output,
+                    CoordinateGeneration::new(1),
+                ),
+                PopupRoutingRevision::default(),
+            ),
             action: Arc::clone(&action),
         },
         action,
@@ -334,12 +343,8 @@ fn active_click_clones_share_the_frozen_action() {
 #[test]
 fn a_gesture_freezes_its_lane_but_the_next_gesture_can_reuse_the_stream() {
     let (mut start, _) = click_start_fixture();
-    let domain = start.owner.lease().authority_domain();
-    let host = PresentationLedger::new(domain)
-        .create_host()
-        .expect("test presentation host must be available");
-    let lease = PointerInputLease::new(domain, 1, PointerProviderScope::NativeJoined(host));
-    let stream = PointerStreamId::new(lease, start.owner.pointer(), 1);
+    let stream = start.owner.stream();
+    let domain = stream.lease().authority_domain();
     let binding = ViewportBinding::new(
         domain,
         start.epoch,
@@ -694,11 +699,7 @@ fn desktop_handoff_rejects_wrong_session_owner_or_lane_without_mutation() {
         );
         assert_eq!(candidate, state);
     }
-    for lane in [
-        GestureLane::Desktop,
-        GestureLane::HostLocal,
-        GestureLane::SurfaceLocal,
-    ] {
+    for lane in [GestureLane::Desktop, GestureLane::HostLocal] {
         let mut candidate = state.clone();
         let nonlocal_owner = GestureOwner::new(owner.stream(), lane);
         let drag = candidate

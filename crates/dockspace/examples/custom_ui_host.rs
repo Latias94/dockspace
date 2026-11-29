@@ -23,8 +23,8 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    PanePaintRecord, SplitterPaintRecord, SurfacePaintDisposition, SurfacePaintProgramRoot,
-    SurfacePointerButton, SurfacePointerEvent, SurfacePresentationResult, TabPaintRecord,
+    HostPointerEvent, PanePaintRecord, PointerButton, SplitterPaintRecord, SurfacePaintDisposition,
+    SurfacePaintProgramRoot, SurfacePresentationResult, TabPaintRecord,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -182,13 +182,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LogicalPointerEvent::mouse(
             SURFACE,
             Some(terminal_tab_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Blocked,
         ),
         LogicalPointerEvent::mouse(
             SURFACE,
             Some(terminal_tab_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Blocked,
         ),
     ])?;
@@ -199,13 +199,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LogicalPointerEvent::mouse(
             SURFACE,
             Some(terminal_tab_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::mouse(
             SURFACE,
             Some(terminal_tab_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
     ])?;

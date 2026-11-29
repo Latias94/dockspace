@@ -8,12 +8,11 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceReceiverRole, DockspaceSession, HostInputOutcome, HostWindowToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton, NativePointerEvent,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeScrollDelta, NativeScrollDeviceId, NativeScrollEvent,
-    NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeWindowFacts,
+    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton,
+    PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
+    ScrollPhase, SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
     SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use egui::{Id, RawInput, Rect, Sense, Ui, Vec2};
@@ -517,8 +516,8 @@ fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
     let physical = PhysicalPoint::new(point.x() * 2.0, point.y() * 2.0).unwrap();
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(physical),
                 NativePointerHover::Dock(binding.window()),
@@ -1291,12 +1290,12 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
         let mut drag_resolved = false;
         let mut window_blocked = false;
         for event in [
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
         ] {
             session
                 .record_native_pointer(NativePointerInput::new(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(
@@ -2087,12 +2086,12 @@ fn assert_native_hover_receiver_contract(
         let mut resolved_lanes = [false; 2];
         let mut window_blocked = false;
         for event in [
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
         ] {
             session
                 .record_native_pointer(NativePointerInput::new(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(
@@ -2145,8 +2144,8 @@ fn assert_native_hover_receiver_contract(
     let tab_point = tab_point.expect("the ready surface paints one tab receiver");
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(
                     PhysicalPoint::new(tab_point.x(), tab_point.y())
@@ -2174,7 +2173,7 @@ fn assert_native_hover_receiver_contract(
 
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
+            PointerId::new(1),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(
@@ -2503,14 +2502,14 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
     );
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                NativeScrollDeviceId::new(1),
-                NativeScrollPhase::Discrete {
-                    delta: NativeScrollDelta::Lines { x: 0.0, y: -1.0 },
+            PointerId::new(1),
+            NativePointerEvent::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
                 },
-                NativeScrollMomentum::Unknown,
-                NativeScrollModifiers::Exact {
+                ScrollMomentum::Unknown,
+                ScrollModifiers::Exact {
                     shift: false,
                     control: false,
                     alt: false,

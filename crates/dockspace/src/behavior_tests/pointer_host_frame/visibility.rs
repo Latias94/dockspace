@@ -7,7 +7,7 @@ const VISIBILITY_SOURCE: StableInputSourceId = StableInputSourceId::new(0xB17);
 fn set_visibility_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     watermark: u64,
     item: ItemId,
     visible: bool,
@@ -15,7 +15,7 @@ fn set_visibility_after(
     let expected = engine.version();
     let mut frame = host.begin(engine);
     frame
-        .submit_surface_pointer_journal(provider, empty_journal(watermark))
+        .submit_host_pointer_journal(provider, empty_journal(watermark))
         .expect("visibility changes preserve the gesture's committed pointer prefix");
     frame
         .submit_pointer_receiver_receipts(
@@ -63,7 +63,7 @@ fn assert_workspace_cancelled_once(transition: &EngineTransition, previous: Inte
 fn submit_unprobed_edges_after(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     mut previous: u64,
     point: LogicalPoint,
     kinds: impl IntoIterator<Item = PointerEdgeKind>,
@@ -71,14 +71,12 @@ fn submit_unprobed_edges_after(
     let mut frame = host.begin(engine);
     for kind in kinds {
         frame
-            .submit_surface_pointer_journal(
+            .submit_host_pointer_journal(
                 provider,
                 pointer_edge_journal(
                     previous,
                     kind,
-                    PointerEdgeLocation::SurfaceLocal {
-                        position: Authority::Known(point),
-                    },
+                    local_pointer_location(&frame, Authority::Known(point)),
                     Authority::Known(PointerCaptureOwner::None),
                 ),
             )

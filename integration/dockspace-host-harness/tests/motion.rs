@@ -13,11 +13,10 @@ use dockspace::motion::{MotionFrame, MotionMode, MotionPreference, MotionSetting
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerInput, HostPointerRoute, PaintedSurfaceOutput, PointerDeviceKind,
-    PointerEventMetadata, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata,
+    PointerId, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -320,7 +319,7 @@ const INSPECTOR: ItemId = ItemId::new(21);
 const HISTORY: ItemId = ItemId::new(4);
 const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
 const FLOATING_ROOT: RootId = RootId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn nested_editor() -> DockspaceSession {
     let center = DockspaceNode::split(
@@ -359,7 +358,7 @@ fn nested_editor() -> DockspaceSession {
 
 fn pointer_edge(
     session: &mut DockspaceSession,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     point: LogicalPoint,
     now: u64,
     trace: &str,
@@ -371,19 +370,19 @@ fn pointer_edge(
     let delivery = hit.delivery();
     let drag_delivery = hit.drag_delivery();
     let mut facts = delivery.as_ref().map_or_else(
-        || SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
-        SurfacePointerReceiverFacts::delivery,
+        || HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+        HostPointerReceiverFacts::delivery,
     );
     if let Some(receiver) = drag_delivery.as_ref() {
         facts = facts.with_drag_delivery(receiver);
     }
     let capture = if matches!(
         event,
-        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
+        HostPointerEvent::ButtonReleased(PointerButton::Primary)
     ) {
-        SurfacePointerCapture::None
+        HostPointerCapture::None
     } else {
-        SurfacePointerCapture::ProviderEndpoint
+        HostPointerCapture::ProviderEndpoint
     };
     let mut frame = session.begin_host_frame().expect(trace);
     frame.set_motion(motion(now)).expect(trace);
@@ -475,13 +474,13 @@ fn drained_contained_central_tabs_keep_nested_resize_usable_across_motion_presen
                 for (now, event, point) in [
                     (
                         33,
-                        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonPressed(PointerButton::Primary),
                         start,
                     ),
-                    (34, SurfacePointerEvent::Moved, end),
+                    (34, HostPointerEvent::Moved, end),
                     (
                         35,
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
                         end,
                     ),
                 ] {
@@ -514,13 +513,13 @@ fn drained_contained_central_tabs_keep_nested_resize_usable_across_motion_presen
                 for (offset, event, point) in [
                     (
                         1,
-                        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonPressed(PointerButton::Primary),
                         start,
                     ),
-                    (17, SurfacePointerEvent::Moved, end),
+                    (17, HostPointerEvent::Moved, end),
                     (
                         33,
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
                         end,
                     ),
                 ] {

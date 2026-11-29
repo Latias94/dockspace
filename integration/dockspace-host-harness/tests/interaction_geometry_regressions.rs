@@ -20,7 +20,7 @@ const Z: ItemId = ItemId::new(2);
 const B: ItemId = ItemId::new(10);
 const C: ItemId = ItemId::new(11);
 const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
     LogicalRect::new(x, y, width, height).unwrap()
@@ -295,12 +295,12 @@ fn distance_squared_to_rect(bounds: LogicalRect, point: LogicalPoint) -> f64 {
 }
 
 fn input<'a>(
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     source: PresentedDockspaceSurface,
     source_point: LogicalPoint,
     target: PresentedDockspaceSurface,
     target_point: LogicalPoint,
-    facts: SurfacePointerReceiverFacts<'a>,
+    facts: HostPointerReceiverFacts<'a>,
     millis: u64,
 ) -> HostPointerInput<'a> {
     HostPointerInput::new(
@@ -308,7 +308,7 @@ fn input<'a>(
         event,
         HostPointerRoute::new(source, source_point),
         HostPointerRoute::new(target, target_point),
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
         facts,
     )
     .with_metadata(PointerEventMetadata::new(
@@ -328,12 +328,12 @@ fn press(
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(input(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             presented,
             receiver.center(),
             presented,
             receiver.center(),
-            SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
+            HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
             millis,
         ))
         .unwrap();
@@ -411,12 +411,12 @@ fn hidden_draggable_source_requests_exact_intrinsic_and_reaches_visible_gap() {
     let target_surface = session.presented_surface(TARGET).unwrap();
     let mut frame = session.begin_host_frame().unwrap();
     let result = frame.submit_host_pointer(input(
-        SurfacePointerEvent::Moved,
+        HostPointerEvent::Moved,
         source_surface,
         point(700.0, 500.0),
         target_surface,
         aim,
-        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
+        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
         10,
     ));
     assert!(
@@ -475,12 +475,12 @@ fn overflowing_edge_preview_matches_the_final_clipped_pane() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(input(
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             source_surface,
             point(700.0, 500.0),
             target_surface,
             aim,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
             10,
         ))
         .unwrap();
@@ -492,12 +492,12 @@ fn overflowing_edge_preview_matches_the_final_clipped_pane() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(input(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             source_surface,
             point(700.0, 500.0),
             target_surface,
             aim,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&target_surface),
             20,
         ))
         .unwrap();
@@ -775,11 +775,8 @@ fn draining_both_contained_central_tabs_keeps_nested_splitter_gestures_operable(
                 let start = u64::try_from(index).unwrap() * 30;
                 press(&mut session, SOURCE, splitter.receiver, start);
                 for (millis, event) in [
-                    (10, SurfacePointerEvent::Moved),
-                    (
-                        20,
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
-                    ),
+                    (10, HostPointerEvent::Moved),
+                    (20, HostPointerEvent::ButtonReleased(PointerButton::Primary)),
                 ] {
                     let surface = session.presented_surface(SOURCE).expect(&trace);
                     let mut frame = session.begin_host_frame().expect(&trace);
@@ -790,7 +787,7 @@ fn draining_both_contained_central_tabs_keeps_nested_splitter_gestures_operable(
                             destination,
                             surface,
                             destination,
-                            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                             start + millis,
                         ))
                         .expect(&trace);

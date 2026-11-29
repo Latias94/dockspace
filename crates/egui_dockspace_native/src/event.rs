@@ -657,12 +657,12 @@ mod tests {
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
         DockspaceSession, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-        NativeLocalToDesktopHandoff, NativePointerButton, NativePointerEvent, NativePointerHover,
-        NativePointerId, NativePointerInput, NativePointerLocation, NativePointerOwner,
-        NativePointerRoster, NativeReceiverAnswer, NativeScrollDelta, NativeScrollDeviceId,
-        NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase,
+        NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerLocation, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
         NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-        NativeWorkAreaRoster, PointerDeviceKind, PointerEventMetadata, SurfaceUnavailableReason,
+        NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+        ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+        SurfaceUnavailableReason,
     };
     use winit::dpi::{PhysicalPosition, PhysicalSize as WinitPhysicalSize};
     use winit::event::{
@@ -983,7 +983,7 @@ mod tests {
                     button: MouseButton::Left,
                     facts,
                 },
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
             ),
             (
                 WindowEvent::MouseWheel {
@@ -992,13 +992,13 @@ mod tests {
                     phase: TouchPhase::Moved,
                     facts,
                 },
-                NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                    NativeScrollDeviceId::new(1),
-                    NativeScrollPhase::Discrete {
-                        delta: NativeScrollDelta::Lines { x: 0.0, y: 2.0 },
+                NativePointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(1),
+                    ScrollPhase::Discrete {
+                        delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
                     },
-                    NativeScrollMomentum::Unknown,
-                    NativeScrollModifiers::Unknown,
+                    ScrollMomentum::Unknown,
+                    ScrollModifiers::Unknown,
                 )),
             ),
         ];
@@ -1018,7 +1018,7 @@ mod tests {
             assert_eq!(
                 translator.translate(&record, |_| panic!("local input has no desktop work area")),
                 NativePointerTranslation::Input(NativePointerInput::new_local(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     expected_event,
                     NativeLocalPointerLocation::Unknown,
                     NativePointerOwner::Native(binding.window()),
@@ -1050,7 +1050,7 @@ mod tests {
                 panic!("an unknown desktop position cannot select a work area")
             }),
             NativePointerTranslation::Input(NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,
@@ -1111,7 +1111,7 @@ mod tests {
             }),
             NativePointerTranslation::Input(
                 NativePointerInput::new_local(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     NativePointerEvent::Moved,
                     NativeLocalPointerLocation::Exact(original),
                     NativePointerOwner::Native(binding.window()),
@@ -1174,7 +1174,7 @@ mod tests {
         let captured_at = std::time::Duration::from_millis(37);
         let expected = NativePointerTranslation::Input(
             NativePointerInput::new_handoff(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeLocalToDesktopHandoff::new(
                     original,
@@ -1267,7 +1267,7 @@ mod tests {
                     panic!("dock hover cannot select a work area")
                 }),
                 NativePointerTranslation::Input(NativePointerInput::new(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     NativePointerEvent::Moved,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(PhysicalPoint::new(420.0, -260.0).unwrap()),
@@ -1596,8 +1596,8 @@ mod tests {
         assert_eq!(
             translator.translate(&start, |_| panic!("touch has no desktop point")),
             NativePointerTranslation::Input(NativePointerInput::new(
-                NativePointerId::new(1),
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                PointerId::new(1),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,
                     NativePointerHover::Unknown,

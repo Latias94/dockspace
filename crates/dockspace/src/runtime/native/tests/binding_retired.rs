@@ -49,7 +49,7 @@ fn input(
     event: NativePointerEvent,
 ) -> NativePointerInput {
     NativePointerInput::new(
-        NativePointerId::new(pointer),
+        PointerId::new(pointer),
         event,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -69,7 +69,7 @@ fn one_bounded_binding_fact_ends_five_streams_after_retry_and_preserves_another_
             .record_native_pointer(input(
                 if pointer == 6 { other } else { first },
                 pointer,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
             ))
             .unwrap();
         commit_managed_frame(&mut session);
@@ -143,7 +143,7 @@ fn one_bounded_binding_fact_ends_five_streams_after_retry_and_preserves_another_
         .record_native_pointer(input(
             other,
             6,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
         ))
         .unwrap();
     commit_managed_frame(&mut session);
@@ -157,11 +157,11 @@ fn one_bounded_binding_fact_ends_five_streams_after_retry_and_preserves_another_
 fn binding_retirement_closes_suppressed_scroll_provider_tails_without_ending_another_sequence() {
     let (mut session, [first, other]) = two_roots();
     let event = |identity, phase| {
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(identity),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(identity),
             phase,
-            NativeScrollMomentum::Direct,
-            NativeScrollModifiers::Exact {
+            ScrollMomentum::Direct,
+            ScrollModifiers::Exact {
                 shift: false,
                 control: false,
                 alt: false,
@@ -176,8 +176,8 @@ fn binding_retirement_closes_suppressed_scroll_provider_tails_without_ending_ano
                 identity,
                 event(
                     identity,
-                    NativeScrollPhase::Begin {
-                        sequence: NativeScrollSequenceId::new(identity),
+                    ScrollPhase::Begin {
+                        sequence: ScrollSequenceId::new(identity),
                         delta: None,
                     },
                 ),
@@ -200,8 +200,8 @@ fn binding_retirement_closes_suppressed_scroll_provider_tails_without_ending_ano
             2,
             event(
                 2,
-                NativeScrollPhase::End {
-                    sequence: NativeScrollSequenceId::new(2),
+                ScrollPhase::End {
+                    sequence: ScrollSequenceId::new(2),
                     delta: None,
                 },
             ),

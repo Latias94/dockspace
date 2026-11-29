@@ -8,12 +8,11 @@ use dockspace::model::{
 };
 use dockspace::runtime::{
     DockspaceReceiverRole, DockspaceSession, HostInputOutcome, HostWindowToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton, NativePointerEvent,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeScrollDelta, NativeScrollDeviceId, NativeScrollEvent,
-    NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeWindowFacts,
+    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton,
+    PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
+    ScrollPhase, SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
     SurfaceUnavailableReason, TabStripControlKind,
 };
 use egui::{Id, Pos2, RawInput, Rect, Vec2};
@@ -197,12 +196,12 @@ fn tab_list_menu_rows_route_native_click_and_drag_after_ui_zoom() {
         let mut click_role = None;
         let mut drag_role = None;
         for event in [
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
         ] {
             session
                 .record_native_pointer(NativePointerInput::new(
-                    NativePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(
@@ -530,14 +529,14 @@ fn an_application_modal_blocks_native_menu_scroll_without_rejecting_input() {
         .hit();
     session
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
-            NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                NativeScrollDeviceId::new(1),
-                NativeScrollPhase::Discrete {
-                    delta: NativeScrollDelta::Lines { x: 0.0, y: -3.0 },
+            PointerId::new(1),
+            NativePointerEvent::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::Lines { x: 0.0, y: -3.0 },
                 },
-                NativeScrollMomentum::Unknown,
-                NativeScrollModifiers::Exact {
+                ScrollMomentum::Unknown,
+                ScrollModifiers::Exact {
                     shift: false,
                     control: false,
                     alt: false,

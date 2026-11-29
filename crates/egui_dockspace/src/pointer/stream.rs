@@ -4,19 +4,18 @@ use std::collections::BTreeSet;
 
 use dockspace::model::TabGroupDockMode;
 use dockspace::runtime::{
-    DockspaceInteractionError, PointerDeviceKind, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerEvent, SurfacePointerId,
+    DockspaceInteractionError, HostPointerEvent, PointerButton, PointerCancelReason,
+    PointerDeviceKind, PointerId,
 };
-use egui::{Event, Modifiers, PointerButton, Pos2};
+use egui::{Event, Modifiers, PointerButton as EguiPointerButton, Pos2};
 
 use crate::input::DockInputConfig;
 use crate::pass_settlement::ProductPointerPacket;
 
 use super::touch::TouchContacts;
 
-pub(super) const GENERIC_POINTER: SurfacePointerId = SurfacePointerId::new(1);
-const PLATFORM_CANCEL: SurfacePointerCancelReason =
-    SurfacePointerCancelReason::ExplicitPlatformCancellation;
+pub(super) const GENERIC_POINTER: PointerId = PointerId::new(1);
+const PLATFORM_CANCEL: PointerCancelReason = PointerCancelReason::ExplicitPlatformCancellation;
 
 /// Streams and targeting policy admitted by a workspace frame.
 #[derive(Clone, Default)]
@@ -38,7 +37,7 @@ pub(super) struct PointerSamples {
 /// Effects of physical input consumed before the corresponding draft commits.
 #[derive(Default)]
 pub(super) struct PendingPointerRecovery {
-    cancelled_streams: BTreeSet<SurfacePointerId>,
+    cancelled_streams: BTreeSet<PointerId>,
     generic_position_lost: bool,
     paused_docking: bool,
     changed_group_mode: Option<TabGroupDockMode>,
@@ -55,26 +54,25 @@ impl PendingPointerRecovery {
     pub(super) fn remember(&mut self, streams: &PointerStreams, samples: &[PointerSample]) {
         for sample in samples {
             match sample.event {
-                SurfacePointerEvent::Moved
+                HostPointerEvent::Moved
                     if sample.pointer == GENERIC_POINTER
                         && sample.position.is_none_or(|point| !point.is_finite()) =>
                 {
                     self.generic_position_lost = true;
                 }
-                SurfacePointerEvent::DockingEnabledChanged { enabled: false } => {
+                HostPointerEvent::DockingEnabledChanged { enabled: false } => {
                     self.paused_docking = true;
                 }
-                SurfacePointerEvent::GroupDockModeChanged { mode }
+                HostPointerEvent::GroupDockModeChanged { mode }
                     if streams.group_dock_mode != Some(mode) =>
                 {
                     self.changed_group_mode = Some(mode);
                 }
                 event
-                    if ends_primary_gesture(event)
-                        || event == SurfacePointerEvent::CaptureChanged =>
+                    if ends_primary_gesture(event) || event == HostPointerEvent::CaptureChanged =>
                 {
                     let enrolled = if sample.pointer == GENERIC_POINTER {
-                        if matches!(event, SurfacePointerEvent::ButtonReleased(_)) {
+                        if matches!(event, HostPointerEvent::ButtonReleased(_)) {
                             streams.generic_phase == GenericPointerPhase::Pressed
                         } else {
                             streams.generic_phase.is_live()
@@ -94,7 +92,7 @@ impl PendingPointerRecovery {
         }
     }
 
-    pub(super) fn retained_position_is_current(&self, pointer: SurfacePointerId) -> bool {
+    pub(super) fn retained_position_is_current(&self, pointer: PointerId) -> bool {
         !self.cancelled_streams.contains(&pointer)
             && (pointer != GENERIC_POINTER || !self.generic_position_lost)
     }
@@ -123,9 +121,9 @@ impl GenericPointerPhase {
 
 #[derive(Clone, Copy)]
 pub(super) struct PointerSample {
-    pub(super) pointer: SurfacePointerId,
+    pub(super) pointer: PointerId,
     pub(super) device: PointerDeviceKind,
-    pub(super) event: SurfacePointerEvent,
+    pub(super) event: HostPointerEvent,
     pub(super) position: Option<Pos2>,
     pub(super) docking_enabled: Option<bool>,
     pub(super) group_dock_mode: Option<TabGroupDockMode>,
@@ -133,7 +131,7 @@ pub(super) struct PointerSample {
 
 impl PointerSample {
     pub(super) const fn generic(
-        event: SurfacePointerEvent,
+        event: HostPointerEvent,
         position: Option<Pos2>,
         docking_enabled: Option<bool>,
         group_dock_mode: Option<TabGroupDockMode>,
@@ -161,8 +159,8 @@ impl PointerStreams {
 
     pub(super) fn sample(
         &self,
-        pointer: SurfacePointerId,
-        event: SurfacePointerEvent,
+        pointer: PointerId,
+        event: HostPointerEvent,
     ) -> Option<PointerSample> {
         if pointer == GENERIC_POINTER {
             Some(self.generic_sample(event))
@@ -262,7 +260,7 @@ impl PointerStreams {
         }
         if foreign_drag && !self.foreign_capture {
             if self.generic_phase.is_live() {
-                samples.push(self.generic_sample(SurfacePointerEvent::CaptureChanged));
+                samples.push(self.generic_sample(HostPointerEvent::CaptureChanged));
             }
             samples.extend(
                 self.touches
@@ -272,7 +270,7 @@ impl PointerStreams {
         self.foreign_capture = foreign_drag;
         if recovery.generic_position_lost && self.generic_phase.is_live() {
             // Revoke the consumed position, keeping the stream available for reentry.
-            samples.push(self.generic_sample(SurfacePointerEvent::Moved));
+            samples.push(self.generic_sample(HostPointerEvent::Moved));
         }
         // Preserve modifier round trips that invalidated an old preview while
         // the final key state stayed the same.
@@ -340,11 +338,11 @@ impl PointerStreams {
             }
             Event::PointerMoved(point) => {
                 self.position = Some(point);
-                SurfacePointerEvent::Moved
+                HostPointerEvent::Moved
             }
             Event::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button: EguiPointerButton::Primary,
                 pressed,
                 ..
             } => {
@@ -355,15 +353,15 @@ impl PointerStreams {
                         self.cancel_generic(PLATFORM_CANCEL, samples);
                     }
                     self.generic_phase = GenericPointerPhase::Pressed;
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary)
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary)
                 } else {
                     self.generic_phase = GenericPointerPhase::Hover;
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary)
                 }
             }
             Event::PointerGone => {
                 self.position = None;
-                SurfacePointerEvent::Moved
+                HostPointerEvent::Moved
             }
             Event::WindowFocused(false) => {
                 self.cancel_all(PLATFORM_CANCEL, samples);
@@ -375,7 +373,7 @@ impl PointerStreams {
                 modifiers,
                 ..
             } if config.cancel_matches(key, modifiers) => {
-                self.cancel_all(SurfacePointerCancelReason::ExplicitCancellation, samples);
+                self.cancel_all(PointerCancelReason::ExplicitCancellation, samples);
                 return Ok(());
             }
             _ => return Ok(()),
@@ -387,18 +385,14 @@ impl PointerStreams {
         Ok(())
     }
 
-    fn cancel_generic(
-        &mut self,
-        reason: SurfacePointerCancelReason,
-        samples: &mut Vec<PointerSample>,
-    ) {
+    fn cancel_generic(&mut self, reason: PointerCancelReason, samples: &mut Vec<PointerSample>) {
         if self.generic_phase.is_live() {
-            samples.push(self.generic_sample(SurfacePointerEvent::StreamCancelled(reason)));
+            samples.push(self.generic_sample(HostPointerEvent::StreamCancelled(reason)));
             self.generic_phase = GenericPointerPhase::Idle;
         }
     }
 
-    fn cancel_all(&mut self, reason: SurfacePointerCancelReason, samples: &mut Vec<PointerSample>) {
+    fn cancel_all(&mut self, reason: PointerCancelReason, samples: &mut Vec<PointerSample>) {
         samples.extend(
             self.touches
                 .cancel_all(reason, self.docking_enabled, self.group_dock_mode),
@@ -406,7 +400,7 @@ impl PointerStreams {
         self.cancel_generic(reason, samples);
     }
 
-    fn generic_sample(&self, event: SurfacePointerEvent) -> PointerSample {
+    fn generic_sample(&self, event: HostPointerEvent) -> PointerSample {
         PointerSample::generic(
             event,
             self.position,
@@ -416,13 +410,13 @@ impl PointerStreams {
     }
 }
 
-pub(super) fn ends_primary_gesture(event: SurfacePointerEvent) -> bool {
+pub(super) fn ends_primary_gesture(event: HostPointerEvent) -> bool {
     matches!(
         event,
-        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
-            | SurfacePointerEvent::ContactEnded(SurfacePointerButton::Primary)
-            | SurfacePointerEvent::StreamCancelled(_)
-            | SurfacePointerEvent::StreamEnded
+        HostPointerEvent::ButtonReleased(PointerButton::Primary)
+            | HostPointerEvent::ContactEnded(PointerButton::Primary)
+            | HostPointerEvent::StreamCancelled(_)
+            | HostPointerEvent::StreamEnded
     )
 }
 
@@ -462,7 +456,7 @@ pub(super) fn docking_change_samples(
     generic_live
         .then(|| {
             PointerSample::generic(
-                SurfacePointerEvent::DockingEnabledChanged { enabled },
+                HostPointerEvent::DockingEnabledChanged { enabled },
                 None,
                 Some(enabled),
                 None,
@@ -491,7 +485,7 @@ pub(super) fn group_dock_change_samples(
     generic_live
         .then(|| {
             PointerSample::generic(
-                SurfacePointerEvent::GroupDockModeChanged { mode },
+                HostPointerEvent::GroupDockModeChanged { mode },
                 None,
                 None,
                 Some(mode),

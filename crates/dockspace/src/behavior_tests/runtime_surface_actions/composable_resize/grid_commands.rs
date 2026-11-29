@@ -35,10 +35,10 @@ fn drag_outer_splitter(
     let end = LogicalPoint::new(start.x() + delta, y).unwrap();
     for (event, point) in [
         (
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             start,
         ),
-        (SurfacePointerEvent::Moved, end),
+        (HostPointerEvent::Moved, end),
     ] {
         let report = submit_host_edges_with(session, &[(event, Some(point))], |frame| {
             measure(frame, offered, hints);
@@ -50,7 +50,7 @@ fn drag_outer_splitter(
     let report = submit_host_edges_with(
         session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(end),
         )],
         |frame| measure(frame, offered, hints),

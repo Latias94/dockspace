@@ -48,8 +48,8 @@ impl DockEngine {
 
         initialize: impl FnOnce(&mut BackendIngressRecorder) -> Result<(), BackendIngressError>,
     ) -> Result<BackendIngressRecorder, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_surface_local_provider() {
-            return Err(EngineError::SurfaceLocalPointerProviderAbandoned { provider });
+        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+            return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
         let mut candidate = self.candidate();
         candidate
@@ -443,19 +443,10 @@ impl DockEngine {
             .revoke(drained_ingress)
             .map_err(|source| EngineError::BackendIngress { source })?;
 
-        if let Some(pointer_provider) =
-            candidate
-                .pointer_journal
-                .active_lease()
-                .filter(|lease| match lease.scope() {
-                    PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_) => {
-                        true
-                    }
-                    PointerProviderScope::HostLocal(_) => false,
-                    PointerProviderScope::SurfaceLocal(local) => {
-                        matches!(local.endpoint(), SurfaceLocalPointerEndpoint::Native(_))
-                    }
-                })
+        if let Some(pointer_provider) = candidate
+            .pointer_journal
+            .active_lease()
+            .filter(|lease| *lease == drained_ingress.pointer_provider())
         {
             candidate
                 .pointer_journal
@@ -623,77 +614,18 @@ impl DockEngine {
         Ok(recorder)
     }
 
-    /// Creates the sole live desktop-global pointer-input provider for this
-    /// engine authority domain.
-    ///
-    /// The provider owns a complete, strictly ordered edge journal across
-    /// future host frames. Local producers require an affine producer so
-    /// shutdown can be proved before retirement. Creating a second live
-    /// provider is rejected.
-    ///
-    /// This API allocates transport authority only; a journal still becomes
-    /// effective exclusively through a completed [`CoreHostFrame`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed error when `scope` requires an affine local producer or
-    /// joined backend enrollment, or another provider is already active.
-    #[doc(hidden)]
+    /// Enrolls a desktop reducer fixture without adding a second transport journal.
     #[cfg(test)]
-    pub fn create_pointer_provider(
+    pub(crate) fn create_test_native_pointer_provider(
         &mut self,
-        scope: PointerProviderScope,
-        committed_through: crate::input::journal::PointerEdgeSequence,
-    ) -> Result<PointerInputLease, EngineError> {
-        if scope.is_local() {
-            return Err(EngineError::SurfaceLocalPointerProducerRequired);
-        }
-        if matches!(scope, PointerProviderScope::NativeJoined(_)) {
-            return Err(EngineError::PointerProviderScope {
-                detail: "native-joined pointer providers require joined backend enrollment".into(),
-            });
-        }
-        self.create_pointer_provider_inner(scope, committed_through)
-    }
-
-    fn create_pointer_provider_inner(
-        &mut self,
-        scope: PointerProviderScope,
+        host: PresentationHostLease,
         committed_through: PointerEdgeSequence,
     ) -> Result<PointerInputLease, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_surface_local_provider() {
-            return Err(EngineError::SurfaceLocalPointerProviderAbandoned { provider });
-        }
-        self.validate_pointer_provider_enrollment_scope(scope)?;
+        let scope = PointerProviderScope::NativeJoined(host);
+        self.validate_pointer_provider_scope(scope)?;
         self.pointer_journal
             .create_provider(scope, committed_through)
             .map_err(|source| EngineError::PointerJournal { source })
-    }
-
-    /// Creates one affine surface-local pointer producer.
-    ///
-    /// The returned producer owns the adapter-side lifetime of this provider.
-    /// It must be drained before quiesced retirement can compact the exact
-    /// provider tombstone into the monotonic incarnation frontier.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed error when the local scope is stale or another pointer
-    /// provider is already active.
-    pub fn create_surface_local_pointer_provider(
-        &mut self,
-        scope: SurfaceLocalPointerScope,
-        committed_through: PointerEdgeSequence,
-    ) -> Result<SurfaceLocalPointerProvider, EngineError> {
-        let scope = self.freeze_native_scope(scope)?;
-        let lease = self.create_pointer_provider_inner(
-            PointerProviderScope::SurfaceLocal(scope),
-            committed_through,
-        )?;
-        let provider = SurfaceLocalPointerProvider::new(lease, committed_through);
-        self.pointer_journal
-            .bind_surface_local_producer(lease, provider.monitor());
-        Ok(provider)
     }
 
     /// Creates one affine pointer producer for a presentation host.
@@ -705,67 +637,20 @@ impl DockEngine {
         &mut self,
         host: PresentationHostLease,
         committed_through: PointerEdgeSequence,
-    ) -> Result<SurfaceLocalPointerProvider, EngineError> {
-        let lease = self.create_pointer_provider_inner(
-            PointerProviderScope::HostLocal(host),
-            committed_through,
-        )?;
-        let provider = SurfaceLocalPointerProvider::new(lease, committed_through);
-        self.pointer_journal
-            .bind_surface_local_producer(lease, provider.monitor());
-        Ok(provider)
-    }
-
-    fn freeze_native_scope(
-        &self,
-        scope: SurfaceLocalPointerScope,
-    ) -> Result<SurfaceLocalPointerScope, EngineError> {
-        let SurfaceLocalPointerEndpoint::Native(binding) = scope.endpoint() else {
-            return Ok(scope);
-        };
-        if scope.coordinate_generation().is_some() {
-            return Ok(scope);
+    ) -> Result<HostLocalPointerProvider, EngineError> {
+        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+            return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
-        let generation = self
-            .viewport
-            .viewport(binding.surface())
-            .filter(|record| record.binding() == binding)
-            .map(crate::platform::registry::ViewportRecord::coordinate_generation)
-            .ok_or(EngineError::PointerProviderScope {
-                detail: format!("native endpoint {binding:?} has no current coordinate authority"),
-            })?;
-        Ok(SurfaceLocalPointerScope::new_native(
-            scope.host(),
-            binding,
-            generation,
-        ))
-    }
-
-    pub(crate) fn create_current_surface_local_pointer_provider(
-        &mut self,
-        host: PresentationHostLease,
-        surface: SurfaceId,
-        committed_through: PointerEdgeSequence,
-    ) -> Result<SurfaceLocalPointerProvider, EngineError> {
-        let scope = self.current_surface_local_pointer_scope(host, surface)?;
-        self.create_surface_local_pointer_provider(scope, committed_through)
-    }
-
-    pub(crate) fn current_surface_local_pointer_scope(
-        &self,
-        host: PresentationHostLease,
-        surface: SurfaceId,
-    ) -> Result<SurfaceLocalPointerScope, EngineError> {
-        let (_, active_endpoint) = self.current_surface_pointer_authority(host, surface)?;
-        let endpoint = match active_endpoint {
-            HostPresentationEndpoint::Headless => SurfaceLocalPointerEndpoint::Logical(surface),
-            HostPresentationEndpoint::Native(binding) => {
-                SurfaceLocalPointerEndpoint::Native(binding)
-            }
-        };
-        let scope = self.freeze_native_scope(SurfaceLocalPointerScope::new(host, endpoint))?;
-        self.validate_pointer_provider_scope(PointerProviderScope::SurfaceLocal(scope))?;
-        Ok(scope)
+        let scope = PointerProviderScope::HostLocal(host);
+        self.validate_pointer_provider_scope(scope)?;
+        let lease = self
+            .pointer_journal
+            .create_provider(scope, committed_through)
+            .map_err(|source| EngineError::PointerJournal { source })?;
+        let provider = HostLocalPointerProvider::new(lease, committed_through);
+        self.pointer_journal
+            .bind_host_local_producer(lease, provider.monitor());
+        Ok(provider)
     }
 
     /// Returns the current sole pointer provider, if the runtime has enrolled
@@ -785,13 +670,13 @@ impl DockEngine {
         self.pointer_journal.button_authority()
     }
 
-    /// Permanently retires the exact live desktop-global provider incarnation.
+    /// Permanently retires the exact native pointer provider used by a test.
     ///
     /// Retirement, exact-owner gesture cancellation, drag-route cleanup, and
     /// the durable lease tombstone publish in one reducer boundary. A retired
     /// lease cannot submit another journal or reuse a receiver candidate.
     /// Local producers must drain and use
-    /// [`Self::retire_quiesced_surface_local_pointer_provider`].
+    /// [`Self::retire_quiesced_host_local_pointer_provider`].
     #[doc(hidden)]
     #[cfg(test)]
     pub fn retire_pointer_provider(
@@ -799,7 +684,7 @@ impl DockEngine {
         provider: PointerInputLease,
     ) -> Result<EngineTransition, EngineError> {
         if provider.scope().is_local() {
-            return Err(EngineError::SurfaceLocalPointerProducerRequired);
+            return Err(EngineError::HostLocalPointerProducerRequired);
         }
         let before = self.version;
         let effect_boundary = self.viewport.latest_effect_id();
@@ -871,44 +756,44 @@ impl DockEngine {
         Ok(transition)
     }
 
-    /// Retires and compacts one surface-local pointer provider after its sole
+    /// Retires and compacts one host-local pointer provider after its sole
     /// producer has stopped.
     ///
     /// The receipt remains retryable on every rejected candidate. Successful
     /// publication consumes it only after the core validates the exact lease
     /// and final committed watermark.
-    pub fn retire_quiesced_surface_local_pointer_provider(
+    pub fn retire_quiesced_host_local_pointer_provider(
         &mut self,
-        receipt: &mut SurfaceLocalPointerDrainReceipt,
-    ) -> Result<SurfaceLocalPointerRetirementOutcome, EngineError> {
+        receipt: &mut HostLocalPointerDrainReceipt,
+    ) -> Result<HostLocalPointerRetirementOutcome, EngineError> {
         let provider = receipt.lease();
         let effect_boundary = self.viewport.latest_effect_id();
         let mut candidate = self.candidate();
         let disposition = candidate
             .pointer_journal
-            .retire_quiesced_surface_local(receipt)
+            .retire_quiesced_host_local(receipt)
             .map_err(|source| EngineError::PointerJournal { source })?;
         candidate.advance_runtime_retention_revision()?;
 
-        if disposition == SurfaceLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired {
+        if disposition == HostLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired {
             let consumed = receipt.consume();
-            debug_assert!(consumed, "validated surface-local drain proof is affine");
+            debug_assert!(consumed, "validated host-local drain proof is affine");
             self.publish_candidate(candidate);
-            return Ok(SurfaceLocalPointerRetirementOutcome::compacted_previously_retired());
+            return Ok(HostLocalPointerRetirementOutcome::compacted_previously_retired());
         }
 
-        let (candidate, outcome) = self.prepare_surface_local_pointer_retirement_candidate(
+        let (candidate, outcome) = self.prepare_host_local_pointer_retirement_candidate(
             candidate,
             provider,
             effect_boundary,
         )?;
         let consumed = receipt.consume();
-        debug_assert!(consumed, "validated surface-local drain proof is affine");
+        debug_assert!(consumed, "validated host-local drain proof is affine");
         self.publish_candidate(candidate);
         Ok(outcome)
     }
 
-    /// Reclaims one surface-local lane or tombstone after every producer-side
+    /// Reclaims one host-local lane or tombstone after every producer-side
     /// owner vanished.
     ///
     /// A live provider, an in-flight frame guard, and a drain receipt all retain
@@ -922,18 +807,18 @@ impl DockEngine {
     /// Returns a lifecycle error without mutation if local cancellation would
     /// create platform or focus obligations.
     #[cfg(test)]
-    pub fn reap_abandoned_surface_local_pointer_provider(
+    pub fn reap_abandoned_host_local_pointer_provider(
         &mut self,
-    ) -> Result<Option<SurfaceLocalPointerRetirementOutcome>, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_surface_local_provider() {
+    ) -> Result<Option<HostLocalPointerRetirementOutcome>, EngineError> {
+        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
             let effect_boundary = self.viewport.latest_effect_id();
             let mut candidate = self.candidate();
             candidate
                 .pointer_journal
-                .retire_abandoned_active_surface_local(provider)
+                .retire_abandoned_active_host_local(provider)
                 .map_err(|source| EngineError::PointerJournal { source })?;
             candidate.advance_runtime_retention_revision()?;
-            let (candidate, outcome) = self.prepare_surface_local_pointer_retirement_candidate(
+            let (candidate, outcome) = self.prepare_host_local_pointer_retirement_candidate(
                 candidate,
                 provider,
                 effect_boundary,
@@ -941,30 +826,27 @@ impl DockEngine {
             self.publish_candidate(candidate);
             return Ok(Some(outcome));
         }
-        let Some(provider) = self
-            .pointer_journal
-            .abandoned_retired_surface_local_provider()
-        else {
+        let Some(provider) = self.pointer_journal.abandoned_retired_host_local_provider() else {
             return Ok(None);
         };
         let mut candidate = self.candidate();
         candidate
             .pointer_journal
-            .compact_abandoned_retired_surface_local(provider)
+            .compact_abandoned_retired_host_local(provider)
             .map_err(|source| EngineError::PointerJournal { source })?;
         candidate.advance_runtime_retention_revision()?;
         self.publish_candidate(candidate);
         Ok(Some(
-            SurfaceLocalPointerRetirementOutcome::compacted_previously_retired(),
+            HostLocalPointerRetirementOutcome::compacted_previously_retired(),
         ))
     }
 
-    fn prepare_surface_local_pointer_retirement_candidate(
+    fn prepare_host_local_pointer_retirement_candidate(
         &self,
         mut candidate: Self,
         provider: PointerInputLease,
         effect_boundary: EffectId,
-    ) -> Result<(Self, SurfaceLocalPointerRetirementOutcome), EngineError> {
+    ) -> Result<(Self, HostLocalPointerRetirementOutcome), EngineError> {
         let tick = candidate
             .last_reducer_tick
             .checked_next()
@@ -993,16 +875,14 @@ impl DockEngine {
             &[],
         );
         if !platform_effects.is_empty() || !focus_delta.is_empty() {
-            return Err(
-                EngineError::SurfaceLocalPointerRetirementExternalObligation {
-                    platform_effect_count: platform_effects.len(),
-                    focus_changed: !focus_delta.is_empty(),
-                },
-            );
+            return Err(EngineError::HostLocalPointerRetirementExternalObligation {
+                platform_effect_count: platform_effects.len(),
+                focus_changed: !focus_delta.is_empty(),
+            });
         }
         Ok((
             candidate,
-            SurfaceLocalPointerRetirementOutcome::retired_active(interaction_events),
+            HostLocalPointerRetirementOutcome::retired_active(interaction_events),
         ))
     }
 
@@ -1010,158 +890,10 @@ impl DockEngine {
         &self,
         scope: PointerProviderScope,
     ) -> Result<(), EngineError> {
-        if let PointerProviderScope::NativeJoined(host) | PointerProviderScope::HostLocal(host) =
-            scope
-        {
-            return self
-                .presentation_authority
-                .presentation
-                .validate_lease(host)
-                .map_err(presentation_ledger_error);
-        }
-        let Some(local) = scope.surface_local() else {
-            return Ok(());
-        };
-        let surface = local.surface();
-        let (active_stream, active_endpoint) =
-            self.active_surface_pointer_authority(local.host(), surface)?;
-        let expected_endpoint = match local.endpoint() {
-            SurfaceLocalPointerEndpoint::Logical(_) => HostPresentationEndpoint::Headless,
-            SurfaceLocalPointerEndpoint::Native(binding) => {
-                HostPresentationEndpoint::Native(binding)
-            }
-        };
-        if active_endpoint != expected_endpoint {
-            return Err(EngineError::PointerProviderSurfaceEndpointMismatch {
-                host: local.host(),
-                surface,
-                submitted: local.endpoint(),
-                active: active_endpoint,
-            });
-        }
-        if let SurfaceLocalPointerEndpoint::Native(binding) = local.endpoint() {
-            let current_record = self
-                .viewport
-                .viewport(surface)
-                .filter(|record| record.binding() == binding);
-            if current_record.is_none() {
-                return Err(EngineError::PointerProviderScope {
-                    detail: format!(
-                        "native endpoint {binding:?} is not the current binding for surface {surface:?}"
-                    ),
-                });
-            }
-            if let Some(submitted_generation) = local.coordinate_generation()
-                && current_record
-                    .is_some_and(|record| record.coordinate_generation() != submitted_generation)
-            {
-                return Err(EngineError::PointerProviderScope {
-                    detail: format!("native endpoint {binding:?} has stale coordinate generation"),
-                });
-            }
-        }
-        self.validate_surface_pointer_projection(
-            local.host(),
-            surface,
-            active_stream,
-            active_endpoint,
-            false,
-        )?;
-        Ok(())
-    }
-
-    fn validate_pointer_provider_enrollment_scope(
-        &self,
-        scope: PointerProviderScope,
-    ) -> Result<(), EngineError> {
-        self.validate_pointer_provider_scope(scope)?;
-        let Some(local) = scope.surface_local() else {
-            return Ok(());
-        };
-        self.current_surface_pointer_authority(local.host(), local.surface())?;
-        Ok(())
-    }
-
-    fn active_surface_pointer_authority(
-        &self,
-        host: PresentationHostLease,
-        surface: SurfaceId,
-    ) -> Result<(HostPresentationStreamId, HostPresentationEndpoint), EngineError> {
         self.presentation_authority
             .presentation
-            .validate_lease(host)
-            .map_err(presentation_ledger_error)?;
-        if self
-            .presentation_authority
-            .presentation_requirements
-            .surface(surface)
-            .is_none()
-        {
-            return Err(EngineError::PointerProviderScope {
-                detail: format!("surface {surface:?} is absent from the current semantic roster"),
-            });
-        }
-        let Some((active_stream, owner, active_endpoint)) = self
-            .presentation_authority
-            .presentation
-            .active_surface_scope(surface)
-        else {
-            return Err(EngineError::PointerProviderSurfaceAuthorityUnavailable { host, surface });
-        };
-        if owner != host {
-            return Err(EngineError::PointerProviderSurfaceHostMismatch {
-                host,
-                surface,
-                owner,
-            });
-        }
-        Ok((active_stream, active_endpoint))
-    }
-
-    fn current_surface_pointer_authority(
-        &self,
-        host: PresentationHostLease,
-        surface: SurfaceId,
-    ) -> Result<(HostPresentationStreamId, HostPresentationEndpoint), EngineError> {
-        let (active_stream, active_endpoint) =
-            self.active_surface_pointer_authority(host, surface)?;
-        self.validate_surface_pointer_projection(
-            host,
-            surface,
-            active_stream,
-            active_endpoint,
-            true,
-        )?;
-        Ok((active_stream, active_endpoint))
-    }
-
-    fn validate_surface_pointer_projection(
-        &self,
-        host: PresentationHostLease,
-        surface: SurfaceId,
-        active_stream: HostPresentationStreamId,
-        active_endpoint: HostPresentationEndpoint,
-        required: bool,
-    ) -> Result<(), EngineError> {
-        let Some(projection) = self.interaction_projection(surface) else {
-            return if required {
-                Err(EngineError::PointerProviderSurfaceAuthorityUnavailable { host, surface })
-            } else {
-                Ok(())
-            };
-        };
-        let presented = projection.authority();
-        if presented.stream() != active_stream || presented.endpoint() != active_endpoint {
-            return Err(EngineError::PointerProviderSurfacePresentationMismatch {
-                host,
-                surface,
-                active_stream,
-                active_endpoint,
-                presented_stream: presented.stream(),
-                presented_endpoint: presented.endpoint(),
-            });
-        }
-        Ok(())
+            .validate_lease(scope.host())
+            .map_err(presentation_ledger_error)
     }
 
     pub(super) fn reconcile_pointer_provider_scope(
@@ -1182,7 +914,7 @@ impl DockEngine {
         // The lease was valid when this engine minted it, so any later scope
         // rejection is a lifecycle revocation rather than malformed adapter
         // input. Publish the tombstone in the same candidate that changed the
-        // binding, surface roster, or presentation-host authority.
+        // presentation-host authority.
         self.pointer_journal
             .retire_provider(provider)
             .map_err(|source| EngineError::PointerJournal { source })?;
@@ -1225,19 +957,11 @@ mod host_local_tests {
     }
 
     #[test]
-    fn native_joined_scope_requires_atomic_backend_enrollment() {
+    fn native_joined_enrollment_publishes_all_lanes_atomically() {
         let mut engine = engine();
         let host = engine.create_presentation_host().expect("joined host");
         let scope = PointerProviderScope::NativeJoined(host);
         let before = engine.version();
-        assert!(matches!(
-            engine.create_pointer_provider(scope, PointerEdgeSequence::new(0)),
-            Err(EngineError::PointerProviderScope { .. })
-        ));
-        assert_eq!(engine.version(), before);
-        assert_eq!(engine.pointer_provider(), None);
-        assert_eq!(engine.platform_provider(), None);
-        assert_eq!(engine.backend_ingress_provider(), None);
         assert!(matches!(
             engine.create_backend_ingress_provider_initialized(
                 host,
@@ -1260,7 +984,7 @@ mod host_local_tests {
             Some(recorder.lease().pointer_provider())
         );
         assert_eq!(engine.pointer_provider().expect("pointer").scope(), scope);
-        assert_eq!(scope.local_host(), Some(host));
+        assert_eq!(scope.host(), host);
         assert!(!scope.is_local());
     }
 
@@ -1319,10 +1043,6 @@ mod host_local_tests {
         let mut engine = engine();
         let host = engine.create_presentation_host().expect("host");
         let scope = PointerProviderScope::HostLocal(host);
-        assert!(matches!(
-            engine.create_pointer_provider(scope, PointerEdgeSequence::new(0)),
-            Err(EngineError::SurfaceLocalPointerProducerRequired)
-        ));
         let producer = engine
             .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
             .expect("host-local producer");
@@ -1330,11 +1050,11 @@ mod host_local_tests {
         assert!(engine.validate_pointer_provider_scope(scope).is_ok());
         assert!(matches!(
             engine.retire_pointer_provider(lease),
-            Err(EngineError::SurfaceLocalPointerProducerRequired)
+            Err(EngineError::HostLocalPointerProducerRequired)
         ));
         let mut receipt = producer.drain().expect("drain");
         let _ = engine
-            .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+            .retire_quiesced_host_local_pointer_provider(&mut receipt)
             .expect("retire");
         assert!(receipt.is_consumed());
         assert_eq!(engine.pointer_provider(), None);
@@ -1358,7 +1078,7 @@ mod host_local_tests {
         drop(producer);
         assert!(
             engine
-                .reap_abandoned_surface_local_pointer_provider()
+                .reap_abandoned_host_local_pointer_provider()
                 .expect("reap")
                 .is_some()
         );
@@ -1397,11 +1117,11 @@ mod host_local_tests {
         assert_eq!(retired, Some(provider));
         let mut receipt = producer.drain().expect("drain revoked producer");
         let outcome = engine
-            .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+            .retire_quiesced_host_local_pointer_provider(&mut receipt)
             .expect("compact revoked provider");
         assert_eq!(
             outcome.disposition(),
-            crate::input::journal::SurfaceLocalPointerRetirementDisposition::CompactedPreviouslyRetired,
+            crate::input::journal::HostLocalPointerRetirementDisposition::CompactedPreviouslyRetired,
         );
         assert!(receipt.is_consumed());
         assert!(

@@ -639,11 +639,11 @@ fn equalization_after_a_pointer_release_does_not_leave_a_resize_session() {
         &mut session,
         &[
             (
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(point),
             ),
             (
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 Some(point),
             ),
         ],

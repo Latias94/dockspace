@@ -6,9 +6,9 @@ use dockspace::model::{
 };
 use dockspace::runtime::{
     DockspaceSession, HostWindowToken, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativePointerButton, NativePointerEvent, NativePointerId, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeSurfacePlacement, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    NativePointerEvent, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton, PointerId,
     SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use egui_dockspace::{DockStyle, native_support};
@@ -298,8 +298,8 @@ fn application_only_no_frame_retires_both_presented_placements_after_the_window_
     let version = session.version();
     session
         .record_native_pointer(NativePointerInput::new_local(
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeLocalPointerLocation::Exact(sample),
             NativePointerOwner::Native(window),
             NativePointerOwner::Native(window),

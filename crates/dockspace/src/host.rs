@@ -36,7 +36,7 @@
 //! };
 //! use dockspace::policy::DockPolicy;
 //! use dockspace::runtime::{
-//!     SurfacePointerButton, SurfacePointerEvent, SurfacePresentationResult,
+//!     PointerButton, HostPointerEvent, SurfacePresentationResult,
 //! };
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,13 +85,13 @@
 //!         LogicalPointerEvent::mouse(
 //!             surface,
 //!             Some(second_tab_center),
-//!             SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+//!             HostPointerEvent::ButtonPressed(PointerButton::Primary),
 //!             PointerClearance::Unobstructed,
 //!         ),
 //!         LogicalPointerEvent::mouse(
 //!             surface,
 //!             Some(second_tab_center),
-//!             SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+//!             HostPointerEvent::ButtonReleased(PointerButton::Primary),
 //!             PointerClearance::Unobstructed,
 //!         ),
 //!     ])?;

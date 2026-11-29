@@ -125,15 +125,9 @@ impl DesktopRouteFact {
         }
     }
 
-    /// Reports an exact hovered docking binding and desktop position while
-    /// delegating physical-to-logical conversion to the core reducer.
-    ///
-    /// This is the native backend path. The core validates the exact binding
-    /// against the registry state current at this edge's reducer ordinal, then
-    /// uses that same record's coordinate generation and transform. An adapter
-    /// must not query the pre-frame engine and echo a potentially stale local
-    /// point or generation into an ordered batch.
+    /// Creates an exact placement claim whose logical route core will derive.
     #[must_use]
+    #[cfg(test)]
     pub const fn dock_from_desktop_position(
         binding: ViewportBinding,
         position: Authority<PhysicalPoint>,

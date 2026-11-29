@@ -15,11 +15,10 @@ use crate::runtime::{
     DockspacePresentationCommandUnavailable, DockspacePresentationMenuAnchorKind,
     DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceRuntimeErrorKind,
     DockspaceSession, DockspaceVisualId, DockspaceVisualKind, HostCloseRequestOrigin,
-    HostFrameReport, HostInputOutcome, HostPointerInput, HostPointerRoute, PreparedSurfaceAction,
-    SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramStep, SurfacePointerButton,
-    SurfacePointerCancelReason, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerInput, SurfacePointerPosition, SurfacePointerReceiverFacts,
+    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
+    PreparedSurfaceAction, SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer,
+    SurfaceMeasurementRequest, SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramStep,
     SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceTabInput, SurfaceTabNavigation,
     SurfaceUnavailableReason, TabGroupDragRegionKind, TabListMenuMetrics, TabStripControlKind,
     TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
@@ -483,7 +482,7 @@ fn present_pointer_surface(session: &mut DockspaceSession) {
 
 fn submit_host_edges(
     session: &mut DockspaceSession,
-    edges: &[(SurfacePointerEvent, Option<LogicalPoint>)],
+    edges: &[(HostPointerEvent, Option<LogicalPoint>)],
 ) -> HostFrameReport {
     submit_host_edges_with(session, edges, |frame| {
         frame.measure_surface(SURFACE, metrics()).unwrap();
@@ -492,7 +491,7 @@ fn submit_host_edges(
 
 fn submit_host_edges_with(
     session: &mut DockspaceSession,
-    edges: &[(SurfacePointerEvent, Option<LogicalPoint>)],
+    edges: &[(HostPointerEvent, Option<LogicalPoint>)],
     measure: impl FnOnce(&mut crate::runtime::DockspaceHostFrame<'_>),
 ) -> HostFrameReport {
     session
@@ -513,10 +512,10 @@ fn submit_host_edges_with(
                 })
         })
         .collect::<Vec<_>>();
-    let retained_source = session.host_pointer_manipulation_surface(SurfacePointerId::new(1));
+    let retained_source = session.host_pointer_manipulation_surface(PointerId::new(1));
     // This recording host has no framework overlays; core resolves every lane.
     let inputs = edges.iter().zip(&hits).map(|((event, point), hit)| {
-        let mut facts = SurfacePointerReceiverFacts::unknown();
+        let mut facts = HostPointerReceiverFacts::unknown();
         let hover_route = if let (Some((surface, click, drag, hover)), Some(point)) = (hit, point) {
             facts = click.as_ref().map_or_else(
                 || facts.with_empty_delivery_lane(surface),
@@ -539,11 +538,11 @@ fn submit_host_edges_with(
             _ => hover_route,
         };
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             *event,
             manipulation,
             hover_route,
-            SurfacePointerCapture::None,
+            HostPointerCapture::None,
             facts,
         )
     });
@@ -773,26 +772,33 @@ fn external_journal_drag_exposes_core_drag_decoration_without_local_response() {
     let hover_receiver = session
         .bind_presented_receiver(&hover_descriptor)
         .expect("the hover descriptor binds to the exact presented output");
+    let surface = session
+        .presented_surface(SURFACE)
+        .expect("the source is presented");
+    let press_route = HostPointerRoute::new(surface, press);
+    let move_route = HostPointerRoute::new(surface, moved);
     session
-        .enable_surface_pointer(SURFACE)
-        .expect("the presented surface enables its pointer producer");
+        .enable_host_pointer()
+        .expect("the host enables its pointer producer");
 
-    let pointer = SurfacePointerId::new(1);
+    let pointer = PointerId::new(1);
     let mut drag = session.begin_host_frame().expect("drag frame begins");
-    drag.submit_surface_pointer_batch([
-        SurfacePointerInput::new(
+    drag.submit_host_pointer_batch([
+        HostPointerInput::new(
             pointer,
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-            SurfacePointerPosition::Known(press),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
+            press_route,
+            press_route,
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver),
         ),
-        SurfacePointerInput::new(
+        HostPointerInput::new(
             pointer,
-            SurfacePointerEvent::Moved,
-            SurfacePointerPosition::Known(moved),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::hover(&hover_receiver),
+            HostPointerEvent::Moved,
+            move_route,
+            move_route,
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::hover(&hover_receiver),
         ),
     ])
     .expect("the lossless journal crosses the core drag threshold");
@@ -841,14 +847,13 @@ fn external_journal_drag_exposes_core_drag_decoration_without_local_response() {
         .begin_host_frame()
         .expect("cancellation frame begins");
     cancel
-        .submit_surface_pointer(SurfacePointerInput::new(
+        .submit_host_pointer(HostPointerInput::new(
             pointer,
-            SurfacePointerEvent::StreamCancelled(
-                SurfacePointerCancelReason::ExplicitPlatformCancellation,
-            ),
-            SurfacePointerPosition::Known(moved),
-            SurfacePointerCapture::None,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
+            move_route,
+            move_route,
+            HostPointerCapture::None,
+            HostPointerReceiverFacts::unknown(),
         ))
         .expect("the provider explicitly cancels the active stream");
     for surface in [SURFACE, TARGET_SURFACE] {
@@ -868,20 +873,22 @@ fn external_journal_drag_exposes_core_drag_decoration_without_local_response() {
 
     let mut restart = session.begin_host_frame().expect("restart frame begins");
     restart
-        .submit_surface_pointer_batch([
-            SurfacePointerInput::new(
+        .submit_host_pointer_batch([
+            HostPointerInput::new(
                 pointer,
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
-                SurfacePointerPosition::Known(press),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&receiver),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
+                press_route,
+                press_route,
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&receiver),
             ),
-            SurfacePointerInput::new(
+            HostPointerInput::new(
                 pointer,
-                SurfacePointerEvent::Moved,
-                SurfacePointerPosition::Known(moved),
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::hover(&hover_receiver),
+                HostPointerEvent::Moved,
+                move_route,
+                move_route,
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::hover(&hover_receiver),
             ),
         ])
         .expect("a fresh journal stream starts after explicit cancellation");
@@ -1447,10 +1454,10 @@ fn host_tab_drag_into_its_source_pane_center_publishes_a_contained_preview() {
         &mut session,
         &[
             (
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(source),
             ),
-            (SurfacePointerEvent::Moved, Some(target)),
+            (HostPointerEvent::Moved, Some(target)),
         ],
     );
     assert!(session.has_active_gesture());
@@ -1485,15 +1492,15 @@ fn host_tab_drag_with_unknown_release_cancels_without_late_delivery() {
         &mut session,
         &[
             (
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(source),
             ),
-            (SurfacePointerEvent::Moved, Some(threshold)),
+            (HostPointerEvent::Moved, Some(threshold)),
         ],
     );
     assert!(session.has_active_gesture());
     // Leaving the qualified host route does not prove desktop outside-all authority.
-    submit_host_edges(&mut session, &[(SurfacePointerEvent::Moved, None)]);
+    submit_host_edges(&mut session, &[(HostPointerEvent::Moved, None)]);
     inspect_surface(&mut session, |plan| {
         assert!(
             program_drag_preview(plan).is_none(),
@@ -1503,7 +1510,7 @@ fn host_tab_drag_with_unknown_release_cancels_without_late_delivery() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             None,
         )],
     );
@@ -1635,7 +1642,7 @@ fn rear_contained_title_press_raises_before_any_drag_preview() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(point),
         )],
     );
@@ -1654,7 +1661,7 @@ fn rear_contained_title_press_raises_before_any_drag_preview() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(point),
         )],
     );
@@ -1775,7 +1782,7 @@ fn rear_contained_pane_press_raises_and_requests_the_exact_selected_pane_focus()
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(point),
         )],
     );
@@ -1808,14 +1815,14 @@ fn rear_contained_title_press_raises_before_host_drag_motion() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(point),
         )],
     );
     assert_eq!(contained_roster(&session), [FRONT_FLOATING, FLOATING]);
     assert!(session.has_active_gesture());
     present_pointer_surface(&mut session);
-    submit_host_edges(&mut session, &[(SurfacePointerEvent::Moved, Some(moved))]);
+    submit_host_edges(&mut session, &[(HostPointerEvent::Moved, Some(moved))]);
     assert!(session.has_active_gesture());
     inspect_surface(&mut session, |plan| {
         assert!(
@@ -1879,12 +1886,12 @@ fn contained_tab_exits_its_source_rect_then_redocks_through_the_pane_basin() {
         &mut session,
         &[
             (
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(initial),
             ),
-            (SurfacePointerEvent::Moved, Some(target)),
+            (HostPointerEvent::Moved, Some(target)),
             (
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 Some(target),
             ),
         ],
@@ -2072,10 +2079,10 @@ fn drop_guide_receivers_reject_targets_from_a_different_output() {
             session,
             &[
                 (
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
                     Some(press),
                 ),
-                (SurfacePointerEvent::Moved, Some(target)),
+                (HostPointerEvent::Moved, Some(target)),
             ],
         );
         assert!(session.has_active_gesture());
@@ -2212,12 +2219,12 @@ fn contained_release_commits_before_presentation_and_successor_disposition_canno
             &mut session,
             &[
                 (
-                    SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonPressed(PointerButton::Primary),
                     Some(point),
                 ),
-                (SurfacePointerEvent::Moved, Some(moved)),
+                (HostPointerEvent::Moved, Some(moved)),
                 (
-                    SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                    HostPointerEvent::ButtonReleased(PointerButton::Primary),
                     Some(moved),
                 ),
             ],
@@ -2285,14 +2292,14 @@ fn rear_contained_resize_press_raises_before_host_transform_motion() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(point),
         )],
     );
     assert_eq!(contained_roster(&session), [FRONT_FLOATING, FLOATING]);
     assert!(session.has_active_gesture());
     present_pointer_surface(&mut session);
-    submit_host_edges(&mut session, &[(SurfacePointerEvent::Moved, Some(moved))]);
+    submit_host_edges(&mut session, &[(HostPointerEvent::Moved, Some(moved))]);
     assert!(session.has_active_gesture());
     assert_eq!(
         contained_rect(&session),
@@ -2330,14 +2337,14 @@ fn rear_contained_tab_press_raises_before_drag_motion_and_requests_pane_focus() 
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(point),
         )],
     );
     assert_eq!(contained_roster(&session), [FRONT_FLOATING, FLOATING]);
     assert!(session.has_active_gesture());
     present_pointer_surface(&mut session);
-    submit_host_edges(&mut session, &[(SurfacePointerEvent::Moved, Some(moved))]);
+    submit_host_edges(&mut session, &[(HostPointerEvent::Moved, Some(moved))]);
     assert!(session.has_active_gesture());
     inspect_surface(&mut session, |plan| {
         let request = plan
@@ -2369,10 +2376,10 @@ fn rear_split_contained_tab_batch_raises_the_complete_root_before_dragging_an_it
         &mut session,
         &[
             (
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(point),
             ),
-            (SurfacePointerEvent::Moved, Some(moved)),
+            (HostPointerEvent::Moved, Some(moved)),
         ],
     );
     assert_eq!(contained_roster(&session), [FRONT_FLOATING, FLOATING]);
@@ -3121,7 +3128,7 @@ fn presented_host_splitter_edges_drive_the_core_resize_session() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(initial),
         )],
     );
@@ -3130,7 +3137,7 @@ fn presented_host_splitter_edges_drive_the_core_resize_session() {
     submit_host_edges(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(released),
         )],
     );

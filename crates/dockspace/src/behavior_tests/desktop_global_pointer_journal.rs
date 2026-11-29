@@ -15,8 +15,8 @@ use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerBut
 use dockspace::input::journal::{
     DesktopRouteFact, DesktopWorkAreaRoute, FiniteScrollVector, PointerCaptureOwner, PointerEdge,
     PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
-    PointerEventDeliveryOwner, PointerInputLease, PointerProviderScope, ScrollDeliveryEndpoint,
-    ScrollDelta, ScrollDeviceId, ScrollEdge, ScrollModifiers, ScrollMomentum, ScrollPhase,
+    PointerEventDeliveryOwner, PointerInputLease, ScrollDeliveryEndpoint, ScrollDeviceId,
+    ScrollEdge, ScrollEdgePhase, ScrollModifiers, ScrollMomentum, ValidatedScrollDelta,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverHoverHit,
@@ -1027,11 +1027,8 @@ fn pressed_desktop_close() -> PressedDesktopCloseFixture {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is admitted");
     let projection = interaction(&engine, SOURCE_SURFACE);
     let (close, point) = tab_close_point(projection, ItemId::new(1));
     let route = desktop_route(
@@ -1266,11 +1263,8 @@ fn desktop_native_fixture_from_workspace(
         .collect::<Vec<_>>();
     publish_surfaces(&mut engine, &mut host, surfaces);
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is admitted");
 
     DesktopNativeFixture {
         engine,
@@ -1360,11 +1354,8 @@ fn desktop_owned_child_fixture_from_workspace(
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("the owned child's desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("the owned child's native pointer provider is admitted");
 
     DesktopNativeFixture {
         engine,
@@ -1416,11 +1407,8 @@ fn desktop_drag_threshold_uses_physical_distance_across_surface_local_spaces() {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is reinstalled after coordinate setup");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is reinstalled after coordinate setup");
 
     let source_projection = interaction(&engine, SOURCE_SURFACE);
     let target_projection = interaction(&engine, TARGET_SURFACE);
@@ -3373,11 +3361,8 @@ fn reincarnated_native_drag() -> ReincarnatedNativeDragFixture {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("A2 desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("A2 native pointer provider is admitted");
     let target_point = arm_native_drag(
         &mut engine,
         &mut host,
@@ -3612,7 +3597,7 @@ fn native_preview_placement_for_work_area_scale(work_area_scale: f64) -> Physica
 }
 
 #[test]
-fn desktop_global_journal_native_placement_scales_grab_offset_and_size_once() {
+fn desktop_journal_native_placement_scales_grab_offset_and_size_once() {
     let one_x = native_preview_placement_for_work_area_scale(1.0);
     let two_x = native_preview_placement_for_work_area_scale(2.0);
     let outside = PhysicalPoint::new(1_000.0, 700.0).expect("outside-all point is finite");
@@ -3692,7 +3677,7 @@ fn native_preview_rejects_when_the_post_move_recovery_host_would_disappear() {
 }
 
 #[test]
-fn desktop_global_journal_requests_native_create_after_painted_outside_all_preview() {
+fn desktop_journal_requests_native_create_after_painted_outside_all_preview() {
     for control in [
         PlatformCapability::Supported,
         PlatformCapability::unknown(
@@ -3891,7 +3876,7 @@ fn desktop_global_journal_requests_native_create_after_painted_outside_all_previ
 }
 
 #[test]
-fn desktop_global_journal_unknown_work_area_clears_native_preview_without_fallback() {
+fn desktop_journal_unknown_work_area_clears_native_preview_without_fallback() {
     let ActiveNativeDragFixture {
         mut engine,
         mut host,
@@ -3939,7 +3924,7 @@ fn desktop_global_journal_unknown_work_area_clears_native_preview_without_fallba
 }
 
 #[test]
-fn desktop_global_journal_stale_work_area_generation_cannot_authorize_native_preview() {
+fn desktop_journal_stale_work_area_generation_cannot_authorize_native_preview() {
     let ActiveNativeDragFixture {
         mut engine,
         mut host,
@@ -4701,10 +4686,7 @@ fn stale_native_capture_without_a_gesture_is_a_consumed_no_op() {
         .retire_pointer_provider(provider)
         .expect("retirement clears the setup gesture");
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
         .expect("idle desktop provider is admitted");
     let route = desktop_route(
         target_binding,
@@ -5130,11 +5112,8 @@ fn desktop_scroll_delivery_route_is_independent_from_hover_route() {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is admitted");
 
     let source_projection = interaction(&engine, SOURCE_SURFACE);
     let source_region = source_projection
@@ -5177,12 +5156,12 @@ fn desktop_scroll_delivery_route_is_independent_from_hover_route() {
     let scroll = ScrollEdge::new(
         ScrollDeviceId::new(1),
         None,
-        ScrollPhase::Discrete,
-        Some(ScrollDelta::Lines(
+        ScrollEdgePhase::Discrete,
+        Some(ValidatedScrollDelta::Lines(
             FiniteScrollVector::new(-1.0, 0.0).expect("scroll delta is finite"),
         )),
-        Authority::Known(ScrollMomentum::Direct),
-        Authority::Known(ScrollModifiers::default()),
+        ScrollMomentum::Direct,
+        ScrollModifiers::default(),
         Authority::Known(endpoint),
     )
     .expect("discrete scroll edge is valid");
@@ -5310,11 +5289,8 @@ fn desktop_press_delivery_route_is_independent_from_hover_route() {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is admitted");
 
     let source_projection = interaction(&engine, SOURCE_SURFACE);
     let (close, source_point) = tab_close_point(source_projection, ItemId::new(1));
@@ -5386,7 +5362,7 @@ fn desktop_press_delivery_route_is_independent_from_hover_route() {
 /// different scale factors so a token match or an unconverted physical point
 /// cannot accidentally satisfy the target receipt.
 #[test]
-fn desktop_global_journal_uses_target_native_route_for_cross_surface_drop() {
+fn desktop_journal_uses_target_native_route_for_cross_surface_drop() {
     let (workspace, _source_tabs, target_tabs) = workspace();
     let mut engine = DockEngine::new(workspace, DockPolicy::default()).expect("valid engine");
     let mut host = TestPresentationHost::new(&mut engine);
@@ -5439,11 +5415,8 @@ fn desktop_global_journal_uses_target_native_route_for_cross_surface_drop() {
         ],
     );
     let provider = engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
-        .expect("desktop-global provider is admitted");
+        .create_test_native_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("native pointer provider is admitted");
 
     let source_projection = interaction(&engine, SOURCE_SURFACE);
     let target_projection = interaction(&engine, TARGET_SURFACE);

@@ -9,9 +9,8 @@ use crate::engine::transition::{SurfaceContributionOutcome, SurfaceContributionR
 use crate::engine::{CoreHostFrame, DockEngine, PendingMutation, PreparedSurfacePaintCandidate};
 use crate::input::intent::{Authority, PointerButton, PointerId};
 use crate::input::journal::{
-    HostLocalPointerRoute, PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind,
-    PointerEdgeLocation, PointerEdgeSequence, PointerStreamCancelReason,
-    SurfaceLocalPointerProvider,
+    HostLocalPointerProvider, HostLocalPointerRoute, PointerCancelReason, PointerCaptureOwner,
+    PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
 };
 use crate::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -154,7 +153,7 @@ fn core_receiver(
 
 fn submit_core_edge(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
     kind: PointerEdgeKind,
     route: HostLocalPointerRoute,
@@ -171,7 +170,7 @@ fn submit_core_edge(
         Authority::Known(PointerCaptureOwner::ProviderEndpoint),
     );
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             PointerEdgeJournal::new(
                 PointerEdgeSequence::new(previous),
@@ -219,12 +218,12 @@ fn submit_core_edge(
 
 fn submit_empty_core_pointer(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     previous: u64,
 ) {
     let through = PointerEdgeSequence::new(previous);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             provider,
             PointerEdgeJournal::new(through, through, Vec::new()).unwrap(),
         )
@@ -567,7 +566,7 @@ fn prepared_contained_contribution_is_rejected_after_same_frame_cancellation() {
         &mut frame,
         &provider,
         2,
-        PointerEdgeKind::StreamCancelled(PointerStreamCancelReason::ExplicitPlatformCancellation),
+        PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         HostLocalPointerRoute::new(authority, moved),
         None,
     );
@@ -616,12 +615,12 @@ fn cancelled_presented_resize_cannot_rearm_title_resize_or_tab_from_old_projecti
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::Moved,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             )])
             .unwrap();
         let (tab, splitter) = {
@@ -667,12 +666,12 @@ fn cancelled_presented_resize_cannot_rearm_title_resize_or_tab_from_old_projecti
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
-                Event::StreamCancelled(SurfacePointerCancelReason::ExplicitPlatformCancellation),
+                PointerId::new(1),
+                Event::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             )])
             .unwrap();
         frame
@@ -694,21 +693,20 @@ fn cancelled_presented_resize_cannot_rearm_title_resize_or_tab_from_old_projecti
         frame
             .submit_host_pointer_batch([
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    Event::ButtonPressed(SurfacePointerButton::Primary),
+                    PointerId::new(1),
+                    Event::ButtonPressed(PointerButton::Primary),
                     press_route,
                     press_route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(&receiver)
-                        .with_clear_hover_lane(&surface),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
                 ),
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     Event::Moved,
                     move_route,
                     move_route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                 ),
             ])
             .unwrap();
@@ -725,12 +723,12 @@ fn cancelled_presented_resize_cannot_rearm_title_resize_or_tab_from_old_projecti
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
-                Event::ButtonReleased(SurfacePointerButton::Primary),
+                PointerId::new(1),
+                Event::ButtonReleased(PointerButton::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             )])
             .unwrap();
         frame

@@ -6,7 +6,7 @@
 
 use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerOwner, NativeSurfaceCloseRequest,
+    NativePointerOwner, NativeSurfaceCloseRequest, PointerId,
 };
 
 use super::close::{begin_model_cancellation, observe_model_close};
@@ -72,7 +72,7 @@ fn commit_frame(native: &mut NativeCoordinator, budget: &mut NativeInputBudget) 
 
 fn unknown_move() -> NativePointerInput {
     NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,

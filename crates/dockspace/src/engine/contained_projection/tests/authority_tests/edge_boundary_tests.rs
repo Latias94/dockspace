@@ -118,12 +118,12 @@ fn submit_boundary_edge(
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
         )])
         .unwrap();
     // A successful release commits durable geometry and can request new
@@ -185,7 +185,7 @@ fn contained_title_drag_recovers_full_chrome_inside_toolbar_bounds() {
             &mut session,
             bounds,
             moved,
-            Event::ButtonReleased(SurfacePointerButton::Primary),
+            Event::ButtonReleased(PointerButton::Primary),
         );
         assert!(!session.has_active_gesture());
         assert_eq!(session.view().contained(FLOATING).unwrap().rect(), expected);
@@ -226,7 +226,7 @@ fn fractional_contained_title_translation_projects_and_commits_its_canonical_rec
         &mut session,
         bounds,
         moved,
-        Event::ButtonReleased(SurfacePointerButton::Primary),
+        Event::ButtonReleased(PointerButton::Primary),
     );
     assert!(!session.has_active_gesture());
     let durable = session.view().contained(FLOATING).unwrap().rect();
@@ -264,7 +264,7 @@ fn oversized_contained_title_drag_preserves_size_instead_of_forcing_full_title_v
         &mut session,
         bounds,
         moved,
-        Event::ButtonReleased(SurfacePointerButton::Primary),
+        Event::ButtonReleased(PointerButton::Primary),
     );
     assert!(!session.has_active_gesture());
     assert_eq!(session.view().contained(FLOATING).unwrap().rect(), expected);
@@ -300,7 +300,7 @@ fn cancelling_a_tab_group_drag_at_toolbar_bounds_restores_its_real_pane_content(
             &mut session,
             bounds,
             moved,
-            Event::StreamCancelled(SurfacePointerCancelReason::ExplicitPlatformCancellation),
+            Event::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         );
         assert!(!session.has_active_gesture());
         assert_eq!(session.workspace(), &durable);

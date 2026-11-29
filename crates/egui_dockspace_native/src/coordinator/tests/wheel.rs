@@ -1,10 +1,9 @@
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton, NativePointerEvent,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativeReceiverAnswer, NativeScrollDelta, NativeScrollDeviceId, NativeScrollEvent,
-    NativeScrollModifiers, NativeScrollMomentum, NativeScrollPhase, NativeScrollSequenceId,
-    NativeSurfaceBinding, SurfaceUnavailableReason,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativeReceiverAnswer, NativeSurfaceBinding,
+    PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+    ScrollMomentum, ScrollPhase, ScrollSequenceId, SurfaceUnavailableReason,
 };
 use eframe::egui::{self, ViewportId};
 use winit::dpi::PhysicalPosition;
@@ -61,14 +60,14 @@ fn wheel_translation_preserves_event_time_routes_position_and_modifiers() {
 
     let actual = NativePointerTranslator::default().translate(&record, |_| None);
     let expected = NativePointerInput::new(
-        NativePointerId::new(1),
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(1),
-            NativeScrollPhase::Discrete {
-                delta: NativeScrollDelta::Lines { x: 1.25, y: -3.5 },
+        PointerId::new(1),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(1),
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::Lines { x: 1.25, y: -3.5 },
             },
-            NativeScrollMomentum::Unknown,
-            NativeScrollModifiers::Exact {
+            ScrollMomentum::Unknown,
+            ScrollModifiers::Exact {
                 shift: true,
                 control: false,
                 alt: true,
@@ -110,14 +109,14 @@ fn wheel_translation_never_upgrades_missing_event_time_facts() {
         panic!("unknown hover must not request a work-area binding")
     });
     let expected = NativePointerInput::new(
-        NativePointerId::new(1),
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(1),
-            NativeScrollPhase::Discrete {
-                delta: NativeScrollDelta::PhysicalPixels { x: 4.0, y: -8.0 },
+        PointerId::new(1),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(1),
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::PhysicalPixels { x: 4.0, y: -8.0 },
             },
-            NativeScrollMomentum::Unknown,
-            NativeScrollModifiers::Unknown,
+            ScrollMomentum::Unknown,
+            ScrollModifiers::Unknown,
         )),
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -154,8 +153,8 @@ fn device_removal_forgets_mouse_and_scroll_without_reusing_their_identities() {
     assert_eq!(
         translator.translate_for_test_device(&press, 303, |_| None),
         NativePointerTranslation::Input(NativePointerInput::new(
-            NativePointerId::new(3),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(3),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
                 NativePointerHover::Unknown,
@@ -168,12 +167,12 @@ fn device_removal_forgets_mouse_and_scroll_without_reusing_their_identities() {
     assert_eq!(
         translator.translate_for_test_device(&started, 303, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-            NativePointerId::new(4),
-            NativeScrollDeviceId::new(4),
+            PointerId::new(4),
+            ScrollDeviceId::new(4),
             Some(binding),
-            NativeScrollPhase::Begin {
-                sequence: NativeScrollSequenceId::new(2),
-                delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            ScrollPhase::Begin {
+                sequence: ScrollSequenceId::new(2),
+                delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
             },
         )),
     );
@@ -206,12 +205,12 @@ fn removed_device_ignores_wheel_moved_and_ended_until_a_new_phase_begins() {
     assert_eq!(
         translator.translate_for_test_device(&started, 304, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-            NativePointerId::new(2),
-            NativeScrollDeviceId::new(2),
+            PointerId::new(2),
+            ScrollDeviceId::new(2),
             Some(binding),
-            NativeScrollPhase::Begin {
-                sequence: NativeScrollSequenceId::new(2),
-                delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            ScrollPhase::Begin {
+                sequence: ScrollSequenceId::new(2),
+                delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
             },
         ))
     );
@@ -229,9 +228,9 @@ fn destroyed_delivery_binding_suppresses_tails_before_a_successor_sequence() {
     let mut translator = NativePointerTranslator::default();
     let expected_first = phaseful_scroll_input(
         Some(first),
-        NativeScrollPhase::Begin {
-            sequence: NativeScrollSequenceId::new(1),
-            delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+        ScrollPhase::Begin {
+            sequence: ScrollSequenceId::new(1),
+            delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
         },
     );
     assert_eq!(
@@ -257,9 +256,9 @@ fn destroyed_delivery_binding_suppresses_tails_before_a_successor_sequence() {
 
     let expected_second = phaseful_scroll_input(
         Some(second),
-        NativeScrollPhase::Begin {
-            sequence: NativeScrollSequenceId::new(2),
-            delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+        ScrollPhase::Begin {
+            sequence: ScrollSequenceId::new(2),
+            delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
         },
     );
     assert_eq!(
@@ -276,9 +275,9 @@ fn destroyed_delivery_binding_suppresses_tails_before_a_successor_sequence() {
     let successor_update = phaseful_scroll_record(6, second_window, second, TouchPhase::Moved, 2.0);
     let expected_update = phaseful_scroll_input(
         Some(second),
-        NativeScrollPhase::Update {
-            sequence: NativeScrollSequenceId::new(2),
-            delta: NativeScrollDelta::Lines { x: 0.0, y: 2.0 },
+        ScrollPhase::Update {
+            sequence: ScrollSequenceId::new(2),
+            delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
         },
     );
     assert_eq!(
@@ -300,24 +299,24 @@ fn destroying_one_binding_preserves_another_devices_live_scroll_sequence() {
     assert_eq!(
         translator.translate_for_test_device(&first_begin, 101, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-            NativePointerId::new(1),
-            NativeScrollDeviceId::new(1),
+            PointerId::new(1),
+            ScrollDeviceId::new(1),
             Some(first),
-            NativeScrollPhase::Begin {
-                sequence: NativeScrollSequenceId::new(1),
-                delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            ScrollPhase::Begin {
+                sequence: ScrollSequenceId::new(1),
+                delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
             },
         ))
     );
     assert_eq!(
         translator.translate_for_test_device(&second_begin, 202, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-            NativePointerId::new(2),
-            NativeScrollDeviceId::new(2),
+            PointerId::new(2),
+            ScrollDeviceId::new(2),
             Some(second),
-            NativeScrollPhase::Begin {
-                sequence: NativeScrollSequenceId::new(2),
-                delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 2.0 }),
+            ScrollPhase::Begin {
+                sequence: ScrollSequenceId::new(2),
+                delta: Some(ScrollDelta::Lines { x: 0.0, y: 2.0 }),
             },
         ))
     );
@@ -330,12 +329,12 @@ fn destroying_one_binding_preserves_another_devices_live_scroll_sequence() {
     assert_eq!(
         translator.translate_for_test_device(&second_update, 202, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input_for_device(
-            NativePointerId::new(2),
-            NativeScrollDeviceId::new(2),
+            PointerId::new(2),
+            ScrollDeviceId::new(2),
             Some(second),
-            NativeScrollPhase::Update {
-                sequence: NativeScrollSequenceId::new(2),
-                delta: NativeScrollDelta::Lines { x: 0.0, y: 3.0 },
+            ScrollPhase::Update {
+                sequence: ScrollSequenceId::new(2),
+                delta: ScrollDelta::Lines { x: 0.0, y: 3.0 },
             },
         )),
         "destroying device A's binding must not reset device B's sequence"
@@ -634,29 +633,24 @@ fn mouse_press_record(
 
 fn phaseful_scroll_input(
     delivery: Option<NativeSurfaceBinding>,
-    phase: NativeScrollPhase,
+    phase: ScrollPhase,
 ) -> NativePointerInput {
-    phaseful_scroll_input_for_device(
-        NativePointerId::new(1),
-        NativeScrollDeviceId::new(1),
-        delivery,
-        phase,
-    )
+    phaseful_scroll_input_for_device(PointerId::new(1), ScrollDeviceId::new(1), delivery, phase)
 }
 
 fn phaseful_scroll_input_for_device(
-    pointer: NativePointerId,
-    device: NativeScrollDeviceId,
+    pointer: PointerId,
+    device: ScrollDeviceId,
     delivery: Option<NativeSurfaceBinding>,
-    phase: NativeScrollPhase,
+    phase: ScrollPhase,
 ) -> NativePointerInput {
     NativePointerInput::new(
         pointer,
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
+        NativePointerEvent::Scrolled(ScrollEvent::new(
             device,
             phase,
-            NativeScrollMomentum::Unknown,
-            NativeScrollModifiers::Unknown,
+            ScrollMomentum::Unknown,
+            ScrollModifiers::Unknown,
         )),
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,
@@ -696,9 +690,9 @@ fn cross_window_started_cancels_orphaned_scroll_and_begins_on_target_window() {
         translator.translate(&first_start, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input(
             Some(first),
-            NativeScrollPhase::Begin {
-                sequence: NativeScrollSequenceId::new(1),
-                delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            ScrollPhase::Begin {
+                sequence: ScrollSequenceId::new(1),
+                delta: Some(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
             },
         ))
     );
@@ -707,16 +701,16 @@ fn cross_window_started_cancels_orphaned_scroll_and_begins_on_target_window() {
         NativePointerTranslation::Restart {
             cancelled: phaseful_scroll_input(
                 Some(second),
-                NativeScrollPhase::Cancel {
-                    sequence: NativeScrollSequenceId::new(1),
-                    reason: dockspace::runtime::NativeScrollCancelReason::PlatformCancelled,
+                ScrollPhase::Cancel {
+                    sequence: ScrollSequenceId::new(1),
+                    reason: dockspace::runtime::ScrollCancelReason::PlatformCancelled,
                 },
             ),
             pressed: phaseful_scroll_input(
                 Some(second),
-                NativeScrollPhase::Begin {
-                    sequence: NativeScrollSequenceId::new(2),
-                    delta: Some(NativeScrollDelta::Lines { x: 0.0, y: 2.0 }),
+                ScrollPhase::Begin {
+                    sequence: ScrollSequenceId::new(2),
+                    delta: Some(ScrollDelta::Lines { x: 0.0, y: 2.0 }),
                 },
             ),
         }
@@ -730,9 +724,9 @@ fn cross_window_started_cancels_orphaned_scroll_and_begins_on_target_window() {
         translator.translate(&second_move, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input(
             Some(second),
-            NativeScrollPhase::Update {
-                sequence: NativeScrollSequenceId::new(2),
-                delta: NativeScrollDelta::Lines { x: 0.0, y: 3.0 },
+            ScrollPhase::Update {
+                sequence: ScrollSequenceId::new(2),
+                delta: ScrollDelta::Lines { x: 0.0, y: 3.0 },
             },
         ))
     );
@@ -763,8 +757,8 @@ fn retired_scroll_allows_discrete_wheel_on_another_live_window() {
         translator.translate(&second_wheel, |_| None),
         NativePointerTranslation::Input(phaseful_scroll_input(
             Some(second),
-            NativeScrollPhase::Discrete {
-                delta: NativeScrollDelta::Lines { x: 0.0, y: -2.0 },
+            ScrollPhase::Discrete {
+                delta: ScrollDelta::Lines { x: 0.0, y: -2.0 },
             },
         ))
     );

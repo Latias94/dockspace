@@ -128,10 +128,6 @@ impl CoreHostFrame {
         self.frozen_pointer_presentations.clear();
         #[cfg(test)]
         self.frozen_prepared_presentations.clear();
-        let pointer_surface = self
-            .pointer_provider
-            .and_then(|lease| lease.scope().surface_local())
-            .map(|scope| scope.surface());
         for surface in self.frozen_presentation_roster.surfaces() {
             let Some(projection) = self
                 .candidate
@@ -146,16 +142,14 @@ impl CoreHostFrame {
                 surface,
                 JournalSurfacePresentation::from_interaction(projection),
             );
-            if pointer_surface.is_none_or(|expected| expected == surface) {
-                self.frozen_pointer_outputs.insert(
-                    surface,
-                    PointerReceiverPresentedOutput::from_interaction(projection),
-                );
-                self.frozen_pointer_presentations.insert(
-                    surface,
-                    JournalSurfacePresentation::from_interaction(projection),
-                );
-            }
+            self.frozen_pointer_outputs.insert(
+                surface,
+                PointerReceiverPresentedOutput::from_interaction(projection),
+            );
+            self.frozen_pointer_presentations.insert(
+                surface,
+                JournalSurfacePresentation::from_interaction(projection),
+            );
         }
     }
 

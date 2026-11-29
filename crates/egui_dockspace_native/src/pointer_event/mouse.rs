@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use dockspace::runtime::{NativePointerButton, NativePointerEvent, NativeWindowBinding};
+use dockspace::runtime::{NativePointerEvent, NativeWindowBinding, PointerButton};
 use winit::event::PointerPressToken;
 
 use crate::event::{NativePointerRouteSnapshot, NativePointerRoutes};
@@ -11,7 +11,7 @@ use super::exact_delivery_binding;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct NativeMouseState {
-    buttons: BTreeMap<NativePointerButton, ButtonState>,
+    buttons: BTreeMap<PointerButton, ButtonState>,
     capture: Option<NativeWindowBinding>,
 }
 
@@ -45,7 +45,7 @@ pub(super) fn mouse_press_transition<T: Eq>(
 
 impl NativeMouseState {
     pub(super) const fn button_slot_capacity_bytes() -> usize {
-        size_of::<NativePointerButton>() + size_of::<ButtonState>()
+        size_of::<PointerButton>() + size_of::<ButtonState>()
     }
 
     pub(super) fn owned_button_capacity_bytes(&self) -> usize {
@@ -61,14 +61,11 @@ impl NativeMouseState {
             && self.capture.is_none()
     }
 
-    pub(super) fn is_pressed(&self, button: NativePointerButton) -> bool {
+    pub(super) fn is_pressed(&self, button: PointerButton) -> bool {
         self.active_press(button).is_some()
     }
 
-    pub(super) fn active_press(
-        &self,
-        button: NativePointerButton,
-    ) -> Option<Option<&PointerPressToken>> {
+    pub(super) fn active_press(&self, button: PointerButton) -> Option<Option<&PointerPressToken>> {
         match self.buttons.get(&button) {
             Some(ButtonState::Active { primary_press, .. }) => Some(primary_press.as_ref()),
             Some(ButtonState::Ended) | None => None,
@@ -76,14 +73,14 @@ impl NativeMouseState {
     }
 
     pub(super) fn starts_primary_press(&self, observed: Option<&PointerPressToken>) -> bool {
-        mouse_press_transition(self.active_press(NativePointerButton::Primary), observed)
+        mouse_press_transition(self.active_press(PointerButton::Primary), observed)
             != MouseTransition::Ignore
     }
 
     /// A real mouse down may replace a sequence whose release never arrived.
     pub(super) fn press(
         &mut self,
-        button: NativePointerButton,
+        button: PointerButton,
         routes: NativePointerRoutes,
         observed: Option<&PointerPressToken>,
     ) -> MouseTransition {
@@ -96,7 +93,7 @@ impl NativeMouseState {
         }
         self.observe_routes(routes);
         self.begin_button(button, routes);
-        if button == NativePointerButton::Primary
+        if button == PointerButton::Primary
             && let Some(ButtonState::Active { primary_press, .. }) = self.buttons.get_mut(&button)
         {
             *primary_press = observed.cloned();
@@ -134,7 +131,7 @@ impl NativeMouseState {
             }
             NativePointerEvent::CaptureChanged => {
                 if let Some(ButtonState::Active { primary_press, .. }) =
-                    self.buttons.get_mut(&NativePointerButton::Primary)
+                    self.buttons.get_mut(&PointerButton::Primary)
                 {
                     *primary_press = None;
                 }
@@ -147,7 +144,7 @@ impl NativeMouseState {
         MouseTransition::Forward
     }
 
-    fn begin_button(&mut self, button: NativePointerButton, routes: NativePointerRoutes) {
+    fn begin_button(&mut self, button: PointerButton, routes: NativePointerRoutes) {
         let delivery = exact_delivery_binding(routes.delivery());
         match self.buttons.get_mut(&button) {
             Some(ButtonState::Active { origin, .. }) => {
@@ -193,7 +190,7 @@ impl NativeMouseState {
 
     pub(super) fn active_origin_mismatch(&self, routes: NativePointerRoutes) -> bool {
         self.buttons
-            .get(&NativePointerButton::Primary)
+            .get(&PointerButton::Primary)
             .is_some_and(|state| {
                 matches!(state, ButtonState::Active { origin: Some(origin), .. }
                 if exact_delivery_binding(routes.delivery()) != Some(*origin))

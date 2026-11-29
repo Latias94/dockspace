@@ -10,13 +10,12 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PointerEventMetadata, PresentedDockReceiver,
-    PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
-    UniformSurfaceMetrics,
+    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostPointerCapture,
+    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PaintedSurfaceOutput, PointerButton as Button, PointerEventMetadata, PointerId,
+    PresentedDockReceiver, PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+    SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -277,21 +276,21 @@ fn drag_onto(
     let start = source.center();
     let moved = LogicalPoint::new(start.x() + 32.0, start.y()).unwrap();
     let press = HostPointerInput::new(
-        SurfacePointerId::new(1),
+        PointerId::new(1),
         Event::ButtonPressed(Button::Primary),
         HostPointerRoute::new(surface, start),
         HostPointerRoute::new(surface, start),
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(source),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(source),
     );
     let target_edge = |event| {
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::new(surface, moved),
             HostPointerRoute::new(surface, target.center()),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(source).with_hover(target),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(source).with_hover(target),
         )
         .with_metadata(PointerEventMetadata::unknown().with_docking_enabled(true))
     };

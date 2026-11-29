@@ -373,7 +373,7 @@ When the host proves that no framework widget blocks docking at an edge, a
 queried `HostPointerHit` can build facts with `unobstructed_receiver_facts`.
 It preserves the independent click and drag winners, including known-empty
 lanes. For hosts assembling facts separately, use
-`SurfacePointerReceiverFacts::with_clear_hover_lane` with that exact presented
+`HostPointerReceiverFacts::with_clear_hover_lane` with that exact presented
 surface. Both paths leave the framework-clearance proof with the host.
 Core resolves the semantic hover winner after earlier edges have
 reduced, so a single batch can suppress its complete moving source without
@@ -673,7 +673,7 @@ a later real Move or Release; it cannot restore an earlier preview or change an
 already frozen release.
 
 For modifier-only input, submit
-`SurfacePointerEvent::DockingEnabledChanged { enabled }` in the same ordered
+`HostPointerEvent::DockingEnabledChanged { enabled }` in the same ordered
 host/surface batch and name the matching active pointer. This semantic control
 requires no route, receiver or invented motion and does not advance pointer
 sequence numbers. Managed native hosts instead record

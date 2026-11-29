@@ -5,7 +5,7 @@
 
 use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerOwner,
+    NativePointerOwner, PointerId,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton, PointerEventFacts, PointerWindowRoute};
@@ -439,7 +439,7 @@ fn atomic_core_suffix_commits_before_the_frozen_boundary_can_cancel() {
         .session
         .record_native_pointer_batch((0..257).map(|_| {
             NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,

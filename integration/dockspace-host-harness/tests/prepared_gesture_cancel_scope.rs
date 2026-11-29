@@ -7,12 +7,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerInput,
-    HostPointerRoute, PresentedDockReceiver, PresentedDockspaceSurface,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCancelReason, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerCapture,
+    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PointerButton as Button, PointerCancelReason, PointerId, PresentedDockReceiver,
+    PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -38,12 +38,12 @@ fn pointer_edge(
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(pointer),
+            PointerId::new(pointer),
             event,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(receiver).with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(receiver).with_clear_hover_lane(&surface),
         )])
         .unwrap();
     assert!(!commit(frame).workspace_changed());
@@ -122,7 +122,7 @@ fn direct_prepared_cancel_cannot_cancel_a_successor_gesture_at_the_same_version(
         surface,
         &receiver,
         1,
-        Event::StreamCancelled(SurfacePointerCancelReason::ExplicitPlatformCancellation),
+        Event::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
     );
     assert!(!session.has_active_gesture());
     pointer_edge(

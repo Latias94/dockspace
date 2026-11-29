@@ -8,10 +8,10 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockPresentationConfig, DockspaceDropDirection as Direction, DockspaceGuideScope as Scope,
-    DockspaceHostFrame, DockspaceSession, HostPointerInput, HostPointerRoute,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostPointerCapture, HostPointerEvent as Event,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton as Button,
+    PointerId, SurfacePaintProgramStep as Step, SurfacePresentationResult,
+    SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -139,12 +139,12 @@ fn every_visible_guide_center_keeps_its_identity_in_compact_scaled_and_occluded_
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::ButtonPressed(Button::Primary),
                 press,
                 press,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
             ))
             .unwrap();
         commit_deferred(frame);
@@ -176,12 +176,12 @@ fn every_visible_guide_center_keeps_its_identity_in_compact_scaled_and_occluded_
             let mut frame = session.begin_host_frame().unwrap();
             frame
                 .submit_host_pointer(HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     Event::Moved,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&presented),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&presented),
                 ))
                 .unwrap();
             let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
@@ -299,12 +299,12 @@ fn review_aiming_at_the_visible_inner_left_guide_selects_the_inner_left_operatio
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::ButtonPressed(Button::Primary),
             press,
             press,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&presented),
         ))
         .unwrap();
     commit_deferred(frame);
@@ -314,12 +314,12 @@ fn review_aiming_at_the_visible_inner_left_guide_selects_the_inner_left_operatio
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::Moved,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&presented),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&presented),
         ))
         .unwrap();
     let plan = frame.paint_plan(SURFACE).unwrap().unwrap();

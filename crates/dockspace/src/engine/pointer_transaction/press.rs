@@ -29,18 +29,7 @@ impl DockEngine {
         let stream = owner.stream();
         let expected_delivery =
             match stream.lease().scope() {
-                PointerProviderScope::SurfaceLocal(_) | PointerProviderScope::HostLocal(_) => {
-                    PointerEventDeliveryOwner::ProviderEndpoint
-                }
-                PointerProviderScope::DesktopGlobal => {
-                    let binding = desktop_delivery_route
-                        .and_then(DesktopRouteValidation::dock_route)
-                        .map(|route| route.binding())
-                        .ok_or(EngineError::ReductionCauseInvariant {
-                            detail: "desktop primary press has no exact hovered source binding",
-                        })?;
-                    PointerEventDeliveryOwner::Native(binding.window())
-                }
+                PointerProviderScope::HostLocal(_) => PointerEventDeliveryOwner::ProviderEndpoint,
                 PointerProviderScope::NativeJoined(_) => {
                     let binding = match owner.lane() {
                     GestureLane::NativeLocal { binding, .. } => binding,

@@ -12,9 +12,9 @@ use dockspace::model::{
     SurfaceId,
 };
 use dockspace::runtime::{
-    DockspaceContextMenuRequest, DockspaceReceiverRole, DockspaceTouchEvent, HostPointerInput,
-    HostPointerRoute, PointerDeviceKind, PointerEventMetadata, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
+    DockspaceContextMenuRequest, DockspaceReceiverRole, DockspaceTouchEvent, HostPointerCapture,
+    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePresentationResult,
     SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
 };
 use egui::accesskit::Role;
@@ -1999,12 +1999,12 @@ fn output_hook_panic_rolls_back_a_real_selection_and_never_replays_its_raw_press
         probe
             .submit_host_pointer(
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
-                    SurfacePointerEvent::Moved,
+                    PointerId::new(1),
+                    HostPointerEvent::Moved,
                     HostPointerRoute::Unknown,
                     HostPointerRoute::Unknown,
-                    SurfacePointerCapture::Unknown,
-                    SurfacePointerReceiverFacts::unknown(),
+                    HostPointerCapture::Unknown,
+                    HostPointerReceiverFacts::unknown(),
                 )
                 .with_metadata(PointerEventMetadata::new(
                     PointerDeviceKind::Unknown,

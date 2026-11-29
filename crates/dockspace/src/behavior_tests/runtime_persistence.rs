@@ -10,11 +10,10 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceErrorKind,
-    DockspaceRuntimeErrorKind, DockspaceSession, HostInputOutcome, HostWindowToken,
-    NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerInput, SurfacePointerPosition,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceRuntimeErrorKind, DockspaceSession, HostInputOutcome, HostPointerCapture,
+    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    HostWindowToken, NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer, PointerId,
+    SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x73; 16]);
@@ -151,45 +150,6 @@ fn persistent_session_with_first_item() -> (DockspaceSession, ItemId) {
         DockspaceSession::from_persistent_layout(layout([first]), DockPolicy::default(), bootstrap)
             .expect("the target session builds");
     (session, first)
-}
-
-fn present_surface_for_pointer(session: &mut DockspaceSession) {
-    let mut measure = session
-        .begin_host_frame()
-        .expect("the measurement frame begins");
-    measure
-        .measure_surface(SURFACE, metrics())
-        .expect("the pointer fixture measures");
-    measure.commit().expect("the measurement frame commits");
-
-    let mut paint = session.begin_host_frame().expect("the paint frame begins");
-    let receipt = paint
-        .paint_plan(SURFACE)
-        .expect("the paint phase opens")
-        .expect("the pointer fixture surface is paintable")
-        .execute_surface_program(|_| Ok::<(), ()>(()))
-        .expect("the pointer fixture executes the complete surface program");
-    paint
-        .confirm_surface_painted(receipt)
-        .expect("the exact surface output was painted");
-    let mut report = paint.commit().expect("the paint frame commits");
-    let mut outputs = report.take_painted_outputs();
-    assert_eq!(
-        outputs.len(),
-        1,
-        "the pointer fixture must produce one output"
-    );
-    let output = outputs.pop().expect("one output was asserted");
-    session
-        .report_surface_presentation(output, SurfacePresentationResult::Presented)
-        .expect("the output presentation is recorded");
-    let mut settle = session
-        .begin_host_frame()
-        .expect("the presentation settlement frame begins");
-    settle
-        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-        .expect("the settlement frame retains the ready surface");
-    settle.commit().expect("the presentation settles");
 }
 
 #[test]
@@ -413,14 +373,13 @@ fn prepared_restore_stales_when_document_sidecars_change() {
 }
 
 #[test]
-fn live_restore_rejects_non_empty_surface_pointer_input_before_advancing_it() {
+fn live_restore_rejects_non_empty_host_pointer_input_before_advancing_it() {
     let (bytes, first, second) = saved_document_with_two_items();
     let (mut target, target_first) = persistent_session_with_first_item();
     assert_eq!(first, target_first);
-    present_surface_for_pointer(&mut target);
     target
-        .enable_surface_pointer(SURFACE)
-        .expect("the presented surface enables pointer input");
+        .enable_host_pointer()
+        .expect("the host enables pointer input");
     let prepared = target
         .prepare_document_restore_json(&bytes, |document, key| {
             document == DOCUMENT && matches!(key, "pane:first" | "pane:second")
@@ -431,14 +390,13 @@ fn live_restore_rejects_non_empty_surface_pointer_input_before_advancing_it() {
         .begin_document_restore_frame(&prepared)
         .expect("the restore frame begins");
     let error = restore
-        .submit_surface_pointer(SurfacePointerInput::new(
-            SurfacePointerId::new(1),
-            SurfacePointerEvent::Moved,
-            SurfacePointerPosition::Known(
-                LogicalPoint::new(16.0, 16.0).expect("the pointer position validates"),
-            ),
-            SurfacePointerCapture::Unknown,
-            SurfacePointerReceiverFacts::unknown(),
+        .submit_host_pointer(HostPointerInput::new(
+            PointerId::new(1),
+            HostPointerEvent::Moved,
+            HostPointerRoute::Unknown,
+            HostPointerRoute::Unknown,
+            HostPointerCapture::Unknown,
+            HostPointerReceiverFacts::unknown(),
         ))
         .expect_err("document replacement must reject later physical input");
     assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
@@ -613,8 +571,8 @@ fn managed_native_restore_joins_the_native_host_frame_atomically() {
 fn managed_restore_resumes_a_budget_paused_candidate_before_admitting_new_document_items() {
     use dockspace::runtime::{
         NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
-        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerId,
-        NativePointerInput, NativePointerOwner,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, PointerId,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -643,7 +601,7 @@ fn managed_restore_resumes_a_budget_paused_candidate_before_admitting_new_docume
     let before = target.version();
     target
         .record_native_pointer(NativePointerInput::new(
-            NativePointerId::new(1),
+            PointerId::new(1),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,

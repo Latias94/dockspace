@@ -17,10 +17,10 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceReceiverDescriptor,
-    DockspaceSession, DockspaceVisualId, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
-    PointerDeviceKind, PointerEventMetadata, SurfacePaintDisposition, SurfacePaintPlan,
+    DockspaceSession, DockspaceVisualId, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata,
+    PointerId, SurfacePaintDisposition, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
     SurfacePresentationResult, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
     SurfaceWork, UniformSurfaceMetrics,
 };
@@ -350,11 +350,11 @@ impl Harness {
         harness
     }
 
-    fn update(&mut self, scenario: Scenario, pointer_event: Option<SurfacePointerEvent>) {
+    fn update(&mut self, scenario: Scenario, pointer_event: Option<HostPointerEvent>) {
         let alternate = self.step % 2 == 1;
         let pointer = pointer_event.map(|event| {
             let drag = self.drag.unwrap();
-            let point = if matches!(event, SurfacePointerEvent::ButtonPressed(_)) {
+            let point = if matches!(event, HostPointerEvent::ButtonPressed(_)) {
                 drag.start
             } else {
                 drag.end
@@ -375,25 +375,18 @@ impl Harness {
             let surface = hit.surface();
             let facts = hit.unobstructed_receiver_facts();
             let route = HostPointerRoute::new(surface, point);
-            let capture = if matches!(event, SurfacePointerEvent::ButtonReleased(_)) {
-                SurfacePointerCapture::None
+            let capture = if matches!(event, HostPointerEvent::ButtonReleased(_)) {
+                HostPointerCapture::None
             } else {
-                SurfacePointerCapture::ProviderEndpoint
+                HostPointerCapture::ProviderEndpoint
             };
             frame
                 .submit_host_pointer(
-                    HostPointerInput::new(
-                        SurfacePointerId::new(1),
-                        event,
-                        route,
-                        route,
-                        capture,
-                        facts,
-                    )
-                    .with_metadata(PointerEventMetadata::new(
-                        PointerDeviceKind::Mouse,
-                        Duration::from_millis(self.step),
-                    )),
+                    HostPointerInput::new(PointerId::new(1), event, route, route, capture, facts)
+                        .with_metadata(PointerEventMetadata::new(
+                            PointerDeviceKind::Mouse,
+                            Duration::from_millis(self.step),
+                        )),
                 )
                 .unwrap();
         }
@@ -431,7 +424,7 @@ impl Harness {
         let (sink, receipt) = RecordingSink::encode(plan);
         frame.confirm_surface_painted(receipt).unwrap();
         let mut report = frame.commit().unwrap();
-        let released = matches!(pointer_event, Some(SurfacePointerEvent::ButtonReleased(_)));
+        let released = matches!(pointer_event, Some(HostPointerEvent::ButtonReleased(_)));
         assert_eq!(
             report.workspace_changed(),
             matches!(scenario, Scenario::Select | Scenario::OutputsInFlight) || released
@@ -521,9 +514,7 @@ impl Harness {
             });
             self.update(
                 scenario,
-                Some(SurfacePointerEvent::ButtonPressed(
-                    SurfacePointerButton::Primary,
-                )),
+                Some(HostPointerEvent::ButtonPressed(PointerButton::Primary)),
             );
             self.settle();
         }
@@ -532,7 +523,7 @@ impl Harness {
         for _ in 0..older_outputs {
             self.update(Scenario::OutputsInFlight, None);
         }
-        let event = (scenario == Scenario::Drag).then_some(SurfacePointerEvent::Moved);
+        let event = (scenario == Scenario::Drag).then_some(HostPointerEvent::Moved);
         let update = measure(heap, || self.update(scenario, event));
         assert_eq!(self.pending.len(), older_outputs + 1);
         let settlement = measure(heap, || self.settle());
@@ -540,9 +531,7 @@ impl Harness {
             // Complete and present the terminal outside both measurement windows.
             self.update(
                 scenario,
-                Some(SurfacePointerEvent::ButtonReleased(
-                    SurfacePointerButton::Primary,
-                )),
+                Some(HostPointerEvent::ButtonReleased(PointerButton::Primary)),
             );
             self.settle();
             self.drag = None;

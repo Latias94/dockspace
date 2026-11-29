@@ -1917,7 +1917,9 @@ mod tests {
     use crate::presentation::manifest::{
         SurfaceMeasurementTicket, SurfaceRequirementRevision, SurfaceSceneRevision,
     };
-    use crate::presentation::observation::{PresentationOutputSerial, PresentedSurfaceAuthority};
+    use crate::presentation::observation::{
+        PresentationLedger, PresentationOutputSerial, PresentedSurfaceAuthority,
+    };
     use crate::presentation::scene::SurfaceSceneStamp;
 
     fn domain(value: u64) -> EngineAuthorityDomainId {
@@ -1925,10 +1927,13 @@ mod tests {
     }
 
     fn lease(authority_domain: EngineAuthorityDomainId, incarnation: u64) -> PointerInputLease {
+        let host = PresentationLedger::new(authority_domain)
+            .create_host()
+            .expect("test presentation host must mint");
         PointerInputLease::new(
             authority_domain,
             incarnation,
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(host),
         )
     }
 

@@ -12,11 +12,11 @@ use dockspace::runtime::{
     ContainedResizeDirection, DockspaceHostFrame, DockspaceManipulationDelivery as Delivery,
     DockspaceManipulationStatus as Status, DockspacePaneFocusRequest, DockspaceReceiverDescriptor,
     DockspaceReceiverRole, DockspaceSession, DockspaceTouchEvent, HostFrameReport,
-    HostInputOutcome, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput, PointerDeviceKind,
-    PointerEventMetadata, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostInputOutcome, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+    SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -26,7 +26,7 @@ const INACTIVE: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
 const REAR: FloatingPresentationId = FloatingPresentationId::new(1);
 const FRONT: FloatingPresentationId = FloatingPresentationId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
     LogicalRect::new(x, y, width, height).unwrap()
@@ -265,8 +265,8 @@ fn edge(
     let drag = hit.drag_delivery();
     let hover = hit.hover();
     let facts = match click.as_ref() {
-        Some(receiver) => SurfacePointerReceiverFacts::delivery(receiver),
-        None => SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
+        Some(receiver) => HostPointerReceiverFacts::delivery(receiver),
+        None => HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
     };
     let facts = match drag.as_ref() {
         Some(receiver) => facts.with_drag_delivery(receiver),
@@ -285,7 +285,7 @@ fn edge(
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             )
             .with_metadata(PointerEventMetadata::new(

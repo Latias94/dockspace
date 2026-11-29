@@ -10,14 +10,14 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig, DockspaceHostFrame,
     DockspacePresentationCommandKind, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostPointerInput, HostPointerRoute, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PointerButton as Button, PointerId, PreparedSurfaceAction,
+    SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
+    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceSplitterAdjustment, SurfaceUnavailableReason, TabListMenuMetrics, TabStripControlKind,
-    TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
-    UniformSurfaceMetrics,
+    SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
+    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+    TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -881,12 +881,12 @@ fn deferred_cancel_cancels_only_the_captured_gesture() {
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::ButtonPressed(Button::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
         )])
         .unwrap();
     commit(frame);

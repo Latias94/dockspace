@@ -1,19 +1,6 @@
 use super::*;
+use crate::input::scroll::{ScrollDelta, ScrollEvent, ScrollPhase};
 
-impl ScrollDeviceId {
-    /// Creates a device identity from its provider protocol representation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
-impl ScrollSequenceToken {
-    /// Creates a sequence token from its provider protocol representation.
-    #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
 impl FiniteScrollVector {
     /// Creates a finite content-movement vector.
     ///
@@ -50,7 +37,24 @@ impl FiniteScrollVector {
 const fn canonical_scroll_component(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
-impl ScrollDelta {
+impl ValidatedScrollDelta {
+    fn from_raw(
+        delta: ScrollDelta,
+        coordinates: Authority<PhysicalScrollCoordinates>,
+    ) -> Result<Self, ScrollEdgeError> {
+        Ok(match delta {
+            ScrollDelta::PhysicalPixels { x, y } => Self::PhysicalPixels {
+                delta: FiniteScrollVector::new(x, y)?,
+                coordinates,
+            },
+            ScrollDelta::LogicalPoints { x, y } => {
+                Self::LogicalPoints(FiniteScrollVector::new(x, y)?)
+            }
+            ScrollDelta::Lines { x, y } => Self::Lines(FiniteScrollVector::new(x, y)?),
+            ScrollDelta::Pages { x, y } => Self::Pages(FiniteScrollVector::new(x, y)?),
+        })
+    }
+
     /// Returns the raw two-axis content movement.
     #[must_use]
     pub const fn vector(self) -> FiniteScrollVector {
@@ -82,36 +86,6 @@ impl PhysicalScrollCoordinates {
     #[must_use]
     pub const fn coordinate_generation(self) -> CoordinateGeneration {
         self.coordinate_generation
-    }
-}
-impl ScrollModifiers {
-    /// Creates an exact modifier snapshot.
-    #[must_use]
-    pub const fn new(shift: bool, control: bool, alt: bool, command: bool) -> Self {
-        Self {
-            shift,
-            control,
-            alt,
-            command,
-        }
-    }
-
-    /// Returns whether Shift was pressed.
-    #[must_use]
-    pub const fn shift(self) -> bool {
-        self.shift
-    }
-
-    /// Returns whether Control was pressed.
-    #[must_use]
-    pub const fn control(self) -> bool {
-        self.control
-    }
-
-    /// Returns whether the platform command modifier was pressed.
-    #[must_use]
-    pub const fn command(self) -> bool {
-        self.command
     }
 }
 impl ScrollDeliveryEndpoint {
@@ -171,6 +145,38 @@ impl ScrollDeliveryEndpoint {
     }
 }
 impl ScrollEdge {
+    pub(crate) fn from_event(
+        event: ScrollEvent,
+        delivery: Authority<ScrollDeliveryEndpoint>,
+        coordinates: Authority<PhysicalScrollCoordinates>,
+    ) -> Result<Self, ScrollEdgeError> {
+        let (sequence, phase, delta) = match event.phase() {
+            ScrollPhase::Discrete { delta } => (None, ScrollEdgePhase::Discrete, Some(delta)),
+            ScrollPhase::Begin { sequence, delta } => {
+                (Some(sequence), ScrollEdgePhase::Begin, delta)
+            }
+            ScrollPhase::Update { sequence, delta } => {
+                (Some(sequence), ScrollEdgePhase::Update, Some(delta))
+            }
+            ScrollPhase::End { sequence, delta } => (Some(sequence), ScrollEdgePhase::End, delta),
+            ScrollPhase::Cancel { sequence, reason } => {
+                (Some(sequence), ScrollEdgePhase::Cancel(reason), None)
+            }
+        };
+        let delta = delta
+            .map(|delta| ValidatedScrollDelta::from_raw(delta, coordinates))
+            .transpose()?;
+        Self::new(
+            event.device(),
+            sequence,
+            phase,
+            delta,
+            event.momentum(),
+            event.modifiers(),
+            delivery,
+        )
+    }
+
     /// Creates and structurally validates one scroll sample.
     ///
     /// # Errors
@@ -179,11 +185,11 @@ impl ScrollEdge {
     /// coordinate facts do not form a legal edge.
     pub fn new(
         device: ScrollDeviceId,
-        sequence: Option<ScrollSequenceToken>,
-        phase: ScrollPhase,
-        delta: Option<ScrollDelta>,
-        momentum: Authority<ScrollMomentum>,
-        modifiers: Authority<ScrollModifiers>,
+        sequence: Option<ScrollSequenceId>,
+        phase: ScrollEdgePhase,
+        delta: Option<ValidatedScrollDelta>,
+        momentum: ScrollMomentum,
+        modifiers: ScrollModifiers,
         delivery: Authority<ScrollDeliveryEndpoint>,
     ) -> Result<Self, ScrollEdgeError> {
         let edge = Self {
@@ -201,17 +207,17 @@ impl ScrollEdge {
 
     pub(super) fn validate(self) -> Result<(), ScrollEdgeError> {
         let legal_shape = match self.phase {
-            ScrollPhase::Discrete => self.sequence.is_none() && self.delta.is_some(),
-            ScrollPhase::Begin => self.sequence.is_some(),
-            ScrollPhase::Update => self.sequence.is_some() && self.delta.is_some(),
-            ScrollPhase::End => self.sequence.is_some(),
-            ScrollPhase::Cancel(_) => self.sequence.is_some() && self.delta.is_none(),
+            ScrollEdgePhase::Discrete => self.sequence.is_none() && self.delta.is_some(),
+            ScrollEdgePhase::Begin => self.sequence.is_some(),
+            ScrollEdgePhase::Update => self.sequence.is_some() && self.delta.is_some(),
+            ScrollEdgePhase::End => self.sequence.is_some(),
+            ScrollEdgePhase::Cancel(_) => self.sequence.is_some() && self.delta.is_none(),
         };
         if !legal_shape {
             return Err(ScrollEdgeError::InvalidPhaseShape { phase: self.phase });
         }
         if let (
-            Some(ScrollDelta::PhysicalPixels {
+            Some(ValidatedScrollDelta::PhysicalPixels {
                 coordinates: Authority::Known(coordinates),
                 ..
             }),
@@ -232,25 +238,25 @@ impl ScrollEdge {
 
     /// Returns the provider sequence token for a phaseful sample.
     #[must_use]
-    pub const fn sequence(self) -> Option<ScrollSequenceToken> {
+    pub const fn sequence(self) -> Option<ScrollSequenceId> {
         self.sequence
     }
 
     /// Returns the native scroll phase.
     #[must_use]
-    pub const fn phase(self) -> ScrollPhase {
+    pub const fn phase(self) -> ScrollEdgePhase {
         self.phase
     }
 
     /// Returns the optional raw delta.
     #[must_use]
-    pub const fn delta(self) -> Option<ScrollDelta> {
+    pub const fn delta(self) -> Option<ValidatedScrollDelta> {
         self.delta
     }
 
     /// Returns the event-time modifier authority.
     #[must_use]
-    pub const fn modifiers(self) -> Authority<ScrollModifiers> {
+    pub const fn modifiers(self) -> ScrollModifiers {
         self.modifiers
     }
 

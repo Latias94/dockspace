@@ -740,9 +740,8 @@ fn coordinator_owns_registration_and_viewport_identity() {
 fn core_active_gesture_prevents_idle_cursor_prefix_coalescing() {
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton,
-        NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-        NativePointerOwner,
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, PointerButton, PointerId,
     };
 
     let mut native = coordinator();
@@ -816,8 +815,8 @@ fn core_active_gesture_prevents_idle_cursor_prefix_coalescing() {
     // Use the existing desktop domain without changing the idle adapter translator.
     native
         .record_pointer(NativePointerInput::new(
-            NativePointerId::new(100),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(100),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(
                     PhysicalPoint::new(point.x(), point.y())
@@ -1973,9 +1972,8 @@ fn pointer_routes_are_frozen_before_viewport_replacement() {
 fn pointer_translation_preserves_delivery_hover_and_capture() {
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton,
-        NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-        NativePointerOwner,
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, PointerButton, PointerId,
     };
     use winit::dpi::PhysicalPosition;
     use winit::event::{
@@ -2022,8 +2020,8 @@ fn pointer_translation_preserves_delivery_hover_and_capture() {
     let mut translator = NativePointerTranslator::default();
     let actual = translator.translate(&record, |_| None);
     let expected = NativePointerInput::new(
-        NativePointerId::new(1),
-        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        PointerId::new(1),
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Exact(
                 PhysicalPoint::new(110.0, 220.0).expect("test point validates"),

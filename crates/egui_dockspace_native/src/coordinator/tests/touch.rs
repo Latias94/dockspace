@@ -1,7 +1,7 @@
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerButton,
-    NativePointerCancelReason, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativeReceiverAnswer, SurfaceUnavailableReason,
+    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativeReceiverAnswer, PointerButton,
+    PointerCancelReason, PointerId, SurfaceUnavailableReason,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -48,8 +48,8 @@ fn captured_touch_metadata_uses_the_original_journal_clock_and_contact_class() {
     native.bridge.push_record(HostRecord::WindowEvent(record));
     let expected = pointer_input(
         binding,
-        NativePointerId::new(1),
-        NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+        PointerId::new(1),
+        NativePointerEvent::ButtonPressed(PointerButton::Primary),
     )
     .with_metadata(PointerEventMetadata::new(
         PointerDeviceKind::Touch,
@@ -97,13 +97,11 @@ fn touch_snapshots_freeze_exact_delivery_and_preserve_terminal_semantics() {
     for (terminal, terminal_event) in [
         (
             TouchPhase::Ended,
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         ),
         (
             TouchPhase::Cancelled,
-            NativePointerEvent::StreamCancelled(
-                NativePointerCancelReason::ExplicitPlatformCancellation,
-            ),
+            NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         ),
     ] {
         let mut native = coordinator();
@@ -118,7 +116,7 @@ fn touch_snapshots_freeze_exact_delivery_and_preserve_terminal_semantics() {
             (
                 1,
                 TouchPhase::Started,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
             ),
             (2, TouchPhase::Moved, NativePointerEvent::Moved),
             (3, terminal, terminal_event),
@@ -149,9 +147,9 @@ fn touch_snapshots_freeze_exact_delivery_and_preserve_terminal_semantics() {
             assert_eq!(routes.capture(), NativePointerRouteSnapshot::Unknown);
 
             let expected = if matches!(phase, TouchPhase::Cancelled) {
-                authority_free_pointer_input(NativePointerId::new(1), event)
+                authority_free_pointer_input(PointerId::new(1), event)
             } else {
-                pointer_input(binding, NativePointerId::new(1), event)
+                pointer_input(binding, PointerId::new(1), event)
             };
             assert_eq!(
                 translator.translate(&record, |_| None),
@@ -167,13 +165,11 @@ fn destroyed_touch_snapshots_never_recover_retained_lifecycle_binding() {
     for (terminal, terminal_event) in [
         (
             TouchPhase::Ended,
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         ),
         (
             TouchPhase::Cancelled,
-            NativePointerEvent::StreamCancelled(
-                NativePointerCancelReason::ExplicitPlatformCancellation,
-            ),
+            NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         ),
     ] {
         let mut native = coordinator();
@@ -206,8 +202,8 @@ fn destroyed_touch_snapshots_never_recover_retained_lifecycle_binding() {
             translator.translate(&started, |_| None),
             NativePointerTranslation::Input(pointer_input(
                 binding,
-                NativePointerId::new(1),
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                PointerId::new(1),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
             ))
         );
 
@@ -277,7 +273,7 @@ fn destroyed_touch_snapshots_never_recover_retained_lifecycle_binding() {
         assert_eq!(
             translator.translate(&terminated, |_| None),
             NativePointerTranslation::Input(authority_free_pointer_input(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 terminal_event,
             )),
             "a suppressed terminal closes the contact without lifecycle authority"
@@ -291,8 +287,8 @@ fn destroyed_touch_snapshots_never_recover_retained_lifecycle_binding() {
             assert_eq!(
                 translator.translate(&restarted, |_| None),
                 NativePointerTranslation::Input(authority_free_pointer_input(
-                    NativePointerId::new(2),
-                    NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                    PointerId::new(2),
+                    NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 )),
                 "an explicit start gets a fresh identity without recovering lifecycle authority"
             );
@@ -331,8 +327,8 @@ fn mouse_and_touch_contacts_receive_distinct_adapter_pointer_identities() {
             translator.translate(record, |_| None),
             NativePointerTranslation::Input(pointer_input(
                 binding,
-                NativePointerId::new(pointer),
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                PointerId::new(pointer),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
             ))
         );
     }
@@ -354,8 +350,8 @@ fn touch_contact_stays_with_its_origin_and_reused_id_gets_a_fresh_pointer() {
         ),
         NativePointerTranslation::Input(pointer_input(
             source,
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
     );
     assert_eq!(
@@ -373,7 +369,7 @@ fn touch_contact_stays_with_its_origin_and_reused_id_gets_a_fresh_pointer() {
         ),
         NativePointerTranslation::Input(pointer_input(
             source,
-            NativePointerId::new(1),
+            PointerId::new(1),
             NativePointerEvent::Moved,
         ))
     );
@@ -384,8 +380,8 @@ fn touch_contact_stays_with_its_origin_and_reused_id_gets_a_fresh_pointer() {
         ),
         NativePointerTranslation::Input(pointer_input(
             source,
-            NativePointerId::new(1),
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         ))
     );
     assert_eq!(
@@ -395,8 +391,8 @@ fn touch_contact_stays_with_its_origin_and_reused_id_gets_a_fresh_pointer() {
         ),
         NativePointerTranslation::Input(pointer_input(
             target,
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "winit touch IDs are reusable only after a fresh adapter identity is minted"
     );
@@ -424,8 +420,8 @@ fn cross_window_touch_end_terminates_without_transferring_authority() {
             |_| None,
         ),
         NativePointerTranslation::Input(authority_free_pointer_input(
-            NativePointerId::new(1),
-            NativePointerEvent::ContactEnded(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ContactEnded(PointerButton::Primary),
         )),
         "the terminal closes the original contact without granting the callback window authority"
     );
@@ -436,8 +432,8 @@ fn cross_window_touch_end_terminates_without_transferring_authority() {
         ),
         NativePointerTranslation::Input(pointer_input(
             target,
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "a fail-closed terminal still releases the reusable winit contact ID"
     );
@@ -464,10 +460,8 @@ fn cancelled_touch_terminates_the_contact_before_id_reuse() {
             |_| None,
         ),
         NativePointerTranslation::Input(authority_free_pointer_input(
-            NativePointerId::new(1),
-            NativePointerEvent::StreamCancelled(
-                NativePointerCancelReason::ExplicitPlatformCancellation,
-            ),
+            PointerId::new(1),
+            NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation,),
         ))
     );
     assert_eq!(
@@ -485,8 +479,8 @@ fn cancelled_touch_terminates_the_contact_before_id_reuse() {
         ),
         NativePointerTranslation::Input(pointer_input(
             binding,
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
     );
 }
@@ -504,8 +498,8 @@ fn destroyed_touch_binding_tombstones_late_terminal_before_contact_id_reuse() {
         translator.translate(&started, |_| None),
         NativePointerTranslation::Input(pointer_input(
             binding,
-            NativePointerId::new(1),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(1),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         ))
     );
     translator.retire_binding(binding.window());
@@ -522,8 +516,8 @@ fn destroyed_touch_binding_tombstones_late_terminal_before_contact_id_reuse() {
         translator.translate(&started, |_| None),
         NativePointerTranslation::Input(pointer_input(
             binding,
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "an explicit Started event reuses the contact ID with a fresh adapter pointer"
     );
@@ -634,8 +628,8 @@ fn uncorrelated_raw_removal_forgets_all_window_input_identity_shapes() {
         translator.translate_for_test_device(&first_mouse, 0, |_| None),
         NativePointerTranslation::Input(pointer_input(
             first,
-            NativePointerId::new(4),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(4),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "an explicit start gives the Windows-style virtual identity a fresh adapter pointer"
     );
@@ -643,8 +637,8 @@ fn uncorrelated_raw_removal_forgets_all_window_input_identity_shapes() {
         translator.translate_for_test_device(&second_mouse, 3, |_| None),
         NativePointerTranslation::Input(pointer_input(
             second,
-            NativePointerId::new(5),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(5),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "an explicit start independently reenrolls the X11-style master identity"
     );
@@ -652,8 +646,8 @@ fn uncorrelated_raw_removal_forgets_all_window_input_identity_shapes() {
         translator.translate_for_test_device(&first_touch, 2, |_| None),
         NativePointerTranslation::Input(pointer_input(
             first,
-            NativePointerId::new(6),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(6),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "a fresh touch start preserves the identity allocator's monotonic order"
     );
@@ -723,8 +717,8 @@ fn removed_device_tail_cannot_reenroll_before_an_explicit_stream_start() {
         translator.translate_for_test_device(&press, 404, |_| None),
         NativePointerTranslation::Input(pointer_input(
             binding,
-            NativePointerId::new(2),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(2),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
         )),
         "only an explicit press starts the reused device lifetime"
     );
@@ -840,7 +834,7 @@ fn touch_record(
 
 fn pointer_input(
     binding: NativeSurfaceBinding,
-    pointer: NativePointerId,
+    pointer: PointerId,
     event: NativePointerEvent,
 ) -> NativePointerInput {
     NativePointerInput::new(
@@ -857,7 +851,7 @@ fn pointer_input(
 }
 
 fn authority_free_pointer_input(
-    pointer: NativePointerId,
+    pointer: PointerId,
     event: NativePointerEvent,
 ) -> NativePointerInput {
     NativePointerInput::new(

@@ -125,7 +125,7 @@ fn assert_device_removal_recovery(desktop: bool) {
         assert_eq!(order(&native), [FIRST, SECOND, THIRD]);
         assert_items(&native);
     }
-    let old_pointer = NativePointerId::new(1);
+    let old_pointer = PointerId::new(1);
     assert_eq!(
         native
             .pointer_translator
@@ -246,7 +246,7 @@ fn assert_device_removal_recovery(desktop: bool) {
     let recorded = native.session.native_input_recorded_count();
     // Mouse and scroll owned identities 1 and 2 before removal. Their replacement
     // lifetimes must enroll independently, beginning with mouse identity 3.
-    let new_pointer = NativePointerId::new(3);
+    let new_pointer = PointerId::new(3);
     let mut new_capture = None;
     for (ordinal, event) in [
         (

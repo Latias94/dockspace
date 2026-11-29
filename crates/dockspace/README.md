@@ -50,7 +50,7 @@ use dockspace::model::{
     ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{SurfacePointerButton, SurfacePresentationResult};
+use dockspace::runtime::{PointerButton, SurfacePresentationResult};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let surface = SurfaceId::new(1);
@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.submit_pointer(LogicalPointerEvent::pressed(
         surface,
         LogicalPoint::new(120.0, 14.0)?,
-        SurfacePointerButton::Primary,
+        PointerButton::Primary,
         PointerClearance::Unobstructed,
     ))?;
     Ok(())

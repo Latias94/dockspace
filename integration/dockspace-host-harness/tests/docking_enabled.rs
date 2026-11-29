@@ -9,12 +9,12 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceManipulationDelivery as Delivery,
     DockspaceManipulationFeedback as Feedback, DockspaceManipulationStatus as Status,
-    DockspacePreviewVisual, DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata,
-    PresentedDockReceiver, PresentedDockspaceSurface, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspacePreviewVisual, DockspaceSession, HostFrameReport, HostInputOutcome,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind,
+    PointerEventMetadata, PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -24,8 +24,8 @@ const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
 const FOURTH: ItemId = ItemId::new(4);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
-const FOREIGN_POINTER: SurfacePointerId = SurfacePointerId::new(2);
+const POINTER: PointerId = PointerId::new(1);
+const FOREIGN_POINTER: PointerId = PointerId::new(2);
 
 struct Geometry {
     press: LogicalPoint,
@@ -255,8 +255,8 @@ fn press<'receiver>(
         Event::ButtonPressed(Button::Primary),
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(source),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(source),
     )
     .with_metadata(metadata)
 }
@@ -273,20 +273,20 @@ fn target_edge(
         event,
         HostPointerRoute::new(source, point),
         HostPointerRoute::new(*target, point),
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(target),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::unknown().with_clear_hover_lane(target),
     )
     .with_metadata(metadata)
 }
 
-fn targeting(pointer: SurfacePointerId, enabled: bool) -> HostPointerInput<'static> {
+fn targeting(pointer: PointerId, enabled: bool) -> HostPointerInput<'static> {
     HostPointerInput::new(
         pointer,
         Event::DockingEnabledChanged { enabled },
         HostPointerRoute::Unknown,
         HostPointerRoute::Unknown,
-        SurfacePointerCapture::Unknown,
-        SurfacePointerReceiverFacts::unknown(),
+        HostPointerCapture::Unknown,
+        HostPointerReceiverFacts::unknown(),
     )
 }
 

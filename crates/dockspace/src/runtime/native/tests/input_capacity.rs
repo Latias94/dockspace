@@ -218,8 +218,8 @@ fn preparation_capacity_reports_an_empty_transport_that_cannot_hold_one_pointer_
 fn bounded_enrollment_rejects_fixed_and_checkpoint_cost_without_publishing_a_provider() {
     let roster = || {
         NativePointerRoster::Exact(vec![NativePointerState::new(
-            NativePointerId::new(7),
-            [NativePointerButton::Primary],
+            PointerId::new(7),
+            [PointerButton::Primary],
             NativePointerOwner::None,
         )])
     };

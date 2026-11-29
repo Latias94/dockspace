@@ -15,8 +15,8 @@ use dockspace::runtime::{
     DockPresentationConfig, DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceHostFrame,
     DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport, HostInputOutcome,
     HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
-    NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerId,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, PointerId,
     SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
@@ -295,7 +295,7 @@ fn bounded_native_prefix_and_terminal_restore_share_retry_watermarks_and_root_su
         .unwrap();
     let before = session.version();
     let movement = NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,

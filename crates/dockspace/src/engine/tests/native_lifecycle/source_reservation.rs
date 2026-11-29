@@ -581,10 +581,7 @@ fn native_drag_reservation_fixture() -> (BackgroundFixture, PointerInputLease, D
     );
     let provider = fixture
         .engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
-            PointerEdgeSequence::new(0),
-        )
+        .create_test_native_pointer_provider(fixture.presentation_host, PointerEdgeSequence::new(0))
         .expect("the native drag pointer provider must enroll");
     let pressed = submit_native_reservation_edge(
         &mut fixture,

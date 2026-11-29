@@ -19,7 +19,7 @@ use dockspace::input::intent::{
 use dockspace::input::journal::{
     DesktopDockRoute, DesktopRouteFact, DesktopWorkAreaRoute, PointerCaptureOwner, PointerEdge,
     PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
-    PointerEventDeliveryOwner, PointerProviderScope,
+    PointerEventDeliveryOwner,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -555,11 +555,11 @@ fn start_pending_native_create(fixture: &mut NativeVacancyFixture) -> NativeCrea
     ));
     let pointer_provider = fixture
         .engine
-        .create_pointer_provider(
-            PointerProviderScope::DesktopGlobal,
+        .create_test_native_pointer_provider(
+            fixture.presentation_host.lease(),
             PointerEdgeSequence::new(fixture.pointer_sequence),
         )
-        .expect("desktop-global pointer provider is admitted");
+        .expect("native pointer provider is admitted");
 
     let mut press_frame = fixture.presentation_host.begin(&fixture.engine);
     press_frame

@@ -22,12 +22,12 @@ fn a_layout_checkpoint_preserves_committed_content_during_a_live_transform() {
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::Moved,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             )])
             .unwrap();
         let (projected, output) = paint_frame(frame, 16);

@@ -166,10 +166,6 @@ pub(super) fn preview_acquisition_matches(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ManipulationPositionKey {
-    JournalSurface {
-        scope: PointerProviderScope,
-        position: Authority<LogicalPoint>,
-    },
     JournalHost {
         manipulation: Option<HostLocalPointerRoute>,
         hover: Option<HostLocalPointerRoute>,
@@ -192,14 +188,10 @@ impl ManipulationPositionKey {
                 Some(route) => Some(route.binding().surface()),
                 None => None,
             },
-            Self::JournalSurface {
-                scope: PointerProviderScope::SurfaceLocal(scope),
-                ..
-            } => Some(scope.surface()),
             Self::JournalDesktop(DesktopRouteValidation::Known(
                 crate::input::journal::ValidatedDesktopRoute::Dock(route),
             )) => Some(route.binding().surface()),
-            Self::JournalSurface { .. } | Self::JournalDesktop(_) => None,
+            Self::JournalDesktop(_) => None,
         }
     }
 
@@ -216,27 +208,20 @@ impl ManipulationPositionKey {
                 )),
                 None => None,
             },
-            Self::JournalSurface {
-                scope: PointerProviderScope::SurfaceLocal(scope),
-                position: Authority::Known(point),
-            } => Some(SurfacePointer::new(scope.surface(), point)),
             Self::JournalDesktop(DesktopRouteValidation::Known(
                 crate::input::journal::ValidatedDesktopRoute::Dock(route),
             )) => Some(SurfacePointer::new(
                 route.binding().surface(),
                 route.surface_position(),
             )),
-            Self::JournalSurface { .. } | Self::JournalDesktop(_) => None,
+            Self::JournalDesktop(_) => None,
         }
     }
 
     /// Returns whether this edge can ask the adapter for a fresh hover fact.
     ///
-    /// A surface-local provider still has a hover question when its coordinate
-    /// is unknown; the adapter must answer that question with a typed unknown
-    /// result instead of making the edge look not-applicable. A validated
-    /// outside-all desktop route is the only active-drag position with no
-    /// surface receiver to probe.
+    /// Unknown host routes require an explicit unknown answer. A validated
+    /// outside-all desktop route has no surface receiver to probe.
     pub(crate) const fn hover_probe_requested(self) -> bool {
         !matches!(
             self,
@@ -258,10 +243,6 @@ impl ManipulationPositionKey {
                 Some(route) => Some(route.binding().surface()),
                 None => None,
             },
-            Self::JournalSurface {
-                scope: PointerProviderScope::SurfaceLocal(scope),
-                ..
-            } => Some(scope.surface()),
             Self::JournalDesktop(DesktopRouteValidation::Known(
                 crate::input::journal::ValidatedDesktopRoute::Dock(route),
             )) => Some(route.binding().surface()),
@@ -269,8 +250,7 @@ impl ManipulationPositionKey {
                 crate::input::journal::ValidatedDesktopRoute::NoWindow { .. }
                 | crate::input::journal::ValidatedDesktopRoute::Foreign { .. },
             ))
-            | Self::JournalDesktop(DesktopRouteValidation::Unavailable(_))
-            | Self::JournalSurface { .. } => None,
+            | Self::JournalDesktop(DesktopRouteValidation::Unavailable(_)) => None,
         }
     }
 

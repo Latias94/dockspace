@@ -14,9 +14,9 @@ use crate::input::intent::{
     Authority, AuthorityUnavailableReason, NativeTearOffProposal, PointerButton, PointerId,
 };
 use crate::input::journal::{
-    PointerAuthorityCheckpoint, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
-    PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence, PointerProviderScope,
-    SurfaceLocalPointerEndpoint, SurfaceLocalPointerScope,
+    HostLocalPointerRoute, PointerAuthorityCheckpoint, PointerCaptureOwner, PointerEdge,
+    PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
+    PointerProviderScope,
 };
 use crate::input::receiver::{
     PointerReceiverDelivery, PointerReceiverReceipt, PointerReceiverReceiptBatch,
@@ -183,31 +183,56 @@ impl TestInputStream {
     }
 }
 
-fn local_pointer_journal(
+fn host_pointer_journal(
+    frame: &CoreHostFrame,
+    surface: SurfaceId,
     previous: u64,
-    edges: impl IntoIterator<Item = (PointerEdgeKind, LogicalPoint)>,
+    kind: PointerEdgeKind,
+    point: LogicalPoint,
 ) -> PointerEdgeJournal {
+    let hover = frame
+        .view()
+        .interaction_projection(surface)
+        .filter(|projection| projection.authority().binding().is_none())
+        .map_or(
+            Authority::Unknown(AuthorityUnavailableReason::SurfaceUnavailable),
+            |projection| {
+                Authority::Known(HostLocalPointerRoute::new(projection.authority(), point))
+            },
+        );
+    let manipulation = if hover.known().is_some() {
+        hover
+    } else {
+        // An active gesture may retain its source coordinates after a scene change.
+        frame
+            .candidate_engine()
+            .host_local_manipulation_authority(TEST_POINTER)
+            .filter(|authority| authority.surface() == surface)
+            .map_or(hover, |authority| {
+                Authority::Known(HostLocalPointerRoute::new(authority, point))
+            })
+    };
     let previous = PointerEdgeSequence::new(previous);
-    let edges = edges
-        .into_iter()
-        .enumerate()
-        .map(|(offset, (kind, position))| {
-            let offset = u64::try_from(offset).expect("test edge offset must fit u64");
-            let sequence = PointerEdgeSequence::new(previous.get() + offset + 1);
-            PointerEdge::new(
-                sequence,
-                TEST_POINTER,
-                kind,
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(position),
-                },
-                Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-            )
-        })
-        .collect::<Vec<_>>();
-    let committed = edges.last().map_or(previous, PointerEdge::sequence);
-    PointerEdgeJournal::new(previous, committed, edges)
-        .expect("test pointer journal must be contiguous")
+    let sequence = previous
+        .checked_next()
+        .expect("test pointer sequence must advance");
+    let edge = PointerEdge::new(
+        sequence,
+        TEST_POINTER,
+        kind,
+        PointerEdgeLocation::HostLocal {
+            manipulation,
+            hover,
+        },
+        Authority::Known(PointerCaptureOwner::ProviderEndpoint),
+    );
+    PointerEdgeJournal::new(previous, sequence, vec![edge])
+        .expect("test host pointer edge must be contiguous")
+}
+
+fn empty_pointer_journal(watermark: PointerEdgeSequence) -> PointerEdgeJournal {
+    PointerEdgeJournal::new(watermark, watermark, Vec::new())
+        .expect("empty journal must preserve its watermark")
 }
 
 fn region_center(region: &crate::presentation::hit::PresentationHitRegion) -> LogicalPoint {

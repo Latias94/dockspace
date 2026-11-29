@@ -24,11 +24,11 @@ use dockspace::runtime::{
     NativeCreateReadiness, NativeDesktopPointerLocation, NativeDesktopPosition,
     NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
     NativeHostCapability, NativeInputBudget, NativeInputStorageLimit, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
     NativeReportStorageLimit, NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceRole,
     NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationResult,
+    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerId, SurfacePresentationResult,
     SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
@@ -1456,7 +1456,7 @@ fn multiple_children_restore_preserves_the_complete_forest_and_advances_once_eac
     host.ready_root();
 
     let movement = NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,

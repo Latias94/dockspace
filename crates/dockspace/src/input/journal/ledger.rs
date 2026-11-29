@@ -362,8 +362,8 @@ impl Clone for PointerJournalLedger {
             authority_checkpoint_boundary: self.authority_checkpoint_boundary,
             last_checkpoint: self.last_checkpoint.clone(),
             active: self.active,
-            surface_local_producer: self.surface_local_producer.clone(),
-            retired_surface_local_producers: self.retired_surface_local_producers.clone(),
+            host_local_producer: self.host_local_producer.clone(),
+            retired_host_local_producers: self.retired_host_local_producers.clone(),
             retired: self.retired.clone(),
             compacted_retired_through: self.compacted_retired_through,
         }
@@ -381,8 +381,8 @@ impl PartialEq for PointerJournalLedger {
             && self.authority_checkpoint_boundary == other.authority_checkpoint_boundary
             && self.last_checkpoint == other.last_checkpoint
             && self.active == other.active
-            && self.surface_local_producer == other.surface_local_producer
-            && self.retired_surface_local_producers == other.retired_surface_local_producers
+            && self.host_local_producer == other.host_local_producer
+            && self.retired_host_local_producers == other.retired_host_local_producers
             && self.retired == other.retired
             && self.compacted_retired_through == other.compacted_retired_through
     }
@@ -408,8 +408,8 @@ impl PointerJournalLedger {
             authority_checkpoint_boundary: None,
             last_checkpoint: None,
             active: None,
-            surface_local_producer: None,
-            retired_surface_local_producers: BTreeMap::new(),
+            host_local_producer: None,
+            retired_host_local_producers: BTreeMap::new(),
             retired: BTreeMap::new(),
             compacted_retired_through: PointerProviderIncarnation(0),
         }
@@ -486,10 +486,10 @@ impl PointerJournalLedger {
                 })
     }
 
-    pub(crate) fn bind_surface_local_producer(
+    pub(crate) fn bind_host_local_producer(
         &mut self,
         lease: PointerInputLease,
-        monitor: SurfaceLocalPointerProducerMonitor,
+        monitor: HostLocalPointerProducerMonitor,
     ) {
         assert!(
             lease.scope().is_local(),
@@ -501,20 +501,20 @@ impl PointerJournalLedger {
             "only the exact active lease can bind its producer monitor",
         );
         assert!(
-            self.surface_local_producer.is_none(),
+            self.host_local_producer.is_none(),
             "one active pointer provider can retain only one producer monitor",
         );
-        self.surface_local_producer = Some((lease, monitor));
+        self.host_local_producer = Some((lease, monitor));
     }
 
-    pub(crate) fn abandoned_surface_local_provider(&self) -> Option<PointerInputLease> {
-        let (lease, monitor) = self.surface_local_producer.as_ref()?;
+    pub(crate) fn abandoned_host_local_provider(&self) -> Option<PointerInputLease> {
+        let (lease, monitor) = self.host_local_producer.as_ref()?;
         (self.active_lease() == Some(*lease) && monitor.is_abandoned()).then_some(*lease)
     }
 
     #[cfg(test)]
-    pub(crate) fn abandoned_retired_surface_local_provider(&self) -> Option<PointerInputLease> {
-        self.retired_surface_local_producers
+    pub(crate) fn abandoned_retired_host_local_provider(&self) -> Option<PointerInputLease> {
+        self.retired_host_local_producers
             .iter()
             .find_map(|(lease, monitor)| monitor.is_abandoned().then_some(*lease))
     }
@@ -575,7 +575,7 @@ impl PointerJournalLedger {
             committed_through,
             last_observed_at: None,
         });
-        self.surface_local_producer = None;
+        self.host_local_producer = None;
         Ok(lease)
     }
 
@@ -681,12 +681,12 @@ impl PointerJournalLedger {
             committed_through,
         };
         self.active = None;
-        if let Some((registered, monitor)) = self.surface_local_producer.take() {
+        if let Some((registered, monitor)) = self.host_local_producer.take() {
             assert_eq!(
                 registered, lease,
-                "only the retiring surface-local lease can own its producer monitor",
+                "only the retiring host-local lease can own its producer monitor",
             );
-            let previous = self.retired_surface_local_producers.insert(lease, monitor);
+            let previous = self.retired_host_local_producers.insert(lease, monitor);
             assert!(
                 previous.is_none(),
                 "one lease can retain only one retired monitor"
@@ -715,21 +715,21 @@ impl PointerJournalLedger {
         self.compact_retired_provider(receipt.lease().pointer_provider())
     }
 
-    /// Retires and compacts one surface-local provider after its sole producer joined.
+    /// Retires and compacts one host-local provider after its sole producer joined.
     ///
     /// Unlike ordinary retirement, this boundary never materializes a detailed
     /// tombstone. The exact lease and final producer watermark are validated in
     /// the same candidate which advances the compacted incarnation frontier.
-    pub(crate) fn retire_quiesced_surface_local(
+    pub(crate) fn retire_quiesced_host_local(
         &mut self,
-        receipt: &SurfaceLocalPointerDrainReceipt,
-    ) -> Result<SurfaceLocalPointerQuiescenceDisposition, PointerJournalLedgerError> {
+        receipt: &HostLocalPointerDrainReceipt,
+    ) -> Result<HostLocalPointerQuiescenceDisposition, PointerJournalLedgerError> {
         let lease = receipt.lease();
         if receipt.is_consumed() {
-            return Err(PointerJournalLedgerError::SurfaceLocalQuiescenceReceiptConsumed { lease });
+            return Err(PointerJournalLedgerError::HostLocalQuiescenceReceiptConsumed { lease });
         }
         if !lease.scope().is_local() {
-            return Err(PointerJournalLedgerError::SurfaceLocalQuiescenceScopeMismatch { lease });
+            return Err(PointerJournalLedgerError::HostLocalQuiescenceScopeMismatch { lease });
         }
         if lease.authority_domain() != self.authority_domain {
             return Err(PointerJournalLedgerError::ForeignLease {
@@ -742,12 +742,12 @@ impl PointerJournalLedger {
         {
             (
                 active.committed_through,
-                SurfaceLocalPointerQuiescenceDisposition::RetiredActive,
+                HostLocalPointerQuiescenceDisposition::RetiredActive,
             )
         } else if let Some(retired) = self.retired.get(&lease) {
             (
                 retired.committed_through,
-                SurfaceLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired,
+                HostLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired,
             )
         } else if lease.incarnation <= self.compacted_retired_through && lease.incarnation.0 != 0 {
             return Err(PointerJournalLedgerError::CompactedLease { lease });
@@ -756,7 +756,7 @@ impl PointerJournalLedger {
         };
         if receipt.committed_through() != committed_through {
             return Err(
-                PointerJournalLedgerError::SurfaceLocalQuiescenceWatermarkMismatch {
+                PointerJournalLedgerError::HostLocalQuiescenceWatermarkMismatch {
                     lease,
                     committed_through,
                     submitted: receipt.committed_through(),
@@ -765,9 +765,9 @@ impl PointerJournalLedger {
         }
         let next_version = self.next_version()?;
         match disposition {
-            SurfaceLocalPointerQuiescenceDisposition::RetiredActive => {
+            HostLocalPointerQuiescenceDisposition::RetiredActive => {
                 self.active = None;
-                self.surface_local_producer = None;
+                self.host_local_producer = None;
                 self.active_streams.clear();
                 self.authority = JournalPointerAuthority::unknown(
                     AuthorityUnavailableReason::ProviderUnavailable,
@@ -775,10 +775,10 @@ impl PointerJournalLedger {
                 self.authority_checkpoint_boundary = None;
                 self.last_checkpoint = None;
             }
-            SurfaceLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired => {
+            HostLocalPointerQuiescenceDisposition::CompactedPreviouslyRetired => {
                 let removed = self.retired.remove(&lease);
                 debug_assert!(removed.is_some(), "validated retirement remains present");
-                let _ = self.retired_surface_local_producers.remove(&lease);
+                let _ = self.retired_host_local_producers.remove(&lease);
             }
         }
         self.compacted_retired_through = self.compacted_retired_through.max(lease.incarnation);
@@ -787,20 +787,20 @@ impl PointerJournalLedger {
     }
 
     #[cfg(test)]
-    pub(crate) fn retire_abandoned_active_surface_local(
+    pub(crate) fn retire_abandoned_active_host_local(
         &mut self,
         lease: PointerInputLease,
     ) -> Result<(), PointerJournalLedgerError> {
         if !lease.scope().is_local() {
-            return Err(PointerJournalLedgerError::SurfaceLocalQuiescenceScopeMismatch { lease });
+            return Err(PointerJournalLedgerError::HostLocalQuiescenceScopeMismatch { lease });
         }
-        if self.abandoned_surface_local_provider() != Some(lease) {
-            return Err(PointerJournalLedgerError::SurfaceLocalProducerNotAbandoned { lease });
+        if self.abandoned_host_local_provider() != Some(lease) {
+            return Err(PointerJournalLedgerError::HostLocalProducerNotAbandoned { lease });
         }
         let _ = self.require_active(lease)?;
         let next_version = self.next_version()?;
         self.active = None;
-        self.surface_local_producer = None;
+        self.host_local_producer = None;
         self.active_streams.clear();
         self.authority =
             JournalPointerAuthority::unknown(AuthorityUnavailableReason::ProviderUnavailable);
@@ -812,22 +812,22 @@ impl PointerJournalLedger {
     }
 
     #[cfg(test)]
-    pub(crate) fn compact_abandoned_retired_surface_local(
+    pub(crate) fn compact_abandoned_retired_host_local(
         &mut self,
         lease: PointerInputLease,
     ) -> Result<(), PointerJournalLedgerError> {
-        let Some(monitor) = self.retired_surface_local_producers.get(&lease) else {
+        let Some(monitor) = self.retired_host_local_producers.get(&lease) else {
             return Err(PointerJournalLedgerError::UnknownLease { lease });
         };
         if !monitor.is_abandoned() {
-            return Err(PointerJournalLedgerError::SurfaceLocalProducerNotAbandoned { lease });
+            return Err(PointerJournalLedgerError::HostLocalProducerNotAbandoned { lease });
         }
         if !self.retired.contains_key(&lease) {
             return Err(PointerJournalLedgerError::UnknownLease { lease });
         }
         let next_version = self.next_version()?;
         let _ = self.retired.remove(&lease);
-        let _ = self.retired_surface_local_producers.remove(&lease);
+        let _ = self.retired_host_local_producers.remove(&lease);
         self.compacted_retired_through = self.compacted_retired_through.max(lease.incarnation);
         self.version = next_version;
         Ok(())
@@ -853,7 +853,7 @@ impl PointerJournalLedger {
         let next_version = self.next_version()?;
         let removed = self.retired.remove(&lease);
         debug_assert!(removed.is_some(), "validated retirement remains present");
-        let _ = self.retired_surface_local_producers.remove(&lease);
+        let _ = self.retired_host_local_producers.remove(&lease);
         self.compacted_retired_through = self.compacted_retired_through.max(lease.incarnation);
         self.version = next_version;
         Ok(())
@@ -893,9 +893,6 @@ impl PointerJournalLedger {
             let matches_scope = matches!(
                 (lease.scope(), submitted),
                 (
-                    PointerProviderScope::DesktopGlobal,
-                    PointerEdgeLocationLane::Desktop
-                ) | (
                     PointerProviderScope::NativeJoined(_),
                     PointerEdgeLocationLane::Desktop
                         | PointerEdgeLocationLane::NativeLocal
@@ -903,9 +900,6 @@ impl PointerJournalLedger {
                 ) | (
                     PointerProviderScope::HostLocal(_),
                     PointerEdgeLocationLane::HostLocal
-                ) | (
-                    PointerProviderScope::SurfaceLocal(_),
-                    PointerEdgeLocationLane::SurfaceLocal
                 )
             );
             if !matches_scope {
@@ -1028,21 +1022,19 @@ impl PointerJournalLedger {
 
         match (lease.scope(), delivery_owner) {
             (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
+                PointerProviderScope::NativeJoined(_),
                 PointerEventDeliveryOwner::ProviderEndpoint,
             )
-            | (PointerProviderScope::HostLocal(_), PointerEventDeliveryOwner::Native(_))
-            | (PointerProviderScope::SurfaceLocal(_), PointerEventDeliveryOwner::Native(_)) => {
+            | (PointerProviderScope::HostLocal(_), PointerEventDeliveryOwner::Native(_)) => {
                 Err(PointerJournalLedgerError::DeliveryScopeMismatch {
                     lease,
                     sequence: edge.sequence(),
                     submitted: delivery_owner,
                 })
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEventDeliveryOwner::Native(binding),
-            ) if binding.authority_domain() != self.authority_domain => {
+            (PointerProviderScope::NativeJoined(_), PointerEventDeliveryOwner::Native(binding))
+                if binding.authority_domain() != self.authority_domain =>
+            {
                 Err(PointerJournalLedgerError::ForeignDeliveryBinding {
                     lease,
                     sequence: edge.sequence(),
@@ -1066,22 +1058,17 @@ impl PointerJournalLedger {
         };
 
         match (lease.scope(), capture_owner) {
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerCaptureOwner::ProviderEndpoint,
-            )
-            | (PointerProviderScope::HostLocal(_), PointerCaptureOwner::Native(_))
-            | (PointerProviderScope::SurfaceLocal(_), PointerCaptureOwner::Native(_)) => {
+            (PointerProviderScope::NativeJoined(_), PointerCaptureOwner::ProviderEndpoint)
+            | (PointerProviderScope::HostLocal(_), PointerCaptureOwner::Native(_)) => {
                 Err(PointerJournalLedgerError::CaptureScopeMismatch {
                     lease,
                     sequence,
                     submitted: capture_owner,
                 })
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerCaptureOwner::Native(binding),
-            ) if binding.authority_domain() != self.authority_domain => {
+            (PointerProviderScope::NativeJoined(_), PointerCaptureOwner::Native(binding))
+                if binding.authority_domain() != self.authority_domain =>
+            {
                 Err(PointerJournalLedgerError::ForeignCaptureBinding {
                     lease,
                     sequence,
@@ -1102,9 +1089,9 @@ impl PointerJournalLedger {
         let route = match edge.location() {
             PointerEdgeLocation::Desktop { route }
             | PointerEdgeLocation::NativeLocalToDesktop { desktop: route, .. } => route,
-            PointerEdgeLocation::NativeLocal { .. }
-            | PointerEdgeLocation::HostLocal { .. }
-            | PointerEdgeLocation::SurfaceLocal { .. } => return Ok(()),
+            PointerEdgeLocation::NativeLocal { .. } | PointerEdgeLocation::HostLocal { .. } => {
+                return Ok(());
+            }
         };
         let Authority::Known(DesktopHoveredWindow::Dock(binding)) = route.hovered() else {
             return Ok(());
@@ -1135,8 +1122,7 @@ impl PointerJournalLedger {
             | PointerEdgeLocation::NativeLocal {
                 route: Authority::Unknown(_),
             }
-            | PointerEdgeLocation::HostLocal { .. }
-            | PointerEdgeLocation::SurfaceLocal { .. } => return Ok(()),
+            | PointerEdgeLocation::HostLocal { .. } => return Ok(()),
         };
         let binding = route.binding();
         if binding.authority_domain() != self.authority_domain {
@@ -1169,64 +1155,35 @@ impl PointerJournalLedger {
                 host: endpoint.host(),
             });
         }
-        match lease.scope() {
-            PointerProviderScope::NativeJoined(host) if endpoint.host() != host => {
-                Err(PointerJournalLedgerError::ScrollDeliveryScopeMismatch {
-                    lease,
-                    sequence: edge.sequence(),
-                    endpoint,
-                })
-            }
-            PointerProviderScope::HostLocal(host)
-                if endpoint.host() != host || endpoint.binding().is_some() =>
-            {
-                Err(PointerJournalLedgerError::ScrollDeliveryScopeMismatch {
-                    lease,
-                    sequence: edge.sequence(),
-                    endpoint,
-                })
-            }
-            PointerProviderScope::SurfaceLocal(scope)
-                if endpoint.host() != scope.host()
-                    || endpoint.surface() != scope.surface()
-                    || endpoint.binding() != scope.endpoint().native_binding() =>
-            {
-                Err(PointerJournalLedgerError::ScrollDeliveryScopeMismatch {
-                    lease,
-                    sequence: edge.sequence(),
-                    endpoint,
-                })
-            }
-            PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_)
-                if endpoint.binding().is_none() =>
-            {
-                Err(
-                    PointerJournalLedgerError::NativeScrollDeliveryBindingMissing {
-                        lease,
-                        sequence: edge.sequence(),
-                        endpoint,
-                    },
-                )
-            }
-            PointerProviderScope::DesktopGlobal
-            | PointerProviderScope::NativeJoined(_)
-            | PointerProviderScope::HostLocal(_)
-            | PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope { .. }) => {
-                if let (Authority::Known(owner), Some(binding)) =
-                    (edge.delivery_owner(), endpoint.binding())
-                    && owner != PointerEventDeliveryOwner::Native(binding.window())
-                    && owner != PointerEventDeliveryOwner::ProviderEndpoint
-                {
-                    return Err(PointerJournalLedgerError::ScrollDeliveryOwnerMismatch {
-                        lease,
-                        sequence: edge.sequence(),
-                        endpoint,
-                        owner,
-                    });
-                }
-                Ok(())
-            }
+        let scope = lease.scope();
+        if endpoint.host() != scope.host() || (scope.is_local() && endpoint.binding().is_some()) {
+            return Err(PointerJournalLedgerError::ScrollDeliveryScopeMismatch {
+                lease,
+                sequence: edge.sequence(),
+                endpoint,
+            });
         }
+        if scope.is_local() {
+            return Ok(());
+        }
+        let binding = endpoint.binding().ok_or(
+            PointerJournalLedgerError::NativeScrollDeliveryBindingMissing {
+                lease,
+                sequence: edge.sequence(),
+                endpoint,
+            },
+        )?;
+        if let Authority::Known(owner) = edge.delivery_owner()
+            && owner != PointerEventDeliveryOwner::Native(binding.window())
+        {
+            return Err(PointerJournalLedgerError::ScrollDeliveryOwnerMismatch {
+                lease,
+                sequence: edge.sequence(),
+                endpoint,
+                owner,
+            });
+        }
+        Ok(())
     }
 
     fn plan_accepted_edges(
@@ -1392,51 +1349,26 @@ impl PointerJournalLedger {
     }
 
     fn validate_scope(&self, scope: PointerProviderScope) -> Result<(), PointerJournalLedgerError> {
-        if let PointerProviderScope::NativeJoined(host) = scope {
-            let submitted = host.authority_domain();
-            return if submitted == self.authority_domain {
-                Ok(())
-            } else {
-                Err(PointerJournalLedgerError::ForeignNativeJoinedHost {
-                    host,
-                    expected: self.authority_domain,
-                    submitted,
-                })
-            };
-        }
-        if let PointerProviderScope::HostLocal(host) = scope {
-            let submitted = host.authority_domain();
-            return if submitted == self.authority_domain {
-                Ok(())
-            } else {
-                Err(PointerJournalLedgerError::ForeignHostLocalHost {
-                    host,
-                    expected: self.authority_domain,
-                    submitted,
-                })
-            };
-        }
-        let PointerProviderScope::SurfaceLocal(local) = scope else {
+        let host = scope.host();
+        let expected = self.authority_domain;
+        let submitted = host.authority_domain();
+        if submitted == expected {
             return Ok(());
-        };
-        let host_domain = local.host().authority_domain();
-        if host_domain != self.authority_domain {
-            return Err(PointerJournalLedgerError::ForeignSurfaceLocalHost {
-                host: local.host(),
-                expected: self.authority_domain,
-                submitted: host_domain,
-            });
         }
-        if let Some(binding) = local.endpoint().native_binding()
-            && binding.authority_domain() != self.authority_domain
-        {
-            return Err(PointerJournalLedgerError::ForeignSurfaceLocalBinding {
-                binding,
-                expected: self.authority_domain,
-                submitted: binding.authority_domain(),
-            });
-        }
-        Ok(())
+        Err(match scope {
+            PointerProviderScope::NativeJoined(_) => {
+                PointerJournalLedgerError::ForeignNativeJoinedHost {
+                    host,
+                    expected,
+                    submitted,
+                }
+            }
+            PointerProviderScope::HostLocal(_) => PointerJournalLedgerError::ForeignHostLocalHost {
+                host,
+                expected,
+                submitted,
+            },
+        })
     }
 
     fn require_active(
@@ -1577,12 +1509,12 @@ mod native_joined_tests {
             ScrollEdge::new(
                 ScrollDeviceId::new(1),
                 None,
-                ScrollPhase::Discrete,
-                Some(ScrollDelta::LogicalPoints(
+                ScrollEdgePhase::Discrete,
+                Some(ValidatedScrollDelta::LogicalPoints(
                     FiniteScrollVector::new(0.0, 1.0).expect("finite delta"),
                 )),
-                Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                Authority::Known(ScrollModifiers::default()),
+                ScrollMomentum::Unknown,
+                ScrollModifiers::default(),
                 Authority::Known(endpoint),
             )
             .expect("scroll sample"),
@@ -1592,15 +1524,14 @@ mod native_joined_tests {
     #[test]
     fn native_joined_keeps_native_scope_and_event_time_coordinates() {
         let (_, _, lease) = setup();
-        let host = lease.scope().local_host().expect("joined host");
+        let host = lease.scope().host();
         assert_eq!(lease.scope(), PointerProviderScope::NativeJoined(host));
+        assert_eq!(lease.scope().host(), host);
         assert!(!lease.scope().is_local());
         assert_eq!(lease.scope().host_local(), None);
-        assert_eq!(lease.scope().surface_local(), None);
         let binding = binding(lease.authority_domain(), 1);
         let location = local_location(binding);
         assert_eq!(location.desktop_route(), None);
-        assert_eq!(location.surface_local_position(), None);
         let PointerEdgeLocation::NativeLocal {
             route: Authority::Known(route),
         } = location
@@ -1701,7 +1632,6 @@ mod native_joined_tests {
         );
         moved.location = handoff_location(native, binding(lease.authority_domain(), 2));
         assert_eq!(moved.desktop_route(), None);
-        assert_eq!(moved.location().surface_local_position(), None);
         let PointerEdgeLocation::NativeLocalToDesktop { desktop, .. } = moved.location() else {
             panic!("explicit handoff facts");
         };
@@ -1745,39 +1675,28 @@ mod native_joined_tests {
     }
 
     #[test]
-    fn native_handoff_lane_is_exclusive_to_joined_providers() {
+    fn host_local_provider_rejects_native_handoff_lane() {
         let (_, mut presentations, lease) = setup();
         let host = presentations.create_host().expect("another host");
         let native = binding(lease.authority_domain(), 1);
-        for scope in [
-            PointerProviderScope::DesktopGlobal,
-            PointerProviderScope::HostLocal(host),
-            PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(native.surface()),
-            )),
-            PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new_native(
-                host,
-                native,
-                CoordinateGeneration::new(7),
-            )),
-        ] {
-            let mut ledger = PointerJournalLedger::new(lease.authority_domain());
-            let provider = ledger
-                .create_provider(scope, PointerEdgeSequence::new(0))
-                .unwrap();
-            let mut moved = edge(native, PointerEdgeKind::Moved);
-            moved.location = handoff_location(native, native);
-            let before = ledger.clone();
-            assert!(matches!(
-                ledger.prepare_candidate(provider, journal(moved)),
-                Err(PointerJournalLedgerError::LocationScopeMismatch {
-                    submitted: PointerEdgeLocationLane::NativeLocalToDesktop,
-                    ..
-                })
-            ));
-            assert_eq!(ledger, before);
-        }
+        let mut ledger = PointerJournalLedger::new(lease.authority_domain());
+        let provider = ledger
+            .create_provider(
+                PointerProviderScope::HostLocal(host),
+                PointerEdgeSequence::new(0),
+            )
+            .expect("host-local provider");
+        let mut moved = edge(native, PointerEdgeKind::Moved);
+        moved.location = handoff_location(native, native);
+        let before = ledger.clone();
+        assert!(matches!(
+            ledger.prepare_candidate(provider, journal(moved)),
+            Err(PointerJournalLedgerError::LocationScopeMismatch {
+                submitted: PointerEdgeLocationLane::NativeLocalToDesktop,
+                ..
+            })
+        ));
+        assert_eq!(ledger, before);
     }
 
     #[test]
@@ -2012,9 +1931,7 @@ mod native_joined_tests {
         assert!(ledger.native_primary_press_continuity(stream, (native).window()));
         let cancelled = edge(
             native,
-            PointerEdgeKind::StreamCancelled(
-                PointerStreamCancelReason::ExplicitPlatformCancellation,
-            ),
+            PointerEdgeKind::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
         );
         assert_eq!(commit_next_edge(&mut ledger, lease, cancelled), stream);
         assert!(!ledger.native_primary_press_continuity(stream, (native).window()));
@@ -2033,49 +1950,39 @@ mod native_joined_tests {
     }
 
     #[test]
-    fn native_local_lane_cannot_bypass_other_provider_scopes() {
-        let (_, mut presentations, lease) = setup();
+    fn native_local_and_host_local_lanes_require_their_matching_scope() {
+        let (ledger, mut presentations, lease) = setup();
         let host = presentations.create_host().expect("another host");
         let binding = binding(lease.authority_domain(), 1);
-        for scope in [
-            PointerProviderScope::DesktopGlobal,
-            PointerProviderScope::HostLocal(host),
-            PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(binding.surface()),
-            )),
-        ] {
-            let mut ledger = PointerJournalLedger::new(lease.authority_domain());
-            let provider = ledger
-                .create_provider(scope, PointerEdgeSequence::new(0))
-                .expect("provider");
-            let before = ledger.clone();
-            assert!(matches!(
-                ledger.prepare_candidate(provider, journal(edge(binding, PointerEdgeKind::Moved))),
-                Err(PointerJournalLedgerError::LocationScopeMismatch {
-                    submitted: PointerEdgeLocationLane::NativeLocal,
-                    ..
-                })
-            ));
-            assert_eq!(ledger, before);
-        }
-        let (ledger, _, lease) = setup();
-        for location in [
-            PointerEdgeLocation::HostLocal {
-                manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
-            },
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Unknown(AuthorityUnavailableReason::NotReported),
-            },
-        ] {
-            let mut edge = edge(binding, PointerEdgeKind::Moved);
-            edge.location = location;
-            assert!(matches!(
-                ledger.prepare_candidate(lease, journal(edge)),
-                Err(PointerJournalLedgerError::LocationScopeMismatch { .. })
-            ));
-        }
+        let mut local_ledger = PointerJournalLedger::new(lease.authority_domain());
+        let local_lease = local_ledger
+            .create_provider(
+                PointerProviderScope::HostLocal(host),
+                PointerEdgeSequence::new(0),
+            )
+            .expect("host-local provider");
+        let before = local_ledger.clone();
+        let moved = edge(binding, PointerEdgeKind::Moved);
+        assert!(matches!(
+            local_ledger.prepare_candidate(local_lease, journal(moved.clone())),
+            Err(PointerJournalLedgerError::LocationScopeMismatch {
+                submitted: PointerEdgeLocationLane::NativeLocal,
+                ..
+            })
+        ));
+        assert_eq!(local_ledger, before);
+
+        let moved = moved.with_location(PointerEdgeLocation::HostLocal {
+            manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+        });
+        assert!(matches!(
+            ledger.prepare_candidate(lease, journal(moved)),
+            Err(PointerJournalLedgerError::LocationScopeMismatch {
+                submitted: PointerEdgeLocationLane::HostLocal,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2146,7 +2053,7 @@ mod native_joined_tests {
     #[test]
     fn native_joined_scroll_requires_the_exact_host_and_native_delivery() {
         let (ledger, mut presentations, lease) = setup();
-        let host = lease.scope().local_host().expect("joined host");
+        let host = lease.scope().host();
         let other_host = presentations.create_host().expect("another host");
         let native = binding(lease.authority_domain(), 1);
         let other_native = binding(lease.authority_domain(), 2);
@@ -2351,11 +2258,10 @@ mod host_local_tests {
     }
 
     #[test]
-    fn host_local_journals_commit_without_desktop_or_surface_local_facts() {
+    fn host_local_journals_commit_with_implicit_delivery() {
         let (mut ledger, _, lease) = setup();
         let edge = local_edge(PointerEdgeKind::Moved);
         assert_eq!(edge.desktop_route(), None);
-        assert_eq!(edge.location().surface_local_position(), None);
         assert_eq!(
             edge.delivery_owner(),
             Authority::Known(PointerEventDeliveryOwner::ProviderEndpoint)
@@ -2372,17 +2278,9 @@ mod host_local_tests {
     }
 
     #[test]
-    fn host_local_rejects_surface_lane_and_native_capture_or_delivery() {
+    fn host_local_rejects_native_capture_or_delivery() {
         let (ledger, _, lease) = setup();
         let before = ledger.clone();
-        let mut edge = local_edge(PointerEdgeKind::Moved);
-        edge.location = PointerEdgeLocation::SurfaceLocal {
-            position: Authority::Unknown(AuthorityUnavailableReason::NotReported),
-        };
-        assert!(matches!(
-            ledger.prepare_candidate(lease, journal(edge)),
-            Err(PointerJournalLedgerError::LocationScopeMismatch { .. })
-        ));
         let mut edge = local_edge(PointerEdgeKind::Moved);
         edge.capture_owner = Authority::Known(PointerCaptureOwner::Native(
             (native_binding(lease)).window(),
@@ -2449,12 +2347,12 @@ mod host_local_tests {
             let scroll = ScrollEdge::new(
                 ScrollDeviceId::new(1),
                 None,
-                ScrollPhase::Discrete,
-                Some(ScrollDelta::LogicalPoints(
+                ScrollEdgePhase::Discrete,
+                Some(ValidatedScrollDelta::LogicalPoints(
                     FiniteScrollVector::new(0.0, 1.0).expect("finite delta"),
                 )),
-                Authority::Unknown(AuthorityUnavailableReason::NotReported),
-                Authority::Known(ScrollModifiers::default()),
+                ScrollMomentum::Unknown,
+                ScrollModifiers::default(),
                 Authority::Known(delivery),
             )
             .expect("scroll sample");
@@ -2476,15 +2374,15 @@ mod host_local_tests {
     #[test]
     fn host_local_producer_drain_compacts_and_abandonment_retires() {
         let (mut ledger, _, lease) = setup();
-        let provider = SurfaceLocalPointerProvider::new(lease, PointerEdgeSequence::new(0));
-        ledger.bind_surface_local_producer(lease, provider.monitor());
+        let provider = HostLocalPointerProvider::new(lease, PointerEdgeSequence::new(0));
+        ledger.bind_host_local_producer(lease, provider.monitor());
         let receipt = provider.drain().expect("producer drains");
-        assert_eq!(ledger.abandoned_surface_local_provider(), None);
+        assert_eq!(ledger.abandoned_host_local_provider(), None);
         assert_eq!(
             ledger
-                .retire_quiesced_surface_local(&receipt)
+                .retire_quiesced_host_local(&receipt)
                 .expect("host-local retirement"),
-            SurfaceLocalPointerQuiescenceDisposition::RetiredActive,
+            HostLocalPointerQuiescenceDisposition::RetiredActive,
         );
         assert!(matches!(
             ledger.prepare_candidate(lease, journal(local_edge(PointerEdgeKind::Moved))),
@@ -2493,12 +2391,12 @@ mod host_local_tests {
         let lease = ledger
             .create_provider(lease.scope(), PointerEdgeSequence::new(0))
             .expect("successor");
-        let provider = SurfaceLocalPointerProvider::new(lease, PointerEdgeSequence::new(0));
-        ledger.bind_surface_local_producer(lease, provider.monitor());
+        let provider = HostLocalPointerProvider::new(lease, PointerEdgeSequence::new(0));
+        ledger.bind_host_local_producer(lease, provider.monitor());
         drop(provider);
-        assert_eq!(ledger.abandoned_surface_local_provider(), Some(lease));
+        assert_eq!(ledger.abandoned_host_local_provider(), Some(lease));
         ledger
-            .retire_abandoned_active_surface_local(lease)
+            .retire_abandoned_active_host_local(lease)
             .expect("abandoned host-local retirement");
         assert_eq!(ledger.active_lease(), None);
     }

@@ -27,6 +27,6 @@ pub(crate) struct CoreEncodingCheckpoint {
 enum PointerJournalSubmissionAuthority {
     #[cfg(test)]
     RawLease,
-    SurfaceLocalProducer,
+    HostLocalProducer,
     BackendIngress,
 }

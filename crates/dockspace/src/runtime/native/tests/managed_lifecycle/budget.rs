@@ -11,7 +11,7 @@ fn receiver_resolution_time_seals_current_record_without_starting_its_successor(
     let point = receiver.center();
     let position = PhysicalPoint::new(ROOT_ORIGIN_X + point.x(), ROOT_ORIGIN_Y + point.y())
         .expect("the source desktop point must be finite");
-    let pointer = NativePointerId::new(0x701);
+    let pointer = PointerId::new(0x701);
     let input = |event| {
         NativePointerInput::new(
             pointer,
@@ -28,12 +28,8 @@ fn receiver_resolution_time_seals_current_record_without_starting_its_successor(
     let before = session.engine.backend_ingress_committed_through();
     session
         .record_native_pointer_sequence([
-            input(NativePointerEvent::ButtonPressed(
-                NativePointerButton::Primary,
-            )),
-            input(NativePointerEvent::ButtonReleased(
-                NativePointerButton::Primary,
-            )),
+            input(NativePointerEvent::ButtonPressed(PointerButton::Primary)),
+            input(NativePointerEvent::ButtonReleased(PointerButton::Primary)),
         ])
         .expect("the complete press/release sequence must record");
 

@@ -10,10 +10,10 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     ContainedResizeDirection, DockspaceHostFrame, DockspaceManipulationDelivery,
     DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
-    PresentedDockReceiver, PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
+    HostInputOutcome, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button,
+    PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
     SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
@@ -150,12 +150,12 @@ fn click(
             ]
             .map(|event| {
                 HostPointerInput::new(
-                    SurfacePointerId::new(1),
+                    PointerId::new(1),
                     event,
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::delivery(receiver).with_clear_hover_lane(&surface),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::delivery(receiver).with_clear_hover_lane(&surface),
                 )
             }),
         )
@@ -308,15 +308,15 @@ fn late_presented_output_cannot_restore_old_layering_or_revoke_exact_source_cont
     let click = session.host_pointer_hit(SURFACE, press).unwrap().delivery();
     let edge = |event, point| {
         let facts = click.as_ref().map_or_else(
-            || SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
-            SurfacePointerReceiverFacts::delivery,
+            || HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
+            HostPointerReceiverFacts::delivery,
         );
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::new(surface, point),
             HostPointerRoute::new(surface, old_hover.center()),
-            SurfacePointerCapture::ProviderEndpoint,
+            HostPointerCapture::ProviderEndpoint,
             facts.with_drag_delivery(&resize).with_hover(&old_hover),
         )
     };

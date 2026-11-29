@@ -140,23 +140,6 @@ impl JournalPresentationSnapshot {
                 let Some((output, authority)) = binding else {
                     continue;
                 };
-                if let Some(binding) = provider
-                    .scope()
-                    .surface_local()
-                    .and_then(|scope| scope.endpoint().native_binding())
-                    && (output.surface() != binding.surface()
-                        || authority.surface() != binding.surface()
-                        || authority.binding() != Some(binding))
-                {
-                    return Err(
-                        JournalPresentationSnapshotError::SurfaceLocalBindingMismatch {
-                            expected: binding,
-                            output,
-                            authority,
-                            sequence: receipt.candidate().sequence(),
-                        },
-                    );
-                }
                 let surface = output.surface();
                 let presentation = presented.get(&surface).ok_or(
                     JournalPresentationSnapshotError::InteractionProjectionUnavailable {
@@ -227,15 +210,6 @@ pub(crate) enum JournalPresentationSnapshotError {
     )]
     ReceiptOutputNotCurrent {
         surface: SurfaceId,
-        sequence: crate::input::journal::PointerEdgeSequence,
-    },
-    #[error(
-        "pointer receipt for edge {sequence} does not belong to the surface-local native binding {expected:?}"
-    )]
-    SurfaceLocalBindingMismatch {
-        expected: crate::platform::viewport::ViewportBinding,
-        output: SurfacePresentationOutputTicket,
-        authority: PresentedSurfaceAuthority,
         sequence: crate::input::journal::PointerEdgeSequence,
     },
     #[error(

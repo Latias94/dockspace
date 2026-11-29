@@ -31,7 +31,7 @@ fn native_binding_retirement_uses_held_origins_and_retained_capture_without_idle
     let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(host(domain)),
             PointerEdgeSequence::new(0),
         )
         .unwrap();
@@ -138,7 +138,7 @@ fn native_binding_retirement_clears_checkpoint_dependencies_and_invalidates_old_
     let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(host(domain)),
             PointerEdgeSequence::new(0),
         )
         .unwrap();
@@ -236,7 +236,7 @@ fn checkpoint_capture_does_not_invent_a_held_button_origin_after_capture_moves()
     let mut ledger = PointerJournalLedger::new(domain);
     let lease = ledger
         .create_provider(
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(host(domain)),
             PointerEdgeSequence::new(0),
         )
         .unwrap();

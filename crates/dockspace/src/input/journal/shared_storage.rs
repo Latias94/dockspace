@@ -9,8 +9,9 @@ fn journal() -> PointerEdgeJournal {
             PointerEdgeSequence::new(1),
             PointerId::new(1),
             PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            PointerEdgeLocation::HostLocal {
+                manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+                hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
             },
             Authority::Known(PointerCaptureOwner::None),
         )],

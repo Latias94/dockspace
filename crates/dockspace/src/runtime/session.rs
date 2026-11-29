@@ -19,7 +19,7 @@ use super::{
     NativeInputBudget, NativePlatformError, NativeReceiverAnswer, NativeReceiverQuery,
     NativeWindowPlacement, PreparedDockAction,
 };
-use super::{interaction, native, native_effect, presentation};
+use super::{native, native_effect, presentation};
 
 /// Renderer-neutral owner of one docking workspace and one application host.
 ///
@@ -31,7 +31,7 @@ pub struct DockspaceSession {
     pub(super) presentation_host: PresentationHostLease,
     pub(super) presentation: presentation::RuntimePresentationState,
     pub(super) focus: super::focus::RuntimePaneFocusState,
-    pub(super) pointer: Option<interaction::RuntimePointerState>,
+    pub(super) pointer: Option<crate::input::journal::HostLocalPointerProvider>,
     pub(super) native: Option<native::RuntimeNativeState>,
     #[cfg(feature = "serde")]
     pub(super) document: Option<crate::persistence::document::BoundDocumentState>,
@@ -817,7 +817,7 @@ impl DockspaceSession {
         let next_pointer_sequence = self
             .pointer
             .as_ref()
-            .map(interaction::RuntimePointerState::committed_sequence);
+            .map(|provider| provider.committed_through().get());
         let host_frame = DockspaceHostFrame {
             session: self,
             update_lease: None,

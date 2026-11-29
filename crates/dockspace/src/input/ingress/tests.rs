@@ -3,7 +3,6 @@ use super::*;
 use crate::input::intent::{Authority, AuthorityUnavailableReason, PointerId};
 use crate::input::journal::{
     DesktopRouteFact, PointerCaptureOwner, PointerEdge, PointerEdgeKind, PointerEdgeLocation,
-    SurfaceLocalPointerEndpoint, SurfaceLocalPointerScope,
 };
 use crate::platform::effect::{DispatchFailureReason, EffectDispatchResult, EffectId};
 use crate::platform::focus::{FocusObservationEnvelope, FocusObservationGeneration};
@@ -183,25 +182,13 @@ fn recorder_rejects_foreign_and_non_joined_pointer_providers() {
         }
     );
 
-    let mut presentations = PresentationLedger::new(first);
-    let host = presentations
-        .create_host()
-        .expect("test presentation host must mint");
-    for scope in [
-        PointerProviderScope::DesktopGlobal,
-        PointerProviderScope::HostLocal(host),
-        PointerProviderScope::SurfaceLocal(SurfaceLocalPointerScope::new(
-            host,
-            SurfaceLocalPointerEndpoint::Logical(SurfaceId::new(1)),
-        )),
-    ] {
-        let local = PointerInputLease::new(first, 2, scope);
-        assert_eq!(
-            BackendIngressRecorder::new(platform, local, host, PointerEdgeSequence::new(0))
-                .expect_err("non-joined pointer authority must fail"),
-            BackendIngressError::PointerProviderNotNativeJoined { provider: local }
-        );
-    }
+    let host = presentation_host(first);
+    let local = PointerInputLease::new(first, 2, PointerProviderScope::HostLocal(host));
+    assert_eq!(
+        BackendIngressRecorder::new(platform, local, host, PointerEdgeSequence::new(0))
+            .expect_err("host-local pointer authority must fail"),
+        BackendIngressError::PointerProviderNotNativeJoined { provider: local }
+    );
 }
 
 #[test]

@@ -175,7 +175,7 @@ impl DockEngine {
             return PointerReceiverCandidateSpec::not_applicable(edge.sequence());
         }
         let effective = projection.edge_view(edge);
-        let position = journal_position_key(self, owner.stream(), &effective);
+        let position = journal_position_key(self, &effective);
         if !position.hover_probe_requested() {
             return PointerReceiverCandidateSpec::not_applicable(edge.sequence());
         }

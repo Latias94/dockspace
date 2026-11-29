@@ -13,10 +13,9 @@ use crate::policy::{
     TabBarVisibility,
 };
 use crate::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostPointerInput, HostPointerRoute, PointerDeviceKind,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind, PointerId,
+    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -535,7 +534,7 @@ fn publish(session: &mut DockspaceSession) {
     commit(session.begin_host_frame().unwrap());
 }
 
-fn input(session: &mut DockspaceSession, event: SurfacePointerEvent, point: LogicalPoint) {
+fn input(session: &mut DockspaceSession, event: HostPointerEvent, point: LogicalPoint) {
     let mut frame = session.begin_host_frame().unwrap();
     let hit = frame
         .host_pointer_hit_for_device(SURFACE, point, PointerDeviceKind::Unknown)
@@ -543,7 +542,7 @@ fn input(session: &mut DockspaceSession, event: SurfacePointerEvent, point: Logi
     let surface = hit.surface();
     let delivery = hit.delivery();
     let drag = hit.drag_delivery();
-    let mut facts = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface);
+    let mut facts = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface);
     if let Some(delivery) = delivery.as_ref() {
         facts = facts.with_delivery(delivery);
     }
@@ -553,11 +552,11 @@ fn input(session: &mut DockspaceSession, event: SurfacePointerEvent, point: Logi
     let route = HostPointerRoute::new(surface, point);
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
+            HostPointerCapture::ProviderEndpoint,
             facts,
         ))
         .unwrap();
@@ -615,15 +614,15 @@ fn paint_feedback_reads_presented_bounds_and_shapes_hidden_target_titles() {
     );
     input(
         &mut session,
-        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+        HostPointerEvent::ButtonPressed(PointerButton::Primary),
         source_point,
     );
     input(
         &mut session,
-        SurfacePointerEvent::Moved,
+        HostPointerEvent::Moved,
         LogicalPoint::new(source_point.x() + 20.0, source_point.y() + 12.0).unwrap(),
     );
-    input(&mut session, SurfacePointerEvent::Moved, target_point);
+    input(&mut session, HostPointerEvent::Moved, target_point);
     assert!(session.has_active_gesture());
 
     let mut frame = session.begin_host_frame().unwrap();
@@ -710,15 +709,15 @@ fn bare_pane_paint_feedback_keeps_presented_bounds_during_an_unpresented_resize(
     );
     input(
         &mut session,
-        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+        HostPointerEvent::ButtonPressed(PointerButton::Primary),
         source_point,
     );
     input(
         &mut session,
-        SurfacePointerEvent::Moved,
+        HostPointerEvent::Moved,
         LogicalPoint::new(source_point.x() + 20.0, source_point.y() + 12.0).unwrap(),
     );
-    input(&mut session, SurfacePointerEvent::Moved, target_point);
+    input(&mut session, HostPointerEvent::Moved, target_point);
     assert!(session.has_active_gesture());
 
     let mut frame = session.begin_host_frame().unwrap();
@@ -819,15 +818,15 @@ fn future_group_tabs_visit_resources_for_payload_members_newly_visible_at_the_de
     );
     input(
         &mut session,
-        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+        HostPointerEvent::ButtonPressed(PointerButton::Primary),
         source_point,
     );
     input(
         &mut session,
-        SurfacePointerEvent::Moved,
+        HostPointerEvent::Moved,
         LogicalPoint::new(source_point.x() + 20.0, source_point.y() + 12.0).unwrap(),
     );
-    input(&mut session, SurfacePointerEvent::Moved, target_point);
+    input(&mut session, HostPointerEvent::Moved, target_point);
     assert!(session.has_active_gesture());
 
     let mut frame = session.begin_host_frame().unwrap();

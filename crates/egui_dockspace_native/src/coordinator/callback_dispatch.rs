@@ -50,7 +50,7 @@ impl NativeCoordinator {
     fn keyboard_control_cancels_active_gesture(
         &self,
         record: crate::event::NativeKeyboardControlRecord,
-    ) -> Option<dockspace::runtime::NativePointerId> {
+    ) -> Option<dockspace::runtime::PointerId> {
         let binding = record.binding();
         let modifiers = self
             .bridge
@@ -115,8 +115,8 @@ impl NativeCoordinator {
         captured_at: std::time::Duration,
     ) -> Result<(), NativeRuntimeError> {
         use dockspace::runtime::{
-            NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerCancelReason,
-            NativePointerEvent, NativePointerHover, NativePointerOwner, PointerDeviceKind,
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+            NativePointerHover, NativePointerOwner, PointerCancelReason, PointerDeviceKind,
             PointerEventMetadata,
         };
 
@@ -126,9 +126,7 @@ impl NativeCoordinator {
             // native position, receiver, or release is manufactured.
             let input = NativePointerInput::new(
                 pointer,
-                NativePointerEvent::StreamCancelled(
-                    NativePointerCancelReason::ExplicitCancellation,
-                ),
+                NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitCancellation),
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,
                     NativePointerHover::Unknown,

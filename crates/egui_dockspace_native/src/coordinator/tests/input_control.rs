@@ -117,9 +117,9 @@ fn shared_root_sibling_drag_preserves_window_input_without_passthrough_effects()
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
         NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
-        NativePointerButton, NativePointerEvent, NativePointerHover, NativePointerId,
-        NativePointerOwner, NativeReceiverPurpose, NativeSurfacePlacement, NativeWindowHit,
-        PointerDeviceKind, PointerEventMetadata,
+        NativePointerEvent, NativePointerHover, NativePointerOwner, NativeReceiverPurpose,
+        NativeSurfacePlacement, NativeWindowHit, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
     };
 
     fn finish(mut frame: NativeHostFrame<'_>) -> HostFrameReport {
@@ -223,7 +223,7 @@ fn shared_root_sibling_drag_preserves_window_input_without_passthrough_effects()
     for (captured_at, event, position) in [
         (
             Duration::from_millis(10),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             point(start.x()),
         ),
         (
@@ -235,7 +235,7 @@ fn shared_root_sibling_drag_preserves_window_input_without_passthrough_effects()
         native
             .record_pointer(
                 NativePointerInput::new(
-                    NativePointerId::new(101),
+                    PointerId::new(101),
                     event,
                     NativeDesktopPointerLocation::new(
                         NativeDesktopPosition::Exact(position),

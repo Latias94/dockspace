@@ -10,12 +10,12 @@ use crate::model::{
 use crate::policy::DockPolicy;
 use crate::runtime::{
     ContainedResizeDirection, DockspaceDropDirection, DockspaceFocusTarget,
-    DockspacePaneFocusObservation, DockspaceSession, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeSurfacePlacement, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    DockspacePaneFocusObservation, DockspaceSession, HostPointerCapture, HostPointerEvent,
+    HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+    NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton, ScrollDelta,
     SurfacePaintDisposition, SurfacePaintProgramRoot, SurfacePaintProgramVisitError,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePresentationResult,
-    SurfaceScrollDelta, SurfaceUnavailableReason, TabStripControlKind,
+    SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlKind,
 };
 
 const SURFACE_A: SurfaceId = SurfaceId::new(1);
@@ -105,13 +105,13 @@ fn display_list_compiles_owned_scene_and_supports_fail_closed_pointer_input() {
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
     ])
@@ -129,13 +129,13 @@ fn display_list_compiles_owned_scene_and_supports_fail_closed_pointer_input() {
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Blocked,
         ),
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Blocked,
         ),
     ])
@@ -147,13 +147,13 @@ fn display_list_compiles_owned_scene_and_supports_fail_closed_pointer_input() {
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
     ])
@@ -207,13 +207,13 @@ fn dropped_presentation_does_not_authorize_pointer_routing() {
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::mouse(
             SURFACE_A,
             Some(tab_2_center),
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             PointerClearance::Unobstructed,
         ),
     ])
@@ -515,12 +515,12 @@ fn logical_host_tab_drag_splits_pane_and_emits_drag_display_steps() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             start,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
-        .with_capture(SurfacePointerCapture::ProviderEndpoint),
+        .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::moved(SURFACE_A, mid, PointerClearance::Unobstructed)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
     ])
     .unwrap();
     assert_eq!(
@@ -548,7 +548,7 @@ fn logical_host_tab_drag_splits_pane_and_emits_drag_display_steps() {
     // Hover the Right drop guide target, repaint to verify live affordance, then release to split.
     host.submit_pointer(
         LogicalPointerEvent::moved(SURFACE_A, right_point, PointerClearance::Unobstructed)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
     )
     .unwrap();
     let hovering_guide = paint_and_settle(&mut host, SURFACE_A, &mut metrics);
@@ -564,7 +564,7 @@ fn logical_host_tab_drag_splits_pane_and_emits_drag_display_steps() {
     host.submit_pointer(LogicalPointerEvent::released(
         SURFACE_A,
         right_point,
-        SurfacePointerButton::Primary,
+        PointerButton::Primary,
         PointerClearance::Unobstructed,
     ))
     .unwrap();
@@ -614,16 +614,16 @@ fn logical_host_splitter_drag_resizes_adjacent_panes() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             start,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
-        .with_capture(SurfacePointerCapture::ProviderEndpoint),
+        .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::moved(SURFACE_A, dragged, PointerClearance::Unobstructed)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::released(
             SURFACE_A,
             dragged,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
     ])
@@ -671,7 +671,7 @@ fn logical_host_tab_strip_wheel_scroll_and_popup_menu_selection() {
     host.submit_wheel(
         SURFACE_A,
         first_tab_center,
-        SurfaceScrollDelta::LogicalPoints { x: -80.0, y: 0.0 },
+        ScrollDelta::LogicalPoints { x: -80.0, y: 0.0 },
         PointerClearance::Blocked,
     )
     .unwrap();
@@ -682,7 +682,7 @@ fn logical_host_tab_strip_wheel_scroll_and_popup_menu_selection() {
     host.submit_wheel(
         SURFACE_A,
         first_tab_center,
-        SurfaceScrollDelta::LogicalPoints { x: -80.0, y: 0.0 },
+        ScrollDelta::LogicalPoints { x: -80.0, y: 0.0 },
         PointerClearance::Unobstructed,
     )
     .unwrap();
@@ -702,13 +702,13 @@ fn logical_host_tab_strip_wheel_scroll_and_popup_menu_selection() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             menu_btn_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::released(
             SURFACE_A,
             menu_btn_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
     ])
@@ -744,13 +744,13 @@ fn logical_host_tab_strip_wheel_scroll_and_popup_menu_selection() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             row_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::released(
             SURFACE_A,
             row_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
     ])
@@ -796,14 +796,14 @@ fn logical_host_contained_floating_drag_move_and_resize_emit_preview_and_commit(
         LogicalPointerEvent::pressed(
             SURFACE_A,
             title_start,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
         .with_docking_enabled(false)
-        .with_capture(SurfacePointerCapture::ProviderEndpoint),
+        .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::moved(SURFACE_A, title_moved, PointerClearance::Unobstructed)
             .with_docking_enabled(false)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
     ])
     .unwrap();
     let moving = paint_and_settle(&mut host, SURFACE_A, &mut metrics);
@@ -816,7 +816,7 @@ fn logical_host_contained_floating_drag_move_and_resize_emit_preview_and_commit(
         LogicalPointerEvent::released(
             SURFACE_A,
             title_moved,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
         .with_docking_enabled(false),
@@ -843,12 +843,12 @@ fn logical_host_contained_floating_drag_move_and_resize_emit_preview_and_commit(
         LogicalPointerEvent::pressed(
             SURFACE_A,
             resize_start,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
-        .with_capture(SurfacePointerCapture::ProviderEndpoint),
+        .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::moved(SURFACE_A, resize_end, PointerClearance::Unobstructed)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
     ])
     .unwrap();
     let resizing = paint_and_settle(&mut host, SURFACE_A, &mut metrics);
@@ -859,7 +859,7 @@ fn logical_host_contained_floating_drag_move_and_resize_emit_preview_and_commit(
     host.submit_pointer(LogicalPointerEvent::released(
         SURFACE_A,
         resize_end,
-        SurfacePointerButton::Primary,
+        PointerButton::Primary,
         PointerClearance::Unobstructed,
     ))
     .unwrap();
@@ -963,13 +963,13 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             menu_btn_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::released(
             SURFACE_A,
             menu_btn_center,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
     ])
@@ -995,13 +995,13 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             dismiss,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
         LogicalPointerEvent::released(
             SURFACE_A,
             dismiss,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         ),
     ])
@@ -1020,12 +1020,12 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
         LogicalPointerEvent::pressed(
             SURFACE_A,
             tab_start,
-            SurfacePointerButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
         )
-        .with_capture(SurfacePointerCapture::ProviderEndpoint),
+        .with_capture(HostPointerCapture::ProviderEndpoint),
         LogicalPointerEvent::moved(SURFACE_A, pane_mid, PointerClearance::Unobstructed)
-            .with_capture(SurfacePointerCapture::ProviderEndpoint),
+            .with_capture(HostPointerCapture::ProviderEndpoint),
     ])
     .unwrap();
 

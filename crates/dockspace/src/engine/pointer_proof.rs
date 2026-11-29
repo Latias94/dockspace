@@ -334,26 +334,6 @@ pub(super) fn pointer_receiver_candidate_spec(
                 ..
             } => (Some(receiver.surface()), Some(probe_point)),
             _ => match edge.location() {
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                } => (
-                    stream
-                        .lease()
-                        .scope()
-                        .surface_local()
-                        .map(|scope| scope.surface()),
-                    Some(point),
-                ),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Unknown(_),
-                } => (
-                    stream
-                        .lease()
-                        .scope()
-                        .surface_local()
-                        .map(|scope| scope.surface()),
-                    None,
-                ),
                 PointerEdgeLocation::HostLocal { manipulation, .. } => {
                     let route = validated_host_local_route(engine, manipulation);
                     (
@@ -397,7 +377,7 @@ pub(super) fn pointer_receiver_candidate_spec(
         };
     }
     let owns_stream = engine.interaction.active_stream() == Some(stream);
-    let position = journal_position_key(engine, stream, edge);
+    let position = journal_position_key(engine, edge);
     let (delivery, hover) = match (engine.interaction.status(), edge.kind(), owns_stream) {
         (InteractionStatus::Idle, PointerEdgeKind::ButtonPressed(PointerButton::Primary), _) => {
             (PointerReceiverDeliveryRequest::ClickAndDrag, false)
@@ -472,14 +452,6 @@ pub(super) fn pointer_receiver_candidate_spec(
     };
     if delivery != PointerReceiverDeliveryRequest::None {
         let (surface, point) = match edge.location() {
-            PointerEdgeLocation::SurfaceLocal { position } => (
-                stream
-                    .lease()
-                    .scope()
-                    .surface_local()
-                    .map(|scope| scope.surface()),
-                position.known().copied(),
-            ),
             PointerEdgeLocation::HostLocal { manipulation, .. } => {
                 let route = validated_host_local_route(engine, manipulation);
                 (
@@ -523,14 +495,9 @@ pub(super) fn pointer_receiver_candidate_spec(
 
 pub(super) fn journal_position_key(
     engine: &DockEngine,
-    stream: PointerStreamId,
     edge: &PointerEdge,
 ) -> ManipulationPositionKey {
     match edge.location() {
-        PointerEdgeLocation::SurfaceLocal { position } => ManipulationPositionKey::JournalSurface {
-            scope: stream.lease().scope(),
-            position,
-        },
         PointerEdgeLocation::HostLocal { hover, .. } => ManipulationPositionKey::JournalHost {
             manipulation: engine.journal_host_local_manipulation(edge),
             hover: validated_host_local_route(engine, hover),
@@ -557,10 +524,8 @@ pub(super) fn validated_desktop_delivery_route(
     engine: &DockEngine,
     edge: &PointerEdge,
 ) -> Option<DesktopRouteValidation> {
-    if !engine
-        .pointer_provider()
-        .is_some_and(|provider| matches!(provider.scope(), PointerProviderScope::NativeJoined(_)))
-    {
+    #[cfg(test)]
+    if engine.backend_ingress_provider().is_none() {
         let Authority::Known(PointerEventDeliveryOwner::Native(window)) = edge.delivery_owner()
         else {
             return None;
@@ -771,10 +736,7 @@ impl DockEngine {
         desktop_route: Option<DesktopRouteValidation>,
     ) -> Option<GestureOwner> {
         let lane = match (stream.lease().scope(), edge.location()) {
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEdgeLocation::Desktop { .. },
-            ) => {
+            (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { .. }) => {
                 desktop_route.and_then(DesktopRouteValidation::dock_route)?;
                 GestureLane::Desktop
             }
@@ -793,12 +755,6 @@ impl DockEngine {
                 self.journal_host_local_manipulation(edge)?;
                 GestureLane::HostLocal
             }
-            (
-                PointerProviderScope::SurfaceLocal(_),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(_),
-                },
-            ) => GestureLane::SurfaceLocal,
             _ => return None,
         };
         Some(GestureOwner::new(stream, lane))
@@ -883,8 +839,7 @@ impl DockEngine {
     ) -> bool {
         match (owner.lane(), edge.location()) {
             (GestureLane::Desktop, PointerEdgeLocation::Desktop { .. })
-            | (GestureLane::HostLocal, PointerEdgeLocation::HostLocal { .. })
-            | (GestureLane::SurfaceLocal, PointerEdgeLocation::SurfaceLocal { .. }) => true,
+            | (GestureLane::HostLocal, PointerEdgeLocation::HostLocal { .. }) => true,
             (
                 GestureLane::NativeLocal {
                     binding,
@@ -921,21 +876,7 @@ impl DockEngine {
     }
 
     pub(super) fn journal_pointer_hit_device(&self, edge: &PointerEdge) -> PointerDeviceKind {
-        match edge.location() {
-            PointerEdgeLocation::SurfaceLocal { .. }
-            | PointerEdgeLocation::HostLocal { .. }
-            | PointerEdgeLocation::NativeLocal { .. }
-            | PointerEdgeLocation::NativeLocalToDesktop { .. } => edge.metadata().device(),
-            PointerEdgeLocation::Desktop { .. } => {
-                if self.pointer_provider().is_some_and(|provider| {
-                    matches!(provider.scope(), PointerProviderScope::NativeJoined(_))
-                }) {
-                    edge.metadata().device()
-                } else {
-                    PointerDeviceKind::Unknown
-                }
-            }
-        }
+        edge.metadata().device()
     }
     pub(crate) fn hover_drop_suppression(&self) -> DropSourceSuppression {
         match self.interaction.status() {
@@ -1039,7 +980,7 @@ impl DockEngine {
                                 && disposition == PointerReceiverDeliveryDisposition::EmptyLane;
                             let scroll_absence = lane == PresentationPointerLane::Scroll
                                 && matches!(edge.kind(), PointerEdgeKind::Scrolled(scroll)
-                                    if matches!(scroll.phase(), crate::input::journal::ScrollPhase::Discrete | crate::input::journal::ScrollPhase::Begin))
+                                    if matches!(scroll.phase(), crate::input::journal::ScrollEdgePhase::Discrete | crate::input::journal::ScrollEdgePhase::Begin))
                                 && matches!(
                                     disposition,
                                     PointerReceiverDeliveryDisposition::EmptyLane
@@ -1066,7 +1007,7 @@ impl DockEngine {
                             // same rollback candidate.
                             if lane == PresentationPointerLane::Scroll
                                 && matches!(edge.kind(), PointerEdgeKind::Scrolled(scroll)
-                                    if !matches!(scroll.phase(), crate::input::journal::ScrollPhase::Discrete | crate::input::journal::ScrollPhase::Begin))
+                                    if !matches!(scroll.phase(), crate::input::journal::ScrollEdgePhase::Discrete | crate::input::journal::ScrollEdgePhase::Begin))
                             {
                                 continue;
                             }
@@ -1153,12 +1094,6 @@ impl DockEngine {
     ) -> Result<(), EngineError> {
         let (surface, point, desktop_route) = match (provider.scope(), edge.location()) {
             (
-                PointerProviderScope::SurfaceLocal(scope),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
-            ) => (scope.surface(), point, None),
-            (
                 PointerProviderScope::HostLocal(_),
                 PointerEdgeLocation::HostLocal {
                     manipulation,
@@ -1195,10 +1130,7 @@ impl DockEngine {
                 )?;
                 (route.binding().surface(), route.surface_position(), None)
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEdgeLocation::Desktop { .. },
-            ) => {
+            (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { .. }) => {
                 let Some(route) = native_receiver_desktop_route(edge, provider.scope())
                     .or_else(|| desktop_route.and_then(DesktopRouteValidation::dock_route))
                 else {
@@ -1297,12 +1229,6 @@ impl DockEngine {
     ) -> Result<(), EngineError> {
         let (surface, point, desktop_route) = match (provider.scope(), edge.location()) {
             (
-                PointerProviderScope::SurfaceLocal(scope),
-                PointerEdgeLocation::SurfaceLocal {
-                    position: Authority::Known(point),
-                },
-            ) => (scope.surface(), point, None),
-            (
                 PointerProviderScope::HostLocal(_),
                 PointerEdgeLocation::HostLocal {
                     manipulation,
@@ -1339,10 +1265,7 @@ impl DockEngine {
                 )?;
                 (route.binding().surface(), route.surface_position(), None)
             }
-            (
-                PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_),
-                PointerEdgeLocation::Desktop { .. },
-            ) => {
+            (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { .. }) => {
                 let Some(route) = native_receiver_desktop_route(edge, provider.scope())
                     .or_else(|| desktop_route.and_then(DesktopRouteValidation::dock_route))
                 else {
@@ -1521,12 +1444,6 @@ impl DockEngine {
         desktop_route: Option<DesktopRouteValidation>,
     ) -> Option<crate::geometry::LogicalPoint> {
         match edge.location() {
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(point),
-            } => Some(point),
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Unknown(_),
-            } => None,
             PointerEdgeLocation::HostLocal { .. } => self
                 .journal_host_local_manipulation(edge)
                 .map(HostLocalPointerRoute::position),
@@ -1746,11 +1663,10 @@ impl DockEngine {
                     | PointerEdgeLocation::NativeLocalToDesktop { .. } => {
                         Ok(JournalClickDelivery::Unknown)
                     }
-                    PointerEdgeLocation::SurfaceLocal { .. }
-                    | PointerEdgeLocation::HostLocal { .. } => {
+                    PointerEdgeLocation::HostLocal { .. } => {
                         Err(EngineError::PointerInteractionInvariant {
                             cause,
-                            detail: "surface-local primary release receipt has no delivery role"
+                            detail: "host-local primary release receipt has no delivery role"
                                 .to_owned(),
                         })
                     }
@@ -1802,7 +1718,6 @@ impl DockEngine {
                 },
                 PointerEdgeLocation::NativeLocal { .. }
                 | PointerEdgeLocation::NativeLocalToDesktop { .. }
-                | PointerEdgeLocation::SurfaceLocal { .. }
                 | PointerEdgeLocation::HostLocal { .. } => Ok(JournalClickDelivery::KnownMismatch),
             },
             PointerReceiverDeliveryDisposition::Blocked => Ok(JournalClickDelivery::Blocked),

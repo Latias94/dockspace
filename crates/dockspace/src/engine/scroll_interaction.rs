@@ -8,7 +8,7 @@ struct ScrollSequenceKey {
     provider: PointerInputLease,
     stream: PointerStreamId,
     device: ScrollDeviceId,
-    token: ScrollSequenceToken,
+    token: ScrollSequenceId,
 }
 
 impl ScrollSequenceKey {
@@ -16,7 +16,7 @@ impl ScrollSequenceKey {
         provider: PointerInputLease,
         stream: PointerStreamId,
         device: ScrollDeviceId,
-        token: ScrollSequenceToken,
+        token: ScrollSequenceId,
     ) -> Self {
         Self {
             provider,
@@ -154,7 +154,7 @@ struct ActiveScrollSession {
 pub(super) struct ScrollInteractionState {
     last_session: ScrollSessionId,
     active: BTreeMap<ScrollSequenceKey, ActiveScrollSession>,
-    token_watermarks: BTreeMap<PointerInputLease, ScrollSequenceToken>,
+    token_watermarks: BTreeMap<PointerInputLease, ScrollSequenceId>,
 }
 
 impl ScrollInteractionState {
@@ -295,12 +295,7 @@ impl DockEngine {
         stream: PointerStreamId,
         scroll: ScrollEdge,
     ) -> ScrollReceiverChallenge {
-        if scroll.delta().is_some()
-            && matches!(
-                scroll.modifiers(),
-                Authority::Known(modifiers) if modifiers.control() || modifiers.command()
-            )
-        {
+        if scroll.delta().is_some() && scroll.modifiers().is_reserved() {
             return ScrollReceiverChallenge::FrameworkReserved;
         }
         let projected_delta = scroll_receiver_probe_vector(scroll);
@@ -339,7 +334,7 @@ impl DockEngine {
     ) -> Result<Vec<InteractionOutcome>, EngineError> {
         let mut observed = match (scroll.delta(), scroll.modifiers()) {
             (
-                Some(ScrollDelta::PhysicalPixels {
+                Some(ValidatedScrollDelta::PhysicalPixels {
                     coordinates: Authority::Unknown(_),
                     ..
                 }),
@@ -351,10 +346,8 @@ impl DockEngine {
             {
                 ObservedScrollReceiver::Unknown
             }
-            (Some(_), Authority::Unknown(_)) => ObservedScrollReceiver::Unknown,
-            (Some(_), Authority::Known(modifiers))
-                if modifiers.control() || modifiers.command() =>
-            {
+            (Some(_), ScrollModifiers::Unknown) => ObservedScrollReceiver::Unknown,
+            (Some(_), modifiers) if modifiers.is_reserved() => {
                 ObservedScrollReceiver::FrameworkBlocked
             }
             _ => Self::observed_scroll_receiver(cause, receipt, snapshot)?,
@@ -367,17 +360,21 @@ impl DockEngine {
             observed = ObservedScrollReceiver::Unknown;
         }
         match scroll.phase() {
-            ScrollPhase::Discrete => {
+            ScrollEdgePhase::Discrete => {
                 self.reduce_discrete_scroll(cause, stream, edge, scroll, observed)
             }
-            ScrollPhase::Begin => self.begin_smooth_scroll(cause, stream, edge, scroll, observed),
-            ScrollPhase::Update => {
+            ScrollEdgePhase::Begin => {
+                self.begin_smooth_scroll(cause, stream, edge, scroll, observed)
+            }
+            ScrollEdgePhase::Update => {
                 self.update_smooth_scroll(cause, stream, edge, scroll, observed, false)
             }
-            ScrollPhase::End => {
+            ScrollEdgePhase::End => {
                 self.update_smooth_scroll(cause, stream, edge, scroll, observed, true)
             }
-            ScrollPhase::Cancel(reason) => self.cancel_smooth_scroll(cause, stream, scroll, reason),
+            ScrollEdgePhase::Cancel(reason) => {
+                self.cancel_smooth_scroll(cause, stream, scroll, reason)
+            }
         }
     }
 
@@ -505,7 +502,7 @@ impl DockEngine {
         scroll: ScrollEdge,
         observed: ObservedScrollReceiver<'_>,
     ) -> Result<Vec<InteractionOutcome>, EngineError> {
-        let phase = ScrollPhase::Discrete;
+        let phase = ScrollEdgePhase::Discrete;
         match self.resolve_initial_scroll_owner(cause, stream, edge, observed)? {
             Ok(owner) => self
                 .apply_scroll_delta(cause, None, owner, scroll)
@@ -1048,7 +1045,6 @@ impl DockEngine {
             ));
         }
         let expected_owner = match stream.lease().scope() {
-            PointerProviderScope::SurfaceLocal(_) => PointerEventDeliveryOwner::ProviderEndpoint,
             PointerProviderScope::HostLocal(host) => {
                 if endpoint.host() != host || endpoint.binding().is_some() {
                     return Err(scroll_invariant(
@@ -1057,8 +1053,11 @@ impl DockEngine {
                     ));
                 }
                 // Locked tails use the retained receiver probe, not a new pointer location.
-                let locked = matches!(scroll.phase(), ScrollPhase::Update | ScrollPhase::End)
-                    && scroll.sequence().is_some_and(|token| {
+                let locked =
+                    matches!(
+                        scroll.phase(),
+                        ScrollEdgePhase::Update | ScrollEdgePhase::End
+                    ) && scroll.sequence().is_some_and(|token| {
                         let key =
                             ScrollSequenceKey::new(stream.lease(), stream, scroll.device(), token);
                         self.scroll_interaction.active.get(&key).is_some_and(|session| {
@@ -1078,7 +1077,7 @@ impl DockEngine {
                 }
                 PointerEventDeliveryOwner::ProviderEndpoint
             }
-            PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_) => {
+            PointerProviderScope::NativeJoined(_) => {
                 let Some(binding) = endpoint.binding() else {
                     return Err(scroll_invariant(
                         cause,
@@ -1197,13 +1196,14 @@ impl DockEngine {
         let Some(delta) = scroll.delta() else {
             return Ok(None);
         };
-        let Authority::Known(modifiers) = scroll.modifiers() else {
+        let modifiers = scroll.modifiers();
+        if modifiers == ScrollModifiers::Unknown {
             return Err(scroll_invariant(
                 cause,
                 "scroll application reached core without authoritative modifiers",
             ));
-        };
-        if modifiers.control() || modifiers.command() {
+        }
+        if modifiers.is_reserved() {
             return Err(scroll_invariant(
                 cause,
                 "framework-reserved modified scroll reached core application",
@@ -1261,7 +1261,7 @@ impl DockEngine {
         &self,
         cause: ReductionCause,
         owner: ScrollOwner,
-        delta: ScrollDelta,
+        delta: ValidatedScrollDelta,
         modifiers: ScrollModifiers,
     ) -> Result<f64, EngineError> {
         let vector = core_scroll_vector(delta.vector(), modifiers).map_err(|_| {
@@ -1272,10 +1272,10 @@ impl DockEngine {
         })?;
         let component = owner.geometry.primary_component(vector);
         let content_delta = match delta {
-            ScrollDelta::LogicalPoints(_) => component,
-            ScrollDelta::Lines(_) => component * owner.geometry.line_extent(),
-            ScrollDelta::Pages(_) => component * owner.geometry.viewport_extent(),
-            ScrollDelta::PhysicalPixels {
+            ValidatedScrollDelta::LogicalPoints(_) => component,
+            ValidatedScrollDelta::Lines(_) => component * owner.geometry.line_extent(),
+            ValidatedScrollDelta::Pages(_) => component * owner.geometry.viewport_extent(),
+            ValidatedScrollDelta::PhysicalPixels {
                 coordinates: Authority::Known(coordinates),
                 ..
             } => {
@@ -1312,7 +1312,7 @@ impl DockEngine {
                     })?;
                 component / coordinates.presentation_scale_factor().get()
             }
-            ScrollDelta::PhysicalPixels {
+            ValidatedScrollDelta::PhysicalPixels {
                 coordinates: Authority::Unknown(_),
                 ..
             } => {
@@ -1502,17 +1502,18 @@ pub(super) fn scroll_receiver_probe_vector(
     let delta = scroll.delta()?;
     if matches!(
         delta,
-        ScrollDelta::PhysicalPixels {
+        ValidatedScrollDelta::PhysicalPixels {
             coordinates: Authority::Unknown(_),
             ..
         }
     ) {
         return None;
     }
-    let Authority::Known(modifiers) = scroll.modifiers() else {
+    let modifiers = scroll.modifiers();
+    if modifiers == ScrollModifiers::Unknown {
         return None;
-    };
-    if modifiers.control() || modifiers.command() {
+    }
+    if modifiers.is_reserved() {
         return None;
     }
     core_scroll_vector(delta.vector(), modifiers).ok()
@@ -1522,7 +1523,7 @@ fn core_scroll_vector(
     vector: crate::input::journal::FiniteScrollVector,
     modifiers: ScrollModifiers,
 ) -> Result<crate::input::journal::FiniteScrollVector, crate::input::journal::ScrollEdgeError> {
-    if !modifiers.shift() {
+    if !matches!(modifiers, ScrollModifiers::Exact { shift: true, .. }) {
         return Ok(vector);
     }
     crate::input::journal::FiniteScrollVector::new(vector.x() + vector.y(), 0.0)
@@ -1565,8 +1566,8 @@ const fn scroll_session_is_semantically_active(session: &ActiveScrollSession) ->
 
 const fn scroll_suppressed(
     session: Option<ScrollSessionId>,
-    sequence: Option<ScrollSequenceToken>,
-    phase: ScrollPhase,
+    sequence: Option<ScrollSequenceId>,
+    phase: ScrollEdgePhase,
     reason: ScrollSuppressionReason,
 ) -> InteractionOutcome {
     InteractionOutcome::Scroll(ScrollReductionOutcome::Suppressed {
@@ -1660,23 +1661,24 @@ mod tests {
             projection.authority().coordinate_generation(),
         )
         .expect("headless endpoint belongs to the presentation host");
-        let token = ScrollSequenceToken::new(41);
-        let delta =
-            ScrollDelta::Lines(FiniteScrollVector::new(-1.0, 0.0).expect("scroll delta is finite"));
+        let token = ScrollSequenceId::new(41);
+        let delta = ValidatedScrollDelta::Lines(
+            FiniteScrollVector::new(-1.0, 0.0).expect("scroll delta is finite"),
+        );
 
         for (index, phase, known_receiver, delta) in [
-            (1, ScrollPhase::Begin, true, None),
-            (2, ScrollPhase::Update, true, Some(delta)),
-            (3, ScrollPhase::Update, false, Some(delta)),
-            (4, ScrollPhase::End, true, None),
+            (1, ScrollEdgePhase::Begin, true, None),
+            (2, ScrollEdgePhase::Update, true, Some(delta)),
+            (3, ScrollEdgePhase::Update, false, Some(delta)),
+            (4, ScrollEdgePhase::End, true, None),
         ] {
             let scroll = ScrollEdge::new(
                 ScrollDeviceId::new(1),
                 Some(token),
                 phase,
                 delta,
-                Authority::Known(ScrollMomentum::Direct),
-                Authority::Known(ScrollModifiers::default()),
+                ScrollMomentum::Direct,
+                ScrollModifiers::default(),
                 Authority::Known(endpoint),
             )
             .expect("phaseful scroll edge is valid");
@@ -1697,7 +1699,7 @@ mod tests {
             );
             let mut frame = host.begin(&engine);
             frame
-                .submit_surface_pointer_journal(
+                .submit_host_pointer_journal(
                     &provider,
                     PointerEdgeJournal::new(
                         PointerEdgeSequence::new(index - 1),
@@ -1782,7 +1784,7 @@ mod tests {
                     let mut frame = host.begin(&engine);
                     let watermark = provider.committed_through();
                     frame
-                        .submit_surface_pointer_journal(
+                        .submit_host_pointer_journal(
                             &provider,
                             PointerEdgeJournal::new(watermark, watermark, Vec::new())
                                 .expect("paint-only journal preserves the pointer watermark"),
@@ -1860,14 +1862,20 @@ mod tests {
         let lease = PointerInputLease::new(
             EngineAuthorityDomainId::new_for_test(91),
             1,
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(
+                crate::presentation::observation::PresentationLedger::new(
+                    EngineAuthorityDomainId::new_for_test(91),
+                )
+                .create_host()
+                .expect("test presentation host"),
+            ),
         );
         let stream = PointerStreamId::new(lease, PointerId::new(7), 1);
         let key = ScrollSequenceKey::new(
             lease,
             stream,
             ScrollDeviceId::new(3),
-            ScrollSequenceToken::new(4),
+            ScrollSequenceId::new(4),
         );
         let mut state = ScrollInteractionState::default();
         state.advance_token_watermark(key);
@@ -1906,7 +1914,13 @@ mod tests {
         let lease = PointerInputLease::new(
             EngineAuthorityDomainId::new_for_test(92),
             1,
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(
+                crate::presentation::observation::PresentationLedger::new(
+                    EngineAuthorityDomainId::new_for_test(92),
+                )
+                .create_host()
+                .expect("test presentation host"),
+            ),
         );
         let stream = PointerStreamId::new(lease, PointerId::new(8), 1);
         let mut state = ScrollInteractionState::default();
@@ -1916,7 +1930,7 @@ mod tests {
                 lease,
                 stream,
                 ScrollDeviceId::new(identity),
-                ScrollSequenceToken::new(identity),
+                ScrollSequenceId::new(identity),
             );
             assert!(!state.key_conflicts(key));
             state.advance_token_watermark(key);
@@ -1955,7 +1969,13 @@ mod tests {
         let lease = PointerInputLease::new(
             EngineAuthorityDomainId::new_for_test(93),
             1,
-            PointerProviderScope::DesktopGlobal,
+            PointerProviderScope::NativeJoined(
+                crate::presentation::observation::PresentationLedger::new(
+                    EngineAuthorityDomainId::new_for_test(93),
+                )
+                .create_host()
+                .expect("test presentation host"),
+            ),
         );
         let predecessor = PointerStreamId::new(lease, PointerId::new(9), 1);
         let successor = PointerStreamId::new(lease, PointerId::new(9), 2);
@@ -1963,19 +1983,19 @@ mod tests {
             lease,
             predecessor,
             ScrollDeviceId::new(1),
-            ScrollSequenceToken::new(41),
+            ScrollSequenceId::new(41),
         );
         let successor_key = ScrollSequenceKey::new(
             lease,
             successor,
             ScrollDeviceId::new(1),
-            ScrollSequenceToken::new(42),
+            ScrollSequenceId::new(42),
         );
         let delayed_predecessor_key = ScrollSequenceKey::new(
             lease,
             successor,
             ScrollDeviceId::new(1),
-            ScrollSequenceToken::new(41),
+            ScrollSequenceId::new(41),
         );
         let mut state = ScrollInteractionState::default();
 

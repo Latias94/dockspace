@@ -1,8 +1,8 @@
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerButton, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerState,
+    NativeLocalPointerLocation, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerState, PointerButton, PointerId,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -37,7 +37,7 @@ fn captured_drag_ignores_target_cursor_notification_until_owner_callback() {
     assert_eq!(
         translator.translate_for_test_device(&source_callback, 41, |_| None),
         NativePointerTranslation::Input(NativePointerInput::new(
-            NativePointerId::new(1),
+            PointerId::new(1),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(
@@ -577,14 +577,14 @@ fn binding_retirement_preserves_device_identities_in_any_device_key_order() {
     translator.retire_binding(binding.window());
     assert!(!translator.references_binding(binding.window()));
     for (record, device, pointer) in [
-        (&first_press, 901, NativePointerId::new(1)),
-        (&second_press, 303, NativePointerId::new(2)),
+        (&first_press, 901, PointerId::new(1)),
+        (&second_press, 303, PointerId::new(2)),
     ] {
         assert_eq!(
             translator.translate_for_test_device(record, device, |_| None),
             NativePointerTranslation::Input(NativePointerInput::new(
                 pointer,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,
                     NativePointerHover::Unknown,
@@ -915,8 +915,8 @@ fn destroyed_child_route_retires_only_after_tombstone_commit_and_quiescence() {
     let error = native
         .session
         .report_native_pointer_roster(NativePointerRoster::Exact(vec![NativePointerState::new(
-            NativePointerId::new(1),
-            [NativePointerButton::Primary],
+            PointerId::new(1),
+            [PointerButton::Primary],
             NativePointerOwner::Native(second.window()),
         )]))
         .expect_err("a retained retired binding cannot authorize current roster capture");
@@ -926,8 +926,8 @@ fn destroyed_child_route_retires_only_after_tombstone_commit_and_quiescence() {
     assert!(native.session.native_local_coordinates(second).is_none());
     for input in [
         NativePointerInput::new(
-            NativePointerId::new(70),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(70),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Exact(point),
                 NativePointerHover::Dock(first.window()),
@@ -937,8 +937,8 @@ fn destroyed_child_route_retires_only_after_tombstone_commit_and_quiescence() {
             NativePointerOwner::Native(second.window()),
         ),
         NativePointerInput::new_local(
-            NativePointerId::new(71),
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            PointerId::new(71),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             NativeLocalPointerLocation::Exact(retained_local),
             NativePointerOwner::Native(second.window()),
             NativePointerOwner::Native(second.window()),
@@ -1170,7 +1170,7 @@ fn destroyed_child_route_retires_only_after_tombstone_commit_and_quiescence() {
         assert!(!native.session.recognizes_native_binding(rejected_binding));
         let recorded = native.session.native_input_recorded_count();
         let input = NativePointerInput::new(
-            NativePointerId::new(72),
+            PointerId::new(72),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,

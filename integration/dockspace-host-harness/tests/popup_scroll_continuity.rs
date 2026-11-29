@@ -8,20 +8,19 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerInput, HostPointerRoute, PresentedDockReceiver, PresentedDockspaceSurface,
+    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PointerId, PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta,
+    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
     SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceScrollDelta,
-    SurfaceScrollDeviceId, SurfaceScrollEvent, SurfaceScrollModifiers, SurfaceScrollMomentum,
-    SurfaceScrollPhase, SurfaceScrollSequenceId, SurfaceUnavailableReason, TabListMenuMetrics,
-    TabStripControlKind, TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement,
-    TabStripMetrics,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+    TabStripControlPlacement, TabStripMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
 const A: SurfaceId = SurfaceId::new(1);
 const B: SurfaceId = SurfaceId::new(2);
-const SEQUENCE: SurfaceScrollSequenceId = SurfaceScrollSequenceId::new(1);
+const SEQUENCE: ScrollSequenceId = ScrollSequenceId::new(1);
 
 #[derive(Debug, Clone, Copy)]
 struct StripSnapshot {
@@ -243,21 +242,21 @@ fn toggle_popup(session: &mut DockspaceSession, open: bool) {
 fn scroll_input(
     b: PresentedDockspaceSurface,
     receiver: &PresentedDockReceiver,
-    phase: SurfaceScrollPhase,
+    phase: ScrollPhase,
 ) -> HostPointerInput<'_> {
     let route = HostPointerRoute::new(b, receiver.center());
     HostPointerInput::new(
-        SurfacePointerId::new(1),
-        SurfacePointerEvent::Scrolled(SurfaceScrollEvent::new(
-            SurfaceScrollDeviceId::new(1),
+        PointerId::new(1),
+        HostPointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(1),
             phase,
-            SurfaceScrollMomentum::Direct,
-            SurfaceScrollModifiers::new(false, false, false, false),
+            ScrollMomentum::Direct,
+            ScrollModifiers::new(false, false, false, false),
         )),
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::delivery(receiver),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::delivery(receiver),
     )
 }
 
@@ -275,7 +274,7 @@ fn popup_cycle_preserves_new_sibling_smooth_scroll_without_remeasurement() {
         .submit_host_pointer(scroll_input(
             b,
             &receiver,
-            SurfaceScrollPhase::Begin {
+            ScrollPhase::Begin {
                 sequence: SEQUENCE,
                 delta: None,
             },
@@ -288,13 +287,13 @@ fn popup_cycle_preserves_new_sibling_smooth_scroll_without_remeasurement() {
     frame
         .submit_host_pointer_batch(
             [
-                SurfaceScrollPhase::Update {
+                ScrollPhase::Update {
                     sequence: SEQUENCE,
-                    delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+                    delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
                 },
-                SurfaceScrollPhase::End {
+                ScrollPhase::End {
                     sequence: SEQUENCE,
-                    delta: Some(SurfaceScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
+                    delta: Some(ScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
                 },
             ]
             .map(|phase| scroll_input(b, &receiver, phase)),
@@ -327,9 +326,9 @@ fn a_real_popup_cycle_terminates_the_previous_sibling_scroll_owner() {
             .submit_host_pointer(scroll_input(
                 b,
                 &receiver,
-                SurfaceScrollPhase::Begin {
+                ScrollPhase::Begin {
                     sequence: SEQUENCE,
-                    delta: Some(SurfaceScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
+                    delta: Some(ScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
                 },
             ))
             .unwrap();
@@ -348,9 +347,9 @@ fn a_real_popup_cycle_terminates_the_previous_sibling_scroll_owner() {
                 .submit_host_pointer(scroll_input(
                     b,
                     &receiver,
-                    SurfaceScrollPhase::Update {
+                    ScrollPhase::Update {
                         sequence: SEQUENCE,
-                        delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+                        delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
                     },
                 ))
                 .unwrap();
@@ -364,13 +363,13 @@ fn a_real_popup_cycle_terminates_the_previous_sibling_scroll_owner() {
         frame
             .submit_host_pointer_batch(
                 [
-                    SurfaceScrollPhase::Update {
+                    ScrollPhase::Update {
                         sequence: SEQUENCE,
-                        delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+                        delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
                     },
-                    SurfaceScrollPhase::End {
+                    ScrollPhase::End {
                         sequence: SEQUENCE,
-                        delta: Some(SurfaceScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
+                        delta: Some(ScrollDelta::LogicalPoints { x: -20.0, y: 0.0 }),
                     },
                 ]
                 .map(|phase| scroll_input(b, &receiver, phase)),

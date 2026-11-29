@@ -22,10 +22,10 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceDropDirection, DockspaceRuntimeError, SurfacePointerButton,
-    SurfacePointerCancelReason, SurfacePointerCapture, SurfacePresentationResult,
-    SurfaceScrollDelta, TabListMenuMetrics, TabStripControlKind, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    DockPresentationConfig, DockspaceDropDirection, DockspaceRuntimeError, HostPointerCapture,
+    PointerButton, PointerCancelReason, ScrollDelta, SurfacePresentationResult, TabListMenuMetrics,
+    TabStripControlKind, TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement,
+    TabStripMetrics,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -424,7 +424,7 @@ impl RatatuiDockApp {
                 if let Some(btn) = map_mouse_button(button) {
                     self.host.submit_pointer(
                         LogicalPointerEvent::pressed(MAIN_SURFACE, point, btn, clearance)
-                            .with_capture(SurfacePointerCapture::ProviderEndpoint)
+                            .with_capture(HostPointerCapture::ProviderEndpoint)
                             .with_docking_enabled(docking_enabled),
                     )?;
                 }
@@ -432,7 +432,7 @@ impl RatatuiDockApp {
             MouseEventKind::Drag(_) => {
                 self.host.submit_pointer(
                     LogicalPointerEvent::moved(MAIN_SURFACE, point, clearance)
-                        .with_capture(SurfacePointerCapture::ProviderEndpoint)
+                        .with_capture(HostPointerCapture::ProviderEndpoint)
                         .with_docking_enabled(docking_enabled),
                 )?;
             }
@@ -454,7 +454,7 @@ impl RatatuiDockApp {
                 self.host.submit_wheel(
                     MAIN_SURFACE,
                     point,
-                    SurfaceScrollDelta::LogicalPoints {
+                    ScrollDelta::LogicalPoints {
                         x: -CELL_WIDTH * 4.0,
                         y: 0.0,
                     },
@@ -465,7 +465,7 @@ impl RatatuiDockApp {
                 self.host.submit_wheel(
                     MAIN_SURFACE,
                     point,
-                    SurfaceScrollDelta::LogicalPoints {
+                    ScrollDelta::LogicalPoints {
                         x: CELL_WIDTH * 4.0,
                         y: 0.0,
                     },
@@ -485,7 +485,7 @@ impl RatatuiDockApp {
         self.host.cancel_pointer(
             DEFAULT_MOUSE_POINTER,
             MAIN_SURFACE,
-            SurfacePointerCancelReason::ExplicitCancellation,
+            PointerCancelReason::ExplicitCancellation,
         )?;
         Ok(())
     }
@@ -771,11 +771,11 @@ fn resolve_borrowed_label(panes: &BTreeMap<ItemId, DemoPane>, label: TabLabel<'_
     }
 }
 
-fn map_mouse_button(button: MouseButton) -> Option<SurfacePointerButton> {
+fn map_mouse_button(button: MouseButton) -> Option<PointerButton> {
     match button {
-        MouseButton::Left => Some(SurfacePointerButton::Primary),
-        MouseButton::Right => Some(SurfacePointerButton::Secondary),
-        MouseButton::Middle => Some(SurfacePointerButton::Middle),
+        MouseButton::Left => Some(PointerButton::Primary),
+        MouseButton::Right => Some(PointerButton::Secondary),
+        MouseButton::Middle => Some(PointerButton::Middle),
     }
 }
 

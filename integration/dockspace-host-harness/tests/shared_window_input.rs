@@ -18,16 +18,16 @@ use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
     NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
     NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativeLocalToDesktopHandoff, NativePointerButton, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeScrollDelta,
-    NativeScrollDeviceId, NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum,
-    NativeScrollPhase, NativeScrollSequenceId, NativeSurfaceBinding, NativeSurfacePlacement,
-    NativeSurfaceReceiverQuery, NativeWindowBinding, NativeWindowFacts, NativeWindowHit,
-    NativeWindowHitQuery, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaFacts, NativeWorkAreaRoster, PointerDeviceKind, PointerEventMetadata,
-    SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationArtifact,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
+    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose,
+    NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceReceiverQuery,
+    NativeWindowBinding, NativeWindowFacts, NativeWindowHit, NativeWindowHitQuery,
+    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
+    NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+    ScrollSequenceId, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+    SurfacePresentationArtifact, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -37,7 +37,7 @@ const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
 const OTHER: ItemId = ItemId::new(3);
 const RETAINED: ItemId = ItemId::new(4);
-const POINTER: NativePointerId = NativePointerId::new(7);
+const POINTER: PointerId = PointerId::new(7);
 
 fn point(x: f64, y: f64) -> LogicalPoint {
     LogicalPoint::new(x, y).unwrap()
@@ -438,14 +438,14 @@ fn drag_inputs(
         input(
             session,
             window,
-            NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+            NativePointerEvent::ButtonPressed(PointerButton::Primary),
             start,
         ),
         input(session, window, NativePointerEvent::Moved, end),
         input(
             session,
             window,
-            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerEvent::ButtonReleased(PointerButton::Primary),
             end,
         ),
     ]
@@ -630,19 +630,19 @@ fn smooth_scroll_stays_on_its_original_placement_when_the_pointer_crosses_to_ano
     assert_eq!(offset, 0.0);
     assert!(maximum > 100.0);
     assert_eq!(target.scroll.unwrap().1, 0.0);
-    let sequence = NativeScrollSequenceId::new(1);
+    let sequence = ScrollSequenceId::new(1);
     let phases = [
-        NativeScrollPhase::Begin {
+        ScrollPhase::Begin {
             sequence,
             delta: None,
         },
-        NativeScrollPhase::Update {
+        ScrollPhase::Update {
             sequence,
-            delta: NativeScrollDelta::PhysicalPixels { x: -90.0, y: 0.0 },
+            delta: ScrollDelta::PhysicalPixels { x: -90.0, y: 0.0 },
         },
-        NativeScrollPhase::End {
+        ScrollPhase::End {
             sequence,
-            delta: Some(NativeScrollDelta::PhysicalPixels { x: -60.0, y: 0.0 }),
+            delta: Some(ScrollDelta::PhysicalPixels { x: -60.0, y: 0.0 }),
         },
     ];
     let events = phases
@@ -657,11 +657,11 @@ fn smooth_scroll_stays_on_its_original_placement_when_the_pointer_crosses_to_ano
             input(
                 &session,
                 window,
-                NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                    NativeScrollDeviceId::new(1),
+                NativePointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(1),
                     phase,
-                    NativeScrollMomentum::Direct,
-                    NativeScrollModifiers::Exact {
+                    ScrollMomentum::Direct,
+                    ScrollModifiers::Exact {
                         shift: false,
                         control: false,
                         alt: false,
@@ -912,7 +912,7 @@ fn first_live_child_returns_to_a_scaled_shared_placement_through_one_handoff_eve
             input(
                 &session,
                 child.window(),
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 child_scene.client(child_scene.tab(FIRST).center()),
             )
             .with_metadata(metadata(10)),
@@ -1016,7 +1016,7 @@ fn first_live_child_returns_to_a_scaled_shared_placement_through_one_handoff_eve
         .record_native_pointer(
             NativePointerInput::new(
                 POINTER,
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 location,
                 NativePointerOwner::Native(child.window()),
                 NativePointerOwner::None,
@@ -1062,13 +1062,13 @@ fn rebasing_a_scroll_owner_drains_its_tail_without_selecting_a_sibling_placement
         .iter()
         .find(|scene| scene.binding.surface() == A)
         .unwrap();
-    let sequence = NativeScrollSequenceId::new(11);
+    let sequence = ScrollSequenceId::new(11);
     let event = |phase| {
-        NativePointerEvent::Scrolled(NativeScrollEvent::new(
-            NativeScrollDeviceId::new(1),
+        NativePointerEvent::Scrolled(ScrollEvent::new(
+            ScrollDeviceId::new(1),
             phase,
-            NativeScrollMomentum::Direct,
-            NativeScrollModifiers::Exact {
+            ScrollMomentum::Direct,
+            ScrollModifiers::Exact {
                 shift: false,
                 control: false,
                 alt: false,
@@ -1080,7 +1080,7 @@ fn rebasing_a_scroll_owner_drains_its_tail_without_selecting_a_sibling_placement
         .record_native_pointer(input(
             &session,
             window,
-            event(NativeScrollPhase::Begin {
+            event(ScrollPhase::Begin {
                 sequence,
                 delta: None,
             }),
@@ -1118,16 +1118,16 @@ fn rebasing_a_scroll_owner_drains_its_tail_without_selecting_a_sibling_placement
             input(
                 &session,
                 window,
-                event(NativeScrollPhase::Update {
+                event(ScrollPhase::Update {
                     sequence,
-                    delta: NativeScrollDelta::PhysicalPixels { x: 0.0, y: -200.0 },
+                    delta: ScrollDelta::PhysicalPixels { x: 0.0, y: -200.0 },
                 }),
                 target_client,
             ),
             input(
                 &session,
                 window,
-                event(NativeScrollPhase::End {
+                event(ScrollPhase::End {
                     sequence,
                     delta: None,
                 }),
@@ -1149,23 +1149,23 @@ fn rebasing_a_scroll_owner_drains_its_tail_without_selecting_a_sibling_placement
         .iter()
         .find(|scene| scene.binding.surface() == B)
         .unwrap();
-    let sequence = NativeScrollSequenceId::new(12);
+    let sequence = ScrollSequenceId::new(12);
     let client = target.client(target.scroll.unwrap().0.center());
     session
         .record_native_pointer_batch([
             input(
                 &session,
                 window,
-                event(NativeScrollPhase::Begin {
+                event(ScrollPhase::Begin {
                     sequence,
-                    delta: Some(NativeScrollDelta::PhysicalPixels { x: 0.0, y: -200.0 }),
+                    delta: Some(ScrollDelta::PhysicalPixels { x: 0.0, y: -200.0 }),
                 }),
                 client,
             ),
             input(
                 &session,
                 window,
-                event(NativeScrollPhase::End {
+                event(ScrollPhase::End {
                     sequence,
                     delta: None,
                 }),

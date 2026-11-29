@@ -13,7 +13,7 @@ use dockspace::runtime::{
     DockspaceCloseOutcome, DockspaceCloseResolution, DockspaceHostFrame, DockspaceSession,
     HostFrameReport, HostInputOutcome, NativeDesktopPointerLocation, NativeDesktopPosition,
     NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, PointerId,
     SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
@@ -444,7 +444,7 @@ fn current_close_decisions_wait_for_the_complete_native_prefix() {
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     let movement = NativePointerInput::new(
-        NativePointerId::new(9),
+        PointerId::new(9),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,

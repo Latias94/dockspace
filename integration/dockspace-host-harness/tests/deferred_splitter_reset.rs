@@ -11,16 +11,16 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig, DockspaceHostFrame,
     DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostPointerInput, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, HostWindowToken, NativeHostCapabilities, NativeHostCapability,
+    NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton as Button, PointerId,
     PreparedSurfaceAction, PresentedDockReceiver, PresentedDockspaceSurface, SplitterPaintRecord,
     SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
     SurfaceMeasurementRequest as Question, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceSplitterAdjustment as Adjustment, SurfaceUnavailableReason, TabStripMetrics,
+    SurfacePresentationResult, SurfaceSplitterAdjustment as Adjustment, SurfaceUnavailableReason,
+    TabStripMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -202,31 +202,24 @@ fn pointer_jitter<'receiver>(
         *surface,
         LogicalPoint::new(point.x() + 1.0, point.y()).unwrap(),
     );
-    let facts = SurfacePointerReceiverFacts::delivery(receiver)
+    let facts = HostPointerReceiverFacts::delivery(receiver)
         .with_drag_delivery(receiver)
         .with_clear_hover_lane(surface);
     [
         (
             Event::ButtonPressed(Button::Primary),
             start,
-            SurfacePointerCapture::ProviderEndpoint,
+            HostPointerCapture::ProviderEndpoint,
         ),
-        (Event::Moved, moved, SurfacePointerCapture::ProviderEndpoint),
+        (Event::Moved, moved, HostPointerCapture::ProviderEndpoint),
         (
             Event::ButtonReleased(Button::Primary),
             moved,
-            SurfacePointerCapture::None,
+            HostPointerCapture::None,
         ),
     ]
     .map(|(event, route, capture)| {
-        HostPointerInput::new(
-            SurfacePointerId::new(1),
-            event,
-            route,
-            route,
-            capture,
-            facts,
-        )
+        HostPointerInput::new(PointerId::new(1), event, route, route, capture, facts)
     })
 }
 

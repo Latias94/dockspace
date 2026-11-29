@@ -14,10 +14,10 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceTouchEvent, HostInputOutcome, HostPointerInput, HostPointerRoute, HostWindowToken,
-    NativePointerRoster, NativeReceiverAnswer, PointerDeviceKind, PointerEventMetadata,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
+    DockspaceTouchEvent, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativePointerRoster,
+    NativeReceiverAnswer, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    SurfacePresentationResult, SurfaceUnavailableReason,
 };
 use eframe::egui;
 use egui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
@@ -490,19 +490,19 @@ fn touch_menu_survives_aborted_outputs_and_retires_only_its_exact_publication(
     let mut request = None;
     for at in [0, 350, 360] {
         let event = match at {
-            0 => SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            0 => HostPointerEvent::ButtonPressed(PointerButton::Primary),
             350 => fixture.session.pointer_continuation().unwrap().event(),
-            _ => SurfacePointerEvent::ContactEnded(SurfacePointerButton::Primary),
+            _ => HostPointerEvent::ContactEnded(PointerButton::Primary),
         };
         let route =
             HostPointerRoute::new(fixture.session.presented_surface(SURFACE).unwrap(), point);
         let input = HostPointerInput::new(
-            SurfacePointerId::new(7),
+            PointerId::new(7),
             event,
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver),
         )
         .with_metadata(PointerEventMetadata::new(
             PointerDeviceKind::Touch,

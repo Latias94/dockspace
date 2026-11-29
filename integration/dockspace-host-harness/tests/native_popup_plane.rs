@@ -14,23 +14,22 @@ use dockspace::runtime::{
     DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceSession,
     HostFrameReport, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
     NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerButton as Button, NativePointerEvent as Event,
-    NativePointerHover, NativePointerId, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverQuery, NativeSurfaceBinding,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationArtifact, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics,
+    NativeLocalPointerLocation, NativePointerEvent as Event, NativePointerHover,
+    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
+    NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    PaintedSurfaceOutput, PointerButton as Button, PointerId, SurfaceMeasurementAnswer as Answer,
+    SurfaceMeasurementRequest as Request, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationArtifact, SurfacePresentationResult,
+    SurfaceUnavailableReason, TabListMenuMetrics, TabStripControlKind, TabStripControlMetric,
+    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const FIRST: ItemId = ItemId::new(1);
 const THIRD: ItemId = ItemId::new(3);
-const POINTER: NativePointerId = NativePointerId::new(17);
+const POINTER: PointerId = PointerId::new(17);
 
 #[derive(Clone, Copy)]
 enum Lane {

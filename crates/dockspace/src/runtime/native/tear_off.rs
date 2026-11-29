@@ -1,8 +1,7 @@
 //! Committed native drag projections for provisional window hosts.
 
 use super::{
-    DockspaceSession, NativeDragSourceInput, NativePointerId, NativeSurfaceBinding,
-    NativeWindowBinding,
+    DockspaceSession, NativeDragSourceInput, NativeSurfaceBinding, NativeWindowBinding, PointerId,
 };
 use crate::geometry::{LogicalSize, PhysicalRect};
 use crate::graph::command::MovePayload;
@@ -61,7 +60,7 @@ pub struct NativeDragTearOffPreview<'session> {
     /// Correlates the drag with a host-owned provisional resource.
     pub key: NativeDragTearOff,
     /// Native pointer that owns this drag.
-    pub pointer: NativePointerId,
+    pub pointer: PointerId,
     /// Logical surface from which the drag originated.
     pub host_surface: SurfaceId,
     /// The current destination, or the reserved native surface when the preview is clear.
@@ -148,7 +147,7 @@ impl DockspaceSession {
         };
         Some(NativeDragTearOffPreview {
             key: drag.tear_off_key(),
-            pointer: NativePointerId::new(drag.owner.pointer().get()),
+            pointer: drag.owner.pointer(),
             host_surface: drag.source_surface,
             target_surface,
             placement,

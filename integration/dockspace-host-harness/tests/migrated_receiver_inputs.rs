@@ -10,12 +10,11 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome,
-    HostPointerInput, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
-    PresentedDockReceiver, PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult, SurfaceScrollDelta, SurfaceScrollDeviceId, SurfaceScrollEvent,
-    SurfaceScrollModifiers, SurfaceScrollMomentum, SurfaceScrollPhase, SurfaceUnavailableReason,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PointerButton as Button, PointerDeviceKind, PointerEventMetadata, PointerId,
+    PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent,
+    ScrollModifiers, ScrollMomentum, ScrollPhase, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
     UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
@@ -26,7 +25,7 @@ const A_FIRST: ItemId = ItemId::new(1);
 const A_SECOND: ItemId = ItemId::new(2);
 const TARGET: ItemId = ItemId::new(10);
 const MIGRATING_ROOT: RootId = RootId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn finish(mut frame: DockspaceHostFrame<'_>) -> HostFrameReport {
     frame
@@ -163,8 +162,8 @@ fn touch(fixture: &mut Fixture, event: Event, millis: u64) -> HostFrameReport {
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&fixture.tab),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&fixture.tab),
             )
             .with_metadata(PointerEventMetadata::new(
                 PointerDeviceKind::Touch,
@@ -250,18 +249,18 @@ fn scroll_on_a_migrated_receiver_does_not_poison_an_independent_action() {
     frame
         .submit_host_pointer(HostPointerInput::new(
             POINTER,
-            Event::Scrolled(SurfaceScrollEvent::new(
-                SurfaceScrollDeviceId::new(1),
-                SurfaceScrollPhase::Discrete {
-                    delta: SurfaceScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
+            Event::Scrolled(ScrollEvent::new(
+                ScrollDeviceId::new(1),
+                ScrollPhase::Discrete {
+                    delta: ScrollDelta::LogicalPoints { x: -40.0, y: 0.0 },
                 },
-                SurfaceScrollMomentum::Direct,
-                SurfaceScrollModifiers::new(false, false, false, false),
+                ScrollMomentum::Direct,
+                ScrollModifiers::new(false, false, false, false),
             )),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&fixture.scroll),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&fixture.scroll),
         ))
         .expect("an obsolete visible receiver must suppress scrolling without poisoning the frame");
     frame.select_item_current(A_SECOND).unwrap();

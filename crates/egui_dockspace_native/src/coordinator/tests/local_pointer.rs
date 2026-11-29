@@ -9,8 +9,8 @@ use dockspace::runtime::{
     DockspaceManipulationFeedback, DockspaceManipulationStatus as Status, DockspacePreviewVisual,
     DockspaceReceiverDescriptor, DockspaceSemanticOutput, NativeHostCapability,
     NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation, NativeMonotonicClock,
-    NativePointerButton, NativePointerEvent, NativePointerId, NativePointerOwner,
-    NativeReceiverPurpose, PointerDeviceKind, PointerEventMetadata,
+    NativePointerEvent, NativePointerOwner, NativeReceiverPurpose, PointerButton,
+    PointerDeviceKind, PointerEventMetadata, PointerId,
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize as WinitPhysicalSize};
 use winit::event::{
@@ -1173,12 +1173,12 @@ fn none_capture_release_rejects_unknown_or_foreign_delivery_after_unknown_motion
         let version = native.session.version();
         let recorded = native.session.native_input_recorded_count();
         let coordinates = native.session.native_local_coordinates(binding).unwrap();
-        let pointer = NativePointerId::new(17);
+        let pointer = PointerId::new(17);
         for (offset, point, event, capture_owner) in [
             (
                 1,
                 source,
-                NativePointerEvent::ButtonPressed(NativePointerButton::Primary),
+                NativePointerEvent::ButtonPressed(PointerButton::Primary),
                 NativePointerOwner::Native(binding.window()),
             ),
             (
@@ -1196,7 +1196,7 @@ fn none_capture_release_rejects_unknown_or_foreign_delivery_after_unknown_motion
             (
                 4,
                 target,
-                NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+                NativePointerEvent::ButtonReleased(PointerButton::Primary),
                 NativePointerOwner::None,
             ),
         ] {

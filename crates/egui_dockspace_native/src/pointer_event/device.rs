@@ -2,9 +2,7 @@
 
 use std::collections::btree_map::Entry;
 
-use dockspace::runtime::{
-    NativePointerButton, NativePointerId, NativeScrollDeviceId, NativeWindowBinding,
-};
+use dockspace::runtime::{NativeWindowBinding, PointerButton, PointerId, ScrollDeviceId};
 use winit::event::{DeviceId, ElementState, PointerPressToken, TouchPhase, WindowEvent};
 
 use crate::event::NativePointerRoutes;
@@ -41,8 +39,8 @@ pub(super) enum NativePhysicalDeviceKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct NativePointerDeviceState {
-    pub(super) pointer: NativePointerId,
-    pub(super) scroll_device: NativeScrollDeviceId,
+    pub(super) pointer: PointerId,
+    pub(super) scroll_device: ScrollDeviceId,
     pub(super) mouse: NativeMouseState,
     pub(super) scroll: NativeScrollState,
 }
@@ -93,7 +91,7 @@ impl NativePointerTranslator {
     /// never enrolls a device or revives a retired identity.
     pub(crate) fn mouse_press_for_pointer(
         &self,
-        pointer: NativePointerId,
+        pointer: PointerId,
     ) -> Option<(DeviceId, Option<&PointerPressToken>)> {
         self.devices.iter().find_map(|(key, entry)| {
             let (
@@ -106,13 +104,13 @@ impl NativePointerTranslator {
             if state.pointer != pointer {
                 return None;
             }
-            let primary_press = state.mouse.active_press(NativePointerButton::Primary)?;
+            let primary_press = state.mouse.active_press(PointerButton::Primary)?;
             Some((*device, primary_press))
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn mouse_device_for_pointer(&self, pointer: NativePointerId) -> Option<DeviceId> {
+    pub(crate) fn mouse_device_for_pointer(&self, pointer: PointerId) -> Option<DeviceId> {
         self.mouse_press_for_pointer(pointer)
             .map(|(device, _)| device)
     }
@@ -120,7 +118,7 @@ impl NativePointerTranslator {
     /// Ends only the exact gesture's already enrolled pointer after cancellation.
     ///
     /// Other pointers and phaseful scroll retain their own input histories.
-    pub(crate) fn finish_pointer_cancellation(&mut self, pointer: NativePointerId) {
+    pub(crate) fn finish_pointer_cancellation(&mut self, pointer: PointerId) {
         for (key, entry) in &mut self.devices {
             if let NativePointerDeviceEntry::Live(device) = entry
                 && device.pointer == pointer
@@ -241,8 +239,8 @@ impl NativePointerDeviceEntry {
 impl NativePointerDeviceState {
     fn new(identity: u64) -> Self {
         Self {
-            pointer: NativePointerId::new(identity),
-            scroll_device: NativeScrollDeviceId::new(identity),
+            pointer: PointerId::new(identity),
+            scroll_device: ScrollDeviceId::new(identity),
             mouse: NativeMouseState::default(),
             scroll: NativeScrollState::Idle,
         }

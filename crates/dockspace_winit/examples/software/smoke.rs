@@ -12,7 +12,6 @@ use dockspace::{
         DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspacePreviewVisual,
         DockspaceSession, HostFrameReport, SurfacePaintPlan,
         SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-        SurfacePointerPosition,
     },
 };
 use dockspace_winit::{
@@ -359,10 +358,7 @@ fn submit(
     sample: MouseSample,
     coordinates: SurfaceCoordinates,
 ) -> AppResult<HostFrameReport> {
-    let position = match sample.logical_position(coordinates)? {
-        SurfacePointerPosition::Known(point) => Some(point),
-        SurfacePointerPosition::Unknown => None,
-    };
+    let position = sample.logical_position(coordinates)?;
     editor::input(
         session,
         sample.event,

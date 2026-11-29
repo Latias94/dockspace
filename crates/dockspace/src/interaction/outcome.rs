@@ -477,7 +477,7 @@ pub enum InteractionDelivery {
 pub struct ScrollApplication {
     session: Option<ScrollSessionId>,
     receiver: PresentationHitRegionId,
-    phase: ScrollPhase,
+    phase: ScrollEdgePhase,
     requested_delta: f64,
     applied_delta: f64,
     unapplied_delta: f64,
@@ -488,7 +488,7 @@ impl ScrollApplication {
     pub(crate) const fn new(
         session: Option<ScrollSessionId>,
         receiver: PresentationHitRegionId,
-        phase: ScrollPhase,
+        phase: ScrollEdgePhase,
         requested_delta: f64,
         applied_delta: f64,
         unapplied_delta: f64,
@@ -606,9 +606,9 @@ pub enum ScrollReductionOutcome {
         /// Core-owned smooth session, when this edge belongs to one.
         session: Option<ScrollSessionId>,
         /// Provider-owned sequence token, when this is a smooth edge.
-        sequence: Option<ScrollSequenceToken>,
+        sequence: Option<ScrollSequenceId>,
         /// Native phase carried by the edge.
-        phase: ScrollPhase,
+        phase: ScrollEdgePhase,
         /// Exact fail-closed reason.
         reason: ScrollSuppressionReason,
     },

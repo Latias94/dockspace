@@ -8,12 +8,12 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceDragSourceKind, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession,
-    DockspaceVisualId, HostFrameReport, HostPointerInput, HostPointerRoute, PresentedDockReceiver,
-    PresentedDockspaceSurface, SurfacePaintDisposition as Paint, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, TabStripMemberVisibility, UniformSurfaceMetrics,
+    DockspaceVisualId, HostFrameReport, HostPointerCapture, HostPointerEvent as Event,
+    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton as Button,
+    PointerId, PresentedDockReceiver, PresentedDockspaceSurface, SurfacePaintDisposition as Paint,
+    SurfacePaintPlan, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, TabStripMemberVisibility,
+    UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -188,20 +188,20 @@ fn drag_inputs<'a>(
         LogicalPoint::new(receiver.center().x() + 48.0, receiver.center().y() + 32.0).unwrap();
     [
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::ButtonPressed(Button::Primary),
             press,
             press,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(receiver).with_drag_delivery(receiver),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(receiver).with_drag_delivery(receiver),
         ),
         HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             Event::Moved,
             HostPointerRoute::new(source, moved),
             HostPointerRoute::new(*hover, point),
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(hover),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(hover),
         ),
     ]
 }
@@ -315,12 +315,12 @@ fn scrolling_the_source_tab_out_of_its_own_strip_preserves_the_drag_ghost() {
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 HostPointerRoute::new(a, LogicalPoint::new(180.0, 500.0).unwrap()),
                 HostPointerRoute::Unknown,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             ))
             .unwrap();
         let plan = frame.paint_plan(TARGET).unwrap().unwrap();

@@ -34,10 +34,8 @@ impl DockEngine {
             });
         }
         match stream.lease().scope() {
-            PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_) => {
-                Ok(PointerCaptureOwner::ProviderEndpoint)
-            }
-            PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_) => self
+            PointerProviderScope::HostLocal(_) => Ok(PointerCaptureOwner::ProviderEndpoint),
+            PointerProviderScope::NativeJoined(_) => self
                 .interaction
                 .active_presentation_authority()
                 .and_then(|presentation| presentation.presented.binding())
@@ -59,10 +57,8 @@ impl DockEngine {
             });
         }
         match stream.lease().scope() {
-            PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_) => {
-                Ok(PointerEventDeliveryOwner::ProviderEndpoint)
-            }
-            PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_) => self
+            PointerProviderScope::HostLocal(_) => Ok(PointerEventDeliveryOwner::ProviderEndpoint),
+            PointerProviderScope::NativeJoined(_) => self
                 .interaction
                 .active_presentation_authority()
                 .and_then(|presentation| presentation.presented.binding())
@@ -130,10 +126,7 @@ impl DockEngine {
         release_edge: bool,
     ) -> Result<JournalCaptureActionGate, EngineError> {
         let stream = owner.stream();
-        if matches!(
-            stream.lease().scope(),
-            PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_)
-        ) {
+        if matches!(stream.lease().scope(), PointerProviderScope::HostLocal(_)) {
             // The immutable local lease already confines delivery to one
             // endpoint. `None` means that endpoint delivered without platform
             // capture; only `Foreign` or unavailable authority blocks it.
@@ -316,14 +309,14 @@ impl DockEngine {
         };
 
         let (expected, compatible) = match stream.lease().scope() {
-            PointerProviderScope::HostLocal(_) | PointerProviderScope::SurfaceLocal(_) => (
+            PointerProviderScope::HostLocal(_) => (
                 PointerCaptureOwner::ProviderEndpoint,
                 matches!(
                     actual,
                     PointerCaptureOwner::ProviderEndpoint | PointerCaptureOwner::None
                 ),
             ),
-            PointerProviderScope::DesktopGlobal | PointerProviderScope::NativeJoined(_) => {
+            PointerProviderScope::NativeJoined(_) => {
                 let Some(binding) = presentation.authority().binding() else {
                     return Ok(Some(InteractionRejection::TargetAuthorityInvalid));
                 };

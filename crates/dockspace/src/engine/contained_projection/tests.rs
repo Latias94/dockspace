@@ -7,12 +7,11 @@ use crate::policy::DockPolicy;
 use crate::presentation::compiler::{reset_surface_compilation_count, surface_compilation_count};
 use crate::runtime::{
     ContainedResizeDirection, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession,
-    DockspaceVisualId, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
-    SurfacePaintDisposition, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton, SurfacePointerCancelReason,
-    SurfacePointerCapture, SurfacePointerEvent as Event, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceVisualId, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton,
+    PointerCancelReason, PointerId, SurfacePaintDisposition,
+    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 
 mod authority_tests;
@@ -239,12 +238,12 @@ fn press(session: &mut DockspaceSession, descriptor: DockspaceReceiverDescriptor
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
-            SurfacePointerId::new(1),
-            Event::ButtonPressed(SurfacePointerButton::Primary),
+            PointerId::new(1),
+            Event::ButtonPressed(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::delivery(&receiver).with_clear_hover_lane(&surface),
         )])
         .unwrap();
     frame
@@ -274,12 +273,12 @@ fn host_local_move_batches_compile_once_and_reuse_the_plan_at_every_workspace_si
                         offset(start, f64::from(index), f64::from(index) * 0.5),
                     );
                     HostPointerInput::new(
-                        SurfacePointerId::new(1),
+                        PointerId::new(1),
                         Event::Moved,
                         route,
                         route,
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
                     )
                 }))
                 .unwrap();
@@ -343,12 +342,12 @@ fn host_local_cancel_restores_durable_split_once_at_input_close_then_reuses_it()
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::Moved,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             )])
             .unwrap();
         let (projected, output) = paint_frame(frame, pane_count);
@@ -362,12 +361,12 @@ fn host_local_cancel_restores_durable_split_once_at_input_close_then_reuses_it()
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
-                Event::StreamCancelled(SurfacePointerCancelReason::ExplicitPlatformCancellation),
+                PointerId::new(1),
+                Event::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown(),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown(),
             )])
             .unwrap();
         assert_eq!(surface_compilation_count(), 0);

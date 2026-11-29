@@ -56,16 +56,16 @@ fn pointer_batch_and_sequence_reject_a_suffix_without_changing_recorded_input() 
             unknown_native_pointer_input(11, NativePointerEvent::Moved),
             unknown_native_pointer_input(
                 12,
-                NativePointerEvent::Scrolled(NativeScrollEvent::new(
-                    NativeScrollDeviceId::new(5),
-                    NativeScrollPhase::Discrete {
-                        delta: NativeScrollDelta::Lines {
+                NativePointerEvent::Scrolled(ScrollEvent::new(
+                    ScrollDeviceId::new(5),
+                    ScrollPhase::Discrete {
+                        delta: ScrollDelta::Lines {
                             x: f64::NAN,
                             y: 1.0,
                         },
                     },
-                    NativeScrollMomentum::Direct,
-                    NativeScrollModifiers::Unknown,
+                    ScrollMomentum::Direct,
+                    ScrollModifiers::Unknown,
                 )),
             ),
         ];

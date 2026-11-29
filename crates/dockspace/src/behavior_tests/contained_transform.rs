@@ -7,9 +7,8 @@ use dockspace::graph::{ContainedFloating, Node, RootRecord, SurfacePresentation,
 use dockspace::ids::{FloatingPresentationId, ItemId, RootId, SurfaceId};
 use dockspace::input::intent::{Authority, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    HostLocalPointerProvider, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverDelivery, PointerReceiverDeliveryDisposition, PointerReceiverObservation,
@@ -37,7 +36,7 @@ const POINTER: PointerId = PointerId::new(7);
 struct Fixture {
     engine: DockEngine,
     host: TestPresentationHost,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     watermark: u64,
 }
 
@@ -111,14 +110,8 @@ fn fixture(policy: DockPolicy, with_front_peer: bool) -> Fixture {
         rect(100.0, 50.0, 300.0, 200.0),
     );
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must be admitted");
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must be admitted");
     Fixture {
         engine,
         host,
@@ -189,7 +182,7 @@ fn contained_minimum(fixture: &Fixture) -> dockspace::geometry::LogicalSize {
 fn edge_journal(
     previous: u64,
     kind: PointerEdgeKind,
-    position: LogicalPoint,
+    location: PointerEdgeLocation,
     capture: PointerCaptureOwner,
 ) -> PointerEdgeJournal {
     let sequence = PointerEdgeSequence::new(previous + 1);
@@ -200,9 +193,7 @@ fn edge_journal(
             sequence,
             POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            location,
             Authority::Known(capture),
         )],
     )
@@ -217,10 +208,12 @@ fn submit_edge(
     delivery: Option<PresentationHitRegionId>,
 ) -> EngineTransition {
     let mut frame = fixture.host.begin(&fixture.engine);
+    let location =
+        support::host_local_pointer_location(&frame, SURFACE, POINTER, Authority::Known(position));
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &fixture.provider,
-            edge_journal(fixture.watermark, kind, position, capture),
+            edge_journal(fixture.watermark, kind, location, capture),
         )
         .expect("pointer edge must prepare");
     let candidate = frame
@@ -288,7 +281,7 @@ fn paint_active_preview(fixture: &mut Fixture) {
     let watermark = PointerEdgeSequence::new(fixture.watermark);
     let mut frame = fixture.host.begin(&fixture.engine);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &fixture.provider,
             PointerEdgeJournal::new(watermark, watermark, Vec::new())
                 .expect("empty journal must retain its watermark"),

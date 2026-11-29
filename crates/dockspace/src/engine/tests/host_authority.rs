@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::input::journal::{
-    FiniteScrollVector, ScrollModifiers, ScrollMomentum, SurfaceLocalPointerRetirementDisposition,
+    FiniteScrollVector, HostLocalPointerRetirementDisposition, ScrollModifiers, ScrollMomentum,
 };
-use crate::platform::viewport::{CoordinateGeneration, PresentationObservationGeneration};
+use crate::platform::viewport::PresentationObservationGeneration;
 
 fn register_test_root_viewport(
     engine: &mut DockEngine,
@@ -72,126 +72,8 @@ fn platform_snapshot_for_binding(binding: ViewportBinding) -> PlatformSnapshot {
     .expect("test platform snapshot must be canonical")
 }
 
-fn establish_native_surface_stream(
-    engine: &mut DockEngine,
-    host: PresentationHostLease,
-    binding: ViewportBinding,
-) {
-    let provider = test_platform_provider(engine);
-    let expected_epoch = engine.version().epoch();
-    submit_test_input(
-        engine,
-        host,
-        EngineInput::PublishPlatformSnapshot {
-            provider,
-            expected_epoch,
-            snapshot: platform_snapshot_for_binding(binding),
-        },
-    )
-    .expect("native endpoint coordinates must publish");
-    publish_surface_projection(engine, host, binding.surface(), test_rect());
-}
-
 #[test]
-fn native_surface_local_lease_cannot_freeze_a_reincarnated_binding_frame() {
-    let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
-    let host = engine
-        .create_presentation_host()
-        .expect("test presentation host must mint");
-    let binding_a = engine
-        .viewport
-        .register_existing(
-            engine.version().epoch(),
-            SOURCE_SURFACE,
-            WindowToken::new(709),
-            ViewportRole::Root,
-            None,
-        )
-        .expect("first native binding must register");
-    establish_native_surface_stream(&mut engine, host, binding_a);
-    let provider_a = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Native(binding_a)),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("A1 pointer provider must be admitted");
-
-    let rebound_epoch = engine
-        .version()
-        .epoch()
-        .checked_next()
-        .expect("test workspace epoch must advance");
-    engine
-        .viewport
-        .reconcile_workspace_epoch(
-            rebound_epoch,
-            &std::collections::BTreeSet::from([SOURCE_SURFACE]),
-            &[],
-        )
-        .expect("workspace reconciliation must rebind the native viewport");
-    let binding_b = engine
-        .viewport
-        .viewport(SOURCE_SURFACE)
-        .expect("rebound viewport must remain registered")
-        .binding();
-    assert_ne!(binding_a, binding_b);
-
-    let mut prelude = engine
-        .begin_host_frame(host)
-        .expect("observation-only prelude must not inspect pointer authority");
-    prelude
-        .submit_presentation_observation(HostPresentationObservation::NoUpdate)
-        .expect("prelude observation must submit");
-    assert!(matches!(
-        prelude.seal(&engine),
-        Err(EngineError::PointerProviderScope { .. })
-    ));
-    assert_eq!(
-        engine.pointer_provider(),
-        Some(provider_a.lease()),
-        "sealed frame admission must fail closed without mutating the ledger"
-    );
-}
-
-#[test]
-fn native_surface_local_enrollment_rejects_a_stale_coordinate_generation() {
-    let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
-    let host = engine
-        .create_presentation_host()
-        .expect("test presentation host must mint");
-    let binding =
-        register_test_root_viewport(&mut engine, host, SOURCE_SURFACE, WindowToken::new(710));
-    establish_native_surface_stream(&mut engine, host, binding);
-    let current = engine
-        .viewport()
-        .viewport(SOURCE_SURFACE)
-        .expect("the native viewport remains current")
-        .coordinate_generation();
-    let stale = CoordinateGeneration::new(current.get().saturating_sub(1));
-    assert_ne!(stale, current);
-    assert!(matches!(
-        engine.create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new_native(host, binding, stale),
-            PointerEdgeSequence::new(0),
-        ),
-        Err(EngineError::PointerProviderScope { .. })
-    ));
-
-    let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Native(binding)),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("the convenience constructor freezes the current generation");
-    assert_eq!(
-        engine.pointer_provider(),
-        Some(provider.lease()),
-        "rejected stale enrollment leaves the provider lane available"
-    );
-}
-
-#[test]
-fn surface_local_pointer_host_must_be_the_rendering_host_at_seal() {
+fn host_local_pointer_host_must_be_the_rendering_host_at_seal() {
     let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
     let rendering_host = engine
         .create_presentation_host()
@@ -201,14 +83,8 @@ fn surface_local_pointer_host_must_be_the_rendering_host_at_seal() {
         .expect("pointer presentation host must mint");
     publish_surface_projection(&mut engine, pointer_host, SOURCE_SURFACE, test_rect());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                pointer_host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must be admitted");
+        .create_host_local_pointer_provider(pointer_host, PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must be admitted");
 
     let mut prelude = engine
         .begin_host_frame(rendering_host)
@@ -228,65 +104,22 @@ fn surface_local_pointer_host_must_be_the_rendering_host_at_seal() {
 }
 
 #[test]
-fn surface_local_pointer_host_cannot_borrow_another_hosts_active_surface() {
-    let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
-    let rendering_host = engine
-        .create_presentation_host()
-        .expect("rendering presentation host must mint");
-    let pointer_host = engine
-        .create_presentation_host()
-        .expect("foreign pointer presentation host must mint");
-    publish_surface_projection(&mut engine, rendering_host, SOURCE_SURFACE, test_rect());
-
-    assert!(matches!(
-        engine.create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                pointer_host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        ),
-        Err(EngineError::PointerProviderSurfaceHostMismatch {
-            host,
-            surface,
-            owner,
-        }) if host == pointer_host && surface == SOURCE_SURFACE && owner == rendering_host
-    ));
-    assert_eq!(engine.pointer_provider(), None);
-}
-
-#[test]
-fn surface_local_pointer_lifecycle_rejects_every_raw_lease_bypass() {
+fn host_local_pointer_lifecycle_rejects_every_raw_lease_bypass() {
     let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
     let host = engine
         .create_presentation_host()
         .expect("test presentation host must mint");
     publish_surface_projection(&mut engine, host, SOURCE_SURFACE, test_rect());
-    let scope =
-        SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE));
-
-    assert!(matches!(
-        engine.create_pointer_provider(
-            PointerProviderScope::SurfaceLocal(scope),
-            PointerEdgeSequence::new(0),
-        ),
-        Err(EngineError::SurfaceLocalPointerProducerRequired)
-    ));
 
     let provider = engine
-        .create_surface_local_pointer_provider(scope, PointerEdgeSequence::new(0))
-        .expect("affine surface-local producer must mint");
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
+        .expect("affine host-local producer must mint");
     let lease = provider.lease();
-    let empty = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(0),
-        PointerEdgeSequence::new(0),
-        Vec::new(),
-    )
-    .expect("empty journal must preserve its watermark");
+    let empty = empty_pointer_journal(provider.committed_through());
     let mut frame = begin_test_host_frame(&engine, host);
     assert!(matches!(
         frame.submit_pointer_journal(lease, empty),
-        Err(CoreHostFrameError::SurfaceLocalPointerProducerRequired {
+        Err(CoreHostFrameError::HostLocalPointerProducerRequired {
             provider: rejected,
         }) if rejected == lease
     ));
@@ -295,27 +128,22 @@ fn surface_local_pointer_lifecycle_rejects_every_raw_lease_bypass() {
     let mut receipt = provider
         .drain()
         .expect("raw-lease rejection leaves no affine frame attempt in flight");
-    let empty = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(0),
-        PointerEdgeSequence::new(0),
-        Vec::new(),
-    )
-    .expect("drained raw retry journal preserves its watermark");
+    let empty = empty_pointer_journal(receipt.committed_through());
     let mut drained_frame = begin_test_host_frame(&engine, host);
     assert!(matches!(
         drained_frame.submit_pointer_journal(lease, empty),
-        Err(CoreHostFrameError::SurfaceLocalPointerProducerRequired {
+        Err(CoreHostFrameError::HostLocalPointerProducerRequired {
             provider: rejected,
         }) if rejected == lease
     ));
     drop(drained_frame);
     assert!(matches!(
         engine.retire_pointer_provider(lease),
-        Err(EngineError::SurfaceLocalPointerProducerRequired)
+        Err(EngineError::HostLocalPointerProducerRequired)
     ));
     assert_eq!(engine.pointer_provider(), Some(lease));
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("the exact drained producer remains retireable");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -323,32 +151,21 @@ fn surface_local_pointer_lifecycle_rejects_every_raw_lease_bypass() {
 }
 
 #[test]
-fn surface_local_pointer_drain_waits_for_the_staged_host_frame_to_finish() {
+fn host_local_pointer_drain_waits_for_the_staged_host_frame_to_finish() {
     let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
     let host = engine
         .create_presentation_host()
         .expect("test presentation host must mint");
     publish_surface_projection(&mut engine, host, SOURCE_SURFACE, test_rect());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must mint");
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must mint");
     let lease = provider.lease();
-    let empty = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(0),
-        PointerEdgeSequence::new(0),
-        Vec::new(),
-    )
-    .expect("empty journal must preserve its watermark");
+    let empty = empty_pointer_journal(provider.committed_through());
     let mut frame = begin_test_host_frame(&engine, host);
     frame
-        .submit_surface_pointer_journal(&provider, empty)
-        .expect("surface-local journal must stage through the affine producer");
+        .submit_host_pointer_journal(&provider, empty)
+        .expect("host-local journal must stage through the affine producer");
 
     let provider = provider
         .drain()
@@ -367,7 +184,7 @@ fn surface_local_pointer_drain_waits_for_the_staged_host_frame_to_finish() {
         .expect("dropping the staged frame releases the producer lane");
     assert_eq!(receipt.committed_through(), PointerEdgeSequence::new(0));
     let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("the recovered provider must remain exactly retireable");
     assert!(retirement.repaint_required());
     assert!(!retirement.interaction_changed());
@@ -375,39 +192,28 @@ fn surface_local_pointer_drain_waits_for_the_staged_host_frame_to_finish() {
 }
 
 #[test]
-fn surface_local_frame_guard_defers_abandonment_reaping_until_the_frame_drops() {
+fn host_local_frame_guard_defers_abandonment_reaping_until_the_frame_drops() {
     let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
     let host = engine
         .create_presentation_host()
         .expect("test presentation host must mint");
     publish_surface_projection(&mut engine, host, SOURCE_SURFACE, test_rect());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must mint");
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must mint");
     let lease = provider.lease();
     let mut frame = begin_test_host_frame(&engine, host);
     frame
-        .submit_surface_pointer_journal(
+        .submit_host_pointer_journal(
             &provider,
-            PointerEdgeJournal::new(
-                PointerEdgeSequence::new(0),
-                PointerEdgeSequence::new(0),
-                Vec::new(),
-            )
-            .expect("empty journal preserves its watermark"),
+            empty_pointer_journal(provider.committed_through()),
         )
         .expect("the frame retains the producer lane");
 
     drop(provider);
     assert_eq!(
         engine
-            .reap_abandoned_surface_local_pointer_provider()
+            .reap_abandoned_host_local_pointer_provider()
             .expect("a guarded producer query is valid"),
         None,
         "the in-flight frame guard is still a live producer-side capability",
@@ -417,16 +223,16 @@ fn surface_local_frame_guard_defers_abandonment_reaping_until_the_frame_drops() 
     drop(frame);
     assert!(matches!(
         engine.begin_host_frame(host),
-        Err(EngineError::SurfaceLocalPointerProviderAbandoned { provider })
+        Err(EngineError::HostLocalPointerProviderAbandoned { provider })
             if provider == lease
     ));
     let outcome = engine
-        .reap_abandoned_surface_local_pointer_provider()
+        .reap_abandoned_host_local_pointer_provider()
         .expect("dropping the final producer-side capability permits reclamation")
         .expect("the abandoned provider is reclaimed");
     assert_eq!(
         outcome.disposition(),
-        SurfaceLocalPointerRetirementDisposition::RetiredActive
+        HostLocalPointerRetirementDisposition::RetiredActive
     );
     assert!(outcome.repaint_required());
     assert!(!outcome.interaction_changed());
@@ -434,28 +240,22 @@ fn surface_local_frame_guard_defers_abandonment_reaping_until_the_frame_drops() 
 }
 
 #[test]
-fn dropped_surface_local_drain_receipt_can_be_reaped_without_sticking_the_lane() {
+fn dropped_host_local_drain_receipt_can_be_reaped_without_sticking_the_lane() {
     let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
     let host = engine
         .create_presentation_host()
         .expect("test presentation host must mint");
     publish_surface_projection(&mut engine, host, SOURCE_SURFACE, test_rect());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must mint");
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must mint");
     let receipt = provider
         .drain()
         .expect("an idle producer drains immediately");
 
     assert_eq!(
         engine
-            .reap_abandoned_surface_local_pointer_provider()
+            .reap_abandoned_host_local_pointer_provider()
             .expect("a retained receipt query is valid"),
         None,
         "the affine drain receipt remains a live producer-side capability",
@@ -463,29 +263,23 @@ fn dropped_surface_local_drain_receipt_can_be_reaped_without_sticking_the_lane()
     drop(receipt);
 
     assert!(matches!(
-        engine.create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        ),
-        Err(EngineError::SurfaceLocalPointerProviderAbandoned { .. })
+        engine.create_host_local_pointer_provider(host, PointerEdgeSequence::new(0)),
+        Err(EngineError::HostLocalPointerProviderAbandoned { .. })
     ));
 
     let outcome = engine
-        .reap_abandoned_surface_local_pointer_provider()
+        .reap_abandoned_host_local_pointer_provider()
         .expect("a lost receipt is recoverable")
         .expect("the abandoned active lane is reclaimed");
     assert_eq!(
         outcome.disposition(),
-        SurfaceLocalPointerRetirementDisposition::RetiredActive
+        HostLocalPointerRetirementDisposition::RetiredActive
     );
     assert!(outcome.repaint_required());
     assert_eq!(engine.pointer_provider(), None);
     assert_eq!(
         engine
-            .reap_abandoned_surface_local_pointer_provider()
+            .reap_abandoned_host_local_pointer_provider()
             .expect("repeated reclamation is inert"),
         None,
     );
@@ -499,14 +293,8 @@ fn dropped_producer_of_an_implicitly_retired_lease_compacts_without_a_new_tick()
         .expect("test presentation host must mint");
     publish_surface_projection(&mut engine, host, SOURCE_SURFACE, test_rect());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider must mint");
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider must mint");
 
     let retirement = engine
         .retire_presentation_host(host, PresentationHostRetirementReason::RuntimeDestroyed)
@@ -527,12 +315,12 @@ fn dropped_producer_of_an_implicitly_retired_lease_compacts_without_a_new_tick()
 
     drop(provider);
     let outcome = engine
-        .reap_abandoned_surface_local_pointer_provider()
+        .reap_abandoned_host_local_pointer_provider()
         .expect("an abandoned retired producer can be compacted")
         .expect("the retired monitor remains discoverable");
     assert_eq!(
         outcome.disposition(),
-        SurfaceLocalPointerRetirementDisposition::CompactedPreviouslyRetired
+        HostLocalPointerRetirementDisposition::CompactedPreviouslyRetired
     );
     assert!(!outcome.repaint_required());
     assert!(!outcome.interaction_changed());
@@ -544,97 +332,6 @@ fn dropped_producer_of_an_implicitly_retired_lease_compacts_without_a_new_tick()
             .retired_lease_guards(),
         0,
     );
-}
-
-#[test]
-fn native_surface_local_lease_cannot_cross_a_workspace_binding_reincarnation() {
-    let mut engine = single_surface_engine(SOURCE_SURFACE, SOURCE_ROOT, ItemId::new(1));
-    let host = engine
-        .create_presentation_host()
-        .expect("test presentation host must mint");
-    let binding_a = engine
-        .viewport
-        .register_existing(
-            engine.version().epoch(),
-            SOURCE_SURFACE,
-            WindowToken::new(710),
-            ViewportRole::Root,
-            None,
-        )
-        .expect("first native binding must register");
-    establish_native_surface_stream(&mut engine, host, binding_a);
-    let provider_a = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Native(binding_a)),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("A1 pointer provider must be admitted");
-
-    let empty = PointerEdgeJournal::new(
-        PointerEdgeSequence::new(0),
-        PointerEdgeSequence::new(0),
-        Vec::new(),
-    )
-    .expect("empty journal must preserve its watermark");
-    let mut stale_frame = begin_test_host_frame(&engine, host);
-    stale_frame
-        .submit_surface_pointer_journal(&provider_a, empty.clone())
-        .expect("the A1 provider can stage a structurally valid journal");
-    stale_frame
-        .submit_pointer_receiver_receipts(
-            PointerReceiverReceiptBatch::new(Vec::<PointerReceiverReceipt>::new())
-                .expect("empty journal has an empty exact receipt set"),
-        )
-        .expect("empty receipt set must stage");
-    complete_host_frame_with_explicit_surface_roster(&engine, &mut stale_frame);
-
-    let rebound_epoch = engine
-        .version()
-        .epoch()
-        .checked_next()
-        .expect("test workspace epoch must advance");
-    let roster = std::collections::BTreeSet::from([SOURCE_SURFACE]);
-    engine
-        .viewport
-        .reconcile_workspace_epoch(rebound_epoch, &roster, &[])
-        .expect("workspace reconciliation must rebind the native viewport");
-    let binding_b = engine
-        .viewport
-        .viewport(SOURCE_SURFACE)
-        .expect("rebound viewport must remain registered")
-        .binding();
-    assert_ne!(binding_a, binding_b);
-
-    let before = engine.candidate();
-    assert!(matches!(
-        stale_frame.finish(&mut engine),
-        Err(EngineError::PointerProviderScope { .. })
-    ));
-    assert_eq!(
-        engine, before,
-        "a stale A1 journal must not mutate A2 state"
-    );
-
-    let mut receipt_a = provider_a
-        .drain()
-        .expect("rejected stale frame releases the producer lane");
-    let retirement = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt_a)
-        .expect("the stale A1 provider can be retired exactly once");
-    assert!(retirement.repaint_required());
-    assert!(!retirement.interaction_changed());
-    assert_eq!(engine.pointer_provider(), None);
-    assert!(matches!(
-        engine.create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Native(binding_b)),
-            PointerEdgeSequence::new(0),
-        ),
-        Err(EngineError::PointerProviderSurfaceEndpointMismatch {
-            submitted: SurfaceLocalPointerEndpoint::Native(submitted),
-            active: HostPresentationEndpoint::Native(active),
-            ..
-        }) if submitted == binding_b && active == binding_a
-    ));
 }
 
 #[test]
@@ -816,7 +513,7 @@ fn reverse_surface_contributions_use_indexed_canonical_storage() {
 }
 
 #[test]
-fn surface_local_scroll_batch_refreshes_only_the_changed_surface() {
+fn host_local_scroll_batch_refreshes_only_the_changed_surface() {
     for surface_count in [16_usize, 128, 1_024] {
         let mut builder = Workspace::builder();
         for index in 0..surface_count {
@@ -877,20 +574,17 @@ fn surface_local_scroll_batch_refreshes_only_the_changed_surface() {
         )
         .expect("logical scroll endpoint matches the presentation host");
         let provider = engine
-            .create_surface_local_pointer_provider(
-                SurfaceLocalPointerScope::new(host, SurfaceLocalPointerEndpoint::Logical(surface)),
-                PointerEdgeSequence::new(0),
-            )
+            .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
             .expect("scroll scale fixture pointer provider mints");
         let scroll = ScrollEdge::new(
             ScrollDeviceId::new(1),
             None,
-            ScrollPhase::Discrete,
-            Some(ScrollDelta::LogicalPoints(
+            ScrollEdgePhase::Discrete,
+            Some(ValidatedScrollDelta::LogicalPoints(
                 FiniteScrollVector::new(-10.0, 0.0).expect("scroll delta is finite"),
             )),
-            Authority::Known(ScrollMomentum::Direct),
-            Authority::Known(ScrollModifiers::default()),
+            ScrollMomentum::Direct,
+            ScrollModifiers::default(),
             Authority::Known(endpoint),
         )
         .expect("discrete scroll edge is structurally valid");
@@ -898,28 +592,36 @@ fn surface_local_scroll_batch_refreshes_only_the_changed_surface() {
 
         crate::interaction::targeting::resolver::structural_work::reset();
         for previous in 0..4_u64 {
+            let journal = host_pointer_journal(
+                &frame,
+                surface,
+                previous,
+                PointerEdgeKind::Scrolled(scroll),
+                point,
+            );
             frame
-                .submit_surface_pointer_journal(
-                    &provider,
-                    local_pointer_journal(previous, [(PointerEdgeKind::Scrolled(scroll), point)]),
-                )
+                .submit_host_pointer_journal(&provider, journal)
                 .expect("scroll segment stages");
             let candidate = frame
                 .pointer_receiver_candidates()
                 .expect("scroll segment requests receiver evidence")
                 .candidates()[0]
                 .clone();
+            let observation = if previous == 0 {
+                PointerReceiverObservation::Presented(
+                    PresentedPointerReceiverObservation::new([
+                        PointerReceiverProbeReceipt::Delivery(delivery),
+                    ])
+                    .expect("the first segment answers its exact delivery probe"),
+                )
+            } else {
+                assert_eq!(candidate.delivery_surface(), None);
+                PointerReceiverObservation::NotApplicable
+            };
             frame
                 .submit_pointer_receiver_receipts(
-                    PointerReceiverReceiptBatch::new([candidate.receipt(
-                        PointerReceiverObservation::Presented(
-                            PresentedPointerReceiverObservation::new([
-                                PointerReceiverProbeReceipt::Delivery(delivery),
-                            ])
-                            .expect("scroll segment answers its delivery probe"),
-                        ),
-                    )])
-                    .expect("scroll segment receipt roster is exact"),
+                    PointerReceiverReceiptBatch::new([candidate.receipt(observation)])
+                        .expect("scroll segment receipt roster is exact"),
                 )
                 .expect("scroll segment reduces");
         }
@@ -930,8 +632,8 @@ fn surface_local_scroll_batch_refreshes_only_the_changed_surface() {
             "scroll segments must not rebuild the complete roster for {surface_count} surfaces"
         );
         assert_eq!(
-            work.presentation_roster_surface_freezes, 4,
-            "four applied scroll segments freeze only their changed surface for {surface_count} surfaces"
+            work.presentation_roster_surface_freezes, 1,
+            "the applied scroll freezes only its changed surface for {surface_count} surfaces"
         );
 
         complete_host_frame_with_explicit_surface_roster(&engine, &mut frame);
@@ -939,11 +641,21 @@ fn surface_local_scroll_batch_refreshes_only_the_changed_surface() {
             .finish(&mut engine)
             .expect("scroll scale fixture host frame reduces");
         assert_eq!(transition.reduced_pointer_edges().len(), 4);
-        assert!(transition.reduced_pointer_edges().iter().all(|edge| {
+        let (first, stale) = transition.reduced_pointer_edges().split_first().unwrap();
+        assert!(matches!(
+            first.interaction_outcomes(),
+            [InteractionOutcome::Scroll(ScrollReductionOutcome::Applied(application))]
+                if application.receiver() == receiver_id && application.applied_delta() != 0.0
+        ));
+        assert!(stale.iter().all(|edge| {
             matches!(
                 edge.interaction_outcomes(),
-                [InteractionOutcome::Scroll(ScrollReductionOutcome::Applied(application))]
-                    if application.receiver() == receiver_id && application.applied_delta() != 0.0
+                [InteractionOutcome::Scroll(
+                    ScrollReductionOutcome::Suppressed {
+                        reason: ScrollSuppressionReason::ReceiverUnknown,
+                        ..
+                    }
+                )]
             )
         }));
     }
@@ -1027,13 +739,7 @@ fn retained_changed_tab_press(activate_drag: bool) {
         .id();
     let point = region_center(projection.hit_manifest().region(tab_region).unwrap());
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("surface pointer provider mints");
     let mut output = None;
 
@@ -1053,11 +759,9 @@ fn retained_changed_tab_press(activate_drag: bool) {
             Some(output) => observe_output(&engine, host, output),
             None => begin_test_host_frame(&engine, host),
         };
+        let journal = host_pointer_journal(&frame, SOURCE_SURFACE, previous, kind, point);
         frame
-            .submit_surface_pointer_journal(
-                &provider,
-                local_pointer_journal(previous, [(kind, point)]),
-            )
+            .submit_host_pointer_journal(&provider, journal)
             .expect("the physical pointer edge stages");
         let candidate = frame.pointer_receiver_candidates().unwrap().candidates()[0].clone();
         let observation = if previous == 0 {
@@ -1277,11 +981,10 @@ fn retained_changed_tab_press(activate_drag: bool) {
             .presentation_config()
             .pointer_drag_start_distance();
         let moved = LogicalPoint::new(point.x() + threshold + 24.0, point.y()).unwrap();
+        let journal =
+            host_pointer_journal(&movement, SOURCE_SURFACE, 1, PointerEdgeKind::Moved, moved);
         movement
-            .submit_surface_pointer_journal(
-                &provider,
-                local_pointer_journal(1, [(PointerEdgeKind::Moved, moved)]),
-            )
+            .submit_host_pointer_journal(&provider, journal)
             .unwrap();
         let candidate = movement.pointer_receiver_candidates().unwrap().candidates()[0].clone();
         let projection = movement
@@ -1353,7 +1056,10 @@ fn retained_changed_tab_press(activate_drag: bool) {
     }
     let mut observed = observe_output(&engine, host, output);
     observed
-        .submit_surface_pointer_journal(&provider, local_pointer_journal(2, []))
+        .submit_host_pointer_journal(
+            &provider,
+            empty_pointer_journal(PointerEdgeSequence::new(2)),
+        )
         .expect("the observation frame reports the live provider's unchanged watermark");
     observed
         .submit_pointer_receiver_receipts(
@@ -1550,13 +1256,7 @@ fn real_host_frame_tab_press_and_release_have_bounded_clone_work() {
             .expect("selected tab receiver remains present"),
     );
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("tab pointer provider must mint");
     let workspace_volume =
         crate::interaction::targeting::resolver::structural_work::WorkspaceCloneVolume::capture(
@@ -1576,17 +1276,15 @@ fn real_host_frame_tab_press_and_release_have_bounded_clone_work() {
 
     crate::interaction::targeting::resolver::structural_work::reset();
     let mut press = begin_test_host_frame(&engine, host);
+    let journal = host_pointer_journal(
+        &press,
+        SOURCE_SURFACE,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        point,
+    );
     press
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("tab press journal must stage");
     let projection = press
         .view()
@@ -1656,17 +1354,15 @@ fn real_host_frame_tab_press_and_release_have_bounded_clone_work() {
 
     crate::interaction::targeting::resolver::structural_work::reset();
     let mut release = begin_test_host_frame(&engine, host);
+    let journal = host_pointer_journal(
+        &release,
+        SOURCE_SURFACE,
+        1,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        point,
+    );
     release
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                1,
-                [(
-                    PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("tab release journal must stage");
     let candidate = release
         .pointer_receiver_candidates()
@@ -1784,27 +1480,19 @@ fn real_host_frame_contained_close_requests_approval_without_mutating_content() 
             .expect("contained close receiver remains present"),
     );
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("contained close pointer provider mints");
 
     let mut frame = begin_test_host_frame(&engine, host);
+    let journal = host_pointer_journal(
+        &frame,
+        SOURCE_SURFACE,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        point,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("contained close press stages");
     let press_candidate = frame
         .pointer_receiver_candidates()
@@ -1832,17 +1520,15 @@ fn real_host_frame_contained_close_requests_approval_without_mutating_content() 
             .expect("contained close press receipt batch is exact"),
         )
         .expect("contained close press receipt stages");
+    let journal = host_pointer_journal(
+        &frame,
+        SOURCE_SURFACE,
+        1,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        point,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                1,
-                [(
-                    PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                    point,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("contained close release stages");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -1935,13 +1621,7 @@ fn real_host_frame_dock_release_reuses_one_owned_graph_draft_and_rolls_back() {
     let tab_id = tab.id();
     let target_id = target_region.id();
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .unwrap();
     let mut setup = begin_test_host_frame(&engine, host);
     for (previous, kind, point) in [
@@ -1952,11 +1632,9 @@ fn real_host_frame_dock_release_reuses_one_owned_graph_draft_and_rolls_back() {
         ),
         (1, PointerEdgeKind::Moved, released),
     ] {
+        let journal = host_pointer_journal(&setup, SOURCE_SURFACE, previous, kind, point);
         setup
-            .submit_surface_pointer_journal(
-                &provider,
-                local_pointer_journal(previous, [(kind, point)]),
-            )
+            .submit_host_pointer_journal(&provider, journal)
             .unwrap();
         let candidate = setup.pointer_receiver_candidates().unwrap().candidates()[0].clone();
         let projection = setup.view().interaction_projection(SOURCE_SURFACE).unwrap();
@@ -2013,17 +1691,15 @@ fn real_host_frame_dock_release_reuses_one_owned_graph_draft_and_rolls_back() {
     for publish in [false, true] {
         structural_work::reset();
         let mut release = begin_test_host_frame(&engine, host);
+        let journal = host_pointer_journal(
+            &release,
+            SOURCE_SURFACE,
+            2,
+            PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+            released,
+        );
         release
-            .submit_surface_pointer_journal(
-                &provider,
-                local_pointer_journal(
-                    2,
-                    [(
-                        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                        released,
-                    )],
-                ),
-            )
+            .submit_host_pointer_journal(&provider, journal)
             .unwrap();
         let candidate = release.pointer_receiver_candidates().unwrap().candidates()[0].clone();
         let projection = release
@@ -2143,13 +1819,7 @@ fn real_host_frame_splitter_gesture_has_bounded_clone_work() {
     let released = LogicalPoint::new(press.x() + 48.0, press.y())
         .expect("splitter release point must be finite");
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("splitter pointer provider must mint");
     let workspace_volume =
         crate::interaction::targeting::resolver::structural_work::WorkspaceCloneVolume::capture(
@@ -2158,17 +1828,15 @@ fn real_host_frame_splitter_gesture_has_bounded_clone_work() {
 
     crate::interaction::targeting::resolver::structural_work::reset();
     let mut frame = begin_test_host_frame(&engine, host);
+    let journal = host_pointer_journal(
+        &frame,
+        SOURCE_SURFACE,
+        0,
+        PointerEdgeKind::ButtonPressed(PointerButton::Primary),
+        press,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                0,
-                [(
-                    PointerEdgeKind::ButtonPressed(PointerButton::Primary),
-                    press,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("splitter press journal must stage");
     let projection = frame
         .view()
@@ -2198,11 +1866,9 @@ fn real_host_frame_splitter_gesture_has_bounded_clone_work() {
         )
         .expect("splitter press receipt must stage");
     let work_before_move = crate::interaction::targeting::resolver::structural_work::snapshot();
+    let journal = host_pointer_journal(&frame, SOURCE_SURFACE, 1, PointerEdgeKind::Moved, moved);
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(1, [(PointerEdgeKind::Moved, moved)]),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("splitter move journal must stage");
     let move_candidate = frame
         .pointer_receiver_candidates()
@@ -2228,17 +1894,15 @@ fn real_host_frame_splitter_gesture_has_bounded_clone_work() {
         work_before_move.presentation_roster_surface_freezes,
         "a splitter move without a preview-token change needs no surface freeze"
     );
+    let journal = host_pointer_journal(
+        &frame,
+        SOURCE_SURFACE,
+        2,
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary),
+        released,
+    );
     frame
-        .submit_surface_pointer_journal(
-            &provider,
-            local_pointer_journal(
-                2,
-                [(
-                    PointerEdgeKind::ButtonReleased(PointerButton::Primary),
-                    released,
-                )],
-            ),
-        )
+        .submit_host_pointer_journal(&provider, journal)
         .expect("splitter release journal must stage");
     let release_candidate = frame
         .pointer_receiver_candidates()
@@ -2350,17 +2014,11 @@ fn journal_tab_and_contained_activation_keep_one_outer_engine_clone() {
     )
     .expect("tab point must be finite");
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("tab pointer provider must mint");
     let owner = GestureOwner::new(
         PointerStreamId::new(provider.lease(), TEST_POINTER, 1),
-        GestureLane::SurfaceLocal,
+        GestureLane::HostLocal,
     );
     let prepared = engine
         .prepare_journal_tab_gesture(&presentation, TabGestureSource::Tab(*tab.id()), tab_point)
@@ -2379,7 +2037,10 @@ fn journal_tab_and_contained_activation_keep_one_outer_engine_clone() {
             SourcePressIntent::Activate,
             owner,
             Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-            JournalDragThresholdOrigin::SurfaceLocal(tab_point),
+            JournalDragThresholdOrigin::HostLocal {
+                surface: SOURCE_SURFACE,
+                position: tab_point,
+            },
             prepared,
             &policy,
             &mut Vec::new(),
@@ -2438,17 +2099,11 @@ fn journal_tab_and_contained_activation_keep_one_outer_engine_clone() {
     )
     .expect("contained title point must be finite");
     let provider = engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host,
-                SurfaceLocalPointerEndpoint::Logical(SOURCE_SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
+        .create_host_local_pointer_provider(host, PointerEdgeSequence::new(0))
         .expect("contained pointer provider must mint");
     let owner = GestureOwner::new(
         PointerStreamId::new(provider.lease(), TEST_POINTER, 1),
-        GestureLane::SurfaceLocal,
+        GestureLane::HostLocal,
     );
     let prepared = engine
         .prepare_journal_contained_gesture(
@@ -2473,7 +2128,10 @@ fn journal_tab_and_contained_activation_keep_one_outer_engine_clone() {
             SourcePressIntent::Activate,
             owner,
             Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-            JournalDragThresholdOrigin::SurfaceLocal(title_point),
+            JournalDragThresholdOrigin::HostLocal {
+                surface: SOURCE_SURFACE,
+                position: title_point,
+            },
             prepared,
             &policy,
             &mut Vec::new(),

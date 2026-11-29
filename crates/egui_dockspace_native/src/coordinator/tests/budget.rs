@@ -4,8 +4,8 @@ use std::time::Duration;
 use dockspace::close::{CloseDecision, CloseItemDecisionState, CloseRequestId};
 use dockspace::runtime::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerId, NativePointerOwner,
-    NativeSurfaceCloseRequest,
+    NativePointerEvent, NativePointerHover, NativePointerOwner, NativeSurfaceCloseRequest,
+    PointerId,
 };
 
 use super::*;
@@ -42,7 +42,7 @@ fn queued_snapshot() -> NativeCoordinator {
 
 fn unknown_move() -> NativePointerInput {
     NativePointerInput::new(
-        NativePointerId::new(1),
+        PointerId::new(1),
         NativePointerEvent::Moved,
         NativeDesktopPointerLocation::new(
             NativeDesktopPosition::Unknown,

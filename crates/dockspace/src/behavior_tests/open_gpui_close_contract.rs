@@ -24,7 +24,7 @@ use support::TestPresentationHost;
 use dockspace::close::plan::{CloseInertReason, ClosePlan, ClosePlanPhase, CloseResolutionOutcome};
 use dockspace::close::{CloseDecision, ClosePlanTarget, DeferredCloseDecision};
 use dockspace::engine::transition::{EngineTransition, InputOutcome};
-use dockspace::engine::{DockEngine, EngineInput};
+use dockspace::engine::{CoreHostFrame, DockEngine, EngineInput};
 use dockspace::geometry::{LogicalPoint, LogicalRect};
 use dockspace::graph::command::{CloseCommitOutcome, ContentCloseTarget};
 use dockspace::graph::{Axis, ContainedFloating, Node, RootRecord, SurfacePresentation, Workspace};
@@ -33,9 +33,8 @@ use dockspace::ids::{
 };
 use dockspace::input::intent::{Authority, CloseSceneTarget, PointerButton, PointerId};
 use dockspace::input::journal::{
-    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    HostLocalPointerProvider, PointerCaptureOwner, PointerEdge, PointerEdgeJournal,
+    PointerEdgeKind, PointerEdgeSequence,
 };
 use dockspace::input::receiver::{
     PointerReceiverCandidate, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
@@ -140,7 +139,7 @@ struct Harness {
 
 #[derive(Debug)]
 struct TestPointerStream {
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
     through: u64,
 }
 
@@ -167,7 +166,7 @@ impl Harness {
         let mut frame = self.host.begin(&self.engine);
         if let Some(pointer) = self.pointer.as_ref() {
             frame
-                .submit_surface_pointer_journal(
+                .submit_host_pointer_journal(
                     &pointer.provider,
                     empty_pointer_journal(pointer.through),
                 )
@@ -219,14 +218,8 @@ impl Harness {
         if self.pointer.is_none() {
             let provider = self
                 .engine
-                .create_surface_local_pointer_provider(
-                    SurfaceLocalPointerScope::new(
-                        self.host.lease(),
-                        SurfaceLocalPointerEndpoint::Logical(SURFACE),
-                    ),
-                    PointerEdgeSequence::new(0),
-                )
-                .expect("the close fixture admits one surface-local pointer provider");
+                .create_host_local_pointer_provider(self.host.lease(), PointerEdgeSequence::new(0))
+                .expect("the close fixture admits one host-local pointer provider");
             self.pointer = Some(TestPointerStream {
                 provider,
                 through: 0,
@@ -238,15 +231,16 @@ impl Harness {
             .as_ref()
             .expect("the close pointer provider is active")
             .through;
+        let mut press_frame = self.host.begin(&self.engine);
         let press = pointer_journal(
+            &press_frame,
             through,
             PointerEdgeKind::ButtonPressed(PointerButton::Primary),
             point,
             PointerCaptureOwner::ProviderEndpoint,
         );
-        let mut press_frame = self.host.begin(&self.engine);
         press_frame
-            .submit_surface_pointer_journal(
+            .submit_host_pointer_journal(
                 &self
                     .pointer
                     .as_ref()
@@ -304,15 +298,16 @@ impl Harness {
             "committed close press watermark must advance"
         );
 
+        let mut release_frame = self.host.begin(&self.engine);
         let release = pointer_journal(
+            &release_frame,
             pointer.through,
             PointerEdgeKind::ButtonReleased(PointerButton::Primary),
             point,
             PointerCaptureOwner::None,
         );
-        let mut release_frame = self.host.begin(&self.engine);
         release_frame
-            .submit_surface_pointer_journal(&pointer.provider, release)
+            .submit_host_pointer_journal(&pointer.provider, release)
             .expect("close release follows the press watermark");
         let projection = release_frame
             .view()
@@ -487,6 +482,7 @@ fn contained_close_fact(engine: &DockEngine) -> (SurfaceSceneStamp, CloseSceneTa
 }
 
 fn pointer_journal(
+    frame: &CoreHostFrame,
     previous: u64,
     kind: PointerEdgeKind,
     position: LogicalPoint,
@@ -500,9 +496,12 @@ fn pointer_journal(
             sequence,
             POINTER,
             kind,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Known(position),
-            },
+            support::host_local_pointer_location(
+                frame,
+                SURFACE,
+                POINTER,
+                Authority::Known(position),
+            ),
             Authority::Known(capture),
         )],
     )

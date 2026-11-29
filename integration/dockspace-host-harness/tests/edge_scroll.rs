@@ -11,14 +11,13 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockPresentationConfig, DockspaceHostFrame, DockspacePaneFocusRequest,
     DockspacePointerContinuation, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata,
+    DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport, HostPointerCapture,
+    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
     PresentedDockspaceSurface, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent, SurfacePointerId,
-    SurfacePointerReceiverFacts, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
-    UniformSurfaceMetrics,
+    SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlMetric,
+    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -26,7 +25,7 @@ const SOURCE: SurfaceId = SurfaceId::new(1);
 const TARGET: SurfaceId = SurfaceId::new(2);
 const FIRST: ItemId = ItemId::new(1);
 const SECOND: ItemId = ItemId::new(2);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn target_items() -> impl Iterator<Item = ItemId> {
     (10..18).map(ItemId::new)
@@ -140,12 +139,12 @@ fn present(session: &mut DockspaceSession, outputs: Vec<PaintedSurfaceOutput>) {
 }
 
 fn timed_input<'receiver>(
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     source: PresentedDockspaceSurface,
     moved: LogicalPoint,
     target: PresentedDockspaceSurface,
     point: LogicalPoint,
-    facts: SurfacePointerReceiverFacts<'receiver>,
+    facts: HostPointerReceiverFacts<'receiver>,
     millis: u64,
 ) -> HostPointerInput<'receiver> {
     HostPointerInput::new(
@@ -153,7 +152,7 @@ fn timed_input<'receiver>(
         event,
         HostPointerRoute::new(source, moved),
         HostPointerRoute::new(target, point),
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
         facts,
     )
     .with_metadata(PointerEventMetadata::new(
@@ -297,21 +296,21 @@ fn fixture_with_controls(
     frame
         .submit_host_pointer_batch([
             timed_input(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 a,
                 source.center(),
                 a,
                 source.center(),
-                SurfacePointerReceiverFacts::delivery(&source),
+                HostPointerReceiverFacts::delivery(&source),
                 0,
             ),
             timed_input(
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 a,
                 moved,
                 b,
                 edge,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 10,
             ),
         ])
@@ -433,7 +432,7 @@ fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scr
                 moved,
                 b,
                 edge,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 60,
             ))
             .unwrap();
@@ -460,7 +459,7 @@ fn stationary_edge_scroll_retries_after_drop_and_waits_for_each_exact_presented_
     let request = session.pointer_continuation().unwrap();
     let a = session.presented_surface(SOURCE).unwrap();
     let old_b = session.presented_surface(TARGET).unwrap();
-    let clear = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&old_b);
+    let clear = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&old_b);
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(timed_input(
@@ -553,7 +552,7 @@ fn stationary_edge_scroll_retries_after_drop_and_waits_for_each_exact_presented_
                 moved,
                 b,
                 edge,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 u64::try_from(wake.deadline().as_millis()).unwrap(),
             ))
             .unwrap();
@@ -589,7 +588,7 @@ fn blocked_or_left_edge_clears_the_wake_and_raw_release_wins_before_a_due_contin
         let wake: DockspacePointerContinuation = session.pointer_continuation().unwrap();
         let a = session.presented_surface(SOURCE).unwrap();
         let b = session.presented_surface(TARGET).unwrap();
-        let clear = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b);
+        let clear = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b);
         let mut frame = session.begin_host_frame().unwrap();
         match scenario {
             "blocked" => frame
@@ -599,14 +598,14 @@ fn blocked_or_left_edge_clears_the_wake_and_raw_release_wins_before_a_due_contin
                     moved,
                     b,
                     edge,
-                    SurfacePointerReceiverFacts::unknown().with_blocked_hover(&b),
+                    HostPointerReceiverFacts::unknown().with_blocked_hover(&b),
                     60,
                 ))
                 .unwrap(),
             "leave" => frame
                 .submit_host_pointer_batch([
                     timed_input(
-                        SurfacePointerEvent::Moved,
+                        HostPointerEvent::Moved,
                         a,
                         moved,
                         b,
@@ -626,12 +625,12 @@ fn blocked_or_left_edge_clears_the_wake_and_raw_release_wins_before_a_due_contin
                     // Block the release target to isolate terminal ordering
                     // from the independent docking-delivery decision.
                     timed_input(
-                        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                        HostPointerEvent::ButtonReleased(PointerButton::Primary),
                         a,
                         moved,
                         b,
                         edge,
-                        SurfacePointerReceiverFacts::unknown().with_blocked_hover(&b),
+                        HostPointerReceiverFacts::unknown().with_blocked_hover(&b),
                         59,
                     ),
                     timed_input(wake.event(), a, moved, b, edge, clear, 60),
@@ -666,7 +665,7 @@ fn blocked_or_left_edge_clears_the_wake_and_raw_release_wins_before_a_due_contin
                     moved,
                     b,
                     edge,
-                    SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+                    HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                     61,
                 ))
                 .unwrap();

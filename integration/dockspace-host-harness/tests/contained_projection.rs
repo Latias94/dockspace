@@ -12,12 +12,11 @@ use dockspace::runtime::{
     DockspaceManipulationStatus as Status, DockspacePreviewVisual, DockspaceReceiverDescriptor,
     DockspaceReceiverRole as Role, DockspaceRuntimeError, DockspaceRuntimeErrorKind,
     DockspaceSession, DockspaceVisualId, DockspaceVisualKind as Kind, HostFrameReport,
-    HostPointerInput, HostPointerRoute, PaintedSurfaceOutput, PointerEventMetadata,
-    SurfacePaintDisposition as Paint, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, TabGroupDragRegionKind,
-    UniformSurfaceMetrics,
+    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+    HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button, PointerEventMetadata,
+    PointerId, SurfacePaintDisposition as Paint, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+    SurfaceUnavailableReason, TabGroupDragRegionKind, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -302,8 +301,8 @@ fn edge_with_routes(
     let click = delivery_hit.delivery();
     let drag = delivery_hit.drag_delivery();
     let facts = click.as_ref().map_or_else(
-        || SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&source),
-        SurfacePointerReceiverFacts::delivery,
+        || HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&source),
+        HostPointerReceiverFacts::delivery,
     );
     let facts = drag.as_ref().map_or_else(
         || facts.with_empty_drag_delivery_lane(&source),
@@ -313,11 +312,11 @@ fn edge_with_routes(
     frame
         .submit_host_pointer(
             HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 HostPointerRoute::new(source, manipulation),
                 HostPointerRoute::new(target, hover),
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts.with_clear_hover_lane(&target),
             )
             .with_metadata(PointerEventMetadata::unknown().with_docking_enabled(false)),
@@ -454,8 +453,8 @@ fn edge(
     let drag = hit.drag_delivery();
     let hover = hit.hover();
     let facts = match click.as_ref() {
-        Some(receiver) => SurfacePointerReceiverFacts::delivery(receiver),
-        None => SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
+        Some(receiver) => HostPointerReceiverFacts::delivery(receiver),
+        None => HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
     };
     let facts = match drag.as_ref() {
         Some(receiver) => facts.with_drag_delivery(receiver),
@@ -468,11 +467,11 @@ fn edge(
     let route = HostPointerRoute::new(surface, position);
     let mut frame = session.begin_host_frame().unwrap();
     frame.submit_host_pointer_batch([HostPointerInput::new(
-        SurfacePointerId::new(1),
+        PointerId::new(1),
         event,
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
         facts,
     )])?;
     frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
@@ -971,12 +970,12 @@ fn release_before_paint_commits_once_and_presented_or_dropped_outputs_preserve_i
             let mut stale = session.begin_host_frame().unwrap();
             stale
                 .submit_host_pointer(HostPointerInput::new(
-                    SurfacePointerId::new(2),
+                    PointerId::new(2),
                     Event::ButtonPressed(Button::Primary),
                     route,
                     route,
-                    SurfacePointerCapture::ProviderEndpoint,
-                    SurfacePointerReceiverFacts::unknown().with_drag_delivery(&held),
+                    HostPointerCapture::ProviderEndpoint,
+                    HostPointerReceiverFacts::unknown().with_drag_delivery(&held),
                 ))
                 .unwrap();
             stale
@@ -1164,12 +1163,12 @@ fn changed_external_measurements_revoke_active_resize_and_its_old_output_proof()
         let mut stale = session.begin_host_frame().unwrap();
         stale
             .submit_host_pointer(HostPointerInput::new(
-                SurfacePointerId::new(2),
+                PointerId::new(2),
                 Event::ButtonPressed(Button::Primary),
                 press_route,
                 press_route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_drag_delivery(&held),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_drag_delivery(&held),
             ))
             .unwrap();
         stale
@@ -1229,12 +1228,12 @@ fn changed_external_measurements_revoke_active_resize_and_its_old_output_proof()
             .submit_host_pointer_batch([Event::Moved, Event::ButtonReleased(Button::Primary)].map(
                 |event| {
                     HostPointerInput::new(
-                        SurfacePointerId::new(1),
+                        PointerId::new(1),
                         event,
                         route,
                         route,
-                        SurfacePointerCapture::ProviderEndpoint,
-                        SurfacePointerReceiverFacts::unknown(),
+                        HostPointerCapture::ProviderEndpoint,
+                        HostPointerReceiverFacts::unknown(),
                     )
                 },
             ))
@@ -1330,13 +1329,13 @@ fn frozen_clear_hover_batch_docks_behind_complete_source_at_release_commit() {
             session.bind_presented_receiver(&target.descriptor()),
             Some(target)
         );
-        let clear = SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface);
+        let clear = HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface);
         let click = session
             .host_pointer_hit(SURFACE, press)
             .unwrap()
             .delivery()
             .unwrap();
-        let press_facts = SurfacePointerReceiverFacts::delivery(&click)
+        let press_facts = HostPointerReceiverFacts::delivery(&click)
             .with_drag_delivery(&title)
             .with_clear_hover_lane(&surface);
         let release_facts = if blocked_release {
@@ -1352,11 +1351,11 @@ fn frozen_clear_hover_batch_docks_behind_complete_source_at_release_commit() {
         .map(|(event, position, facts)| {
             let route = HostPointerRoute::new(surface, position);
             HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts,
             )
         });
@@ -1666,12 +1665,12 @@ fn rejected_non_source_contained_target_blocks_a_legal_background_target_and_fal
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             )])
             .unwrap();
         frame
@@ -1776,12 +1775,12 @@ fn complete_contained_group_magnetic_hysteresis_survives_presented_source_only_p
         let mut frame = session.begin_host_frame().unwrap();
         frame
             .submit_host_pointer_batch([HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             )])
             .unwrap();
         frame

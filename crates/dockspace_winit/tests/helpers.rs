@@ -4,9 +4,7 @@ use backend::dpi::{PhysicalPosition, PhysicalSize};
 use backend::event::{DeviceId, ElementState, MouseButton, WindowEvent};
 use backend::keyboard::ModifiersState;
 use dockspace::geometry::{GeometryError, LogicalPoint, PhysicalPoint, ScaleFactor};
-use dockspace::runtime::{
-    SurfacePointerButton, SurfacePointerCancelReason, SurfacePointerEvent, SurfacePointerPosition,
-};
+use dockspace::runtime::{HostPointerEvent, PointerButton, PointerCancelReason};
 use dockspace_winit::{
     MouseInput, RepaintScheduler, SurfaceCoordinates, backend, map_mouse_button,
 };
@@ -113,7 +111,7 @@ fn mouse_buttons_retain_cursor_and_ordered_modifiers() {
             .is_none()
     );
     let motion = mouse.on_window_event(&moved(position)).unwrap();
-    assert_eq!(motion.event, SurfacePointerEvent::Moved);
+    assert_eq!(motion.event, HostPointerEvent::Moved);
     assert_eq!(motion.position, Some(position));
     assert_eq!(motion.modifiers, ModifiersState::SHIFT);
     let pressed = mouse
@@ -121,7 +119,7 @@ fn mouse_buttons_retain_cursor_and_ordered_modifiers() {
         .unwrap();
     assert_eq!(
         pressed.event,
-        SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary)
+        HostPointerEvent::ButtonPressed(PointerButton::Primary)
     );
     assert_eq!(pressed.position, Some(position));
     assert_eq!(pressed.modifiers, ModifiersState::SHIFT);
@@ -130,7 +128,7 @@ fn mouse_buttons_retain_cursor_and_ordered_modifiers() {
         .unwrap();
     assert_eq!(
         released.event,
-        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
+        HostPointerEvent::ButtonReleased(PointerButton::Primary)
     );
 }
 
@@ -144,7 +142,7 @@ fn cursor_departure_invalidates_hover_without_cancelling_drag() {
         device_id: DeviceId::dummy(),
     };
     let invalidated = mouse.on_window_event(&left).unwrap();
-    assert_eq!(invalidated.event, SurfacePointerEvent::Moved);
+    assert_eq!(invalidated.event, HostPointerEvent::Moved);
     assert_eq!(invalidated.position, None);
     assert_eq!(invalidated.modifiers, ModifiersState::SHIFT);
     assert!(
@@ -156,7 +154,7 @@ fn cursor_departure_invalidates_hover_without_cancelling_drag() {
         .unwrap();
     assert_eq!(
         released.event,
-        SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
+        HostPointerEvent::ButtonReleased(PointerButton::Primary)
     );
     assert_eq!(released.position, None);
     assert_eq!(released.modifiers, ModifiersState::SHIFT);
@@ -178,18 +176,15 @@ fn geometry_changes_cannot_reuse_old_cursor_for_button_receivers() {
             ModifiersState::CONTROL.into(),
         ));
         let invalidated = mouse.on_window_event(&event).unwrap();
-        assert_eq!(invalidated.event, SurfacePointerEvent::Moved);
+        assert_eq!(invalidated.event, HostPointerEvent::Moved);
         assert_eq!(invalidated.modifiers, ModifiersState::CONTROL);
-        assert_eq!(
-            invalidated.logical_position(coordinates),
-            Ok(SurfacePointerPosition::Unknown)
-        );
+        assert_eq!(invalidated.logical_position(coordinates), Ok(None));
         assert!(mouse.on_window_event(&event).is_none());
         for state in [ElementState::Pressed, ElementState::Released] {
             let sample = mouse.on_window_event(&button(state)).unwrap();
             assert_eq!(
                 sample.logical_position(coordinates),
-                Ok(SurfacePointerPosition::Unknown),
+                Ok(None),
                 "{event:?} cannot rebind the old point to a new receiver"
             );
         }
@@ -199,9 +194,7 @@ fn geometry_changes_cannot_reuse_old_cursor_for_button_receivers() {
             .unwrap();
         assert_eq!(
             pressed.logical_position(coordinates),
-            Ok(SurfacePointerPosition::Known(
-                LogicalPoint::new(30.0, 40.0).unwrap()
-            ))
+            Ok(Some(LogicalPoint::new(30.0, 40.0).unwrap()))
         );
     }
 }
@@ -215,7 +208,7 @@ fn explicit_coordinate_invalidation_is_idempotent_and_preserves_modifiers() {
     let _ = mouse.on_window_event(&moved(PhysicalPosition::new(30.0, 40.0)));
 
     let invalidated = mouse.invalidate_position().unwrap();
-    assert_eq!(invalidated.event, SurfacePointerEvent::Moved);
+    assert_eq!(invalidated.event, HostPointerEvent::Moved);
     assert_eq!(invalidated.position, None);
     assert_eq!(invalidated.modifiers, ModifiersState::ALT);
     assert!(mouse.invalidate_position().is_none());
@@ -241,19 +234,14 @@ fn mouse_button_without_cursor_stays_unknown_after_coordinate_mapping() {
         PhysicalPoint::new(0.0, 0.0).unwrap(),
         ScaleFactor::new(2.0).unwrap(),
     );
-    assert_eq!(
-        sample.logical_position(coordinates),
-        Ok(SurfacePointerPosition::Unknown)
-    );
+    assert_eq!(sample.logical_position(coordinates), Ok(None));
     let _ = mouse.on_window_event(&moved(PhysicalPosition::new(30.0, 40.0)));
     let sample = mouse
         .on_window_event(&button(ElementState::Pressed))
         .unwrap();
     assert_eq!(
         sample.logical_position(coordinates),
-        Ok(SurfacePointerPosition::Known(
-            LogicalPoint::new(15.0, 20.0).unwrap()
-        ))
+        Ok(Some(LogicalPoint::new(15.0, 20.0).unwrap()))
     );
 }
 
@@ -262,12 +250,9 @@ fn focus_loss_and_window_retirement_cancel_for_distinct_reasons() {
     for (event, reason) in [
         (
             WindowEvent::Focused(false),
-            SurfacePointerCancelReason::ExplicitPlatformCancellation,
+            PointerCancelReason::ExplicitPlatformCancellation,
         ),
-        (
-            WindowEvent::Destroyed,
-            SurfacePointerCancelReason::BindingRetired,
-        ),
+        (WindowEvent::Destroyed, PointerCancelReason::BindingRetired),
     ] {
         let mut mouse = MouseInput::default();
         let _ = mouse.on_window_event(&moved(PhysicalPosition::new(30.0, 40.0)));
@@ -275,10 +260,7 @@ fn focus_loss_and_window_retirement_cancel_for_distinct_reasons() {
             ModifiersState::CONTROL.into(),
         ));
         let cancelled = mouse.on_window_event(&event).unwrap();
-        assert_eq!(
-            cancelled.event,
-            SurfacePointerEvent::StreamCancelled(reason)
-        );
+        assert_eq!(cancelled.event, HostPointerEvent::StreamCancelled(reason));
         assert_eq!(cancelled.position, None);
         assert!(cancelled.modifiers.is_empty());
         assert!(mouse.invalidate_position().is_none());
@@ -293,12 +275,12 @@ fn focus_loss_and_window_retirement_cancel_for_distinct_reasons() {
 #[test]
 fn mouse_button_mapping_preserves_standard_and_extra_buttons() {
     for (source, target) in [
-        (MouseButton::Left, SurfacePointerButton::Primary),
-        (MouseButton::Right, SurfacePointerButton::Secondary),
-        (MouseButton::Middle, SurfacePointerButton::Middle),
-        (MouseButton::Back, SurfacePointerButton::Other(4)),
-        (MouseButton::Forward, SurfacePointerButton::Other(5)),
-        (MouseButton::Other(42), SurfacePointerButton::Other(42)),
+        (MouseButton::Left, PointerButton::Primary),
+        (MouseButton::Right, PointerButton::Secondary),
+        (MouseButton::Middle, PointerButton::Middle),
+        (MouseButton::Back, PointerButton::Other(4)),
+        (MouseButton::Forward, PointerButton::Other(5)),
+        (MouseButton::Other(42), PointerButton::Other(42)),
     ] {
         assert_eq!(map_mouse_button(source), target);
     }

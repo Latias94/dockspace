@@ -6,7 +6,7 @@ use crate::input::intent::{
     ContainedHorizontalResizeEdge, ContainedPlacementUnavailable, ContainedResizeEdges,
     ContainedTransformKind, ContainedVerticalResizeEdge,
 };
-use crate::input::journal::{DesktopRouteValidation, PointerProviderScope, ValidatedDesktopRoute};
+use crate::input::journal::{DesktopRouteValidation, ValidatedDesktopRoute};
 use crate::interaction::{ActiveContainedTransform, ManipulationPositionKey};
 use crate::presentation::scene::ContainedResizeDirection;
 
@@ -136,8 +136,6 @@ pub(super) fn contained_manipulation_point(
     position: ManipulationPositionKey,
     surface: SurfaceId,
 ) -> Option<LogicalPoint> {
-    use crate::input::intent::Authority;
-
     match position {
         ManipulationPositionKey::JournalHost { manipulation, .. } => manipulation
             .filter(|route| route.surface() == surface)
@@ -145,10 +143,6 @@ pub(super) fn contained_manipulation_point(
         ManipulationPositionKey::JournalNativeLocal { manipulation, .. } => manipulation
             .filter(|route| route.binding().surface() == surface)
             .map(|route| route.surface_position()),
-        ManipulationPositionKey::JournalSurface {
-            scope: PointerProviderScope::SurfaceLocal(scope),
-            position: Authority::Known(point),
-        } if scope.surface() == surface => Some(point),
         ManipulationPositionKey::JournalDesktop(DesktopRouteValidation::Known(
             ValidatedDesktopRoute::Dock(route),
         )) if route.binding().surface() == surface => Some(route.surface_position()),
@@ -403,8 +397,6 @@ fn contained_resize_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::intent::Authority;
-
     fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
         LogicalRect::new(x, y, width, height).unwrap()
     }
@@ -503,7 +495,7 @@ mod tests {
             },
             ManipulationPositionKey::JournalDesktop(DesktopRouteValidation::Known(
                 ValidatedDesktopRoute::Foreign {
-                    position: Authority::Known(
+                    position: crate::input::intent::Authority::Known(
                         crate::geometry::PhysicalPoint::new(50.0, 50.0).unwrap(),
                     ),
                 },

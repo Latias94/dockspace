@@ -539,7 +539,7 @@ fn presented_grid_junction_commits_both_shared_axes_and_cancel_preserves_the_gra
         submit_host_edges_with(
             &mut session,
             &[(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(press),
             )],
             |frame| measure(frame, offered, &[]),
@@ -547,7 +547,7 @@ fn presented_grid_junction_commits_both_shared_axes_and_cancel_preserves_the_gra
         assert!(session.has_active_gesture());
         submit_host_edges_with(
             &mut session,
-            &[(SurfacePointerEvent::Moved, Some(moved))],
+            &[(HostPointerEvent::Moved, Some(moved))],
             |frame| measure(frame, offered, &[]),
         );
         assert_eq!(
@@ -560,11 +560,9 @@ fn presented_grid_junction_commits_both_shared_axes_and_cancel_preserves_the_gra
             "a shared-grid update must keep its frozen session"
         );
         let terminal = if cancel {
-            SurfacePointerEvent::StreamCancelled(
-                SurfacePointerCancelReason::ExplicitPlatformCancellation,
-            )
+            HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation)
         } else {
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary)
+            HostPointerEvent::ButtonReleased(PointerButton::Primary)
         };
         let terminal_report =
             submit_host_edges_with(&mut session, &[(terminal, Some(moved))], |frame| {
@@ -793,7 +791,7 @@ fn an_infeasible_auto_resize_release_keeps_the_last_verified_preview_and_respect
         submit_host_edges_with(
             &mut session,
             &[(
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 Some(press),
             )],
             |frame| measure(frame, offered, &hints),
@@ -801,7 +799,7 @@ fn an_infeasible_auto_resize_release_keeps_the_last_verified_preview_and_respect
         assert!(session.has_active_gesture());
         submit_host_edges_with(
             &mut session,
-            &[(SurfacePointerEvent::Moved, Some(accepted))],
+            &[(HostPointerEvent::Moved, Some(accepted))],
             |frame| measure(frame, offered, &hints),
         );
         let preview = measured_bounds(&mut session, offered, &hints);
@@ -809,7 +807,7 @@ fn an_infeasible_auto_resize_release_keeps_the_last_verified_preview_and_respect
         assert_eq!(session.version(), version);
         submit_host_edges_with(
             &mut session,
-            &[(SurfacePointerEvent::Moved, Some(infeasible))],
+            &[(HostPointerEvent::Moved, Some(infeasible))],
             |frame| measure(frame, offered, &hints),
         );
         assert!(session.has_active_gesture());
@@ -829,7 +827,7 @@ fn an_infeasible_auto_resize_release_keeps_the_last_verified_preview_and_respect
         let release = submit_host_edges_with(
             &mut session,
             &[(
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 Some(infeasible),
             )],
             |frame| measure(frame, offered, &hints),

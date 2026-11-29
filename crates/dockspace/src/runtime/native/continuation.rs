@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     DockspaceSession, NativeDragSourceInput, NativeHostProfile, NativeLocalCoordinates,
-    NativePointerEvent, NativePointerId, NativeSurfaceBinding,
+    NativePointerEvent, NativeSurfaceBinding, PointerId,
 };
 use crate::geometry::LogicalPoint;
 use crate::ids::SurfaceId;
@@ -30,8 +30,8 @@ pub struct NativePointerCaptureRequest {
 impl NativePointerCaptureRequest {
     /// Returns the native pointer whose exact existing gesture requires capture.
     #[must_use]
-    pub const fn pointer(&self) -> NativePointerId {
-        NativePointerId::new(self.owner.pointer().get())
+    pub const fn pointer(&self) -> PointerId {
+        self.owner.pointer()
     }
 
     /// Returns the exact original source binding required for native capture.
@@ -68,8 +68,8 @@ pub struct NativePointerContinuation {
 impl NativePointerContinuation {
     /// Returns the native pointer whose exact existing stream owns this action.
     #[must_use]
-    pub const fn pointer(&self) -> NativePointerId {
-        NativePointerId::new(self.request.token.owner.pointer().get())
+    pub const fn pointer(&self) -> PointerId {
+        self.request.token.owner.pointer()
     }
 
     /// Returns the earliest observation time which can execute this action.
@@ -159,9 +159,9 @@ impl DockspaceSession {
     /// projection to target an ordered control. It grants no pointer position,
     /// capture observation, receiver receipt, or authority for a new gesture.
     #[must_use]
-    pub fn native_pointer_gesture_source(&self) -> Option<(NativePointerId, NativeSurfaceBinding)> {
+    pub fn native_pointer_gesture_source(&self) -> Option<(PointerId, NativeSurfaceBinding)> {
         let (owner, binding, _) = self.native_pointer_continuation_source()?;
-        Some((NativePointerId::new(owner.pointer().get()), binding))
+        Some((owner.pointer(), binding))
     }
 
     /// Returns the committed native desktop mouse drag's capture requirement.
@@ -295,7 +295,7 @@ impl DockspaceSession {
                 Some(coordinates)
             }
             GestureLane::Desktop => None,
-            GestureLane::HostLocal | GestureLane::SurfaceLocal => return None,
+            GestureLane::HostLocal => return None,
         };
         Some((owner, source_binding, local_coordinates))
     }

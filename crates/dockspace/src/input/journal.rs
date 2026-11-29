@@ -15,6 +15,9 @@ use thiserror::Error;
 use crate::geometry::{LogicalPoint, PhysicalPoint};
 use crate::ids::{EngineAuthorityDomainId, SurfaceId};
 use crate::input::intent::{Authority, AuthorityUnavailableReason, PointerButton, PointerId};
+pub(crate) use crate::input::scroll::{
+    ScrollCancelReason, ScrollDeviceId, ScrollModifiers, ScrollMomentum, ScrollSequenceId,
+};
 use crate::platform::provider::PlatformObservationLease;
 use crate::platform::viewport::{
     CoordinateGeneration, ViewportBinding, WindowBinding, WorkAreaGeneration, WorkAreaToken,
@@ -137,126 +140,28 @@ impl PointerEventMetadata {
     }
 }
 
-/// Exact endpoint from which one surface-local provider reports input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SurfaceLocalPointerEndpoint {
-    /// Renderer-local logical presentation of one surface.
-    Logical(SurfaceId),
-    /// Exact native-window incarnation presenting one surface.
-    Native(ViewportBinding),
-}
-
-impl SurfaceLocalPointerEndpoint {
-    /// Returns the logical surface presented by this endpoint.
-    #[must_use]
-    pub const fn surface(self) -> SurfaceId {
-        match self {
-            Self::Logical(surface) => surface,
-            Self::Native(binding) => binding.surface(),
-        }
-    }
-
-    /// Returns the exact native binding, when this is a native endpoint.
-    #[must_use]
-    pub const fn native_binding(self) -> Option<ViewportBinding> {
-        match self {
-            Self::Logical(_) => None,
-            Self::Native(binding) => Some(binding),
-        }
-    }
-}
-
-/// Frozen authority scope for a provider that can observe only one surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SurfaceLocalPointerScope {
-    host: PresentationHostLease,
-    endpoint: SurfaceLocalPointerEndpoint,
-    coordinate_generation: Option<CoordinateGeneration>,
-}
-
-impl SurfaceLocalPointerScope {
-    /// Describes one surface-local provider scope.
-    ///
-    /// The endpoint is the sole surface authority, so endpoint/surface mismatch
-    /// is unrepresentable. The owning ledger validates host and native-binding
-    /// authority domains before minting a provider lease.
-    #[must_use]
-    pub const fn new(host: PresentationHostLease, endpoint: SurfaceLocalPointerEndpoint) -> Self {
-        Self {
-            host,
-            endpoint,
-            coordinate_generation: None,
-        }
-    }
-
-    /// Describes a native surface-local provider frozen to one coordinate
-    /// authority generation.
-    #[must_use]
-    pub const fn new_native(
-        host: PresentationHostLease,
-        binding: ViewportBinding,
-        coordinate_generation: CoordinateGeneration,
-    ) -> Self {
-        Self {
-            host,
-            endpoint: SurfaceLocalPointerEndpoint::Native(binding),
-            coordinate_generation: Some(coordinate_generation),
-        }
-    }
-
-    /// Returns the presentation host which owns this local input lane.
-    #[must_use]
-    pub const fn host(self) -> PresentationHostLease {
-        self.host
-    }
-
-    /// Returns the sole logical surface visible to this input lane.
-    #[must_use]
-    pub const fn surface(self) -> SurfaceId {
-        self.endpoint.surface()
-    }
-
-    /// Returns the exact presentation endpoint visible to this input lane.
-    #[must_use]
-    pub const fn endpoint(self) -> SurfaceLocalPointerEndpoint {
-        self.endpoint
-    }
-
-    /// Returns the frozen native coordinate generation, when present.
-    #[must_use]
-    pub const fn coordinate_generation(self) -> Option<CoordinateGeneration> {
-        self.coordinate_generation
-    }
-}
-
 /// Frozen observation domain of one pointer provider incarnation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PointerProviderScope {
-    /// One platform aggregator with a total order across desktop viewports.
-    DesktopGlobal,
     /// One joined native backend with desktop or event-time client coordinates.
     ///
     /// Only joined backend enrollment can mint this scope's provider lease.
     NativeJoined(PresentationHostLease),
     /// One presentation host with routes across its headless surfaces.
     HostLocal(PresentationHostLease),
-    /// One presentation host endpoint with no global hover or outside facts.
-    SurfaceLocal(SurfaceLocalPointerScope),
 }
 
 impl PointerProviderScope {
-    pub(crate) const fn local_host(self) -> Option<PresentationHostLease> {
+    pub(crate) const fn host(self) -> PresentationHostLease {
         match self {
-            Self::NativeJoined(host) | Self::HostLocal(host) => Some(host),
-            Self::SurfaceLocal(scope) => Some(scope.host()),
-            Self::DesktopGlobal => None,
+            Self::NativeJoined(host) | Self::HostLocal(host) => host,
         }
     }
 
     /// Returns whether this provider requires an affine local producer.
     #[must_use]
     pub const fn is_local(self) -> bool {
-        matches!(self, Self::HostLocal(_) | Self::SurfaceLocal(_))
+        matches!(self, Self::HostLocal(_))
     }
 
     /// Returns the frozen host-local lease, when present.
@@ -264,16 +169,7 @@ impl PointerProviderScope {
     pub const fn host_local(self) -> Option<PresentationHostLease> {
         match self {
             Self::HostLocal(host) => Some(host),
-            Self::DesktopGlobal | Self::NativeJoined(_) | Self::SurfaceLocal(_) => None,
-        }
-    }
-
-    /// Returns the frozen surface-local scope, when present.
-    #[must_use]
-    pub const fn surface_local(self) -> Option<SurfaceLocalPointerScope> {
-        match self {
-            Self::DesktopGlobal | Self::NativeJoined(_) | Self::HostLocal(_) => None,
-            Self::SurfaceLocal(scope) => Some(scope),
+            Self::NativeJoined(_) => None,
         }
     }
 }
@@ -677,27 +573,18 @@ pub enum PointerEdgeLocation {
         /// Presented route under the pointer, independent of capture.
         hover: Authority<HostLocalPointerRoute>,
     },
-    /// Position in the sole surface-local endpoint's logical coordinates.
-    ///
-    /// This lane deliberately cannot represent global hover or outside-all
-    /// semantics.
-    SurfaceLocal {
-        /// Event-time position in renderer-independent logical coordinates.
-        position: Authority<LogicalPoint>,
-    },
 }
 
 /// Coordinate lane carried by one pointer edge.
 ///
 /// This is exposed in ledger diagnostics so a provider can distinguish a
-/// desktop, native-local, handoff, host-local, or surface-local scope mismatch.
+/// desktop, native-local, handoff, or host-local scope mismatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerEdgeLocationLane {
     Desktop,
     NativeLocal,
     NativeLocalToDesktop,
     HostLocal,
-    SurfaceLocal,
 }
 
 impl PointerEdgeLocation {
@@ -707,11 +594,10 @@ impl PointerEdgeLocation {
             Self::NativeLocal { .. } => PointerEdgeLocationLane::NativeLocal,
             Self::NativeLocalToDesktop { .. } => PointerEdgeLocationLane::NativeLocalToDesktop,
             Self::HostLocal { .. } => PointerEdgeLocationLane::HostLocal,
-            Self::SurfaceLocal { .. } => PointerEdgeLocationLane::SurfaceLocal,
         }
     }
 
-    /// Returns the complete desktop route fact for a desktop-global edge.
+    /// Returns the complete desktop route fact for a desktop edge.
     ///
     /// An explicit handoff returns `None` until core validates a desktop view.
     #[must_use]
@@ -720,21 +606,7 @@ impl PointerEdgeLocation {
             Self::Desktop { route } => Some(route),
             Self::NativeLocal { .. }
             | Self::NativeLocalToDesktop { .. }
-            | Self::HostLocal { .. }
-            | Self::SurfaceLocal { .. } => None,
-        }
-    }
-
-    /// Returns the logical position carried by a surface-local edge.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn surface_local_position(self) -> Option<Authority<LogicalPoint>> {
-        match self {
-            Self::Desktop { .. }
-            | Self::NativeLocal { .. }
-            | Self::NativeLocalToDesktop { .. }
             | Self::HostLocal { .. } => None,
-            Self::SurfaceLocal { position } => Some(position),
         }
     }
 }
@@ -743,7 +615,7 @@ impl PointerEdgeLocation {
 ///
 /// This is not a per-device counter. A native provider assigns a total order
 /// across every pointer and viewport it reports; a local provider orders
-/// every pointer delivered through its frozen host or surface endpoint.
+/// every pointer delivered through its frozen host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct PointerEdgeSequence(u64);
@@ -780,19 +652,14 @@ impl fmt::Display for PointerEdgeSequence {
 /// Authoritative owner of pointer capture at one input edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointerCaptureOwner {
-    /// The endpoint frozen into this local provider lease owns capture.
+    /// The host frozen into this local provider lease owns capture.
     ///
-    /// Desktop-global and joined native providers cannot report this value
-    /// because they do not have one implicit endpoint. Host-local capture
-    /// belongs to the host lane; manipulation routes identify the presented
-    /// surface independently. A surface-local provider reports this value even
-    /// when its endpoint is backed by a native viewport binding; that binding
-    /// remains part of the lease instead of being repeated in every edge.
+    /// Manipulation routes identify the presented surface independently.
     ProviderEndpoint,
     /// One exact native viewport binding owns capture.
     ///
-    /// This is reserved for desktop-global and joined native providers. The
-    /// complete binding, including its window incarnation, keeps a delayed
+    /// Joined native providers report the complete binding, including its
+    /// window incarnation. This keeps a delayed
     /// observation of an old window distinct from a successor which reused the
     /// same platform token; downstream inventory validation must still require
     /// the exact binding.
@@ -812,7 +679,7 @@ pub enum PointerCaptureOwner {
 /// hover routes through another window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointerEventDeliveryOwner {
-    /// The immutable host or surface endpoint of a local provider delivered the edge.
+    /// The immutable host endpoint of a local provider delivered the edge.
     ProviderEndpoint,
     /// One exact native viewport incarnation delivered the edge.
     Native(WindowBinding),
@@ -969,7 +836,7 @@ pub enum PointerAuthorityCheckpointError {
 
 /// Typed reason why a provider ended one pointer stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PointerStreamCancelReason {
+pub enum PointerCancelReason {
     /// The adapter explicitly cancelled the current manipulation.
     ExplicitCancellation,
     /// The provider observed a device-removal boundary and invalidated this stream.
@@ -979,20 +846,6 @@ pub enum PointerStreamCancelReason {
     /// The exact surface or native endpoint which owned this stream retired.
     BindingRetired,
 }
-
-/// Provider-owned identity of one physical or virtual scroll device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct ScrollDeviceId(u64);
-
-/// Provider-owned monotonic identity of one explicitly phaseful smooth-scroll sequence.
-///
-/// Tokens must increase strictly across every smooth-scroll sequence emitted
-/// by one provider lease. A provider which resets or exhausts this counter
-/// must replace its input lease before publishing another smooth sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct ScrollSequenceToken(u64);
 
 /// Finite two-axis content movement retained without float equality ambiguity.
 ///
@@ -1013,7 +866,7 @@ pub struct PhysicalScrollCoordinates {
 
 /// Unit retained for one raw scroll sample until its exact receiver is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScrollDelta {
+pub enum ValidatedScrollDelta {
     /// Native physical pixels with explicit known-or-unknown conversion authority.
     PhysicalPixels {
         /// Raw content movement.
@@ -1031,7 +884,7 @@ pub enum ScrollDelta {
 
 /// Native phase of one scroll edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScrollPhase {
+pub enum ScrollEdgePhase {
     /// One independent wheel step which owns no persistent session.
     Discrete,
     /// Start one provider-defined smooth sequence.
@@ -1042,37 +895,6 @@ pub enum ScrollPhase {
     End,
     /// Terminate without applying a sample.
     Cancel(ScrollCancelReason),
-}
-
-/// Explicit provider reason for cancelling a smooth scroll sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScrollCancelReason {
-    /// The platform explicitly cancelled the gesture.
-    PlatformCancelled,
-    /// The delivery binding retired while the physical sequence may still emit a terminal tail.
-    BindingRetired,
-    /// The provider observed a device-removal boundary and invalidated this sequence.
-    DeviceRemoved,
-    /// The provider reset its sequence namespace.
-    ProviderReset,
-}
-
-/// Whether a sample came directly from input or platform momentum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScrollMomentum {
-    /// Direct user-controlled movement.
-    Direct,
-    /// Platform-generated momentum within the same sequence.
-    Momentum,
-}
-
-/// Event-time keyboard modifiers retained with one scroll sample.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ScrollModifiers {
-    shift: bool,
-    control: bool,
-    alt: bool,
-    command: bool,
 }
 
 /// Exact presentation endpoint which physically received one scroll edge.
@@ -1088,11 +910,11 @@ pub struct ScrollDeliveryEndpoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollEdge {
     device: ScrollDeviceId,
-    sequence: Option<ScrollSequenceToken>,
-    phase: ScrollPhase,
-    delta: Option<ScrollDelta>,
-    momentum: Authority<ScrollMomentum>,
-    modifiers: Authority<ScrollModifiers>,
+    sequence: Option<ScrollSequenceId>,
+    phase: ScrollEdgePhase,
+    delta: Option<ValidatedScrollDelta>,
+    momentum: ScrollMomentum,
+    modifiers: ScrollModifiers,
     delivery: Authority<ScrollDeliveryEndpoint>,
 }
 
@@ -1109,7 +931,7 @@ pub enum ScrollEdgeError {
     #[error("scroll phase {phase:?} has an invalid sequence-token or delta shape")]
     InvalidPhaseShape {
         /// Rejected native phase.
-        phase: ScrollPhase,
+        phase: ScrollEdgePhase,
     },
     /// A native delivery binding named another logical surface.
     #[error(
@@ -1164,7 +986,7 @@ pub enum PointerEdgeKind {
     ///
     /// An unavailable event-time fact remains [`Authority::Unknown`] and must
     /// not be converted into cancellation.
-    StreamCancelled(PointerStreamCancelReason),
+    StreamCancelled(PointerCancelReason),
     /// One lossless wheel or trackpad sample.
     Scrolled(ScrollEdge),
 }
@@ -1201,7 +1023,7 @@ impl PointerEdge {
         capture_owner: Authority<PointerCaptureOwner>,
     ) -> Self {
         let delivery_owner = match location {
-            PointerEdgeLocation::HostLocal { .. } | PointerEdgeLocation::SurfaceLocal { .. } => {
+            PointerEdgeLocation::HostLocal { .. } => {
                 Authority::Known(PointerEventDeliveryOwner::ProviderEndpoint)
             }
             PointerEdgeLocation::Desktop { .. }
@@ -1222,10 +1044,9 @@ impl PointerEdge {
 
     /// Creates one pointer edge with an explicit edge-local delivery fact.
     ///
-    /// Desktop-global and joined native providers must use this constructor.
-    /// [`Self::new`] keeps the local provider endpoint implicit for host-local
-    /// and surface-local providers, whose immutable leases identify their
-    /// delivery lane.
+    /// Joined native providers use this constructor to identify an explicit
+    /// delivery owner. [`Self::new`] uses the implicit provider endpoint for
+    /// host-local edges.
     #[must_use]
     pub const fn new_with_delivery(
         sequence: PointerEdgeSequence,
@@ -1324,7 +1145,7 @@ impl PointerEdge {
     }
 
     /// Returns the complete desktop route fact when this edge belongs to the
-    /// desktop-global coordinate lane.
+    /// desktop coordinate lane.
     #[must_use]
     pub const fn desktop_route(&self) -> Option<DesktopRouteFact> {
         self.location.desktop_route()
@@ -1660,7 +1481,7 @@ pub struct PointerInputLease {
     scope: PointerProviderScope,
 }
 
-/// Affine producer ownership for one host-local or surface-local pointer provider.
+/// Affine producer ownership for one host-local pointer provider.
 ///
 /// The provider lease remains copyable transport identity, while this value is
 /// the sole producer-lifetime capability. A specialized host frame retains an
@@ -1669,16 +1490,16 @@ pub struct PointerInputLease {
 /// that frame remains uncommitted.
 #[derive(Debug)]
 #[must_use = "a local pointer producer must be retained or drained"]
-pub struct SurfaceLocalPointerProvider {
+pub struct HostLocalPointerProvider {
     lease: PointerInputLease,
-    state: Arc<Mutex<SurfaceLocalPointerProducerState>>,
+    state: Arc<Mutex<HostLocalPointerProducerState>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct SurfaceLocalPointerProducerState {
+struct HostLocalPointerProducerState {
     committed_through: PointerEdgeSequence,
     next_frame_attempt: u64,
-    in_flight: Option<SurfaceLocalPointerFrameAttempt>,
+    in_flight: Option<HostLocalPointerFrameAttempt>,
 }
 
 /// Weak core-side witness for one local producer lifetime.
@@ -1687,43 +1508,43 @@ struct SurfaceLocalPointerProducerState {
 /// strong state. Once all three disappear, the core can prove that no adapter
 /// can submit another edge for this lease and may reclaim the abandoned lane.
 #[derive(Debug, Clone)]
-pub(crate) struct SurfaceLocalPointerProducerMonitor {
-    state: Weak<Mutex<SurfaceLocalPointerProducerState>>,
+pub(crate) struct HostLocalPointerProducerMonitor {
+    state: Weak<Mutex<HostLocalPointerProducerState>>,
 }
 
-impl SurfaceLocalPointerProducerMonitor {
+impl HostLocalPointerProducerMonitor {
     pub(crate) fn is_abandoned(&self) -> bool {
         self.state.upgrade().is_none()
     }
 }
 
-impl PartialEq for SurfaceLocalPointerProducerMonitor {
+impl PartialEq for HostLocalPointerProducerMonitor {
     fn eq(&self, other: &Self) -> bool {
         Weak::ptr_eq(&self.state, &other.state)
     }
 }
 
-impl Eq for SurfaceLocalPointerProducerMonitor {}
+impl Eq for HostLocalPointerProducerMonitor {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SurfaceLocalPointerFrameAttempt {
+struct HostLocalPointerFrameAttempt {
     id: u64,
     through: PointerEdgeSequence,
 }
 
 #[derive(Debug)]
-pub(crate) struct SurfaceLocalPointerFrameCommit {
+pub(crate) struct HostLocalPointerFrameCommit {
     lease: PointerInputLease,
-    state: Arc<Mutex<SurfaceLocalPointerProducerState>>,
-    attempt: SurfaceLocalPointerFrameAttempt,
+    state: Arc<Mutex<HostLocalPointerProducerState>>,
+    attempt: HostLocalPointerFrameAttempt,
     finalized: bool,
 }
 
-impl SurfaceLocalPointerProvider {
+impl HostLocalPointerProvider {
     pub(crate) fn new(lease: PointerInputLease, committed_through: PointerEdgeSequence) -> Self {
         Self::from_state(
             lease,
-            Arc::new(Mutex::new(SurfaceLocalPointerProducerState {
+            Arc::new(Mutex::new(HostLocalPointerProducerState {
                 committed_through,
                 next_frame_attempt: 0,
                 in_flight: None,
@@ -1733,13 +1554,13 @@ impl SurfaceLocalPointerProvider {
 
     fn from_state(
         lease: PointerInputLease,
-        state: Arc<Mutex<SurfaceLocalPointerProducerState>>,
+        state: Arc<Mutex<HostLocalPointerProducerState>>,
     ) -> Self {
         Self { lease, state }
     }
 
-    pub(crate) fn monitor(&self) -> SurfaceLocalPointerProducerMonitor {
-        SurfaceLocalPointerProducerMonitor {
+    pub(crate) fn monitor(&self) -> HostLocalPointerProducerMonitor {
+        HostLocalPointerProducerMonitor {
             state: Arc::downgrade(&self.state),
         }
     }
@@ -1760,19 +1581,17 @@ impl SurfaceLocalPointerProvider {
         &self,
         previous: PointerEdgeSequence,
         through: PointerEdgeSequence,
-    ) -> Result<SurfaceLocalPointerFrameCommit, SurfaceLocalPointerProviderError> {
+    ) -> Result<HostLocalPointerFrameCommit, HostLocalPointerProviderError> {
         let mut state = self.lock_state();
         if previous != state.committed_through {
-            return Err(
-                SurfaceLocalPointerProviderError::CommittedWatermarkMismatch {
-                    lease: self.lease,
-                    committed_through: state.committed_through,
-                    submitted_previous: previous,
-                },
-            );
+            return Err(HostLocalPointerProviderError::CommittedWatermarkMismatch {
+                lease: self.lease,
+                committed_through: state.committed_through,
+                submitted_previous: previous,
+            });
         }
         if let Some(in_flight) = state.in_flight {
-            return Err(SurfaceLocalPointerProviderError::FrameSubmissionInFlight {
+            return Err(HostLocalPointerProviderError::FrameSubmissionInFlight {
                 lease: self.lease,
                 attempt: in_flight.id,
             });
@@ -1780,12 +1599,12 @@ impl SurfaceLocalPointerProvider {
         let id = state
             .next_frame_attempt
             .checked_add(1)
-            .ok_or(SurfaceLocalPointerProviderError::FrameAttemptExhausted { lease: self.lease })?;
-        let attempt = SurfaceLocalPointerFrameAttempt { id, through };
+            .ok_or(HostLocalPointerProviderError::FrameAttemptExhausted { lease: self.lease })?;
+        let attempt = HostLocalPointerFrameAttempt { id, through };
         state.next_frame_attempt = id;
         state.in_flight = Some(attempt);
         drop(state);
-        Ok(SurfaceLocalPointerFrameCommit {
+        Ok(HostLocalPointerFrameCommit {
             lease: self.lease,
             state: Arc::clone(&self.state),
             attempt,
@@ -1799,20 +1618,20 @@ impl SurfaceLocalPointerProvider {
     ///
     /// Returns the still-owned provider when one uncommitted host frame retains
     /// its producer lane.
-    pub fn drain(self) -> Result<SurfaceLocalPointerDrainReceipt, SurfaceLocalPointerDrainError> {
+    pub fn drain(self) -> Result<HostLocalPointerDrainReceipt, HostLocalPointerDrainError> {
         let (committed_through, in_flight) = {
             let state = self.lock_state();
             (state.committed_through, state.in_flight)
         };
         if let Some(in_flight) = in_flight {
-            return Err(SurfaceLocalPointerDrainError {
+            return Err(HostLocalPointerDrainError {
                 lease: self.lease,
                 attempt: in_flight.id,
                 provider: self,
             });
         }
         let Self { lease, state } = self;
-        Ok(SurfaceLocalPointerDrainReceipt {
+        Ok(HostLocalPointerDrainReceipt {
             lease,
             committed_through,
             state,
@@ -1820,20 +1639,20 @@ impl SurfaceLocalPointerProvider {
         })
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, SurfaceLocalPointerProducerState> {
-        lock_surface_local_pointer_state(&self.state)
+    fn lock_state(&self) -> MutexGuard<'_, HostLocalPointerProducerState> {
+        lock_host_local_pointer_state(&self.state)
     }
 }
 
-impl PartialEq for SurfaceLocalPointerProvider {
+impl PartialEq for HostLocalPointerProvider {
     fn eq(&self, other: &Self) -> bool {
         self.lease == other.lease && Arc::ptr_eq(&self.state, &other.state)
     }
 }
 
-impl Eq for SurfaceLocalPointerProvider {}
+impl Eq for HostLocalPointerProvider {}
 
-impl SurfaceLocalPointerFrameCommit {
+impl HostLocalPointerFrameCommit {
     pub(crate) fn lease(&self) -> PointerInputLease {
         self.lease
     }
@@ -1844,26 +1663,26 @@ impl SurfaceLocalPointerFrameCommit {
 
     pub(crate) fn extend(
         &mut self,
-        provider: &SurfaceLocalPointerProvider,
+        provider: &HostLocalPointerProvider,
         previous: PointerEdgeSequence,
         through: PointerEdgeSequence,
-    ) -> Result<(), SurfaceLocalPointerProviderError> {
+    ) -> Result<(), HostLocalPointerProviderError> {
         if provider.lease != self.lease || !Arc::ptr_eq(&provider.state, &self.state) {
-            return Err(SurfaceLocalPointerProviderError::FrameProviderMismatch {
+            return Err(HostLocalPointerProviderError::FrameProviderMismatch {
                 expected: self.lease,
                 submitted: provider.lease,
             });
         }
         if previous != self.attempt.through {
-            return Err(SurfaceLocalPointerProviderError::FrameWatermarkMismatch {
+            return Err(HostLocalPointerProviderError::FrameWatermarkMismatch {
                 lease: self.lease,
                 expected_previous: self.attempt.through,
                 submitted_previous: previous,
             });
         }
-        let mut state = lock_surface_local_pointer_state(&self.state);
+        let mut state = lock_host_local_pointer_state(&self.state);
         if state.in_flight != Some(self.attempt) {
-            return Err(SurfaceLocalPointerProviderError::FrameSubmissionLost {
+            return Err(HostLocalPointerProviderError::FrameSubmissionLost {
                 lease: self.lease,
                 attempt: self.attempt.id,
             });
@@ -1882,10 +1701,10 @@ impl SurfaceLocalPointerFrameCommit {
     pub(crate) fn publish_with<T>(
         &mut self,
         publish_core: impl FnOnce() -> T,
-    ) -> Result<T, SurfaceLocalPointerProviderError> {
-        let mut state = lock_surface_local_pointer_state(&self.state);
+    ) -> Result<T, HostLocalPointerProviderError> {
+        let mut state = lock_host_local_pointer_state(&self.state);
         if state.in_flight != Some(self.attempt) {
-            return Err(SurfaceLocalPointerProviderError::FrameSubmissionLost {
+            return Err(HostLocalPointerProviderError::FrameSubmissionLost {
                 lease: self.lease,
                 attempt: self.attempt.id,
             });
@@ -1898,21 +1717,21 @@ impl SurfaceLocalPointerFrameCommit {
     }
 }
 
-impl Drop for SurfaceLocalPointerFrameCommit {
+impl Drop for HostLocalPointerFrameCommit {
     fn drop(&mut self) {
         if self.finalized {
             return;
         }
-        let mut state = lock_surface_local_pointer_state(&self.state);
+        let mut state = lock_host_local_pointer_state(&self.state);
         if state.in_flight == Some(self.attempt) {
             state.in_flight = None;
         }
     }
 }
 
-fn lock_surface_local_pointer_state(
-    state: &Mutex<SurfaceLocalPointerProducerState>,
-) -> MutexGuard<'_, SurfaceLocalPointerProducerState> {
+fn lock_host_local_pointer_state(
+    state: &Mutex<HostLocalPointerProducerState>,
+) -> MutexGuard<'_, HostLocalPointerProducerState> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1920,38 +1739,36 @@ fn lock_surface_local_pointer_state(
 
 /// Failed attempt to stop a producer while a host frame still owns its lane.
 #[derive(Debug, Error)]
-#[error(
-    "surface-local pointer provider {lease:?} still has uncommitted host-frame attempt {attempt}"
-)]
-pub struct SurfaceLocalPointerDrainError {
+#[error("host-local pointer provider {lease:?} still has uncommitted host-frame attempt {attempt}")]
+pub struct HostLocalPointerDrainError {
     lease: PointerInputLease,
     attempt: u64,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
 }
 
-impl SurfaceLocalPointerDrainError {
+impl HostLocalPointerDrainError {
     /// Returns the exact provider which remains live and retryable.
     #[must_use]
-    pub fn into_provider(self) -> SurfaceLocalPointerProvider {
+    pub fn into_provider(self) -> HostLocalPointerProvider {
         self.provider
     }
 }
 
-/// Affine proof that one surface-local pointer producer has stopped.
+/// Affine proof that one host-local pointer producer has stopped.
 ///
 /// The core consumes this proof only after the exact lease and final watermark
 /// match its live pointer ledger. Failed retirement leaves the proof retryable;
 /// an adapter may restore the producer with [`Self::into_provider`].
 #[derive(Debug)]
-#[must_use = "a drained surface-local pointer producer must be retired or restored"]
-pub struct SurfaceLocalPointerDrainReceipt {
+#[must_use = "a drained host-local pointer producer must be retired or restored"]
+pub struct HostLocalPointerDrainReceipt {
     lease: PointerInputLease,
     committed_through: PointerEdgeSequence,
-    state: Arc<Mutex<SurfaceLocalPointerProducerState>>,
+    state: Arc<Mutex<HostLocalPointerProducerState>>,
     consumed: bool,
 }
 
-impl PartialEq for SurfaceLocalPointerDrainReceipt {
+impl PartialEq for HostLocalPointerDrainReceipt {
     fn eq(&self, other: &Self) -> bool {
         self.lease == other.lease
             && self.committed_through == other.committed_through
@@ -1960,9 +1777,9 @@ impl PartialEq for SurfaceLocalPointerDrainReceipt {
     }
 }
 
-impl Eq for SurfaceLocalPointerDrainReceipt {}
+impl Eq for HostLocalPointerDrainReceipt {}
 
-impl SurfaceLocalPointerDrainReceipt {
+impl HostLocalPointerDrainReceipt {
     /// Returns the exact provider incarnation whose producer stopped.
     #[must_use]
     pub const fn lease(&self) -> PointerInputLease {
@@ -1986,17 +1803,11 @@ impl SurfaceLocalPointerDrainReceipt {
     /// # Errors
     ///
     /// Returns an error after core has already consumed the proof.
-    pub fn into_provider(
-        self,
-    ) -> Result<SurfaceLocalPointerProvider, SurfaceLocalPointerProviderError> {
+    pub fn into_provider(self) -> Result<HostLocalPointerProvider, HostLocalPointerProviderError> {
         if self.consumed {
-            return Err(SurfaceLocalPointerProviderError::DrainReceiptConsumed {
-                lease: self.lease,
-            });
+            return Err(HostLocalPointerProviderError::DrainReceiptConsumed { lease: self.lease });
         }
-        Ok(SurfaceLocalPointerProvider::from_state(
-            self.lease, self.state,
-        ))
+        Ok(HostLocalPointerProvider::from_state(self.lease, self.state))
     }
 
     pub(crate) fn consume(&mut self) -> bool {
@@ -2009,26 +1820,26 @@ impl SurfaceLocalPointerDrainReceipt {
     }
 }
 
-/// Result of atomically retiring one drained surface-local pointer producer.
+/// Result of atomically retiring one drained host-local pointer producer.
 ///
 /// Surface-local retirement cannot delegate platform effects or focus work to
 /// the renderer. The core therefore exposes only its authority disposition and
 /// the exact local invalidation requirements after cancelling local state.
 #[derive(Debug, Clone, PartialEq)]
-#[must_use = "surface-local retirement authority and repaint work must be handled"]
-pub struct SurfaceLocalPointerRetirementOutcome {
-    disposition: SurfaceLocalPointerRetirementDisposition,
+#[must_use = "host-local retirement authority and repaint work must be handled"]
+pub struct HostLocalPointerRetirementOutcome {
+    disposition: HostLocalPointerRetirementDisposition,
     interaction_changed: bool,
     repaint_required: bool,
     interaction_events: Vec<crate::interaction::InteractionEvent>,
 }
 
-impl SurfaceLocalPointerRetirementOutcome {
+impl HostLocalPointerRetirementOutcome {
     pub(crate) fn retired_active(
         interaction_events: Vec<crate::interaction::InteractionEvent>,
     ) -> Self {
         Self {
-            disposition: SurfaceLocalPointerRetirementDisposition::RetiredActive,
+            disposition: HostLocalPointerRetirementDisposition::RetiredActive,
             interaction_changed: !interaction_events.is_empty(),
             repaint_required: true,
             interaction_events,
@@ -2037,7 +1848,7 @@ impl SurfaceLocalPointerRetirementOutcome {
 
     pub(crate) const fn compacted_previously_retired() -> Self {
         Self {
-            disposition: SurfaceLocalPointerRetirementDisposition::CompactedPreviouslyRetired,
+            disposition: HostLocalPointerRetirementDisposition::CompactedPreviouslyRetired,
             interaction_changed: false,
             repaint_required: false,
             interaction_events: Vec::new(),
@@ -2048,7 +1859,7 @@ impl SurfaceLocalPointerRetirementOutcome {
     /// already retired provider tombstone.
     #[must_use]
     #[cfg(test)]
-    pub const fn disposition(&self) -> SurfaceLocalPointerRetirementDisposition {
+    pub const fn disposition(&self) -> HostLocalPointerRetirementDisposition {
         self.disposition
     }
 
@@ -2058,7 +1869,7 @@ impl SurfaceLocalPointerRetirementOutcome {
         self.interaction_changed
     }
 
-    /// Returns whether the owning surface must rebuild its presentation.
+    /// Returns whether the owning host must repaint.
     #[must_use]
     pub const fn repaint_required(&self) -> bool {
         self.repaint_required
@@ -2070,21 +1881,21 @@ impl SurfaceLocalPointerRetirementOutcome {
     }
 }
 
-/// Authority disposition published by surface-local producer settlement.
+/// Authority disposition published by host-local producer settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceLocalPointerRetirementDisposition {
+pub enum HostLocalPointerRetirementDisposition {
     /// The receipt retired the currently active provider authority.
     RetiredActive,
     /// Core had already retired the provider and this call only compacted its tombstone.
     CompactedPreviouslyRetired,
 }
 
-/// Failure in the affine surface-local pointer producer lifecycle.
+/// Failure in the affine host-local pointer producer lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum SurfaceLocalPointerProviderError {
+pub enum HostLocalPointerProviderError {
     /// A new frame did not begin at the producer's committed watermark.
     #[error(
-        "surface-local pointer provider {lease:?} is committed through {committed_through}, but the frame begins at {submitted_previous}"
+        "host-local pointer provider {lease:?} is committed through {committed_through}, but the frame begins at {submitted_previous}"
     )]
     CommittedWatermarkMismatch {
         /// Exact producer whose frame interval was invalid.
@@ -2096,7 +1907,7 @@ pub enum SurfaceLocalPointerProviderError {
     },
     /// Another unresolved host frame already owns this producer lane.
     #[error(
-        "surface-local pointer provider {lease:?} already has host-frame attempt {attempt} in flight"
+        "host-local pointer provider {lease:?} already has host-frame attempt {attempt} in flight"
     )]
     FrameSubmissionInFlight {
         /// Exact producer already retained by another frame.
@@ -2105,14 +1916,14 @@ pub enum SurfaceLocalPointerProviderError {
         attempt: u64,
     },
     /// The producer cannot mint another private frame-attempt identity.
-    #[error("surface-local pointer provider {lease:?} exhausted its frame-attempt identity")]
+    #[error("host-local pointer provider {lease:?} exhausted its frame-attempt identity")]
     FrameAttemptExhausted {
         /// Exact producer whose private attempt identity exhausted.
         lease: PointerInputLease,
     },
     /// A frame attempted to extend a different producer.
     #[error(
-        "surface-local pointer frame belongs to {expected:?}, but received producer {submitted:?}"
+        "host-local pointer frame belongs to {expected:?}, but received producer {submitted:?}"
     )]
     FrameProviderMismatch {
         /// Producer retained by the existing frame guard.
@@ -2122,7 +1933,7 @@ pub enum SurfaceLocalPointerProviderError {
     },
     /// A later frame segment did not continue the staged producer interval.
     #[error(
-        "surface-local pointer provider {lease:?} frame continues from {submitted_previous}, expected {expected_previous}"
+        "host-local pointer provider {lease:?} frame continues from {submitted_previous}, expected {expected_previous}"
     )]
     FrameWatermarkMismatch {
         /// Exact producer whose segment interval was discontinuous.
@@ -2133,7 +1944,7 @@ pub enum SurfaceLocalPointerProviderError {
         submitted_previous: PointerEdgeSequence,
     },
     /// The producer no longer retains the exact staged frame attempt.
-    #[error("surface-local pointer provider {lease:?} lost staged host-frame attempt {attempt}")]
+    #[error("host-local pointer provider {lease:?} lost staged host-frame attempt {attempt}")]
     FrameSubmissionLost {
         /// Exact producer whose staged guard disappeared.
         lease: PointerInputLease,
@@ -2141,7 +1952,7 @@ pub enum SurfaceLocalPointerProviderError {
         attempt: u64,
     },
     /// A consumed drain proof cannot recreate its predecessor producer.
-    #[error("surface-local pointer drain receipt for {lease:?} was already consumed")]
+    #[error("host-local pointer drain receipt for {lease:?} was already consumed")]
     DrainReceiptConsumed {
         /// Exact producer lease named by the consumed proof.
         lease: PointerInputLease,
@@ -2209,7 +2020,7 @@ struct RetiredPointerInputLease {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SurfaceLocalPointerQuiescenceDisposition {
+pub(crate) enum HostLocalPointerQuiescenceDisposition {
     RetiredActive,
     CompactedPreviouslyRetired,
 }
@@ -2311,9 +2122,8 @@ pub(crate) struct PointerJournalLedger {
     authority_checkpoint_boundary: Option<PointerAuthorityCheckpointBoundary>,
     last_checkpoint: Option<PointerAuthorityCheckpoint>,
     active: Option<ActivePointerProvider>,
-    surface_local_producer: Option<(PointerInputLease, SurfaceLocalPointerProducerMonitor)>,
-    retired_surface_local_producers:
-        BTreeMap<PointerInputLease, SurfaceLocalPointerProducerMonitor>,
+    host_local_producer: Option<(PointerInputLease, HostLocalPointerProducerMonitor)>,
+    retired_host_local_producers: BTreeMap<PointerInputLease, HostLocalPointerProducerMonitor>,
     retired: BTreeMap<PointerInputLease, RetiredPointerInputLease>,
     compacted_retired_through: PointerProviderIncarnation,
 }
@@ -2350,14 +2160,6 @@ pub enum PointerJournalLedgerError {
     #[error("pointer journal ledger mutation version is exhausted")]
     LedgerVersionExhausted,
     #[error(
-        "surface-local host {host:?} belongs to authority domain {submitted:?}, expected {expected:?}"
-    )]
-    ForeignSurfaceLocalHost {
-        host: PresentationHostLease,
-        expected: EngineAuthorityDomainId,
-        submitted: EngineAuthorityDomainId,
-    },
-    #[error(
         "host-local host {host:?} belongs to authority domain {submitted:?}, expected {expected:?}"
     )]
     ForeignHostLocalHost {
@@ -2370,14 +2172,6 @@ pub enum PointerJournalLedgerError {
     )]
     ForeignNativeJoinedHost {
         host: PresentationHostLease,
-        expected: EngineAuthorityDomainId,
-        submitted: EngineAuthorityDomainId,
-    },
-    #[error(
-        "surface-local native binding {binding:?} belongs to authority domain {submitted:?}, expected {expected:?}"
-    )]
-    ForeignSurfaceLocalBinding {
-        binding: ViewportBinding,
         expected: EngineAuthorityDomainId,
         submitted: EngineAuthorityDomainId,
     },
@@ -2395,20 +2189,20 @@ pub enum PointerJournalLedgerError {
     },
     #[error("pointer input lease {lease:?} is retired behind a quiesced provider frontier")]
     CompactedLease { lease: PointerInputLease },
-    #[error("surface-local pointer quiescence receipt for {lease:?} was already consumed")]
-    SurfaceLocalQuiescenceReceiptConsumed { lease: PointerInputLease },
-    #[error("pointer lease {lease:?} is not a surface-local producer")]
-    SurfaceLocalQuiescenceScopeMismatch { lease: PointerInputLease },
+    #[error("host-local pointer quiescence receipt for {lease:?} was already consumed")]
+    HostLocalQuiescenceReceiptConsumed { lease: PointerInputLease },
+    #[error("pointer lease {lease:?} is not a host-local producer")]
+    HostLocalQuiescenceScopeMismatch { lease: PointerInputLease },
     #[error(
-        "surface-local pointer quiescence for {lease:?} reports watermark {submitted}, but core committed through {committed_through}"
+        "host-local pointer quiescence for {lease:?} reports watermark {submitted}, but core committed through {committed_through}"
     )]
-    SurfaceLocalQuiescenceWatermarkMismatch {
+    HostLocalQuiescenceWatermarkMismatch {
         lease: PointerInputLease,
         committed_through: PointerEdgeSequence,
         submitted: PointerEdgeSequence,
     },
-    #[error("surface-local pointer producer for {lease:?} still has a live owner")]
-    SurfaceLocalProducerNotAbandoned { lease: PointerInputLease },
+    #[error("host-local pointer producer for {lease:?} still has a live owner")]
+    HostLocalProducerNotAbandoned { lease: PointerInputLease },
     #[error(
         "pointer journal for {lease:?} replays previous watermark {submitted_previous}; committed watermark is {committed_through}"
     )]
@@ -2588,8 +2382,9 @@ mod capacity_tests {
             through,
             PointerId::new(1),
             PointerEdgeKind::Moved,
-            PointerEdgeLocation::SurfaceLocal {
-                position: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            PointerEdgeLocation::HostLocal {
+                manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+                hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
             },
             Authority::Known(PointerCaptureOwner::None),
         ));

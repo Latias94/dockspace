@@ -95,7 +95,7 @@ fn begin_resize(
     submit_host_edges_with(
         session,
         &[(
-            SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonPressed(PointerButton::Primary),
             Some(press),
         )],
         |frame| measure(frame, offered, &[]),
@@ -113,7 +113,7 @@ fn move_resize(
     let moved = LogicalPoint::new(press.x() + delta.0, press.y() + delta.1).unwrap();
     submit_host_edges_with(
         session,
-        &[(SurfacePointerEvent::Moved, Some(moved))],
+        &[(HostPointerEvent::Moved, Some(moved))],
         |frame| measure(frame, offered, &[]),
     );
     assert!(session.has_active_gesture());
@@ -188,7 +188,7 @@ fn assert_new_map_revokes_resize(driver: ResizeDriver, update_before_measurement
     let released = submit_host_edges_with(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(moved),
         )],
         |frame| measure(frame, tall, &[]),
@@ -216,7 +216,7 @@ fn assert_new_map_revokes_resize(driver: ResizeDriver, update_before_measurement
     let released = submit_host_edges_with(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(moved),
         )],
         |frame| measure(frame, tall, &[]),
@@ -295,7 +295,7 @@ fn abandoning_a_new_auto_map_measurement_preserves_the_committed_resize() {
         let released = submit_host_edges_with(
             &mut session,
             &[(
-                SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonReleased(PointerButton::Primary),
                 Some(moved),
             )],
             |frame| measure(frame, wide, &[]),
@@ -351,7 +351,7 @@ fn assert_measurement_preserves_resize(
     let released = submit_host_edges_with(
         &mut session,
         &[(
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             Some(moved),
         )],
         |frame| measure(frame, changed, &[]),

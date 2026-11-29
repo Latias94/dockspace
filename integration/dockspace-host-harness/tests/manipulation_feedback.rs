@@ -8,10 +8,10 @@ use dockspace::runtime::{
     ContainedResizeDirection, DockspaceManipulationDelivery as Delivery,
     DockspaceManipulationFeedback as Feedback, DockspaceManipulationRejection as Rejection,
     DockspaceManipulationStatus as Status, DockspaceRuntimeErrorKind, DockspaceSession,
-    HostFrameReport, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
-    SurfacePaintProgramStep as Step, SurfacePointerButton as Button, SurfacePointerCapture,
-    SurfacePointerEvent as Event, SurfacePointerId, SurfacePointerReceiverFacts,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostFrameReport, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button,
+    PointerId, SurfacePaintProgramStep as Step, SurfacePresentationResult,
+    SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -133,7 +133,7 @@ fn edge(
     session: &mut DockspaceSession,
     event: Event,
     point: LogicalPoint,
-    capture: SurfacePointerCapture,
+    capture: HostPointerCapture,
 ) -> Result<HostFrameReport, dockspace::runtime::DockspaceRuntimeError> {
     let hit = session.host_pointer_hit(SURFACE, point).unwrap();
     let surface = hit.surface();
@@ -141,8 +141,8 @@ fn edge(
     let drag = hit.drag_delivery();
     let hover = hit.hover();
     let facts = match click.as_ref() {
-        Some(receiver) => SurfacePointerReceiverFacts::delivery(receiver),
-        None => SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
+        Some(receiver) => HostPointerReceiverFacts::delivery(receiver),
+        None => HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
     };
     let facts = match drag.as_ref() {
         Some(receiver) => facts.with_drag_delivery(receiver),
@@ -155,7 +155,7 @@ fn edge(
     let route = HostPointerRoute::new(surface, point);
     let mut frame = session.begin_host_frame().unwrap();
     frame.submit_host_pointer(HostPointerInput::new(
-        SurfacePointerId::new(1),
+        PointerId::new(1),
         event,
         route,
         route,
@@ -183,7 +183,7 @@ fn release(
         session,
         Event::ButtonPressed(Button::Primary),
         press,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
     )
     .unwrap();
     assert!(press.manipulation_feedback().is_empty());
@@ -191,7 +191,7 @@ fn release(
         session,
         Event::Moved,
         target,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
     )
     .unwrap();
     assert!(motion.manipulation_feedback().is_empty());
@@ -200,7 +200,7 @@ fn release(
         session,
         Event::ButtonReleased(Button::Primary),
         target,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
     )
     .unwrap();
     let [feedback] = released.manipulation_feedback() else {
@@ -247,12 +247,12 @@ fn unrouted_edge(session: &mut DockspaceSession, event: Event) -> HostFrameRepor
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer(HostPointerInput::new(
-            SurfacePointerId::new(1),
+            PointerId::new(1),
             event,
             HostPointerRoute::Unknown,
             HostPointerRoute::Unknown,
-            SurfacePointerCapture::ProviderEndpoint,
-            SurfacePointerReceiverFacts::unknown(),
+            HostPointerCapture::ProviderEndpoint,
+            HostPointerReceiverFacts::unknown(),
         ))
         .unwrap();
     frame
@@ -302,7 +302,7 @@ fn splitter_release_delivers_or_rejects_once_and_new_gestures_keep_distinct_iden
             &mut session,
             Event::ButtonPressed(Button::Primary),
             splitter,
-            SurfacePointerCapture::ProviderEndpoint,
+            HostPointerCapture::ProviderEndpoint,
         )
         .unwrap();
         assert!(pressed.manipulation_feedback().is_empty());
@@ -315,7 +315,7 @@ fn splitter_release_delivers_or_rejects_once_and_new_gestures_keep_distinct_iden
                 &mut session,
                 Event::Moved,
                 point,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
             )
             .unwrap()
         };
@@ -339,7 +339,7 @@ fn splitter_release_delivers_or_rejects_once_and_new_gestures_keep_distinct_iden
                 &mut session,
                 Event::ButtonReleased(Button::Primary),
                 point,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
             )
             .unwrap()
         };
@@ -386,7 +386,7 @@ fn splitter_release_delivers_or_rejects_once_and_new_gestures_keep_distinct_iden
                 &mut session,
                 Event::Moved,
                 point,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
             )
             .unwrap()
             .manipulation_feedback()
@@ -519,7 +519,7 @@ fn delivered_terminal_feedback_never_replays_after_presented_or_dropped_outputs(
                 &mut session,
                 Event::ButtonReleased(Button::Primary),
                 point,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
             ) {
                 Ok(report) => assert!(report.manipulation_feedback().is_empty()),
                 Err(error) => assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol),
@@ -616,7 +616,7 @@ fn a_new_gesture_gets_a_distinct_identity_without_replacing_a_delivered_edit() {
         &mut session,
         Event::ButtonPressed(Button::Primary),
         resize,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
     )
     .unwrap();
     assert!(replacement.manipulation_feedback().is_empty());
@@ -628,7 +628,7 @@ fn a_new_gesture_gets_a_distinct_identity_without_replacing_a_delivered_edit() {
             &mut session,
             Event::Moved,
             point,
-            SurfacePointerCapture::ProviderEndpoint
+            HostPointerCapture::ProviderEndpoint
         )
         .unwrap()
         .manipulation_feedback()
@@ -638,7 +638,7 @@ fn a_new_gesture_gets_a_distinct_identity_without_replacing_a_delivered_edit() {
         &mut session,
         Event::ButtonReleased(Button::Primary),
         point,
-        SurfacePointerCapture::ProviderEndpoint,
+        HostPointerCapture::ProviderEndpoint,
     )
     .unwrap();
     let [next] = report.manipulation_feedback() else {

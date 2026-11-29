@@ -6,7 +6,7 @@ use dockspace::model::{
 };
 use dockspace::runtime::{
     DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspaceSession,
-    SurfacePointerEvent, SurfaceUnavailableReason,
+    HostPointerEvent, SurfaceUnavailableReason,
 };
 use egui::accesskit::Role;
 use egui::{
@@ -237,10 +237,10 @@ fn touch_samples_and_continuations_retain_the_observed_docking_intent() {
         .unwrap()
         .unwrap();
     let touch = streams
-        .sample(sample.pointer, SurfacePointerEvent::Moved)
+        .sample(sample.pointer, HostPointerEvent::Moved)
         .unwrap();
     let generic = streams
-        .sample(GENERIC_POINTER, SurfacePointerEvent::Moved)
+        .sample(GENERIC_POINTER, HostPointerEvent::Moved)
         .unwrap();
     streams.docking_enabled = Some(true);
     streams.group_dock_mode = Some(TabGroupDockMode::MergeTabs);
@@ -253,7 +253,7 @@ fn touch_samples_and_continuations_retain_the_observed_docking_intent() {
         assert_eq!(sample.position, Some(point));
     }
     let changed = streams
-        .sample(sample.pointer, SurfacePointerEvent::Moved)
+        .sample(sample.pointer, HostPointerEvent::Moved)
         .unwrap();
     assert_eq!(changed.docking_enabled, Some(true));
     assert_eq!(changed.group_dock_mode, Some(TabGroupDockMode::MergeTabs));
@@ -344,7 +344,7 @@ fn modifier_markers_only_name_existing_generic_and_touch_streams() {
             .map(|marker| marker.pointer)
             .collect::<Vec<_>>(),
         [
-            dockspace::runtime::SurfacePointerId::new(1),
+            dockspace::runtime::PointerId::new(1),
             first.pointer,
             second.pointer
         ],
@@ -354,7 +354,7 @@ fn modifier_markers_only_name_existing_generic_and_touch_streams() {
             && marker.docking_enabled == Some(false)
             && matches!(
                 marker.event,
-                SurfacePointerEvent::DockingEnabledChanged { enabled: false }
+                HostPointerEvent::DockingEnabledChanged { enabled: false }
             )
     }));
 }
@@ -398,7 +398,7 @@ fn group_mode_modifiers_update_existing_streams_without_motion_and_recheck_confi
             marker.position.is_none()
                 && marker.docking_enabled.is_none()
                 && marker.group_dock_mode == Some(changed)
-                && marker.event == SurfacePointerEvent::GroupDockModeChanged { mode: changed }
+                && marker.event == HostPointerEvent::GroupDockModeChanged { mode: changed }
         }));
     }
     pointer.observed_modifiers = Some(Modifiers::ALT);

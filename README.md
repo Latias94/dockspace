@@ -102,7 +102,7 @@ use dockspace::model::{
     ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{SurfacePointerButton, SurfacePresentationResult};
+use dockspace::runtime::{PointerButton, SurfacePresentationResult};
 
 let surface = SurfaceId::new(1);
 let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
@@ -132,7 +132,7 @@ if let LogicalPaintOutcome::Ready { payload, presentation, .. } =
 host.submit_pointer(LogicalPointerEvent::pressed(
     surface,
     pos,
-    SurfacePointerButton::Primary,
+    PointerButton::Primary,
     PointerClearance::Unobstructed,
 ))?;
 ```

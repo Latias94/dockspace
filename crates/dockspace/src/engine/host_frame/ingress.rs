@@ -543,7 +543,7 @@ impl CoreHostFrame {
     /// # Errors
     ///
     /// Returns a structural error and poisons this frame when the provider,
-    /// watermark, edge scope, or candidate roster is invalid. A surface-local
+    /// watermark, edge scope, or candidate roster is invalid. A host-local
     /// lease is rejected even when it was copied from a valid affine producer.
     #[doc(hidden)]
     #[cfg(test)]
@@ -560,25 +560,25 @@ impl CoreHostFrame {
         )
     }
 
-    /// Stages one surface-local journal through its affine producer capability.
+    /// Stages one host-local journal through its affine producer capability.
     ///
     /// Renderer adapters should prefer this boundary over transporting a copied
     /// lease directly. Consuming the producer into a drain receipt then makes
-    /// additional surface-local submission impossible by construction.
+    /// additional host-local submission impossible by construction.
     ///
     /// # Errors
     ///
     /// Returns an error when the producer, journal ordering, or complete
     /// frame checkpoint does not match this frame's frozen pointer authority.
-    pub fn submit_surface_pointer_journal(
+    pub fn submit_host_pointer_journal(
         &mut self,
-        provider: &SurfaceLocalPointerProvider,
+        provider: &HostLocalPointerProvider,
         journal: PointerEdgeJournal,
     ) -> Result<(), CoreHostFrameError> {
         self.submit_pointer_journal_inner(
             provider.lease(),
             journal,
-            PointerJournalSubmissionAuthority::SurfaceLocalProducer,
+            PointerJournalSubmissionAuthority::HostLocalProducer,
             Some(provider),
         )
     }
@@ -588,7 +588,7 @@ impl CoreHostFrame {
         provider: PointerInputLease,
         journal: PointerEdgeJournal,
         authority: PointerJournalSubmissionAuthority,
-        surface_provider: Option<&SurfaceLocalPointerProvider>,
+        host_provider: Option<&HostLocalPointerProvider>,
     ) -> Result<(), CoreHostFrameError> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -602,10 +602,9 @@ impl CoreHostFrame {
             return self.reject(CoreHostFrameError::BackendIngressRequired);
         }
         if provider.scope().is_local()
-            && authority != PointerJournalSubmissionAuthority::SurfaceLocalProducer
+            && authority != PointerJournalSubmissionAuthority::HostLocalProducer
         {
-            return self
-                .reject(CoreHostFrameError::SurfaceLocalPointerProducerRequired { provider });
+            return self.reject(CoreHostFrameError::HostLocalPointerProducerRequired { provider });
         }
         if self.configuration_phase_started {
             return self.reject(CoreHostFrameError::SemanticAfterConfiguration);
@@ -630,26 +629,25 @@ impl CoreHostFrame {
             return self.reject(CoreHostFrameError::PointerJournalMustBeEdgewise);
         }
         let mut pending_surface_commit = None;
-        if authority == PointerJournalSubmissionAuthority::SurfaceLocalProducer {
-            let surface_provider =
-                surface_provider.expect("surface-local submission authority retains its producer");
-            if let Some(commit) = self.surface_pointer_commit.as_mut() {
+        if authority == PointerJournalSubmissionAuthority::HostLocalProducer {
+            let host_provider =
+                host_provider.expect("host-local submission authority retains its producer");
+            if let Some(commit) = self.host_pointer_commit.as_mut() {
                 if let Err(source) =
-                    commit.extend(surface_provider, journal.previous(), journal.through())
+                    commit.extend(host_provider, journal.previous(), journal.through())
                 {
-                    return self.reject(CoreHostFrameError::SurfaceLocalPointerProducerRejected {
-                        source,
-                    });
+                    return self
+                        .reject(CoreHostFrameError::HostLocalPointerProducerRejected { source });
                 }
             } else {
-                pending_surface_commit = match surface_provider
+                pending_surface_commit = match host_provider
                     .begin_frame_submission(journal.previous(), journal.through())
                 {
                     Ok(commit) => Some(commit),
                     Err(source) => {
-                        return self.reject(
-                            CoreHostFrameError::SurfaceLocalPointerProducerRejected { source },
-                        );
+                        return self.reject(CoreHostFrameError::HostLocalPointerProducerRejected {
+                            source,
+                        });
                     }
                 };
             }
@@ -720,7 +718,7 @@ impl CoreHostFrame {
             stamp, provider, journal, candidates, handoff,
         ));
         if let Some(commit) = pending_surface_commit {
-            self.surface_pointer_commit = Some(commit);
+            self.host_pointer_commit = Some(commit);
         }
         self.pointer_segment_submitted = true;
         Ok(())

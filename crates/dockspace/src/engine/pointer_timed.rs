@@ -8,10 +8,6 @@ impl DockEngine {
             (owner.lease().scope(), owner.lane()),
             (PointerProviderScope::HostLocal(_), GestureLane::HostLocal)
                 | (
-                    PointerProviderScope::SurfaceLocal(_),
-                    GestureLane::SurfaceLocal
-                )
-                | (
                     PointerProviderScope::NativeJoined(_),
                     GestureLane::NativeLocal { .. } | GestureLane::Desktop
                 )

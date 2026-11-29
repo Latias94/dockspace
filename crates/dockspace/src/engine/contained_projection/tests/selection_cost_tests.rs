@@ -16,12 +16,12 @@ fn assert_linear_resize_selection_cost(pane_count: usize) {
                 offset(start, f64::from(index), f64::from(index) * 0.5),
             );
             HostPointerInput::new(
-                SurfacePointerId::new(1),
+                PointerId::new(1),
                 Event::Moved,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::unknown().with_clear_hover_lane(&surface),
             )
         }))
         .unwrap();

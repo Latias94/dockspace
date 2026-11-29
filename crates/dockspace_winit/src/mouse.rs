@@ -1,7 +1,5 @@
-use dockspace::geometry::GeometryError;
-use dockspace::runtime::{
-    SurfacePointerButton, SurfacePointerCancelReason, SurfacePointerEvent, SurfacePointerPosition,
-};
+use dockspace::geometry::{GeometryError, LogicalPoint};
+use dockspace::runtime::{HostPointerEvent, PointerButton, PointerCancelReason};
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::keyboard::ModifiersState;
@@ -15,7 +13,7 @@ use crate::SurfaceCoordinates;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MouseSample {
     /// The core mouse edge, without routing or authority facts.
-    pub event: SurfacePointerEvent,
+    pub event: HostPointerEvent,
     /// Latest observed client physical cursor position, if still known.
     ///
     /// Button events carry no position of their own. This is the preceding cursor
@@ -36,13 +34,10 @@ impl MouseSample {
     pub fn logical_position(
         self,
         coordinates: SurfaceCoordinates,
-    ) -> Result<SurfacePointerPosition, GeometryError> {
+    ) -> Result<Option<LogicalPoint>, GeometryError> {
         self.position
-            .map_or(Ok(SurfacePointerPosition::Unknown), |position| {
-                coordinates
-                    .to_surface(position)
-                    .map(SurfacePointerPosition::Known)
-            })
+            .map(|position| coordinates.to_surface(position))
+            .transpose()
     }
 }
 
@@ -65,7 +60,7 @@ pub struct MouseInput {
 impl MouseInput {
     /// Forgets a previously observed position and returns its invalidation edge.
     ///
-    /// Submit the returned unknown-position [`SurfacePointerEvent::Moved`] through
+    /// Submit the returned unknown-position [`HostPointerEvent::Moved`] through
     /// the ordinary input lane to revoke old hover feedback while retaining the
     /// gesture. Modifiers remain unchanged. Until a new `CursorMoved` event,
     /// subsequent button samples also have an unknown position.
@@ -77,7 +72,7 @@ impl MouseInput {
     pub fn invalidate_position(&mut self) -> Option<MouseSample> {
         self.position.take()?;
         Some(MouseSample {
-            event: SurfacePointerEvent::Moved,
+            event: HostPointerEvent::Moved,
             position: None,
             modifiers: self.modifiers,
         })
@@ -89,20 +84,18 @@ impl MouseInput {
     /// including `None` when the position is already unknown. Modifier changes
     /// update the retained snapshot without emitting an edge: the host must apply
     /// its own activation policy to existing gestures with
-    /// [`SurfacePointerEvent::DockingEnabledChanged`]. Keyboard, touch, wheel and
+    /// [`HostPointerEvent::DockingEnabledChanged`]. Keyboard, touch, wheel and
     /// unrelated window events return `None`.
     pub fn on_window_event(&mut self, event: &WindowEvent) -> Option<MouseSample> {
         let event = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.position = Some(*position);
-                SurfacePointerEvent::Moved
+                HostPointerEvent::Moved
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed => {
-                    SurfacePointerEvent::ButtonPressed(map_mouse_button(*button))
-                }
+                ElementState::Pressed => HostPointerEvent::ButtonPressed(map_mouse_button(*button)),
                 ElementState::Released => {
-                    SurfacePointerEvent::ButtonReleased(map_mouse_button(*button))
+                    HostPointerEvent::ButtonReleased(map_mouse_button(*button))
                 }
             },
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -116,14 +109,12 @@ impl MouseInput {
             WindowEvent::Focused(false) => {
                 self.position = None;
                 self.modifiers = ModifiersState::empty();
-                SurfacePointerEvent::StreamCancelled(
-                    SurfacePointerCancelReason::ExplicitPlatformCancellation,
-                )
+                HostPointerEvent::StreamCancelled(PointerCancelReason::ExplicitPlatformCancellation)
             }
             WindowEvent::Destroyed => {
                 self.position = None;
                 self.modifiers = ModifiersState::empty();
-                SurfacePointerEvent::StreamCancelled(SurfacePointerCancelReason::BindingRetired)
+                HostPointerEvent::StreamCancelled(PointerCancelReason::BindingRetired)
             }
             _ => return None,
         };
@@ -140,13 +131,13 @@ impl MouseInput {
 /// Back and Forward use `Other(4)` and `Other(5)` respectively. Explicit
 /// `MouseButton::Other` values pass through unchanged.
 #[must_use]
-pub const fn map_mouse_button(button: MouseButton) -> SurfacePointerButton {
+pub const fn map_mouse_button(button: MouseButton) -> PointerButton {
     match button {
-        MouseButton::Left => SurfacePointerButton::Primary,
-        MouseButton::Right => SurfacePointerButton::Secondary,
-        MouseButton::Middle => SurfacePointerButton::Middle,
-        MouseButton::Back => SurfacePointerButton::Other(4),
-        MouseButton::Forward => SurfacePointerButton::Other(5),
-        MouseButton::Other(button) => SurfacePointerButton::Other(button),
+        MouseButton::Left => PointerButton::Primary,
+        MouseButton::Right => PointerButton::Secondary,
+        MouseButton::Middle => PointerButton::Middle,
+        MouseButton::Back => PointerButton::Other(4),
+        MouseButton::Forward => PointerButton::Other(5),
+        MouseButton::Other(button) => PointerButton::Other(button),
     }
 }

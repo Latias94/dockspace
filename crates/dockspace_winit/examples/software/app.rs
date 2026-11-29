@@ -271,8 +271,8 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         let result = editor::input(
             &mut self.session,
-            dockspace::runtime::SurfacePointerEvent::StreamCancelled(
-                dockspace::runtime::SurfacePointerCancelReason::ExplicitPlatformCancellation,
+            dockspace::runtime::HostPointerEvent::StreamCancelled(
+                dockspace::runtime::PointerCancelReason::ExplicitPlatformCancellation,
             ),
             None,
             true,

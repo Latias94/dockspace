@@ -1,16 +1,15 @@
 use super::support;
 
 use dockspace::engine::transition::EngineTransition;
-use dockspace::engine::{CoreHostFrame, DockEngine};
-use dockspace::geometry::{LogicalPoint, LogicalRect};
+use dockspace::engine::{CoreHostFrame, CoreHostFrameError, DockEngine};
+use dockspace::geometry::LogicalRect;
 use dockspace::graph::{Node, RootRecord, SurfacePresentation, Workspace};
 use dockspace::ids::{ItemId, RootId, SurfaceId};
 use dockspace::input::intent::{Authority, AuthorityUnavailableReason, PointerButton, PointerId};
 use dockspace::input::journal::{
-    AnyButtonDownAuthority, PointerAuthorityCheckpoint, PointerCaptureOwner, PointerEdge,
-    PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
-    PointerStateObservation, SurfaceLocalPointerEndpoint, SurfaceLocalPointerProvider,
-    SurfaceLocalPointerScope,
+    AnyButtonDownAuthority, HostLocalPointerProvider, PointerAuthorityCheckpoint,
+    PointerCaptureOwner, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
+    PointerEdgeSequence, PointerJournalLedgerError, PointerStateObservation,
 };
 use dockspace::input::receiver::{
     PointerReceiverObservation, PointerReceiverReceipt, PointerReceiverReceiptBatch,
@@ -27,7 +26,7 @@ const POINTER: PointerId = PointerId::new(7);
 struct Fixture {
     engine: DockEngine,
     host: TestPresentationHost,
-    provider: SurfaceLocalPointerProvider,
+    provider: HostLocalPointerProvider,
 }
 
 impl Fixture {
@@ -65,16 +64,10 @@ fn workspace() -> Workspace {
 fn create_provider(
     engine: &mut DockEngine,
     host: &TestPresentationHost,
-) -> SurfaceLocalPointerProvider {
+) -> HostLocalPointerProvider {
     engine
-        .create_surface_local_pointer_provider(
-            SurfaceLocalPointerScope::new(
-                host.lease(),
-                SurfaceLocalPointerEndpoint::Logical(SURFACE),
-            ),
-            PointerEdgeSequence::new(0),
-        )
-        .expect("surface-local pointer provider is admitted")
+        .create_host_local_pointer_provider(host.lease(), PointerEdgeSequence::new(0))
+        .expect("host-local pointer provider is admitted")
 }
 
 fn empty_journal(previous: u64) -> PointerEdgeJournal {
@@ -100,8 +93,9 @@ fn edge(
         PointerEdgeSequence::new(sequence),
         POINTER,
         kind,
-        PointerEdgeLocation::SurfaceLocal {
-            position: Authority::Known(LogicalPoint::new(32.0, 24.0).expect("test point is valid")),
+        PointerEdgeLocation::HostLocal {
+            manipulation: Authority::Unknown(AuthorityUnavailableReason::NotReported),
+            hover: Authority::Unknown(AuthorityUnavailableReason::NotReported),
         },
         capture,
     )
@@ -138,7 +132,7 @@ fn with_checkpoint(
 fn submit_journal(
     engine: &mut DockEngine,
     host: &mut TestPresentationHost,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     journal: PointerEdgeJournal,
 ) -> EngineTransition {
     let mut frame = host.begin(engine);
@@ -146,7 +140,7 @@ fn submit_journal(
     let edges = journal.edges().to_vec();
     if edges.is_empty() {
         frame
-            .submit_surface_pointer_journal(provider, journal)
+            .submit_host_pointer_journal(provider, journal)
             .expect("empty pointer journal follows the provider watermark");
         let receipts = frame
             .pointer_receiver_candidates()
@@ -175,7 +169,7 @@ fn submit_journal(
             }
             let through = segment.through();
             frame
-                .submit_surface_pointer_journal(provider, segment)
+                .submit_host_pointer_journal(provider, segment)
                 .expect("pointer edge follows the provider watermark");
             let candidate = frame
                 .pointer_receiver_candidates()
@@ -199,11 +193,11 @@ fn submit_journal(
 
 fn submit_edge(
     frame: &mut CoreHostFrame,
-    provider: &SurfaceLocalPointerProvider,
+    provider: &HostLocalPointerProvider,
     journal: PointerEdgeJournal,
 ) {
     frame
-        .submit_surface_pointer_journal(provider, journal)
+        .submit_host_pointer_journal(provider, journal)
         .expect("single pointer edge follows the provider watermark");
     let candidate = frame
         .pointer_receiver_candidates()
@@ -370,7 +364,7 @@ fn retired_provider_state_is_not_inherited_by_its_successor() {
         .drain()
         .expect("a committed provider has no in-flight host frame");
     let retired = engine
-        .retire_quiesced_surface_local_pointer_provider(&mut receipt)
+        .retire_quiesced_host_local_pointer_provider(&mut receipt)
         .expect("first provider retires atomically");
     assert!(!retired.interaction_changed());
     assert!(receipt.is_consumed());
@@ -414,12 +408,17 @@ fn conflicting_checkpoint_at_the_same_watermark_is_rejected_atomically() {
         )],
     );
     let mut frame = fixture.host.begin(&fixture.engine);
-    let rejected = frame.submit_surface_pointer_journal(
+    let rejected = frame.submit_host_pointer_journal(
         &fixture.provider,
         with_checkpoint(empty_journal(0), conflicting),
     );
 
-    assert!(rejected.is_err());
+    assert!(matches!(
+        rejected,
+        Err(CoreHostFrameError::PointerJournalRejected {
+            source: PointerJournalLedgerError::ConflictingAuthorityCheckpoint { lease, observed_through },
+        }) if lease == fixture.provider.lease() && observed_through == PointerEdgeSequence::new(0)
+    ));
     assert_eq!(
         fixture.engine.pointer_button_authority(),
         AnyButtonDownAuthority::KnownAllReleased
@@ -451,12 +450,17 @@ fn midstream_unknown_checkpoint_is_rejected_without_rewriting_authority() {
     );
     let provider = fixture.provider.lease();
     let mut frame = fixture.host.begin(&fixture.engine);
-    let rejected = frame.submit_surface_pointer_journal(
+    let rejected = frame.submit_host_pointer_journal(
         &fixture.provider,
         with_checkpoint(empty_journal(1), unavailable),
     );
 
-    assert!(rejected.is_err());
+    assert!(matches!(
+        rejected,
+        Err(CoreHostFrameError::PointerJournalRejected {
+            source: PointerJournalLedgerError::AuthorityCheckpointAfterPointerEdges { lease, observed_through },
+        }) if lease == provider && observed_through == PointerEdgeSequence::new(1)
+    ));
     assert_eq!(fixture.engine.pointer_provider(), Some(provider));
     assert_eq!(
         fixture.engine.pointer_button_authority(),

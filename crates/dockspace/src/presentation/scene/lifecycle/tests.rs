@@ -13,7 +13,8 @@ use crate::presentation::manifest::{
     SurfaceRequirements, TabBarRequirement, TabStripKey,
 };
 use crate::presentation::observation::{
-    PresentationAuthorityRejection, PresentationOutputSerial, PresentedSurfaceAuthority,
+    PresentationAuthorityRejection, PresentationLedger, PresentationOutputSerial,
+    PresentedSurfaceAuthority,
 };
 
 fn manifest(
@@ -297,12 +298,15 @@ fn changed_content_rebuilds_exact_receivers_and_rejects_an_old_receiver_receipt(
         PointerReceiverDelivery::new(projection, PointerReceiverDeliveryDisposition::Dock(region))
             .unwrap();
     let issuer = PointerReceiverAttemptIssuer::new(ticket.authority_domain());
+    let host = PresentationLedger::new(ticket.authority_domain())
+        .create_host()
+        .expect("test presentation host must mint");
     let roster = PointerReceiverCandidateRoster::freeze(
         issuer
             .issue(PointerInputLease::new(
                 ticket.authority_domain(),
                 1,
-                PointerProviderScope::DesktopGlobal,
+                PointerProviderScope::NativeJoined(host),
             ))
             .unwrap(),
         vec![PointerReceiverCandidateSpec::delivery(

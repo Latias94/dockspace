@@ -13,22 +13,21 @@ use dockspace::runtime::{
     ContainedResizeDirection, DockPresentationConfig, DockspaceHostFrame,
     DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
     DockspaceReceiverDescriptor, DockspaceReceiverRole as Role, DockspaceRuntimeErrorKind,
-    DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PointerDeviceKind as Device, PointerEventMetadata,
-    PresentedDockReceiver, PresentedDockspaceSurface, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+    DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome, HostPointerCapture,
+    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind as Device,
+    PointerEventMetadata, PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
+    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePointerButton as Button, SurfacePointerCapture, SurfacePointerEvent as Event,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, TabStripControlMetric,
+    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const ROOT: RootId = RootId::new(1);
 const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
     LogicalRect::new(x, y, width, height).unwrap()
@@ -367,8 +366,8 @@ fn edge(
     let click = hit.and_then(|hit| hit.delivery());
     let drag = hit.and_then(|hit| hit.drag_delivery());
     let facts = click.as_ref().map_or_else(
-        || SurfacePointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
-        SurfacePointerReceiverFacts::delivery,
+        || HostPointerReceiverFacts::unknown().with_empty_delivery_lane(&surface),
+        HostPointerReceiverFacts::delivery,
     );
     let facts = drag.as_ref().map_or_else(
         || facts.with_empty_drag_delivery_lane(&surface),
@@ -383,7 +382,7 @@ fn edge(
                 event,
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 facts.with_clear_hover_lane(&surface),
             )
             .with_metadata(PointerEventMetadata::new(
@@ -646,9 +645,8 @@ fn false_touch_drag_absence_rejects_atomically_and_corrected_press_retries_once(
                 Event::ButtonPressed(Button::Primary),
                 route,
                 route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&click)
-                    .with_empty_drag_delivery_lane(&surface),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&click).with_empty_drag_delivery_lane(&surface),
             )
             .with_metadata(PointerEventMetadata::new(Device::Touch, Duration::ZERO)),
         )
@@ -1106,8 +1104,8 @@ fn outside_targets_respect_front_occlusion_surface_clipping_and_stale_outputs() 
         Event::ButtonPressed(Button::Primary),
         route,
         route,
-        SurfacePointerCapture::ProviderEndpoint,
-        SurfacePointerReceiverFacts::unknown().with_drag_delivery(&stale),
+        HostPointerCapture::ProviderEndpoint,
+        HostPointerReceiverFacts::unknown().with_drag_delivery(&stale),
     )
     .with_metadata(PointerEventMetadata::new(Device::Touch, Duration::ZERO));
     let mut frame = session.begin_host_frame().unwrap();

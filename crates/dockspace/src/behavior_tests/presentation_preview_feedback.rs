@@ -8,11 +8,11 @@ use crate::model::{
 use crate::policy::DockPolicy;
 use crate::runtime::{
     DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspacePreviewVisual,
-    DockspaceSession, HostFrameReport, HostPointerInput, HostPointerRoute, PaintedSurfaceOutput,
+    DockspaceSession, HostFrameReport, HostPointerCapture, HostPointerEvent, HostPointerInput,
+    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerId,
     SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePointerButton, SurfacePointerCapture, SurfacePointerEvent,
-    SurfacePointerId, SurfacePointerReceiverFacts, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason,
+    UniformSurfaceMetrics,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -22,7 +22,7 @@ const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
 const FIRST: ItemId = ItemId::new(1);
 const DRAGGED: ItemId = ItemId::new(2);
 const THIRD: ItemId = ItemId::new(3);
-const POINTER: SurfacePointerId = SurfacePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn metrics() -> UniformSurfaceMetrics {
     UniformSurfaceMetrics::new(
@@ -189,8 +189,8 @@ fn dragging_fixture() -> (DockspaceSession, LogicalPoint, DockspacePreviewVisual
     let target_hover = target_hit.hover();
     // An ordinary magnetic basin may have known-empty hover, not an exclusive receiver.
     let target_receivers = match target_hover.as_ref() {
-        Some(receiver) => SurfacePointerReceiverFacts::hover(receiver),
-        None => SurfacePointerReceiverFacts::empty_hover_lane(&target_surface),
+        Some(receiver) => HostPointerReceiverFacts::hover(receiver),
+        None => HostPointerReceiverFacts::empty_hover_lane(&target_surface),
     };
     let source_route = HostPointerRoute::new(source_hit.surface(), initial);
     let target_route = HostPointerRoute::new(target_surface, target);
@@ -199,19 +199,18 @@ fn dragging_fixture() -> (DockspaceSession, LogicalPoint, DockspacePreviewVisual
         .submit_host_pointer_batch([
             HostPointerInput::new(
                 POINTER,
-                SurfacePointerEvent::ButtonPressed(SurfacePointerButton::Primary),
+                HostPointerEvent::ButtonPressed(PointerButton::Primary),
                 source_route,
                 source_route,
-                SurfacePointerCapture::ProviderEndpoint,
-                SurfacePointerReceiverFacts::delivery(&source_click)
-                    .with_drag_delivery(&source_drag),
+                HostPointerCapture::ProviderEndpoint,
+                HostPointerReceiverFacts::delivery(&source_click).with_drag_delivery(&source_drag),
             ),
             HostPointerInput::new(
                 POINTER,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 target_route,
                 target_route,
-                SurfacePointerCapture::ProviderEndpoint,
+                HostPointerCapture::ProviderEndpoint,
                 target_receivers,
             ),
         ])
@@ -246,18 +245,18 @@ fn release(session: &mut DockspaceSession, target: LogicalPoint) -> HostFrameRep
         HostPointerRoute::new(surface, target)
     });
     let receivers = match (surface.as_ref(), hover.as_ref()) {
-        (_, Some(receiver)) => SurfacePointerReceiverFacts::hover(receiver),
-        (Some(surface), None) => SurfacePointerReceiverFacts::empty_hover_lane(surface),
-        (None, None) => SurfacePointerReceiverFacts::unknown(),
+        (_, Some(receiver)) => HostPointerReceiverFacts::hover(receiver),
+        (Some(surface), None) => HostPointerReceiverFacts::empty_hover_lane(surface),
+        (None, None) => HostPointerReceiverFacts::unknown(),
     };
     let mut frame = session.begin_host_frame().expect("release begins");
     frame
         .submit_host_pointer_batch([HostPointerInput::new(
             POINTER,
-            SurfacePointerEvent::ButtonReleased(SurfacePointerButton::Primary),
+            HostPointerEvent::ButtonReleased(PointerButton::Primary),
             route,
             route,
-            SurfacePointerCapture::None,
+            HostPointerCapture::None,
             receivers,
         )])
         .expect("release consumes only its event-time presentation authority");

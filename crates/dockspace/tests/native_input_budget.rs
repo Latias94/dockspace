@@ -6,8 +6,8 @@ use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerId, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, SurfaceUnavailableReason,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeReceiverAnswer, PointerId, SurfaceUnavailableReason,
 };
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ fn public_device_removal_records_one_retryable_fact_without_ending_the_input_pha
     );
     let input = |id| {
         NativePointerInput::new(
-            NativePointerId::new(id),
+            PointerId::new(id),
             NativePointerEvent::Moved,
             NativeDesktopPointerLocation::new(
                 NativeDesktopPosition::Unknown,
@@ -110,7 +110,7 @@ fn public_budgeted_host_distinguishes_committable_prefixes_from_atomic_continuat
         let recorded_before = session.native_input_recorded_count();
         let inputs = (0..257).map(|_| {
             NativePointerInput::new(
-                NativePointerId::new(1),
+                PointerId::new(1),
                 NativePointerEvent::Moved,
                 NativeDesktopPointerLocation::new(
                     NativeDesktopPosition::Unknown,

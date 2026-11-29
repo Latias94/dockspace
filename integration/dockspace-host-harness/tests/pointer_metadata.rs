@@ -8,9 +8,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession, HostPointerInput,
-    HostPointerRoute, PointerDeviceKind, PointerEventMetadata, SurfacePointerCapture,
-    SurfacePointerEvent, SurfacePointerId, SurfacePointerReceiverFacts, SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession, HostPointerCapture,
+    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+    PointerDeviceKind, PointerEventMetadata, PointerId, SurfaceUnavailableReason,
 };
 
 fn session() -> DockspaceSession {
@@ -29,17 +29,17 @@ fn session() -> DockspaceSession {
 
 fn sample(
     pointer: u64,
-    event: SurfacePointerEvent,
+    event: HostPointerEvent,
     device: PointerDeviceKind,
     millis: u64,
 ) -> HostPointerInput<'static> {
     HostPointerInput::new(
-        SurfacePointerId::new(pointer),
+        PointerId::new(pointer),
         event,
         HostPointerRoute::Unknown,
         HostPointerRoute::Unknown,
-        SurfacePointerCapture::Unknown,
-        SurfacePointerReceiverFacts::unknown(),
+        HostPointerCapture::Unknown,
+        HostPointerReceiverFacts::unknown(),
     )
     .with_metadata(PointerEventMetadata::new(
         device,
@@ -58,7 +58,7 @@ fn commit(mut frame: DockspaceHostFrame<'_>) {
 fn event_metadata_rejected_suffix_and_dropped_frame_leave_time_and_sequence_retryable() {
     let mut session = session();
     let before = session.version();
-    let initial = sample(1, SurfacePointerEvent::Moved, PointerDeviceKind::Mouse, 10);
+    let initial = sample(1, HostPointerEvent::Moved, PointerDeviceKind::Mouse, 10);
     {
         let mut frame = session.begin_host_frame().unwrap();
         frame.submit_host_pointer(initial).unwrap();
@@ -69,8 +69,8 @@ fn event_metadata_rejected_suffix_and_dropped_frame_leave_time_and_sequence_retr
     let mut invalid = session.begin_host_frame().unwrap();
     let error = invalid
         .submit_host_pointer_batch([
-            sample(1, SurfacePointerEvent::Moved, PointerDeviceKind::Mouse, 30),
-            sample(2, SurfacePointerEvent::Moved, PointerDeviceKind::Touch, 20),
+            sample(1, HostPointerEvent::Moved, PointerDeviceKind::Mouse, 30),
+            sample(2, HostPointerEvent::Moved, PointerDeviceKind::Touch, 20),
         ])
         .unwrap_err();
     assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
@@ -79,8 +79,8 @@ fn event_metadata_rejected_suffix_and_dropped_frame_leave_time_and_sequence_retr
     let mut retry = session.begin_host_frame().unwrap();
     retry
         .submit_host_pointer_batch([
-            sample(1, SurfacePointerEvent::Moved, PointerDeviceKind::Mouse, 20),
-            sample(2, SurfacePointerEvent::Moved, PointerDeviceKind::Touch, 20),
+            sample(1, HostPointerEvent::Moved, PointerDeviceKind::Mouse, 20),
+            sample(2, HostPointerEvent::Moved, PointerDeviceKind::Touch, 20),
         ])
         .unwrap();
     commit(retry);
@@ -89,7 +89,7 @@ fn event_metadata_rejected_suffix_and_dropped_frame_leave_time_and_sequence_retr
         old_time
             .submit_host_pointer(sample(
                 3,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 PointerDeviceKind::Pen,
                 19
             ))
@@ -104,7 +104,7 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
     frame
         .submit_host_pointer(sample(
             7,
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             PointerDeviceKind::Touch,
             40,
         ))
@@ -115,7 +115,7 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
         changed
             .submit_host_pointer(sample(
                 7,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 PointerDeviceKind::Mouse,
                 41
             ))
@@ -126,7 +126,7 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
     terminal
         .submit_host_pointer(sample(
             7,
-            SurfacePointerEvent::StreamEnded,
+            HostPointerEvent::StreamEnded,
             PointerDeviceKind::Touch,
             40,
         ))
@@ -136,7 +136,7 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
     reused
         .submit_host_pointer(sample(
             7,
-            SurfacePointerEvent::Moved,
+            HostPointerEvent::Moved,
             PointerDeviceKind::Mouse,
             41,
         ))
@@ -147,7 +147,7 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
         old_time
             .submit_host_pointer(sample(
                 8,
-                SurfacePointerEvent::Moved,
+                HostPointerEvent::Moved,
                 PointerDeviceKind::Pen,
                 39
             ))

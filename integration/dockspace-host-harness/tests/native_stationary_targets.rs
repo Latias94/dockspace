@@ -18,18 +18,18 @@ use dockspace::runtime::{
     DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome, HostWindowToken,
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
     NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativePointerButton as Button, NativePointerEvent as Event, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    NativePointerEvent as Event, NativePointerHover, NativePointerInput, NativePointerOwner,
+    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+    NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind,
+    PointerEventMetadata, PointerId, SurfacePaintProgramOperation as Operation,
+    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+    SurfaceUnavailableReason, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
-const POINTER: NativePointerId = NativePointerId::new(1);
+const POINTER: PointerId = PointerId::new(1);
 
 fn point(x: f64, y: f64) -> LogicalPoint {
     LogicalPoint::new(x, y).unwrap()

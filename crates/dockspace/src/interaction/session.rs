@@ -153,7 +153,6 @@ pub(crate) enum GestureLane {
         coordinate_generation: CoordinateGeneration,
     },
     HostLocal,
-    SurfaceLocal,
 }
 
 /// Exact journal stream and coordinate lane owning one transient gesture.

@@ -19,6 +19,7 @@ mod window_resources;
 
 use thiserror::Error;
 
+use super::PointerId;
 use super::native_effect::{
     NativeCloseEffectAcknowledgement, NativeCreateEffectAcknowledgement, NativeEffectResult,
     NativeEffectSubmissionError, NativeInputEffectAcknowledgement,
@@ -60,13 +61,10 @@ pub use local_pointer::{
 };
 pub use pointer::{
     NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalToDesktopHandoff,
-    NativePointerButton, NativePointerCancelReason, NativePointerEvent, NativePointerHover,
-    NativePointerId, NativePointerInput, NativePointerLocation, NativePointerOwner,
-    NativePointerRoster, NativePointerState, NativeProjectedScrollDelta, NativeReceiverAnswer,
-    NativeReceiverPurpose, NativeReceiverQuery, NativeScrollCancelReason, NativeScrollDelta,
-    NativeScrollDeviceId, NativeScrollEvent, NativeScrollModifiers, NativeScrollMomentum,
-    NativeScrollPhase, NativeScrollReceiverChallenge, NativeScrollSequenceId,
-    NativeSurfaceReceiverQuery,
+    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerLocation,
+    NativePointerOwner, NativePointerRoster, NativePointerState, NativeProjectedScrollDelta,
+    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+    NativeScrollReceiverChallenge, NativeSurfaceReceiverQuery,
 };
 pub use storage::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit};
 pub use tear_off::{
