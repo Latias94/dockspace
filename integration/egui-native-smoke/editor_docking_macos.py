@@ -457,7 +457,10 @@ def run_case(binary: Path, case: str, artifacts: Path, mouse: Mouse) -> None:
                 source = Point(frame[0] + float(sx) / scale, frame[1] + float(sy) / scale)
                 target = Point(frame[0] + float(tx) / scale, frame[1] + float(ty) / scale)
                 if line.startswith("editor-content-cancelled:"):
-                    mouse.move(Point(target.x + 25, target.y + 12))
+                    # Both tail moves must reach the root, including from a scrollbar at its edge.
+                    dx = 25 if target.x + 25 < frame[2] else -25
+                    dy = 12 if target.y + 12 < frame[3] else -12
+                    mouse.move(Point(target.x + dx, target.y + dy))
                     time.sleep(0.15)
                     mouse.move(target)
                     time.sleep(0.15)
