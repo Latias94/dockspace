@@ -2,7 +2,9 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use super::guides::{GuideEdgeGeometry, compile_content_targets};
+use super::guides::{
+    ContentDropTarget, DropTargetRoot, GuideEdgeGeometry, compile_content_targets,
+};
 use super::{
     SceneCompilationError, checked_sum, clip_rect, intersect_rect, rect_contains, rect_has_area,
     tab_availability,
@@ -218,15 +220,19 @@ pub(super) fn compile_tabs_leaf(
         compile_content_targets(
             policy,
             config,
-            surface,
-            root,
-            tabs,
+            DropTargetRoot {
+                surface,
+                root,
+                layer,
+                fraction,
+            },
+            ContentDropTarget {
+                node: tabs,
+                bounds,
+                content,
+                root_central,
+            },
             depth,
-            bounds,
-            content,
-            layer,
-            fraction,
-            root_central,
             outer_guides,
             ready,
         )?;

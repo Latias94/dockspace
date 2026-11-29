@@ -444,10 +444,12 @@ fn complete_guide_affordance_preflights_only_the_unique_winner() {
     let workspace_index = WorkspaceIndex::build(&fixture.workspace, workspace_version)
         .expect("fixture index must build");
     let assessment = DropEligibilityContext::new(
-        &fixture.workspace,
-        workspace_version,
-        &workspace_index,
-        &policy,
+        DropWorkspace {
+            workspace: &fixture.workspace,
+            version: workspace_version,
+            index: &workspace_index,
+            policy: &policy,
+        },
         scene
             .ready_surface(TARGET_SURFACE)
             .expect("target scene must be ready")
@@ -500,10 +502,12 @@ fn rejected_geometric_winner_never_falls_through_or_preflights() {
     let workspace_index = WorkspaceIndex::build(&fixture.workspace, workspace_version)
         .expect("fixture index must build");
     let assessment = DropEligibilityContext::new(
-        &fixture.workspace,
-        workspace_version,
-        &workspace_index,
-        &policy,
+        DropWorkspace {
+            workspace: &fixture.workspace,
+            version: workspace_version,
+            index: &workspace_index,
+            policy: &policy,
+        },
         scene
             .ready_surface(TARGET_SURFACE)
             .expect("target scene must be ready")
@@ -731,14 +735,18 @@ fn run_resolution_workload(spec: ResolutionWorkloadSpec) -> ResolutionWorkBaseli
         ready.stamp(),
         ready.plan(),
         None,
-        &workload.workspace,
-        workload.workspace_version,
-        &workload.workspace_index,
-        &DockPolicySnapshot::default(),
-        session(),
-        workload.payload,
-        Some(workload.offer),
-        LogicalPoint::new(10.0, 10.0).expect("workload point must be finite"),
+        DropWorkspace {
+            workspace: &workload.workspace,
+            version: workload.workspace_version,
+            index: &workload.workspace_index,
+            policy: &DockPolicySnapshot::default(),
+        },
+        DropRequest {
+            session: session(),
+            source: workload.payload,
+            surface_background_offer: Some(workload.offer),
+            point: LogicalPoint::new(10.0, 10.0).expect("workload point must be finite"),
+        },
     )
     .expect("scale workload must not expose an invariant");
     let DropResolution::Resolved(resolved) = query.resolution() else {
@@ -923,11 +931,13 @@ fn resolve(
         scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        payload,
-        offer,
         TARGET_SURFACE,
-        LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        DropRequest {
+            session: session(),
+            source: payload,
+            surface_background_offer: offer,
+            point: LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        },
     )
     .expect("resolution cannot expose an invariant")
 }
@@ -942,11 +952,13 @@ fn assert_same_surface_promotion(
         scene,
         workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        payload,
-        offer,
         TARGET_SURFACE,
-        LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        DropRequest {
+            session: session(),
+            source: payload,
+            surface_background_offer: offer,
+            point: LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        },
     )
     .expect("promotion resolution cannot expose an invariant");
     let DropResolution::Resolved(resolved) = resolution else {
@@ -1034,11 +1046,13 @@ fn background_preflight_preserves_typed_policy_rejection() {
         &scene,
         &fixture.workspace,
         &policy,
-        session(),
-        partial_payload(&fixture),
-        Some(SurfaceBackgroundRootOffer::new(OFFERED_ROOT)),
         TARGET_SURFACE,
-        LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: Some(SurfaceBackgroundRootOffer::new(OFFERED_ROOT)),
+            point: LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+        },
     )
     .expect("a policy rejection is a normal resolution outcome");
 
@@ -1144,11 +1158,13 @@ fn cross_surface_contained_item_tab_and_title_payloads_rehome_to_unique_backgrou
             &scene,
             &fixture.workspace,
             &DockPolicySnapshot::default(),
-            session(),
-            payload,
-            None,
             CROSS_TARGET_SURFACE,
-            LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+            DropRequest {
+                session: session(),
+                source: payload,
+                surface_background_offer: None,
+                point: LogicalPoint::new(10.0, 10.0).expect("point must be finite"),
+            },
         )
         .expect("cross-surface resolution cannot expose an invariant");
         assert!(query.affordance().is_none());
@@ -1243,11 +1259,13 @@ fn cross_surface_contained_background_rejection_never_falls_through() {
             &scene,
             &fixture.workspace,
             &DockPolicySnapshot::default(),
-            session(),
-            payload,
-            None,
             CROSS_TARGET_SURFACE,
-            point,
+            DropRequest {
+                session: session(),
+                source: payload,
+                surface_background_offer: None,
+                point,
+            },
         )
         .expect("expected target rejection cannot expose an invariant");
         assert!(
@@ -1362,11 +1380,13 @@ fn contained_occlusion_prevents_background_pass_through() {
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial_payload(&fixture),
-        Some(SurfaceBackgroundRootOffer::new(OFFERED_ROOT)),
         TARGET_SURFACE,
-        LogicalPoint::new(550.0, 400.0).expect("point must be finite"),
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: Some(SurfaceBackgroundRootOffer::new(OFFERED_ROOT)),
+            point: LogicalPoint::new(550.0, 400.0).expect("point must be finite"),
+        },
     )
     .expect("resolution cannot expose an invariant");
 
@@ -1406,11 +1426,13 @@ fn unclipped_occlusion_hits_only_within_ready_surface_intersection() {
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial_payload(&fixture),
-        offer,
         TARGET_SURFACE,
-        intersection,
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: offer,
+            point: intersection,
+        },
     )
     .expect("intersection resolution cannot expose an invariant");
     assert!(matches!(blocked, DropResolution::KnownNone(_)));
@@ -1419,11 +1441,13 @@ fn unclipped_occlusion_hits_only_within_ready_surface_intersection() {
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial_payload(&fixture),
-        offer,
         TARGET_SURFACE,
-        clear_inside,
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: offer,
+            point: clear_inside,
+        },
     )
     .expect("clear resolution cannot expose an invariant");
     assert!(matches!(clear, DropResolution::Resolved(_)));
@@ -1432,11 +1456,13 @@ fn unclipped_occlusion_hits_only_within_ready_surface_intersection() {
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial_payload(&fixture),
-        offer,
         TARGET_SURFACE,
-        raw_only,
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: offer,
+            point: raw_only,
+        },
     )
     .expect("outside resolution cannot expose an invariant");
     assert!(matches!(outside, DropResolution::KnownNone(_)));
@@ -1445,11 +1471,13 @@ fn unclipped_occlusion_hits_only_within_ready_surface_intersection() {
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial_payload(&fixture),
-        offer,
         TARGET_SURFACE,
-        raw_only,
+        DropRequest {
+            session: session(),
+            source: partial_payload(&fixture),
+            surface_background_offer: offer,
+            point: raw_only,
+        },
     )
     .expect("outside query cannot expose an invariant");
     assert!(matches!(queried.resolution(), DropResolution::KnownNone(_)));
@@ -1553,11 +1581,13 @@ fn disappearing_source_leaf_is_absent_from_guides_direct_and_magnetic_resolution
                 &scene,
                 &workspace,
                 &DockPolicySnapshot::default(),
-                session(),
-                payload.clone(),
-                None,
                 surface,
-                *point,
+                DropRequest {
+                    session: session(),
+                    source: payload.clone(),
+                    surface_background_offer: None,
+                    point: *point,
+                },
             )
             .expect("source exclusion leaves a valid drop query");
             assert!(
@@ -1575,11 +1605,13 @@ fn disappearing_source_leaf_is_absent_from_guides_direct_and_magnetic_resolution
                 &scene,
                 &workspace,
                 &DockPolicySnapshot::default(),
-                session(),
-                payload.clone(),
-                None,
                 surface,
-                *point,
+                DropRequest {
+                    session: session(),
+                    source: payload.clone(),
+                    surface_background_offer: None,
+                    point: *point,
+                },
             )
             .expect("unguided source exclusion remains valid");
             assert!(matches!(unguided, DropResolution::KnownNone(_)));
@@ -1639,11 +1671,13 @@ fn same_root_edge_preview_matches_the_post_detach_payload_layout() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("same-root edge resolution must remain valid");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {
@@ -1712,11 +1746,13 @@ fn same_root_center_preview_matches_the_post_detach_content_layout() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("same-root center resolution must remain valid");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {
@@ -1791,11 +1827,13 @@ fn non_guide_center_basin_resolves_center_target() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("magnetic-basin resolution must remain valid");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {
@@ -1873,11 +1911,13 @@ fn magnetic_center_resolution_does_not_require_guide_records() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("guide-independent magnetic resolution must remain valid");
     let DropResolution::Resolved(resolved) = query.resolution() else {
@@ -1955,11 +1995,13 @@ fn same_root_tab_gap_preview_tracks_the_inserted_tab_in_the_future_strip() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("same-root tab-gap resolution must remain valid");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {
@@ -2060,11 +2102,13 @@ fn future_tab_gap_preview_reselects_the_menu_host_after_the_old_host_is_pruned()
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("candidate menu-host resolution must remain valid");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {
@@ -2172,11 +2216,13 @@ fn cross_surface_unselected_item_preview_uses_retained_source_measurements() {
         &scene,
         &workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        source,
-        None,
         target_surface,
-        point,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("cross-surface edge resolution must use retained source measurements");
     let DropResolution::Resolved(resolved) = resolved.resolution() else {

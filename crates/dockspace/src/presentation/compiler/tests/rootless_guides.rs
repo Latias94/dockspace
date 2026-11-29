@@ -2,7 +2,8 @@ use super::*;
 use crate::graph::command::{MovePayload, WorkspaceCommand};
 use crate::interaction::targeting::guide::{DropGuideScope, DropGuideSlot};
 use crate::interaction::targeting::resolver::{
-    DropResolution, DropTargeting, resolve_presented_drop_with_targeting,
+    DropRequest, DropResolution, DropTargeting, DropWorkspace,
+    resolve_presented_drop_with_targeting,
 };
 use crate::interaction::targeting::targets::{DropTargetKind, DropTargetRecord};
 use crate::presentation::scene::ContainedLayoutOwner;
@@ -126,14 +127,18 @@ fn rootless_surface_guide_ignores_moving_source_but_respects_other_floating_occl
                 ),
                 &plan,
                 baseline.layout_facts(),
-                &workspace,
-                version(),
-                manifest.workspace_index(),
-                &policy,
-                session,
-                MovePayload::Tabs(source.clone()),
-                None,
-                point,
+                DropWorkspace {
+                    workspace: &workspace,
+                    version: version(),
+                    index: manifest.workspace_index(),
+                    policy: &policy,
+                },
+                DropRequest {
+                    session,
+                    source: MovePayload::Tabs(source.clone()),
+                    surface_background_offer: None,
+                    point,
+                },
                 DropTargeting::Explicit,
             )
             .unwrap();

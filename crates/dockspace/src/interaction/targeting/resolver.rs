@@ -49,6 +49,23 @@ pub(crate) enum DropTargeting {
     Magnetic,
 }
 
+/// Current topology and policy used to preflight a target from a presented scene.
+#[derive(Clone, Copy)]
+pub(crate) struct DropWorkspace<'a> {
+    pub(crate) workspace: &'a Workspace,
+    pub(crate) version: WorkspaceVersion,
+    pub(crate) index: &'a WorkspaceIndex,
+    pub(crate) policy: &'a DockPolicySnapshot,
+}
+
+/// A frozen drag payload and its requested point in the target surface.
+pub(crate) struct DropRequest {
+    pub(crate) session: DragSessionId,
+    pub(crate) source: MovePayload,
+    pub(crate) surface_background_offer: Option<SurfaceBackgroundRootOffer>,
+    pub(crate) point: LogicalPoint,
+}
+
 /// Queries both the exact drop outcome and the complete visible guide affordance.
 ///
 /// A scene with explicit guide clusters uses exact, half-open guide-button and
@@ -72,20 +89,13 @@ pub(crate) enum DropTargeting {
 ///
 /// Returns [`DropResolutionError`] if read-only eligibility or the unique
 /// winner's transaction preflight exposes an unexpected failure.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the resolver binds every authoritative drag fact without an ambient context"
-)]
 #[cfg(test)]
-pub fn resolve_drop(
+pub(crate) fn resolve_drop(
     scene: &SurfaceSceneSet,
     workspace: &Workspace,
     policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
     surface: SurfaceId,
-    point: LogicalPoint,
+    request: DropRequest,
 ) -> Result<DropQuery, DropResolutionError> {
     let Some(surface_scene) = scene.surface(surface) else {
         return Ok(DropQuery::new(
@@ -125,19 +135,56 @@ pub fn resolve_drop(
                 source,
             })
         })?;
-    let source_layout_facts = source_presentation_layout_facts(scene, workspace, &source);
+    let source_layout_facts = source_presentation_layout_facts(scene, workspace, &request.source);
     resolve_presented_drop(
         presented.stamp(),
         presented.plan(),
         source_layout_facts,
+        DropWorkspace {
+            workspace,
+            version: workspace_version,
+            index: &workspace_index,
+            policy,
+        },
+        request,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_presented_drop(
+    stamp: SurfaceSceneStamp,
+    ready: &PresentationPlan,
+    source_layout_facts: Option<&PresentationLayoutFacts>,
+    workspace: DropWorkspace<'_>,
+    request: DropRequest,
+) -> Result<DropQuery, DropResolutionError> {
+    resolve_presented_drop_with_targeting(
+        stamp,
+        ready,
+        source_layout_facts,
         workspace,
-        workspace_version,
-        &workspace_index,
-        policy,
-        session,
-        source,
-        surface_background_offer,
-        point,
+        request,
+        DropTargeting::Magnetic,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_presented_drop_with_targeting(
+    stamp: SurfaceSceneStamp,
+    ready: &PresentationPlan,
+    source_layout_facts: Option<&PresentationLayoutFacts>,
+    workspace: DropWorkspace<'_>,
+    request: DropRequest,
+    targeting: DropTargeting,
+) -> Result<DropQuery, DropResolutionError> {
+    resolve_presented_drop_with_group_mode(
+        stamp,
+        ready,
+        source_layout_facts,
+        workspace,
+        request,
+        targeting,
+        crate::model::TabGroupDockMode::MergeTabs,
     )
 }
 
@@ -146,92 +193,21 @@ pub fn resolve_drop(
 /// This is the canonical resolver entry used by the pointer journal. The
 /// caller owns presentation provenance; this function owns deterministic
 /// geometry selection, source suppression, policy, and transaction preflight.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the resolver binds every authoritative drag fact without an ambient context"
-)]
-#[cfg(test)]
-pub(crate) fn resolve_presented_drop(
-    stamp: SurfaceSceneStamp,
-    ready: &PresentationPlan,
-    source_layout_facts: Option<&PresentationLayoutFacts>,
-    workspace: &Workspace,
-    workspace_version: WorkspaceVersion,
-    workspace_index: &WorkspaceIndex,
-    policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
-    point: LogicalPoint,
-) -> Result<DropQuery, DropResolutionError> {
-    resolve_presented_drop_with_targeting(
-        stamp,
-        ready,
-        source_layout_facts,
-        workspace,
-        workspace_version,
-        workspace_index,
-        policy,
-        session,
-        source,
-        surface_background_offer,
-        point,
-        DropTargeting::Magnetic,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the resolver binds every authoritative drag fact without an ambient context"
-)]
-#[cfg(test)]
-pub(crate) fn resolve_presented_drop_with_targeting(
-    stamp: SurfaceSceneStamp,
-    ready: &PresentationPlan,
-    source_layout_facts: Option<&PresentationLayoutFacts>,
-    workspace: &Workspace,
-    workspace_version: WorkspaceVersion,
-    workspace_index: &WorkspaceIndex,
-    policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
-    point: LogicalPoint,
-    targeting: DropTargeting,
-) -> Result<DropQuery, DropResolutionError> {
-    resolve_presented_drop_with_group_mode(
-        stamp,
-        ready,
-        source_layout_facts,
-        workspace,
-        workspace_version,
-        workspace_index,
-        policy,
-        session,
-        source,
-        surface_background_offer,
-        point,
-        targeting,
-        crate::model::TabGroupDockMode::MergeTabs,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_presented_drop_with_group_mode(
     stamp: SurfaceSceneStamp,
     ready: &PresentationPlan,
     source_layout_facts: Option<&PresentationLayoutFacts>,
-    workspace: &Workspace,
-    workspace_version: WorkspaceVersion,
-    workspace_index: &WorkspaceIndex,
-    policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
-    point: LogicalPoint,
+    workspace: DropWorkspace<'_>,
+    request: DropRequest,
     targeting: DropTargeting,
     group_mode: crate::model::TabGroupDockMode,
 ) -> Result<DropQuery, DropResolutionError> {
+    let DropRequest {
+        session,
+        source,
+        surface_background_offer,
+        point,
+    } = request;
     let surface = stamp.surface();
 
     if !HitRegion::new(ready.bounds()).contains(point) {
@@ -252,9 +228,6 @@ pub(crate) fn resolve_presented_drop_with_group_mode(
     let center_source = preserved_center_source(&source, group_mode);
     let assessment = DropEligibilityContext::new(
         workspace,
-        workspace_version,
-        workspace_index,
-        policy,
         ready,
         source_layout_facts,
         &source,
@@ -300,9 +273,6 @@ pub(crate) fn resolve_presented_drop_with_group_mode(
                 scene: stamp,
                 ready,
                 workspace,
-                workspace_version,
-                workspace_index,
-                policy,
                 source_layout_facts,
                 session,
                 surface,
@@ -448,24 +418,20 @@ fn source_excludes_magnetic_target(source: &MovePayload, target: DropTargetId) -
 /// Returns [`DropResolutionError`] if U3 candidate preparation exposes an
 /// invariant, canonicalization, validation, or reconciliation failure. Expected
 /// checked-command rejections are represented by [`DropResolution::Rejected`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the resolver binds every authoritative drag fact without an ambient context"
-)]
 #[cfg(test)]
 fn resolve_presented_unguided_drop(
     stamp: SurfaceSceneStamp,
     surface_scene: &PresentationPlan,
     source_layout_facts: Option<&PresentationLayoutFacts>,
-    workspace: &Workspace,
-    workspace_version: WorkspaceVersion,
-    workspace_index: &WorkspaceIndex,
-    policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
-    point: LogicalPoint,
+    workspace: DropWorkspace<'_>,
+    request: DropRequest,
 ) -> Result<DropResolution, DropResolutionError> {
+    let DropRequest {
+        session,
+        source,
+        surface_background_offer,
+        point,
+    } = request;
     let surface = stamp.surface();
 
     if !HitRegion::new(surface_scene.bounds()).contains(point) {
@@ -476,9 +442,6 @@ fn resolve_presented_unguided_drop(
 
     let assessment = DropEligibilityContext::new(
         workspace,
-        workspace_version,
-        workspace_index,
-        policy,
         surface_scene,
         source_layout_facts,
         &source,
@@ -540,19 +503,12 @@ fn resolve_presented_unguided_drop(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "contract tests exercise unguided resolution independently"
-)]
 fn resolve_unguided_drop(
     scene: &SurfaceSceneSet,
     workspace: &Workspace,
     policy: &DockPolicySnapshot,
-    session: DragSessionId,
-    source: MovePayload,
-    surface_background_offer: Option<SurfaceBackgroundRootOffer>,
     surface: SurfaceId,
-    point: LogicalPoint,
+    request: DropRequest,
 ) -> Result<DropResolution, DropResolutionError> {
     let Some(surface_scene) = scene.surface(surface) else {
         return Ok(DropResolution::Unavailable(UnavailableDrop::new(
@@ -584,19 +540,18 @@ fn resolve_unguided_drop(
                 source,
             })
         })?;
-    let source_layout_facts = source_presentation_layout_facts(scene, workspace, &source);
+    let source_layout_facts = source_presentation_layout_facts(scene, workspace, &request.source);
     resolve_presented_unguided_drop(
         ready.stamp(),
         ready.plan(),
         source_layout_facts,
-        workspace,
-        workspace_version,
-        &workspace_index,
-        policy,
-        session,
-        source,
-        surface_background_offer,
-        point,
+        DropWorkspace {
+            workspace,
+            version: workspace_version,
+            index: &workspace_index,
+            policy,
+        },
+        request,
     )
 }
 
@@ -824,9 +779,6 @@ fn resolve_exact_unguided_target(
     let center_source = preserved_center_source(&source, location.group_mode);
     let assessment = DropEligibilityContext::new(
         location.workspace,
-        location.workspace_version,
-        location.workspace_index,
-        location.policy,
         location.ready,
         location.source_layout_facts,
         &source,
@@ -887,16 +839,19 @@ struct DropEligibilityContext<'a> {
 
 impl<'a> DropEligibilityContext<'a> {
     fn new(
-        workspace: &'a Workspace,
-        workspace_version: WorkspaceVersion,
-        workspace_index: &'a WorkspaceIndex,
-        policy: &'a DockPolicySnapshot,
+        workspace: DropWorkspace<'a>,
         target_plan: &'a PresentationPlan,
         source_layout_facts: Option<&'a PresentationLayoutFacts>,
         source: &'a MovePayload,
         surface_background_offer: Option<SurfaceBackgroundRootOffer>,
         center_source: Option<&'a MovePayload>,
     ) -> Self {
+        let DropWorkspace {
+            workspace,
+            version: workspace_version,
+            index: workspace_index,
+            policy,
+        } = workspace;
         let topology = crate::graph::operation::DropCommandEligibility::new_indexed(
             workspace,
             workspace_version,
@@ -1647,10 +1602,7 @@ struct DropLocation<'a> {
     scene: SurfaceSceneStamp,
     ready: &'a PresentationPlan,
     source_layout_facts: Option<&'a PresentationLayoutFacts>,
-    workspace: &'a Workspace,
-    workspace_version: WorkspaceVersion,
-    workspace_index: &'a WorkspaceIndex,
-    policy: &'a DockPolicySnapshot,
+    workspace: DropWorkspace<'a>,
     session: DragSessionId,
     surface: SurfaceId,
     point: LogicalPoint,

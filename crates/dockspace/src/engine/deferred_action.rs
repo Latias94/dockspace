@@ -1,5 +1,6 @@
 //! Local semantic actions retaining the exact scene that exposed their targets.
 
+use super::semantic_candidate::LocalWorkspaceReduction;
 use super::*;
 
 impl DockEngine {
@@ -54,13 +55,15 @@ impl DockEngine {
 
         let outcome = match action {
             LocalSurfaceAction::SelectTab { selection, .. } => self.select_tab_from_candidate(
-                input,
                 focus_causal,
                 witness,
                 *selection,
-                policy,
-                events,
-                interaction_events,
+                LocalWorkspaceReduction {
+                    input,
+                    policy,
+                    events,
+                    interaction_events,
+                },
             ),
             LocalSurfaceAction::Close { target, .. } => {
                 self.close_from_candidate(input, witness, *target, policy)
@@ -85,24 +88,21 @@ impl DockEngine {
                     events,
                     interaction_events,
                 ),
-            LocalSurfaceAction::TabChrome { action, .. } => self.apply_tab_chrome_from_candidate(
-                cause,
-                focus_causal,
-                witness,
-                action,
-                policy,
-                events,
-            ),
+            LocalSurfaceAction::TabChrome { action, .. } => {
+                self.apply_tab_chrome_from_candidate(focus_causal, witness, action, policy, events)
+            }
             LocalSurfaceAction::AdjustSplitter {
                 splitter,
                 adjustment,
                 ..
             } => {
                 let outcome = self.adjust_splitter_from_candidate(
-                    input,
+                    pointer_splitter::SplitterAdjustment {
+                        input,
+                        splitter: *splitter,
+                        adjustment: adjustment.clone(),
+                    },
                     witness,
-                    *splitter,
-                    adjustment.clone(),
                     policy,
                     events,
                     interaction_events,
@@ -119,11 +119,13 @@ impl DockEngine {
                 ..
             } => {
                 let outcome = self.adjust_splitter_junction_from_candidate(
-                    input,
+                    pointer_splitter::SplitterJunctionAdjustment {
+                        input,
+                        junction: *junction,
+                        axis: *axis,
+                        adjustment: adjustment.clone(),
+                    },
                     witness,
-                    *junction,
-                    *axis,
-                    adjustment.clone(),
                     policy,
                     events,
                     interaction_events,

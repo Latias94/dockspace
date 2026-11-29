@@ -365,7 +365,7 @@ impl CoreHostFrame {
             self.input_terminated_for_overload = true;
         }
         if overload_cancellation || native_input_reset {
-            self.staged_pointer_journal = self.candidate.pointer_journal.clone();
+            self.staged_pointer_journal = self.candidate.pointer_ingress.journal.clone();
         }
         Ok(())
     }

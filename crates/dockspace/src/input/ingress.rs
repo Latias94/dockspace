@@ -1039,6 +1039,68 @@ pub enum BackendIngressError {
     },
 }
 
+impl BackendIngressError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::ReplacementIdentityExhausted
+            | Self::ReplacementTicketGenerationExhausted
+            | Self::OrdinalExhausted
+            | Self::RecordIdentityExhausted
+            | Self::UnsupportedNativePayloadCapacity => DockspaceErrorKind::Internal,
+            Self::ProviderUnavailable | Self::PointerProviderNotNativeJoined { .. } => {
+                DockspaceErrorKind::Unsupported
+            }
+            Self::DrainReceiptConsumed
+            | Self::PrefixRetirementReceiptConsumed
+            | Self::ProviderReplacementTicketConsumed
+            | Self::ProviderReplacementPending
+            | Self::ProviderReplacementNotPending
+            | Self::ProviderAlreadyActive { .. }
+            | Self::RecordPublicationInProgress { .. }
+            | Self::RecordAlreadyCommitted { .. }
+            | Self::AtomicAppendNotLive { .. }
+            | Self::RollbackCrossesPublishedRecord { .. }
+            | Self::NativeTransportCapacityExceeded { .. }
+            | Self::CapacityAllocationFailed => DockspaceErrorKind::OperationConflict,
+            Self::UnknownReplacementTicket
+            | Self::AtomicGroupIncomplete { .. }
+            | Self::AtomicGroupExceedsPrefixLimit { .. }
+            | Self::BindingQuiescenceAuthorityMismatch { .. }
+            | Self::DuplicateBindingQuiescence { .. }
+            | Self::ProviderLeaseMismatch { .. }
+            | Self::SavepointLeaseMismatch { .. }
+            | Self::SavepointPrefixReclaimed { .. }
+            | Self::SavepointAhead { .. }
+            | Self::SavepointPrefixRewritten { .. }
+            | Self::PresentationHostLeaseMismatch { .. }
+            | Self::ForeignAuthorityDomain { .. }
+            | Self::AuthorityDomainMismatch { .. }
+            | Self::PresentationAuthorityDomainMismatch { .. }
+            | Self::RecordRevoked { .. }
+            | Self::PointerSegmentMustBeEdgewise { .. }
+            | Self::PointerSegmentPreviousMismatch { .. }
+            | Self::SemanticInputIsBackendFact
+            | Self::SemanticInputIsConfiguration
+            | Self::SemanticInputIsHostControl
+            | Self::CommittedWatermarkAhead { .. }
+            | Self::CommittedWatermarkRetired { .. }
+            | Self::CommitWatermarkLeaseMismatch { .. }
+            | Self::CommitWatermarkContentMismatch { .. }
+            | Self::RetirementWatermarkRegressed { .. }
+            | Self::PrefixRetirementLeaseMismatch { .. }
+            | Self::PrefixRetirementWatermarkMismatch { .. }
+            | Self::BatchLeaseMismatch { .. }
+            | Self::BatchPreviousMismatch { .. }
+            | Self::BatchPreviousIdentityMismatch { .. }
+            | Self::RecordLeaseMismatch { .. }
+            | Self::RecordOrdinalGap { .. }
+            | Self::BatchThroughMismatch { .. } => DockspaceErrorKind::HostProtocol,
+        }
+    }
+}
+
 #[cfg(test)]
 mod bounded_prefix_tests;
 

@@ -1,5 +1,6 @@
 //! Ordered host-frame input reduction and rollback-candidate publication.
 
+use super::semantic_candidate::LocalWorkspaceReduction;
 use super::*;
 
 /// Input after assignment by the engine's sole sequence writer.
@@ -360,7 +361,7 @@ impl DockEngine {
                 current: current_platform_provider_frontier.get(),
             });
         }
-        let active_pointer_provider = self.pointer_journal.active_lease();
+        let active_pointer_provider = self.pointer_ingress.journal.active_lease();
         if pointer_provider != active_pointer_provider {
             return Err(EngineError::HostFramePointerProviderStale {
                 submitted: pointer_provider,
@@ -370,7 +371,7 @@ impl DockEngine {
         if let Some(provider) = pointer_provider {
             self.validate_pointer_provider_scope(provider.scope())?;
         }
-        let active_backend_ingress = self.backend_ingress.active();
+        let active_backend_ingress = self.pointer_ingress.backend.active();
         if backend_ingress != active_backend_ingress {
             let ingress = backend_ingress
                 .or(active_backend_ingress)
@@ -446,7 +447,8 @@ impl DockEngine {
                             });
                         }
                         let candidate_through = candidate
-                            .pointer_journal
+                            .pointer_ingress
+                            .journal
                             .retained_committed_through(provider)
                             .map_err(|source| EngineError::PointerJournal { source })?;
                         if commit.through() != candidate_through {
@@ -586,8 +588,8 @@ impl DockEngine {
                 .revision(),
             presentation_host_frontier: self.presentation_authority.presentation.host_frontier(),
             platform_provider_frontier: self.viewport.platform_provider_frontier(),
-            pointer_provider: self.pointer_journal.active_lease(),
-            backend_ingress: self.backend_ingress.active(),
+            pointer_provider: self.pointer_ingress.journal.active_lease(),
+            backend_ingress: self.pointer_ingress.backend.active(),
             runtime_retention_revision,
         }
     }
@@ -622,14 +624,14 @@ impl DockEngine {
                 current: current_platform_provider_frontier.get(),
             });
         }
-        let current_pointer_provider = self.pointer_journal.active_lease();
+        let current_pointer_provider = self.pointer_ingress.journal.active_lease();
         if fence.pointer_provider != current_pointer_provider {
             return Err(EngineError::HostFramePointerProviderStale {
                 submitted: fence.pointer_provider,
                 current: current_pointer_provider,
             });
         }
-        let current_backend_ingress = self.backend_ingress.active();
+        let current_backend_ingress = self.pointer_ingress.backend.active();
         if fence.backend_ingress != current_backend_ingress {
             let ingress = fence
                 .backend_ingress
@@ -1616,21 +1618,22 @@ impl DockEngine {
                 scene,
                 selection,
             } => self.reduce_local_scene_tab_select(
-                input.sequence,
                 focus_causal,
                 *expected,
                 *scene,
                 *selection,
-                tick_start.policy,
-                events,
-                interaction_events,
+                LocalWorkspaceReduction {
+                    input: input.sequence,
+                    policy: tick_start.policy,
+                    events,
+                    interaction_events,
+                },
             ),
             EngineInput::ApplyLocalTabChromeAction {
                 expected,
                 scene,
                 action,
             } => self.reduce_local_tab_chrome_action(
-                cause,
                 focus_causal,
                 *expected,
                 *scene,
@@ -1674,14 +1677,16 @@ impl DockEngine {
                 splitter,
                 adjustment,
             } => self.reduce_local_splitter_adjustment_input(
-                input.sequence,
                 *expected,
                 *scene,
                 *splitter,
                 adjustment.clone(),
-                tick_start.policy,
-                events,
-                interaction_events,
+                LocalWorkspaceReduction {
+                    input: input.sequence,
+                    policy: tick_start.policy,
+                    events,
+                    interaction_events,
+                },
             ),
             EngineInput::AdjustLocalSplitterJunctionResize {
                 expected,
@@ -1690,15 +1695,17 @@ impl DockEngine {
                 axis,
                 adjustment,
             } => self.reduce_local_splitter_junction_adjustment_input(
-                input.sequence,
                 *expected,
                 *scene,
                 *junction,
                 *axis,
                 adjustment.clone(),
-                tick_start.policy,
-                events,
-                interaction_events,
+                LocalWorkspaceReduction {
+                    input: input.sequence,
+                    policy: tick_start.policy,
+                    events,
+                    interaction_events,
+                },
             ),
             EngineInput::AdjustLocalContainedResize {
                 expected,

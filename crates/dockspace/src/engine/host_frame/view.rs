@@ -657,7 +657,7 @@ impl CoreHostFrame {
     }
 
     pub(crate) const fn backend_ingress_through(&self) -> BackendIngressOrdinal {
-        self.candidate.backend_ingress.committed_through()
+        self.candidate.pointer_ingress.backend.committed_through()
     }
 
     /// Reserves only inline ingress cursor and commit-guard transport data.

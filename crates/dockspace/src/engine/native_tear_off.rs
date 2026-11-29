@@ -67,7 +67,7 @@ impl DockEngine {
         matches!(
             self.workspace.presentation_for_root(root),
             Some(crate::graph::workspace::RootPresentationOwner::Main { surface })
-                if self.bound_surface_recoveries.contains_key(&surface)
+                if self.surface_recovery.bound.contains_key(&surface)
         )
     }
 
@@ -531,7 +531,7 @@ impl DockEngine {
             proposal_root,
             proposal_floating,
         );
-        self.last_surface_recovery_obligation = id;
+        self.surface_recovery.last_obligation = id;
         Ok(Ok(request))
     }
 

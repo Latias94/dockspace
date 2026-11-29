@@ -214,6 +214,24 @@ pub enum SurfaceContributionPrepareError {
     Validation(#[source] SceneBuildError),
 }
 
+impl SurfaceContributionPrepareError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::RetainedCandidateUnavailable { .. }
+            | Self::NativeProjectionUnavailable { .. } => DockspaceErrorKind::Internal,
+            Self::Compilation(error) => error.runtime_error_kind(),
+            Self::Validation(_) => DockspaceErrorKind::Internal,
+            Self::SurfaceOutsideRoster { .. } => DockspaceErrorKind::HostProtocol,
+            Self::StaleBase { .. }
+            | Self::TicketMismatch { .. }
+            | Self::PolicyAuthorityChanged { .. }
+            | Self::CoordinateAuthorityChanged { .. } => DockspaceErrorKind::Internal,
+        }
+    }
+}
+
 impl DockEngine {
     /// Begins one surface measurement callback against exact current authority.
     ///

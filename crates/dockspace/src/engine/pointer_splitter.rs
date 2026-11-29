@@ -2,6 +2,25 @@
 
 use super::*;
 
+pub(super) struct SplitterAdjustment {
+    pub(super) input: InputSequence,
+    pub(super) splitter: SplitterSceneId,
+    pub(super) adjustment: ResizeAdjustment,
+}
+
+pub(super) struct SplitterJunctionAdjustment {
+    pub(super) input: InputSequence,
+    pub(super) junction: crate::presentation::scene::SplitterJunctionId,
+    pub(super) axis: crate::model::DockspaceAxis,
+    pub(super) adjustment: ResizeAdjustment,
+}
+
+pub(super) struct SplitterResizeRelease {
+    pub(super) cause: ReductionCause,
+    pub(super) owner: GestureOwner,
+    pub(super) session: crate::interaction::ResizeSessionId,
+}
+
 impl DockEngine {
     pub(super) fn prepare_splitter_resize_axis_group(
         workspace: &Workspace,
@@ -219,14 +238,17 @@ impl DockEngine {
 
     pub(super) fn finish_journal_resize_release(
         &mut self,
-        cause: ReductionCause,
-        owner: GestureOwner,
-        session: crate::interaction::ResizeSessionId,
+        release: SplitterResizeRelease,
         edge: &PointerEdge,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let SplitterResizeRelease {
+            cause,
+            owner,
+            session,
+        } = release;
         let resize = self
             .interaction
             .active_resize(session)
@@ -253,9 +275,7 @@ impl DockEngine {
             }
         };
         self.finish_resize_at_point(
-            cause,
-            owner,
-            session,
+            release,
             resize.target,
             point,
             policy,
@@ -264,18 +284,20 @@ impl DockEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_resize_at_point(
+    fn finish_resize_at_point(
         &mut self,
-        cause: ReductionCause,
-        owner: GestureOwner,
-        session: crate::interaction::ResizeSessionId,
+        release: SplitterResizeRelease,
         target: SplitterResizeTarget,
         point: crate::geometry::LogicalPoint,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let SplitterResizeRelease {
+            cause,
+            owner,
+            session,
+        } = release;
         let resize = self
             .interaction
             .active_resize(session)
@@ -475,13 +497,10 @@ impl DockEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn adjust_splitter_resize(
         &mut self,
-        input: InputSequence,
+        request: SplitterAdjustment,
         scene: SurfaceSceneStamp,
-        splitter: SplitterSceneId,
-        adjustment: ResizeAdjustment,
         authority: SplitterAdjustmentAuthority,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
@@ -516,50 +535,33 @@ impl DockEngine {
             ));
         }
         let painted = painted.frozen_witness();
-        self.adjust_splitter_from_candidate(
-            input,
-            &painted,
-            splitter,
-            adjustment,
-            policy,
-            events,
-            interaction_events,
-        )
+        self.adjust_splitter_from_candidate(request, &painted, policy, events, interaction_events)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn adjust_splitter_from_candidate(
         &mut self,
-        input: InputSequence,
+        request: SplitterAdjustment,
         painted: &crate::presentation::scene::SurfacePlanScene,
-        splitter: SplitterSceneId,
-        adjustment: ResizeAdjustment,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
-        self.adjust_splitter_from_plan(
-            input,
-            painted.plan(),
-            splitter,
-            adjustment,
-            policy,
-            events,
-            interaction_events,
-        )
+        self.adjust_splitter_from_plan(request, painted.plan(), policy, events, interaction_events)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn adjust_splitter_from_plan(
         &mut self,
-        input: InputSequence,
+        request: SplitterAdjustment,
         plan: &PresentationPlan,
-        splitter: SplitterSceneId,
-        adjustment: ResizeAdjustment,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let SplitterAdjustment {
+            input,
+            splitter,
+            adjustment,
+        } = request;
         let surface = plan.surface();
         let record = match plan.splitter_record(splitter).cloned() {
             Some(record) if record.operable() => record,
@@ -620,14 +622,10 @@ impl DockEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn adjust_splitter_junction_resize(
         &mut self,
-        input: InputSequence,
+        request: SplitterJunctionAdjustment,
         scene: SurfaceSceneStamp,
-        junction: crate::presentation::scene::SplitterJunctionId,
-        axis: crate::model::DockspaceAxis,
-        adjustment: ResizeAdjustment,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
@@ -637,11 +635,8 @@ impl DockEngine {
             Err(error) => return Ok(InteractionOutcome::Rejected(error)),
         };
         self.adjust_splitter_junction_from_candidate(
-            input,
+            request,
             &painted,
-            junction,
-            axis,
-            adjustment,
             policy,
             events,
             interaction_events,
@@ -708,18 +703,20 @@ impl DockEngine {
         Ok(sources)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn adjust_splitter_junction_from_candidate(
         &mut self,
-        input: InputSequence,
+        request: SplitterJunctionAdjustment,
         painted: &crate::presentation::scene::SurfacePlanScene,
-        junction: crate::presentation::scene::SplitterJunctionId,
-        axis: crate::model::DockspaceAxis,
-        adjustment: ResizeAdjustment,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let SplitterJunctionAdjustment {
+            input,
+            junction,
+            axis,
+            adjustment,
+        } = request;
         let axis = axis.into();
         let sources = match Self::prepare_splitter_junction_axis_handles(
             &self.workspace,

@@ -387,60 +387,59 @@ fn guide_placement<T>(
     Ok(best.map(|(_, geometry)| geometry))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Surface, layer and split fraction shared by a root's outer and content targets.
+#[derive(Clone, Copy)]
+pub(super) struct DropTargetRoot {
+    pub(super) surface: SurfaceId,
+    pub(super) root: RootId,
+    pub(super) layer: SceneLayerKey,
+    pub(super) fraction: DockFraction,
+}
+
+/// Visible bounds and content geometry of a pane that accepts a drop.
+#[derive(Clone, Copy)]
+pub(super) struct ContentDropTarget {
+    pub(super) node: NodeId,
+    pub(super) bounds: LogicalRect,
+    pub(super) content: LogicalRect,
+    /// A central root node uses only the pane center; its edges belong to the root.
+    pub(super) root_central: bool,
+}
+
 pub(super) fn compile_content_targets(
     policy: &DockPolicySnapshot,
     config: &DockPresentationConfig,
-    surface: SurfaceId,
-    root: RootId,
-    node: NodeId,
+    target_root: DropTargetRoot,
+    target: ContentDropTarget,
     depth: usize,
-    bounds: LogicalRect,
-    content: LogicalRect,
-    layer: SceneLayerKey,
-    fraction: DockFraction,
-    root_central: bool,
     outer_guides: Option<GuideEdgeGeometry>,
     ready: &mut PresentationPlan,
 ) -> Result<(), SceneCompilationError> {
-    if !rect_has_area(bounds) {
+    if !rect_has_area(target.bounds) {
         return Ok(());
     }
     let inner_guide = if let Some(outer_guides) = outer_guides {
-        compile_inner_targets_and_guide(
-            policy,
-            config,
-            outer_guides,
-            surface,
-            root,
-            node,
-            bounds,
-            content,
-            layer,
-            fraction,
-            root_central,
-            ready,
-        )?
+        compile_inner_targets_and_guide(policy, config, outer_guides, target_root, target, ready)?
     } else {
         None
     };
     if let Some(inner_guide) = inner_guide {
         ready.push_drop_guide_cluster(inner_guide.with_depth(depth));
     } else {
-        compile_inner_targets_without_guide(
-            policy,
-            config,
-            surface,
-            root,
-            node,
-            bounds,
-            content,
-            layer,
-            fraction,
-            root_central,
-            ready,
-        )?;
+        compile_inner_targets_without_guide(policy, config, target_root, target, ready)?;
     }
+    let DropTargetRoot {
+        surface,
+        root,
+        layer,
+        ..
+    } = target_root;
+    let ContentDropTarget {
+        node,
+        content,
+        root_central,
+        ..
+    } = target;
     let center = DropTargetId::Center {
         surface,
         root,
@@ -481,21 +480,26 @@ pub(super) fn compile_content_targets(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_inner_targets_and_guide(
+fn compile_inner_targets_and_guide(
     policy: &DockPolicySnapshot,
     config: &DockPresentationConfig,
     outer_guides: GuideEdgeGeometry,
-    surface: SurfaceId,
-    root: RootId,
-    tabs: NodeId,
-    node_bounds: LogicalRect,
-    content: LogicalRect,
-    layer: SceneLayerKey,
-    fraction: DockFraction,
-    root_central: bool,
+    target_root: DropTargetRoot,
+    target: ContentDropTarget,
     ready: &mut PresentationPlan,
 ) -> Result<Option<DropGuideClusterRecord>, SceneCompilationError> {
+    let DropTargetRoot {
+        surface,
+        root,
+        layer,
+        fraction,
+    } = target_root;
+    let ContentDropTarget {
+        node: tabs,
+        bounds: node_bounds,
+        content,
+        root_central,
+    } = target;
     let cluster = DropGuideClusterId::inner(surface, root, tabs);
     let placement_bounds = if rect_has_area(content) {
         content
@@ -667,18 +671,20 @@ fn inner_guide_geometry(
     Ok(InnerGuideGeometry { center, edges })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_outer_targets_and_guide(
     policy: &DockPolicySnapshot,
     geometry: GuideEdgeGeometry,
-    surface: SurfaceId,
-    root: RootId,
+    target_root: DropTargetRoot,
     root_node: NodeId,
     bounds: LogicalRect,
-    layer: SceneLayerKey,
-    fraction: DockFraction,
     ready: &mut PresentationPlan,
 ) -> Result<DropGuideClusterRecord, SceneCompilationError> {
+    let DropTargetRoot {
+        surface,
+        root,
+        layer,
+        fraction,
+    } = target_root;
     let edge_record = |edge, ready: &mut PresentationPlan| {
         let location = DropTargetLocation::OuterEdge {
             surface,
@@ -711,18 +717,20 @@ pub(super) fn compile_outer_targets_and_guide(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_outer_targets_without_guide(
     policy: &DockPolicySnapshot,
     config: &DockPresentationConfig,
-    surface: SurfaceId,
-    root: RootId,
+    target_root: DropTargetRoot,
     root_node: NodeId,
     bounds: LogicalRect,
-    layer: SceneLayerKey,
-    fraction: DockFraction,
     ready: &mut PresentationPlan,
 ) -> Result<(), SceneCompilationError> {
+    let DropTargetRoot {
+        surface,
+        root,
+        layer,
+        fraction,
+    } = target_root;
     for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
         let location = DropTargetLocation::OuterEdge {
             surface,
@@ -743,20 +751,25 @@ pub(super) fn compile_outer_targets_without_guide(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_inner_targets_without_guide(
+fn compile_inner_targets_without_guide(
     policy: &DockPolicySnapshot,
     config: &DockPresentationConfig,
-    surface: SurfaceId,
-    root: RootId,
-    tabs: NodeId,
-    node_bounds: LogicalRect,
-    content: LogicalRect,
-    layer: SceneLayerKey,
-    fraction: DockFraction,
-    root_central: bool,
+    target_root: DropTargetRoot,
+    target: ContentDropTarget,
     ready: &mut PresentationPlan,
 ) -> Result<(), SceneCompilationError> {
+    let DropTargetRoot {
+        surface,
+        root,
+        layer,
+        fraction,
+    } = target_root;
+    let ContentDropTarget {
+        node: tabs,
+        bounds: node_bounds,
+        content,
+        root_central,
+    } = target;
     let placement_bounds = if rect_has_area(content) {
         content
     } else {

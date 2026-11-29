@@ -14,7 +14,8 @@ mod action_status;
 pub mod close;
 #[cfg(test)]
 mod content_actions_tests;
-mod error_kind;
+#[cfg(test)]
+mod error_tests;
 mod events;
 mod focus;
 mod host_frame;
@@ -47,10 +48,6 @@ pub use notification::{DockspaceLayoutChange, DockspaceNotification};
 pub use session::DockspaceSession;
 pub use update::DockspaceUpdate;
 
-use error_kind::{
-    engine_error_kind, host_frame_error_kind, interaction_error_kind,
-    presentation_observation_error_kind, surface_contribution_prepare_error_kind,
-};
 use native::NativePlatformError;
 
 use crate::model::{
@@ -744,8 +741,8 @@ impl DockspaceRuntimeError {
         match &self.source {
             DockspaceRuntimeErrorSource::UpdateInProgress => DockspaceErrorKind::UpdateInProgress,
             DockspaceRuntimeErrorSource::ForeignUpdate => DockspaceErrorKind::ForeignUpdate,
-            DockspaceRuntimeErrorSource::Engine(error) => engine_error_kind(error),
-            DockspaceRuntimeErrorSource::HostFrame(error) => host_frame_error_kind(error),
+            DockspaceRuntimeErrorSource::Engine(error) => error.runtime_error_kind(),
+            DockspaceRuntimeErrorSource::HostFrame(error) => error.runtime_error_kind(),
             DockspaceRuntimeErrorSource::PreparedActionAuthorityMismatch(_) => {
                 DockspaceErrorKind::OperationConflict
             }
@@ -793,11 +790,11 @@ impl DockspaceRuntimeError {
                 DockspaceErrorKind::HostProtocol
             }
             DockspaceRuntimeErrorSource::SurfaceContributionPrepare(error) => {
-                surface_contribution_prepare_error_kind(error)
+                error.runtime_error_kind()
             }
-            DockspaceRuntimeErrorSource::Interaction(error) => interaction_error_kind(*error),
+            DockspaceRuntimeErrorSource::Interaction(error) => error.runtime_error_kind(),
             DockspaceRuntimeErrorSource::PresentationObservation(error) => {
-                presentation_observation_error_kind(*error)
+                error.runtime_error_kind()
             }
             DockspaceRuntimeErrorSource::Native(error) => error.kind().runtime_error_kind(),
             #[cfg(feature = "serde")]

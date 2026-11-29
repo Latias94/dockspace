@@ -728,6 +728,26 @@ pub enum PointerReceiverGeometryError {
     },
 }
 
+impl PointerReceiverGeometryError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::InteractionManifestUnavailable { .. } | Self::ReceiverWinnerAmbiguous { .. } => {
+                DockspaceErrorKind::Internal
+            }
+            Self::LogicalPointUnavailable { .. }
+            | Self::AbsenceSurfaceMismatch { .. }
+            | Self::DesktopRoutePresentationMismatch { .. }
+            | Self::NativeLocalPresentationMismatch { .. }
+            | Self::HostLocalHoverPresentationMismatch { .. }
+            | Self::SurfaceMismatch { .. }
+            | Self::RegionDoesNotCoverPoint { .. }
+            | Self::ReceiverWinnerMismatch { .. } => DockspaceErrorKind::HostProtocol,
+        }
+    }
+}
+
 impl DockEngine {
     pub(super) fn journal_gesture_owner(
         &self,

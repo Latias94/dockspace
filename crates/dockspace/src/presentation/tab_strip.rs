@@ -83,7 +83,6 @@ impl TabListMenuGeneration {
         self.0
     }
 
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     const fn checked_next(self) -> Option<Self> {
         match self.0.checked_add(1) {
             Some(value) => Some(Self(value)),
@@ -190,7 +189,6 @@ pub struct TabListMenuSessionId {
 }
 
 impl TabListMenuSessionId {
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     const fn new(key: TabStripStateKey, generation: TabListMenuGeneration) -> Self {
         Self { generation, key }
     }
@@ -311,7 +309,6 @@ impl TabStripState {
     /// # Errors
     ///
     /// Returns [`TabStripStateError`] for non-finite or negative values.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[cfg(test)]
     pub(crate) fn set_scroll_offset(&mut self, offset: f64) -> Result<(), TabStripStateError> {
         validate_offset("tab-strip scroll offset", offset)?;
@@ -487,13 +484,11 @@ impl TabStripStateStore {
         ))
     }
 
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[cfg(test)]
     pub(crate) fn state_mut(&mut self, key: TabStripStateKey) -> &mut TabStripState {
         self.states.entry(key).or_default()
     }
 
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     pub(crate) const fn active_menu(&self) -> Option<&ActiveTabListMenu> {
         self.active_menu.as_ref()
     }
@@ -507,7 +502,6 @@ impl TabStripStateStore {
     /// A new generation is minted even when this replaces a menu for the same
     /// strip. The preferred item is focused when it remains in the live roster;
     /// otherwise the first ordered item receives focus.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     pub(crate) fn open_tab_list_menu(
         &mut self,
         key: TabStripStateKey,
@@ -555,7 +549,6 @@ impl TabStripStateStore {
         ))
     }
 
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     pub(crate) fn close_tab_list_menu(
         &mut self,
         session: TabListMenuSessionId,
@@ -842,19 +835,15 @@ pub(crate) enum TabStripStateError {
         value: f64,
     },
     /// The requested strip is absent from the exact live roster.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[error("tab-list menu strip {key:?} is not live")]
     UnknownTabStrip { key: TabStripStateKey },
     /// A live strip has no item which could receive menu focus.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[error("tab-list menu strip {key:?} has an empty item roster")]
     EmptyTabListMenu { key: TabStripStateKey },
     /// A malformed item roster contained a duplicate stable identity.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[error("tab-list menu strip {key:?} contains duplicate tabs")]
     DuplicateTabListMenuItem { key: TabStripStateKey },
     /// The core-owned menu generation cannot advance without wrapping.
-    #[allow(dead_code, reason = "reserved for the typed tab-strip input reducer")]
     #[error("tab-list menu generation exhausted")]
     MenuGenerationExhausted,
     /// The global popup-plane revision cannot advance without wrapping.

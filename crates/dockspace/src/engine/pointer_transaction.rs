@@ -631,7 +631,8 @@ impl DockEngine {
         // provider before joining this segment with any current output.
         self.validate_pointer_provider_scope(provider.scope())?;
         let prepared = self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .prepare_candidate(provider, journal)
             .map_err(|source| EngineError::PointerJournal { source })?;
         let edge_view = if let Some(edge) = prepared.journal().edges().first() {
@@ -696,7 +697,8 @@ impl DockEngine {
             &desktop_delivery_routes,
         )?;
         let commit = self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .commit_prepared(prepared)
             .map_err(|source| EngineError::PointerJournal { source })?;
         let receipts_by_sequence = validated_receipts

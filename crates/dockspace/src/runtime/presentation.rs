@@ -278,6 +278,18 @@ pub(super) enum PresentationObservationError {
     BackendReportConflict,
 }
 
+impl PresentationObservationError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::PendingRosterMismatch
+            | Self::CaptureGenerationExhausted
+            | Self::BackendReportConflict => DockspaceErrorKind::Internal,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct RuntimePresentationState {
     pending: PresentationOutputs,

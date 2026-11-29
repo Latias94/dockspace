@@ -101,7 +101,15 @@ fn sealed_256_record_prefix_excludes_revoked_tail_and_resumes_at_exact_identity(
                 can_seal: true
             },
         );
-        assert_eq!(frame.candidate.backend_ingress.committed_through().get(), 0);
+        assert_eq!(
+            frame
+                .candidate
+                .pointer_ingress
+                .backend
+                .committed_through()
+                .get(),
+            0
+        );
         assert_eq!(engine.backend_ingress_committed_through().get(), 0);
         if completed_records < 256 {
             progress = frame
@@ -423,7 +431,15 @@ fn atomic_group_larger_than_256_records_retains_private_candidate_across_yield()
             },
         ));
     }
-    assert_eq!(frame.candidate.backend_ingress.committed_through().get(), 0);
+    assert_eq!(
+        frame
+            .candidate
+            .pointer_ingress
+            .backend
+            .committed_through()
+            .get(),
+        0
+    );
     assert_eq!(engine.backend_ingress_committed_through().get(), 0);
     assert!(frame.backend_ingress_commit_guard.is_none());
 

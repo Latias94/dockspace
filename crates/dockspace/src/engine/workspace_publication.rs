@@ -26,8 +26,8 @@ impl DockEngine {
     ) -> Result<StagedWorkspacePublication, CommandError> {
         let candidate = candidate.into();
         let host_surfaces = self.retained_host_surfaces_for_publication(&candidate, authority)?;
-        let anchors = self.root_recovery_anchors.clone();
-        let mut recoveries = self.bound_surface_recoveries.clone();
+        let anchors = self.surface_recovery.anchors.clone();
+        let mut recoveries = self.surface_recovery.bound.clone();
         let recovery_commit = match authority {
             WorkspacePublicationAuthority::RecoveryCommit {
                 source_surface,
@@ -365,8 +365,12 @@ impl DockEngine {
         let persistent = match excluded {
             Some(surface) => self
                 .surface_recovery
+                .state
                 .first_workspace_mismatch_excluding(candidate, surface),
-            None => self.surface_recovery.first_workspace_mismatch(candidate),
+            None => self
+                .surface_recovery
+                .state
+                .first_workspace_mismatch(candidate),
         };
         let transient = action_barrier.and_then(|barrier| {
             barrier.values().find_map(|roster| {
@@ -384,6 +388,7 @@ impl DockEngine {
         excluded: &BTreeSet<SurfaceId>,
     ) -> Option<SurfaceId> {
         self.surface_recovery
+            .state
             .first_workspace_mismatch_excluding_surfaces(candidate, excluded)
             .or_else(|| {
                 action_barrier.and_then(|barrier| {
@@ -411,8 +416,8 @@ impl DockEngine {
             .observe_workspace(&publication.workspace);
         self.workspace = publication.workspace;
         self.host_surfaces = publication.host_surfaces;
-        self.root_recovery_anchors = publication.root_recovery_anchors;
-        self.bound_surface_recoveries = publication.bound_surface_recoveries;
+        self.surface_recovery.anchors = publication.root_recovery_anchors;
+        self.surface_recovery.bound = publication.bound_surface_recoveries;
     }
 
     pub(super) fn settle_semantic_surface_vacancies(
@@ -423,15 +428,17 @@ impl DockEngine {
         for authority in authorities {
             let surface = authority.surface();
             if self
-                .bound_surface_recoveries
+                .surface_recovery
+                .bound
                 .get(&surface)
                 .is_some_and(|bound| Some(bound.binding) == authority.binding())
             {
-                self.bound_surface_recoveries.remove(&surface);
+                self.surface_recovery.bound.remove(&surface);
             }
         }
         let referenced_anchors = self
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .values()
             .map(|bound| bound.obligation.target().anchor())
             .chain(
@@ -442,7 +449,7 @@ impl DockEngine {
             .collect::<BTreeSet<_>>();
         for authority in authorities {
             let surface = authority.surface();
-            let Some(anchor) = self.root_recovery_anchors.get(&surface).copied() else {
+            let Some(anchor) = self.surface_recovery.anchors.get(&surface).copied() else {
                 continue;
             };
             if referenced_anchors.contains(&anchor) {
@@ -450,7 +457,7 @@ impl DockEngine {
                     detail: "tick-final vacancy retained a referenced root recovery anchor",
                 });
             }
-            self.root_recovery_anchors.remove(&surface);
+            self.surface_recovery.anchors.remove(&surface);
         }
         Ok(())
     }

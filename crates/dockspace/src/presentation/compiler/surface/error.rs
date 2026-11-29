@@ -252,6 +252,52 @@ pub enum SceneCompilationError {
     SurfaceProgramInvariant,
 }
 
+impl SceneCompilationError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::UnrepresentableGuideGeometry { .. }
+            | Self::GeometryCountOverflow
+            | Self::NonFiniteAggregate { .. }
+            | Self::InvalidTabWidthAllocation { .. }
+            | Self::InvalidDockFraction
+            | Self::PaneSizingOverflow
+            | Self::LayoutMetrics(_)
+            | Self::Geometry(_) => DockspaceErrorKind::InvalidConfiguration,
+            Self::Layout(error) => error.runtime_error_kind(),
+            Self::TicketMismatch { .. }
+            | Self::PolicyRevisionMismatch { .. }
+            | Self::EmptySurfaceBounds { .. }
+            | Self::EmptyPopupPlaneBounds { .. }
+            | Self::MissingSurface { .. }
+            | Self::MissingContainedPresentation { .. }
+            | Self::ContainedLayerExhausted { .. }
+            | Self::MissingRoot { .. }
+            | Self::MissingNode { .. }
+            | Self::RepeatedNode { .. }
+            | Self::MissingLeafSizing { .. }
+            | Self::MissingTabBarRequirement { .. }
+            | Self::MissingTabCloseCapability { .. }
+            | Self::MissingPaneSizingMeasurement { .. }
+            | Self::MissingTabIntrinsicMeasurement { .. }
+            | Self::MissingTabStripMeasurement { .. }
+            | Self::TabListMenuRosterMismatch { .. }
+            | Self::TabListMenuAnchorOutsidePopupPlane { .. }
+            | Self::TabListMenuPopupSpaceUnavailable { .. }
+            | Self::ActiveTabListMenuProjectionUnavailable { .. }
+            | Self::PopupPlaneStateMismatch
+            | Self::MissingSplitProjection { .. }
+            | Self::MissingNodeProjection { .. }
+            | Self::MissingSplitMinimum { .. }
+            | Self::MissingSplitMaximum { .. }
+            | Self::Command(_)
+            | Self::Scene(_)
+            | Self::SurfaceProgramInvariant => DockspaceErrorKind::Internal,
+        }
+    }
+}
+
 impl From<SurfaceProgramBuildError> for SceneCompilationError {
     fn from(_error: SurfaceProgramBuildError) -> Self {
         Self::SurfaceProgramInvariant
@@ -284,4 +330,18 @@ pub enum PresentationCompilationError {
     /// Core-owned semantic compilation failed.
     #[error(transparent)]
     Scene(#[from] SceneCompilationError),
+}
+
+impl PresentationCompilationError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::WorkspaceVersionMismatch { .. } | Self::Manifest(_) => {
+                DockspaceErrorKind::Internal
+            }
+            Self::Authority(_) | Self::RequirementsVanished { .. } => DockspaceErrorKind::Internal,
+            Self::Scene(error) => error.runtime_error_kind(),
+        }
+    }
 }

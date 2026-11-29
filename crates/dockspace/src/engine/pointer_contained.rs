@@ -2,6 +2,19 @@
 
 use super::*;
 
+pub(super) struct ContainedGesturePress {
+    pub(super) intent: SourcePressIntent,
+    pub(super) owner: GestureOwner,
+    pub(super) capture_authority: Authority<PointerCaptureOwner>,
+    pub(super) threshold_origin: JournalDragThresholdOrigin,
+}
+
+pub(super) struct ContainedTransformRelease {
+    pub(super) cause: ReductionCause,
+    pub(super) owner: GestureOwner,
+    pub(super) session: ContainedTransformSessionId,
+}
+
 impl DockEngine {
     pub(super) fn prepare_journal_contained_gesture(
         &self,
@@ -109,19 +122,21 @@ impl DockEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn activate_prepared_journal_contained_gesture(
         &mut self,
         cause: ReductionCause,
         focus_causal: FocusCausalStamp,
-        intent: SourcePressIntent,
-        owner: GestureOwner,
-        capture_authority: Authority<PointerCaptureOwner>,
-        threshold_origin: JournalDragThresholdOrigin,
+        press: ContainedGesturePress,
         prepared: PreparedContainedGesture,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let ContainedGesturePress {
+            intent,
+            owner,
+            capture_authority,
+            threshold_origin,
+        } = press;
         if let Some(rejection) = self.pending_presentation_transition_gesture_rejection() {
             return Ok(InteractionOutcome::Rejected(rejection));
         }
@@ -378,7 +393,6 @@ impl DockEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_journal_contained_transform(
         &mut self,
         cause: ReductionCause,
@@ -418,17 +432,19 @@ impl DockEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_journal_contained_transform_release(
         &mut self,
-        cause: ReductionCause,
-        owner: GestureOwner,
-        session: ContainedTransformSessionId,
+        release: ContainedTransformRelease,
         edge: &PointerEdge,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<Vec<InteractionOutcome>, EngineError> {
+        let ContainedTransformRelease {
+            cause,
+            owner,
+            session,
+        } = release;
         let transform = self
             .interaction
             .active_contained_transform(session)
@@ -452,28 +468,22 @@ impl DockEngine {
                     .collect());
             }
         };
-        self.finish_contained_transform_at_point(
-            cause,
-            owner,
-            session,
-            point,
-            policy,
-            events,
-            interaction_events,
-        )
+        self.finish_contained_transform_at_point(release, point, policy, events, interaction_events)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_contained_transform_at_point(
+    fn finish_contained_transform_at_point(
         &mut self,
-        cause: ReductionCause,
-        owner: GestureOwner,
-        session: ContainedTransformSessionId,
+        release: ContainedTransformRelease,
         point: crate::geometry::LogicalPoint,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<Vec<InteractionOutcome>, EngineError> {
+        let ContainedTransformRelease {
+            cause,
+            owner,
+            session,
+        } = release;
         let (placement, preview) = match self.publish_contained_transform_preview_at_point(
             cause,
             owner,
@@ -518,7 +528,6 @@ impl DockEngine {
         }
         outcomes.push(self.deliver_contained_transform_release(
             cause,
-            session,
             transform,
             placement,
             policy,
@@ -528,17 +537,16 @@ impl DockEngine {
         Ok(outcomes)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn deliver_contained_transform_release(
+    fn deliver_contained_transform_release(
         &mut self,
         cause: ReductionCause,
-        session: ContainedTransformSessionId,
         transform: ActiveContainedTransform,
         placement: ContainedTransformPlacement,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<InteractionOutcome, EngineError> {
+        let session = transform.session;
         let command = WorkspaceCommand::UpdateContainedRect {
             surface: transform.surface,
             root: transform.root,

@@ -199,6 +199,27 @@ pub enum PlatformObservationAuthorityError {
     ProviderAuthorityFrontierExhausted,
 }
 
+impl PlatformObservationAuthorityError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::ProviderAlreadyActive { .. }
+            | Self::ProviderReplacementPending { .. }
+            | Self::ProviderAuthorityRetired
+            | Self::SupersededLease { .. }
+            | Self::RetiredLease { .. } => DockspaceErrorKind::OperationConflict,
+            Self::ForeignLease { .. }
+            | Self::UnknownLease { .. }
+            | Self::ForeignReplacementTicket { .. }
+            | Self::UnknownReplacementTicket => DockspaceErrorKind::HostProtocol,
+            Self::ProviderIncarnationExhausted | Self::ProviderAuthorityFrontierExhausted => {
+                DockspaceErrorKind::Internal
+            }
+        }
+    }
+}
+
 /// Core-owned authority ledger for the sole live platform observation provider.
 ///
 /// This type is deliberately crate-private. Adapters receive only the opaque

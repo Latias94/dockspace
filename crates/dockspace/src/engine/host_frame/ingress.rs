@@ -195,7 +195,12 @@ impl CoreHostFrame {
         if self.backend_ingress_batch_submitted {
             return self.reject_value(CoreHostFrameError::DuplicateBackendIngressBatch);
         }
-        if let Err(source) = self.candidate.backend_ingress.validate_batch(&batch) {
+        if let Err(source) = self
+            .candidate
+            .pointer_ingress
+            .backend
+            .validate_batch(&batch)
+        {
             return self.reject_value(CoreHostFrameError::BackendIngressRejected { source });
         }
         self.backend_ingress_batch_submitted = true;
@@ -303,7 +308,7 @@ impl CoreHostFrame {
         &mut self,
         batch: BackendIngressBatch,
     ) -> Result<BackendIngressOrdinal, CoreHostFrameError> {
-        if let Err(source) = self.candidate.backend_ingress.commit_batch(&batch) {
+        if let Err(source) = self.candidate.pointer_ingress.backend.commit_batch(&batch) {
             return self.reject_value(CoreHostFrameError::BackendIngressRejected { source });
         }
         let through = batch.through();

@@ -19,8 +19,8 @@ pub use error::{PresentationCompilationError, SceneCompilationError};
 #[cfg(test)]
 pub(super) use guides::edge_preview;
 use guides::{
-    compile_content_targets, compile_outer_targets_and_guide, compile_outer_targets_without_guide,
-    compile_surface_background, outer_guide_geometry,
+    ContentDropTarget, DropTargetRoot, compile_content_targets, compile_outer_targets_and_guide,
+    compile_outer_targets_without_guide, compile_surface_background, outer_guide_geometry,
 };
 use measurement::{RootLayoutMeasurement, measure_root_layout};
 pub(crate) use measurement::{
@@ -693,6 +693,12 @@ fn compile_root(
         None
     };
 
+    let target_root = DropTargetRoot {
+        surface,
+        root,
+        layer,
+        fraction,
+    };
     let tab_measurements = measurements.snapshot();
     for (node, projected) in projection.nodes.iter_preorder() {
         if !projected.visible {
@@ -729,15 +735,15 @@ fn compile_root(
                 compile_content_targets(
                     policy,
                     config,
-                    surface,
-                    root,
-                    *node,
+                    target_root,
+                    ContentDropTarget {
+                        node: *node,
+                        bounds: rect,
+                        content: rect,
+                        root_central: root_record.node == *node
+                            && root_record.central == Some(*node),
+                    },
                     depth,
-                    rect,
-                    rect,
-                    layer,
-                    fraction,
-                    root_record.node == *node && root_record.central == Some(*node),
                     outer_guides,
                     ready,
                 )?;
@@ -828,12 +834,9 @@ fn compile_root(
         let outer_guide = compile_outer_targets_and_guide(
             policy,
             geometry,
-            surface,
-            root,
+            target_root,
             root_record.node,
             bounds,
-            layer,
-            fraction,
             ready,
         )?;
         ready.push_drop_guide_cluster(outer_guide);
@@ -841,12 +844,9 @@ fn compile_root(
         compile_outer_targets_without_guide(
             policy,
             config,
-            surface,
-            root,
+            target_root,
             root_record.node,
             bounds,
-            layer,
-            fraction,
             ready,
         )?;
     }

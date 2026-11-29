@@ -9,7 +9,7 @@ impl DockEngine {
         provider: BackendIngressLease,
         checkpoint: &crate::input::journal::PointerAuthorityCheckpoint,
     ) -> Result<(), EngineError> {
-        if self.backend_ingress.active() != Some(provider)
+        if self.pointer_ingress.backend.active() != Some(provider)
             || self.pointer_provider() != Some(provider.pointer_provider())
             || self.platform_provider() != Some(provider.platform_provider())
         {
@@ -19,7 +19,8 @@ impl DockEngine {
                 pointer: self.pointer_provider(),
             });
         }
-        self.pointer_journal
+        self.pointer_ingress
+            .journal
             .validate_reset_authority_resync(
                 provider.pointer_provider(),
                 checkpoint.observed_through(),
@@ -89,7 +90,8 @@ impl DockEngine {
             });
         }
         let retired_streams = self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .retire_native_binding_input(provider.pointer_provider(), binding.window())
             .map_err(|source| EngineError::PointerJournal { source })?;
         if let Some(owner) = self
@@ -123,7 +125,8 @@ impl DockEngine {
     ) -> Result<(), EngineError> {
         self.require_managed_input_provider(provider)?;
 
-        self.pointer_journal
+        self.pointer_ingress
+            .journal
             .cancel_live_streams_for_reset(provider.pointer_provider())
             .map_err(|source| EngineError::PointerJournal { source })?;
         let (interaction_reason, scroll_reason) = reasons;
@@ -144,7 +147,7 @@ impl DockEngine {
         &self,
         provider: BackendIngressLease,
     ) -> Result<(), EngineError> {
-        if self.backend_ingress.active() != Some(provider)
+        if self.pointer_ingress.backend.active() != Some(provider)
             || self.pointer_provider() != Some(provider.pointer_provider())
             || self.platform_provider() != Some(provider.platform_provider())
         {

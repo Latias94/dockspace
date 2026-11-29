@@ -635,6 +635,32 @@ pub enum DockspaceInteractionError {
     InvalidScrollSample,
 }
 
+impl DockspaceInteractionError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::PointerProviderUnavailable => DockspaceErrorKind::Unsupported,
+            Self::SurfaceNotPaintable { .. }
+            | Self::EncodingPassUnavailable
+            | Self::PointerInputAlreadySubmitted
+            | Self::PointerFrameInFlight => DockspaceErrorKind::OperationConflict,
+            Self::MeasurementRosterInvariant
+            | Self::PointerIdentityExhausted
+            | Self::PointerSequenceExhausted
+            | Self::PointerProtocolInvariant => DockspaceErrorKind::Internal,
+            Self::InvalidMeasurementProfile
+            | Self::SurfaceOutsideRoster { .. }
+            | Self::SurfaceAlreadyAnswered { .. }
+            | Self::SurfaceProgramExecutionMismatch { .. }
+            | Self::EncodingPassExhausted
+            | Self::MeasurementAnswerMismatch
+            | Self::PointerBatchEmpty
+            | Self::InvalidScrollSample => DockspaceErrorKind::HostProtocol,
+        }
+    }
+}
+
 /// Repaint work caused by retiring a host input domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "host pointer retirement repaint work must be handled"]

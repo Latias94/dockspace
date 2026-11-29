@@ -85,7 +85,8 @@ impl DockEngine {
             || edge.delivery_owner() != Authority::Known(PointerEventDeliveryOwner::Native(binding))
             || edge.capture_owner() != Authority::Known(PointerCaptureOwner::Native(binding))
             || !self
-                .pointer_journal
+                .pointer_ingress
+                .journal
                 .native_primary_press_continuity(stream, binding)
         {
             return local_fallback;

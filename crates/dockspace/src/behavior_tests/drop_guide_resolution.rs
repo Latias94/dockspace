@@ -14,7 +14,7 @@ use dockspace::interaction::targeting::guide::{
     DropGuideClusterRecord, DropGuideScope, DropGuideSlot, DropGuideTargetRecord,
 };
 use dockspace::interaction::targeting::resolver::{
-    DropGuideEligibility, DropRejectionReason, DropResolution, resolve_drop,
+    DropGuideEligibility, DropRejectionReason, DropRequest, DropResolution, resolve_drop,
 };
 use dockspace::interaction::targeting::targets::{
     DropTargetAvailability, DropTargetId, DropTargetUnavailable,
@@ -352,11 +352,13 @@ fn query(
         scene,
         &fixture.workspace,
         &policy,
-        session(),
-        payload,
-        None,
         TARGET_SURFACE,
-        at,
+        DropRequest {
+            session: session(),
+            source: payload,
+            surface_background_offer: None,
+            point: at,
+        },
     )
     .expect("query cannot expose an invariant failure")
 }

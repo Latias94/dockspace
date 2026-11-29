@@ -118,14 +118,18 @@ fn inner_guides_do_not_fail_the_scene_for_an_unrepresentable_occlusion_sliver() 
             &policy,
             &config,
             outer,
-            surface,
-            root,
-            tabs,
-            node_bounds,
-            content,
-            layer,
-            DockFraction::new(0.5).unwrap(),
-            false,
+            DropTargetRoot {
+                surface,
+                root,
+                layer,
+                fraction: DockFraction::new(0.5).unwrap(),
+            },
+            ContentDropTarget {
+                node: tabs,
+                bounds: node_bounds,
+                content,
+                root_central: false,
+            },
             &mut ready,
         )
         .expect("foreground occlusion must not turn representable pane bounds into a fatal scene");
@@ -225,14 +229,18 @@ fn intrinsic_inner_guide_failure_stays_typed_without_installing_partial_targets(
             &policy,
             &config,
             outer,
-            surface,
-            root,
-            tabs,
-            bounds,
-            bounds,
-            SceneLayerKey::surface_base(),
-            DockFraction::new(0.5).unwrap(),
-            false,
+            DropTargetRoot {
+                surface,
+                root,
+                layer: SceneLayerKey::surface_base(),
+                fraction: DockFraction::new(0.5).unwrap(),
+            },
+            ContentDropTarget {
+                node: tabs,
+                bounds,
+                content: bounds,
+                root_central: false,
+            },
             &mut ready,
         );
         assert!(matches!(

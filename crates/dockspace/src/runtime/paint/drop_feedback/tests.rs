@@ -6,7 +6,9 @@ use crate::graph::transaction::WorkspaceTransaction;
 use crate::graph::workspace::WorkspaceIndex;
 use crate::graph::{Axis, ContainedFloating, Node, RootRecord, SurfacePresentation, Workspace};
 use crate::ids::{FloatingPresentationId, NodeId};
-use crate::interaction::targeting::resolver::{DropResolution, resolve_presented_drop};
+use crate::interaction::targeting::resolver::{
+    DropRequest, DropResolution, DropWorkspace, resolve_presented_drop,
+};
 use crate::interaction::{DragGeneration, DragSessionId};
 use crate::policy::{
     DockPolicy, DockTargetRule, DockTargetRuleKey, TabBarInteraction, TabBarPolicy,
@@ -198,14 +200,18 @@ fn resolved_center_keeps_the_presented_target_when_its_future_rect_covers_a_neig
         candidate.stamp(),
         plan,
         plan.layout_facts(),
-        &workspace,
-        version,
-        &WorkspaceIndex::build(&workspace, version).unwrap(),
-        &policy,
-        DragSessionId::new(version.epoch(), DragGeneration::new(1)),
-        payload.clone(),
-        None,
-        point,
+        DropWorkspace {
+            workspace: &workspace,
+            version,
+            index: &WorkspaceIndex::build(&workspace, version).unwrap(),
+            policy: &policy,
+        },
+        DropRequest {
+            session: DragSessionId::new(version.epoch(), DragGeneration::new(1)),
+            source: payload.clone(),
+            surface_background_offer: None,
+            point,
+        },
     )
     .unwrap();
     let DropResolution::Resolved(drop) = query.resolution() else {

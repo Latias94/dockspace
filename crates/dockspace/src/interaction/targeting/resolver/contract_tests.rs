@@ -1,7 +1,7 @@
 use crate as dockspace;
 use std::sync::Arc;
 
-use super::resolve_unguided_drop;
+use super::{DropRequest, resolve_unguided_drop};
 use dockspace::engine::{DockEngine, PreparedSurfacePaintCandidate};
 use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use dockspace::graph::command::{DockFraction, DockTarget, Edge, MovePayload, WorkspaceCommand};
@@ -531,11 +531,13 @@ fn resolve_on_surface(
         scene,
         &fixture.workspace,
         policy,
-        session(),
-        source,
-        None,
         surface,
-        at,
+        DropRequest {
+            session: session(),
+            source,
+            surface_background_offer: None,
+            point: at,
+        },
     )
     .expect("fixture resolution cannot expose an invariant failure")
 }
@@ -1100,11 +1102,13 @@ fn rootless_background_requires_partial_offer_and_promotes_same_surface_containe
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial.clone(),
-        None,
         TARGET_SURFACE,
-        point(10.0, 10.0),
+        DropRequest {
+            session: session(),
+            source: partial.clone(),
+            surface_background_offer: None,
+            point: point(10.0, 10.0),
+        },
     )
     .expect("missing offer is an expected rejection");
     assert!(matches!(
@@ -1120,11 +1124,13 @@ fn rootless_background_requires_partial_offer_and_promotes_same_surface_containe
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        partial,
-        Some(SurfaceBackgroundRootOffer::new(offered_root)),
         TARGET_SURFACE,
-        point(10.0, 10.0),
+        DropRequest {
+            session: session(),
+            source: partial,
+            surface_background_offer: Some(SurfaceBackgroundRootOffer::new(offered_root)),
+            point: point(10.0, 10.0),
+        },
     )
     .expect("fresh offer resolution cannot expose an invariant") else {
         panic!("fresh partial offer must resolve");
@@ -1159,11 +1165,13 @@ fn rootless_background_requires_partial_offer_and_promotes_same_surface_containe
         &scene,
         &fixture.workspace,
         &DockPolicySnapshot::default(),
-        session(),
-        complete_contained,
-        None,
         TARGET_SURFACE,
-        point(10.0, 10.0),
+        DropRequest {
+            session: session(),
+            source: complete_contained,
+            surface_background_offer: None,
+            point: point(10.0, 10.0),
+        },
     )
     .expect("same-surface promotion cannot expose an invariant") else {
         panic!("complete contained root must resolve as a promotion");

@@ -113,14 +113,18 @@ fn check_preserve_layout_group_self_gap(central_source: bool) {
         ),
         &presented,
         presented.layout_facts(),
-        &workspace,
-        version,
-        &index,
-        &policy,
-        DragSessionId::new(version.epoch(), DragGeneration::new(1)),
-        payload,
-        None,
-        point,
+        DropWorkspace {
+            workspace: &workspace,
+            version,
+            index: &index,
+            policy: &policy,
+        },
+        DropRequest {
+            session: DragSessionId::new(version.epoch(), DragGeneration::new(1)),
+            source: payload,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("a legal self-gap query must not fail during preview projection");
     let resolution = query.into_evaluation_parts().0;

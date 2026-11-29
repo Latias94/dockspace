@@ -317,6 +317,38 @@ pub enum LayoutError {
     Geometry(#[from] GeometryError),
 }
 
+impl LayoutError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::NonFiniteExtent { .. }
+            | Self::NegativeExtent { .. }
+            | Self::NonFiniteWeight { .. }
+            | Self::NegativeWeight { .. }
+            | Self::ZeroWeightTotal
+            | Self::NonFiniteAggregate { .. }
+            | Self::NonFiniteSplitterExtent { .. }
+            | Self::Geometry(_) => DockspaceErrorKind::InvalidConfiguration,
+            Self::LengthMismatch { .. }
+            | Self::UnfinishedRoot { .. }
+            | Self::CentralIndexOutOfBounds { .. }
+            | Self::MissingRoot { .. }
+            | Self::MissingNode { .. }
+            | Self::MissingLeafConstraints { .. }
+            | Self::Cycle { .. }
+            | Self::SplitCardinalityMismatch { .. }
+            | Self::CentralNodeNotReachable { .. }
+            | Self::TrackWeightOverrideRootMismatch { .. }
+            | Self::InvalidTrackWeightOverrideSource { .. }
+            | Self::DuplicateTrackWeightOverride { .. }
+            | Self::TrackWeightOverrideNodeNotTracks { .. }
+            | Self::TrackWeightOverrideLengthMismatch { .. }
+            | Self::TrackWeightOverrideNotNormalized { .. } => DockspaceErrorKind::Internal,
+        }
+    }
+}
+
 /// Solves one split axis with stable, bounded water filling.
 ///
 /// Without a central child, weights are normalized over the full extent. With

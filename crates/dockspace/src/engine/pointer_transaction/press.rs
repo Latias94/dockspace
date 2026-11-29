@@ -1,6 +1,7 @@
 //! Press admission, source gestures and pane activation.
 
 use super::*;
+use crate::engine::pointer_contained::ContainedGesturePress;
 
 impl DockEngine {
     pub(super) fn reduce_journal_primary_press(
@@ -246,10 +247,12 @@ impl DockEngine {
                 self.activate_prepared_journal_contained_gesture(
                     cause,
                     focus_causal,
-                    intent,
-                    owner,
-                    capture_authority,
-                    threshold_origin,
+                    ContainedGesturePress {
+                        intent,
+                        owner,
+                        capture_authority,
+                        threshold_origin,
+                    },
                     prepared,
                     policy,
                     events,
@@ -273,10 +276,12 @@ impl DockEngine {
                 self.activate_prepared_journal_contained_gesture(
                     cause,
                     focus_causal,
-                    intent,
-                    owner,
-                    capture_authority,
-                    threshold_origin,
+                    ContainedGesturePress {
+                        intent,
+                        owner,
+                        capture_authority,
+                        threshold_origin,
+                    },
                     prepared,
                     policy,
                     events,

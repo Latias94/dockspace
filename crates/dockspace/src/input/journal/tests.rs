@@ -755,7 +755,7 @@ fn lost_host_local_frame_attempt_rejects_before_core_publication() {
     let mut commit = provider
         .begin_frame_submission(PointerEdgeSequence::new(7), PointerEdgeSequence::new(8))
         .expect("the exact producer reserves one frame attempt");
-    lock_host_local_pointer_state(&provider.state).in_flight = None;
+    provider.clear_in_flight_for_test();
     let mut core_published = false;
 
     assert_eq!(

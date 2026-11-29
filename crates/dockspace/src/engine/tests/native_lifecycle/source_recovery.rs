@@ -388,7 +388,7 @@ fn source_recovery_cancels_first_live_projection_without_workspace_or_version_ch
         source,
     );
     assert!(matches!(
-        fixture.engine.surface_recovery.blocked(SOURCE_SURFACE),
+        fixture.engine.surface_recovery.state.blocked(SOURCE_SURFACE),
         Some(SurfaceRecoveryBlockedReason::HostAuthorityUnavailable { surface }) if *surface == TARGET_SURFACE,
     ));
     assert_eq!(
@@ -652,7 +652,7 @@ fn source_recovery_revokes_later_direct_prepared_action_in_the_same_snapshot() {
     assert_eq!(fixture.engine.workspace(), &workspace);
     assert_eq!(fixture.engine.version(), version);
     assert!(matches!(
-        fixture.engine.surface_recovery.blocked(SOURCE_SURFACE),
+        fixture.engine.surface_recovery.state.blocked(SOURCE_SURFACE),
         Some(SurfaceRecoveryBlockedReason::HostAuthorityUnavailable { surface })
             if *surface == TARGET_SURFACE
     ));

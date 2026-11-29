@@ -45,11 +45,13 @@ impl DockEngine {
     pub(super) fn settle_retired_presentation_hosts(&mut self) -> Result<usize, EngineError> {
         let retained_streams = self.retained_presentation_streams();
         let backend_host = self
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .active()
             .map(BackendIngressLease::presentation_host);
         let pointer_host = self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .active_lease()
             .map(|lease| lease.scope().host());
         let candidates = self
@@ -129,10 +131,10 @@ impl DockEngine {
                 .retention_manifest(),
             self.viewport.effect_retention_manifest(),
             self.close.retention_manifest(),
-            self.pointer_journal.retention_manifest(),
+            self.pointer_ingress.journal.retention_manifest(),
             self.viewport.binding_retention_manifest(),
             InputSourceRetentionManifest::new(usize::from(self.semantic_input_watermark.is_some())),
-            self.scroll_interaction.retention_manifest(),
+            self.pointer_ingress.scroll.retention_manifest(),
         )
     }
 
@@ -298,12 +300,14 @@ impl DockEngine {
             .map_err(presentation_ledger_error)?;
         candidate.observe_pending_mutation_host_retirement(retirement.retired_outputs());
         let retired_pointer_provider = candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .active_lease()
             .filter(|provider| provider.scope().host() == host);
         if let Some(provider) = retired_pointer_provider {
             candidate
-                .pointer_journal
+                .pointer_ingress
+                .journal
                 .retire_provider(provider)
                 .map_err(|source| EngineError::PointerJournal { source })?;
         }

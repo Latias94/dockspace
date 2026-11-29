@@ -372,7 +372,7 @@ impl DockEngine {
         reason: InteractionCancelReason,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<(), EngineError> {
-        for (session, receiver) in self.scroll_interaction.retire_provider(provider) {
+        for (session, receiver) in self.pointer_ingress.scroll.retire_provider(provider) {
             interaction_events.push(InteractionEvent::new_caused(
                 cause,
                 self.version,

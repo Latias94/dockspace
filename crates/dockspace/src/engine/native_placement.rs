@@ -45,7 +45,7 @@ impl DockEngine {
                             surface,
                         },
                     )
-                } else if self.bound_surface_recoveries.contains_key(&surface)
+                } else if self.surface_recovery.bound.contains_key(&surface)
                     || self.viewport.has_surface_establishment(surface)
                 {
                     Some(crate::platform::registry::ViewportRegistryError::SurfaceAlreadyRegistered { surface })
@@ -68,7 +68,8 @@ impl DockEngine {
                     continue;
                 }
                 if self
-                    .bound_surface_recoveries
+                    .surface_recovery
+                    .bound
                     .values()
                     .any(|bound| bound.obligation.target().host_surface() == surface)
                 {
@@ -91,22 +92,24 @@ impl DockEngine {
             .map_err(|source| EngineError::Viewport { input, source })?;
         if child.is_none() {
             for surface in removed_root_surfaces {
-                self.root_recovery_anchors.remove(&surface);
+                self.surface_recovery.anchors.remove(&surface);
             }
             for placement in placements {
                 if !self
-                    .root_recovery_anchors
+                    .surface_recovery
+                    .anchors
                     .contains_key(&placement.surface())
                 {
                     let id = self
-                        .last_root_recovery_anchor
+                        .surface_recovery
+                        .last_anchor
                         .checked_next()
                         .ok_or(EngineError::RootRecoveryAnchorExhausted { input })?;
-                    self.root_recovery_anchors.insert(
+                    self.surface_recovery.anchors.insert(
                         placement.surface(),
                         RootRecoveryAnchor::new(self.authority_domain, id, placement.surface()),
                     );
-                    self.last_root_recovery_anchor = id;
+                    self.surface_recovery.last_anchor = id;
                 }
             }
         }

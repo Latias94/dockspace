@@ -200,7 +200,8 @@ impl DockEngine {
         &self,
         input: InputSequence,
     ) -> Result<SurfaceRecoveryObligationId, EngineError> {
-        self.last_surface_recovery_obligation
+        self.surface_recovery
+            .last_obligation
             .checked_next()
             .ok_or(EngineError::SurfaceRecoveryObligationExhausted { input })
     }

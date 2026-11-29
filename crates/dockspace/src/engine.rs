@@ -667,6 +667,71 @@ pub enum CoreHostFrameError {
     },
 }
 
+impl CoreHostFrameError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::SessionOwnedPublicationRequired
+            | Self::CausalOrdinalExhausted
+            | Self::PresentationAttemptSpaceExhausted
+            | Self::PresentationOutputRequestExhausted
+            | Self::PointerReceiverRoster { .. }
+            | Self::PresentationObligationsAlreadyIssued
+            | Self::PresentationObligationsNotIssued
+            | Self::PresentationObligationsPartiallyResolved
+            | Self::PresentationObligationAttemptMismatch { .. }
+            | Self::PresentationObligationOutsideRoster { .. }
+            | Self::PresentationObligationAlreadyResolved { .. }
+            | Self::PresentationObligationSurfaceMismatch { .. }
+            | Self::PresentationInteractionMismatch { .. }
+            | Self::PresentationOutputUnavailable { .. }
+            | Self::DuplicatePresentationOutput { .. }
+            | Self::RetainedContributionNotPaintable { .. }
+            | Self::RetainedContributionStampMismatch { .. }
+            | Self::RetainedContributionCoordinateMismatch { .. } => DockspaceErrorKind::Internal,
+            Self::BackendIngressRejected { source } => source.runtime_error_kind(),
+            Self::InputPrefixReductionFailed { source } => source.runtime_error_kind(),
+            Self::PointerJournalRejected { source } => source.runtime_error_kind(),
+            Self::HostLocalPointerProducerRejected { source } => source.runtime_error_kind(),
+            Self::PointerReceiverAttempt { source } => source.runtime_error_kind(),
+            Self::BackendIngressRequired
+            | Self::HostFocusOwnerMismatch { .. }
+            | Self::BackendIngressUnexpected
+            | Self::DuplicateBackendIngressBatch
+            | Self::BackendIngressReceiptsUnexpected
+            | Self::BackendIngressBoundaryRequired
+            | Self::BackendIngressIncomplete
+            | Self::ReservedInputSource { .. }
+            | Self::ItemIdentityOutsideScope { .. }
+            | Self::ItemIdentityScopeMismatch
+            | Self::InputPhaseMismatch { .. }
+            | Self::SemanticAfterConfiguration
+            | Self::InputAfterOverloadCancellation
+            | Self::DuplicatePresentationObservation
+            | Self::PresentationObservationHostOutsideScope { .. }
+            | Self::DuplicatePresentationObservationForHost { .. }
+            | Self::DuplicatePresentationObservationStream { .. }
+            | Self::MissingPresentationObservationStream { .. }
+            | Self::PresentationObservationStreamOutsideScope { .. }
+            | Self::DuplicateSurfaceContribution { .. }
+            | Self::SurfaceOutsideRoster { .. }
+            | Self::InputAfterPresentation
+            | Self::PointerJournalUnexpected
+            | Self::HostLocalPointerProducerRequired { .. }
+            | Self::PointerJournalMissingBeforePresentation { .. }
+            | Self::PointerJournalProviderMismatch { .. }
+            | Self::PointerJournalMustBeEdgewise
+            | Self::PointerReceiverReceiptBeforeJournal
+            | Self::PointerReceiverReceiptsMissingBeforeNextSegment
+            | Self::PointerReceiverReceiptsMissingBeforeInput
+            | Self::PointerReceiverReceiptsMissingBeforePresentation
+            | Self::DuplicatePointerReceiverReceipts
+            | Self::PointerReceiverReceiptsUnexpected => DockspaceErrorKind::HostProtocol,
+        }
+    }
+}
+
 /// An opaque causal position minted by the core while appending one host input.
 ///
 /// It is intentionally not exposed through a public constructor or reducer
@@ -947,35 +1012,58 @@ pub struct DockEngine {
     policy: DockPolicySnapshot,
     version: WorkspaceVersion,
     presentation_authority: PresentationAuthorityState,
-    /// Sole live pointer-provider ledger. Its speculative clones share an
-    /// identity allocation so prepared journals cannot cross engine domains or
-    /// escape an abandoned candidate transaction.
-    pointer_journal: PointerJournalLedger,
-    /// Sole joined native backend ingress lane. The watermark advances only in
-    /// the rollback candidate of a complete host frame.
-    backend_ingress: BackendIngressAuthority,
-    /// Monotonic receiver-attempt authority deliberately shared with
-    /// speculative candidates. Issuing an attempt is a non-replayable boundary
-    /// even when a later host frame fails.
-    pointer_receiver_attempt_issuer: Arc<PointerReceiverAttemptIssuer>,
-    scroll_interaction: scroll_interaction::ScrollInteractionState,
+    pointer_ingress: PointerIngressSubsystem,
     interaction: InteractionState,
     pending_mutation: Option<PendingMutation>,
     close: CloseCoordinator<PreparedCloseOperation>,
     viewport: ViewportCoordinator,
     viewport_focus: ViewportFocusCoordinator,
     last_focus_reducer_generation: PaneFocusIntentGeneration,
-    surface_recovery: SurfaceRecoveryState,
-    last_root_recovery_anchor: RootRecoveryAnchorId,
-    root_recovery_anchors: BTreeMap<crate::ids::SurfaceId, RootRecoveryAnchor>,
-    last_surface_recovery_obligation: SurfaceRecoveryObligationId,
-    bound_surface_recoveries: BTreeMap<crate::ids::SurfaceId, BoundSurfaceRecovery>,
+    surface_recovery: SurfaceRecoveryRegistry,
     native_admission: NativeAdmissionState,
     /// Publication fence for retention-only mutations outside reducer ticks.
     runtime_retention_revision: u64,
     last_reducer_tick: ReducerTickId,
     semantic_input_watermark: Option<SourceSequence>,
     last_input: InputSequence,
+}
+
+/// Ordered pointer ingress, shared attempt identities, and reducer-owned scroll sessions.
+#[derive(Debug, Clone, PartialEq)]
+struct PointerIngressSubsystem {
+    /// Sole live pointer-provider ledger. Its speculative clones share an
+    /// identity allocation so prepared journals cannot cross engine domains or
+    /// escape an abandoned candidate transaction.
+    journal: PointerJournalLedger,
+    /// Sole joined native backend ingress lane. The watermark advances only in
+    /// the rollback candidate of a complete host frame.
+    backend: BackendIngressAuthority,
+    /// Monotonic receiver-attempt authority deliberately shared with
+    /// speculative candidates. Issuing an attempt is a non-replayable boundary
+    /// even when a later host frame fails.
+    receiver_attempt_issuer: Arc<PointerReceiverAttemptIssuer>,
+    scroll: scroll_interaction::ScrollInteractionState,
+}
+
+impl PointerIngressSubsystem {
+    fn new(authority_domain: EngineAuthorityDomainId) -> Self {
+        Self {
+            journal: PointerJournalLedger::new(authority_domain),
+            backend: BackendIngressAuthority::new(authority_domain),
+            receiver_attempt_issuer: Arc::new(PointerReceiverAttemptIssuer::new(authority_domain)),
+            scroll: scroll_interaction::ScrollInteractionState::default(),
+        }
+    }
+}
+
+/// Exact recovery obligations and retained fallback anchors for logical surfaces.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct SurfaceRecoveryRegistry {
+    state: SurfaceRecoveryState,
+    last_anchor: RootRecoveryAnchorId,
+    anchors: BTreeMap<crate::ids::SurfaceId, RootRecoveryAnchor>,
+    last_obligation: SurfaceRecoveryObligationId,
+    bound: BTreeMap<crate::ids::SurfaceId, BoundSurfaceRecovery>,
 }
 
 #[derive(Debug)]
@@ -1531,23 +1619,14 @@ impl DockEngine {
                 scene,
                 PresentationLedger::new(authority_domain),
             ),
-            pointer_journal: PointerJournalLedger::new(authority_domain),
-            backend_ingress: BackendIngressAuthority::new(authority_domain),
-            pointer_receiver_attempt_issuer: Arc::new(PointerReceiverAttemptIssuer::new(
-                authority_domain,
-            )),
-            scroll_interaction: scroll_interaction::ScrollInteractionState::default(),
+            pointer_ingress: PointerIngressSubsystem::new(authority_domain),
             interaction,
             pending_mutation: None,
             close: CloseCoordinator::new(authority_domain),
             viewport: ViewportCoordinator::new(authority_domain),
             viewport_focus: ViewportFocusCoordinator::default(),
             last_focus_reducer_generation: PaneFocusIntentGeneration::default(),
-            surface_recovery: SurfaceRecoveryState::default(),
-            last_root_recovery_anchor: RootRecoveryAnchorId::default(),
-            root_recovery_anchors: BTreeMap::new(),
-            last_surface_recovery_obligation: SurfaceRecoveryObligationId::default(),
-            bound_surface_recoveries: BTreeMap::new(),
+            surface_recovery: SurfaceRecoveryRegistry::default(),
             native_admission: NativeAdmissionState::default(),
             runtime_retention_revision: 0,
             last_reducer_tick: ReducerTickId::default(),
@@ -1758,7 +1837,7 @@ impl DockEngine {
         &self,
         surface: crate::ids::SurfaceId,
     ) -> Option<RootRecoveryAnchor> {
-        self.root_recovery_anchors.get(&surface).copied()
+        self.surface_recovery.anchors.get(&surface).copied()
     }
 
     /// Returns the durable recovery target authorized for one live or retained Child surface.
@@ -1771,7 +1850,7 @@ impl DockEngine {
         &self,
         surface: crate::ids::SurfaceId,
     ) -> Option<SurfaceRecoveryTarget> {
-        let bound = self.bound_surface_recoveries.get(&surface)?;
+        let bound = self.surface_recovery.bound.get(&surface)?;
         let live = self.viewport.viewport(surface).is_some_and(|record| {
             record.binding() == bound.binding && record.admission() == ViewportAdmission::Admitted
         });
@@ -1791,7 +1870,7 @@ impl DockEngine {
         &self,
         binding: crate::platform::viewport::ViewportBinding,
     ) -> Option<crate::ids::SurfaceId> {
-        let bound = self.bound_surface_recoveries.get(&binding.surface())?;
+        let bound = self.surface_recovery.bound.get(&binding.surface())?;
         if bound.obligation.authority_domain() != self.authority_domain {
             return None;
         }
@@ -1823,7 +1902,7 @@ impl DockEngine {
         &self,
         surface: crate::ids::SurfaceId,
     ) -> Option<&SurfaceRosterDisposition> {
-        self.surface_recovery.pending(surface)
+        self.surface_recovery.state.pending(surface)
     }
 
     /// Returns why one destroyed child surface is retained for a later exact retry.
@@ -1833,7 +1912,7 @@ impl DockEngine {
         &self,
         surface: crate::ids::SurfaceId,
     ) -> Option<&SurfaceRecoveryBlockedReason> {
-        self.surface_recovery.blocked(surface)
+        self.surface_recovery.state.blocked(surface)
     }
 
     /// Returns the last successfully committed reducer tick.
@@ -1924,10 +2003,12 @@ impl DockEngine {
     ) -> Result<InputOutcome, EngineError> {
         self.reduce_versioned_interaction(expected, |engine| {
             engine.adjust_splitter_resize(
-                input,
+                pointer_splitter::SplitterAdjustment {
+                    input,
+                    splitter,
+                    adjustment: ResizeAdjustment::new(delta),
+                },
                 scene,
-                splitter,
-                ResizeAdjustment::new(delta),
                 SplitterAdjustmentAuthority::PresentedCoordinates,
                 policy,
                 events,
@@ -2081,10 +2162,7 @@ impl DockEngine {
             policy: self.policy.clone(),
             version: self.version,
             presentation_authority: self.presentation_authority.clone(),
-            pointer_journal: self.pointer_journal.clone(),
-            backend_ingress: self.backend_ingress.clone(),
-            pointer_receiver_attempt_issuer: Arc::clone(&self.pointer_receiver_attempt_issuer),
-            scroll_interaction: self.scroll_interaction.clone(),
+            pointer_ingress: self.pointer_ingress.clone(),
             interaction: self.interaction.clone(),
             pending_mutation: self.pending_mutation.clone(),
             close: self.close.clone(),
@@ -2092,10 +2170,6 @@ impl DockEngine {
             viewport_focus: self.viewport_focus.clone(),
             last_focus_reducer_generation: self.last_focus_reducer_generation,
             surface_recovery: self.surface_recovery.clone(),
-            last_root_recovery_anchor: self.last_root_recovery_anchor,
-            root_recovery_anchors: self.root_recovery_anchors.clone(),
-            last_surface_recovery_obligation: self.last_surface_recovery_obligation,
-            bound_surface_recoveries: self.bound_surface_recoveries.clone(),
             native_admission: self.native_admission.clone(),
             runtime_retention_revision: self.runtime_retention_revision,
             last_reducer_tick: self.last_reducer_tick,

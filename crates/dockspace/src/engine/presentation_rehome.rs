@@ -106,7 +106,7 @@ impl DockEngine {
         let crate::graph::workspace::RootPresentationOwner::Main { surface } = owner else {
             return Ok(None);
         };
-        let Some(bound) = self.bound_surface_recoveries.get(&surface) else {
+        let Some(bound) = self.surface_recovery.bound.get(&surface) else {
             return Ok(None);
         };
         let target = bound.obligation.target();
@@ -132,7 +132,7 @@ impl DockEngine {
         let crate::graph::workspace::RootPresentationOwner::Main { surface } = owner else {
             return Ok(None);
         };
-        let Some(bound) = self.bound_surface_recoveries.get(&surface) else {
+        let Some(bound) = self.surface_recovery.bound.get(&surface) else {
             return Ok(None);
         };
         let host = bound.obligation.target().host_surface();
@@ -158,7 +158,7 @@ impl DockEngine {
             crate::graph::workspace::RootPresentationOwner::Main { surface }
             | crate::graph::workspace::RootPresentationOwner::Contained { surface, .. } => surface,
         };
-        let Some(source_recovery) = self.bound_surface_recoveries.get(&source_surface) else {
+        let Some(source_recovery) = self.surface_recovery.bound.get(&source_surface) else {
             return Ok(None);
         };
         match owner {
@@ -230,7 +230,8 @@ impl DockEngine {
             return Err(DockspaceActionRejection::DockBackUnavailable { root });
         }
         let bound = self
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .get(&source.surface)
             .filter(|bound| {
                 bound.binding == source.binding && bound.obligation.id() == source.recovery
@@ -1045,7 +1046,8 @@ impl DockEngine {
             .viewport
             .authoritative_inventory_contains(pending.source_binding)
             && self
-                .bound_surface_recoveries
+                .surface_recovery
+                .bound
                 .get(&pending.source_surface)
                 .is_some_and(|bound| {
                     bound.binding == pending.source_binding

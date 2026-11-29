@@ -1,6 +1,7 @@
 //! Docking and contained placement evaluation for current pointer authority.
 
 use super::*;
+use crate::interaction::targeting::resolver::{DropRequest, DropWorkspace};
 
 impl DockEngine {
     pub(super) fn resolve_journal_drag_preview(
@@ -286,16 +287,21 @@ impl DockEngine {
             presentation.scene(),
             presentation.plan(),
             source_layout_facts,
-            &self.workspace,
-            self.version,
-            self.presentation_authority
-                .presentation_requirements
-                .workspace_index(),
-            policy,
-            session,
-            source,
-            surface_background_offer,
-            point,
+            DropWorkspace {
+                workspace: &self.workspace,
+                version: self.version,
+                index: self
+                    .presentation_authority
+                    .presentation_requirements
+                    .workspace_index(),
+                policy,
+            },
+            DropRequest {
+                session,
+                source,
+                surface_background_offer,
+                point,
+            },
             targeting,
             self.interaction.group_dock_mode(),
         )

@@ -45,7 +45,8 @@ impl DockEngine {
     fn native_stationary_source(&self, owner: GestureOwner) -> Option<ViewportBinding> {
         let binding = self.native_stationary_source_identity(owner)?;
         (self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .native_primary_press_continuity(owner.stream(), binding.window())
             && self.interaction.active_journal_capture_authority()
                 == Some(Authority::Known(PointerCaptureOwner::Native(
@@ -180,7 +181,7 @@ impl DockEngine {
         let owner = drag.owner;
         if !owner.is_desktop()
             || !matches!(owner.lease().scope(), PointerProviderScope::NativeJoined(_))
-            || self.pointer_journal.stream_device(owner.stream())
+            || self.pointer_ingress.journal.stream_device(owner.stream())
                 != Some(crate::input::journal::PointerDeviceKind::Mouse)
             || !self.pointer_continuation_source_is_current(owner)
             || !(self.presentation_authority_is_current(drag.presentation)

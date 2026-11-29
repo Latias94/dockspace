@@ -6,7 +6,9 @@ use crate::ids::{EngineAuthorityDomainId, ReducerTickId, WorkspaceRevision};
 use crate::input::intent::Authority;
 use crate::input::journal::{PointerInputLease, PointerProviderScope, PointerStreamId};
 use crate::interaction::targeting::guide::{DropGuideClusterRecord, DropGuideTargetRecord};
-use crate::interaction::targeting::resolver::{DropResolution, resolve_presented_drop};
+use crate::interaction::targeting::resolver::{
+    DropRequest, DropResolution, DropWorkspace, resolve_presented_drop,
+};
 use crate::interaction::targeting::targets::{
     DropTargetAvailability, DropTargetLocation, DropTargetRecord, DropVisual, SceneLayerKey,
 };
@@ -490,14 +492,18 @@ fn desktop_handoff_rebinds_the_source_and_discards_old_target_facts_atomically()
         scene,
         &plan,
         None,
-        &workspace,
-        drag.source_validated_at,
-        &index,
-        &DockPolicySnapshot::default(),
-        session,
-        drag.payload.clone(),
-        None,
-        point,
+        DropWorkspace {
+            workspace: &workspace,
+            version: drag.source_validated_at,
+            index: &index,
+            policy: &DockPolicySnapshot::default(),
+        },
+        DropRequest {
+            session,
+            source: drag.payload.clone(),
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("test target must resolve")
     .into_evaluation_parts();

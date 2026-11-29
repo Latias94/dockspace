@@ -51,13 +51,13 @@ impl DockEngine {
             || pending_reservation
             || pending_mutation
             || reserved_root
-            || self.surface_recovery.pending(surface).is_some()
+            || self.surface_recovery.state.pending(surface).is_some()
             || self.viewport.has_surface_establishment(surface)
             || self
                 .viewport
                 .binding_retirements()
                 .any(|(binding, _)| binding.surface() == surface)
-            || self.bound_surface_recoveries.iter().any(|(source, bound)| {
+            || self.surface_recovery.bound.iter().any(|(source, bound)| {
                 *source == surface || bound.obligation.target().host_surface() == surface
             })
             || self.viewport.native_create_sagas().any(|(_, saga)| {

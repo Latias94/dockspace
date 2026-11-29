@@ -9,6 +9,7 @@ use dockspace::ids::{FloatingPresentationId, ItemId, RootId, SurfaceId};
 use dockspace::interaction::targeting::guide::{
     DropGuideClusterRecord, DropGuideScope, DropGuideSlot, DropGuideTargetRecord,
 };
+use dockspace::interaction::targeting::resolver::{DropRequest, resolve_drop};
 use dockspace::interaction::targeting::targets::{
     DropTargetAvailability, DropTargetId, DropTargetLocation, DropTargetRecord,
     DropTargetUnavailable,
@@ -449,15 +450,17 @@ fn empty_central_root_compiles_a_center_and_four_explicit_outer_guides() {
             .capture_item_source(source_root, source_tabs, source_item)
             .expect("source item is current"),
     );
-    let query = dockspace::interaction::targeting::resolver::resolve_drop(
+    let query = resolve_drop(
         engine.scene(),
         engine.workspace(),
         engine.policy_snapshot(),
-        DragSessionId::new(engine.version().epoch(), DragGeneration::new(1)),
-        payload,
-        None,
         SURFACE,
-        point,
+        DropRequest {
+            session: DragSessionId::new(engine.version().epoch(), DragGeneration::new(1)),
+            source: payload,
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("an empty central target must bind through the normal drop resolver");
     let dockspace::interaction::targeting::resolver::DropResolution::Resolved(resolved) =

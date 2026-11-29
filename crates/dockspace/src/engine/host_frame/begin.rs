@@ -201,7 +201,7 @@ impl DockEngine {
         presentation_host: PresentationHostLease,
         observers: impl IntoIterator<Item = PresentationHostLease>,
     ) -> Result<CoreHostFramePrelude, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+        if let Some(provider) = self.pointer_ingress.journal.abandoned_host_local_provider() {
             return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
         let mut presentation_observers = BTreeSet::from([presentation_host]);
@@ -382,7 +382,7 @@ impl CoreHostFrame {
             poison: _,
         } = prelude;
         let frozen_presentation_roster = HostPresentationRoster::capture(&candidate)?;
-        let pointer_provider = candidate.pointer_journal.active_lease();
+        let pointer_provider = candidate.pointer_ingress.journal.active_lease();
         if let Some(provider) = pointer_provider {
             candidate.validate_pointer_provider_scope(provider.scope())?;
             let host = provider.scope().host();
@@ -390,7 +390,7 @@ impl CoreHostFrame {
                 return Err(EngineError::PointerProviderHostOutsideFrameScope { provider, host });
             }
         }
-        let backend_ingress = candidate.backend_ingress.active();
+        let backend_ingress = candidate.pointer_ingress.backend.active();
         if let Some(ingress) = backend_ingress {
             if ingress.presentation_host() != presentation_host {
                 return Err(EngineError::BackendIngress {
@@ -441,14 +441,14 @@ impl CoreHostFrame {
             backend_ingress_commit_guard: None,
             pending_backend_ingress: None,
             pointer_provider,
-            staged_pointer_journal: candidate.pointer_journal.clone(),
+            staged_pointer_journal: candidate.pointer_ingress.journal.clone(),
             host_pointer_commit: None,
             frozen_pointer_outputs: BTreeMap::new(),
             frozen_pointer_presentations: BTreeMap::new(),
             #[cfg(test)]
             frozen_prepared_presentations: BTreeMap::new(),
             pointer_receiver_attempt_issuer: pointer_provider
-                .map(|_| Arc::clone(&candidate.pointer_receiver_attempt_issuer)),
+                .map(|_| Arc::clone(&candidate.pointer_ingress.receiver_attempt_issuer)),
             pending_pointer_segment: None,
             pointer_segment_submitted: false,
             presentation_scopes,

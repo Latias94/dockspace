@@ -618,6 +618,99 @@ pub enum EngineError {
     },
 }
 
+impl EngineError {
+    pub(crate) const fn runtime_error_kind(&self) -> crate::runtime::DockspaceErrorKind {
+        use crate::runtime::DockspaceErrorKind;
+
+        match self {
+            Self::InvalidWorkspace(_) => DockspaceErrorKind::InvalidConfiguration,
+            Self::WorkspaceReplacementPolicyDenied { .. }
+            | Self::HostSurfaceUnavailable { .. }
+            | Self::NativeWorkspaceChildAlreadyHosted { .. }
+            | Self::NativeWorkspaceRootUnavailable { .. } => DockspaceErrorKind::OperationConflict,
+            Self::PointerJournal { source } => source.runtime_error_kind(),
+            Self::HostLocalPointerCommit { source } => source.runtime_error_kind(),
+            Self::BackendIngress { source } => source.runtime_error_kind(),
+            Self::PlatformProvider { source } => source.runtime_error_kind(),
+            Self::PointerReceiverAttempt { source } => source.runtime_error_kind(),
+            Self::HostFramePoisoned { source } => source.runtime_error_kind(),
+            Self::PointerReceiverGeometry { source } => source.runtime_error_kind(),
+            Self::HostLocalPointerProviderAbandoned { .. }
+            | Self::PresentationHostRetired { .. }
+            | Self::PresentationHostRetiredCompacted { .. }
+            | Self::GlobalFocusBindingUnavailable { .. } => DockspaceErrorKind::OperationConflict,
+            #[cfg(test)]
+            Self::HostLocalPointerProducerRequired => DockspaceErrorKind::HostProtocol,
+            Self::PointerReceiverReceipt { .. }
+            | Self::PointerProviderHostOutsideFrameScope { .. }
+            | Self::HostFramePointerProviderStale { .. }
+            | Self::HostFramePointerJournalMissing { .. }
+            | Self::HostFramePointerReceiverReceiptsMissing { .. }
+            | Self::HostFrameBackendIngressIncomplete
+            | Self::HostFrameBackendIngressUnexpected
+            | Self::SourceSequenceNotIncreasing { .. }
+            | Self::HostFrameAuthorityDomainMismatch { .. }
+            | Self::HostFrameStale { .. }
+            | Self::HostFramePredecessorStale { .. }
+            | Self::HostFramePresentationHostFrontierStale { .. }
+            | Self::HostFramePlatformProviderFrontierStale { .. }
+            | Self::HostFrameRuntimeRetentionStale { .. }
+            | Self::HostFrameRosterStale { .. }
+            | Self::HostFramePresentationObservationMissing
+            | Self::HostFrameSupplementaryPresentationObservationMissing { .. }
+            | Self::HostFrameObserverIsRenderingHost { .. }
+            | Self::HostFrameObserverDuplicate { .. }
+            | Self::HostFramePresentationScopeStale { .. }
+            | Self::HostFrameSupplementaryPresentationScopeStale { .. }
+            | Self::HostFrameContributionRosterIncomplete { .. }
+            | Self::HostFramePresentationObligationRosterIncomplete { .. } => {
+                DockspaceErrorKind::HostProtocol
+            }
+            Self::EngineAuthorityDomainExhausted
+            | Self::InputSequenceExhausted
+            | Self::ReducerTickExhausted
+            | Self::PresentationOutputSerialExhausted
+            | Self::PresentationSurfaceIdentityExhausted
+            | Self::PresentationRootIdentityExhausted
+            | Self::PresentationFloatingIdentityExhausted
+            | Self::PresentationLedger { .. }
+            | Self::HostLocalPointerRetirementExternalObligation { .. }
+            | Self::BackendIngressProviderMismatch { .. }
+            | Self::JournalPresentationSnapshot { .. }
+            | Self::PointerInteractionInvariant { .. }
+            | Self::SurfaceRecoveryObligationExhausted { .. }
+            | Self::RootRecoveryAnchorExhausted { .. }
+            | Self::RuntimeRetentionRevisionExhausted
+            | Self::ReductionCauseInvariant { .. }
+            | Self::WorkspaceEpochExhausted { .. }
+            | Self::WorkspaceOpenItemGenerationExhausted { .. }
+            | Self::WorkspaceRevisionExhausted { .. }
+            | Self::PresentationRequirementRevisionExhausted { .. }
+            | Self::PresentationConfigRevisionExhausted { .. }
+            | Self::PolicyRevisionExhausted { .. }
+            | Self::PresentationRequirementInvariant { .. }
+            | Self::ClosePlanInvariant { .. }
+            | Self::SurfaceContributionInvariant { .. }
+            | Self::SurfaceContributionBatchInvariant { .. }
+            | Self::SurfacePresentationObservationBatchInvariant { .. }
+            | Self::PresentationHostRetirementInvariant { .. }
+            | Self::Command { .. }
+            | Self::WorkspaceCommandPreflight { .. }
+            | Self::MissingCommandOutcome { .. }
+            | Self::SurfaceSceneRevisionExhausted { .. }
+            | Self::Interaction { .. }
+            | Self::DropResolution { .. }
+            | Self::Viewport { .. }
+            | Self::ViewportFocus { .. }
+            | Self::CausedViewportFocus { .. }
+            | Self::SurfaceRoster { .. }
+            | Self::SurfaceRecovery { .. }
+            | Self::MissingSurfaceRoster { .. }
+            | Self::ConflictingSurfaceRecovery { .. } => DockspaceErrorKind::Internal,
+        }
+    }
+}
+
 pub(super) fn presentation_ledger_error(source: PresentationLedgerError) -> EngineError {
     match source {
         PresentationLedgerError::HostRetired {

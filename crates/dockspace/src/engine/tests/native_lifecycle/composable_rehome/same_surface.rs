@@ -99,7 +99,8 @@ fn same_surface_floating_of_a_sole_nested_tab_preserves_binding_without_a_rehome
         assert_eq!(
             fixture
                 .engine
-                .bound_surface_recoveries
+                .surface_recovery
+                .bound
                 .get(&SOURCE_SURFACE)
                 .map(|bound| bound.binding),
             Some(source)
@@ -261,7 +262,8 @@ fn same_surface_move_to_a_contained_peer_preserves_binding_and_exact_payload_sco
         assert_eq!(
             fixture
                 .engine
-                .bound_surface_recoveries
+                .surface_recovery
+                .bound
                 .get(&SOURCE_SURFACE)
                 .map(|bound| bound.binding),
             Some(source)

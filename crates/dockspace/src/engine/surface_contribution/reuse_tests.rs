@@ -755,7 +755,7 @@ fn retained_facts_use_current_drop_policy_without_reauthorizing_old_output() {
     use crate::graph::command::{DockTarget, MovePayload, WorkspaceCommand};
     use crate::interaction::targeting::guide::{DropGuideScope, DropGuideSlot};
     use crate::interaction::targeting::resolver::{
-        DropRejectionReason, DropResolution, resolve_drop,
+        DropRejectionReason, DropRequest, DropResolution, resolve_drop,
     };
     use crate::interaction::{DragGeneration, DragSessionId};
     use crate::policy::{DockTargetRule, DockTargetRuleKey, PolicyRejection};
@@ -810,16 +810,18 @@ fn retained_facts_use_current_drop_policy_without_reauthorizing_old_output() {
             engine.scene(),
             engine.workspace(),
             engine.policy_snapshot(),
-            DragSessionId::new(engine.version().epoch(), DragGeneration::new(1)),
-            MovePayload::Item(
-                engine
-                    .workspace()
-                    .capture_item_source(ROOT, source_tabs, SOURCE)
-                    .unwrap(),
-            ),
-            None,
             SURFACE,
-            point,
+            DropRequest {
+                session: DragSessionId::new(engine.version().epoch(), DragGeneration::new(1)),
+                source: MovePayload::Item(
+                    engine
+                        .workspace()
+                        .capture_item_source(ROOT, source_tabs, SOURCE)
+                        .unwrap(),
+                ),
+                surface_background_offer: None,
+                point,
+            },
         )
         .unwrap()
     };

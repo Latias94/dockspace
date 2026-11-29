@@ -3,6 +3,7 @@ use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use crate::graph::{Axis, ContainedFloating, RootRecord, SurfacePresentation};
 use crate::ids::TabKey;
 use crate::ids::{ItemId, WorkspaceEpoch, WorkspaceRevision};
+use crate::interaction::targeting::resolver::{DropRequest, DropWorkspace, resolve_presented_drop};
 use crate::interaction::targeting::targets::DropTargetLocation;
 use crate::interaction::{DragGeneration, DragSessionId};
 use crate::policy::{DockPolicy, TabBarInteraction, TabBarPolicy, TabBarVisibility};
@@ -1660,18 +1661,22 @@ fn measured_future_drop_preview_does_not_reindex_the_candidate_workspace() {
         let stamp = SurfaceSceneStamp::new(measurements.ticket(), SurfaceSceneRevision::new(1));
 
         crate::interaction::targeting::resolver::structural_work::reset();
-        let query = crate::interaction::targeting::resolver::resolve_presented_drop(
+        let query = resolve_presented_drop(
             stamp,
             &plan,
             plan.layout_facts(),
-            &workspace,
-            version(),
-            manifest.workspace_index(),
-            &policy,
-            DragSessionId::new(version().epoch(), DragGeneration::new(1)),
-            crate::graph::command::MovePayload::Item(source),
-            None,
-            point,
+            DropWorkspace {
+                workspace: &workspace,
+                version: version(),
+                index: manifest.workspace_index(),
+                policy: &policy,
+            },
+            DropRequest {
+                session: DragSessionId::new(version().epoch(), DragGeneration::new(1)),
+                source: crate::graph::command::MovePayload::Item(source),
+                surface_background_offer: None,
+                point,
+            },
         )
         .expect("measured edge preview should resolve");
         assert!(matches!(

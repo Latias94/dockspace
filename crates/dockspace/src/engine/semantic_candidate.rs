@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Policy and event buffers for one workspace mutation during semantic reduction.
+pub(super) struct LocalWorkspaceReduction<'a> {
+    pub(super) input: InputSequence,
+    pub(super) policy: &'a DockPolicySnapshot,
+    pub(super) events: &'a mut Vec<WorkspaceEvent>,
+    pub(super) interaction_events: &'a mut Vec<InteractionEvent>,
+}
+
 impl DockEngine {
     pub(super) fn tab_content_focus_target(
         &self,
@@ -128,17 +136,13 @@ impl DockEngine {
         Ok(candidate)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_local_scene_tab_select(
         &mut self,
-        input: InputSequence,
         focus_causal: FocusCausalStamp,
         expected: WorkspaceVersion,
         scene: SurfaceSceneStamp,
         selection: LocalTabSelection,
-        policy: &DockPolicySnapshot,
-        events: &mut Vec<WorkspaceEvent>,
-        interaction_events: &mut Vec<InteractionEvent>,
+        reduction: LocalWorkspaceReduction<'_>,
     ) -> Result<InputOutcome, EngineError> {
         if expected != self.version {
             return Ok(InputOutcome::StaleRejected {
@@ -151,27 +155,15 @@ impl DockEngine {
             Ok(candidate) => candidate.frozen_witness(),
             Err(error) => return Ok(self.candidate_action_rejection(error)),
         };
-        self.select_tab_from_candidate(
-            input,
-            focus_causal,
-            &candidate,
-            selection,
-            policy,
-            events,
-            interaction_events,
-        )
+        self.select_tab_from_candidate(focus_causal, &candidate, selection, reduction)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn select_tab_from_candidate(
         &mut self,
-        input: InputSequence,
         focus_causal: FocusCausalStamp,
         candidate: &crate::presentation::scene::SurfacePlanScene,
         selection: LocalTabSelection,
-        policy: &DockPolicySnapshot,
-        events: &mut Vec<WorkspaceEvent>,
-        interaction_events: &mut Vec<InteractionEvent>,
+        reduction: LocalWorkspaceReduction<'_>,
     ) -> Result<InputOutcome, EngineError> {
         let scene = candidate.stamp();
         let tab = selection.target();
@@ -303,23 +295,16 @@ impl DockEngine {
 
         let selection_command = WorkspaceCommand::Select { source };
         let outcome = if let Some(raise) = raise {
-            self.reduce_local_contained_tab_select(
-                input,
-                raise,
-                selection_command,
-                policy,
-                events,
-                interaction_events,
-            )?
+            self.reduce_local_contained_tab_select(raise, selection_command, reduction)?
         } else {
             self.reduce_workspace_command(
-                input,
+                reduction.input,
                 self.version,
                 self.version,
                 &selection_command,
-                policy,
-                events,
-                interaction_events,
+                reduction.policy,
+                reduction.events,
+                reduction.interaction_events,
             )?
         };
         if matches!(&outcome, InputOutcome::CommandProcessed { .. }) {
@@ -364,16 +349,18 @@ impl DockEngine {
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn reduce_local_contained_tab_select(
         &mut self,
-        input: InputSequence,
         raise: WorkspaceCommand,
         selection: WorkspaceCommand,
-        policy: &DockPolicySnapshot,
-        events: &mut Vec<WorkspaceEvent>,
-        interaction_events: &mut Vec<InteractionEvent>,
+        reduction: LocalWorkspaceReduction<'_>,
     ) -> Result<InputOutcome, EngineError> {
+        let LocalWorkspaceReduction {
+            input,
+            policy,
+            events,
+            interaction_events,
+        } = reduction;
         let prepared = match crate::graph::operation::prepare_transaction(
             &self.workspace,
             policy,
@@ -455,10 +442,8 @@ impl DockEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_local_tab_chrome_action(
         &mut self,
-        cause: ReductionCause,
         focus_causal: FocusCausalStamp,
         expected: WorkspaceVersion,
         scene: SurfaceSceneStamp,
@@ -476,26 +461,18 @@ impl DockEngine {
             Ok(candidate) => candidate.frozen_witness(),
             Err(error) => return Ok(self.candidate_action_rejection(error)),
         };
-        self.apply_tab_chrome_from_candidate(
-            cause,
-            focus_causal,
-            &candidate,
-            action,
-            policy,
-            events,
-        )
+        self.apply_tab_chrome_from_candidate(focus_causal, &candidate, action, policy, events)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_tab_chrome_from_candidate(
         &mut self,
-        cause: ReductionCause,
         focus_causal: FocusCausalStamp,
         candidate: &crate::presentation::scene::SurfacePlanScene,
         action: &LocalTabChromeAction,
         policy: &DockPolicySnapshot,
         events: &mut Vec<WorkspaceEvent>,
     ) -> Result<InputOutcome, EngineError> {
+        let cause = focus_causal.cause();
         let plan = candidate.plan();
         let outcome = match action {
             LocalTabChromeAction::ActivateControl(control) => {
@@ -621,17 +598,13 @@ impl DockEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_local_splitter_adjustment_input(
         &mut self,
-        input: InputSequence,
         expected: WorkspaceVersion,
         scene: SurfaceSceneStamp,
         splitter: SplitterSceneId,
         adjustment: ResizeAdjustment,
-        policy: &DockPolicySnapshot,
-        events: &mut Vec<WorkspaceEvent>,
-        interaction_events: &mut Vec<InteractionEvent>,
+        reduction: LocalWorkspaceReduction<'_>,
     ) -> Result<InputOutcome, EngineError> {
         if expected != self.version {
             return Ok(InputOutcome::StaleRejected {
@@ -640,14 +613,16 @@ impl DockEngine {
             });
         }
         let outcome = self.adjust_splitter_resize(
-            input,
+            pointer_splitter::SplitterAdjustment {
+                input: reduction.input,
+                splitter,
+                adjustment,
+            },
             scene,
-            splitter,
-            adjustment,
             SplitterAdjustmentAuthority::CurrentCandidate,
-            policy,
-            events,
-            interaction_events,
+            reduction.policy,
+            reduction.events,
+            reduction.interaction_events,
         )?;
         Ok(InputOutcome::InteractionProcessed {
             outcome,
@@ -655,18 +630,14 @@ impl DockEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_local_splitter_junction_adjustment_input(
         &mut self,
-        input: InputSequence,
         expected: WorkspaceVersion,
         scene: SurfaceSceneStamp,
         junction: crate::presentation::scene::SplitterJunctionId,
         axis: crate::model::DockspaceAxis,
         adjustment: ResizeAdjustment,
-        policy: &DockPolicySnapshot,
-        events: &mut Vec<WorkspaceEvent>,
-        interaction_events: &mut Vec<InteractionEvent>,
+        reduction: LocalWorkspaceReduction<'_>,
     ) -> Result<InputOutcome, EngineError> {
         if expected != self.version {
             return Ok(InputOutcome::StaleRejected {
@@ -675,14 +646,16 @@ impl DockEngine {
             });
         }
         let outcome = self.adjust_splitter_junction_resize(
-            input,
+            pointer_splitter::SplitterJunctionAdjustment {
+                input: reduction.input,
+                junction,
+                axis,
+                adjustment,
+            },
             scene,
-            junction,
-            axis,
-            adjustment,
-            policy,
-            events,
-            interaction_events,
+            reduction.policy,
+            reduction.events,
+            reduction.interaction_events,
         )?;
         Ok(InputOutcome::InteractionProcessed {
             outcome,

@@ -626,7 +626,8 @@ impl DockEngine {
                 recovery_obligation,
             } => {
                 if !self
-                    .bound_surface_recoveries
+                    .surface_recovery
+                    .bound
                     .get(&surface)
                     .is_some_and(|bound| {
                         bound.binding == origin.binding()
@@ -656,11 +657,12 @@ impl DockEngine {
                         detail: source.detail(),
                     })?;
                 let bound = self
-                    .bound_surface_recoveries
+                    .surface_recovery
+                    .bound
                     .get_mut(&surface)
                     .expect("the recovery authority was validated above");
                 bound.binding = binding;
-                self.surface_recovery.complete_pending(surface);
+                self.surface_recovery.state.complete_pending(surface);
                 self.reconcile_viewport_focus_authority();
                 if let Some((focus_causal, pane)) = barrier.recovery_activation {
                     let _ = self.start_viewport_activation(

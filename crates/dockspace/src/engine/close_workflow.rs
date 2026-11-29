@@ -1760,7 +1760,8 @@ impl DockEngine {
             }
             SurfaceCloseRequest::RecoverPresentation => {
                 let bound = self
-                    .bound_surface_recoveries
+                    .surface_recovery
+                    .bound
                     .get(&surface)
                     .filter(|bound| bound.binding == binding)
                     .ok_or(SurfaceCloseRequestRejection::RehomeProgramUnavailable)?;

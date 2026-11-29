@@ -236,7 +236,8 @@ fn native_tab_source(
     assert!(
         fixture
             .engine
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .contains_key(&SOURCE_SURFACE)
     );
     let _ = fixture.engine.viewport.take_new_effects();
@@ -281,7 +282,8 @@ fn assert_source_retained(
     assert!(
         fixture
             .engine
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .contains_key(&SOURCE_SURFACE)
     );
 }
@@ -708,7 +710,8 @@ fn check_nonvacant_source(remainder: SourceRemainder) {
         assert!(
             fixture
                 .engine
-                .bound_surface_recoveries
+                .surface_recovery
+                .bound
                 .contains_key(&SOURCE_SURFACE)
         );
         assert_no_source_release(&moved, source);

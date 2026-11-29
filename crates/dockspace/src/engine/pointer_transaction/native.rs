@@ -215,7 +215,8 @@ impl DockEngine {
             .surface_recovery_target(drag.source_surface)
             .map(|target| target.anchor())
             .or_else(|| {
-                self.root_recovery_anchors
+                self.surface_recovery
+                    .anchors
                     .get(&drag.source_surface)
                     .copied()
             });

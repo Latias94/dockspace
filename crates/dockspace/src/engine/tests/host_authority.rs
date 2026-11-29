@@ -1,6 +1,7 @@
 //! Host-frame, provider, identity, and presentation authority tests.
 
 use super::*;
+use crate::engine::pointer_contained::ContainedGesturePress;
 use crate::input::journal::{
     FiniteScrollVector, HostLocalPointerRetirementDisposition, ScrollModifiers, ScrollMomentum,
 };
@@ -2127,12 +2128,14 @@ fn journal_tab_and_contained_activation_keep_one_outer_engine_clone() {
         .activate_prepared_journal_contained_gesture(
             tab_strip_test_cause(),
             tab_strip_test_focus_causal(),
-            SourcePressIntent::Activate,
-            owner,
-            Authority::Known(PointerCaptureOwner::ProviderEndpoint),
-            JournalDragThresholdOrigin::HostLocal {
-                surface: SOURCE_SURFACE,
-                position: title_point,
+            ContainedGesturePress {
+                intent: SourcePressIntent::Activate,
+                owner,
+                capture_authority: Authority::Known(PointerCaptureOwner::ProviderEndpoint),
+                threshold_origin: JournalDragThresholdOrigin::HostLocal {
+                    surface: SOURCE_SURFACE,
+                    position: title_point,
+                },
             },
             prepared,
             &policy,

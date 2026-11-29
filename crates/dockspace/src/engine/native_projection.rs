@@ -204,7 +204,7 @@ impl DockEngine {
         let obligation = prepared.recovery_obligation();
         if obligation.authority_domain() != self.authority_domain
             || obligation.request().source_surface() != surface
-            || self.bound_surface_recoveries.contains_key(&surface)
+            || self.surface_recovery.bound.contains_key(&surface)
             || Self::recovery_policy_request(
                 &publication.workspace,
                 surface,

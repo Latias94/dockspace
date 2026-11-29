@@ -75,9 +75,9 @@ impl DockEngine {
         }
         self.workspace = replacement;
         self.host_surfaces = host_surfaces;
-        self.surface_recovery.clear();
-        self.root_recovery_anchors.clear();
-        self.bound_surface_recoveries.clear();
+        self.surface_recovery.state.clear();
+        self.surface_recovery.anchors.clear();
+        self.surface_recovery.bound.clear();
         self.native_admission.clear();
         self.issue_root_recovery_anchors(input, rebound_root_surfaces)?;
         if let Some(plan) = native_surfaces {
@@ -86,7 +86,7 @@ impl DockEngine {
                     record.role() == ViewportRole::Root
                         && record.ownership()
                             == crate::platform::registry::ViewportOwnership::External
-                }) || !self.root_recovery_anchors.contains_key(&root)
+                }) || !self.surface_recovery.anchors.contains_key(&root)
                 {
                     return Err(EngineError::NativeWorkspaceRootUnavailable {
                         input,
@@ -96,7 +96,7 @@ impl DockEngine {
             }
             for child in &plan.children {
                 if self.viewport.viewport(child.surface).is_some()
-                    || self.root_recovery_anchors.contains_key(&child.surface)
+                    || self.surface_recovery.anchors.contains_key(&child.surface)
                 {
                     return Err(EngineError::NativeWorkspaceChildAlreadyHosted {
                         input,
@@ -112,7 +112,7 @@ impl DockEngine {
                 let roster = self
                     .capture_surface_roster(child.surface)
                     .map_err(|source| EngineError::SurfaceRoster { input, source })?;
-                if !self.surface_recovery.defer(roster) {
+                if !self.surface_recovery.state.defer(roster) {
                     return Err(EngineError::ConflictingSurfaceRecovery {
                         input,
                         surface: child.surface,

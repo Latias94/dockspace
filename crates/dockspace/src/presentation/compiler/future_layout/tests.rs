@@ -12,7 +12,7 @@ use crate::ids::{
     EngineAuthorityDomainId, FloatingPresentationId, ItemId, NodeId, RootId, SurfaceId, TabKey,
 };
 use crate::interaction::targeting::resolver::{
-    DropResolution, ResolvedDrop, resolve_presented_drop,
+    DropRequest, DropResolution, DropWorkspace, ResolvedDrop, resolve_presented_drop,
 };
 use crate::interaction::targeting::targets::{DropTargetId, DropTargetKind};
 use crate::interaction::{DragGeneration, DragSessionId};
@@ -220,14 +220,18 @@ fn resolve_target(
         ),
         target_plan,
         source_plan.layout_facts(),
-        workspace,
-        version,
-        &WorkspaceIndex::build(workspace, version).unwrap(),
-        policy,
-        DragSessionId::new(version.epoch(), DragGeneration::new(1)),
-        payload,
-        None,
-        point,
+        DropWorkspace {
+            workspace,
+            version,
+            index: &WorkspaceIndex::build(workspace, version).unwrap(),
+            policy,
+        },
+        DropRequest {
+            session: DragSessionId::new(version.epoch(), DragGeneration::new(1)),
+            source: payload,
+            surface_background_offer: None,
+            point,
+        },
     )
     .unwrap();
     match query.into_evaluation_parts().0 {
@@ -608,18 +612,22 @@ fn check_contained_bar_merge_preview(
         ),
         &plan,
         plan.layout_facts(),
-        &workspace,
-        version,
-        &WorkspaceIndex::build(&workspace, version).unwrap(),
-        &policy,
-        DragSessionId::new(version.epoch(), DragGeneration::new(1)),
-        MovePayload::Tabs(
-            workspace
-                .capture_node_source(floating_root, source)
-                .unwrap(),
-        ),
-        None,
-        point,
+        DropWorkspace {
+            workspace: &workspace,
+            version,
+            index: &WorkspaceIndex::build(&workspace, version).unwrap(),
+            policy: &policy,
+        },
+        DropRequest {
+            session: DragSessionId::new(version.epoch(), DragGeneration::new(1)),
+            source: MovePayload::Tabs(
+                workspace
+                    .capture_node_source(floating_root, source)
+                    .unwrap(),
+            ),
+            surface_background_offer: None,
+            point,
+        },
     )
     .expect("a tab-bar visibility change must preserve a legal whole-window merge preview");
     let DropResolution::Resolved(resolved) = query.resolution() else {
@@ -731,14 +739,18 @@ fn check_after_tabs_preview(tail_scrolled: bool) {
         ),
         &plan,
         plan.layout_facts(),
-        &workspace,
-        version,
-        &WorkspaceIndex::build(&workspace, version).unwrap(),
-        &policy,
-        DragSessionId::new(version.epoch(), DragGeneration::new(1)),
-        MovePayload::Item(workspace.capture_item_source(ROOT, source, MOVED).unwrap()),
-        None,
-        point,
+        DropWorkspace {
+            workspace: &workspace,
+            version,
+            index: &WorkspaceIndex::build(&workspace, version).unwrap(),
+            policy: &policy,
+        },
+        DropRequest {
+            session: DragSessionId::new(version.epoch(), DragGeneration::new(1)),
+            source: MovePayload::Item(workspace.capture_item_source(ROOT, source, MOVED).unwrap()),
+            surface_background_offer: None,
+            point,
+        },
     )
     .unwrap();
     let DropResolution::Resolved(resolved) = query.resolution() else {

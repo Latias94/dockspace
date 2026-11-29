@@ -48,7 +48,7 @@ impl DockEngine {
 
         initialize: impl FnOnce(&mut BackendIngressRecorder) -> Result<(), BackendIngressError>,
     ) -> Result<BackendIngressRecorder, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+        if let Some(provider) = self.pointer_ingress.journal.abandoned_host_local_provider() {
             return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
         let mut candidate = self.candidate();
@@ -62,14 +62,16 @@ impl DockEngine {
             .create_platform_provider()
             .map_err(|source| platform_enrollment_error(candidate.last_input, source))?;
         let pointer = candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .create_provider(
                 PointerProviderScope::NativeJoined(presentation_host),
                 pointer_committed_through,
             )
             .map_err(|source| EngineError::PointerJournal { source })?;
         let mut recorder = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .enroll(
                 platform,
                 pointer,
@@ -85,19 +87,19 @@ impl DockEngine {
     /// Returns the active joined native provider pair, when enrolled.
     #[must_use]
     pub const fn backend_ingress_provider(&self) -> Option<BackendIngressLease> {
-        self.backend_ingress.active()
+        self.pointer_ingress.backend.active()
     }
 
     /// Returns the last backend ordinal published by a complete host frame.
     #[must_use]
     pub const fn backend_ingress_committed_through(&self) -> BackendIngressOrdinal {
-        self.backend_ingress.committed_through()
+        self.pointer_ingress.backend.committed_through()
     }
 
     /// Returns an exact provider-bound proof suitable for recorder prefix reclamation.
     #[must_use]
     pub fn backend_ingress_commit_watermark(&self) -> Option<BackendIngressCommitWatermark> {
-        self.backend_ingress.commit_watermark()
+        self.pointer_ingress.backend.commit_watermark()
     }
 
     /// Atomically settles one recorder-reclaimed prefix and its binding quiescence facts.
@@ -122,7 +124,8 @@ impl DockEngine {
     ) -> Result<Vec<ViewportBinding>, EngineError> {
         let mut candidate = self.candidate();
         candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .commit_prefix_retirement(receipt)
             .map_err(|source| EngineError::BackendIngress { source })?;
         let lease = receipt.lease().ok_or(EngineError::BackendIngress {
@@ -182,12 +185,13 @@ impl DockEngine {
         recorder: &mut BackendIngressRecorder,
         entry: HostPresentationObservationEntry,
     ) -> Result<BackendIngressOrdinal, EngineError> {
-        let expected = self
-            .backend_ingress
-            .active()
-            .ok_or(EngineError::BackendIngress {
-                source: BackendIngressError::ProviderUnavailable,
-            })?;
+        let expected =
+            self.pointer_ingress
+                .backend
+                .active()
+                .ok_or(EngineError::BackendIngress {
+                    source: BackendIngressError::ProviderUnavailable,
+                })?;
         let submitted = recorder.lease();
         if submitted != expected {
             return Err(EngineError::BackendIngress {
@@ -237,7 +241,8 @@ impl DockEngine {
         let (mut candidate, platform_ticket, transition) =
             self.prepare_joined_backend_provider_replacement(drained)?;
         let ticket = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .reserve_replacement(platform_ticket, drained)
             .map_err(|source| EngineError::BackendIngress { source })?;
         self.publish_candidate(candidate);
@@ -258,7 +263,8 @@ impl DockEngine {
     ) -> Result<BackendIngressProviderReplacementTicket, EngineError> {
         let mut candidate = self.candidate();
         let ticket = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .reissue_replacement_ticket()
             .map_err(|source| EngineError::BackendIngress { source })?;
         let (authority_domain, handoff, generation, monitor) =
@@ -266,7 +272,8 @@ impl DockEngine {
                 source: BackendIngressError::ProviderReplacementTicketConsumed,
             })?;
         let platform_ticket = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .replacement_state(authority_domain, handoff, generation, monitor)
             .map_err(|source| EngineError::BackendIngress { source })?
             .platform();
@@ -302,7 +309,8 @@ impl DockEngine {
         let before_viewport_focus = self.viewport_focus.clone();
         let mut candidate = self.candidate();
         let replacement = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .pending_replacement_state()
             .map_err(|source| EngineError::BackendIngress { source })?;
         let predecessor = replacement.predecessor();
@@ -322,11 +330,13 @@ impl DockEngine {
             .viewport
             .compact_quiesced_backend_effect_provider(&drain);
         candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .compact_quiesced_backend(&drain)
             .map_err(|source| EngineError::PointerJournal { source })?;
         candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .abort_replacement(replacement.handoff())
             .map_err(|source| EngineError::BackendIngress { source })?;
         candidate.advance_runtime_retention_revision()?;
@@ -384,7 +394,7 @@ impl DockEngine {
     pub fn reap_abandoned_backend_ingress_provider_replacement(
         &mut self,
     ) -> Result<Option<EngineTransition>, EngineError> {
-        if !self.backend_ingress.replacement_ticket_abandoned() {
+        if !self.pointer_ingress.backend.replacement_ticket_abandoned() {
             return Ok(None);
         }
         self.abort_backend_ingress_provider_replacement().map(Some)
@@ -400,7 +410,7 @@ impl DockEngine {
             .map_err(|source| EngineError::BackendIngress { source })?;
         let drained_ingress = drained_backend.lease();
         let provider = drained_ingress.platform_provider();
-        match self.backend_ingress.active() {
+        match self.pointer_ingress.backend.active() {
             Some(active) if active != drained_ingress => {
                 return Err(EngineError::BackendIngress {
                     source: BackendIngressError::ProviderLeaseMismatch {
@@ -416,7 +426,7 @@ impl DockEngine {
             }
             Some(_) => {}
         }
-        let committed = self.backend_ingress.committed_through();
+        let committed = self.pointer_ingress.backend.committed_through();
         if drained_backend.recorded_through() < committed {
             return Err(EngineError::BackendIngress {
                 source: BackendIngressError::CommittedWatermarkAhead {
@@ -439,17 +449,20 @@ impl DockEngine {
         let mut interaction_events = Vec::new();
 
         candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .revoke(drained_ingress)
             .map_err(|source| EngineError::BackendIngress { source })?;
 
         if let Some(pointer_provider) = candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .active_lease()
             .filter(|lease| *lease == drained_ingress.pointer_provider())
         {
             candidate
-                .pointer_journal
+                .pointer_ingress
+                .journal
                 .retire_provider(pointer_provider)
                 .map_err(|source| EngineError::PointerJournal { source })?;
             candidate.cancel_retired_pointer_owner(
@@ -559,7 +572,8 @@ impl DockEngine {
                 source: BackendIngressError::ProviderReplacementTicketConsumed,
             })?;
         let replacement = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .replacement_state(authority_domain, handoff, generation, monitor)
             .map_err(|source| EngineError::BackendIngress { source })?;
         let platform_ticket = replacement.platform();
@@ -584,19 +598,22 @@ impl DockEngine {
             .viewport
             .compact_quiesced_backend_effect_provider(&predecessor_drain);
         candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .compact_quiesced_backend(&predecessor_drain)
             .map_err(|source| EngineError::PointerJournal { source })?;
         let pointer_committed_through = replacement.pointer_through();
         let pointer = candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .create_provider(
                 PointerProviderScope::NativeJoined(presentation_host),
                 pointer_committed_through,
             )
             .map_err(|source| EngineError::PointerJournal { source })?;
         let recorder = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .enroll(
                 platform,
                 pointer,
@@ -605,7 +622,8 @@ impl DockEngine {
             )
             .map_err(|source| EngineError::BackendIngress { source })?;
         candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .complete_replacement(authority_domain, handoff, generation, monitor)
             .map_err(|source| EngineError::BackendIngress { source })?;
         let consumed = ticket.consume();
@@ -623,7 +641,8 @@ impl DockEngine {
     ) -> Result<PointerInputLease, EngineError> {
         let scope = PointerProviderScope::NativeJoined(host);
         self.validate_pointer_provider_scope(scope)?;
-        self.pointer_journal
+        self.pointer_ingress
+            .journal
             .create_provider(scope, committed_through)
             .map_err(|source| EngineError::PointerJournal { source })
     }
@@ -638,17 +657,19 @@ impl DockEngine {
         host: PresentationHostLease,
         committed_through: PointerEdgeSequence,
     ) -> Result<HostLocalPointerProvider, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+        if let Some(provider) = self.pointer_ingress.journal.abandoned_host_local_provider() {
             return Err(EngineError::HostLocalPointerProviderAbandoned { provider });
         }
         let scope = PointerProviderScope::HostLocal(host);
         self.validate_pointer_provider_scope(scope)?;
         let lease = self
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .create_provider(scope, committed_through)
             .map_err(|source| EngineError::PointerJournal { source })?;
         let provider = HostLocalPointerProvider::new(lease, committed_through);
-        self.pointer_journal
+        self.pointer_ingress
+            .journal
             .bind_host_local_producer(lease, provider.monitor());
         Ok(provider)
     }
@@ -657,7 +678,7 @@ impl DockEngine {
     /// one.
     #[must_use]
     pub const fn pointer_provider(&self) -> Option<PointerInputLease> {
-        self.pointer_journal.active_lease()
+        self.pointer_ingress.journal.active_lease()
     }
 
     /// Returns the active provider's scope-relative aggregate button authority.
@@ -667,7 +688,7 @@ impl DockEngine {
     #[must_use]
     #[cfg(test)]
     pub fn pointer_button_authority(&self) -> crate::input::journal::AnyButtonDownAuthority {
-        self.pointer_journal.button_authority()
+        self.pointer_ingress.journal.button_authority()
     }
 
     /// Permanently retires the exact native pointer provider used by a test.
@@ -695,17 +716,20 @@ impl DockEngine {
             .ok_or(EngineError::ReducerTickExhausted)?;
         candidate.last_reducer_tick = tick;
         if let Some(ingress) = candidate
-            .backend_ingress
+            .pointer_ingress
+            .backend
             .active()
             .filter(|ingress| ingress.pointer_provider() == provider)
         {
             candidate
-                .backend_ingress
+                .pointer_ingress
+                .backend
                 .revoke(ingress)
                 .map_err(|source| EngineError::BackendIngress { source })?;
         }
         candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .retire_provider(provider)
             .map_err(|source| EngineError::PointerJournal { source })?;
 
@@ -770,7 +794,8 @@ impl DockEngine {
         let effect_boundary = self.viewport.latest_effect_id();
         let mut candidate = self.candidate();
         let disposition = candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .retire_quiesced_host_local(receipt)
             .map_err(|source| EngineError::PointerJournal { source })?;
         candidate.advance_runtime_retention_revision()?;
@@ -810,11 +835,12 @@ impl DockEngine {
     pub fn reap_abandoned_host_local_pointer_provider(
         &mut self,
     ) -> Result<Option<HostLocalPointerRetirementOutcome>, EngineError> {
-        if let Some(provider) = self.pointer_journal.abandoned_host_local_provider() {
+        if let Some(provider) = self.pointer_ingress.journal.abandoned_host_local_provider() {
             let effect_boundary = self.viewport.latest_effect_id();
             let mut candidate = self.candidate();
             candidate
-                .pointer_journal
+                .pointer_ingress
+                .journal
                 .retire_abandoned_active_host_local(provider)
                 .map_err(|source| EngineError::PointerJournal { source })?;
             candidate.advance_runtime_retention_revision()?;
@@ -826,12 +852,17 @@ impl DockEngine {
             self.publish_candidate(candidate);
             return Ok(Some(outcome));
         }
-        let Some(provider) = self.pointer_journal.abandoned_retired_host_local_provider() else {
+        let Some(provider) = self
+            .pointer_ingress
+            .journal
+            .abandoned_retired_host_local_provider()
+        else {
             return Ok(None);
         };
         let mut candidate = self.candidate();
         candidate
-            .pointer_journal
+            .pointer_ingress
+            .journal
             .compact_abandoned_retired_host_local(provider)
             .map_err(|source| EngineError::PointerJournal { source })?;
         candidate.advance_runtime_retention_revision()?;
@@ -901,7 +932,7 @@ impl DockEngine {
         cause: ReductionCause,
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<Option<PointerInputLease>, EngineError> {
-        let Some(provider) = self.pointer_journal.active_lease() else {
+        let Some(provider) = self.pointer_ingress.journal.active_lease() else {
             return Ok(None);
         };
         if self
@@ -915,7 +946,8 @@ impl DockEngine {
         // rejection is a lifecycle revocation rather than malformed adapter
         // input. Publish the tombstone in the same candidate that changed the
         // presentation-host authority.
-        self.pointer_journal
+        self.pointer_ingress
+            .journal
             .retire_provider(provider)
             .map_err(|source| EngineError::PointerJournal { source })?;
         self.cancel_retired_pointer_owner(

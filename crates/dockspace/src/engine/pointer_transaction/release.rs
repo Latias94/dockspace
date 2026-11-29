@@ -1,6 +1,8 @@
 //! Preview qualification and terminal pointer delivery.
 
 use super::*;
+use crate::engine::pointer_contained::ContainedTransformRelease;
+use crate::engine::pointer_splitter::SplitterResizeRelease;
 
 impl DockEngine {
     pub(super) fn reduce_journal_primary_release(
@@ -145,9 +147,11 @@ impl DockEngine {
             }
             InteractionStatus::Resizing { session } => {
                 outcomes.push(self.finish_journal_resize_release(
-                    cause,
-                    owner,
-                    session,
+                    SplitterResizeRelease {
+                        cause,
+                        owner,
+                        session,
+                    },
                     edge,
                     policy,
                     events,
@@ -156,9 +160,11 @@ impl DockEngine {
             }
             InteractionStatus::ContainedTransforming { session } => {
                 outcomes.extend(self.finish_journal_contained_transform_release(
-                    cause,
-                    owner,
-                    session,
+                    ContainedTransformRelease {
+                        cause,
+                        owner,
+                        session,
+                    },
                     edge,
                     policy,
                     events,
@@ -415,7 +421,8 @@ impl DockEngine {
 
     fn drag_empties_native_child_source(&self, drag: &crate::interaction::ActiveDrag) -> bool {
         if !self
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .contains_key(&drag.source_surface)
         {
             return false;

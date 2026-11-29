@@ -1925,7 +1925,8 @@ fn tick_final_runtime_child_vacancy_emits_one_release_before_effect_extraction()
     assert!(
         fixture
             .engine
-            .bound_surface_recoveries
+            .surface_recovery
+            .bound
             .get(&NATIVE_SURFACE)
             .is_some_and(|bound| bound.binding == request.binding())
     );
@@ -2498,7 +2499,8 @@ fn product_native_main_dock_back_uses_bound_recovery_after_target_presentation()
     let _ = advance_pending_native_root_to_first_live(&mut fixture, request);
     let bound = fixture
         .engine
-        .bound_surface_recoveries
+        .surface_recovery
+        .bound
         .get(&NATIVE_SURFACE)
         .expect("first-live native surface retains its recovery obligation");
     let target = bound.obligation.target();
@@ -2630,7 +2632,8 @@ fn runtime_owned_native_main_dock_back_requires_window_lifecycle_capability() {
     let _ = advance_pending_native_root_to_first_live(&mut fixture, request);
     let target_surface = fixture
         .engine
-        .bound_surface_recoveries
+        .surface_recovery
+        .bound
         .get(&NATIVE_SURFACE)
         .expect("first-live native surface retains its recovery obligation")
         .obligation
@@ -3670,7 +3673,8 @@ fn native_presentation_close_compiles_its_bound_recovery_obligation() {
     let _ = advance_pending_native_root_to_first_live(&mut fixture, request);
     let recovery_host = fixture
         .engine
-        .bound_surface_recoveries
+        .surface_recovery
+        .bound
         .get(&request.binding().surface())
         .expect("first-live native surface retains recovery authority")
         .obligation
@@ -4412,7 +4416,8 @@ fn child_viewport_bootstrap_mints_its_recovery_identity_in_core() {
             if binding.surface() == child_surface
     ));
     let target = engine
-        .bound_surface_recoveries
+        .surface_recovery
+        .bound
         .get(&child_surface)
         .expect("registered child must retain a recovery obligation")
         .obligation

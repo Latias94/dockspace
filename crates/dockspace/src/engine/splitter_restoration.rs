@@ -313,10 +313,12 @@ impl DockEngine {
             ));
         };
         self.adjust_splitter_from_plan(
-            input,
+            pointer_splitter::SplitterAdjustment {
+                input,
+                splitter,
+                adjustment,
+            },
             &plan,
-            splitter,
-            adjustment,
             policy,
             events,
             interaction_events,
