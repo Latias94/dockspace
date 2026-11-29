@@ -724,6 +724,155 @@ fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint()
 }
 
 #[test]
+fn a_late_source_presentation_still_proves_the_same_native_cue() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    fixture.move_over_foreign_blocker();
+    let moved = fixture.outside(
+        NativePointerEvent::Moved,
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(moved).unwrap();
+    assert!(fixture.settle().repaint_surfaces().contains(&HOST));
+    let (scene, output) = paint(
+        &mut fixture.session,
+        Some(fixture.scene),
+        fixture.root,
+        root_bounds(),
+    );
+    fixture.scene = scene;
+
+    let moved = fixture.input(
+        NativePointerEvent::Moved,
+        NativeDesktopPosition::Exact(
+            PhysicalPoint::new(outside_point().x() + 1.0, outside_point().y()).unwrap(),
+        ),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(moved).unwrap();
+    assert!(!fixture.settle().repaint_surfaces().contains(&HOST));
+    fixture
+        .session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+
+    let release = fixture.input(
+        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativeDesktopPosition::Exact(
+            PhysicalPoint::new(outside_point().x() + 2.0, outside_point().y()).unwrap(),
+        ),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(release).unwrap();
+    let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
+    let effect: NativeEffectRequest = effect;
+    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(
+        requested_window(&effect).1.x(),
+        scene.native_placement.unwrap().x() + 2.0
+    );
+    fixture.assert_source(before);
+    accept(effect);
+}
+
+#[test]
+fn an_old_source_output_cannot_settle_release_while_its_successor_drops() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    let (_, old) = paint(
+        &mut fixture.session,
+        Some(fixture.scene),
+        fixture.root,
+        root_bounds(),
+    );
+    let mut measured = frame(&mut fixture.session, Some(fixture.scene));
+    measured
+        .measure_surface(
+            HOST,
+            UniformSurfaceMetrics::new(
+                LogicalRect::new(0.0, 0.0, root_bounds().width(), root_bounds().height()).unwrap(),
+                LogicalSize::new(32.0, 24.0).unwrap(),
+                103.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(finish(measured).take_native_effects().is_empty());
+
+    let release = fixture.outside(
+        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(release).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::PendingRelease
+    );
+    let mut current = frame(&mut fixture.session, Some(fixture.scene));
+    let receipt = current
+        .paint_plan(HOST)
+        .unwrap()
+        .unwrap()
+        .execute_surface_program(|_| Ok::<(), ()>(()))
+        .unwrap();
+    current.confirm_surface_painted(receipt).unwrap();
+    let [current] = finish(current).take_painted_outputs().try_into().unwrap();
+
+    fixture
+        .session
+        .report_surface_presentation(old, SurfacePresentationResult::Presented)
+        .unwrap();
+    fixture
+        .session
+        .report_surface_presentation(current, SurfacePresentationResult::Dropped)
+        .unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::Retired
+    );
+    fixture.assert_source(before);
+}
+
+#[test]
+fn dropped_source_cue_retires_the_waiting_native_release_without_creating() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    fixture.move_over_foreign_blocker();
+    let release = fixture.foreign_release(Some(drag));
+    fixture.session.record_native_pointer(release).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::PendingRelease
+    );
+    let (_, output) = paint(
+        &mut fixture.session,
+        Some(fixture.scene),
+        fixture.root,
+        root_bounds(),
+    );
+    fixture
+        .session
+        .report_surface_presentation(output, SurfacePresentationResult::Dropped)
+        .unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::Retired
+    );
+    fixture.assert_source(before);
+}
+
+#[test]
 fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() {
     let mut fixture = Fixture::new();
     let group = fixture

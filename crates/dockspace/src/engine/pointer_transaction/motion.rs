@@ -469,7 +469,9 @@ impl DockEngine {
                 preview: Some(preview),
                 status: PreviewResolutionStatus::Resolved,
             })
-        } else if let Some(placement) = self.reusable_native_placement(drag, &evaluation.decision) {
+        } else if let Some(placement) =
+            self.native_placement_for_current_cue(drag, &evaluation.decision)
+        {
             let preview = self
                 .interaction
                 .set_live_native_placement(session, placement)

@@ -1204,14 +1204,14 @@ layout payloads also expose their read-only subtree layout and selection. A
 cleared or in-surface preview has no native placement, so a provisional window
 can hide while the same drag continues.
 
-After the source cue reaches `Presented`, desktop placement can follow the
-pointer without requesting another source repaint for each move. Read the live
-placement from the session query. The paint plan still describes the cue owned
-by its source output. Release resolves placement from its own input and can
-publish `CreateWindow` in that commit while the source cue remains current.
-A new or stale cue and a changed release that empties a managed Child still
-require the exact source presentation. Content transfers only after the child
-reports its first live `Presented` output.
+Desktop placement can follow the pointer without requesting another source
+repaint for each move. Read the live placement from the session query. The paint
+plan describes the cue owned by its source output, so a pending presentation
+can still prove that cue after the pointer moves. Release resolves placement
+from its own input and can publish `CreateWindow` in that commit when the
+current source cue has reached `Presented`. A new or stale cue and a changed
+release that empties a managed Child still require current source presentation.
+Content transfers after the child reports its first live `Presented` output.
 
 For a provisional native window, retain the preview's `key` and pass
 `Some(key)` with the edge. Only a committed

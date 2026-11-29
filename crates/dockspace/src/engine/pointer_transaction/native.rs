@@ -178,6 +178,12 @@ impl DockEngine {
         let Some(source_scene) = source_scene else {
             return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Unavailable));
         };
+        // The presented source establishes the drag. A pending cue belongs to
+        // the current source candidate, even while an older output is visible.
+        let cue_scene = self
+            .scene()
+            .ready_candidate(drag.source_surface)
+            .map_or(source_scene, |candidate| candidate.stamp());
         let command = Self::tear_off_command_from_complete_root(
             &drag.payload,
             RootPresentationTarget::NewSurface {
@@ -238,7 +244,7 @@ impl DockEngine {
             None,
         );
         Ok(PreviewDecision::Publish {
-            scene: source_scene,
+            scene: cue_scene,
             visual: PreviewVisual::Native {
                 host_surface: drag.source_surface,
                 target_surface: reservation.surface,
@@ -249,8 +255,8 @@ impl DockEngine {
         })
     }
 
-    /// Finds a fresh external placement that shares an already presented source cue.
-    pub(super) fn reusable_native_placement(
+    /// Finds a fresh external placement that shares the current source cue.
+    pub(super) fn native_placement_for_current_cue(
         &self,
         drag: &crate::interaction::ActiveDrag,
         decision: &PreviewDecision,
@@ -291,11 +297,13 @@ impl DockEngine {
         let NativePlacementProof::TearOff(placement) = offer.proposal().placement() else {
             return None;
         };
+        let previous_scene = previous
+            .presented_on()
+            .unwrap_or(previous.public().token().scene());
         (host_surface == previous_host
             && target_surface == previous_target
             && command == previous_command
-            && previous.presented_on() == Some(*scene)
-            && self.native_drag_source_is_presented(drag)
+            && previous_scene == *scene
             && self
                 .scene()
                 .ready_candidate(*host_surface)

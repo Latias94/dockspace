@@ -2302,19 +2302,40 @@ impl DockEngine {
                     }
                 }
             }
-            // A matching output may precede the release edge in the same
-            // ordered batch. Its core-minted preview token preserves that causality.
-            if let Some(pending) = self.pending_mutation.as_mut().filter(|pending| {
-                pending.surface() == ticket.surface() && pending.matches_interaction(interaction)
-            }) {
+            let current_presentation = self
+                .interaction_authority(ticket.surface())
+                .is_some_and(|authority| authority.emission() == promotion.key());
+            let settles_pending = self.pending_mutation.as_ref().is_some_and(|pending| {
+                if pending.surface() != ticket.surface()
+                    || !pending.matches_interaction(interaction)
+                {
+                    return false;
+                }
+                // A native release awaiting source authority must see the cue
+                // on the current candidate, even if an older output had its token.
+                let native_release = pending.drag_release().is_some_and(|release| {
+                    matches!(
+                        release.release_decision,
+                        PreviewDecision::Publish {
+                            visual: PreviewVisual::Native { .. },
+                            ..
+                        }
+                    )
+                });
+                !native_release
+                    || (current_presentation
+                        && self
+                            .scene()
+                            .ready_candidate(ticket.surface())
+                            .is_some_and(|candidate| candidate.output_ticket() == ticket))
+            });
+            if settles_pending && let Some(pending) = self.pending_mutation.as_mut() {
                 pending
                     .presentation_mut()
                     .observe_presented(promotion.key());
             }
             if let Some(token) = interaction.drag_preview()
-                && self
-                    .interaction_authority(ticket.surface())
-                    .is_some_and(|authority| authority.emission() == promotion.key())
+                && current_presentation
             {
                 self.interaction
                     .observe_presented_preview(ticket.scene_stamp(), token);

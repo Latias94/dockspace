@@ -284,41 +284,64 @@ impl DockEngine {
         let existing = drag.preview().filter(|preview| {
             Self::release_decision_matches_preview(preview, &evaluation.decision)
         });
-        let awaits_preview = match &evaluation.decision {
-            PreviewDecision::Publish { visual, proof, .. }
-                if matches!(proof.as_ref(), PreviewProof::Native { .. }) =>
-            {
-                self.reusable_native_placement(drag, &evaluation.decision)
-                    .is_none()
-                    || (self.drag_empties_native_child_source(drag)
-                        && !drag.preview().is_some_and(|preview| {
+        let native_release = matches!(&evaluation.decision,
+            PreviewDecision::Publish { proof, .. } if matches!(proof.as_ref(), PreviewProof::Native { .. })
+        );
+        let (awaits_preview, reuse_waiting_native_cue) = match &evaluation.decision {
+            PreviewDecision::Publish { visual, proof, .. } if native_release => {
+                let same_cue = self
+                    .native_placement_for_current_cue(drag, &evaluation.decision)
+                    .is_some()
+                    && (!self.drag_empties_native_child_source(drag)
+                        || drag.preview().is_some_and(|preview| {
                             preview.public().visual() == visual && preview.proof() == proof.as_ref()
-                        }))
+                        }));
+                let cue_presented = drag.preview().is_some_and(|preview| preview.painted());
+                (
+                    !same_cue || !cue_presented || !self.native_drag_source_is_presented(drag),
+                    same_cue && !cue_presented,
+                )
             }
-            PreviewDecision::Publish { visual, .. } if visual.surface() != drag.source_surface => {
+            PreviewDecision::Publish { visual, .. } if visual.surface() != drag.source_surface => (
                 !existing.is_some_and(|preview| preview.painted())
-                    && self.drag_empties_native_child_source(drag)
-            }
-            _ => false,
+                    && self.drag_empties_native_child_source(drag),
+                false,
+            ),
+            _ => (false, false),
         };
         let prepared_mutation = evaluation.prepared_mutation.take();
         let release_decision = if awaits_preview {
-            // A release-time preview is published only if it becomes an exact
-            // presentation obligation. An already published token is reused.
-            let newly_published = existing.is_none();
-            let decision = evaluation.decision.clone();
-            let outcome = self.apply_preview_evaluation(
-                cause,
-                owner,
-                session,
-                evaluation,
-                interaction_events,
-            )?;
+            let decision = if reuse_waiting_native_cue {
+                // Its outstanding source output can still prove the cue. The
+                // release's fresh placement is frozen separately in the decision.
+                evaluation.decision
+            } else {
+                let newly_published = native_release || existing.is_none();
+                if native_release && existing.is_some() {
+                    // This identical visual needs a new proof. Retire the old
+                    // token so its already emitted outputs cannot settle release.
+                    self.interaction
+                        .clear_preview(session, PreviewResolutionStatus::Unavailable)
+                        .map_err(|source| EngineError::PointerInteractionInvariant {
+                            cause,
+                            detail: format!("{source:?}"),
+                        })?;
+                }
+                let decision = evaluation.decision.clone();
+                let outcome = self.apply_preview_evaluation(
+                    cause,
+                    owner,
+                    session,
+                    evaluation,
+                    interaction_events,
+                )?;
+                if newly_published {
+                    outcomes.extend(outcome);
+                }
+                decision
+            };
             if let Some(position) = position {
                 self.advance_drag_position(cause, session, position)?;
-            }
-            if newly_published {
-                outcomes.extend(outcome);
             }
             decision
         } else {
