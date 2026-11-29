@@ -29,6 +29,17 @@ use crate::platform::viewport::{
     WindowToken, WorkAreaObservationGeneration, WorkAreaToken,
 };
 
+/// Publishes a candidate only after all fallible changes succeed.
+fn try_mutate<S: Clone, T, E>(
+    state: &mut S,
+    mutate: impl FnOnce(&mut S) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut candidate = state.clone();
+    let result = mutate(&mut candidate)?;
+    *state = candidate;
+    Ok(result)
+}
+
 /// Host-observed creation and renderer preparation for one exact binding.
 ///
 /// Preparation is a current fact, independent of accepting the create dispatch.

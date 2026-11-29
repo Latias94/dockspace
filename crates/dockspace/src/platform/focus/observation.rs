@@ -1,5 +1,11 @@
 use super::*;
 
+struct FocusObservationChange {
+    current: FocusObservationEnvelope,
+    previous: Option<FocusObservationEnvelope>,
+    causal: FocusCausalStamp,
+}
+
 impl FocusObservationStream {
     pub(super) fn observe(
         &mut self,
@@ -109,18 +115,14 @@ impl ViewportFocusCoordinator {
         is_current_binding: impl Fn(ViewportBinding) -> bool + Copy,
         item_is_on_surface: impl Fn(SurfaceId, ItemId) -> bool + Copy,
     ) -> Result<FocusObservationTransition, ViewportFocusError> {
-        let mut candidate = self.clone();
-        let transition = candidate.publish_focus_observation_in_place(
+        self.publish_platform_focus_observation(
             observation,
             causal,
-            false,
             is_current_binding,
             is_current_binding,
             |_| false,
             item_is_on_surface,
-        )?;
-        *self = candidate;
-        Ok(transition)
+        )
     }
 
     #[cfg(test)]
@@ -142,30 +144,6 @@ impl ViewportFocusCoordinator {
             is_isolated_window,
             item_is_on_surface,
         )
-    }
-
-    pub(crate) fn publish_platform_focus_observation_with_retired_binding(
-        &mut self,
-        observation: FocusObservationEnvelope,
-        causal: FocusCausalStamp,
-        retired_binding: bool,
-        can_observe_binding: impl Fn(ViewportBinding) -> bool + Copy,
-        can_accept_activation: impl Fn(ViewportBinding) -> bool + Copy,
-        is_isolated_window: impl Fn(WindowBinding) -> bool + Copy,
-        item_is_on_surface: impl Fn(SurfaceId, ItemId) -> bool + Copy,
-    ) -> Result<FocusObservationTransition, ViewportFocusError> {
-        let mut candidate = self.clone();
-        let transition = candidate.publish_focus_observation_in_place(
-            observation,
-            causal,
-            retired_binding,
-            can_observe_binding,
-            can_accept_activation,
-            is_isolated_window,
-            item_is_on_surface,
-        )?;
-        *self = candidate;
-        Ok(transition)
     }
 
     pub(super) fn known_focus_target(
@@ -322,7 +300,7 @@ impl ViewportFocusCoordinator {
         }
     }
 
-    pub(super) fn publish_focus_observation_in_place(
+    pub(crate) fn publish_platform_focus_observation_with_retired_binding(
         &mut self,
         mut observation: FocusObservationEnvelope,
         causal: FocusCausalStamp,
@@ -333,7 +311,8 @@ impl ViewportFocusCoordinator {
         item_is_on_surface: impl Fn(SurfaceId, ItemId) -> bool + Copy,
     ) -> Result<FocusObservationTransition, ViewportFocusError> {
         let previous = self.focus_observations.current();
-        let raw_transition = self.focus_observations.observe(Some(observation));
+        let mut observations = self.focus_observations;
+        let raw_transition = observations.observe(Some(observation));
         let transition = if retired_binding
             && matches!(
                 raw_transition,
@@ -341,7 +320,7 @@ impl ViewportFocusCoordinator {
                     | FocusObservationStreamTransition::Duplicate
             ) {
             // Retirement revokes effective authority without rewriting provider history.
-            self.focus_observations.current = None;
+            observations.current = None;
             let reason = AuthorityUnavailableReason::NotReported;
             observation = FocusObservationEnvelope::new(
                 observation.generation(),
@@ -356,63 +335,91 @@ impl ViewportFocusCoordinator {
             raw_transition
         };
         match transition {
-            FocusObservationStreamTransition::Current => {
-                let focused = match observation.focused {
-                    Authority::Known(focused) => Some(focused),
-                    Authority::Unknown(_) => None,
-                };
-                self.record_platform_ui_focus(focused);
-            }
+            FocusObservationStreamTransition::Current => try_mutate(self, |candidate| {
+                candidate.focus_observations = observations;
+                candidate.reduce_current_focus_observation(
+                    FocusObservationChange {
+                        current: observation,
+                        previous,
+                        causal,
+                    },
+                    can_observe_binding,
+                    can_accept_activation,
+                    is_isolated_window,
+                    item_is_on_surface,
+                )
+            }),
             FocusObservationStreamTransition::Duplicate => {
-                return Ok(FocusObservationTransition::Duplicate);
+                Ok(FocusObservationTransition::Duplicate)
             }
             FocusObservationStreamTransition::Stale { current } => {
-                return Ok(FocusObservationTransition::Stale { current });
+                Ok(FocusObservationTransition::Stale { current })
             }
             FocusObservationStreamTransition::AuthorityRevoked { generation, reason } => {
-                self.record_platform_ui_focus(None);
                 let mut effect_settlement = FocusObservationApplied::default();
-                if matches!(reason, FocusAuthorityRevocation::Unknown(_)) {
-                    self.reduce_focus_hazards(
-                        observation,
-                        is_isolated_window,
-                        &mut effect_settlement,
-                    );
-                    self.reduce_pending_activation_observation(
-                        observation,
-                        can_observe_binding,
-                        can_accept_activation,
-                        item_is_on_surface,
-                        &mut effect_settlement,
-                    )?;
-                    return Ok(FocusObservationTransition::AuthorityRevoked {
-                        generation,
-                        reason,
-                        cleanup: ViewportFocusCleanup {
+                let cleanup = if matches!(reason, FocusAuthorityRevocation::Unknown(_)) {
+                    try_mutate(self, |candidate| {
+                        candidate.focus_observations = observations;
+                        candidate.record_platform_ui_focus(None);
+                        candidate.reduce_focus_hazards(
+                            observation,
+                            is_isolated_window,
+                            &mut effect_settlement,
+                        );
+                        candidate.reduce_pending_activation_observation(
+                            observation,
+                            can_observe_binding,
+                            can_accept_activation,
+                            item_is_on_surface,
+                            &mut effect_settlement,
+                        )?;
+                        Ok(ViewportFocusCleanup {
                             global_authority_removed: previous.is_some(),
                             ..ViewportFocusCleanup::default()
-                        },
-                        effect_settlement: Box::new(effect_settlement),
-                    });
-                }
-                let cleanup = self.clear_focus_stream_authority(previous.is_some());
-                return Ok(FocusObservationTransition::AuthorityRevoked {
+                        })
+                    })?
+                } else {
+                    self.focus_observations = observations;
+                    self.record_platform_ui_focus(None);
+                    self.clear_focus_stream_authority(previous.is_some())
+                };
+                Ok(FocusObservationTransition::AuthorityRevoked {
                     generation,
                     reason,
                     cleanup,
                     effect_settlement: Box::new(effect_settlement),
-                });
+                })
             }
             FocusObservationStreamTransition::TombstoneRequired { generation } => {
+                self.focus_observations = observations;
                 self.record_platform_ui_focus(None);
                 let cleanup = self.clear_focus_stream_authority(previous.is_some());
-                return Ok(FocusObservationTransition::TombstoneRequired {
+                Ok(FocusObservationTransition::TombstoneRequired {
                     generation,
                     cleanup,
-                });
+                })
             }
         }
+    }
 
+    fn reduce_current_focus_observation(
+        &mut self,
+        change: FocusObservationChange,
+        can_observe_binding: impl Fn(ViewportBinding) -> bool + Copy,
+        can_accept_activation: impl Fn(ViewportBinding) -> bool + Copy,
+        is_isolated_window: impl Fn(WindowBinding) -> bool + Copy,
+        item_is_on_surface: impl Fn(SurfaceId, ItemId) -> bool + Copy,
+    ) -> Result<FocusObservationTransition, ViewportFocusError> {
+        let FocusObservationChange {
+            current: observation,
+            previous,
+            causal,
+        } = change;
+        let focused = match observation.focused {
+            Authority::Known(focused) => Some(focused),
+            Authority::Unknown(_) => None,
+        };
+        self.record_platform_ui_focus(focused);
         let mut applied = FocusObservationApplied::default();
         let focus_changed = previous.map(|previous| previous.focused) != Some(observation.focused);
         self.reduce_recorded_observe_only_activation(
@@ -696,10 +703,7 @@ impl ViewportFocusCoordinator {
         observation: FocusObservationEnvelope,
         applied: &mut FocusObservationApplied,
     ) -> Result<(), ViewportFocusError> {
-        let replacement = self
-            .last_activation
-            .checked_next()
-            .ok_or(ViewportFocusError::ActivationGenerationExhausted)?;
+        let replacement = self.next_activation_generation()?;
         self.last_activation = replacement;
         self.focus_lane.driving = Some(PendingViewportActivation {
             generation: replacement,

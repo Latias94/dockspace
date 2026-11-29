@@ -50,6 +50,8 @@ use self::recovery_replacement::{
     RecoveryPendingRequest, RecoveryReplacementLifecycle, RecoveryReplacementLifecycleError,
 };
 
+use super::try_mutate;
+
 use crate::close::plan::{CloseRequestId, NativeCloseEdge};
 #[cfg(test)]
 use crate::engine::resources::{BindingRetentionManifest, EffectRetentionManifest};
@@ -865,22 +867,16 @@ impl ViewportCoordinator {
             });
         }
 
-        let mut candidate = self.clone();
-        let retry = if retry_observation {
-            candidate
-                .retry_retirement_cleanup_observation(failed_effect)?
-                .ok_or(ViewportCoordinatorError::MissingCleanupEffect {
-                    effect: failed_effect,
-                })?
-        } else if let Some(retry) = candidate.retry_retirement_destructive_cleanup(failed_effect)? {
-            retry
-        } else {
-            return Err(ViewportCoordinatorError::MissingCleanupEffect {
+        try_mutate(self, |candidate| {
+            let retry = if retry_observation {
+                candidate.retry_retirement_cleanup_observation(failed_effect)?
+            } else {
+                candidate.retry_retirement_destructive_cleanup(failed_effect)?
+            };
+            retry.ok_or(ViewportCoordinatorError::MissingCleanupEffect {
                 effect: failed_effect,
-            });
-        };
-        *self = candidate;
-        Ok(retry)
+            })
+        })
     }
 
     fn retry_retirement_destructive_cleanup(
@@ -1022,44 +1018,45 @@ impl ViewportCoordinator {
     ) -> Result<EffectTransition, ViewportCoordinatorError> {
         let effect = result.effect();
         if let Some(observation) = result.cleanup_observation() {
-            let mut candidate = self.clone();
-            let transition =
-                candidate
-                    .effects
-                    .report_cleanup_observation(provider, current_epoch, result);
-            if transition != EffectTransition::Applied {
-                return Ok(transition);
-            }
-            let predecessor_phase = candidate
-                .effects
-                .record(effect)
-                .map(EffectRecord::phase)
-                .ok_or(ViewportCoordinatorError::MissingCleanupEffect { effect })?;
-            let reduced = candidate
-                .binding_cleanup
-                .reduce_cleanup_observation(
-                    observation.continuation(),
-                    observation.predecessor(),
-                    predecessor_phase,
-                )
-                .map_err(binding_cleanup_error)?;
-            if reduced != Some(observation.binding()) {
-                return Err(ViewportCoordinatorError::InvalidCleanupContinuation {
-                    effect: observation.continuation(),
-                    predecessor: observation.predecessor(),
-                });
-            }
-            let retirement_bindings = candidate
-                .binding_cleanup
-                .keys()
-                .copied()
-                .collect::<Vec<_>>();
-            for binding in retirement_bindings {
-                let _ = candidate.drive_binding_cleanup(binding)?;
-            }
-            candidate.reduce_pre_admission_cleanup_result(observation.continuation())?;
-            *self = candidate;
-            return Ok(transition);
+            return try_mutate(self, |candidate| {
+                let transition =
+                    candidate
+                        .effects
+                        .report_cleanup_observation(provider, current_epoch, result);
+                if transition != EffectTransition::Applied {
+                    return Ok(transition);
+                }
+                let predecessor_phase =
+                    candidate
+                        .effects
+                        .record(effect)
+                        .map(EffectRecord::phase)
+                        .ok_or(ViewportCoordinatorError::MissingCleanupEffect { effect })?;
+                let reduced = candidate
+                    .binding_cleanup
+                    .reduce_cleanup_observation(
+                        observation.continuation(),
+                        observation.predecessor(),
+                        predecessor_phase,
+                    )
+                    .map_err(binding_cleanup_error)?;
+                if reduced != Some(observation.binding()) {
+                    return Err(ViewportCoordinatorError::InvalidCleanupContinuation {
+                        effect: observation.continuation(),
+                        predecessor: observation.predecessor(),
+                    });
+                }
+                let retirement_bindings = candidate
+                    .binding_cleanup
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>();
+                for binding in retirement_bindings {
+                    let _ = candidate.drive_binding_cleanup(binding)?;
+                }
+                candidate.reduce_pre_admission_cleanup_result(observation.continuation())?;
+                Ok(transition)
+            });
         }
         let transition =
             if result.epoch() != current_epoch && self.accepts_retired_create_failure(result) {
@@ -1293,14 +1290,31 @@ impl ViewportCoordinator {
         authorities: &[SurfaceVacancyAuthority],
         live_surfaces: &BTreeSet<SurfaceId>,
     ) -> Result<SurfaceVacancySettlement, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
+        let has_native_vacancy = authorities.iter().any(|authority| {
+            let surface = authority.surface();
+            !live_surfaces.contains(&surface)
+                && (authority.has_binding() || self.registry.record(surface).is_some())
+        });
+        if !has_native_vacancy {
+            return Ok(SurfaceVacancySettlement::default());
+        }
+        try_mutate(self, |candidate| {
+            candidate.settle_surface_vacancies_in_place(authorities, live_surfaces)
+        })
+    }
+
+    fn settle_surface_vacancies_in_place(
+        &mut self,
+        authorities: &[SurfaceVacancyAuthority],
+        live_surfaces: &BTreeSet<SurfaceId>,
+    ) -> Result<SurfaceVacancySettlement, ViewportCoordinatorError> {
         let mut settlement = SurfaceVacancySettlement::default();
         for authority in authorities {
             let surface = authority.surface();
             if live_surfaces.contains(&surface) {
                 continue;
             }
-            let actual = candidate.registry.record(surface);
+            let actual = self.registry.record(surface);
             let actual_binding = actual.map(ViewportRecord::binding);
             let Some(expected) = authority.binding else {
                 if actual_binding.is_some() {
@@ -1313,7 +1327,7 @@ impl ViewportCoordinator {
                 continue;
             };
             let Some(actual) = actual else {
-                if candidate.vacancy_binding_has_terminal_owner(expected.binding) {
+                if self.vacancy_binding_has_terminal_owner(expected.binding) {
                     settlement.logical_vacated_bindings.push(expected.binding);
                     continue;
                 }
@@ -1324,7 +1338,7 @@ impl ViewportCoordinator {
                 });
             };
             if actual.binding() != expected.binding {
-                if candidate.vacancy_binding_has_terminal_owner(expected.binding) {
+                if self.vacancy_binding_has_terminal_owner(expected.binding) {
                     // The predecessor already owns its exact terminal cleanup.
                     // A replacement at the same logical surface has independent
                     // vacancy authority and must remain untouched by this record.
@@ -1349,7 +1363,7 @@ impl ViewportCoordinator {
                 );
             }
             settlement.logical_vacated_bindings.push(expected.binding);
-            if candidate
+            if self
                 .registry
                 .bindings_for_window(expected.binding.window())
                 .count()
@@ -1357,13 +1371,11 @@ impl ViewportCoordinator {
             {
                 // Placement vacancy does not retire a real window with another
                 // hosted member. The final member owns any native cleanup.
-                candidate
-                    .registry
+                self.registry
                     .detach(expected.binding)
                     .map_err(ViewportCoordinatorError::Registry)?;
-                let provider = candidate.active_platform_provider()?;
-                candidate
-                    .binding_cleanup
+                let provider = self.active_platform_provider()?;
+                self.binding_cleanup
                     .record_terminal_binding_guard(expected.binding, provider);
                 continue;
             }
@@ -1377,12 +1389,12 @@ impl ViewportCoordinator {
             let input_observations = actual.input_observations();
             let close_observations = actual.close_observations();
             let ever_observed = actual.ever_observed();
-            if candidate
+            if self
                 .recovery_replacements
                 .pending(surface)
                 .is_some_and(|pending| pending.replacement_binding() == Some(expected.binding))
             {
-                let _ = candidate
+                let _ = self
                     .recovery_replacements
                     .take_for_vacancy(surface, expected.binding)
                     .map_err(recovery_replacement_error)?;
@@ -1402,25 +1414,24 @@ impl ViewportCoordinator {
             // arrives, even if it was never observed in an inventory snapshot.
             let external_requires_exact_destruction = ownership == ViewportOwnership::External
                 && !matches!(lifecycle, ViewportLifecycle::Destroyed);
-            let pointer_restore_pending = candidate.pointer_passthrough.contains_binding(binding);
+            let pointer_restore_pending = self.pointer_passthrough.contains_binding(binding);
             let needs_retirement = external_requires_exact_destruction
                 || ownership == ViewportOwnership::RuntimeOwned
                 || observed
                 || may_reappear
                 || pointer_restore_pending;
             if pointer_restore_pending {
-                candidate
-                    .registry
+                self.registry
                     .mark_awaiting_destroyed(binding)
                     .map_err(ViewportCoordinatorError::Registry)?;
             } else {
-                let _ = candidate
+                let _ = self
                     .registry
                     .detach(binding)
                     .map_err(ViewportCoordinatorError::Registry)?;
             }
             if needs_retirement {
-                candidate.begin_binding_cleanup(BindingCleanupRequest {
+                self.begin_binding_cleanup(BindingCleanupRequest {
                     binding,
                     role,
                     ownership,
@@ -1434,13 +1445,12 @@ impl ViewportCoordinator {
                     retained_staging_resource: None,
                     purpose: BindingCleanupPurpose::Retired,
                 })?;
-                let _ = candidate.prepare_pointer_passthrough_for_vacancy(binding)?;
-                if let Some(effect) = candidate.drive_binding_cleanup(binding)? {
+                let _ = self.prepare_pointer_passthrough_for_vacancy(binding)?;
+                if let Some(effect) = self.drive_binding_cleanup(binding)? {
                     settlement.effects.push(effect);
                 }
             }
         }
-        *self = candidate;
         Ok(settlement)
     }
 
@@ -1819,13 +1829,11 @@ impl ViewportCoordinator {
         placement: PhysicalRect,
         recovery_obligation: SurfaceRecoveryObligationId,
     ) -> Result<ViewportBinding, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        let capability = candidate.native_exact_placement_create_capability();
+        let capability = self.native_exact_placement_create_capability();
         if !capability.is_supported() {
             return Err(ViewportCoordinatorError::NativeCapabilityUnavailable { capability });
         }
-        let retry_initial = if let Some(pending) = candidate.recovery_replacements.pending(surface)
-        {
+        let retry_initial = if let Some(pending) = self.recovery_replacements.pending(surface) {
             if pending.recovery_obligation() != recovery_obligation {
                 return Err(
                     ViewportCoordinatorError::PendingRecoveryObligationMismatch { surface },
@@ -1840,37 +1848,38 @@ impl ViewportCoordinator {
         } else {
             false
         };
-        let binding = candidate
-            .registry
-            .reserve(candidate.workspace_epoch, surface, ViewportRole::Child)
-            .map_err(ViewportCoordinatorError::Registry)?;
-        let create = candidate
-            .effects
-            .request(PlatformEffect::CreateWindow {
-                binding,
-                placement,
-                role: ViewportRole::Child,
-                drag_tear_off: None,
-            })
-            .map_err(ViewportCoordinatorError::Effect)?;
-        if retry_initial {
-            candidate
-                .recovery_replacements
-                .retry_initial(binding, recovery_obligation, create)
-                .map_err(recovery_replacement_error)?;
-        } else {
-            candidate
-                .recovery_replacements
-                .begin_initial(RecoveryPendingRequest::initial(
+        try_mutate(self, |candidate| {
+            let binding = candidate
+                .registry
+                .reserve(candidate.workspace_epoch, surface, ViewportRole::Child)
+                .map_err(ViewportCoordinatorError::Registry)?;
+            let create = candidate
+                .effects
+                .request(PlatformEffect::CreateWindow {
                     binding,
-                    ViewportRole::Child,
-                    recovery_obligation,
-                    create,
-                ))
-                .map_err(recovery_replacement_error)?;
-        }
-        *self = candidate;
-        Ok(binding)
+                    placement,
+                    role: ViewportRole::Child,
+                    drag_tear_off: None,
+                })
+                .map_err(ViewportCoordinatorError::Effect)?;
+            if retry_initial {
+                candidate
+                    .recovery_replacements
+                    .retry_initial(binding, recovery_obligation, create)
+                    .map_err(recovery_replacement_error)?;
+            } else {
+                candidate
+                    .recovery_replacements
+                    .begin_initial(RecoveryPendingRequest::initial(
+                        binding,
+                        ViewportRole::Child,
+                        recovery_obligation,
+                        create,
+                    ))
+                    .map_err(recovery_replacement_error)?;
+            }
+            Ok(binding)
+        })
     }
 
     /// Cancels only the exact active initial establishment, retaining its logical recovery.
@@ -1897,40 +1906,40 @@ impl ViewportCoordinator {
                 surface: binding.surface(),
             },
         )?;
-        let mut candidate = self.clone();
-        let create_may_have_executed = candidate.effect_may_have_executed(create);
-        let effects = candidate
-            .effects
-            .records()
-            .filter_map(|(effect, _)| (effect == create).then_some(effect))
-            .collect::<Vec<_>>();
-        for effect in effects {
-            let _ = candidate
+        try_mutate(self, |candidate| {
+            let create_may_have_executed = candidate.effect_may_have_executed(create);
+            let effects = candidate
                 .effects
-                .invalidate_unemitted(effect, EffectInvalidation::NativeSurfaceCancelled);
-        }
-        let binding_was_discarded = !create_may_have_executed
-            && candidate
-                .binding_cleanup
-                .recovery_cleanup(binding)
-                .is_none()
-            && candidate.registry.discard_unobserved(binding).is_ok();
-        let surface = candidate
-            .recovery_replacements
-            .mark_cancelled(binding, binding_was_discarded)
-            .map_err(recovery_replacement_error)?;
-        if binding_was_discarded {
-            candidate.terminate_pointer_passthrough_binding(binding);
-            candidate.retain_uncreated_binding_guard(binding, create);
-        } else {
-            let _ = candidate.retire_abandoned_recovery_replacement_in_place(
-                surface,
-                binding,
-                AbandonedReplacementRetirementMode::DriveImmediately,
-            )?;
-        }
-        *self = candidate;
-        Ok(true)
+                .records()
+                .filter_map(|(effect, _)| (effect == create).then_some(effect))
+                .collect::<Vec<_>>();
+            for effect in effects {
+                let _ = candidate
+                    .effects
+                    .invalidate_unemitted(effect, EffectInvalidation::NativeSurfaceCancelled);
+            }
+            let binding_was_discarded = !create_may_have_executed
+                && candidate
+                    .binding_cleanup
+                    .recovery_cleanup(binding)
+                    .is_none()
+                && candidate.registry.discard_unobserved(binding).is_ok();
+            let surface = candidate
+                .recovery_replacements
+                .mark_cancelled(binding, binding_was_discarded)
+                .map_err(recovery_replacement_error)?;
+            if binding_was_discarded {
+                candidate.terminate_pointer_passthrough_binding(binding);
+                candidate.retain_uncreated_binding_guard(binding, create);
+            } else {
+                let _ = candidate.retire_abandoned_recovery_replacement_in_place(
+                    surface,
+                    binding,
+                    AbandonedReplacementRetirementMode::DriveImmediately,
+                )?;
+            }
+            Ok(true)
+        })
     }
 
     pub(crate) fn defer_destroyed_surface_recovery(
@@ -1970,46 +1979,46 @@ impl ViewportCoordinator {
         let placement = record
             .coordinates()
             .and_then(|coordinates| coordinates.outer_bounds());
-        let mut candidate = self.clone();
-        candidate
-            .registry
-            .remove_destroyed(binding)
-            .map_err(ViewportCoordinatorError::Registry)?;
-        let request = if let Some(placement) = placement
-            && candidate.registry.native_binding_allocation_available()
-            && candidate
-                .capabilities
-                .native_exact_placement_create()
-                .is_supported()
-        {
-            let replacement = candidate
+        try_mutate(self, |candidate| {
+            candidate
                 .registry
-                .reserve(candidate.workspace_epoch, binding.surface(), role)
+                .remove_destroyed(binding)
                 .map_err(ViewportCoordinatorError::Registry)?;
-            let effect = candidate
-                .effects
-                .request(PlatformEffect::RequestReplacement {
-                    binding: replacement,
-                    placement,
+            let request = if let Some(placement) = placement
+                && candidate.registry.native_binding_allocation_available()
+                && candidate
+                    .capabilities
+                    .native_exact_placement_create()
+                    .is_supported()
+            {
+                let replacement = candidate
+                    .registry
+                    .reserve(candidate.workspace_epoch, binding.surface(), role)
+                    .map_err(ViewportCoordinatorError::Registry)?;
+                let effect = candidate
+                    .effects
+                    .request(PlatformEffect::RequestReplacement {
+                        binding: replacement,
+                        placement,
+                        role,
+                    })
+                    .map_err(ViewportCoordinatorError::Effect)?;
+                RecoveryPendingRequest::replacement(
+                    binding,
                     role,
-                })
-                .map_err(ViewportCoordinatorError::Effect)?;
-            RecoveryPendingRequest::replacement(
-                binding,
-                role,
-                recovery_obligation,
-                replacement,
-                effect,
-            )
-        } else {
-            RecoveryPendingRequest::awaiting_host(binding, role, recovery_obligation)
-        };
-        candidate
-            .recovery_replacements
-            .begin(request)
-            .map_err(recovery_replacement_error)?;
-        *self = candidate;
-        Ok(())
+                    recovery_obligation,
+                    replacement,
+                    effect,
+                )
+            } else {
+                RecoveryPendingRequest::awaiting_host(binding, role, recovery_obligation)
+            };
+            candidate
+                .recovery_replacements
+                .begin(request)
+                .map_err(recovery_replacement_error)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn complete_pending_recovery(
@@ -2019,96 +2028,95 @@ impl ViewportCoordinator {
         let pending = self
             .recovery_replacements
             .pending(destroyed_surface)
-            .cloned()
             .ok_or(ViewportCoordinatorError::MissingRecoveryPending {
                 surface: destroyed_surface,
             })?;
-        let mut candidate = self.clone();
         let Some(replacement) = pending.replacement_binding() else {
-            let _ = candidate
+            return self
                 .recovery_replacements
                 .complete_without_replacement(destroyed_surface)
-                .map_err(recovery_replacement_error)?;
-            *self = candidate;
-            return Ok(());
+                .map(|_| ())
+                .map_err(recovery_replacement_error);
         };
         let replacement_effect = pending.replacement_effect().ok_or(
             ViewportCoordinatorError::MissingReplacementEffect {
                 surface: destroyed_surface,
             },
         )?;
-        let owner = (pending.source_binding(), pending.recovery_obligation());
-        if let Some(cleanup) = candidate.binding_cleanup.recovery_cleanup(replacement) {
-            if cleanup.recovery_cleanup_owner() != Some(owner) {
-                return Err(
-                    ViewportCoordinatorError::PendingRecoveryRegistrationMismatch {
-                        surface: destroyed_surface,
-                    },
-                );
-            }
-            let _ = candidate
-                .binding_cleanup
-                .promote_recovery_cleanup_to_mandatory(replacement)
-                .map_err(binding_cleanup_error)?;
-        } else {
-            let (role, ownership, observed, input_observations, close_observations) = {
-                let record = candidate
-                    .registry
-                    .record(replacement.surface())
-                    .filter(|record| record.binding() == replacement)
-                    .ok_or(ViewportCoordinatorError::Registry(
-                        ViewportRegistryError::StaleBinding {
-                            binding: replacement,
+        let source_binding = pending.source_binding();
+        let recovery_obligation = pending.recovery_obligation();
+        try_mutate(self, |candidate| {
+            if let Some(cleanup) = candidate.binding_cleanup.recovery_cleanup(replacement) {
+                if cleanup.recovery_cleanup_owner() != Some((source_binding, recovery_obligation)) {
+                    return Err(
+                        ViewportCoordinatorError::PendingRecoveryRegistrationMismatch {
+                            surface: destroyed_surface,
                         },
-                    ))?;
-                (
-                    record.role(),
-                    record.ownership(),
-                    record.ever_observed(),
-                    record.input_observations(),
-                    record.close_observations(),
-                )
-            };
-            let effect = candidate
-                .effects
-                .request(PlatformEffect::CompensatingClose {
+                    );
+                }
+                let _ = candidate
+                    .binding_cleanup
+                    .promote_recovery_cleanup_to_mandatory(replacement)
+                    .map_err(binding_cleanup_error)?;
+            } else {
+                let (role, ownership, observed, input_observations, close_observations) = {
+                    let record = candidate
+                        .registry
+                        .record(replacement.surface())
+                        .filter(|record| record.binding() == replacement)
+                        .ok_or(ViewportCoordinatorError::Registry(
+                            ViewportRegistryError::StaleBinding {
+                                binding: replacement,
+                            },
+                        ))?;
+                    (
+                        record.role(),
+                        record.ownership(),
+                        record.ever_observed(),
+                        record.input_observations(),
+                        record.close_observations(),
+                    )
+                };
+                let effect = candidate
+                    .effects
+                    .request(PlatformEffect::CompensatingClose {
+                        binding: replacement,
+                        compensates: replacement_effect,
+                    })
+                    .map_err(ViewportCoordinatorError::Effect)?;
+                candidate
+                    .registry
+                    .mark_awaiting_destroyed(replacement)
+                    .map_err(ViewportCoordinatorError::Registry)?;
+                candidate.begin_binding_cleanup(BindingCleanupRequest {
                     binding: replacement,
-                    compensates: replacement_effect,
-                })
-                .map_err(ViewportCoordinatorError::Effect)?;
+                    role,
+                    ownership,
+                    origin: BindingRetirementOrigin::RecoveryReplacementCleanup {
+                        replacement: replacement_effect,
+                    },
+                    status: BindingRetirementStatus::CleanupRequested { effect },
+                    observed,
+                    input_observations,
+                    close_observations,
+                    may_reappear: true,
+                    cleanup: BindingCleanupAction::CompensateCreate {
+                        create: replacement_effect,
+                    },
+                    retained_staging_resource: None,
+                    purpose: BindingCleanupPurpose::RecoveryReplacement {
+                        destroyed_binding: source_binding,
+                        recovery_obligation,
+                        requirement: RecoveryReplacementCleanupRequirement::Mandatory,
+                    },
+                })?;
+            }
             candidate
-                .registry
-                .mark_awaiting_destroyed(replacement)
-                .map_err(ViewportCoordinatorError::Registry)?;
-            candidate.begin_binding_cleanup(BindingCleanupRequest {
-                binding: replacement,
-                role,
-                ownership,
-                origin: BindingRetirementOrigin::RecoveryReplacementCleanup {
-                    replacement: replacement_effect,
-                },
-                status: BindingRetirementStatus::CleanupRequested { effect },
-                observed,
-                input_observations,
-                close_observations,
-                may_reappear: true,
-                cleanup: BindingCleanupAction::CompensateCreate {
-                    create: replacement_effect,
-                },
-                retained_staging_resource: None,
-                purpose: BindingCleanupPurpose::RecoveryReplacement {
-                    destroyed_binding: pending.source_binding(),
-                    recovery_obligation: pending.recovery_obligation(),
-                    requirement: RecoveryReplacementCleanupRequirement::Mandatory,
-                },
-            })?;
-        }
-        candidate
-            .recovery_replacements
-            .begin_cleanup(destroyed_surface)
-            .map_err(recovery_replacement_error)?;
-        *self = candidate;
-        Ok(())
+                .recovery_replacements
+                .begin_cleanup(destroyed_surface)
+                .map_err(recovery_replacement_error)?;
+            Ok(())
+        })
     }
 
     /// Admits an established native surface only after its exact first live docking
@@ -2133,22 +2141,22 @@ impl ViewportCoordinator {
             return Err(ViewportCoordinatorError::PendingRecoveryRegistrationMismatch { surface });
         }
 
-        let mut candidate = self.clone();
-        let _ = candidate
-            .recovery_replacements
-            .complete_first_live(origin, binding, recovery_obligation)
-            .map_err(recovery_replacement_error)?;
-        candidate
-            .registry
-            .admit_window(
-                &candidate
-                    .registry
-                    .bindings_for_window(binding.window())
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(ViewportCoordinatorError::Registry)?;
-        *self = candidate;
-        Ok(())
+        try_mutate(self, |candidate| {
+            let _ = candidate
+                .recovery_replacements
+                .complete_first_live(origin, binding, recovery_obligation)
+                .map_err(recovery_replacement_error)?;
+            candidate
+                .registry
+                .admit_window(
+                    &candidate
+                        .registry
+                        .bindings_for_window(binding.window())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(ViewportCoordinatorError::Registry)?;
+            Ok(())
+        })
     }
 
     #[cfg(test)]

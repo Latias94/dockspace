@@ -8,7 +8,7 @@ use crate::ids::{NativeCreateSagaId, RootId, SurfaceId, WorkspaceEpoch};
 use crate::platform::effect::{EffectId, EffectInvalidation, EffectPhase, PlatformEffect};
 use crate::platform::focus::FocusCausalStamp;
 use crate::platform::provider::PlatformObservationLease;
-use crate::platform::registry::{ViewportLifecycle, ViewportRecord};
+use crate::platform::registry::{ViewportAdmission, ViewportLifecycle, ViewportRecord};
 use crate::platform::viewport::{ViewportBinding, ViewportRole};
 use crate::presentation::observation::{
     NativeStagingOwner, NativeStagingResourceDescriptor, NativeStagingResourceId,
@@ -20,7 +20,7 @@ use super::native_bringup::{NativePreparation, NativePreparationOutcome};
 use super::native_staging_resource::NativeStagingResourceOwner;
 use super::{
     BindingCleanupAction, BindingRetirementOrigin, BindingRetirementStatus, NativeReadyProof,
-    ViewportCoordinator, ViewportCoordinatorError, ViewportLifecycleAction,
+    ViewportCoordinator, ViewportCoordinatorError, ViewportLifecycleAction, try_mutate,
 };
 
 /// Placement and recovery identities shared by every native create entry point.
@@ -404,14 +404,12 @@ impl ViewportCoordinator {
         if !capability.is_supported() {
             return Err(ViewportCoordinatorError::NativeCapabilityUnavailable { capability });
         }
-        let proposal = prepared.proposal();
-        let mut candidate = self.clone();
-        let saga = candidate
+        let saga = self
             .native_creates
             .last_saga
             .checked_next()
             .ok_or(ViewportCoordinatorError::NativeCreateSagaExhausted)?;
-        let resource = NativeStagingResourceId::mint(candidate.authority_domain, saga);
+        let resource = NativeStagingResourceId::mint(self.authority_domain, saga);
         let descriptor = NativeStagingResourceDescriptor::mint(
             resource,
             prepared.source_presentation(),
@@ -421,44 +419,46 @@ impl ViewportCoordinator {
             descriptor.source_presentation().surface() == prepared.source_surface()
         })
         .ok_or(ViewportCoordinatorError::InvalidNativeStagingResource { saga })?;
-        let binding = candidate
-            .registry
-            .reserve(
-                prepared.source_epoch(),
-                proposal.surface(),
-                ViewportRole::Child,
-            )
-            .map_err(ViewportCoordinatorError::Registry)?;
-        let effect = candidate
-            .effects
-            .request(PlatformEffect::CreateWindow {
+        try_mutate(self, |candidate| {
+            let proposal = prepared.proposal();
+            let binding = candidate
+                .registry
+                .reserve(
+                    prepared.source_epoch(),
+                    proposal.surface(),
+                    ViewportRole::Child,
+                )
+                .map_err(ViewportCoordinatorError::Registry)?;
+            let effect = candidate
+                .effects
+                .request(PlatformEffect::CreateWindow {
+                    binding,
+                    placement: proposal.physical_placement(),
+                    role: ViewportRole::Child,
+                    drag_tear_off: proposal.drag_tear_off,
+                })
+                .map_err(ViewportCoordinatorError::Effect)?;
+            candidate.native_creates.last_saga = saga;
+            candidate.insert_native_staging_resource(
+                descriptor,
+                NativeStagingResourceOwner::NativeCreateSaga(saga),
+            )?;
+            candidate.native_creates.sagas.insert(
+                saga,
+                NativeCreateSaga {
+                    id: saga,
+                    binding,
+                    create: effect,
+                    resource,
+                    prepared,
+                    phase: NativeCreateLifecycle::Preparing(NativePreparation::initial(effect)),
+                },
+            );
+            Ok(NativeCreateRequest {
+                saga,
+                effect,
                 binding,
-                placement: proposal.physical_placement(),
-                role: ViewportRole::Child,
-                drag_tear_off: proposal.drag_tear_off,
             })
-            .map_err(ViewportCoordinatorError::Effect)?;
-        candidate.native_creates.last_saga = saga;
-        candidate.insert_native_staging_resource(
-            descriptor,
-            NativeStagingResourceOwner::NativeCreateSaga(saga),
-        )?;
-        candidate.native_creates.sagas.insert(
-            saga,
-            NativeCreateSaga {
-                id: saga,
-                binding,
-                create: effect,
-                resource,
-                prepared,
-                phase: NativeCreateLifecycle::Preparing(NativePreparation::initial(effect)),
-            },
-        );
-        *self = candidate;
-        Ok(NativeCreateRequest {
-            saga,
-            effect,
-            binding,
         })
     }
 
@@ -613,20 +613,18 @@ impl ViewportCoordinator {
         {
             return Err(ViewportCoordinatorError::CreateSagaNotReady { saga: saga_id });
         }
+        let saga = self
+            .native_creates
+            .sagas
+            .get_mut(&saga_id)
+            .ok_or(ViewportCoordinatorError::MissingCreateSaga { saga: saga_id })?;
         let binding = saga.binding;
-        let mut candidate = self.clone();
-        candidate.transition_native_staging_resource(
+        self.native_staging_resources.transition(
             saga.resource,
             NativeStagingResourceOwner::NativeCreateSaga(saga_id),
             NativeStagingResourceOwner::NativeCreateFirstLive(binding),
         )?;
-        candidate
-            .native_creates
-            .sagas
-            .get_mut(&saga_id)
-            .ok_or(ViewportCoordinatorError::MissingCreateSaga { saga: saga_id })?
-            .phase = NativeCreateLifecycle::AwaitingFirstLivePresentation { proof };
-        *self = candidate;
+        saga.phase = NativeCreateLifecycle::AwaitingFirstLivePresentation { proof };
         Ok(binding)
     }
 
@@ -651,35 +649,37 @@ impl ViewportCoordinator {
             return Err(ViewportCoordinatorError::CreateSagaNotReady { saga: saga_id });
         }
 
-        let mut candidate = self.clone();
-        let bindings = candidate
-            .registry
-            .bindings_for_window(binding.window())
-            .collect::<Vec<_>>();
-        let admission = candidate
+        let resource = saga.resource;
+        let admission = self
             .registry
             .placement_record(binding)
             .map(|record| record.admission())
             .ok_or(ViewportCoordinatorError::CreateSagaNotReady { saga: saga_id })?;
-        if admission == crate::platform::registry::ViewportAdmission::Pending {
-            candidate
-                .registry
-                .admit_window(&bindings)
-                .map_err(ViewportCoordinatorError::Registry)?;
-        } else if admission != crate::platform::registry::ViewportAdmission::Admitted {
-            return Err(ViewportCoordinatorError::CreateSagaNotReady { saga: saga_id });
+        let finish = |coordinator: &mut Self| {
+            coordinator.release_native_staging_resource(
+                resource,
+                NativeStagingResourceOwner::NativeCreateFirstLive(binding),
+            )?;
+            coordinator.native_creates.sagas.remove(&saga_id);
+            Ok(())
+        };
+        match admission {
+            ViewportAdmission::Pending => try_mutate(self, |candidate| {
+                let bindings = candidate
+                    .registry
+                    .bindings_for_window(binding.window())
+                    .collect::<Vec<_>>();
+                candidate
+                    .registry
+                    .admit_window(&bindings)
+                    .map_err(ViewportCoordinatorError::Registry)?;
+                finish(candidate)
+            }),
+            ViewportAdmission::Admitted => finish(self),
+            ViewportAdmission::Retiring => {
+                Err(ViewportCoordinatorError::CreateSagaNotReady { saga: saga_id })
+            }
         }
-        let saga = candidate
-            .native_creates
-            .sagas
-            .remove(&saga_id)
-            .expect("the native create saga was validated above");
-        candidate.release_native_staging_resource(
-            saga.resource,
-            NativeStagingResourceOwner::NativeCreateFirstLive(binding),
-        )?;
-        *self = candidate;
-        Ok(())
     }
 
     pub(crate) fn reject_native_create_with_result(

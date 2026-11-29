@@ -14,6 +14,8 @@ mod pane;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::try_mutate;
+
 use crate::close::plan::CloseRequestId;
 use crate::engine::event::ReductionCause;
 use crate::ids::{ItemId, NativeCreateSagaId, SurfaceId};
@@ -1677,6 +1679,12 @@ pub struct ViewportFocusCoordinator {
 }
 
 impl ViewportFocusCoordinator {
+    fn next_activation_generation(&self) -> Result<ActivationGeneration, ViewportFocusError> {
+        self.last_activation
+            .checked_next()
+            .ok_or(ViewportFocusError::ActivationGenerationExhausted)
+    }
+
     pub(crate) fn extend_referenced_effects(&self, effects: &mut BTreeSet<EffectId>) {
         for observation in [
             self.focus_observations.current,

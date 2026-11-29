@@ -8,9 +8,8 @@ impl ViewportCoordinator {
         &mut self,
         snapshot: &PlatformSnapshot,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        let provider = candidate.active_platform_provider()?;
-        if let Some(current) = candidate
+        let provider = self.active_platform_provider()?;
+        if let Some(current) = self
             .inventory_observations
             .stale_against(snapshot.inventory_observation())
         {
@@ -19,7 +18,7 @@ impl ViewportCoordinator {
                 current,
             });
         }
-        if candidate
+        if self
             .inventory_observations
             .conflicts_with(snapshot.inventory_observation())
         {
@@ -27,7 +26,7 @@ impl ViewportCoordinator {
                 generation: snapshot.inventory_observation().generation(),
             });
         }
-        if let Some(previous) = candidate
+        if let Some(previous) = self
             .inventory_observations
             .generation_gap_before(snapshot.inventory_observation())
         {
@@ -38,7 +37,7 @@ impl ViewportCoordinator {
                 },
             );
         }
-        if let Some(previous) = candidate.last_platform_snapshot.as_ref() {
+        if let Some(previous) = self.last_platform_snapshot.as_ref() {
             if snapshot.generation() < previous.generation() {
                 return Err(ViewportCoordinatorError::StalePlatformSnapshot {
                     submitted: snapshot.generation(),
@@ -51,62 +50,56 @@ impl ViewportCoordinator {
                         generation: snapshot.generation(),
                     });
                 }
-                return Ok(ViewportFrameTransition {
-                    capability_generation: candidate.capability_generation,
-                    work_area_generation: candidate.work_area_generation,
-                    capabilities_changed: false,
-                    work_areas_changed: false,
-                    native_window_placement_changed: false,
-                    registry_events: Vec::new(),
-                    consumed_pre_admission_close_requests: Vec::new(),
-                    actions: Vec::new(),
-                });
+                return Ok(self.unchanged_frame_transition());
             }
         }
-        candidate
-            .capability_observations
+        try_mutate(self, |candidate| {
+            candidate.publish_snapshot_in_place(provider, snapshot)
+        })
+    }
+
+    fn publish_snapshot_in_place(
+        &mut self,
+        provider: PlatformObservationLease,
+        snapshot: &PlatformSnapshot,
+    ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
+        self.capability_observations
             .observe(Some(snapshot.capability_observation().clone()));
-        let capabilities = candidate
+        let capabilities = self
             .capability_observations
             .current()
             .and_then(|observation| observation.known_roster())
             .cloned()
             .unwrap_or_default();
-        let capabilities_changed = candidate.capabilities != capabilities;
+        let capabilities_changed = self.capabilities != capabilities;
         if capabilities_changed {
-            candidate.capability_generation = candidate
+            self.capability_generation = self
                 .capability_generation
                 .checked_next()
                 .ok_or(ViewportCoordinatorError::CapabilityGenerationExhausted)?;
-            candidate.capabilities = capabilities;
+            self.capabilities = capabilities;
         }
-        let capability_generation = candidate.capability_generation;
-        candidate
-            .inventory_observations
+        let capability_generation = self.capability_generation;
+        self.inventory_observations
             .observe(Some(snapshot.inventory_observation().clone()));
-        if !candidate
-            .capabilities
-            .authoritative_inventory()
-            .is_supported()
-        {
+        if !self.capabilities.authoritative_inventory().is_supported() {
             // Retain the provider watermark, but revoke semantic authority. A
             // later capability recovery cannot resurrect inventory observed
             // while its prerequisite authority was unavailable.
-            candidate.inventory_observations.observe(None);
+            self.inventory_observations.observe(None);
         }
-        let inventory = candidate
+        let inventory = self
             .inventory_observations
             .current()
             .and_then(|observation| observation.known_roster());
-        candidate
-            .work_area_observations
+        self.work_area_observations
             .observe(Some(snapshot.work_area_observation().clone()));
-        if !candidate.capabilities.work_area().is_supported() {
+        if !self.capabilities.work_area().is_supported() {
             // Work-area geometry is meaningful only while the accepted
             // capability roster proves that this provider owns that fact.
-            candidate.work_area_observations.observe(None);
+            self.work_area_observations.observe(None);
         }
-        let work_areas: BTreeMap<_, _> = candidate
+        let work_areas: BTreeMap<_, _> = self
             .work_area_observations
             .current()
             .and_then(|observation| observation.known_roster())
@@ -115,31 +108,31 @@ impl ViewportCoordinator {
             .copied()
             .map(|work_area| (work_area.token(), work_area))
             .collect();
-        let work_areas_changed = candidate.work_areas != work_areas;
+        let work_areas_changed = self.work_areas != work_areas;
         if work_areas_changed {
-            candidate.work_area_generation = candidate
+            self.work_area_generation = self
                 .work_area_generation
                 .checked_next()
                 .ok_or(ViewportCoordinatorError::WorkAreaGenerationExhausted)?;
-            candidate.work_areas = work_areas;
+            self.work_areas = work_areas;
         }
-        let recovery_coordinates: BTreeMap<_, _> = candidate
+        let recovery_coordinates: BTreeMap<_, _> = self
             .registry
             .records()
             .map(|(_, record)| (record.binding(), record.recovery_coordinates()))
             .collect();
-        let retired_bindings = candidate
+        let retired_bindings = self
             .binding_cleanup
             .retired_iter()
             .map(|(binding, _)| *binding)
             .collect::<BTreeSet<_>>();
-        let registry = candidate
+        let registry = self
             .registry
-            .apply_snapshot_with_retired_bindings(
+            .apply_snapshot_in_place(
                 snapshot,
                 inventory,
                 &retired_bindings,
-                candidate.binding_cleanup.terminal_bindings(),
+                self.binding_cleanup.terminal_bindings(),
             )
             .map_err(ViewportCoordinatorError::Registry)?;
         for binding in registry.events().iter().filter_map(|event| match event {
@@ -151,57 +144,39 @@ impl ViewportCoordinator {
             | RegistryEvent::CloseRequested { .. }
             | RegistryEvent::CloseRequestCleared { .. } => None,
         }) {
-            let members = candidate
+            let members = self
                 .registry
                 .bindings_for_window(binding.window())
                 .collect::<Vec<_>>();
             if members.is_empty() {
-                candidate
-                    .binding_cleanup
+                self.binding_cleanup
                     .record_terminal_binding_guard(binding, provider);
             } else {
                 for member in members {
-                    candidate
-                        .binding_cleanup
+                    self.binding_cleanup
                         .record_terminal_binding_guard(member, provider);
                 }
             }
-            candidate.terminate_pointer_passthrough_binding(binding);
+            self.terminate_pointer_passthrough_binding(binding);
         }
-        candidate.reconcile_binding_cleanups(provider, snapshot)?;
-        candidate.observe_pointer_passthrough_snapshot(provider);
-        candidate.reconcile_pointer_passthrough_sagas()?;
-        let retirement_bindings = candidate
-            .binding_cleanup
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
+        self.reconcile_binding_cleanups(provider, snapshot)?;
+        self.observe_pointer_passthrough_snapshot(provider);
+        self.reconcile_pointer_passthrough_sagas()?;
+        let retirement_bindings = self.binding_cleanup.keys().copied().collect::<Vec<_>>();
         for binding in retirement_bindings {
-            let _ = candidate.drive_binding_cleanup(binding)?;
+            let _ = self.drive_binding_cleanup(binding)?;
         }
         let registry_events = registry.events().to_vec();
         // A pre-admission replacement close belongs to the coordinator, not the
         // graph-level close/recovery reducer. Establish that ownership before
         // deriving lifecycle actions so this same snapshot cannot also enqueue
         // `RetryRecovery` and create a second compensating close.
-        let mut consumed_pre_admission_close_requests = Vec::new();
-        for requested in registry_events.iter().filter_map(|event| match event {
-            RegistryEvent::CloseRequested { observation } => Some(*observation),
-            RegistryEvent::Ready { .. }
-            | RegistryEvent::PresentationChanged { .. }
-            | RegistryEvent::FactsUnavailable { .. }
-            | RegistryEvent::BindingMissing { .. }
-            | RegistryEvent::CloseRequestCleared { .. }
-            | RegistryEvent::Destroyed { .. } => None,
-        }) {
-            if candidate.consume_pre_admission_close(requested)? {
-                consumed_pre_admission_close_requests.push(requested);
-            }
-        }
-        let actions = candidate.reduce_registry_events(&registry_events, &recovery_coordinates)?;
+        let consumed_pre_admission_close_requests =
+            self.consume_pre_admission_close_requests(&registry_events)?;
+        let actions = self.reduce_registry_events(&registry_events, &recovery_coordinates)?;
         let transition = ViewportFrameTransition {
             capability_generation,
-            work_area_generation: candidate.work_area_generation,
+            work_area_generation: self.work_area_generation,
             capabilities_changed,
             work_areas_changed,
             native_window_placement_changed: registry.native_window_placement_changed(),
@@ -209,8 +184,7 @@ impl ViewportCoordinator {
             consumed_pre_admission_close_requests,
             actions,
         };
-        candidate.last_platform_snapshot = Some(snapshot.clone());
-        *self = candidate;
+        self.last_platform_snapshot = Some(snapshot.clone());
         Ok(transition)
     }
 
@@ -220,39 +194,60 @@ impl ViewportCoordinator {
         &mut self,
         observation: WindowCloseObservation,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        candidate.active_platform_provider()?;
+        self.active_platform_provider()?;
         let binding = observation.binding();
         // A preceding accepted record may already have retired this exact
         // window. Its narrow close tail is inert; it cannot acquire a new
         // placement or obstruct unrelated records behind it in the FIFO.
         if observation.known_state() != Some(WindowCloseState::Destroyed)
-            && candidate.registry.window(binding.window()).is_none()
-            && candidate.recognizes_retired_native_window(binding.window())
+            && self.registry.window(binding.window()).is_none()
+            && self.recognizes_retired_native_window(binding.window())
         {
-            return Ok(ViewportFrameTransition {
+            return Ok(self.unchanged_frame_transition());
+        }
+        try_mutate(self, |candidate| {
+            let registry = candidate
+                .registry
+                .apply_close_observation(observation)
+                .map_err(ViewportCoordinatorError::Registry)?;
+            let registry_events = registry.events().to_vec();
+            let consumed_pre_admission_close_requests =
+                candidate.consume_pre_admission_close_requests(&registry_events)?;
+            // Narrow close observations cannot destroy a binding.
+            let actions = candidate.reduce_registry_events(&registry_events, &BTreeMap::new())?;
+            Ok(ViewportFrameTransition {
                 capability_generation: candidate.capability_generation,
                 work_area_generation: candidate.work_area_generation,
                 capabilities_changed: false,
                 work_areas_changed: false,
                 native_window_placement_changed: false,
-                registry_events: Vec::new(),
-                consumed_pre_admission_close_requests: Vec::new(),
-                actions: Vec::new(),
-            });
+                registry_events,
+                consumed_pre_admission_close_requests,
+                actions,
+            })
+        })
+    }
+
+    fn unchanged_frame_transition(&self) -> ViewportFrameTransition {
+        ViewportFrameTransition {
+            capability_generation: self.capability_generation,
+            work_area_generation: self.work_area_generation,
+            capabilities_changed: false,
+            work_areas_changed: false,
+            native_window_placement_changed: false,
+            registry_events: Vec::new(),
+            consumed_pre_admission_close_requests: Vec::new(),
+            actions: Vec::new(),
         }
-        let recovery_coordinates = candidate
-            .registry
-            .records()
-            .map(|(_, record)| (record.binding(), record.recovery_coordinates()))
-            .collect::<BTreeMap<_, _>>();
-        let registry = candidate
-            .registry
-            .apply_close_observation(observation)
-            .map_err(ViewportCoordinatorError::Registry)?;
-        let registry_events = registry.events().to_vec();
+    }
+
+    /// Runs inside the caller's snapshot or narrow-close transaction.
+    fn consume_pre_admission_close_requests(
+        &mut self,
+        events: &[RegistryEvent],
+    ) -> Result<Vec<WindowCloseObservation>, ViewportCoordinatorError> {
         let mut consumed_pre_admission_close_requests = Vec::new();
-        for requested in registry_events.iter().filter_map(|event| match event {
+        for requested in events.iter().filter_map(|event| match event {
             RegistryEvent::CloseRequested { observation } => Some(*observation),
             RegistryEvent::Ready { .. }
             | RegistryEvent::PresentationChanged { .. }
@@ -261,23 +256,11 @@ impl ViewportCoordinator {
             | RegistryEvent::CloseRequestCleared { .. }
             | RegistryEvent::Destroyed { .. } => None,
         }) {
-            if candidate.consume_pre_admission_close(requested)? {
+            if self.consume_pre_admission_close(requested)? {
                 consumed_pre_admission_close_requests.push(requested);
             }
         }
-        let actions = candidate.reduce_registry_events(&registry_events, &recovery_coordinates)?;
-        let transition = ViewportFrameTransition {
-            capability_generation: candidate.capability_generation,
-            work_area_generation: candidate.work_area_generation,
-            capabilities_changed: false,
-            work_areas_changed: false,
-            native_window_placement_changed: false,
-            registry_events,
-            consumed_pre_admission_close_requests,
-            actions,
-        };
-        *self = candidate;
-        Ok(transition)
+        Ok(consumed_pre_admission_close_requests)
     }
 
     /// Returns whether this binding has not yet acquired graph ownership.
@@ -325,7 +308,7 @@ impl ViewportCoordinator {
     /// The caller must invoke this before exposing a close edge to the application. A staging
     /// window owns no workspace topology, so it is aborted or compensated internally instead of
     /// entering the ordinary `ClosePlan` protocol.
-    pub(super) fn consume_pre_admission_close(
+    fn consume_pre_admission_close(
         &mut self,
         requested: WindowCloseObservation,
     ) -> Result<bool, ViewportCoordinatorError> {
@@ -346,16 +329,14 @@ impl ViewportCoordinator {
         }
 
         if self.recovery_replacements.contains_replacement(binding) {
-            let mut candidate = self.clone();
-            candidate.begin_pre_admission_recovery_cleanup(requested)?;
-            *self = candidate;
+            self.begin_pre_admission_recovery_cleanup(requested)?;
             return Ok(true);
         }
 
         Ok(false)
     }
 
-    pub(super) fn begin_pre_admission_recovery_cleanup(
+    fn begin_pre_admission_recovery_cleanup(
         &mut self,
         requested: WindowCloseObservation,
     ) -> Result<(), ViewportCoordinatorError> {

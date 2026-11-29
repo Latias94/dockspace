@@ -236,8 +236,25 @@ impl ViewportCoordinator {
             return Ok(None);
         };
         let binding = record.binding();
-        let mut candidate = self.clone();
-        let Some(change) = candidate
+        // A preserving route without pass-through state on either window only changes the route.
+        if input == NativeDragSourceInput::Preserve
+            && !self.pointer_passthrough.contains_binding(binding)
+            && !self.drag_route_uses_passthrough(pointer)
+        {
+            return self.begin_drag_routing_in_place(pointer, binding, input);
+        }
+        try_mutate(self, |candidate| {
+            candidate.begin_drag_routing_in_place(pointer, binding, input)
+        })
+    }
+
+    fn begin_drag_routing_in_place(
+        &mut self,
+        pointer: PointerId,
+        binding: ViewportBinding,
+        input: NativeDragSourceInput,
+    ) -> Result<Option<EffectId>, ViewportCoordinatorError> {
+        let Some(change) = self
             .pointer_passthrough
             .begin_routing(pointer, binding, input)
             .map_err(pointer_passthrough_error)?
@@ -246,11 +263,10 @@ impl ViewportCoordinator {
         };
         let restored = change
             .previous()
-            .map(|previous| candidate.reconcile_pointer_passthrough_saga(previous))
+            .map(|previous| self.reconcile_pointer_passthrough_saga(previous))
             .transpose()?
             .flatten();
-        let effect = candidate.reconcile_pointer_passthrough_saga(change.current())?;
-        *self = candidate;
+        let effect = self.reconcile_pointer_passthrough_saga(change.current())?;
         Ok(effect.or(restored))
     }
 
@@ -310,33 +326,51 @@ impl ViewportCoordinator {
         &mut self,
         pointer: PointerId,
     ) -> Result<Option<EffectId>, ViewportCoordinatorError> {
-        if self.pointer_passthrough.drag_source(pointer).is_none() {
-            return Ok(None);
+        if self.drag_route_uses_passthrough(pointer) {
+            try_mutate(self, |candidate| {
+                candidate.end_drag_routing_in_place(pointer)
+            })
+        } else {
+            self.end_drag_routing_in_place(pointer)
         }
-        let mut candidate = self.clone();
-        let effect = candidate.end_drag_routing_in_place(pointer)?;
-        *self = candidate;
-        Ok(effect)
     }
 
     pub(crate) fn end_all_drag_routing(&mut self) -> Result<(), ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        let _ = candidate.end_all_drag_routing_in_place()?;
-        *self = candidate;
+        let pointers = self.pointer_passthrough.active_pointers();
+        if pointers
+            .iter()
+            .any(|&pointer| self.drag_route_uses_passthrough(pointer))
+        {
+            try_mutate(self, |candidate| {
+                candidate.end_drag_routes_in_place(&pointers)
+            })
+        } else {
+            self.end_drag_routes_in_place(&pointers)
+        }
+    }
+
+    fn drag_route_uses_passthrough(&self, pointer: PointerId) -> bool {
+        // A preserving route can share a window with an unsettled pass-through saga.
+        self.pointer_passthrough
+            .drag_source(pointer)
+            .is_some_and(|binding| {
+                self.pointer_passthrough.drag_source_input(pointer)
+                    == Some(NativeDragSourceInput::PassThrough)
+                    || self.pointer_passthrough.contains_binding(binding)
+            })
+    }
+
+    pub(super) fn end_drag_routes_in_place(
+        &mut self,
+        pointers: &[PointerId],
+    ) -> Result<(), ViewportCoordinatorError> {
+        for &pointer in pointers {
+            let _ = self.end_drag_routing_in_place(pointer)?;
+        }
         Ok(())
     }
 
-    pub(super) fn end_all_drag_routing_in_place(
-        &mut self,
-    ) -> Result<bool, ViewportCoordinatorError> {
-        let pointers = self.pointer_passthrough.active_pointers();
-        for pointer in &pointers {
-            let _ = self.end_drag_routing_in_place(*pointer)?;
-        }
-        Ok(!pointers.is_empty())
-    }
-
-    pub(super) fn end_drag_routing_in_place(
+    fn end_drag_routing_in_place(
         &mut self,
         pointer: PointerId,
     ) -> Result<Option<EffectId>, ViewportCoordinatorError> {

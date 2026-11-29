@@ -7,14 +7,20 @@ impl ViewportCoordinator {
     pub(crate) fn create_platform_provider(
         &mut self,
     ) -> Result<PlatformObservationLease, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        let provider = candidate
-            .platform_provider
-            .create()
-            .map_err(ViewportCoordinatorError::PlatformProvider)?;
-        candidate.reconcile_after_provider_enrollment()?;
-        *self = candidate;
-        Ok(provider)
+        if !self.provider_reconciliation_pending {
+            return self
+                .platform_provider
+                .create()
+                .map_err(ViewportCoordinatorError::PlatformProvider);
+        }
+        try_mutate(self, |candidate| {
+            let provider = candidate
+                .platform_provider
+                .create()
+                .map_err(ViewportCoordinatorError::PlatformProvider)?;
+            candidate.reconcile_after_provider_enrollment()?;
+            Ok(provider)
+        })
     }
 
     /// Returns the current platform observation provider, when enrolled.
@@ -109,86 +115,86 @@ impl ViewportCoordinator {
         &mut self,
         provider: PlatformObservationLease,
     ) -> Result<PlatformProviderReservation, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        candidate
-            .platform_provider
+        self.platform_provider
             .require_active(provider)
             .map_err(ViewportCoordinatorError::PlatformProvider)?;
 
-        candidate.end_all_drag_routing_in_place()?;
-        let create_sagas = candidate.abortable_native_create_sagas();
-        for saga in create_sagas {
-            let _ = candidate.abort_native_create(saga)?;
-        }
-        candidate.revoke_recovery_bringups_for_provider_replacement(provider)?;
+        try_mutate(self, |candidate| {
+            let pointers = candidate.pointer_passthrough.active_pointers();
+            candidate.end_drag_routes_in_place(&pointers)?;
+            let create_sagas = candidate.abortable_native_create_sagas();
+            for saga in create_sagas {
+                let _ = candidate.abort_native_create(saga)?;
+            }
+            candidate.revoke_recovery_bringups_for_provider_replacement(provider)?;
 
-        let _ = candidate
-            .effects
-            .invalidate_unemitted_causal_successors_for_provider_replacement(provider);
-        let provider_fact_requests = candidate
-            .effects
-            .records()
-            .filter_map(|(effect, record)| {
-                (!record.was_emitted()
-                    && matches!(record.phase(), EffectPhase::Requested)
-                    && matches!(
-                        record.request().effect(),
-                        PlatformEffect::SetPointerPassthrough { .. }
-                            | PlatformEffect::RequestFocus { .. }
-                            | PlatformEffect::ResolveNativeClose { .. }
-                    ))
-                .then_some(effect)
-            })
-            .collect::<Vec<_>>();
-        for effect in provider_fact_requests {
-            let _ = candidate.effects.invalidate_unemitted(
-                effect,
-                EffectInvalidation::PlatformProviderReplaced { provider },
-            );
-        }
+            let _ = candidate
+                .effects
+                .invalidate_unemitted_causal_successors_for_provider_replacement(provider);
+            let provider_fact_requests = candidate
+                .effects
+                .records()
+                .filter_map(|(effect, record)| {
+                    (!record.was_emitted()
+                        && matches!(record.phase(), EffectPhase::Requested)
+                        && matches!(
+                            record.request().effect(),
+                            PlatformEffect::SetPointerPassthrough { .. }
+                                | PlatformEffect::RequestFocus { .. }
+                                | PlatformEffect::ResolveNativeClose { .. }
+                        ))
+                    .then_some(effect)
+                })
+                .collect::<Vec<_>>();
+            for effect in provider_fact_requests {
+                let _ = candidate.effects.invalidate_unemitted(
+                    effect,
+                    EffectInvalidation::PlatformProviderReplaced { provider },
+                );
+            }
 
-        candidate
-            .pointer_passthrough
-            .recover_for_provider_replacement();
-        candidate.focus_effect_lane_tail = None;
-        candidate.effects.revoke_provider_authority(provider);
+            candidate
+                .pointer_passthrough
+                .recover_for_provider_replacement();
+            candidate.focus_effect_lane_tail = None;
+            candidate.effects.revoke_provider_authority(provider);
 
-        candidate
-            .capability_observations
-            .reset_for_provider_replacement();
-        if candidate.capabilities != PlatformCapabilities::default() {
-            candidate.capability_generation = candidate
-                .capability_generation
-                .checked_next()
-                .ok_or(ViewportCoordinatorError::CapabilityGenerationExhausted)?;
-            candidate.capabilities = PlatformCapabilities::default();
-        }
-        candidate
-            .inventory_observations
-            .reset_for_provider_replacement();
-        candidate.last_platform_snapshot = None;
-        candidate
-            .work_area_observations
-            .reset_for_provider_replacement();
-        if !candidate.work_areas.is_empty() {
-            candidate.work_area_generation = candidate
-                .work_area_generation
-                .checked_next()
-                .ok_or(ViewportCoordinatorError::WorkAreaGenerationExhausted)?;
-            candidate.work_areas.clear();
-        }
-        candidate
-            .registry
-            .revoke_live_provider_authority()
-            .map_err(ViewportCoordinatorError::Registry)?;
-        candidate.binding_cleanup.reset_for_provider_replacement();
-        let ticket = candidate
-            .platform_provider
-            .begin_replacement(provider)
-            .map_err(ViewportCoordinatorError::PlatformProvider)?;
-        candidate.provider_reconciliation_pending = true;
-        *self = candidate;
-        Ok(ticket)
+            candidate
+                .capability_observations
+                .reset_for_provider_replacement();
+            if candidate.capabilities != PlatformCapabilities::default() {
+                candidate.capability_generation = candidate
+                    .capability_generation
+                    .checked_next()
+                    .ok_or(ViewportCoordinatorError::CapabilityGenerationExhausted)?;
+                candidate.capabilities = PlatformCapabilities::default();
+            }
+            candidate
+                .inventory_observations
+                .reset_for_provider_replacement();
+            candidate.last_platform_snapshot = None;
+            candidate
+                .work_area_observations
+                .reset_for_provider_replacement();
+            if !candidate.work_areas.is_empty() {
+                candidate.work_area_generation = candidate
+                    .work_area_generation
+                    .checked_next()
+                    .ok_or(ViewportCoordinatorError::WorkAreaGenerationExhausted)?;
+                candidate.work_areas.clear();
+            }
+            candidate
+                .registry
+                .revoke_live_provider_authority()
+                .map_err(ViewportCoordinatorError::Registry)?;
+            candidate.binding_cleanup.reset_for_provider_replacement();
+            let ticket = candidate
+                .platform_provider
+                .begin_replacement(provider)
+                .map_err(ViewportCoordinatorError::PlatformProvider)?;
+            candidate.provider_reconciliation_pending = true;
+            Ok(ticket)
+        })
     }
 
     /// Activates the exact successor reserved by a completed provider handoff.
@@ -197,14 +203,14 @@ impl ViewportCoordinator {
         &mut self,
         ticket: PlatformProviderReservation,
     ) -> Result<PlatformObservationLease, ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        let provider = candidate
-            .platform_provider
-            .finish_replacement(ticket)
-            .map_err(ViewportCoordinatorError::PlatformProvider)?;
-        candidate.reconcile_after_provider_enrollment()?;
-        *self = candidate;
-        Ok(provider)
+        try_mutate(self, |candidate| {
+            let provider = candidate
+                .platform_provider
+                .finish_replacement(ticket)
+                .map_err(ViewportCoordinatorError::PlatformProvider)?;
+            candidate.reconcile_after_provider_enrollment()?;
+            Ok(provider)
+        })
     }
 
     /// Abandons the reserved successor while preserving fail-closed platform state.
@@ -213,12 +219,8 @@ impl ViewportCoordinator {
         &mut self,
         ticket: PlatformProviderReservation,
     ) -> Result<(), ViewportCoordinatorError> {
-        let mut candidate = self.clone();
-        candidate
-            .platform_provider
+        self.platform_provider
             .abort_replacement(ticket)
-            .map_err(ViewportCoordinatorError::PlatformProvider)?;
-        *self = candidate;
-        Ok(())
+            .map_err(ViewportCoordinatorError::PlatformProvider)
     }
 }

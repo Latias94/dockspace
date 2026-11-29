@@ -1,5 +1,11 @@
 use super::*;
 
+struct ActivationRequest {
+    request: ViewportActivationRequest,
+    causal: FocusCausalStamp,
+    reservation: Option<NativeCreateSagaId>,
+}
+
 impl ViewportFocusCoordinator {
     pub(super) fn window_matches_semantic_claim(&self, window: WindowBinding) -> bool {
         self.focus_lane.winner.is_some_and(|claim| {
@@ -264,88 +270,59 @@ impl ViewportFocusCoordinator {
         let Some(target) = claim.target.dock() else {
             return Ok(None);
         };
-        let request = ViewportActivationRequest::with_disposition(target, claim.pane, claim.cause);
-        let mut candidate = self.clone();
-        let inherits_lifecycle_barrier =
-            !matches!(candidate.focus_lane.barrier, FocusBarrier::None);
-        let generation = candidate
-            .last_activation
-            .checked_next()
-            .ok_or(ViewportFocusError::ActivationGenerationExhausted)?;
-        candidate.last_activation = generation;
-        if let Some(suppression) =
-            Self::validate_focus_target(target, claim.pane, is_current_binding, item_is_on_surface)
-        {
-            if !inherits_lifecycle_barrier {
-                candidate.focus_lane.quarantined.clear();
+        let generation = self.next_activation_generation()?;
+        let baseline = match (
+            Self::validate_focus_target(target, claim.pane, is_current_binding, item_is_on_surface),
+            self.focus_observations.current(),
+        ) {
+            (Some(suppression), _) => Err(suppression),
+            (None, None) => Err(ActivationSuppression::FocusObservationBaselineUnavailable),
+            (None, Some(_)) if !can_request_platform_focus => {
+                Err(ActivationSuppression::PlatformFocusControlUnavailable)
             }
-            let activation = ActivationStart {
-                generation,
-                superseded: None,
-                outcome: ActivationStartOutcome::Suppressed(suppression),
-            };
-            *self = candidate;
-            return Ok(Some(activation));
-        }
-        let Some(observation_baseline) = candidate
-            .focus_observations
-            .current()
-            .map(|observation| observation.generation())
-        else {
-            if !inherits_lifecycle_barrier {
-                candidate.focus_lane.quarantined.clear();
-            }
-            *self = candidate;
-            return Ok(Some(ActivationStart {
-                generation,
-                superseded: None,
-                outcome: ActivationStartOutcome::Suppressed(
-                    ActivationSuppression::FocusObservationBaselineUnavailable,
-                ),
-            }));
+            (None, Some(observation)) => Ok(observation.generation()),
         };
-        if !can_request_platform_focus {
-            if !inherits_lifecycle_barrier {
-                candidate.focus_lane.quarantined.clear();
+        self.last_activation = generation;
+        let observation_baseline = match baseline {
+            Ok(baseline) => baseline,
+            Err(suppression) => {
+                if matches!(self.focus_lane.barrier, FocusBarrier::None) {
+                    self.focus_lane.quarantined.clear();
+                }
+                return Ok(Some(ActivationStart {
+                    generation,
+                    superseded: None,
+                    outcome: ActivationStartOutcome::Suppressed(suppression),
+                }));
             }
-            *self = candidate;
-            return Ok(Some(ActivationStart {
-                generation,
-                superseded: None,
-                outcome: ActivationStartOutcome::Suppressed(
-                    ActivationSuppression::PlatformFocusControlUnavailable,
-                ),
-            }));
-        }
+        };
         // This is a post-lifecycle ordering barrier, not a replay of the
         // winner's original gesture. It therefore emits an exact platform
         // focus effect even when the latest observation already names the
         // winner: the effect must be ordered after the superseded window's
         // show/visible proof.
-        let superseded = candidate.focus_lane.driving.take();
-        if let Some(record) = candidate.recorded_observe_only_activation.take() {
-            candidate.clear_admitted_observe_only(record.generation);
+        let superseded = self.focus_lane.driving.take();
+        if let Some(record) = self.recorded_observe_only_activation.take() {
+            self.clear_admitted_observe_only(record.generation);
         }
-        candidate.focus_lane.driving = Some(PendingViewportActivation {
+        self.focus_lane.driving = Some(PendingViewportActivation {
             generation,
             causal: claim.causal,
-            request,
+            request: ViewportActivationRequest::with_disposition(target, claim.pane, claim.cause),
             observation_baseline,
             platform_focus: PendingPlatformFocus::EffectRequired,
         });
-        candidate.retarget_lifecycle_focus_barrier(superseded, generation);
-        if matches!(candidate.focus_lane.barrier, FocusBarrier::None) {
-            candidate.focus_lane.barrier = FocusBarrier::Dock {
+        self.retarget_lifecycle_focus_barrier(superseded, generation);
+        if matches!(self.focus_lane.barrier, FocusBarrier::None) {
+            self.focus_lane.barrier = FocusBarrier::Dock {
                 activation: generation,
             };
         }
-        let activation = ActivationStart {
+        Ok(Some(ActivationStart {
             generation,
             superseded,
             outcome: ActivationStartOutcome::RequestPlatformFocus { target },
-        };
-        *self = candidate;
-        Ok(Some(activation))
+        }))
     }
 
     pub(crate) fn winning_focus_target(&self) -> Option<ViewportBinding> {
@@ -399,16 +376,16 @@ impl ViewportFocusCoordinator {
         is_current_binding: impl FnOnce(ViewportBinding) -> bool,
         item_is_on_surface: impl FnOnce(SurfaceId, ItemId) -> bool,
     ) -> Result<ActivationStart, ViewportFocusError> {
-        let mut candidate = self.clone();
-        let start = candidate.request_activation_in_place(
-            request,
-            causal,
+        self.start_activation(
+            ActivationRequest {
+                request,
+                causal,
+                reservation: None,
+            },
             can_request_platform_focus,
             is_current_binding,
             item_is_on_surface,
-        )?;
-        *self = candidate;
-        Ok(start)
+        )
     }
 
     pub(crate) fn request_reserved_activation(
@@ -425,71 +402,88 @@ impl ViewportFocusCoordinator {
             return Err(ViewportFocusError::ActivationReservationMismatch { owner });
         }
 
-        let mut candidate = self.clone();
-        let removed = candidate.cancel_activation_reservation(owner);
-        debug_assert!(removed, "the reservation was validated before cloning");
-        let start = candidate.request_activation_in_place(
-            request,
-            causal,
+        self.start_activation(
+            ActivationRequest {
+                request,
+                causal,
+                reservation: Some(owner),
+            },
             can_request_platform_focus,
             is_current_binding,
             item_is_on_surface,
-        )?;
-        *self = candidate;
-        Ok(start)
+        )
     }
 
-    pub(super) fn request_activation_in_place(
+    fn start_activation(
         &mut self,
-        request: ViewportActivationRequest,
-        causal: FocusCausalStamp,
+        activation: ActivationRequest,
         can_request_platform_focus: bool,
         is_current_binding: impl FnOnce(ViewportBinding) -> bool,
         item_is_on_surface: impl FnOnce(SurfaceId, ItemId) -> bool,
     ) -> Result<ActivationStart, ViewportFocusError> {
-        let generation = self
-            .last_activation
-            .checked_next()
-            .ok_or(ViewportFocusError::ActivationGenerationExhausted)?;
-        self.last_activation = generation;
-
-        let request_validity = Self::validate_focus_target(
+        let ActivationRequest {
+            request,
+            causal,
+            reservation,
+        } = activation;
+        let generation = self.next_activation_generation()?;
+        let observation = self.focus_observations.current();
+        let suppression = Self::validate_focus_target(
             request.target,
             request.pane,
             is_current_binding,
             item_is_on_surface,
-        );
-        if let Some(suppression) = request_validity {
+        )
+        .or_else(|| {
+            if !request.cause.requests_platform_focus() {
+                return None;
+            }
+            if self.activation_observation_baseline().is_none() {
+                return Some(ActivationSuppression::FocusObservationBaselineUnavailable);
+            }
+            let requires_effect = observation
+                .is_none_or(|observation| !Self::observation_focuses(observation, request.target))
+                || self.focus_lane.driving.is_some();
+            (requires_effect && !can_request_platform_focus)
+                .then_some(ActivationSuppression::PlatformFocusControlUnavailable)
+        });
+        let begin = |focus: &mut Self| {
+            if let Some(owner) = reservation {
+                let removed = focus.cancel_activation_reservation(owner);
+                debug_assert!(removed, "the reservation was validated before activation");
+            }
+            focus.last_activation = generation;
+        };
+        if let Some(suppression) = suppression {
+            // A suppressed request still consumes its generation and any matching reservation.
+            begin(self);
             return Ok(ActivationStart {
                 generation,
                 superseded: None,
                 outcome: ActivationStartOutcome::Suppressed(suppression),
             });
         }
-        let observation = self.focus_observations.current();
-        if request.cause.requests_platform_focus() {
-            if self.activation_observation_baseline().is_none() {
-                return Ok(ActivationStart {
-                    generation,
-                    superseded: None,
-                    outcome: ActivationStartOutcome::Suppressed(
-                        ActivationSuppression::FocusObservationBaselineUnavailable,
-                    ),
-                });
-            }
-            let requires_effect = observation
-                .is_none_or(|observation| !Self::observation_focuses(observation, request.target))
-                || self.focus_lane.driving.is_some();
-            if requires_effect && !can_request_platform_focus {
-                return Ok(ActivationStart {
-                    generation,
-                    superseded: None,
-                    outcome: ActivationStartOutcome::Suppressed(
-                        ActivationSuppression::PlatformFocusControlUnavailable,
-                    ),
-                });
-            }
-        }
+
+        try_mutate(self, |candidate| {
+            begin(candidate);
+            candidate.request_activation_in_place(
+                request,
+                causal,
+                can_request_platform_focus,
+                observation,
+                generation,
+            )
+        })
+    }
+
+    fn request_activation_in_place(
+        &mut self,
+        request: ViewportActivationRequest,
+        causal: FocusCausalStamp,
+        can_request_platform_focus: bool,
+        observation: Option<FocusObservationEnvelope>,
+        generation: ActivationGeneration,
+    ) -> Result<ActivationStart, ViewportFocusError> {
         if !self.admit_pane_causal_claim(PaneCausalClaim::from_request(causal, request)) {
             if request.cause == ViewportActivationCause::TearOffCommitted
                 && self

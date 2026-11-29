@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
+use super::try_mutate;
+
 use crate::close::plan::NativeCloseEdge;
 #[cfg(test)]
 use crate::geometry::PhysicalPoint;
@@ -830,15 +832,8 @@ impl ViewportRegistry {
         )
     }
 
-    /// Applies one provider snapshot while allowing exact detached bindings to
-    /// remain observable exclusively by the retirement coordinator.
-    ///
-    /// A detached binding is never written into this registry. The allowance is
-    /// only for lifecycle cleanup facts owned by `ViewportCoordinator`; every
-    /// current registry record still accepts observations for its exact binding
-    /// alone. A binding whose retirement already completed is narrower still:
-    /// its terminal tombstone may be repeated, but no new live or unknown facts
-    /// may be attributed to that old incarnation.
+    /// Exercises snapshot reduction in a standalone registry transaction.
+    #[cfg(test)]
     pub(crate) fn apply_snapshot_with_retired_bindings(
         &mut self,
         snapshot: &PlatformSnapshot,
@@ -846,30 +841,19 @@ impl ViewportRegistry {
         retired_bindings: &BTreeSet<ViewportBinding>,
         terminal_binding_guards: &BTreeSet<ViewportBinding>,
     ) -> Result<RegistryTransition, ViewportRegistryError> {
-        let mut candidate = self.clone();
-        let transition = candidate.apply_snapshot_in_place(
-            snapshot,
-            inventory,
-            retired_bindings,
-            terminal_binding_guards,
-        )?;
-        *self = candidate;
-        Ok(transition)
+        try_mutate(self, |candidate| {
+            candidate.apply_snapshot_in_place(
+                snapshot,
+                inventory,
+                retired_bindings,
+                terminal_binding_guards,
+            )
+        })
     }
 
     /// Applies one exact live-binding close fact without replacing any other
     /// platform authority lane.
     pub(crate) fn apply_close_observation(
-        &mut self,
-        observation: WindowCloseObservation,
-    ) -> Result<RegistryTransition, ViewportRegistryError> {
-        let mut candidate = self.clone();
-        let transition = candidate.apply_close_observation_in_place(observation)?;
-        *self = candidate;
-        Ok(transition)
-    }
-
-    fn apply_close_observation_in_place(
         &mut self,
         observation: WindowCloseObservation,
     ) -> Result<RegistryTransition, ViewportRegistryError> {
@@ -937,10 +921,7 @@ impl ViewportRegistry {
     pub(crate) fn revoke_live_provider_authority(
         &mut self,
     ) -> Result<RegistryTransition, ViewportRegistryError> {
-        let mut candidate = self.clone();
-        let transition = candidate.revoke_live_provider_authority_in_place()?;
-        *self = candidate;
-        Ok(transition)
+        try_mutate(self, Self::revoke_live_provider_authority_in_place)
     }
 
     #[cfg(test)]
@@ -1025,7 +1006,13 @@ impl ViewportRegistry {
         })
     }
 
-    fn apply_snapshot_in_place(
+    /// Applies a snapshot inside the caller's candidate. A failure may leave partial registry
+    /// changes, so the caller must discard the candidate on error.
+    ///
+    /// Detached bindings remain observable by the retirement coordinator. Their facts may
+    /// validate here, but only current windows are updated and terminal guards admit only
+    /// repeated destruction observations.
+    pub(super) fn apply_snapshot_in_place(
         &mut self,
         snapshot: &PlatformSnapshot,
         inventory: Option<&[ViewportBinding]>,
@@ -1511,10 +1498,9 @@ impl ViewportRegistry {
         new_epoch: WorkspaceEpoch,
         retained_bindings: &BTreeMap<ViewportBinding, SurfaceId>,
     ) -> Result<RestoreRegistryReconciliation, ViewportRegistryError> {
-        let mut candidate = self.clone();
-        let reconciliation = candidate.reconcile_restore_in_place(new_epoch, retained_bindings)?;
-        *self = candidate;
-        Ok(reconciliation)
+        try_mutate(self, |candidate| {
+            candidate.reconcile_restore_in_place(new_epoch, retained_bindings)
+        })
     }
 
     fn reconcile_restore_in_place(
@@ -1768,40 +1754,40 @@ impl ViewportRegistry {
             return Err(ViewportRegistryError::WindowPlacementUnavailable { binding });
         }
 
-        let mut candidate = self.clone();
-        if let Some(remaining) = &mut candidate.native_binding_allocation_budget {
-            // The real window stays live. Placements without exact cleanup
-            // obligations are removed from the producer at publication.
-            *remaining += removed.iter().filter(|&&old| !retains_binding(old)).count();
-        }
-        let mut changed = Vec::with_capacity(removed.len() + replacements.len());
-        for old in removed {
-            candidate.next_surface_authority(old.surface())?;
-            candidate.records.remove(&old.surface());
-            changed.push(old.surface());
-        }
-        for placement in replacements {
-            candidate.replace_surface_placement(binding, placement, &retains_binding)?;
-            changed.push(placement.surface());
-        }
-        candidate.declare_preserved_placements(declarations);
-        let current_observation = candidate.windows[&binding].observation_binding;
-        let replacement = (!candidate
-            .records
-            .get(&current_observation.surface())
-            .is_some_and(|record| record.binding.window() == binding))
-        .then(|| candidate.bindings_for_window(binding).next())
-        .flatten();
-        if let Some(replacement) = replacement {
-            candidate
-                .windows
-                .get_mut(&binding)
-                .expect("checked window binding exists")
-                .observation_binding = replacement;
-        }
-        changed.sort_unstable();
-        *self = candidate;
-        Ok(changed)
+        try_mutate(self, |candidate| {
+            if let Some(remaining) = &mut candidate.native_binding_allocation_budget {
+                // The real window stays live. Placements without exact cleanup
+                // obligations are removed from the producer at publication.
+                *remaining += removed.iter().filter(|&&old| !retains_binding(old)).count();
+            }
+            let mut changed = Vec::with_capacity(removed.len() + replacements.len());
+            for old in removed {
+                candidate.next_surface_authority(old.surface())?;
+                candidate.records.remove(&old.surface());
+                changed.push(old.surface());
+            }
+            for placement in replacements {
+                candidate.replace_surface_placement(binding, placement, &retains_binding)?;
+                changed.push(placement.surface());
+            }
+            candidate.declare_preserved_placements(declarations);
+            let current_observation = candidate.windows[&binding].observation_binding;
+            let replacement = (!candidate
+                .records
+                .get(&current_observation.surface())
+                .is_some_and(|record| record.binding.window() == binding))
+            .then(|| candidate.bindings_for_window(binding).next())
+            .flatten();
+            if let Some(replacement) = replacement {
+                candidate
+                    .windows
+                    .get_mut(&binding)
+                    .expect("checked window binding exists")
+                    .observation_binding = replacement;
+            }
+            changed.sort_unstable();
+            Ok(changed)
+        })
     }
 
     fn set_child_surface_placement(
