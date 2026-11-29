@@ -1,6 +1,9 @@
 //! Committed native drag projections for provisional window hosts.
 
-use super::{DockspaceSession, NativePointerId, NativeWindowBinding};
+use super::{
+    DockspaceSession, NativeDragSourceInput, NativePointerId, NativeSurfaceBinding,
+    NativeWindowBinding,
+};
 use crate::geometry::{LogicalSize, PhysicalRect};
 use crate::graph::command::MovePayload;
 use crate::ids::{ItemId, NodeKey, SurfaceId, TabKey};
@@ -19,6 +22,21 @@ pub enum NativeDragPreviewKind {
     Contained,
     /// No current drop preview.
     None,
+}
+
+/// Which native window a host should use as the live drag visual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TearOffMode {
+    /// The dragged payload needs its own provisional window.
+    CreateNewWindow,
+    /// The complete payload already owns this managed Child window.
+    /// Keep it as the drag visual and skip allocation of a separate provisional window.
+    /// Source geometry changes still require ordinary presentation, and a desktop
+    /// release continues through the managed create and first-live handoff.
+    MoveExistingWindow {
+        /// Exact already-managed window to use as the live drag visual.
+        binding: NativeWindowBinding,
+    },
 }
 
 /// Read-only content for rendering a live preview of the exact dragged payload.
@@ -48,10 +66,15 @@ pub struct NativeDragTearOffPreview<'session> {
     pub host_surface: SurfaceId,
     /// The current destination, or the reserved native surface when the preview is clear.
     pub target_surface: SurfaceId,
-    /// Desktop-physical placement while the committed preview is native.
+    /// Desktop-physical outer rectangle of the prospective window while the preview is native.
     pub placement: Option<PhysicalRect>,
+    /// Desktop-physical client rectangle for an undecorated provisional window.
+    /// It equals `placement` when the host supplies no frame insets.
+    pub content_placement: Option<PhysicalRect>,
     /// Which preview is currently committed for this drag.
     pub preview_kind: NativeDragPreviewKind,
+    /// The live visual should follow this window arrangement for the entire drag.
+    pub mode: TearOffMode,
     /// The content of the drag, independent of the current destination.
     pub payload: DraggedPayloadSummary<'session>,
 }
@@ -82,7 +105,8 @@ impl DockspaceSession {
         if self.has_pending_native_input() {
             return None;
         }
-        self.committed_desktop_drag().map(ActiveDrag::tear_off_key)
+        self.committed_desktop_drag()
+            .map(|(drag, _)| drag.tear_off_key())
     }
 
     /// Projects the current committed desktop drag without building a paint plan.
@@ -93,9 +117,10 @@ impl DockspaceSession {
     /// placement clears. This read grants no input or presentation authority.
     #[must_use]
     pub fn native_drag_tear_off_preview(&self) -> Option<NativeDragTearOffPreview<'_>> {
-        let drag = self.committed_desktop_drag()?;
+        let (drag, binding) = self.committed_desktop_drag()?;
         let reservation = drag.journal_presentation_reservation?;
         let published = drag.preview();
+        let native_placement = published.and_then(|preview| preview.native_placement());
         let (preview_kind, target_surface, placement) =
             match published.map(|preview| preview.public().visual()) {
                 Some(&PreviewVisual::Native {
@@ -105,11 +130,7 @@ impl DockspaceSession {
                 }) => (
                     NativeDragPreviewKind::Native,
                     target_surface,
-                    Some(
-                        published
-                            .and_then(|preview| preview.native_placement())
-                            .map_or(placement, |proof| proof.physical_rect()),
-                    ),
+                    Some(native_placement.map_or(placement, |proof| proof.physical_rect())),
                 ),
                 Some(&PreviewVisual::Dock { surface, .. }) => {
                     (NativeDragPreviewKind::Dock, surface, None)
@@ -119,13 +140,23 @@ impl DockspaceSession {
                 }
                 None => (NativeDragPreviewKind::None, reservation.surface, None),
             };
+        let mode = match self.engine.native_drag_source_input(drag) {
+            NativeDragSourceInput::PassThrough => TearOffMode::MoveExistingWindow {
+                binding: binding.window(),
+            },
+            NativeDragSourceInput::Preserve => TearOffMode::CreateNewWindow,
+        };
         Some(NativeDragTearOffPreview {
             key: drag.tear_off_key(),
             pointer: NativePointerId::new(drag.owner.pointer().get()),
             host_surface: drag.source_surface,
             target_surface,
             placement,
+            content_placement: native_placement
+                .map(|proof| proof.content_rect())
+                .or(placement),
             preview_kind,
+            mode,
             payload: self.dragged_payload_summary(drag)?,
         })
     }
@@ -138,8 +169,10 @@ impl DockspaceSession {
     #[must_use]
     pub fn native_drag_tear_off_status(&self, key: NativeDragTearOff) -> NativeDragTearOffStatus {
         if self
-            .committed_desktop_drag()
-            .is_some_and(|drag| drag.tear_off_key() == key)
+            .engine
+            .interaction()
+            .active_drag(key.session())
+            .is_ok_and(|drag| drag.tear_off_key() == key)
         {
             return NativeDragTearOffStatus::Active;
         }
@@ -163,16 +196,16 @@ impl DockspaceSession {
         NativeDragTearOffStatus::Retired
     }
 
-    fn committed_desktop_drag(&self) -> Option<&ActiveDrag> {
-        let (owner, _, _) = self.committed_native_pointer_source()?;
+    fn committed_desktop_drag(&self) -> Option<(&ActiveDrag, NativeSurfaceBinding)> {
+        let (owner, binding, _) = self.committed_native_pointer_source()?;
+        if !owner.is_desktop() {
+            return None;
+        }
         let interaction = self.engine.interaction();
         let InteractionStatus::Dragging { session } = interaction.status() else {
             return None;
         };
-        owner
-            .is_desktop()
-            .then(|| interaction.active_drag(session).ok())
-            .flatten()
+        Some((interaction.active_drag(session).ok()?, binding))
     }
 
     fn dragged_payload_summary(&self, drag: &ActiveDrag) -> Option<DraggedPayloadSummary<'_>> {

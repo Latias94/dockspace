@@ -32,6 +32,7 @@ use crate::input::ingress::{
     BackendIngressRecorder,
 };
 pub use crate::platform::coordinates::NativeSurfacePlacement;
+use crate::platform::coordinates::WindowFrameInsets;
 use crate::platform::provider::PlatformObservationLease;
 use crate::platform::registry::ViewportAdmission;
 use crate::platform::viewport::{
@@ -69,7 +70,8 @@ pub use pointer::{
 };
 pub use storage::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit};
 pub use tear_off::{
-    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview, NativeDragTearOffStatus,
+    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview,
+    NativeDragTearOffStatus, TearOffMode,
 };
 pub use window_binding::NativeWindowBinding;
 pub use window_hit::{
@@ -186,6 +188,7 @@ pub struct NativeWorkAreaFacts {
     token: HostWorkAreaToken,
     bounds: PhysicalRect,
     scale_factor: ScaleFactor,
+    tear_off_frame_insets: Option<WindowFrameInsets>,
 }
 
 /// Complete work-area authority supplied with one managed native snapshot.
@@ -311,7 +314,27 @@ impl NativeWorkAreaFacts {
             token,
             bounds,
             scale_factor,
+            tear_off_frame_insets: None,
         }
+    }
+
+    /// Supplies the expected physical frame insets of a decorated tear-off on this work area.
+    ///
+    /// The top-left size contains left and top. The bottom-right size contains right and bottom.
+    /// The native drag preview exposes the corresponding client rectangle for an undecorated
+    /// provisional window. The outer rectangle is used for the final create request.
+    #[must_use]
+    pub const fn with_tear_off_frame_insets(
+        mut self,
+        top_left: PhysicalSize,
+        bottom_right: PhysicalSize,
+    ) -> Self {
+        self.tear_off_frame_insets = Some(WindowFrameInsets::new(top_left, bottom_right));
+        self
+    }
+
+    pub(super) const fn tear_off_frame_insets(self) -> Option<WindowFrameInsets> {
+        self.tear_off_frame_insets
     }
 
     pub(super) const fn token(self) -> WorkAreaToken {

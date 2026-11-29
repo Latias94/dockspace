@@ -50,6 +50,7 @@ pub(crate) enum JournalDragThresholdOrigin {
 pub(crate) struct JournalDragSourceGeometry {
     pub(crate) source_rect: LogicalRect,
     pub(crate) minimum_size: LogicalSize,
+    pub(crate) tab_grab_offset_x: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +139,9 @@ impl ActiveDrag {
                 JournalDragSourceGeometry {
                     source_rect: origin.source_rect,
                     minimum_size: origin.minimum_size,
+                    tab_grab_offset_x: self
+                        .journal_source_geometry
+                        .and_then(|geometry| geometry.tab_grab_offset_x),
                 },
                 origin.initial_pointer,
             )),

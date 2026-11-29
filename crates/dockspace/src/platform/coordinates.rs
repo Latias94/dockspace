@@ -19,6 +19,44 @@ use crate::platform::viewport::{
 };
 use crate::platform::{NativeDragSourceInput, ObservedWorkArea, WindowCoordinateObservation};
 
+/// Physical offsets between a window frame and its client rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowFrameInsets {
+    top_left: PhysicalSize,
+    bottom_right: PhysicalSize,
+}
+
+impl WindowFrameInsets {
+    pub(crate) const fn new(top_left: PhysicalSize, bottom_right: PhysicalSize) -> Self {
+        Self {
+            top_left,
+            bottom_right,
+        }
+    }
+
+    pub(crate) fn from_bounds(
+        content: PhysicalRect,
+        outer: PhysicalRect,
+    ) -> Result<Self, GeometryError> {
+        Ok(Self::new(
+            PhysicalSize::new(content.x() - outer.x(), content.y() - outer.y())?,
+            PhysicalSize::new(
+                outer.max().x() - content.max().x(),
+                outer.max().y() - content.max().y(),
+            )?,
+        ))
+    }
+
+    pub(crate) fn outer_rect(self, content: PhysicalRect) -> Result<PhysicalRect, GeometryError> {
+        PhysicalRect::new(
+            content.x() - self.top_left.width(),
+            content.y() - self.top_left.height(),
+            content.width() + self.top_left.width() + self.bottom_right.width(),
+            content.height() + self.top_left.height() + self.bottom_right.height(),
+        )
+    }
+}
+
 /// Explicit geometry inputs for one native tear-off placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TearOffPlacementRequest {
@@ -73,7 +111,7 @@ pub struct TearOffPlacementProof {
     desktop_position: PhysicalPoint,
     work_area: WorkAreaToken,
     work_area_generation: WorkAreaGeneration,
-    requested_rect: LogicalRect,
+    content_rect: PhysicalRect,
     physical_rect: PhysicalRect,
 }
 
@@ -114,10 +152,14 @@ impl TearOffPlacementProof {
         self.work_area_generation
     }
 
-    /// Returns the final clamped desktop-physical placement.
+    /// Returns the desktop-physical outer window rectangle.
     #[must_use]
     pub const fn physical_rect(self) -> PhysicalRect {
         self.physical_rect
+    }
+
+    pub(crate) const fn content_rect(self) -> PhysicalRect {
+        self.content_rect
     }
 }
 
@@ -137,7 +179,7 @@ pub(crate) fn solve_tear_off_placement(
             request.work_area(),
         ));
     }
-    let (requested_rect, physical_rect) =
+    let (content_rect, physical_rect) =
         solve_tear_off_geometry(desktop_position, work_area, request)?;
     Ok(TearOffPlacementProof {
         pointer_provider,
@@ -147,16 +189,16 @@ pub(crate) fn solve_tear_off_placement(
         desktop_position,
         work_area: work_area.token(),
         work_area_generation,
-        requested_rect,
+        content_rect,
         physical_rect,
     })
 }
 
 fn solve_tear_off_geometry(
-    release: PhysicalPoint,
+    pointer: PhysicalPoint,
     work_area: ObservedWorkArea,
     request: TearOffPlacementRequest,
-) -> Result<(LogicalRect, PhysicalRect), TearOffPlacementUnavailable> {
+) -> Result<(PhysicalRect, PhysicalRect), TearOffPlacementUnavailable> {
     let scale = work_area.scale_factor();
     let width = request
         .preferred_size
@@ -175,18 +217,50 @@ fn solve_tear_off_geometry(
         .logical_size_to_physical(request.cursor_offset)
         .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
     let requested_min = PhysicalPoint::new(
-        release.x() - physical_offset.width(),
-        release.y() - physical_offset.height(),
+        pointer.x() - physical_offset.width(),
+        pointer.y() - physical_offset.height(),
     )
     .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
-    let requested = PhysicalRect::from_min_size(requested_min, physical_size)
+    let requested_content = PhysicalRect::from_min_size(requested_min, physical_size)
         .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
-    let physical_rect = clamp_physical_rect(requested, work_area.bounds())
+    let insets = work_area.tear_off_frame_insets();
+    let top_inset = insets.map_or(0.0, |insets| insets.top_left.height());
+    if top_inset >= work_area.bounds().height() {
+        return Err(TearOffPlacementUnavailable::Geometry);
+    }
+    let content =
+        clamp_tear_off_grab_strip(requested_content, work_area.bounds(), scale, top_inset)
+            .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
+    let outer = insets
+        .map_or(Ok(content), |insets| insets.outer_rect(content))
         .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
-    let requested_rect = requested
-        .to_target_logical(work_area.bounds().min(), scale)
-        .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
-    Ok((requested_rect, physical_rect))
+    Ok((content, outer))
+}
+
+fn clamp_tear_off_grab_strip(
+    requested: PhysicalRect,
+    work_area: PhysicalRect,
+    scale: ScaleFactor,
+    top_inset: f64,
+) -> Result<PhysicalRect, GeometryError> {
+    const VISIBLE_GRAB_WIDTH: f64 = 48.0;
+    const VISIBLE_GRAB_HEIGHT: f64 = 24.0;
+    let visible_width = (VISIBLE_GRAB_WIDTH * scale.get())
+        .min(requested.width())
+        .min(work_area.width());
+    let visible_height = (VISIBLE_GRAB_HEIGHT * scale.get())
+        .min(requested.height())
+        .min(work_area.height() - top_inset);
+    let min_x = work_area.x() - (requested.width() - visible_width);
+    let max_x = (work_area.max().x() - visible_width).max(min_x);
+    let min_y = work_area.y() + top_inset;
+    let max_y = (work_area.max().y() - visible_height).max(min_y);
+    PhysicalRect::new(
+        requested.x().clamp(min_x, max_x),
+        requested.y().clamp(min_y, max_y),
+        requested.width(),
+        requested.height(),
+    )
 }
 
 /// Geometry mapping one surface's logical space into window-client physical pixels.
@@ -275,6 +349,9 @@ impl WindowCoordinateSnapshot {
             Authority::Known(bounds) => Some(bounds),
             Authority::Unknown(_) => None,
         }
+    }
+    pub(crate) const fn outer_bounds(self) -> Option<PhysicalRect> {
+        self.outer_bounds
     }
     pub(crate) const fn native_scale_factor(self) -> ScaleFactor {
         self.native_scale_factor
@@ -774,6 +851,32 @@ mod tests {
             bounds,
             ScaleFactor::new(scale).expect("test scale must be valid"),
         )
+    }
+
+    #[test]
+    fn tear_off_decoration_leaves_a_reachable_client_grab_strip() {
+        let insets = WindowFrameInsets::new(
+            PhysicalSize::new(0.0, 32.0).unwrap(),
+            PhysicalSize::new(0.0, 0.0).unwrap(),
+        );
+        let bounds = |height| {
+            work_area(1, rect(0.0, 0.0, 500.0, height), 1.0)
+                .with_tear_off_frame_insets(Some(insets))
+        };
+        let request = TearOffPlacementRequest::new(
+            LogicalSize::new(8.0, 8.0).unwrap(),
+            LogicalSize::new(160.0, 120.0).unwrap(),
+            LogicalSize::new(80.0, 80.0).unwrap(),
+            WorkAreaToken::new(1),
+        );
+        let pointer = PhysicalPoint::new(100.0, 39.0).unwrap();
+        let (content, outer) = solve_tear_off_geometry(pointer, bounds(40.0), request).unwrap();
+        assert_eq!(outer.y(), 0.0);
+        assert_eq!(content.y(), 32.0);
+        assert_eq!(
+            solve_tear_off_geometry(pointer, bounds(32.0), request),
+            Err(TearOffPlacementUnavailable::Geometry)
+        );
     }
 
     fn snapshot_with_scales(

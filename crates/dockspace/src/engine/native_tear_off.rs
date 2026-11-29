@@ -205,8 +205,12 @@ impl DockEngine {
                 .surface_rect_to_desktop(source_rect)
                 .map_err(|_| unavailable)?;
             let source_content = coordinates.content_bounds().ok_or(unavailable)?;
-            expand_content_rect_to_outer(content, source_content, source_outer)
-                .ok_or(unavailable)?
+            crate::platform::coordinates::WindowFrameInsets::from_bounds(
+                source_content,
+                source_outer,
+            )
+            .and_then(|insets| insets.outer_rect(content))
+            .map_err(|_| unavailable)?
         };
         let (work_area, _) = select_native_work_area(
             requested,
@@ -672,28 +676,4 @@ impl DockEngine {
             }),
         }
     }
-}
-
-fn expand_content_rect_to_outer(
-    requested_content: PhysicalRect,
-    source_content: PhysicalRect,
-    source_outer: PhysicalRect,
-) -> Option<PhysicalRect> {
-    let left = source_content.x() - source_outer.x();
-    let top = source_content.y() - source_outer.y();
-    let right = source_outer.max().x() - source_content.max().x();
-    let bottom = source_outer.max().y() - source_content.max().y();
-    if [left, top, right, bottom]
-        .into_iter()
-        .any(|inset| !inset.is_finite() || inset < 0.0)
-    {
-        return None;
-    }
-    PhysicalRect::new(
-        requested_content.x() - left,
-        requested_content.y() - top,
-        requested_content.width() + left + right,
-        requested_content.height() + top + bottom,
-    )
-    .ok()
 }

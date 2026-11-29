@@ -98,7 +98,8 @@ pub use measurement::{
     UniformSurfaceMetrics,
 };
 pub use native::{
-    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview, NativeDragTearOffStatus,
+    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview,
+    NativeDragTearOffStatus, TearOffMode,
 };
 pub use native::{
     HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeCreateReadiness,

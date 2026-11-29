@@ -1213,6 +1213,29 @@ current source cue has reached `Presented`. A new or stale cue and a changed
 release that empties a managed Child still require current source presentation.
 Content transfers after the child reports its first live `Presented` output.
 
+The pointer keeps its grab offset within the dragged tab. Native tear-off keeps
+the top grab strip reachable in the work area while allowing the window body
+to extend off screen. A host can supply physical decoration insets with
+`NativeWorkAreaFacts::with_tear_off_frame_insets`. Position a borderless
+provisional window at `content_placement` and use `placement` for an OS-framed
+window. The matching create effect carries the same outer-rectangle convention.
+
+An authoritative hover over a docking window hides the native preview
+immediately. On `OutsideAll`, the preview reappears once the pointer clears the
+receiving window's border margin. The default is six logical points, adjustable
+with `DockPresentationConfigBuilder::native_tear_off_edge_hysteresis`. Explicit
+`Foreign` tear-off and releases use their own exact placement authority even
+inside that margin.
+
+Check `preview.mode` before allocating a provisional window. `CreateNewWindow`
+uses its own provisional resource. `MoveExistingWindow { binding }` means the
+payload already occupies the entire managed Child window. Keep that window as
+the only drag visual and skip the provisional allocation. If the host moves
+the source window, publish its new coordinates and a corresponding presented
+source output to renew source authority. A desktop release uses the existing
+create and first-live handoff. Keep the existing and successor window visuals
+exclusive during that handoff.
+
 For a provisional native window, retain the preview's `key` and pass
 `Some(key)` with the edge. Only a committed
 `CreateWindow` request whose `drag_tear_off()` returns the same key may adopt

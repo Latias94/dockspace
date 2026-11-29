@@ -35,7 +35,7 @@ impl DockEngine {
         })
     }
 
-    pub(in crate::engine) fn native_drag_source_input(
+    pub(crate) fn native_drag_source_input(
         &self,
         drag: &crate::interaction::ActiveDrag,
     ) -> crate::platform::NativeDragSourceInput {
@@ -89,6 +89,8 @@ impl DockEngine {
                 surface.main_root == Some(source.root()) && surface.contained.is_empty()
             })
         {
+            // This payload owns the whole managed Child window. A live host can
+            // use that same window for the drag while its input passes through.
             NativeDragSourceInput::PassThrough
         } else {
             NativeDragSourceInput::Preserve

@@ -445,7 +445,7 @@ impl DockEngine {
         if !plan.bounds().contains(point) {
             return Err(InteractionRejection::TabGesturePointerOutsideSurface { surface });
         }
-        let (root, tabs, layer) = match source {
+        let (root, tabs, layer, tab_grab_offset_x) = match source {
             TabGestureSource::Tab(source) => {
                 let tab = plan
                     .tab_records()
@@ -463,7 +463,16 @@ impl DockEngine {
                         source: TabGestureSource::Tab(source),
                     });
                 }
-                (source.root, source.tabs, tab.layer())
+                let full_bounds = tab.full_bounds();
+                let grip_width = plan
+                    .tab_bar_records()
+                    .iter()
+                    .find(|bar| bar.id().root == source.root && bar.id().tabs == source.tabs)
+                    .and_then(|bar| bar.group_grip_bounds())
+                    .map_or(0.0, LogicalRect::width);
+                let grab_offset =
+                    grip_width + (point.x() - full_bounds.x()).clamp(0.0, full_bounds.width());
+                (source.root, source.tabs, tab.layer(), Some(grab_offset))
             }
             TabGestureSource::Group(source) => {
                 let bar = plan
@@ -483,7 +492,7 @@ impl DockEngine {
                         source: TabGestureSource::Group(source),
                     });
                 }
-                (source.root, source.tabs, bar.layer())
+                (source.root, source.tabs, bar.layer(), None)
             }
             TabGestureSource::ContainedTitle { root, floating } => {
                 let contained = plan
@@ -498,7 +507,7 @@ impl DockEngine {
                     .root(root)
                     .map(|record| record.node)
                     .ok_or(InteractionRejection::TabGestureSourceUnavailable { source })?;
-                (root, node, contained.layer())
+                (root, node, contained.layer(), None)
             }
         };
         if let Some(occluding) = plan
@@ -566,6 +575,7 @@ impl DockEngine {
                 JournalDragSourceGeometry {
                     source_rect: contained.source_rect,
                     minimum_size: contained.minimum_size,
+                    tab_grab_offset_x,
                 }
             }
             TabGestureSource::Tab(_) | TabGestureSource::Group(_) => {
@@ -609,6 +619,7 @@ impl DockEngine {
                     source_rect: projected.rect,
                     minimum_size: contained_minimum_size(facts.config(), pane_sizing)
                         .map_err(|_| unavailable())?,
+                    tab_grab_offset_x,
                 }
             }
         };

@@ -164,6 +164,7 @@ pub(super) fn compile_platform_snapshot(
                 let mut observations = super::storage::producer_buffer(work_areas.len())?;
                 observations.extend(work_areas.iter().copied().map(|facts| {
                     ObservedWorkArea::new(facts.token(), facts.bounds(), facts.scale_factor())
+                        .with_tear_off_frame_insets(facts.tear_off_frame_insets())
                 }));
                 WorkAreaRosterObservation::new(
                     WorkAreaObservationGeneration::new(generation),

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use dockspace::geometry::{
-    LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor,
+    LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor,
 };
 use dockspace::host::OwnedDragPreview;
 use dockspace::model::{
@@ -26,7 +26,7 @@ use dockspace::runtime::{
     NativeWindows, NativeWorkAreaBinding, NativeWorkAreaFacts, NativeWorkAreaRoster,
     PaintedSurfaceOutput, PointerDeviceKind, PointerEventMetadata, SurfacePaintProgramOperation,
     SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    SurfaceUnavailableReason, TearOffMode, UniformSurfaceMetrics,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -42,6 +42,7 @@ struct Scene {
     artifact: SurfacePresentationArtifact,
     tab: DockspaceReceiverDescriptor,
     group: Option<DockspaceReceiverDescriptor>,
+    group_grip_width: f64,
     center: Option<DockspaceReceiverDescriptor>,
     native_placement: Option<PhysicalRect>,
 }
@@ -200,6 +201,10 @@ impl Fixture {
 
     fn start_drag(&mut self) -> NativeDragTearOff {
         let press = self.press();
+        self.start_drag_with_press(press)
+    }
+
+    fn start_drag_with_press(&mut self, press: NativePointerInput) -> NativeDragTearOff {
         let moved = self.outside(
             NativePointerEvent::Moved,
             NativePointerHover::OutsideAll,
@@ -481,6 +486,7 @@ fn paint_tab(
     let plan = frame.paint_plan(binding.surface()).unwrap().unwrap();
     let mut tab = None;
     let mut group = None;
+    let mut group_grip_width = 0.0;
     let native_placement = plan
         .drag_preview()
         .and_then(|preview| OwnedDragPreview::from(preview).native_placement());
@@ -499,6 +505,7 @@ fn paint_tab(
                 ..
             } = step
         {
+            group_grip_width = bar.group_grip_bounds().map_or(0.0, LogicalRect::width);
             group = bar
                 .group_drag_regions()
                 .find_map(|region| plan.receiver_for_tab_group_drag_region(region));
@@ -525,6 +532,7 @@ fn paint_tab(
             artifact: output.presentation_artifact(),
             tab,
             group,
+            group_grip_width,
             center,
             native_placement,
         },
@@ -574,6 +582,8 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
     assert_eq!(preview.host_surface, HOST);
     assert_ne!(preview.target_surface, HOST);
     assert_eq!(preview.preview_kind, NativeDragPreviewKind::Native);
+    assert_eq!(preview.mode, TearOffMode::CreateNewWindow);
+    assert_eq!(preview.content_placement, preview.placement);
     let placement = preview.placement.unwrap();
     assert_eq!(preview.payload.items, [MOVED]);
     assert_eq!(preview.payload.selected_item, Some(MOVED));
@@ -873,6 +883,169 @@ fn dropped_source_cue_retires_the_waiting_native_release_without_creating() {
 }
 
 #[test]
+fn native_placement_keeps_the_tab_grab_and_allows_the_body_off_screen() {
+    let mut fixture = Fixture::new();
+    let tab = fixture.scene.tab;
+    let grab = LogicalPoint::new(tab.bounds().x() + 2.0, tab.center().y()).unwrap();
+    let press = fixture.press_at(grab);
+    let drag = fixture.start_drag_with_press(press);
+    let placement = fixture
+        .session
+        .native_drag_tear_off_preview()
+        .unwrap()
+        .placement
+        .unwrap();
+    let grab_x = outside_point().x() - placement.x();
+    assert!(
+        (0.0..fixture.scene.tab.bounds().width())
+            .contains(&(grab_x - fixture.scene.group_grip_width)),
+        "the grab offset must fit inside the dragged tab: {grab_x}"
+    );
+
+    let point = PhysicalPoint::new(1918.0, 1078.0).unwrap();
+    let moved = fixture.input(
+        NativePointerEvent::Moved,
+        NativeDesktopPosition::Exact(point),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(moved).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+    assert_eq!(preview.key, drag);
+    let placement = preview.placement.unwrap();
+    assert_eq!(placement.size(), root_bounds().size());
+    assert!((1750.0..=1872.0).contains(&placement.x()));
+    assert!((1020.0..=1056.0).contains(&placement.y()));
+    assert!(placement.max().x() > 1920.0 && placement.max().y() > 1080.0);
+}
+
+#[test]
+fn declared_frame_insets_align_the_provisional_client_and_create_outer_rects() {
+    let mut fixture = Fixture::new();
+    let areas = NativeWorkAreaRoster::Exact(vec![
+        NativeWorkAreaFacts::new(
+            HostWorkAreaToken::new(1),
+            PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap(),
+            ScaleFactor::new(1.0).unwrap(),
+        )
+        .with_tear_off_frame_insets(
+            PhysicalSize::new(8.0, 32.0).unwrap(),
+            PhysicalSize::new(6.0, 4.0).unwrap(),
+        ),
+    ]);
+    fixture
+        .session
+        .report_managed_native_snapshot([(fixture.root, window_facts(root_bounds()))], areas)
+        .unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    let drag = fixture.start_drag();
+    let point = PhysicalPoint::new(outside_point().x(), 1078.0).unwrap();
+    let moved = fixture.input(
+        NativePointerEvent::Moved,
+        NativeDesktopPosition::Exact(point),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(moved).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+    let content = preview.content_placement.unwrap();
+    let outer = preview.placement.unwrap();
+    assert_eq!(content.size(), root_bounds().size());
+    assert_eq!(content.x() - outer.x(), 8.0);
+    assert_eq!(content.y() - outer.y(), 32.0);
+    assert_eq!(outer.max().x() - content.max().x(), 6.0);
+    assert_eq!(outer.max().y() - content.max().y(), 4.0);
+    assert!(content.y() <= 1056.0);
+
+    let release = fixture.input(
+        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativeDesktopPosition::Exact(point),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    let effect = fixture.release_request(release);
+    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_window(&effect).1, outer);
+    accept(effect);
+}
+
+#[test]
+fn native_border_hysteresis_delays_reshow_but_preserves_exact_release() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    fixture.move_over_foreign_blocker();
+    let edge = root_bounds().max().x();
+    for (x, hover, expected) in [
+        (edge + 1.0, NativePointerHover::OutsideAll, false),
+        (edge + 12.0, NativePointerHover::OutsideAll, true),
+        (edge + 1.0, NativePointerHover::OutsideAll, true),
+        (
+            edge - 1.0,
+            NativePointerHover::Dock(fixture.root.window()),
+            false,
+        ),
+        (edge + 1.0, NativePointerHover::OutsideAll, false),
+    ] {
+        let input = fixture.input(
+            NativePointerEvent::Moved,
+            NativeDesktopPosition::Exact(PhysicalPoint::new(x, 320.0).unwrap()),
+            hover,
+            NativePointerOwner::Unknown,
+        );
+        fixture.session.record_native_pointer(input).unwrap();
+        assert!(fixture.settle().take_native_effects().is_empty());
+        let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+        assert_eq!(preview.key, drag);
+        assert_eq!(
+            preview.placement.is_some(),
+            expected,
+            "x={x}, hover={hover:?}"
+        );
+    }
+
+    let release = fixture.input(
+        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativeDesktopPosition::Exact(PhysicalPoint::new(edge + 1.0, 320.0).unwrap()),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    let effect = fixture.release_request(release);
+    assert_eq!(effect.drag_tear_off(), Some(drag));
+    fixture.assert_source(before);
+    accept(effect);
+}
+
+#[test]
+fn explicit_foreign_tear_off_near_the_dock_border_never_probes_the_window() {
+    let mut fixture = Fixture::new();
+    let drag = fixture.start_drag();
+    fixture.move_over_foreign_blocker();
+    let point = PhysicalPoint::new(root_bounds().max().x() + 1.0, 320.0).unwrap();
+    let moved = fixture
+        .input(
+            NativePointerEvent::Moved,
+            NativeDesktopPosition::Exact(point),
+            NativePointerHover::Foreign,
+            NativePointerOwner::Unknown,
+        )
+        .with_native_tear_off(fixture.work_area(), Some(drag));
+    fixture.session.record_native_pointer(moved).unwrap();
+    let frame = fixture
+        .session
+        .begin_native_host_frame(|query| {
+            panic!("Foreign must remain a blocker at the dock border: {query:?}")
+        })
+        .unwrap();
+    assert!(finish(frame).take_native_effects().is_empty());
+    let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+    assert_eq!(preview.key, drag);
+    assert!(preview.placement.is_some());
+}
+
+#[test]
 fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() {
     let mut fixture = Fixture::new();
     let group = fixture
@@ -1019,6 +1192,33 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
             )
             .unwrap();
         finish(frame(session, None));
+        let outside = NativePointerInput::new(
+            POINTER,
+            NativePointerEvent::Moved,
+            NativeDesktopPointerLocation::new(
+                NativeDesktopPosition::Exact(PhysicalPoint::new(1700.0, 920.0).unwrap()),
+                NativePointerHover::OutsideAll,
+                session.native_work_area(HostWorkAreaToken::new(1)),
+            ),
+            capture,
+            capture,
+        );
+        session.record_native_pointer(outside).unwrap();
+        assert!(
+            finish(frame_with_scenes(session, &[source, target]))
+                .take_native_effects()
+                .is_empty()
+        );
+        let preview = session.native_drag_tear_off_preview().unwrap();
+        assert_eq!(preview.preview_kind, NativeDragPreviewKind::Native);
+        assert_eq!(
+            preview.mode,
+            TearOffMode::MoveExistingWindow {
+                binding: child.window()
+            }
+        );
+        assert_eq!(preview.payload.items, [MOVED]);
+        assert_eq!(session.native_window_bindings().count(), 2);
         session
             .record_native_pointer_batch([
                 pointer(NativePointerEvent::Moved, destination, root, capture),

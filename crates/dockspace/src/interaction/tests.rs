@@ -280,6 +280,7 @@ fn native_local_drag_start_fixture(
             journal_source_geometry: Some(JournalDragSourceGeometry {
                 source_rect,
                 minimum_size,
+                tab_grab_offset_x: None,
             }),
             continuation: Some(continuation),
         },

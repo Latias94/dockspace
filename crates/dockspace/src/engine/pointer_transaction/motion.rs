@@ -398,6 +398,7 @@ impl DockEngine {
                 JournalDragSourceGeometry {
                     source_rect: origin.source_rect,
                     minimum_size: origin.minimum_size,
+                    tab_grab_offset_x: None,
                 },
                 Some(origin.root),
                 Some(origin.floating),

@@ -1646,6 +1646,7 @@ pub struct ObservedWorkArea {
     token: WorkAreaToken,
     bounds: PhysicalRect,
     scale_factor: ScaleFactor,
+    tear_off_frame_insets: Option<coordinates::WindowFrameInsets>,
 }
 
 impl ObservedWorkArea {
@@ -1659,7 +1660,20 @@ impl ObservedWorkArea {
             token,
             bounds,
             scale_factor,
+            tear_off_frame_insets: None,
         }
+    }
+
+    pub(crate) const fn with_tear_off_frame_insets(
+        mut self,
+        insets: Option<coordinates::WindowFrameInsets>,
+    ) -> Self {
+        self.tear_off_frame_insets = insets;
+        self
+    }
+
+    pub(crate) const fn tear_off_frame_insets(self) -> Option<coordinates::WindowFrameInsets> {
+        self.tear_off_frame_insets
     }
 
     #[must_use]

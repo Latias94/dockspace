@@ -125,6 +125,19 @@ impl DockEngine {
             let status = Self::physical_drag_preview_status(capability);
             return Ok(PreviewDecision::Clear(status));
         }
+        if matches!(
+            desktop_route,
+            Some(DesktopRouteValidation::Known(
+                ValidatedDesktopRoute::NoWindow { .. }
+            ))
+        ) && !is_primary_release(edge)
+            && !drag
+                .preview()
+                .is_some_and(|preview| matches!(preview.proof(), PreviewProof::Native { .. }))
+            && self.native_pointer_is_near_dock_window_border(desktop_position)
+        {
+            return Ok(PreviewDecision::Clear(PreviewResolutionStatus::KnownNone));
+        }
         let Some(reservation) = drag.journal_presentation_reservation else {
             return Ok(PreviewDecision::Clear(
                 PreviewResolutionStatus::NativePlacementUnavailable,
@@ -134,7 +147,9 @@ impl DockEngine {
             return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Unavailable));
         };
         let cursor_offset = match LogicalSize::new(
-            initial_pointer.x() - source_geometry.source_rect.x(),
+            source_geometry
+                .tab_grab_offset_x
+                .unwrap_or_else(|| initial_pointer.x() - source_geometry.source_rect.x()),
             initial_pointer.y() - source_geometry.source_rect.y(),
         ) {
             Ok(offset) => offset,
@@ -255,6 +270,50 @@ impl DockEngine {
         })
     }
 
+    // Apply a re-entry margin to new live cues only. Docking and release still
+    // use the contemporaneous hover and their normal authority checks.
+    fn native_pointer_is_near_dock_window_border(
+        &self,
+        point: crate::geometry::PhysicalPoint,
+    ) -> bool {
+        let margin = self.presentation_config().native_tear_off_edge_hysteresis();
+        if margin == 0.0 {
+            return false;
+        }
+        self.viewport
+            .registry()
+            .windows()
+            .filter(|window| {
+                window.is_routeable()
+                    && window
+                        .input_observation()
+                        .and_then(|input| input.known_state())
+                        == Some(crate::platform::WindowInputState::ReceivesInput)
+            })
+            .any(|window| {
+                let Some(coordinates) = window.coordinates() else {
+                    return false;
+                };
+                let Some(bounds) = coordinates
+                    .outer_bounds()
+                    .or_else(|| coordinates.content_bounds())
+                else {
+                    return false;
+                };
+                if bounds.contains(point) {
+                    return false;
+                }
+                let dx = (bounds.x() - point.x())
+                    .max(point.x() - bounds.max().x())
+                    .max(0.0);
+                let dy = (bounds.y() - point.y())
+                    .max(point.y() - bounds.max().y())
+                    .max(0.0);
+                let physical_margin = margin * coordinates.native_scale_factor().get();
+                physical_margin.is_finite() && dx.hypot(dy) <= physical_margin
+            })
+    }
+
     /// Finds a fresh external placement that shares the current source cue.
     pub(super) fn native_placement_for_current_cue(
         &self,
@@ -329,15 +388,14 @@ impl DockEngine {
         }
         // Edge delivery proves the source even when persistent capture is unobservable.
         // The journal gate also checks post-edge capture relinquishment on release.
-        let release = matches!(
-            edge.kind(),
-            PointerEdgeKind::ButtonReleased(PointerButton::Primary)
-                | PointerEdgeKind::ContactEnded(PointerButton::Primary)
-        );
         edge.delivery_owner()
             == Authority::Known(PointerEventDeliveryOwner::Native(binding.window()))
             && matches!(
-                self.journal_capture_action_gate(drag.owner, edge.capture_owner(), release),
+                self.journal_capture_action_gate(
+                    drag.owner,
+                    edge.capture_owner(),
+                    is_primary_release(edge)
+                ),
                 Ok(JournalCaptureActionGate::Authorized)
             )
     }
@@ -353,4 +411,12 @@ impl DockEngine {
             PlatformCapability::Supported => PreviewResolutionStatus::Rejected,
         }
     }
+}
+
+fn is_primary_release(edge: &PointerEdge) -> bool {
+    matches!(
+        edge.kind(),
+        PointerEdgeKind::ButtonReleased(PointerButton::Primary)
+            | PointerEdgeKind::ContactEnded(PointerButton::Primary)
+    )
 }

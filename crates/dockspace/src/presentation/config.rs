@@ -99,6 +99,7 @@ pub struct DockPresentationConfig {
     magnetic_outer_band_minimum: f64,
     magnetic_outer_band_maximum: f64,
     target_release_hysteresis: f64,
+    native_tear_off_edge_hysteresis: f64,
     dock_fraction: f64,
     floating_title_height: f64,
     floating_border_width: f64,
@@ -154,6 +155,7 @@ impl DockPresentationConfig {
             magnetic_outer_band_minimum: self.magnetic_outer_band_minimum,
             magnetic_outer_band_maximum: self.magnetic_outer_band_maximum,
             target_release_hysteresis: self.target_release_hysteresis,
+            native_tear_off_edge_hysteresis: self.native_tear_off_edge_hysteresis,
             dock_fraction: self.dock_fraction,
             floating_title_height: self.floating_title_height,
             floating_border_width: self.floating_border_width,
@@ -342,6 +344,12 @@ impl DockPresentationConfig {
         self.target_release_hysteresis
     }
 
+    /// Returns the logical distance beyond a native docking window before a preview reappears.
+    #[must_use]
+    pub const fn native_tear_off_edge_hysteresis(&self) -> f64 {
+        self.native_tear_off_edge_hysteresis
+    }
+
     pub(crate) fn inner_guide_reference_span(&self) -> f64 {
         3.0 * self.guide_extent + 2.0 * self.guide_gap + 2.0 * self.guide_hit_padding
     }
@@ -419,6 +427,7 @@ pub struct DockPresentationConfigBuilder {
     magnetic_outer_band_minimum: f64,
     magnetic_outer_band_maximum: f64,
     target_release_hysteresis: f64,
+    native_tear_off_edge_hysteresis: f64,
     dock_fraction: f64,
     floating_title_height: f64,
     floating_border_width: f64,
@@ -460,6 +469,7 @@ impl Default for DockPresentationConfigBuilder {
             magnetic_outer_band_minimum: 32.0,
             magnetic_outer_band_maximum: 72.0,
             target_release_hysteresis: 8.0,
+            native_tear_off_edge_hysteresis: 6.0,
             dock_fraction: 0.5,
             floating_title_height: 28.0,
             floating_border_width: 1.0,
@@ -675,6 +685,13 @@ impl DockPresentationConfigBuilder {
         self
     }
 
+    /// Sets the native preview re-entry margin in logical points. Zero disables the margin.
+    #[must_use]
+    pub const fn native_tear_off_edge_hysteresis(mut self, value: f64) -> Self {
+        self.native_tear_off_edge_hysteresis = value;
+        self
+    }
+
     /// Sets the fraction assigned to a newly docked edge child.
     ///
     /// The value must be finite and strictly between zero and one.
@@ -776,6 +793,10 @@ impl DockPresentationConfigBuilder {
             ("guide_gap", self.guide_gap),
             ("guide_hit_padding", self.guide_hit_padding),
             ("floating_border_width", self.floating_border_width),
+            (
+                "native_tear_off_edge_hysteresis",
+                self.native_tear_off_edge_hysteresis,
+            ),
         ] {
             require_non_negative(field, value)?;
         }
@@ -892,6 +913,7 @@ impl DockPresentationConfigBuilder {
             magnetic_outer_band_minimum: self.magnetic_outer_band_minimum,
             magnetic_outer_band_maximum: self.magnetic_outer_band_maximum,
             target_release_hysteresis: self.target_release_hysteresis,
+            native_tear_off_edge_hysteresis: self.native_tear_off_edge_hysteresis,
             dock_fraction: self.dock_fraction,
             floating_title_height: self.floating_title_height,
             floating_border_width: self.floating_border_width,
@@ -1088,6 +1110,10 @@ mod tests {
             8.0_f64.to_bits()
         );
         assert_eq!(
+            config.native_tear_off_edge_hysteresis().to_bits(),
+            6.0_f64.to_bits()
+        );
+        assert_eq!(
             config.minimum_pane_size().width().to_bits(),
             80.0_f64.to_bits()
         );
@@ -1095,6 +1121,18 @@ mod tests {
             config.minimum_floating_size().height().to_bits(),
             120.0_f64.to_bits()
         );
+    }
+
+    #[test]
+    fn native_tear_off_edge_hysteresis_can_be_disabled_and_round_tripped() {
+        for margin in [0.0, 4.0, 12.0] {
+            let config = DockPresentationConfig::builder()
+                .native_tear_off_edge_hysteresis(margin)
+                .build()
+                .unwrap();
+            assert_eq!(config.native_tear_off_edge_hysteresis(), margin);
+            assert_eq!(config.to_builder().build().unwrap(), config);
+        }
     }
 
     #[test]
