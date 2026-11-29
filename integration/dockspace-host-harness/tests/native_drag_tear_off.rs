@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::model::{
-    DockMoveSource, DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-    ItemId, NativeWindowPlacement, RootId, SurfaceId, WorkspaceVersion,
+    DockMoveSource, DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceSurfaceLayout, ItemId, NativeWindowPlacement, RootId, SurfaceId, TabLabel,
+    WorkspaceVersion,
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
@@ -45,17 +46,22 @@ struct Fixture {
     session: DockspaceSession,
     root: NativeSurfaceBinding,
     scene: Scene,
+    tab: TabLabel<'static>,
     clock: u64,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_content(
+            DockspaceNode::central_tabs_with_selection([RETAINED, MOVED], Some(MOVED)).unwrap(),
+            TabLabel::Item(MOVED),
+        )
+    }
+
+    fn with_content(content: DockspaceNode, tab: TabLabel<'static>) -> Self {
         let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
             HOST,
-            DockspaceRootLayout::new(
-                ROOT,
-                DockspaceNode::central_tabs_with_selection([RETAINED, MOVED], Some(MOVED)).unwrap(),
-            ),
+            DockspaceRootLayout::new(ROOT, content),
         )])
         .unwrap();
         let mut policy = DockPolicy::default();
@@ -94,7 +100,7 @@ impl Fixture {
             .report_managed_native_snapshot([(root, window_facts(root_bounds()))], work_areas())
             .unwrap();
         finish(frame(&mut session, None));
-        let (scene, output) = paint(&mut session, None, root, root_bounds());
+        let (scene, output) = paint_tab(frame(&mut session, None), root, root_bounds(), tab);
         session
             .report_surface_presentation(output, SurfacePresentationResult::Presented)
             .unwrap();
@@ -103,6 +109,7 @@ impl Fixture {
             session,
             root,
             scene,
+            tab,
             clock: 0,
         }
     }
@@ -171,11 +178,11 @@ impl Fixture {
     }
 
     fn present_source(&mut self) -> HostFrameReport {
-        let (scene, output) = paint(
-            &mut self.session,
-            Some(self.scene),
+        let (scene, output) = paint_tab(
+            frame(&mut self.session, Some(self.scene)),
             self.root,
             root_bounds(),
+            self.tab,
         );
         self.scene = scene;
         self.session
@@ -263,6 +270,9 @@ impl Fixture {
                 (location.surface(), location.root(), location.contained()),
                 (HOST, ROOT, None)
             );
+        }
+        if self.tab != TabLabel::Item(MOVED) {
+            return;
         }
         assert_eq!(
             view.item(MOVED)
@@ -417,14 +427,19 @@ fn paint(
     binding: NativeSurfaceBinding,
     bounds: PhysicalRect,
 ) -> (Scene, PaintedSurfaceOutput) {
-    paint_item(frame(session, scene), binding, bounds, MOVED)
+    paint_tab(
+        frame(session, scene),
+        binding,
+        bounds,
+        TabLabel::Item(MOVED),
+    )
 }
 
-fn paint_item(
+fn paint_tab(
     mut frame: DockspaceHostFrame<'_>,
     binding: NativeSurfaceBinding,
     bounds: PhysicalRect,
-    item: ItemId,
+    label: TabLabel<'_>,
 ) -> (Scene, PaintedSurfaceOutput) {
     frame
         .measure_surface(
@@ -450,15 +465,18 @@ fn paint_item(
             operation: SurfacePaintProgramOperation::Tab(record),
             ..
         } = step
-            && record.item() == Some(item)
+            && record.label() == label
         {
             tab = plan.receiver_for_tab_body(record);
         }
         Ok::<(), ()>(())
     })
     .unwrap();
-    let tab = tab.expect("the pane has a presented tab receiver");
-    let center = plan.center_drop_receiver_for_item(item);
+    let tab = tab.expect("the tab has a presented receiver");
+    let center = match label {
+        TabLabel::Item(item) => plan.center_drop_receiver_for_item(item),
+        TabLabel::Layout { .. } => None,
+    };
     let (recording, receipt) = RecordingRenderer::execute(plan).unwrap();
     assert!(recording.records.contains(&OwnedRecord::Receiver(tab)));
     frame.confirm_surface_painted(receipt).unwrap();
@@ -630,7 +648,12 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
         assert_eq!(fixture.settle().native_admissions(), &[child]);
         let root = fixture.root;
         let session = &mut fixture.session;
-        let (target, output) = paint_item(frame(session, None), root, root_bounds(), RETAINED);
+        let (target, output) = paint_tab(
+            frame(session, None),
+            root,
+            root_bounds(),
+            TabLabel::Item(RETAINED),
+        );
         session
             .report_surface_presentation(output, SurfacePresentationResult::Presented)
             .unwrap();
@@ -1019,6 +1042,71 @@ fn exact_source_delivery_preserves_tear_off_through_unknown_capture() {
         let effect = fixture.release_request(release);
         assert_eq!(effect.drag_tear_off(), Some(drag));
         accept(effect);
+    }
+}
+
+#[test]
+fn native_tear_off_moves_selected_and_unselected_layout_tabs() {
+    const SECOND_TAB: ItemId = ItemId::new(3);
+    const RIGHT_PANE: ItemId = ItemId::new(4);
+    let layout_tab = TabLabel::Layout {
+        title: "Nested layout",
+    };
+    for selected in [false, true] {
+        let nested = DockspaceNode::equal_split(
+            DockspaceAxis::Horizontal,
+            [
+                DockspaceNode::tabs([MOVED, SECOND_TAB]),
+                DockspaceNode::pane(RIGHT_PANE),
+            ],
+        )
+        .unwrap()
+        .named("Nested layout");
+        let content = DockspaceNode::central_composed_tabs_with_selection(
+            [DockspaceNode::pane(RETAINED), nested],
+            Some(usize::from(selected)),
+        )
+        .unwrap();
+        let mut fixture = Fixture::with_content(content, layout_tab);
+        let drag = fixture.start_drag();
+        let placement = fixture
+            .scene
+            .native_placement
+            .unwrap_or_else(|| panic!("layout tab needs a native preview, selected={selected}"));
+        assert_eq!(placement.size(), root_bounds().size());
+
+        let release = fixture.outside(
+            NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+            NativePointerHover::OutsideAll,
+            NativePointerOwner::None,
+        );
+        let effect = fixture.release_request(release);
+        assert_eq!(effect.drag_tear_off(), Some(drag));
+        let (child, child_placement) = requested_window(&effect);
+        assert_eq!(child_placement, placement);
+        fixture.observe(
+            child,
+            placement,
+            NativeCreateReadiness::Prepared,
+            Some(accept(effect)),
+        );
+        assert_eq!(fixture.session.view().item(MOVED).unwrap().surface(), HOST);
+        let (_, output) = paint(&mut fixture.session, Some(fixture.scene), child, placement);
+        fixture
+            .session
+            .report_surface_presentation(output, SurfacePresentationResult::Presented)
+            .unwrap();
+        assert_eq!(fixture.settle().native_admissions(), &[child]);
+        for item in [MOVED, SECOND_TAB, RIGHT_PANE] {
+            assert_eq!(
+                fixture.session.view().item(item).unwrap().surface(),
+                child.surface()
+            );
+        }
+        assert_eq!(
+            fixture.session.view().item(RETAINED).unwrap().surface(),
+            HOST
+        );
     }
 }
 

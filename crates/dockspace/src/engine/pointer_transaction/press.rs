@@ -571,14 +571,12 @@ impl DockEngine {
             TabGestureSource::Tab(_) | TabGestureSource::Group(_) => {
                 let facts = plan.layout_facts().ok_or_else(unavailable)?;
                 let root_facts = facts.root(root).ok_or_else(unavailable)?;
-                let source_node = match source {
-                    TabGestureSource::Tab(tab) => tab.tab.layout().unwrap_or(tabs),
-                    _ => tabs,
-                };
+                // The grab starts on the enclosing tab bar. A layout child's
+                // own rect starts below it and may be empty when unselected.
                 let projected = root_facts
                     .projection()
                     .nodes
-                    .get(&source_node)
+                    .get(&tabs)
                     .ok_or_else(unavailable)?;
                 let pane_sizing = match source {
                     TabGestureSource::Tab(tab) if tab.tab.item().is_some() => {
@@ -602,8 +600,9 @@ impl DockEngine {
                             .map_err(|_| unavailable())?
                             .minimum_size()
                     }
-                    TabGestureSource::Tab(_) => projected.constraints.min(),
-                    TabGestureSource::Group(_) => projected.constraints.min(),
+                    TabGestureSource::Tab(_) | TabGestureSource::Group(_) => {
+                        projected.constraints.min()
+                    }
                     TabGestureSource::ContainedTitle { .. } => return Err(unavailable()),
                 };
                 JournalDragSourceGeometry {
