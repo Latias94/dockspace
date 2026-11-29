@@ -7,7 +7,7 @@
 //!
 //! 1. **Tier 1 — Owned display lists & typed visitors** ([`SurfaceDisplayList`],
 //!    [`SurfaceProgramVisitor`], [`SurfaceMetrics`], [`SurfaceMeasurer`]):
-//!    Compile any [`crate::runtime::SurfacePaintPlan`] into an owned, `'static`
+//!    Compile any [`crate::runtime::paint::SurfacePaintPlan`] into an owned, `'static`
 //!    display list for retained UIs and deferred GPU render queues, or implement
 //!    only the chrome methods you draw on [`SurfaceProgramVisitor`].
 //! 2. **Tier 2 — Logical UI host driver** ([`LogicalHost`], [`LogicalPointerEvent`],
@@ -35,9 +35,7 @@
 //!     RootId, SurfaceId,
 //! };
 //! use dockspace::policy::DockPolicy;
-//! use dockspace::runtime::{
-//!     PointerButton, HostPointerEvent, SurfacePresentationResult,
-//! };
+//! use dockspace::runtime::{paint::SurfacePresentationResult, pointer::{PointerButton, HostPointerEvent}};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let surface = SurfaceId::new(1);
@@ -127,7 +125,7 @@ pub use scene::{
 };
 
 // Curated native-integration re-exports so Tier-3 hosts find every shared helper in one place.
-pub use crate::runtime::{
+pub use crate::runtime::native::{
     NativeEffectOutbox, NativeRegionWindowHit, NativeWindowClientGeometry, NativeWindowFactsSample,
     NativeWindowInsertError, NativeWindowObservationOutbox, NativeWindowRegistryError,
     NativeWindows, compile_native_window_facts, resolve_region_window_hit,

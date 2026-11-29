@@ -2,8 +2,11 @@
 
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativePointerEvent, NativeWindowBinding, NativeWorkAreaBinding, ScrollCancelReason,
-    ScrollDelta, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    native::{NativePointerEvent, NativeWindowBinding, NativeWorkAreaBinding},
+    pointer::{
+        ScrollCancelReason, ScrollDelta, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+        ScrollSequenceId,
+    },
 };
 use winit::event::{MouseScrollDelta, TouchPhase, WindowEvent};
 

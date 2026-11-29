@@ -5,13 +5,17 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceManipulationDelivery as Delivery,
-    DockspaceManipulationFeedback as Feedback, DockspaceManipulationRejection as Rejection,
-    DockspaceManipulationStatus as Status, DockspaceRuntimeErrorKind, DockspaceSession,
-    HostFrameReport, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button,
-    PointerId, SurfacePaintProgramStep as Step, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceSession, HostFrameReport,
+    paint::{
+        ContainedResizeDirection, PaintedSurfaceOutput, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback as Feedback,
+        DockspaceManipulationRejection as Rejection, DockspaceManipulationStatus as Status,
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerId,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -284,7 +288,8 @@ fn splitter_release_delivers_or_rejects_once_and_new_gestures_keep_distinct_iden
             let mut receiver = None;
             plan.visit_surface_program(|step| {
                 if let Step::Operation {
-                    operation: dockspace::runtime::SurfacePaintProgramOperation::Splitter(splitter),
+                    operation:
+                        dockspace::runtime::paint::SurfacePaintProgramOperation::Splitter(splitter),
                     ..
                 } = step
                 {
@@ -422,7 +427,10 @@ fn durable(session: &DockspaceSession) -> (WorkspaceVersion, [Vec<ItemId>; 3], L
 #[cfg(feature = "serde")]
 #[test]
 fn document_restore_replaces_delivered_layout_without_cancelling_its_identity() {
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId, HostInputOutcome};
+    use dockspace::runtime::{
+        HostInputOutcome,
+        persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
+    };
 
     const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x76; 16]);
     for gesture in [Gesture::Dock, Gesture::ContainedResize] {
@@ -522,7 +530,7 @@ fn delivered_terminal_feedback_never_replays_after_presented_or_dropped_outputs(
                 HostPointerCapture::ProviderEndpoint,
             ) {
                 Ok(report) => assert!(report.manipulation_feedback().is_empty()),
-                Err(error) => assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol),
+                Err(error) => assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol),
             }
             assert_eq!(durable(&session), committed);
         }

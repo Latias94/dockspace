@@ -5,18 +5,23 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
-    DockspaceManipulationStatus as Status, DockspacePreviewVisual, DockspaceReceiverDescriptor,
-    DockspaceReceiverRole, DockspaceRuntimeError, DockspaceSession, DockspaceVisualId,
-    DockspaceVisualKind, HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent,
-    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput,
-    PointerButton, PointerId, PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta,
-    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintDisposition,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult as ResultKind, SurfaceUnavailableReason, TabGroupDragRegionKind,
-    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        DockspaceVisualId, DockspaceVisualKind, PaintedSurfaceOutput, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfacePaintDisposition,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult as ResultKind, SurfaceUnavailableReason, TabGroupDragRegionKind,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
+        DockspaceManipulationStatus as Status, HostPointerCapture, HostPointerEvent,
+        HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerId,
+        PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent,
+        ScrollModifiers, ScrollMomentum, ScrollPhase,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -1522,7 +1527,7 @@ fn host_pointer_input_only_preview_cancel_and_repress_allow_independent_prepare_
     frame
         .submit_host_pointer_batch([
             scene.target_edge(HostPointerEvent::StreamCancelled(
-                dockspace::runtime::PointerCancelReason::ExplicitCancellation,
+                dockspace::runtime::pointer::PointerCancelReason::ExplicitCancellation,
             )),
             scene.press(),
         ])
@@ -1594,7 +1599,7 @@ fn host_pointer_input_only_preview_cancel_and_repress_allow_independent_prepare_
     assert_eq!(
         cancelled.status(),
         Status::Cancelled(
-            dockspace::runtime::DockspaceManipulationCancelReason::ExplicitCancellation
+            dockspace::runtime::pointer::DockspaceManipulationCancelReason::ExplicitCancellation
         )
     );
     assert_eq!(session.version(), before);
@@ -1690,7 +1695,7 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         frame
             .submit_host_pointer_batch([
                 scene.target_edge(HostPointerEvent::StreamCancelled(
-                    dockspace::runtime::PointerCancelReason::ExplicitCancellation,
+                    dockspace::runtime::pointer::PointerCancelReason::ExplicitCancellation,
                 )),
                 scene.press(),
             ])
@@ -1702,8 +1707,8 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
                         panic!("cancel and repress must commit without measuring under output backpressure")
                     })
                     .unwrap(),
-                dockspace::runtime::SurfaceWork::Deferred(
-                    dockspace::runtime::SurfaceWorkDeferred::OutputCapacity
+                dockspace::runtime::paint::SurfaceWork::Deferred(
+                    dockspace::runtime::paint::SurfaceWorkDeferred::OutputCapacity
                 )
             ));
         }
@@ -1717,7 +1722,7 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         assert_eq!(
             cancelled.status(),
             Status::Cancelled(
-                dockspace::runtime::DockspaceManipulationCancelReason::ExplicitCancellation
+                dockspace::runtime::pointer::DockspaceManipulationCancelReason::ExplicitCancellation
             )
         );
         assert!(session.has_active_gesture());
@@ -1740,7 +1745,7 @@ fn backpressured_cancel_and_repress_survive_late_preview_terminals_without_repai
         assert_eq!(session.view().item(FIRST).unwrap().surface(), A);
         assert_eq!(session.version(), before);
 
-        let no_old_visuals = |plan: dockspace::runtime::SurfacePaintPlan<'_>| {
+        let no_old_visuals = |plan: dockspace::runtime::paint::SurfacePaintPlan<'_>| {
             plan.visit_surface_program(|step| {
                 match step {
                     Step::DragPreview(_)
@@ -1987,7 +1992,7 @@ fn host_pointer_report_cancel_repaints_a_blocked_destinations_ghost() {
         .submit_host_pointer_batch([HostPointerInput::new(
             PointerId::new(1),
             HostPointerEvent::StreamCancelled(
-                dockspace::runtime::PointerCancelReason::ExplicitCancellation,
+                dockspace::runtime::pointer::PointerCancelReason::ExplicitCancellation,
             ),
             HostPointerRoute::new(source, scene.moved),
             HostPointerRoute::new(target, scene.target.center()),

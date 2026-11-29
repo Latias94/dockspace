@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use dockspace::model::DockspaceAxis;
-use dockspace::runtime::{
+use dockspace::runtime::pointer::{
     DockspaceManipulationDelivery, DockspaceManipulationFeedback, DockspaceManipulationStatus,
 };
 use egui::{Key, Modifiers};

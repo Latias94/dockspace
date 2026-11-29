@@ -1,7 +1,7 @@
 //! The single unpublished native update and its exact egui run boundary.
 
 use dockspace::model::SurfaceId;
-use dockspace::runtime::NativeSurfacePlacement;
+use dockspace::runtime::native::NativeSurfacePlacement;
 use eframe::{NativeOutputToken, egui};
 
 use crate::application_action::NativeSubmittedApplicationAction;

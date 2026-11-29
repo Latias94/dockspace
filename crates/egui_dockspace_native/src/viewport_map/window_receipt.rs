@@ -1,6 +1,6 @@
 //! One attached physical window owns one Destroyed callback through commit.
 
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{NativeViewportCreateAttempt, egui::ViewportId};
 use winit::window::WindowId;
 

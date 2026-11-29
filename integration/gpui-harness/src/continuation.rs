@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use dockspace::runtime::DockspacePointerContinuation;
+use dockspace::runtime::pointer::DockspacePointerContinuation;
 use open_gpui::{
     App, ElementGeometry, HitboxId, PlatformHoveredWindow, PointerCaptureHandle, Task, Window,
 };

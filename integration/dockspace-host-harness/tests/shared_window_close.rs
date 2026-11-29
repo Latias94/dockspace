@@ -8,15 +8,21 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::{
-    DockspaceCloseInertReason, DockspaceClosePhase, DockspaceClosePlan, DockspaceCloseResolution,
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken,
-    NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
-    NativeCreateReadiness, NativeDispatchFailure, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind,
-    NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding, NativeSurfaceCloseAction,
-    NativeSurfacePlacement, NativeWindowBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{
+        DockspaceCloseInertReason, DockspaceClosePhase, DockspaceClosePlan,
+        DockspaceCloseResolution,
+    },
+    native::{
+        HostWindowToken, NativeCloseDisposition, NativeCloseEffectAcknowledgement,
+        NativeCloseState, NativeCreateReadiness, NativeDispatchFailure,
+        NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
+        NativeHostCapability, NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeSurfaceCloseAction, NativeSurfacePlacement,
+        NativeWindowBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -900,7 +906,7 @@ fn shared_root_unplanned_destroy_preserves_both_logical_rosters_and_the_live_chi
     let mut frame = native_frame(&mut host.session);
     assert_eq!(
         frame.submit_layout_reset(&reset).unwrap_err().kind(),
-        dockspace::runtime::DockspaceRuntimeErrorKind::OperationConflict
+        dockspace::runtime::DockspaceErrorKind::OperationConflict
     );
     drop(frame);
     assert_eq!(host.session.version(), version);

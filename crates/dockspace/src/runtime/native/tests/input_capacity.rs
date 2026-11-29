@@ -1,6 +1,9 @@
 use super::*;
 use crate::model::{DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout};
-use crate::runtime::{DockspaceHostFrame, NativeInputStorageLimit, NativeReportStorageLimit};
+use crate::runtime::{
+    DockspaceHostFrame,
+    native::{NativeInputStorageLimit, NativeReportStorageLimit},
+};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 

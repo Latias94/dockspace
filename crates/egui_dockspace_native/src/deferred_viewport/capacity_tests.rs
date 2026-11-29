@@ -5,8 +5,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostWindowToken, NativePointerRoster, NativeReceiverAnswer,
-    SurfaceUnavailableReason,
+    DockspaceSession,
+    native::{HostWindowToken, NativePointerRoster, NativeReceiverAnswer},
+    paint::SurfaceUnavailableReason,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -232,7 +233,7 @@ fn reproject_surface(
     binding: NativeSurfaceBinding,
 ) -> NativeSurfaceBinding {
     use dockspace::geometry::{LogicalSize, PhysicalPoint, PhysicalSize, ScaleFactor};
-    use dockspace::runtime::{
+    use dockspace::runtime::native::{
         NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
         NativeWindowPresentationState, NativeWorkAreaRoster,
     };

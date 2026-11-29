@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use dockspace::runtime::{
-    PaintedSurfaceOutput, PreparedPaneFocusObservation, SurfacePresentationResult,
+    PreparedPaneFocusObservation,
+    paint::{PaintedSurfaceOutput, SurfacePresentationResult},
 };
 use egui::{Context, FullOutput, Id, Modifiers, RawInput, Ui, UiBuilder, UiStackInfo, ViewportId};
 

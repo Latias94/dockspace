@@ -5,7 +5,7 @@ use crate::close::plan::{CloseDecision, ClosePlanPhase};
 use crate::platform::effect::{EffectPhase, NativeCloseResolution};
 use crate::platform::focus::ViewportActivationRequest;
 use crate::platform::frame::PanelFocus;
-use crate::runtime::{HostInputOutcome, NativeCloseDisposition};
+use crate::runtime::{HostInputOutcome, native::NativeCloseDisposition};
 
 #[test]
 fn emitted_close_accept_revokes_the_ready_scene_before_a_later_paint_can_use_old_coordinates() {

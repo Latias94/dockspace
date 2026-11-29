@@ -6,10 +6,12 @@ use std::sync::Arc;
 use dockspace::geometry::LogicalPoint;
 use dockspace::model::{ItemId, SurfaceId};
 use dockspace::runtime::{
-    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeScrollReceiverChallenge, NativeSurfaceBinding, NativeSurfaceReceiverQuery,
-    NativeWindowBinding, NativeWindowHit, NativeWindowHitQuery, PaintedSurfaceOutput,
-    SurfacePresentationArtifact, SurfacePresentationCommit,
+    native::{
+        NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+        NativeScrollReceiverChallenge, NativeSurfaceBinding, NativeSurfaceReceiverQuery,
+        NativeWindowBinding, NativeWindowHit, NativeWindowHitQuery,
+    },
+    paint::{PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationCommit},
 };
 use eframe::{NativeOutputToken, egui};
 use egui_dockspace::native_support::{NativePaintReceiver, NativeScrollPaintReceiver};
@@ -143,7 +145,7 @@ impl NativeReceiverStore {
         &self,
         surface: SurfaceId,
         viewport: egui::ViewportId,
-        current: Option<dockspace::runtime::PresentedDockspaceSurface>,
+        current: Option<dockspace::runtime::pointer::PresentedDockspaceSurface>,
     ) -> &[(ItemId, egui::Id)] {
         let Some(current) = current else {
             return &[];
@@ -507,7 +509,7 @@ impl NativeReceiverStore {
             }
         }
         if matches!(query.purpose(), NativeReceiverPurpose::ClickDelivery)
-            && receiver.role() == dockspace::runtime::DockspaceReceiverRole::Splitter
+            && receiver.role() == dockspace::runtime::paint::DockspaceReceiverRole::Splitter
         {
             // The completed widget may consume clicks for double-click
             // equalization while its core receiver only owns the drag lane.

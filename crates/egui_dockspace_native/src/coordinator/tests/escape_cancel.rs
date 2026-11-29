@@ -1,6 +1,6 @@
 //! Native Escape is reduced before painting and is not replayed as a UI action.
 
-use dockspace::runtime::{DockspaceManipulationCancelReason, NativeGlobalFocus};
+use dockspace::runtime::{native::NativeGlobalFocus, pointer::DockspaceManipulationCancelReason};
 use egui_dockspace::{DockStyle, PaneResponse, PaneView};
 
 use super::*;

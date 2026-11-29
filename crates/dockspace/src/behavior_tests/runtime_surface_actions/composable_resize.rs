@@ -5,7 +5,10 @@ use std::num::NonZeroUsize;
 use super::*;
 use crate::geometry::PaneSizing;
 use crate::model::{DockspaceGridShape, DockspaceGridShares};
-use crate::runtime::{DockPresentationConfig, DockspaceHostFrame, ResizePropagation};
+use crate::runtime::{
+    DockspaceHostFrame,
+    paint::{DockPresentationConfig, ResizePropagation},
+};
 
 mod grid_commands;
 mod measurement_changes;
@@ -365,7 +368,7 @@ fn adjust_outer_splitter(
 #[cfg(feature = "serde")]
 #[test]
 fn capped_auto_grid_keeps_latent_shares_after_ancestor_resize_and_reopen() {
-    use crate::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use crate::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
     use SurfaceSplitterAdjustment::{Decrement, Increment};
 
     let offered = LogicalRect::new(0.0, 0.0, 604.0, 508.0).unwrap();

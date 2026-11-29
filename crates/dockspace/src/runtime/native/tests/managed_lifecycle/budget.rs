@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{NativeInputBudget, NativeMonotonicClock};
+use crate::runtime::native::{NativeInputBudget, NativeMonotonicClock};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

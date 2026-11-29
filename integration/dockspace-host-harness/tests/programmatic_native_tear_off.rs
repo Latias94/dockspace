@@ -11,15 +11,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspacePresentationCommandKind, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
-    NativeCreateReadiness, NativeDispatchFailure, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeEffectRequest, NativeHostCapabilities, NativeHostCapability,
-    NativeInputStorageLimit, NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
-    NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaFacts, NativeWorkAreaRoster, PaintedSurfaceOutput, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabStripMetrics, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
+        NativeCreateReadiness, NativeDispatchFailure, NativeEffectAcknowledgement,
+        NativeEffectOperation, NativeEffectRequest, NativeHostCapabilities, NativeHostCapability,
+        NativeInputStorageLimit, NativePointerRoster, NativeProducerStorageLimit,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePresentationCommandKind, PaintedSurfaceOutput, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabStripMetrics, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -373,7 +378,8 @@ fn execute_paint_frame(
             dockspace::motion::MotionPreference::Full
         );
         plan.visit_surface_program(|step| {
-            if let dockspace::runtime::SurfacePaintProgramStep::RootBegin { root, .. } = step {
+            if let dockspace::runtime::paint::SurfacePaintProgramStep::RootBegin { root, .. } = step
+            {
                 if prospective_child {
                     assert!(plan.partition_available(root.root()));
                 }
@@ -1254,7 +1260,7 @@ fn assert_partial_default_geometry(source_contained: bool) {
             .iter()
             .filter_map(|record| match record {
                 OwnedRecord::Geometry { visual, bounds, .. }
-                    if visual.kind() == dockspace::runtime::DockspaceVisualKind::Tabs
+                    if visual.kind() == dockspace::runtime::paint::DockspaceVisualKind::Tabs
                         && bounds.x() == content.x()
                         && bounds.width() == content.width()
                         && bounds.max().y() == content.max().y()

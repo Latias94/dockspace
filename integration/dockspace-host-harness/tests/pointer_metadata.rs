@@ -8,9 +8,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession, HostPointerCapture,
-    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    PointerDeviceKind, PointerEventMetadata, PointerId, SurfaceUnavailableReason,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession,
+    paint::SurfaceUnavailableReason,
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 
 fn session() -> DockspaceSession {
@@ -73,7 +76,7 @@ fn event_metadata_rejected_suffix_and_dropped_frame_leave_time_and_sequence_retr
             sample(2, HostPointerEvent::Moved, PointerDeviceKind::Touch, 20),
         ])
         .unwrap_err();
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+    assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
     drop(invalid);
     assert_eq!(session.version(), before);
     let mut retry = session.begin_host_frame().unwrap();

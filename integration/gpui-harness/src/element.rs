@@ -7,9 +7,12 @@ use dockspace::{
     geometry::{LogicalRect, LogicalSize},
     model::{ItemId, TabKey, TabLabel},
     runtime::{
-        DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceUpdate, HostPointerEvent,
-        PointerButton, PointerCancelReason, SurfaceMeasurementAnswer as Answer,
-        SurfaceMeasurementRequest as Request, TabStripMetrics,
+        DockspaceUpdate,
+        paint::{
+            DockspaceReceiverDescriptor, DockspaceReceiverRole, SurfaceMeasurementAnswer as Answer,
+            SurfaceMeasurementRequest as Request, TabStripMetrics,
+        },
+        pointer::{HostPointerEvent, PointerButton, PointerCancelReason},
     },
 };
 use open_gpui::{

@@ -574,6 +574,31 @@ impl DockspaceLayout {
         Ok(Self { workspace })
     }
 
+    /// Compiles one surface with `SurfaceId::new(1)` and `RootId::new(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same layout validation errors as [`Self::single_surface`].
+    pub fn single(node: DockspaceNode) -> Result<Self, DockspaceLayoutError> {
+        Self::single_surface(SurfaceId::new(1), RootId::new(1), node)
+    }
+
+    /// Compiles one surface with a main root containing `node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same layout validation errors as [`Self::new`].
+    pub fn single_surface(
+        surface: SurfaceId,
+        root: RootId,
+        node: DockspaceNode,
+    ) -> Result<Self, DockspaceLayoutError> {
+        Self::new([DockspaceSurfaceLayout::new(
+            surface,
+            DockspaceRootLayout::new(root, node),
+        )])
+    }
+
     /// Creates the valid empty product layout.
     #[must_use]
     pub fn empty() -> Self {

@@ -16,14 +16,20 @@ use crate::model::{
 };
 use crate::policy::DockPolicy;
 use crate::runtime::{
-    DockPresentationConfig, DockspacePaneFocusRequest, DockspaceRuntimeError, DockspaceSession,
-    DockspaceSubmittedAction, HostFrameReport, HostPointerCapture, HostPointerEvent,
-    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput,
-    PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
-    PreparedPaneFocusObservation, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
-    ScrollMomentum, ScrollPhase, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfacePaintProgramVisitError, SurfacePresentationBatchReportError, SurfacePresentationResult,
-    SurfaceWork, SurfaceWorkDeferred,
+    DockspacePaneFocusRequest, DockspaceRuntimeError, DockspaceSession, DockspaceSubmittedAction,
+    HostFrameReport, PreparedPaneFocusObservation,
+    paint::{
+        DockPresentationConfig, PaintedSurfaceOutput, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfacePaintProgramVisitError,
+        SurfacePresentationBatchReportError, SurfacePresentationResult, SurfaceWork,
+        SurfaceWorkDeferred,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerCancelReason, PointerDeviceKind,
+        PointerEventMetadata, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+        ScrollMomentum, ScrollPhase,
+    },
 };
 
 use super::measure::SurfaceMeasurer;

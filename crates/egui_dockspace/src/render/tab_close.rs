@@ -1,6 +1,6 @@
 //! Close-button painting over adapter-owned input and core close requests.
 
-use dockspace::runtime::TabPaintRecord;
+use dockspace::runtime::paint::TabPaintRecord;
 use egui::accesskit::{Action, Role};
 use egui::{PointerButton, Sense, UiBuilder, vec2};
 

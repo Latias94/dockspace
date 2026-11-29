@@ -2,14 +2,17 @@
 
 use dockspace::model::{ItemId, SurfaceId, WorkspaceVersion};
 pub use dockspace::runtime::{
-    DockspaceActionStatus, DockspaceCloseItem, DockspaceCloseOutcome as DockspaceAppliedClose,
-    DockspaceClosePlan, DockspaceCloseRejection as DockspaceCloseApplicationRejection,
-    DockspaceCloseRequestRejection, DockspaceCloseResolution, DockspaceEvent,
-    DockspaceLayoutChange, DockspaceManipulationFeedback, DockspaceNotification,
+    DockspaceActionStatus, DockspaceEvent, DockspaceLayoutChange, DockspaceNotification,
+    close::{
+        DockspaceCloseItem, DockspaceCloseOutcome as DockspaceAppliedClose, DockspaceClosePlan,
+        DockspaceCloseRejection as DockspaceCloseApplicationRejection,
+        DockspaceCloseRequestRejection, DockspaceCloseResolution,
+    },
+    pointer::DockspaceManipulationFeedback,
 };
 use dockspace::runtime::{
-    DockspaceSubmittedAction, DockspaceTouchEvent, HostCloseRequestOrigin, HostFrameReport,
-    HostInputOutcome, HostSurfaceCommitStatus,
+    DockspaceSubmittedAction, HostFrameReport, HostInputOutcome, HostSurfaceCommitStatus,
+    close::HostCloseRequestOrigin, pointer::DockspaceTouchEvent,
 };
 
 /// Product-level summary of committed docking publications.
@@ -642,7 +645,7 @@ mod tests {
         DockspaceSurfaceLayout, ItemId, RootId, SurfaceId,
     };
     use dockspace::policy::DockPolicy;
-    use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+    use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
 
     const SURFACE: SurfaceId = SurfaceId::new(1);
     const OTHER_SURFACE: SurfaceId = SurfaceId::new(2);

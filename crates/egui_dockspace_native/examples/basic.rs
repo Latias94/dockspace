@@ -13,7 +13,7 @@ use dockspace::model::{
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::DockspaceSession;
 #[cfg(feature = "serde")]
-use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 use eframe::egui;
 use egui_dockspace::{
     DockDensity, DockStyle, DockspaceActionStatus, PaneResponse, PaneSizing, PaneView,

@@ -1,7 +1,7 @@
 //! Wheel input must reach official-egui tab chrome through its actual owner.
 
 use super::*;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
 };
 

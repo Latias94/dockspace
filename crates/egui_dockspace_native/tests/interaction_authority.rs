@@ -7,8 +7,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverRole, DockspaceSession, DockspaceVisualId, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceReceiverRole, DockspaceVisualId, SurfacePaintProgramOperation,
+        SurfacePaintProgramStep, UniformSurfaceMetrics,
+    },
 };
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::{

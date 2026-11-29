@@ -163,7 +163,7 @@ fn host_surface_replacement_requires_retention_and_failed_reset_is_atomic() {
             .err()
             .unwrap()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert_eq!(session.workspace(), &before);
     assert_eq!(session.version(), version);
@@ -189,12 +189,12 @@ fn host_surface_declaration_respects_suspended_frame_ownership() {
             .retain_host_surface(SurfaceId::new(99))
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     let update = session.begin_update().unwrap();
     assert_eq!(
         session.retain_host_surface(SURFACE).unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::UpdateInProgress
+        DockspaceErrorKind::UpdateInProgress
     );
     drop(update);
     session.retain_host_surface(SURFACE).unwrap();

@@ -13,12 +13,18 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceCloseOutcome, DockspaceFocusTarget, DockspaceManipulationFeedback,
-    DockspaceManipulationFeedbackId, DockspaceManipulationStatus, DockspacePaneFocusObservation,
-    DockspaceReceiverRole, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerRoute,
-    PointerButton, PointerCancelReason, PointerId, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePresentationResult, TabStripMetrics,
+    DockspaceFocusTarget, DockspacePaneFocusObservation, DockspaceRuntimeError, DockspaceSession,
+    HostFrameReport, HostInputOutcome,
+    close::DockspaceCloseOutcome,
+    paint::{
+        DockspaceReceiverRole, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+        SurfacePresentationResult, TabStripMetrics,
+    },
+    pointer::{
+        DockspaceManipulationFeedback, DockspaceManipulationFeedbackId,
+        DockspaceManipulationStatus, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

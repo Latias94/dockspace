@@ -2,7 +2,7 @@
 
 use super::*;
 use dockspace::model::DockspaceActionOutcome;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfaceMeasurementAnswer as Answer,
     SurfaceMeasurementRequest as Request, SurfacePaintDisposition,
 };
@@ -62,9 +62,9 @@ fn record_visibility(session: &mut DockspaceSession) -> RecordedVisibility {
                     intrinsics.push(item);
                     Answer::TabIntrinsic(72.0)
                 }
-                Request::TabStrip { .. } => {
-                    Answer::TabStrip(dockspace::runtime::TabStripMetrics::new(0.0, 0.0).unwrap())
-                }
+                Request::TabStrip { .. } => Answer::TabStrip(
+                    dockspace::runtime::paint::TabStripMetrics::new(0.0, 0.0).unwrap(),
+                ),
             })
         })
         .unwrap();
@@ -374,7 +374,7 @@ fn retained_outputs_cannot_reauthorize_a_hidden_receiver_and_fresh_show_actions_
 #[cfg(feature = "serde")]
 #[test]
 fn document_restore_keeps_hidden_groups_and_rebuilds_only_visible_public_output() {
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x78; 16]);
     let mut bootstrap = DockspaceDocumentBootstrap::new(DOCUMENT);

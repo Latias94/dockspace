@@ -1,6 +1,6 @@
 use super::*;
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     PreparedSurfaceAction, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabListMenuMetrics,
     TabStripControlKind, TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement,
     TabStripMetrics,

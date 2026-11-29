@@ -11,7 +11,7 @@ use dockspace::{
         SurfaceId,
     },
     policy::{CloseCapability, DockPolicy},
-    runtime::{DockPresentationConfig, DockspaceSession},
+    runtime::{DockspaceSession, paint::DockPresentationConfig},
 };
 use open_gpui::{
     AnyElement, App, Bounds, Context, Hsla, IntoElement, Render, Window, WindowBounds,

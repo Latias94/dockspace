@@ -1,4 +1,4 @@
-use dockspace::runtime::{HostInputOutcome, NativeWindowInputState};
+use dockspace::runtime::{HostInputOutcome, native::NativeWindowInputState};
 use eframe::NativeViewportPointerPassthroughStatus;
 
 use super::*;
@@ -116,10 +116,12 @@ fn shared_root_sibling_drag_preserves_window_input_without_passthrough_effects()
 
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
-        NativePointerEvent, NativePointerHover, NativePointerOwner, NativeReceiverPurpose,
-        NativeSurfacePlacement, NativeWindowHit, PointerButton, PointerDeviceKind,
-        PointerEventMetadata, PointerId,
+        native::{
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
+            NativePointerEvent, NativePointerHover, NativePointerOwner, NativeReceiverPurpose,
+            NativeSurfacePlacement, NativeWindowHit,
+        },
+        pointer::{PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId},
     };
 
     fn finish(mut frame: NativeHostFrame<'_>) -> HostFrameReport {

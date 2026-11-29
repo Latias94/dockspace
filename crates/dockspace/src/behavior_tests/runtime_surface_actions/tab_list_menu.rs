@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeError, SurfaceTabInput, SurfaceTabListNavigation,
+    DockspaceHostFrame, DockspaceRuntimeError,
+    paint::{SurfaceTabInput, SurfaceTabListNavigation},
 };
 
 fn measure(

@@ -430,16 +430,6 @@ impl DockspaceSession {
         self.engine.prepare_dock_root_back(root)
     }
 
-    /// Prepares one complete-root move to a native window against the published version.
-    #[must_use]
-    pub fn prepare_move_root_to_new_window(
-        &self,
-        root: crate::ids::RootId,
-        placement: NativeWindowPlacement,
-    ) -> PreparedDockAction {
-        self.engine.prepare_move_root_to_new_window(root, placement)
-    }
-
     /// Captures the complete tabs group addressed by `anchor` in the published version.
     ///
     /// The returned opaque source freezes membership, order and selection. It is
@@ -585,7 +575,7 @@ impl DockspaceSession {
     ///
     /// # Errors
     ///
-    /// Returns [`super::DockspaceRuntimeErrorKind::UpdateInProgress`] while a
+    /// Returns [`super::DockspaceErrorKind::UpdateInProgress`] while a
     /// suspended update is active, or any ordinary host-frame prelude error.
     pub fn begin_update(&mut self) -> Result<DockspaceUpdate, DockspaceRuntimeError> {
         Ok(self.begin_host_frame()?.suspend())
@@ -600,11 +590,11 @@ impl DockspaceSession {
     ///
     /// # Errors
     ///
-    /// Returns [`super::DockspaceRuntimeErrorKind::ForeignUpdate`] when this
+    /// Returns [`super::DockspaceErrorKind::ForeignUpdate`] when this
     /// session does not own the update's active lease, or its exact host or input
     /// producer authority changed while the update was suspended. A suspended
     /// document restore also returns
-    /// [`super::DockspaceRuntimeErrorKind::OperationConflict`] if its source
+    /// [`super::DockspaceErrorKind::OperationConflict`] if its source
     /// document sidecars changed; that update is consumed and the restore must be
     /// prepared again from the current session.
     pub fn resume_update(

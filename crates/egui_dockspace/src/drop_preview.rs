@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-pub use dockspace::runtime::{
+pub use dockspace::runtime::paint::{
     DockspaceDropAction, DockspaceDropTargetFeedback, DockspaceDropTargetScope,
 };
 use egui::{Color32, CornerRadius, Galley, Id, Rect, Stroke, StrokeKind, Ui, Vec2};

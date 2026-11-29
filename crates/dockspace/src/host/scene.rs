@@ -18,23 +18,26 @@ use crate::model::{
 };
 use crate::policy::TabBarInteraction;
 use crate::runtime::{
-    ContainedPaintRecord, ContainedResizeDirection, ContainedResizePaintRecord,
-    DockspaceContainedTransformPreview, DockspaceControlId, DockspaceDragDecoration,
-    DockspaceDragPreview, DockspaceDragSourceKind, DockspaceDropDirection,
-    DockspaceDropEligibility, DockspaceDropTargetFeedback, DockspaceGuideScope,
-    DockspacePaintLayer, DockspacePresentationMenuAnchorKind, DockspacePreviewTabBarPaintRecord,
-    DockspacePreviewTabPaintRecord, DockspacePreviewVisual, DockspaceReceiverDescriptor,
-    DockspaceRuntimeError, DockspaceSemanticOutput, DockspaceVisualId,
-    DropAffordanceClusterPaintRecord, DropAffordanceTargetPaintRecord, DropGuidePaintRecord,
-    DropGuideTargetPaintRecord, DropTargetPaintRecord, PaneContentGeometry, PanePaintRecord,
-    PresentationMenuAnchorPaintRecord, SplitterJunctionPaintRecord, SplitterPaintRecord,
-    SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramOperation,
-    SurfacePaintProgramRoot, SurfacePaintProgramRootKind, SurfacePaintProgramStep,
-    SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt, TabBarPaintRecord,
-    TabGroupDragRegionKind, TabGroupDragRegionPaintRecord, TabListMenuBackdropPaintRecord,
-    TabListMenuPaintRecord, TabListMenuRowId, TabListMenuRowPaintRecord, TabPaintRecord,
-    TabStripControlKind, TabStripControlPaintRecord, TabStripMemberPaintRecord,
-    TabStripMemberVisibility, TabsPaintRecord,
+    DockspaceRuntimeError,
+    paint::{
+        ContainedPaintRecord, ContainedResizeDirection, ContainedResizePaintRecord,
+        DockspaceContainedTransformPreview, DockspaceControlId, DockspaceDragDecoration,
+        DockspaceDragPreview, DockspaceDragSourceKind, DockspaceDropDirection,
+        DockspaceDropEligibility, DockspaceDropTargetFeedback, DockspaceGuideScope,
+        DockspacePaintLayer, DockspacePresentationMenuAnchorKind,
+        DockspacePreviewTabBarPaintRecord, DockspacePreviewTabPaintRecord, DockspacePreviewVisual,
+        DockspaceReceiverDescriptor, DockspaceSemanticOutput, DockspaceVisualId,
+        DropAffordanceClusterPaintRecord, DropAffordanceTargetPaintRecord, DropGuidePaintRecord,
+        DropGuideTargetPaintRecord, DropTargetPaintRecord, PaneContentGeometry, PanePaintRecord,
+        PresentationMenuAnchorPaintRecord, SplitterJunctionPaintRecord, SplitterPaintRecord,
+        SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramOperation,
+        SurfacePaintProgramRoot, SurfacePaintProgramRootKind, SurfacePaintProgramStep,
+        SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt, TabBarPaintRecord,
+        TabGroupDragRegionKind, TabGroupDragRegionPaintRecord, TabListMenuBackdropPaintRecord,
+        TabListMenuPaintRecord, TabListMenuRowId, TabListMenuRowPaintRecord, TabPaintRecord,
+        TabStripControlKind, TabStripControlPaintRecord, TabStripMemberPaintRecord,
+        TabStripMemberVisibility, TabsPaintRecord,
+    },
 };
 
 /// Typed visitor for executing or inspecting a canonical surface paint program.

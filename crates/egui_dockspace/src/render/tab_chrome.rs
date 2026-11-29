@@ -1,6 +1,6 @@
 //! Tab-strip overflow controls and the core-owned tab-list popup.
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceControlId, SurfacePaintDisposition, TabListMenuBackdropPaintRecord,
     TabListMenuPaintRecord, TabListMenuRowPaintRecord, TabStripControlKind,
     TabStripControlPaintRecord,

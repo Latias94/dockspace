@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dockspace::runtime::NativeWindowBinding;
+use dockspace::runtime::native::NativeWindowBinding;
 use eframe::egui::{IconData, ViewportBuilder, ViewportId, WindowLevel};
 
 /// Last declared icons and creation-only taskbar state for managed viewports.

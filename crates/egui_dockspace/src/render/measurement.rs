@@ -9,9 +9,12 @@ use dockspace::geometry::PaneSizing;
 use dockspace::model::{ItemId, RootId, SurfaceId, TabKey, TabLabel};
 use dockspace::policy::TabBarVisibility;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeError, DockspaceVisualId, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfaceWork, TabListMenuMetrics, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    DockspaceHostFrame, DockspaceRuntimeError,
+    paint::{
+        DockspaceVisualId, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfaceWork,
+        TabListMenuMetrics, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics,
+    },
 };
 use egui::{Align, FontSelection, Galley, Pos2, Rect, TextStyle, TextWrapMode, Ui};
 
@@ -66,7 +69,7 @@ pub(crate) struct PaintResources {
 impl PaintResources {
     pub(crate) fn prepare_for_plan(
         &mut self,
-        plan: dockspace::runtime::SurfacePaintPlan<'_>,
+        plan: dockspace::runtime::paint::SurfacePaintPlan<'_>,
         ui: &Ui,
         panes: &dyn PaneView,
     ) -> Result<(), DockspaceRuntimeError> {
@@ -77,9 +80,9 @@ impl PaintResources {
             }
         })?;
         plan.visit_surface_program(|step| {
-            if let dockspace::runtime::SurfacePaintProgramStep::Operation {
+            if let dockspace::runtime::paint::SurfacePaintProgramStep::Operation {
                 root,
-                operation: dockspace::runtime::SurfacePaintProgramOperation::Pane(pane),
+                operation: dockspace::runtime::paint::SurfacePaintProgramOperation::Pane(pane),
                 ..
             } = step
             {
@@ -115,14 +118,14 @@ impl PaintResources {
     #[cfg(feature = "native-render-support")]
     pub(crate) fn tab_visual(
         &self,
-        plan: dockspace::runtime::SurfacePaintPlan<'_>,
+        plan: dockspace::runtime::paint::SurfacePaintPlan<'_>,
         key: TabKey,
     ) -> Option<DockspaceVisualId> {
         if self.tab_visuals.get().is_none() {
             // Only native diagnostics materialize this exact program map.
             let mut visuals = HashMap::new();
             plan.visit_tab_resources(|visual, key| {
-                if visual.kind() == dockspace::runtime::DockspaceVisualKind::Tab {
+                if visual.kind() == dockspace::runtime::paint::DockspaceVisualKind::Tab {
                     visuals.entry(key).or_insert(visual);
                 }
             })

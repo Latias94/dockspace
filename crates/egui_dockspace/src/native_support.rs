@@ -9,10 +9,14 @@ use std::collections::BTreeSet;
 
 use dockspace::model::{ItemId, SurfaceId};
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceSemanticOutput, DockspaceVisualId, NativeSurfaceReceiverQuery,
-    PreparedPaneFocusObservation, PresentedDockReceiver, PresentedDockspaceSurface,
-    SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
+    DockspaceHostFrame, PreparedPaneFocusObservation,
+    native::NativeSurfaceReceiverQuery,
+    paint::{
+        DockPresentationConfig, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        DockspaceSemanticOutput, DockspaceVisualId, SurfaceProgramExecutionReceipt,
+        SurfaceUnavailableReason,
+    },
+    pointer::{PresentedDockReceiver, PresentedDockspaceSurface},
 };
 use egui::{Id, Ui};
 
@@ -80,21 +84,14 @@ pub fn validate_final_outputs<'a>(
 
 /// Validates a native renderer style and diagnoses mismatched mapped settings.
 ///
-/// Only fields represented by the style are compared. Core-only settings and
-/// adapter-only visuals remain independently owned; neither input is changed.
-/// The complete mapped configuration decides agreement. The field list only
-/// names a mismatch; an unlisted mismatch uses `presentation_config`.
+/// Reports the first difference using its [`DockStyle`] field name. The
+/// mapping preserves the accepted values of core-only settings.
 ///
 /// # Errors
 ///
 /// Returns the original style or presentation configuration failure in the
 /// adapter error's source chain.
 #[doc(hidden)]
-#[allow(
-    clippy::float_cmp,
-    clippy::too_many_lines,
-    reason = "the field list diagnoses a mismatch after complete configuration comparison"
-)]
 pub fn style_presentation_mismatch(
     style: &DockStyle,
     accepted: &DockPresentationConfig,
@@ -102,116 +99,16 @@ pub fn style_presentation_mismatch(
     let mapped = style
         .presentation_config_with(accepted)
         .map_err(DockspaceError::from_detail)?;
-    if mapped == *accepted {
-        return Ok(None);
-    }
-    let field = [
-        (
-            "hover_selection_delay",
-            mapped.hover_selection_delay() != accepted.hover_selection_delay(),
-        ),
-        (
-            "touch_long_press_delay",
-            mapped.touch_long_press_delay() != accepted.touch_long_press_delay(),
-        ),
-        (
-            "touch_press_slop_distance",
-            mapped.touch_press_slop_distance() != accepted.touch_press_slop_distance(),
-        ),
-        (
-            "touch_resize_hit_extent",
-            mapped.touch_resize_hit_extent() != accepted.touch_resize_hit_extent(),
-        ),
-        (
-            "tab_bar_height",
-            mapped.tab_bar_height() != accepted.tab_bar_height(),
-        ),
-        (
-            "tab_strip_edge_scroll_band",
-            mapped.tab_strip_edge_scroll_band() != accepted.tab_strip_edge_scroll_band(),
-        ),
-        (
-            "tab_strip_edge_scroll_interval",
-            mapped.tab_strip_edge_scroll_interval() != accepted.tab_strip_edge_scroll_interval(),
-        ),
-        (
-            "tab_group_grip_extent",
-            mapped.tab_group_grip_extent() != accepted.tab_group_grip_extent(),
-        ),
-        (
-            "tab_horizontal_padding",
-            mapped.tab_horizontal_padding() != accepted.tab_horizontal_padding(),
-        ),
-        (
-            "tab_min_width",
-            mapped.tab_min_width() != accepted.tab_min_width(),
-        ),
-        (
-            "tab_max_width",
-            mapped.tab_max_width() != accepted.tab_max_width(),
-        ),
-        (
-            "tab_close_size",
-            mapped.tab_close_extent() != accepted.tab_close_extent(),
-        ),
-        (
-            "splitter_thickness",
-            mapped.splitter_thickness() != accepted.splitter_thickness(),
-        ),
-        (
-            "splitter_hit_extent",
-            mapped.splitter_hit_extent() != accepted.splitter_hit_extent(),
-        ),
-        (
-            "splitter_keyboard_step",
-            mapped.splitter_keyboard_step() != accepted.splitter_keyboard_step(),
-        ),
-        (
-            "drop_guide_extent",
-            mapped.guide_extent() != accepted.guide_extent(),
-        ),
-        ("drop_guide_gap", mapped.guide_gap() != accepted.guide_gap()),
-        (
-            "drop_guide_hit_padding",
-            mapped.guide_hit_padding() != accepted.guide_hit_padding(),
-        ),
-        (
-            "drop_guide_outer_inset",
-            mapped.guide_outer_inset() != accepted.guide_outer_inset(),
-        ),
-        (
-            "dock_fraction",
-            mapped.dock_fraction() != accepted.dock_fraction(),
-        ),
-        (
-            "floating_title_height",
-            mapped.floating_title_height() != accepted.floating_title_height(),
-        ),
-        (
-            "floating_border_width",
-            mapped.floating_border_width() != accepted.floating_border_width(),
-        ),
-        (
-            "floating_resize_extent",
-            mapped.floating_resize_extent() != accepted.floating_resize_extent(),
-        ),
-        (
-            "minimum_pane_size",
-            mapped.minimum_pane_size() != accepted.minimum_pane_size(),
-        ),
-        (
-            "pane_overflow_policy",
-            mapped.pane_overflow_policy() != accepted.pane_overflow_policy(),
-        ),
-        (
-            "minimum_floating_size",
-            mapped.minimum_floating_size() != accepted.minimum_floating_size(),
-        ),
-    ]
-    .into_iter()
-    .find_map(|(field, mismatch)| mismatch.then_some(field))
-    .unwrap_or("presentation_config");
-    Ok(Some(field))
+    Ok(mapped
+        .first_difference(accepted)
+        .map(|(field, _)| match field {
+            "tab_close_extent" => "tab_close_size",
+            "guide_extent" => "drop_guide_extent",
+            "guide_gap" => "drop_guide_gap",
+            "guide_hit_padding" => "drop_guide_hit_padding",
+            "guide_outer_inset" => "drop_guide_outer_inset",
+            _ => field,
+        }))
 }
 
 /// Result of painting one surface against a core-owned host frame.
@@ -618,7 +515,7 @@ pub fn paint_surface(
 pub fn stage_touch_context_menu(
     ui: &Ui,
     instance: egui::Id,
-    request: dockspace::runtime::DockspaceContextMenuRequest,
+    request: dockspace::runtime::pointer::DockspaceContextMenuRequest,
 ) {
     crate::touch_menu::stage_touch_context_menu(ui, instance, request);
 }
@@ -669,7 +566,8 @@ mod style_tests {
             .to_builder()
             .pointer_drag_start_distance(12.25)
             .magnetic_center_fraction(0.6)
-            .target_release_hysteresis(8.0)
+            .target_release_hysteresis(10.0)
+            .native_tear_off_edge_hysteresis(0.0)
             .build()
             .unwrap();
         let mut style = DockStyle {
@@ -686,7 +584,7 @@ mod style_tests {
 
     #[test]
     fn mapped_geometry_and_timing_mismatches_still_report_their_field() {
-        let accepted = DockPresentationConfig::default();
+        let accepted = DockStyle::default().presentation_config().unwrap();
         for (field, style) in [
             (
                 "tab_bar_height",
@@ -699,6 +597,21 @@ mod style_tests {
                 "touch_long_press_delay",
                 DockStyle {
                     touch_long_press_delay: Duration::from_millis(500),
+                    tab_bar_height: 44.0,
+                    ..DockStyle::default()
+                },
+            ),
+            (
+                "tab_close_size",
+                DockStyle {
+                    tab_close_size: 20.0,
+                    ..DockStyle::default()
+                },
+            ),
+            (
+                "drop_guide_gap",
+                DockStyle {
+                    drop_guide_gap: 16.0,
                     ..DockStyle::default()
                 },
             ),

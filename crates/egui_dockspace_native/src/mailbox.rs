@@ -10,10 +10,12 @@ use crate::coordinator::{
 };
 use dockspace::model::SurfaceId;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, NativeCleanupObservation,
-    NativeCloseEffectAcknowledgement, NativeCreateEffectAcknowledgement, NativeEffectResult,
-    NativeInputBudget, NativeMonotonicClock, NativeSurfaceBinding, NativeWindowBinding,
-    NativeWindowFacts, PreparedDockspaceHostFrameCommit,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, PreparedDockspaceHostFrameCommit,
+    native::{
+        NativeCleanupObservation, NativeCloseEffectAcknowledgement,
+        NativeCreateEffectAcknowledgement, NativeEffectResult, NativeInputBudget,
+        NativeMonotonicClock, NativeSurfaceBinding, NativeWindowBinding, NativeWindowFacts,
+    },
 };
 #[cfg(test)]
 use eframe::NativeViewportCreateFailureKind;

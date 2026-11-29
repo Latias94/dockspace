@@ -5,9 +5,12 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, RootId,
 };
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativeCloseState, NativePointerRoster,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativePointerRoster, NativeSurfacePlacement,
+        NativeWindowFacts, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 use egui_dockspace::{PaneResponse, PaneView};
 

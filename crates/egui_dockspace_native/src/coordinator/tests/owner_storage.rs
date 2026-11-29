@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
 };
 
@@ -263,7 +263,7 @@ fn combined() -> NativeCoordinator {
         DockspaceSession::from_layout(layout(), DockPolicy::default()).unwrap(),
         NativePointerRoster::Exact(Vec::new()),
         combined_profile(),
-        dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
+        dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
     )
     .unwrap()
 }

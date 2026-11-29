@@ -9,15 +9,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspacePaneFocusRequest,
-    DockspacePointerContinuation, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport, HostPointerCapture,
-    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
-    PresentedDockspaceSurface, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspacePaneFocusRequest, DockspaceSession,
+    HostFrameReport,
+    paint::{
+        DockPresentationConfig, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        PaintedSurfaceOutput, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlMetric,
+        TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspacePointerContinuation, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId, PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -530,7 +535,7 @@ fn stationary_edge_scroll_retries_after_drop_and_waits_for_each_exact_presented_
         110,
     )) {
         Ok(()) => assert_eq!(inspect(&mut stale).bar.offset, 40.0),
-        Err(error) => assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol),
+        Err(error) => assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol),
     }
     drop(stale);
     assert_eq!(session.pointer_continuation(), Some(next));

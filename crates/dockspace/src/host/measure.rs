@@ -7,9 +7,12 @@ use crate::geometry::{LogicalRect, LogicalSize, PaneSizing};
 use crate::model::{ItemId, SurfaceId, TabKey, TabLabel};
 use crate::policy::TabBarVisibility;
 use crate::runtime::{
-    DockspaceInteractionError, DockspaceRuntimeError, DockspaceVisualId, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, TabListMenuMetrics, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics,
+    DockspaceRuntimeError,
+    paint::{
+        DockspaceVisualId, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabListMenuMetrics,
+        TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    },
+    pointer::DockspaceInteractionError,
 };
 
 /// Default minimum pane extent used by [`SurfaceMetrics::new`].

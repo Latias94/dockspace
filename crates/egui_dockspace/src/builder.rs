@@ -5,7 +5,7 @@ use std::{fmt::Debug, hash::Hash};
 use dockspace::model::DockspaceLayout;
 use dockspace::policy::DockPolicy;
 #[cfg(feature = "serde")]
-use dockspace::runtime::DockspaceDocumentBootstrap;
+use dockspace::runtime::persistence::DockspaceDocumentBootstrap;
 use egui::Id;
 
 use crate::DockInputConfig;

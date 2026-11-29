@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn incremental_pointer_accounting_survives_retry_coalescing_transfer_and_commit() {
         use super::super::admission::NativeAdmission;
-        use dockspace::runtime::{NativeInputBudget, NativeMonotonicClock};
+        use dockspace::runtime::native::{NativeInputBudget, NativeMonotonicClock};
         use std::time::Duration;
 
         let clock = NativeMonotonicClock::new(|| Duration::ZERO);

@@ -220,7 +220,7 @@ pub enum NativePointerLocation {
 /// Host placement intent with optional exact provisional-resource correlation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NativePointerTearOffIntent {
-    drag: Option<crate::runtime::NativeDragTearOff>,
+    drag: Option<crate::runtime::native::NativeDragTearOff>,
     work_area: NativeWorkAreaBinding,
 }
 
@@ -233,7 +233,7 @@ pub struct NativePointerInput {
     location: NativePointerLocation,
     delivery: NativePointerOwner,
     capture: NativePointerOwner,
-    metadata: crate::runtime::PointerEventMetadata,
+    metadata: crate::runtime::pointer::PointerEventMetadata,
     tear_off: Option<NativePointerTearOffIntent>,
 }
 
@@ -253,7 +253,7 @@ impl NativePointerInput {
             location: NativePointerLocation::Desktop(location),
             delivery,
             capture,
-            metadata: crate::runtime::PointerEventMetadata::unknown(),
+            metadata: crate::runtime::pointer::PointerEventMetadata::unknown(),
             tear_off: None,
         }
     }
@@ -276,7 +276,7 @@ impl NativePointerInput {
             location: NativePointerLocation::NativeLocal(location),
             delivery,
             capture,
-            metadata: crate::runtime::PointerEventMetadata::unknown(),
+            metadata: crate::runtime::pointer::PointerEventMetadata::unknown(),
             tear_off: None,
         }
     }
@@ -299,14 +299,17 @@ impl NativePointerInput {
             location: NativePointerLocation::LocalToDesktop(packet),
             delivery,
             capture,
-            metadata: crate::runtime::PointerEventMetadata::unknown(),
+            metadata: crate::runtime::pointer::PointerEventMetadata::unknown(),
             tear_off: None,
         }
     }
 
     /// Attaches host-observed device and monotonic clock facts to this edge.
     #[must_use]
-    pub const fn with_metadata(mut self, metadata: crate::runtime::PointerEventMetadata) -> Self {
+    pub const fn with_metadata(
+        mut self,
+        metadata: crate::runtime::pointer::PointerEventMetadata,
+    ) -> Self {
         self.metadata = metadata;
         self
     }
@@ -327,7 +330,7 @@ impl NativePointerInput {
     pub const fn with_native_tear_off(
         mut self,
         work_area: NativeWorkAreaBinding,
-        drag: Option<crate::runtime::NativeDragTearOff>,
+        drag: Option<crate::runtime::native::NativeDragTearOff>,
     ) -> Self {
         self.tear_off = Some(NativePointerTearOffIntent { drag, work_area });
         self
@@ -363,7 +366,7 @@ impl NativePointerInput {
 
     /// Returns the original device, timing and targeting metadata.
     #[must_use]
-    pub const fn metadata(self) -> crate::runtime::PointerEventMetadata {
+    pub const fn metadata(self) -> crate::runtime::pointer::PointerEventMetadata {
         self.metadata
     }
 }
@@ -469,7 +472,7 @@ pub struct NativeSurfaceReceiverQuery {
     pub(in crate::runtime) presented_surface: super::super::PresentedDockspaceSurface,
     pub(in crate::runtime) point: Option<LogicalPoint>,
     pub(in crate::runtime) client_position: Option<PhysicalPoint>,
-    pub(in crate::runtime) metadata: crate::runtime::PointerEventMetadata,
+    pub(in crate::runtime) metadata: crate::runtime::pointer::PointerEventMetadata,
 }
 
 impl NativeSurfaceReceiverQuery {
@@ -489,7 +492,7 @@ impl NativeSurfaceReceiverQuery {
     /// Retrying an unpublished frame retains these facts rather than sampling
     /// the host clock again. Unknown device facts remain explicit.
     #[must_use]
-    pub const fn metadata(self) -> crate::runtime::PointerEventMetadata {
+    pub const fn metadata(self) -> crate::runtime::pointer::PointerEventMetadata {
         self.metadata
     }
 
@@ -1055,9 +1058,13 @@ mod handoff_tests {
     use crate::platform::viewport::{CoordinateGeneration, CoordinateObservationGeneration};
     use crate::policy::DockPolicy;
     use crate::runtime::{
-        DockspaceSession, HostInputOutcome, HostWindowToken, NativeHostErrorKind,
-        NativeLocalCoordinates, NativeLocalPointerFact, NativeSurfaceBinding, PointerDeviceKind,
-        PointerEventMetadata, SurfaceUnavailableReason,
+        DockspaceSession, HostInputOutcome,
+        native::{
+            HostWindowToken, NativeHostErrorKind, NativeLocalCoordinates, NativeLocalPointerFact,
+            NativeSurfaceBinding,
+        },
+        paint::SurfaceUnavailableReason,
+        pointer::{PointerDeviceKind, PointerEventMetadata},
     };
     use std::time::Duration;
 

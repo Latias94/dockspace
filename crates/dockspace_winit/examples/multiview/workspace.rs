@@ -2,15 +2,19 @@
 
 use dockspace::{
     geometry::{LogicalRect, PhysicalRect},
+    model::DockMoveSource,
     model::{
         DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
         ItemId, NativeWindowPlacement, RootId, SurfaceId,
     },
     policy::DockPolicy,
     runtime::{
-        DockMoveSource, DockspaceHostFrame, DockspaceSession, HostFrameReport,
-        NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
-        NativeWindowBinding, SurfacePaintPlan,
+        DockspaceHostFrame, DockspaceSession, HostFrameReport,
+        native::{
+            NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+            NativeReceiverAnswer, NativeWindowBinding,
+        },
+        paint::SurfacePaintPlan,
     },
 };
 

@@ -4,8 +4,11 @@
 //! fork close tokens, OS callback delivery, or real-window HoldClose/Veto routing.
 
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerOwner, PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerOwner,
+    },
+    pointer::PointerId,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton, PointerEventFacts, PointerWindowRoute};

@@ -10,10 +10,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceFocusTarget, DockspaceHostFocus,
-    DockspaceHostFrame, DockspacePaneFocusObservation, DockspacePaneFocusRequest, DockspaceSession,
-    HostFrameReport, HostInputOutcome, SurfacePaintDisposition, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceFocusTarget, DockspaceHostFocus, DockspaceHostFrame, DockspacePaneFocusObservation,
+    DockspacePaneFocusRequest, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

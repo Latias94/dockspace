@@ -302,7 +302,7 @@ fn capture_preserves_fallback_without_publishing_or_recreating_the_window_receip
     assert!(!routes.route(viewport).unwrap().window_published);
 
     let mut journal = crate::mailbox::journal::HostIngressJournal::new(
-        dockspace::runtime::NativeMonotonicClock::system(),
+        dockspace::runtime::native::NativeMonotonicClock::system(),
     );
     assert_eq!(
         routes.receive_window_destroyed(window, Some(viewport), 1, |viewport, binding| {

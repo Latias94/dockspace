@@ -7,11 +7,16 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerId,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, TabStripMetrics,
+    DockspaceSession,
+    paint::{
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, TabStripMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerId,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

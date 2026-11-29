@@ -9,14 +9,18 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspacePointerContinuation,
-    DockspaceReceiverDescriptor, DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport,
-    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
-    PresentedDockReceiver, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
-    ScrollMomentum, ScrollPhase, ScrollSequenceId, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    paint::{
+        DockPresentationConfig, DockspaceReceiverDescriptor,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspacePointerContinuation, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId, PresentedDockReceiver, ScrollDelta, ScrollDeviceId,
+        ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -40,7 +44,7 @@ struct BarState {
 
 struct FrameSnapshot {
     bar: BarState,
-    source_receiver: dockspace::runtime::DockspaceReceiverDescriptor,
+    source_receiver: dockspace::runtime::paint::DockspaceReceiverDescriptor,
 }
 
 fn inspect(frame: &mut DockspaceHostFrame<'_>) -> FrameSnapshot {
@@ -83,7 +87,7 @@ fn paint(
 ) -> (
     FrameSnapshot,
     HostFrameReport,
-    Vec<dockspace::runtime::PaintedSurfaceOutput>,
+    Vec<dockspace::runtime::paint::PaintedSurfaceOutput>,
 ) {
     let snapshot = inspect(&mut frame);
     let recordings = [SOURCE, TARGET].map(|surface| {
@@ -106,7 +110,10 @@ fn paint(
     (snapshot, report, outputs)
 }
 
-fn present(session: &mut DockspaceSession, outputs: Vec<dockspace::runtime::PaintedSurfaceOutput>) {
+fn present(
+    session: &mut DockspaceSession,
+    outputs: Vec<dockspace::runtime::paint::PaintedSurfaceOutput>,
+) {
     let artifacts = outputs
         .iter()
         .map(|output| output.presentation_artifact())
@@ -131,9 +138,9 @@ fn present(session: &mut DockspaceSession, outputs: Vec<dockspace::runtime::Pain
 
 fn timed_input<'receiver>(
     event: HostPointerEvent,
-    source: dockspace::runtime::PresentedDockspaceSurface,
+    source: dockspace::runtime::pointer::PresentedDockspaceSurface,
     moved: LogicalPoint,
-    target: dockspace::runtime::PresentedDockspaceSurface,
+    target: dockspace::runtime::pointer::PresentedDockspaceSurface,
     point: LogicalPoint,
     facts: HostPointerReceiverFacts<'receiver>,
     millis: u64,
@@ -154,7 +161,7 @@ fn timed_input<'receiver>(
 
 fn scroll_input<'receiver>(
     phase: ScrollPhase,
-    target: dockspace::runtime::PresentedDockspaceSurface,
+    target: dockspace::runtime::pointer::PresentedDockspaceSurface,
     point: LogicalPoint,
     receiver: &'receiver PresentedDockReceiver,
     millis: u64,
@@ -622,7 +629,7 @@ fn paint_two_strips(
 ) -> (
     TwoStripSnapshot,
     HostFrameReport,
-    Vec<dockspace::runtime::PaintedSurfaceOutput>,
+    Vec<dockspace::runtime::paint::PaintedSurfaceOutput>,
 ) {
     let snapshot = inspect_two_strips(&mut frame);
     let recordings = [SOURCE, TARGET].map(|surface| {
@@ -744,7 +751,7 @@ fn two_strip_fixture() -> (
 }
 
 fn manual_strip_scroll<'receiver>(
-    target: dockspace::runtime::PresentedDockspaceSurface,
+    target: dockspace::runtime::pointer::PresentedDockspaceSurface,
     receiver: &'receiver PresentedDockReceiver,
 ) -> HostPointerInput<'receiver> {
     let route = HostPointerRoute::new(target, receiver.center());
@@ -874,7 +881,7 @@ fn sibling_strip_scroll_rebinds_the_stationary_wake_only_after_the_new_output_is
         60,
     )) {
         Ok(()) => assert_eq!(inspect_two_strips(&mut stale).bars, scrolled.bars),
-        Err(error) => assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol),
+        Err(error) => assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol),
     }
     drop(stale);
     assert_eq!(session.pointer_continuation(), Some(rebound));

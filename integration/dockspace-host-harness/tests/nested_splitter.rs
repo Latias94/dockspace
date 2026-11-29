@@ -9,16 +9,21 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceControlId, DockspaceHostFrame,
-    DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostPointerCapture,
-    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    PaintedSurfaceOutput, PointerButton as Button, PointerId, PresentedDockReceiver,
-    PresentedDockspaceSurface, SplitterPaintRecord, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult as Disposition, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    paint::{
+        DockPresentationConfig, DockspaceControlId, DockspaceReceiverDescriptor,
+        PaintedSurfaceOutput, SplitterPaintRecord, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult as Disposition, SurfaceSplitterAdjustment,
+        SurfaceUnavailableReason, TabStripMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerId, PresentedDockReceiver,
+        PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

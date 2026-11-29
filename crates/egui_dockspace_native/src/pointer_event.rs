@@ -7,10 +7,15 @@ use egui_dockspace::DockInputConfig;
 
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalToDesktopHandoff,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativeWindowBinding, NativeWorkAreaBinding, PointerButton, PointerCancelReason,
-    PointerDeviceKind, PointerEventMetadata, PointerId, ScrollDelta,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalToDesktopHandoff,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativeWindowBinding, NativeWorkAreaBinding,
+    },
+    pointer::{
+        PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
+        ScrollDelta,
+    },
 };
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;

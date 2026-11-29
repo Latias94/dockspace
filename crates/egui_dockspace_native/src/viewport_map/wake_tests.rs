@@ -3,7 +3,7 @@ use super::*;
 use crate::event::NativeWindowEventRecord;
 use crate::mailbox::{HostRecord, journal::HostIngressJournal};
 use crate::retirement::{DestroyedObservation, NativeRetirementState};
-use dockspace::runtime::NativeMonotonicClock;
+use dockspace::runtime::native::NativeMonotonicClock;
 use winit::event::WindowEvent;
 
 fn committed_retirement(receipt: NativeWindowReceipt) -> CommittedRetirement {

@@ -12,7 +12,7 @@ use backend::{
 };
 use dockspace::{
     geometry::{LogicalRect, PhysicalPoint, ScaleFactor},
-    runtime::{DockspaceSession, HostFrameReport, SurfacePresentationResult},
+    runtime::{DockspaceSession, HostFrameReport, paint::SurfacePresentationResult},
 };
 use dockspace_winit::{MouseInput, SurfaceCoordinates, backend};
 
@@ -271,8 +271,8 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         let result = editor::input(
             &mut self.session,
-            dockspace::runtime::HostPointerEvent::StreamCancelled(
-                dockspace::runtime::PointerCancelReason::ExplicitPlatformCancellation,
+            dockspace::runtime::pointer::HostPointerEvent::StreamCancelled(
+                dockspace::runtime::pointer::PointerCancelReason::ExplicitPlatformCancellation,
             ),
             None,
             true,

@@ -1,7 +1,7 @@
 //! One runtime-owned content namespace across native surfaces and viewports.
 
 use dockspace::model::{SurfaceId, WorkspaceVersion};
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{NativeOutputToken, egui};
 use egui_dockspace::{DockStyle, PaneView};
 

@@ -1,7 +1,10 @@
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativeReceiverAnswer, PointerButton,
-    PointerCancelReason, PointerId, SurfaceUnavailableReason,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativeReceiverAnswer,
+    },
+    paint::SurfaceUnavailableReason,
+    pointer::{PointerButton, PointerCancelReason, PointerId},
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -14,7 +17,10 @@ use crate::mailbox::HostRecord;
 
 #[test]
 fn captured_touch_metadata_uses_the_original_journal_clock_and_contact_class() {
-    use dockspace::runtime::{NativeMonotonicClock, PointerDeviceKind, PointerEventMetadata};
+    use dockspace::runtime::{
+        native::NativeMonotonicClock,
+        pointer::{PointerDeviceKind, PointerEventMetadata},
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 

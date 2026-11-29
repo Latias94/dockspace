@@ -12,11 +12,15 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, NativeCloseState, NativeMonotonicClock,
-    NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork,
-    SurfaceWorkDeferred,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        NativeCloseState, NativeMonotonicClock, NativeReceiverAnswer, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
+    },
 };
 use egui_dockspace::{DockStyle, PaneResponse};
 

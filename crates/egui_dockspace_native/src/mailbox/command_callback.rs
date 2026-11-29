@@ -1,6 +1,6 @@
 //! One pre-dispatched command reserves one exact terminal callback.
 
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{
     NativeViewportFocusCommandToken, NativeViewportPointerPassthroughCommandToken,
     NativeViewportPropertyCommandRetirement, NativeViewportVisibilityCommandToken,
@@ -681,7 +681,10 @@ impl NativeCommandCallbacks {
 
 #[cfg(test)]
 mod tests {
-    use dockspace::runtime::{HostInputOutcome, HostWindowToken, NativeMonotonicClock};
+    use dockspace::runtime::{
+        HostInputOutcome,
+        native::{HostWindowToken, NativeMonotonicClock},
+    };
     use eframe::{NativeViewportPointerPassthroughStatus, egui};
 
     use super::super::{HostRecord, journal::HostIngressJournal};
@@ -711,7 +714,9 @@ mod tests {
             .unwrap();
         let mut frame = session.begin_host_frame().unwrap();
         frame
-            .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+            .complete_unpainted_surfaces(
+                dockspace::runtime::paint::SurfaceUnavailableReason::Deferred,
+            )
             .unwrap();
         frame
             .commit()

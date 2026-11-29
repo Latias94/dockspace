@@ -9,9 +9,11 @@ use crate::model::{
 };
 use crate::policy::DockPolicy;
 use crate::runtime::{
-    DockspaceRuntimeError, DockspaceSession, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceRuntimeError, DockspaceSession,
+    paint::{
+        SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintProgramOperation,
+        SurfacePaintProgramStep, SurfaceUnavailableReason, TabStripMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

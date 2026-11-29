@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
 };
 use eframe::egui::{OutputPassDisposition, ViewportId};

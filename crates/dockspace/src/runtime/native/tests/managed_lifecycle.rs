@@ -17,11 +17,17 @@ use crate::model::{
     DockspaceSurfaceLayout, FloatingPresentationId,
 };
 #[cfg(feature = "serde")]
-use crate::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
-use crate::runtime::{
-    DockspaceHostFrame, DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspaceReceiverDescriptor, HostFrameReport, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeWindowPlacement, SurfacePaintPlan, SurfacePresentationArtifact,
+use crate::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+use crate::{
+    model::NativeWindowPlacement,
+    runtime::{
+        DockspaceHostFrame, HostFrameReport,
+        native::{NativeEffectAcknowledgement, NativeEffectOperation},
+        paint::{
+            DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
+            DockspaceReceiverDescriptor, SurfacePaintPlan, SurfacePresentationArtifact,
+        },
+    },
 };
 
 const SECOND_ITEM: ItemId = ItemId::new(2);
@@ -557,7 +563,10 @@ fn native_create_cleanup_commits_under_report_backpressure_and_compensates_once(
                         .with_presentation_scale_factor(native_scale())
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Hidden)
-                        .with_create_readiness(crate::runtime::NativeCreateReadiness::Created, None)
+                        .with_create_readiness(
+                            crate::runtime::native::NativeCreateReadiness::Created,
+                            None,
+                        )
                         .with_close(NativeCloseState::Clear, None),
                 ),
             ],
@@ -995,7 +1004,7 @@ fn managed_native_tear_off_reaches_first_live_through_the_public_runtime() {
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Hidden)
                         .with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Created,
+                            crate::runtime::native::NativeCreateReadiness::Created,
                             Some(create_ack),
                         )
                         .with_close(NativeCloseState::Clear, None),
@@ -1020,7 +1029,7 @@ fn managed_native_tear_off_reaches_first_live_through_the_public_runtime() {
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Visible)
                         .with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Prepared,
+                            crate::runtime::native::NativeCreateReadiness::Prepared,
                             None,
                         )
                         .with_close(NativeCloseState::Clear, None),
@@ -1384,7 +1393,7 @@ struct PendingNativeCreate {
     root_binding: NativeSurfaceBinding,
     child_binding: NativeSurfaceBinding,
     placement: PhysicalRect,
-    request: crate::runtime::NativeEffectRequest,
+    request: crate::runtime::native::NativeEffectRequest,
 }
 
 #[test]
@@ -1818,7 +1827,7 @@ fn native_scale() -> ScaleFactor {
 pub(super) struct PresentedReceiver {
     pub(super) descriptor: DockspaceReceiverDescriptor,
     pub(super) artifact: SurfacePresentationArtifact,
-    window: crate::runtime::NativeWindowBinding,
+    window: crate::runtime::native::NativeWindowBinding,
 }
 
 impl std::ops::Deref for PresentedReceiver {
@@ -1889,14 +1898,14 @@ pub(super) fn with_window_hit<F>(
     mut resolve: F,
 ) -> impl FnMut(NativeReceiverQuery) -> NativeReceiverAnswer + use<F>
 where
-    F: FnMut(crate::runtime::NativeSurfaceReceiverQuery) -> NativeReceiverAnswer,
+    F: FnMut(crate::runtime::native::NativeSurfaceReceiverQuery) -> NativeReceiverAnswer,
 {
     move |query| match query {
         NativeReceiverQuery::WindowHit(query) => {
             NativeReceiverAnswer::WindowHit(if query.window() == receiver.window {
-                crate::runtime::NativeWindowHit::Surface(receiver.artifact)
+                crate::runtime::native::NativeWindowHit::Surface(receiver.artifact)
             } else {
-                crate::runtime::NativeWindowHit::Unknown
+                crate::runtime::native::NativeWindowHit::Unknown
             })
         }
         NativeReceiverQuery::Surface(query) => resolve(query),
@@ -1904,7 +1913,7 @@ where
 }
 
 fn receiver_answer(
-    query: crate::runtime::NativeSurfaceReceiverQuery,
+    query: crate::runtime::native::NativeSurfaceReceiverQuery,
     descriptor: impl Into<DockspaceReceiverDescriptor>,
 ) -> NativeReceiverAnswer {
     query
@@ -1958,7 +1967,9 @@ fn commit_managed_frame_report(session: &mut DockspaceSession) -> HostFrameRepor
     frame.commit().expect("the managed frame commits")
 }
 
-fn take_only_native_effect(report: &mut HostFrameReport) -> crate::runtime::NativeEffectRequest {
+fn take_only_native_effect(
+    report: &mut HostFrameReport,
+) -> crate::runtime::native::NativeEffectRequest {
     let effects = report.take_native_effects();
     let [effect] = effects
         .try_into()

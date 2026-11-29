@@ -2,7 +2,7 @@
 
 use dockspace::close::ClosePlanTarget;
 use dockspace::policy::DockItemRule;
-use dockspace::runtime::DockspaceCloseRequestRejection;
+use dockspace::runtime::close::DockspaceCloseRequestRejection;
 
 use super::*;
 

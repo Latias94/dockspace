@@ -10,10 +10,13 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::{
-    DockspaceCloseOutcome, DockspaceFocusTarget, DockspaceHostFrame, DockspacePaneFocusObservation,
+    DockspaceFocusTarget, DockspaceHostFrame, DockspacePaneFocusObservation,
     DockspacePaneFocusRequest, DockspaceSession, HostFrameReport, HostInputOutcome,
-    SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    close::DockspaceCloseOutcome,
+    paint::{
+        SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

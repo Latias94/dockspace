@@ -4,7 +4,7 @@ use std::convert::Infallible;
 
 use dockspace::geometry::LogicalRect;
 use dockspace::model::{FloatingPresentationId, ItemId, RootId};
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceSemanticOutput,
     DockspaceVisualId, SurfacePaintDisposition, SurfacePaintPlan,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,

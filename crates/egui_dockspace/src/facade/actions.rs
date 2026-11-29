@@ -12,7 +12,7 @@ use dockspace::model::{
     DockAnchor, DockMoveSource, DockMoveTarget, DockPlacement, DockspaceActionRejection, ItemId,
     PreparedDockAction, PreparedTab, PreparedTabsGroup, RootId, SurfaceId, TabKey,
 };
-use dockspace::runtime::{PreparedCloseRequest, SurfaceUnavailableReason};
+use dockspace::runtime::{close::PreparedCloseRequest, paint::SurfaceUnavailableReason};
 
 impl Dockspace {
     /// Prepares a revision-bound selection action.

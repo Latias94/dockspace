@@ -3,7 +3,7 @@
 use dockspace::model::SurfaceId;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceRuntimeError, HostFrameReport, PreparedPaneFocusObservation,
-    SurfacePresentationArtifact,
+    paint::SurfacePresentationArtifact,
 };
 
 #[derive(Default)]

@@ -1,7 +1,10 @@
 use dockspace::geometry::{PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, PointerButton, PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner,
+    },
+    pointer::{PointerButton, PointerId},
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{

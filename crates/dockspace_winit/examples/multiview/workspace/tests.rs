@@ -4,10 +4,13 @@ use dockspace::{
     geometry::ScaleFactor,
     model::DockspaceActionOutcome,
     runtime::{
-        DockspacePresentationTransitionResult, HostInputOutcome, HostWindowToken,
-        NativeCreateReadiness, NativeEffectAcknowledgement, NativeEffectOperation,
-        NativeSurfaceRole, NativeWindowFacts, NativeWindowInputState,
-        NativeWindowPresentationState, NativeWorkAreaRoster, SurfacePresentationResult,
+        DockspacePresentationTransitionResult, HostInputOutcome,
+        native::{
+            HostWindowToken, NativeCreateReadiness, NativeEffectAcknowledgement,
+            NativeEffectOperation, NativeSurfaceRole, NativeWindowFacts, NativeWindowInputState,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        paint::SurfacePresentationResult,
     },
 };
 
@@ -100,6 +103,7 @@ fn detach_accepts_requested_transfer_and_retains_source_until_first_live() {
         binding,
         role: NativeSurfaceRole::Child,
         placement: actual,
+        drag_tear_off: None,
     } = *create.operation()
     else {
         panic!("detach must request a child window");

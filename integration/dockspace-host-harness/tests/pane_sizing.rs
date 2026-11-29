@@ -7,10 +7,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceRuntimeError, DockspaceSession, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Request, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceRuntimeError, DockspaceSession,
+    paint::{
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfaceSplitterAdjustment, SurfaceUnavailableReason, TabStripMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

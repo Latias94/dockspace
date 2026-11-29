@@ -13,8 +13,8 @@ use dockspace::{
     geometry::LogicalRect,
     model::{FloatingPresentationId, ItemId},
     runtime::{
-        DockspacePointerContinuation, SurfacePaintProgramOperation as Operation,
-        SurfacePaintProgramStep as Step,
+        paint::{SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step},
+        pointer::DockspacePointerContinuation,
     },
 };
 use open_gpui::{
@@ -336,7 +336,7 @@ impl Fixture {
                 .host_pointer_hit_for_device(
                     SURFACE,
                     request.position(),
-                    dockspace::runtime::PointerDeviceKind::Mouse,
+                    dockspace::runtime::pointer::PointerDeviceKind::Mouse,
                 )
                 .expect("the current exact packet has a receiver at the stationary point");
             assert_eq!(
@@ -344,7 +344,7 @@ impl Fixture {
                     .expect("tab click receiver")
                     .descriptor()
                     .role(),
-                dockspace::runtime::DockspaceReceiverRole::TabBody
+                dockspace::runtime::paint::DockspaceReceiverRole::TabBody
             );
         });
     }

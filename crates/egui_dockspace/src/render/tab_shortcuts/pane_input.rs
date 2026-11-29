@@ -4,7 +4,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use dockspace::{
     model::{ItemId, TabKey},
-    runtime::{DockspaceOpenItemId, PanePaintRecord},
+    runtime::paint::{DockspaceOpenItemId, PanePaintRecord},
 };
 use egui::{
     Context, Event, EventFilter, FocusDirection, Id, Key, RawInput, Rect, Ui, ViewportId,

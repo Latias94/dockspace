@@ -13,7 +13,10 @@ use crate::input::receiver::{
     ScrollReceiverChallenge,
 };
 use crate::runtime::{
-    DockspaceRuntimeError, PresentedDockReceiver, PresentedDockspaceSurface, interaction,
+    DockspaceRuntimeError,
+    pointer::{
+        PresentedDockReceiver, PresentedDockspaceSurface, receiver_matches, surface_matches,
+    },
 };
 
 pub(super) fn resolve_receiver_observation(
@@ -200,28 +203,20 @@ fn resolve_hover_observation(
         metadata: candidate.metadata(),
     };
     let disposition = match resolver(NativeReceiverQuery::Surface(query)) {
-        NativeReceiverAnswer::Dock(receiver)
-            if interaction::receiver_matches(&receiver, &projection) =>
-        {
+        NativeReceiverAnswer::Dock(receiver) if receiver_matches(&receiver, &projection) => {
             PointerReceiverHoverHitDisposition::Dock(receiver.region())
         }
-        NativeReceiverAnswer::EmptyLane(surface)
-            if interaction::surface_matches(&surface, &projection) =>
-        {
+        NativeReceiverAnswer::EmptyLane(surface) if surface_matches(&surface, &projection) => {
             PointerReceiverHoverHitDisposition::EmptyLane
         }
-        NativeReceiverAnswer::ClearHoverLane(surface)
-            if interaction::surface_matches(&surface, &projection) =>
-        {
+        NativeReceiverAnswer::ClearHoverLane(surface) if surface_matches(&surface, &projection) => {
             let hover = frame
                 .view()
                 .resolve_hover_drop_receiver(surface.surface(), point)
                 .map_err(|_| NativePlatformError::ProtocolInvariant)?;
             return presented_observation(PointerReceiverProbeReceipt::HoverHit(hover));
         }
-        NativeReceiverAnswer::Blocked(surface)
-            if interaction::surface_matches(&surface, &projection) =>
-        {
+        NativeReceiverAnswer::Blocked(surface) if surface_matches(&surface, &projection) => {
             PointerReceiverHoverHitDisposition::Blocked
         }
         NativeReceiverAnswer::WindowHit(_)
@@ -271,19 +266,13 @@ fn resolve_delivery_lane(
     answer: &NativeReceiverAnswer,
 ) -> PointerReceiverDeliveryDisposition {
     match answer {
-        NativeReceiverAnswer::Dock(receiver)
-            if interaction::receiver_matches(&receiver, &projection) =>
-        {
+        NativeReceiverAnswer::Dock(receiver) if receiver_matches(&receiver, &projection) => {
             PointerReceiverDeliveryDisposition::Dock(receiver.region())
         }
-        NativeReceiverAnswer::EmptyLane(surface)
-            if interaction::surface_matches(&surface, &projection) =>
-        {
+        NativeReceiverAnswer::EmptyLane(surface) if surface_matches(&surface, &projection) => {
             PointerReceiverDeliveryDisposition::EmptyLane
         }
-        NativeReceiverAnswer::Blocked(surface)
-            if interaction::surface_matches(&surface, &projection) =>
-        {
+        NativeReceiverAnswer::Blocked(surface) if surface_matches(&surface, &projection) => {
             PointerReceiverDeliveryDisposition::Blocked
         }
         NativeReceiverAnswer::WindowHit(_)

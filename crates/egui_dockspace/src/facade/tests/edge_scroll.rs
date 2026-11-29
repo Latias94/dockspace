@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::DockStyle;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
 };
 

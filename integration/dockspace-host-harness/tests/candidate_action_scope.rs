@@ -7,9 +7,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceHostFrame, DockspaceSession, HostInputOutcome,
-    SurfaceContainedResizeAdjustment, SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfaceSplitterAdjustment, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, SurfaceContainedResizeAdjustment, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfaceSplitterAdjustment, UniformSurfaceMetrics,
+    },
 };
 
 const SURFACE_A: SurfaceId = SurfaceId::new(1);
@@ -67,7 +70,7 @@ fn session() -> DockspaceSession {
     session
 }
 
-fn splitter_action(plan: SurfacePaintPlan<'_>) -> dockspace::runtime::PreparedSurfaceAction {
+fn splitter_action(plan: SurfacePaintPlan<'_>) -> dockspace::runtime::paint::PreparedSurfaceAction {
     let mut action = None;
     plan.visit_surface_program(|step| {
         if let Step::Operation {
@@ -84,7 +87,9 @@ fn splitter_action(plan: SurfacePaintPlan<'_>) -> dockspace::runtime::PreparedSu
     action.expect("B exposes an operable splitter")
 }
 
-fn select_b(frame: &mut DockspaceHostFrame<'_>) -> dockspace::runtime::PreparedSurfaceAction {
+fn select_b(
+    frame: &mut DockspaceHostFrame<'_>,
+) -> dockspace::runtime::paint::PreparedSurfaceAction {
     frame
         .paint_plan(SURFACE_B)
         .expect("B lookup succeeds")

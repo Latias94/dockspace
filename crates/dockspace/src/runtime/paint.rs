@@ -22,6 +22,7 @@ use crate::presentation::hit::{
     PresentationHitRegion, PresentationHitRegionId, PresentationHitRegionKind,
     PresentationPointerLane, PresentationPointerLanes,
 };
+use crate::presentation::manifest::MeasurementUnavailableReason;
 use crate::presentation::observation::{
     HostInteractionPresentation, SurfacePresentationOutputTicket,
 };
@@ -58,6 +59,27 @@ mod tab_commands;
 mod tab_input;
 mod tabs;
 mod tabs_group_commands;
+pub use super::local_action::{
+    DeferredSurfaceAction, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
+    SurfaceSplitterAdjustment, SurfaceTabInput, SurfaceTabListInput, SurfaceTabListNavigation,
+    SurfaceTabNavigation,
+};
+pub use super::measurement::{
+    MeasurementValueError, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabListMenuMetrics,
+    TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    UniformSurfaceMetrics,
+};
+pub use super::presentation::{
+    PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationBatchReportError,
+    SurfacePresentationCommit, SurfacePresentationReportError, SurfacePresentationResult,
+};
+pub use super::presentation_commands::{
+    DockspacePresentationCommand, DockspacePresentationCommands,
+};
+pub use crate::presentation::config::{
+    DockPresentationConfig, DockPresentationConfigBuilder, DockPresentationConfigError,
+    PaneOverflowPolicy, PresentationConfigRevision, ResizePropagation,
+};
 pub use actions::ContainedResizeDirection;
 pub use drag_decoration::{DockspaceDragDecoration, DockspaceDragSourceKind};
 pub use drop_feedback::{
@@ -471,13 +493,13 @@ impl DockspacePaintLayer {
 /// Preview-only acknowledgements cannot replace complete output settlement:
 ///
 /// ```compile_fail
-/// fn preview_only(plan: dockspace::runtime::SurfacePaintPlan<'_>) {
+/// fn preview_only(plan: dockspace::runtime::paint::SurfacePaintPlan<'_>) {
 ///     plan.prepare_drag_preview_painted();
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// fn transform_only(plan: dockspace::runtime::SurfacePaintPlan<'_>) {
+/// fn transform_only(plan: dockspace::runtime::paint::SurfacePaintPlan<'_>) {
 ///     plan.prepare_contained_transform_preview_painted();
 /// }
 /// ```
@@ -1192,3 +1214,30 @@ impl<'frame> SurfacePaintPlan<'frame> {
 
 #[cfg(test)]
 mod tests;
+
+/// Why a host could not provide one surface's measurements in the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfaceUnavailableReason {
+    /// The active renderer cannot measure the required values.
+    Unsupported,
+    /// The owning surface cannot currently be measured.
+    SurfaceUnavailable,
+    /// Application content required for measurement is not currently available.
+    ContentUnavailable,
+    /// Font or text shaping data is not ready for this contribution.
+    TextMetricsUnavailable,
+    /// The host intentionally deferred the contribution to a later frame.
+    Deferred,
+}
+
+impl From<SurfaceUnavailableReason> for MeasurementUnavailableReason {
+    fn from(reason: SurfaceUnavailableReason) -> Self {
+        match reason {
+            SurfaceUnavailableReason::Unsupported => Self::Unsupported,
+            SurfaceUnavailableReason::SurfaceUnavailable => Self::SurfaceUnavailable,
+            SurfaceUnavailableReason::ContentUnavailable => Self::ContentUnavailable,
+            SurfaceUnavailableReason::TextMetricsUnavailable => Self::TextMetricsUnavailable,
+            SurfaceUnavailableReason::Deferred => Self::Deferred,
+        }
+    }
+}

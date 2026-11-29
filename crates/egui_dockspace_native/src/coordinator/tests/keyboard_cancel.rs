@@ -1,7 +1,7 @@
 //! Native keyboard controls and release retain callback order without a UI pass.
 
 use crate::event::NativeKeyboardControlRecord;
-use dockspace::runtime::DockspaceManipulationCancelReason as CancelReason;
+use dockspace::runtime::pointer::DockspaceManipulationCancelReason as CancelReason;
 
 use super::*;
 
@@ -54,7 +54,8 @@ fn drain_callbacks_without_painting(
 #[test]
 fn shared_window_cancel_uses_the_current_window_after_placement_rebinding() {
     for cancel_first in [true, false] {
-        let clock = dockspace::runtime::NativeMonotonicClock::new(|| Duration::from_millis(40));
+        let clock =
+            dockspace::runtime::native::NativeMonotonicClock::new(|| Duration::from_millis(40));
         let (mut native, transport) = shared_routes_with_coordinator(coordinator_with_clock(clock));
         assert!(!native.session.is_current_native_binding(transport));
         assert!(native.current_window_route_for_binding(transport).is_some());

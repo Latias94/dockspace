@@ -1,4 +1,4 @@
-use dockspace::runtime::NativeMonotonicClock;
+use dockspace::runtime::native::NativeMonotonicClock;
 use eframe::{NativeViewportPointerPassthroughStatus, egui};
 
 use super::super::journal::HostIngressJournal;
@@ -13,8 +13,9 @@ fn shared_placements_reuse_one_window_slot_without_retagging_pending_callbacks()
         RootId, SurfaceId,
     };
     use dockspace::runtime::{
-        DockspaceSession, HostWindowToken, NativePointerRoster, NativeSurfacePlacement,
-        SurfaceUnavailableReason,
+        DockspaceSession,
+        native::{HostWindowToken, NativePointerRoster, NativeSurfacePlacement},
+        paint::SurfaceUnavailableReason,
     };
 
     let layout = DockspaceLayout::new([1, 2].map(|id| {

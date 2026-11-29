@@ -18,18 +18,24 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceHostFrame,
-    DockspaceNativeSurfaceHosting, DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
-    NativeCreateReadiness, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
-    NativeHostCapability, NativeInputBudget, NativeInputStorageLimit, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
-    NativeReportStorageLimit, NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceRole,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerId, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
+        NativeCreateReadiness, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
+        NativeHostCapability, NativeInputBudget, NativeInputStorageLimit, NativeMonotonicClock,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
+        NativeReportStorageLimit, NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceRole,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceNativeSurfaceHosting},
+    pointer::PointerId,
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -296,7 +302,7 @@ fn assert_suspended(session: &mut DockspaceSession, surfaces: &[SurfaceId]) {
             Ok(Some(_)) => panic!("an unhosted restored surface must not project headlessly"),
             Err(error) => {
                 assert!(!scheduled);
-                assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+                assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
             }
         }
     }
@@ -885,6 +891,7 @@ fn take_create(
     assert!(
         matches!(create.operation(), NativeEffectOperation::CreateWindow {
         binding: actual, placement: bounds, role: NativeSurfaceRole::Child,
+        drag_tear_off: None,
     } if *actual == binding && *bounds == placement(index))
     );
     let Some(NativeEffectAcknowledgement::Create(acknowledgement)) = create.accepted() else {
@@ -1113,7 +1120,7 @@ fn rebinding_root_restore_retries_exact_pair_and_rejects_predecessor_paint_and_l
                         .defer_surface(incoming_root, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame.commit().expect_err(
                     "a duplicate contribution must publish neither continuation nor sidecars",
@@ -1376,14 +1383,14 @@ fn multiple_children_restore_preserves_the_complete_forest_and_advances_once_eac
         assert_eq!(frame.external_key_for_item(HISTORICAL), Some(KEYS[12]));
         assert_eq!(
             frame.select_item_current(HOST_DETAIL).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         assert_eq!(
             frame
                 .advance_next_native_surface_create()
                 .unwrap_err()
                 .kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         match attempt {
             0 => drop(frame),
@@ -1396,7 +1403,7 @@ fn multiple_children_restore_preserves_the_complete_forest_and_advances_once_eac
                         .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame
                     .commit()
@@ -1483,7 +1490,7 @@ fn multiple_children_restore_preserves_the_complete_forest_and_advances_once_eac
             .advance_next_native_surface_create()
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     let mut report = finish(prefix);
     assert_no_effects(&mut report);
@@ -1731,32 +1738,32 @@ fn invalid_hosting_declarations_reject_atomically_and_ordinary_restore_remains_i
         (
             valid.clone(),
             SurfaceId::new(99),
-            DockspaceRuntimeErrorKind::InvalidConfiguration,
+            DockspaceErrorKind::InvalidConfiguration,
         ),
         (
             valid.clone(),
             CHILDREN[0],
-            DockspaceRuntimeErrorKind::InvalidConfiguration,
+            DockspaceErrorKind::InvalidConfiguration,
         ),
         (
             saved_document(SavedHosting::Undeclared),
             HOST,
-            DockspaceRuntimeErrorKind::Unsupported,
+            DockspaceErrorKind::Unsupported,
         ),
         (
             saved_document(SavedHosting::ExtraRoot),
             HOST,
-            DockspaceRuntimeErrorKind::Unsupported,
+            DockspaceErrorKind::Unsupported,
         ),
         (
             saved_document(SavedHosting::MissingPlacement),
             HOST,
-            DockspaceRuntimeErrorKind::Unsupported,
+            DockspaceErrorKind::Unsupported,
         ),
         (
             saved_document(SavedHosting::ForeignRecoveryHost),
             HOST,
-            DockspaceRuntimeErrorKind::Unsupported,
+            DockspaceErrorKind::Unsupported,
         ),
     ];
     for (bytes, root, kind) in cases {
@@ -1925,7 +1932,7 @@ fn finite_producer_slots_wait_without_appending_and_dropped_frames_retry_exact_c
                         .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame.commit().expect_err(
                     "failed publication must release its tentative producer reservation",
@@ -2115,7 +2122,7 @@ fn incoming_child_cannot_replace_an_existing_external_root_and_failed_restore_is
             .submit_native_document_restore(&restore, HOST)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     drop(frame);
     assert_eq!(session.version(), before);

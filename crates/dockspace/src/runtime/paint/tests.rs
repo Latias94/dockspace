@@ -4,7 +4,7 @@ use crate::interaction::targeting::targets::{DropTargetRecord, DropVisual, Surfa
 use crate::policy::DockPolicy;
 use crate::presentation::hit::region::HitRegion;
 use crate::presentation::scene::PaneSceneId;
-use crate::runtime::{DockspaceSession, UniformSurfaceMetrics};
+use crate::runtime::{DockspaceSession, paint::UniformSurfaceMetrics};
 
 fn measured_surface_session() -> (DockspaceSession, SurfaceId) {
     let surface = SurfaceId::new(1);

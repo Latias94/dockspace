@@ -16,7 +16,7 @@ use dockspace::model::{
     DockspaceSurfaceLayout, ItemId, PreparedTabsGroup, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
 use eframe::egui;
 use egui_dockspace::{DockStyle, PaneView};
 use egui_dockspace_native::NativeDockspaceApp;

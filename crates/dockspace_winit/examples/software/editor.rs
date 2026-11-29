@@ -9,9 +9,12 @@ use dockspace::{
     },
     policy::{CloseCapability, DockPolicy},
     runtime::{
-        DockspaceHostFrame, DockspaceSession, HostFrameReport, HostPointerCapture,
-        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-        PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
+        DockspaceHostFrame, DockspaceSession, HostFrameReport,
+        pointer::{
+            HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+            HostPointerRoute, PointerCancelReason, PointerDeviceKind, PointerEventMetadata,
+            PointerId,
+        },
     },
 };
 use dockspace_winit::{MouseInput, SurfaceCoordinates, backend::event::WindowEvent};

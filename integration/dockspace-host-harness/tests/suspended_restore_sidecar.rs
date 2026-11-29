@@ -6,8 +6,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceRuntimeErrorKind, DockspaceSession,
-    DockspaceUpdate, SurfaceUnavailableReason,
+    DockspaceErrorKind, DockspaceSession, DockspaceUpdate,
+    paint::SurfaceUnavailableReason,
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0xD4; 16]);
@@ -41,7 +42,7 @@ fn assert_stale_restore_rejected(session: &mut DockspaceSession, update: Dockspa
     match session.resume_update(update) {
         Err(error) => assert_eq!(
             error.kind(),
-            DockspaceRuntimeErrorKind::OperationConflict,
+            DockspaceErrorKind::OperationConflict,
             "a changed document sidecar makes the submitted restore stale"
         ),
         Ok(frame) => {

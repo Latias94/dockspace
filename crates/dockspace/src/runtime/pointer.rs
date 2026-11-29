@@ -1,4 +1,20 @@
-//! Opaque renderer-facing pointer capabilities.
+//! Pointer and scroll input for renderer-neutral hosts.
+
+pub use super::manipulation_feedback::{
+    DockspaceManipulationCancelReason, DockspaceManipulationDelivery,
+    DockspaceManipulationFeedback, DockspaceManipulationFeedbackId, DockspaceManipulationId,
+    DockspaceManipulationPendingReason, DockspaceManipulationRejection,
+    DockspaceManipulationStatus,
+};
+pub use super::pointer_continuation::DockspacePointerContinuation;
+pub use super::touch::{DockspaceContextMenuRequest, DockspaceTouchEvent};
+pub use crate::input::intent::{PointerButton, PointerId};
+pub use crate::input::journal::{PointerCancelReason, PointerDeviceKind, PointerEventMetadata};
+pub use crate::input::scroll::{
+    ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
+    ScrollPhase, ScrollSequenceId,
+};
+pub use crate::interaction::PointerContinuationToken;
 
 use thiserror::Error;
 
@@ -7,11 +23,11 @@ use super::{
 };
 use crate::geometry::{LogicalPoint, LogicalRect};
 use crate::ids::SurfaceId;
-use crate::input::intent::{Authority, AuthorityUnavailableReason, PointerButton, PointerId};
+use crate::input::intent::{Authority, AuthorityUnavailableReason};
 use crate::input::journal::{
-    HostLocalPointerRoute, PhysicalScrollCoordinates, PointerCancelReason, PointerCaptureOwner,
-    PointerDeviceKind, PointerEdge, PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation,
-    PointerEdgeSequence, ScrollDeliveryEndpoint, ScrollEdge,
+    HostLocalPointerRoute, PhysicalScrollCoordinates, PointerCaptureOwner, PointerEdge,
+    PointerEdgeJournal, PointerEdgeKind, PointerEdgeLocation, PointerEdgeSequence,
+    ScrollDeliveryEndpoint, ScrollEdge,
 };
 use crate::input::receiver::{
     PointerReceiverCandidate, PointerReceiverDelivery, PointerReceiverDeliveryDisposition,
@@ -19,7 +35,6 @@ use crate::input::receiver::{
     PointerReceiverProbeReceipt, PointerReceiverReceiptBatch, PointerReceiverUnknownReason,
     PresentedPointerReceiverObservation,
 };
-use crate::input::scroll::ScrollEvent;
 use crate::presentation::observation::{
     PresentedSurfaceAuthority, SurfacePresentationOutputTicket,
 };
@@ -342,7 +357,7 @@ pub struct HostPointerInput<'receiver> {
     hover: HostPointerRoute,
     capture: HostPointerCapture,
     receivers: HostPointerReceiverFacts<'receiver>,
-    metadata: super::PointerEventMetadata,
+    metadata: PointerEventMetadata,
 }
 
 impl<'receiver> HostPointerInput<'receiver> {
@@ -363,13 +378,13 @@ impl<'receiver> HostPointerInput<'receiver> {
             hover,
             capture,
             receivers,
-            metadata: super::PointerEventMetadata::unknown(),
+            metadata: PointerEventMetadata::unknown(),
         }
     }
 
     /// Attaches device and monotonic event time without deriving receiver facts.
     #[must_use]
-    pub const fn with_metadata(mut self, metadata: super::PointerEventMetadata) -> Self {
+    pub const fn with_metadata(mut self, metadata: PointerEventMetadata) -> Self {
         self.metadata = metadata;
         self
     }

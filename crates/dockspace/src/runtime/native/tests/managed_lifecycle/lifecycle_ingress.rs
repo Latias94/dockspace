@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::close::plan::{CloseDecision, ClosePlanPhase};
-use crate::runtime::{HostInputOutcome, NativeCloseDisposition};
+use crate::runtime::{HostInputOutcome, native::NativeCloseDisposition};
 
 #[test]
 fn duplicate_native_registration_rejects_one_record_without_poisoning_the_prefix() {
@@ -115,7 +115,7 @@ fn a_staging_close_clear_cannot_block_an_unrelated_root_close() {
         .with_native_scale_factor(scale)
         .with_presentation_scale_factor(scale)
         .with_create_readiness(
-            crate::runtime::NativeCreateReadiness::Created,
+            crate::runtime::native::NativeCreateReadiness::Created,
             Some(created),
         )
         .with_presentation(NativeWindowPresentationState::Hidden)

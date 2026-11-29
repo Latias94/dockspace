@@ -9,20 +9,26 @@ use crate::policy::{
     TabBarInteraction, TabBarPolicy, TabBarVisibility,
 };
 use crate::runtime::{
-    ContainedResizeDirection, DockspaceDragDecoration, DockspaceDragPreview,
-    DockspaceDragSourceKind, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspacePaneFocusObservation, DockspacePresentationCommandKind,
-    DockspacePresentationCommandUnavailable, DockspacePresentationMenuAnchorKind,
-    DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceRuntimeErrorKind,
-    DockspaceSession, DockspaceVisualId, DockspaceVisualKind, HostCloseRequestOrigin,
-    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
-    PreparedSurfaceAction, SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramStep,
-    SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceTabInput, SurfaceTabNavigation,
-    SurfaceUnavailableReason, TabGroupDragRegionKind, TabListMenuMetrics, TabStripControlKind,
-    TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspacePaneFocusObservation, DockspaceSession, HostFrameReport,
+    HostInputOutcome,
+    close::HostCloseRequestOrigin,
+    paint::{
+        ContainedResizeDirection, DockspaceDragDecoration, DockspaceDragPreview,
+        DockspaceDragSourceKind, DockspacePresentationCommandKind,
+        DockspacePresentationCommandUnavailable, DockspacePresentationMenuAnchorKind,
+        DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceVisualId, DockspaceVisualKind,
+        PreparedSurfaceAction, SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfacePaintDisposition, SurfacePaintPlan,
+        SurfacePaintProgramStep, SurfacePresentationResult, SurfaceSplitterAdjustment,
+        SurfaceTabInput, SurfaceTabNavigation, SurfaceUnavailableReason, TabGroupDragRegionKind,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerButton, PointerCancelReason, PointerId,
+    },
 };
 
 mod composable_resize;
@@ -439,7 +445,9 @@ fn inspect_surface<R>(
     result
 }
 
-fn paint_pointer_surface(session: &mut DockspaceSession) -> crate::runtime::PaintedSurfaceOutput {
+fn paint_pointer_surface(
+    session: &mut DockspaceSession,
+) -> crate::runtime::paint::PaintedSurfaceOutput {
     let mut frame = session.begin_host_frame().expect("output frame begins");
     let receipt = frame
         .paint_plan(SURFACE)
@@ -1466,7 +1474,7 @@ fn host_tab_drag_into_its_source_pane_center_publishes_a_contained_preview() {
             program_drag_preview(plan).expect("the source pane publishes a contained preview");
         assert!(matches!(
             preview.visual(),
-            crate::runtime::DockspacePreviewVisual::Contained {
+            crate::runtime::paint::DockspacePreviewVisual::Contained {
                 surface: SURFACE,
                 fallback: false,
                 ..
@@ -2001,7 +2009,7 @@ fn contained_receivers_reject_records_from_a_different_output() {
 
 #[test]
 fn pane_and_empty_tabs_receivers_reject_records_from_a_different_output() {
-    use crate::runtime::{
+    use crate::runtime::paint::{
         PanePaintRecord, SurfacePaintProgramOperation as Operation, TabsPaintRecord,
     };
 
@@ -2053,7 +2061,7 @@ fn pane_and_empty_tabs_receivers_reject_records_from_a_different_output() {
 
 #[test]
 fn drop_guide_receivers_reject_targets_from_a_different_output() {
-    use crate::runtime::{DockspaceGuideScope, DropAffordanceTargetPaintRecord};
+    use crate::runtime::paint::{DockspaceGuideScope, DropAffordanceTargetPaintRecord};
 
     fn drag_to_guide(session: &mut DockspaceSession) -> DockspaceVisualId {
         install_ready_candidate(session);
@@ -3092,7 +3100,7 @@ fn cross_session_surface_action_is_rejected_without_poisoning_the_frame() {
     let error = frame
         .submit_surface_action(foreign)
         .expect_err("foreign surface action must be rejected");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     frame
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
         .expect("the unaffected frame remains usable");

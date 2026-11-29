@@ -140,22 +140,27 @@ impl<'frame> SurfacePaintPlan<'frame> {
     pub fn prepare_presentation_command(
         self,
         record: PresentationCommandPaintRecord,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         (record.output == self.semantic_output() && record.version == self.version).then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::presentation_command(
-            self.authority_domain,
-            self.version,
-            self.scene,
-            self.frozen_action_witness()?,
-            record.action?,
-        ))
+        Some(
+            crate::runtime::paint::PreparedSurfaceAction::presentation_command(
+                self.authority_domain,
+                self.version,
+                self.scene,
+                self.frozen_action_witness()?,
+                record.action?,
+            ),
+        )
     }
 
     /// Prepares a complete-root close request from an operable command-menu anchor.
     ///
     /// Returns `None` when the root is occluded, absent or disallows closing.
     #[must_use]
-    pub fn prepare_root_close(self, root: RootId) -> Option<crate::runtime::PreparedSurfaceAction> {
+    pub fn prepare_root_close(
+        self,
+        root: RootId,
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         self.plan
             .presentation_menu_anchor_records()
             .iter()
@@ -166,7 +171,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
                         .is_some_and(|bounds| self.plan.region_is_operable(bounds, anchor.layer()))
             })?;
         self.candidate.root_close_is_available(root).then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::close_root(
+        Some(crate::runtime::paint::PreparedSurfaceAction::close_root(
             self.authority_domain,
             self.version,
             self.scene,
@@ -183,10 +188,10 @@ impl<'frame> SurfacePaintPlan<'frame> {
     pub fn prepare_tab_select(
         self,
         item: impl Into<TabKey>,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         let tab = self.tab_record(item.into())?;
         self.tab_is_operable(tab).then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::select_tab(
+        Some(crate::runtime::paint::PreparedSurfaceAction::select_tab(
             self.authority_domain,
             self.version,
             self.scene,
@@ -200,13 +205,13 @@ impl<'frame> SurfacePaintPlan<'frame> {
     pub fn prepare_tab_close(
         self,
         item: impl Into<TabKey>,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         let tab = self.tab_record(item.into())?;
         let close_bounds = tab.close_bounds()?;
         self.plan
             .region_is_operable(close_bounds, tab.layer())
             .then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::close(
+        Some(crate::runtime::paint::PreparedSurfaceAction::close(
             self.authority_domain,
             self.version,
             self.scene,
@@ -225,13 +230,13 @@ impl<'frame> SurfacePaintPlan<'frame> {
     pub fn prepare_tab_body_close(
         self,
         item: impl Into<TabKey>,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         let tab = self.tab_record(item.into())?;
         self.tab_is_operable(tab).then_some(())?;
         self.candidate
             .tab_close_is_available(*tab.id())
             .then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::close(
+        Some(crate::runtime::paint::PreparedSurfaceAction::close(
             self.authority_domain,
             self.version,
             self.scene,
@@ -245,7 +250,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
     pub fn prepare_contained_close(
         self,
         floating: FloatingPresentationId,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         let record = self
             .plan
             .contained_records()
@@ -258,7 +263,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
         self.candidate
             .root_close_is_available(record.root())
             .then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::close(
+        Some(crate::runtime::paint::PreparedSurfaceAction::close(
             self.authority_domain,
             self.version,
             self.scene,

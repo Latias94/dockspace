@@ -1,7 +1,9 @@
 //! One output token owns its dispatch budget, affine paint and renderer terminal.
 
 use dockspace::runtime::{
-    DockspaceSession, NativeInputBudget, NativeSurfaceBinding, PaintedSurfaceOutput,
+    DockspaceSession,
+    native::{NativeInputBudget, NativeSurfaceBinding},
+    paint::PaintedSurfaceOutput,
 };
 use eframe::NativeOutputResult;
 use eframe::{NativeOutputToken, egui::ViewportId};
@@ -496,10 +498,13 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        HostInputOutcome, HostWindowToken, NativeCloseState, NativeMonotonicClock,
-        NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
-        NativeWindowPresentationState, NativeWorkAreaRoster, SurfaceUnavailableReason,
-        UniformSurfaceMetrics,
+        HostInputOutcome,
+        native::{
+            HostWindowToken, NativeCloseState, NativeMonotonicClock, NativePointerRoster,
+            NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
     };
 
     use super::*;
@@ -726,13 +731,13 @@ mod tests {
         session
             .report_surface_presentation(
                 outputs.next().unwrap(),
-                dockspace::runtime::SurfacePresentationResult::Presented,
+                dockspace::runtime::paint::SurfacePresentationResult::Presented,
             )
             .unwrap();
         foreign_session
             .report_surface_presentation(
                 outputs.next().unwrap(),
-                dockspace::runtime::SurfacePresentationResult::Presented,
+                dockspace::runtime::paint::SurfacePresentationResult::Presented,
             )
             .unwrap();
     }
@@ -766,7 +771,7 @@ mod tests {
         session
             .report_surface_presentations(
                 outputs,
-                dockspace::runtime::SurfacePresentationResult::Dropped,
+                dockspace::runtime::paint::SurfacePresentationResult::Dropped,
             )
             .unwrap();
     }

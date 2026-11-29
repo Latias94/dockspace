@@ -7,13 +7,21 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, RootId,
 };
 use dockspace::runtime::{
-    DockspaceReceiverRole, DockspaceSession, HostInputOutcome, HostWindowToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton,
-    PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
-    ScrollPhase, SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
-    SurfaceUnavailableReason, TabStripControlKind,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceReceiverRole, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlKind,
+    },
+    pointer::{
+        PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+        ScrollMomentum, ScrollPhase,
+    },
 };
 use egui::{Id, Pos2, RawInput, Rect, Vec2};
 use egui_dockspace::{DockStyle, native_support};

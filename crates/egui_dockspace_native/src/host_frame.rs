@@ -5,7 +5,7 @@ use std::sync::Arc;
 use dockspace::model::SurfaceId;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSubmittedAction, DockspaceUpdate, HostFrameReport,
-    HostInputOutcome, PreparedPaneFocusObservation, SurfaceUnavailableReason,
+    HostInputOutcome, PreparedPaneFocusObservation, paint::SurfaceUnavailableReason,
 };
 use eframe::egui;
 use egui_dockspace::{DockInputConfig, DockStyle, PaneView};
@@ -20,7 +20,7 @@ pub(crate) fn retained_window_binding(
     context: &egui::Context,
     token: eframe::NativeOutputToken,
     bridge: &NativeHostBridge,
-) -> Option<dockspace::runtime::NativeSurfaceBinding> {
+) -> Option<dockspace::runtime::native::NativeSurfaceBinding> {
     let binding = bridge
         .output_reservation(token)
         .and_then(|reservation| reservation.binding())?;
@@ -39,7 +39,7 @@ pub(crate) fn retain_window_input_state(
     session: &dockspace::runtime::DockspaceSession,
     context: &egui::Context,
     instance: egui::Id,
-    binding: dockspace::runtime::NativeSurfaceBinding,
+    binding: dockspace::runtime::native::NativeSurfaceBinding,
     panes: &dyn PaneView,
 ) {
     if !session
@@ -62,7 +62,7 @@ pub(crate) fn retain_window_input_state(
 pub(crate) struct NativeSurfacePaint {
     inner: egui_dockspace::native_support::NativeSurfacePaint,
     scroll_identities: Vec<egui::WidgetHitIdentity>,
-    binding: Option<dockspace::runtime::NativeSurfaceBinding>,
+    binding: Option<dockspace::runtime::native::NativeSurfaceBinding>,
 }
 
 impl std::ops::Deref for NativeSurfacePaint {
@@ -84,7 +84,9 @@ impl NativeSurfacePaint {
         &self.scroll_identities
     }
 
-    pub(crate) fn native_binding(&self) -> Option<dockspace::runtime::NativeSurfaceBinding> {
+    pub(crate) fn native_binding(
+        &self,
+    ) -> Option<dockspace::runtime::native::NativeSurfaceBinding> {
         self.binding
     }
 }

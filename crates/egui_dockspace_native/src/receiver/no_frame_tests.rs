@@ -5,11 +5,15 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, RootId,
 };
 use dockspace::runtime::{
-    DockspaceSession, HostWindowToken, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativePointerEvent, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton, PointerId,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession,
+    native::{
+        HostWindowToken, NativeLocalPointerFact, NativeLocalPointerLocation, NativePointerEvent,
+        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeSurfacePlacement,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
+    pointer::{PointerButton, PointerId},
 };
 use egui_dockspace::{DockStyle, native_support};
 use winit::window::WindowId;

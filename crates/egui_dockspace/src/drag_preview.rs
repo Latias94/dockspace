@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-pub use dockspace::runtime::DockspaceDragSourceKind;
+pub use dockspace::runtime::paint::DockspaceDragSourceKind;
 use egui::{Color32, CornerRadius, Galley, Rect, Stroke, StrokeKind, Ui};
 
 use crate::{ItemId, TabKey};

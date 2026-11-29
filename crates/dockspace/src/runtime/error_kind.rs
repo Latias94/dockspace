@@ -10,9 +10,9 @@ use crate::platform::provider::PlatformObservationAuthorityError;
 use crate::presentation::compiler::{PresentationCompilationError, SceneCompilationError};
 use crate::presentation::layout::LayoutError;
 
-use super::{DockspaceInteractionError, DockspaceRuntimeErrorKind, PresentationObservationError};
+use super::{DockspaceErrorKind, DockspaceInteractionError, PresentationObservationError};
 
-pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> DockspaceRuntimeErrorKind {
+pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> DockspaceErrorKind {
     use CoreHostFrameError as Error;
 
     match error {
@@ -33,9 +33,7 @@ pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> Dockspa
         | Error::DuplicatePresentationOutput { .. }
         | Error::RetainedContributionNotPaintable { .. }
         | Error::RetainedContributionStampMismatch { .. }
-        | Error::RetainedContributionCoordinateMismatch { .. } => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | Error::RetainedContributionCoordinateMismatch { .. } => DockspaceErrorKind::Internal,
         Error::BackendIngressRejected { source } => backend_ingress_error_kind(source),
         Error::InputPrefixReductionFailed { source } => engine_error_kind(source),
         Error::PointerJournalRejected { source } => pointer_journal_error_kind(source),
@@ -75,22 +73,20 @@ pub(super) const fn host_frame_error_kind(error: &CoreHostFrameError) -> Dockspa
         | Error::PointerReceiverReceiptsMissingBeforeInput
         | Error::PointerReceiverReceiptsMissingBeforePresentation
         | Error::DuplicatePointerReceiverReceipts
-        | Error::PointerReceiverReceiptsUnexpected => DockspaceRuntimeErrorKind::HostProtocol,
+        | Error::PointerReceiverReceiptsUnexpected => DockspaceErrorKind::HostProtocol,
     }
 }
 
-const fn backend_ingress_error_kind(error: &BackendIngressError) -> DockspaceRuntimeErrorKind {
+const fn backend_ingress_error_kind(error: &BackendIngressError) -> DockspaceErrorKind {
     match error {
         BackendIngressError::ReplacementIdentityExhausted
         | BackendIngressError::ReplacementTicketGenerationExhausted
         | BackendIngressError::OrdinalExhausted
         | BackendIngressError::RecordIdentityExhausted
-        | BackendIngressError::UnsupportedNativePayloadCapacity => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | BackendIngressError::UnsupportedNativePayloadCapacity => DockspaceErrorKind::Internal,
         BackendIngressError::ProviderUnavailable
         | BackendIngressError::PointerProviderNotNativeJoined { .. } => {
-            DockspaceRuntimeErrorKind::Unsupported
+            DockspaceErrorKind::Unsupported
         }
         BackendIngressError::DrainReceiptConsumed
         | BackendIngressError::PrefixRetirementReceiptConsumed
@@ -103,9 +99,7 @@ const fn backend_ingress_error_kind(error: &BackendIngressError) -> DockspaceRun
         | BackendIngressError::AtomicAppendNotLive { .. }
         | BackendIngressError::RollbackCrossesPublishedRecord { .. }
         | BackendIngressError::NativeTransportCapacityExceeded { .. }
-        | BackendIngressError::CapacityAllocationFailed => {
-            DockspaceRuntimeErrorKind::OperationConflict
-        }
+        | BackendIngressError::CapacityAllocationFailed => DockspaceErrorKind::OperationConflict,
         BackendIngressError::UnknownReplacementTicket
         | BackendIngressError::AtomicGroupIncomplete { .. }
         | BackendIngressError::AtomicGroupExceedsPrefixLimit { .. }
@@ -138,23 +132,19 @@ const fn backend_ingress_error_kind(error: &BackendIngressError) -> DockspaceRun
         | BackendIngressError::BatchPreviousIdentityMismatch { .. }
         | BackendIngressError::RecordLeaseMismatch { .. }
         | BackendIngressError::RecordOrdinalGap { .. }
-        | BackendIngressError::BatchThroughMismatch { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
-        }
+        | BackendIngressError::BatchThroughMismatch { .. } => DockspaceErrorKind::HostProtocol,
     }
 }
 
-const fn pointer_journal_error_kind(
-    error: &PointerJournalLedgerError,
-) -> DockspaceRuntimeErrorKind {
+const fn pointer_journal_error_kind(error: &PointerJournalLedgerError) -> DockspaceErrorKind {
     match error {
         PointerJournalLedgerError::ProviderIncarnationExhausted
         | PointerJournalLedgerError::StreamIncarnationExhausted
-        | PointerJournalLedgerError::LedgerVersionExhausted => DockspaceRuntimeErrorKind::Internal,
+        | PointerJournalLedgerError::LedgerVersionExhausted => DockspaceErrorKind::Internal,
         PointerJournalLedgerError::ProviderAlreadyActive { .. }
         | PointerJournalLedgerError::HostLocalQuiescenceReceiptConsumed { .. }
         | PointerJournalLedgerError::HostLocalProducerNotAbandoned { .. } => {
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         }
         PointerJournalLedgerError::ForeignHostLocalHost { .. }
         | PointerJournalLedgerError::ForeignNativeJoinedHost { .. }
@@ -188,81 +178,75 @@ const fn pointer_journal_error_kind(
         | PointerJournalLedgerError::InvalidJournal(_)
         | PointerJournalLedgerError::ForeignPreparedJournal
         | PointerJournalLedgerError::PreparedJournalStale { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
     }
 }
 
 const fn surface_pointer_provider_error_kind(
     error: HostLocalPointerProviderError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         HostLocalPointerProviderError::FrameAttemptExhausted { .. }
-        | HostLocalPointerProviderError::FrameSubmissionLost { .. } => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | HostLocalPointerProviderError::FrameSubmissionLost { .. } => DockspaceErrorKind::Internal,
         HostLocalPointerProviderError::FrameSubmissionInFlight { .. }
         | HostLocalPointerProviderError::DrainReceiptConsumed { .. } => {
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         }
         HostLocalPointerProviderError::CommittedWatermarkMismatch { .. }
         | HostLocalPointerProviderError::FrameProviderMismatch { .. }
         | HostLocalPointerProviderError::FrameWatermarkMismatch { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
     }
 }
 
 const fn pointer_receiver_attempt_error_kind(
     error: PointerReceiverAttemptError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
-        PointerReceiverAttemptError::ForeignPointerLease { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
-        }
-        PointerReceiverAttemptError::AttemptSpaceExhausted => DockspaceRuntimeErrorKind::Internal,
+        PointerReceiverAttemptError::ForeignPointerLease { .. } => DockspaceErrorKind::HostProtocol,
+        PointerReceiverAttemptError::AttemptSpaceExhausted => DockspaceErrorKind::Internal,
     }
 }
 
 pub(super) const fn surface_contribution_prepare_error_kind(
     error: &SurfaceContributionPrepareError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         SurfaceContributionPrepareError::RetainedCandidateUnavailable { .. }
         | SurfaceContributionPrepareError::NativeProjectionUnavailable { .. } => {
-            DockspaceRuntimeErrorKind::Internal
+            DockspaceErrorKind::Internal
         }
         SurfaceContributionPrepareError::Compilation(error) => {
             presentation_compilation_error_kind(error)
         }
-        SurfaceContributionPrepareError::Validation(_) => DockspaceRuntimeErrorKind::Internal,
+        SurfaceContributionPrepareError::Validation(_) => DockspaceErrorKind::Internal,
         SurfaceContributionPrepareError::SurfaceOutsideRoster { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
         SurfaceContributionPrepareError::StaleBase { .. }
         | SurfaceContributionPrepareError::TicketMismatch { .. }
         | SurfaceContributionPrepareError::PolicyAuthorityChanged { .. }
         | SurfaceContributionPrepareError::CoordinateAuthorityChanged { .. } => {
-            DockspaceRuntimeErrorKind::Internal
+            DockspaceErrorKind::Internal
         }
     }
 }
 
 const fn presentation_compilation_error_kind(
     error: &PresentationCompilationError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         PresentationCompilationError::WorkspaceVersionMismatch { .. }
-        | PresentationCompilationError::Manifest(_) => DockspaceRuntimeErrorKind::Internal,
+        | PresentationCompilationError::Manifest(_) => DockspaceErrorKind::Internal,
         PresentationCompilationError::Authority(_)
-        | PresentationCompilationError::RequirementsVanished { .. } => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | PresentationCompilationError::RequirementsVanished { .. } => DockspaceErrorKind::Internal,
         PresentationCompilationError::Scene(error) => scene_compilation_error_kind(error),
     }
 }
 
-const fn scene_compilation_error_kind(error: &SceneCompilationError) -> DockspaceRuntimeErrorKind {
+const fn scene_compilation_error_kind(error: &SceneCompilationError) -> DockspaceErrorKind {
     match error {
         SceneCompilationError::UnrepresentableGuideGeometry { .. }
         | SceneCompilationError::GeometryCountOverflow
@@ -271,7 +255,7 @@ const fn scene_compilation_error_kind(error: &SceneCompilationError) -> Dockspac
         | SceneCompilationError::InvalidDockFraction
         | SceneCompilationError::PaneSizingOverflow
         | SceneCompilationError::LayoutMetrics(_)
-        | SceneCompilationError::Geometry(_) => DockspaceRuntimeErrorKind::InvalidConfiguration,
+        | SceneCompilationError::Geometry(_) => DockspaceErrorKind::InvalidConfiguration,
         SceneCompilationError::Layout(error) => layout_error_kind(error),
         SceneCompilationError::TicketMismatch { .. }
         | SceneCompilationError::PolicyRevisionMismatch { .. }
@@ -300,11 +284,11 @@ const fn scene_compilation_error_kind(error: &SceneCompilationError) -> Dockspac
         | SceneCompilationError::MissingSplitMaximum { .. }
         | SceneCompilationError::Command(_)
         | SceneCompilationError::Scene(_)
-        | SceneCompilationError::SurfaceProgramInvariant => DockspaceRuntimeErrorKind::Internal,
+        | SceneCompilationError::SurfaceProgramInvariant => DockspaceErrorKind::Internal,
     }
 }
 
-const fn layout_error_kind(error: &LayoutError) -> DockspaceRuntimeErrorKind {
+const fn layout_error_kind(error: &LayoutError) -> DockspaceErrorKind {
     match error {
         LayoutError::NonFiniteExtent { .. }
         | LayoutError::NegativeExtent { .. }
@@ -313,7 +297,7 @@ const fn layout_error_kind(error: &LayoutError) -> DockspaceRuntimeErrorKind {
         | LayoutError::ZeroWeightTotal
         | LayoutError::NonFiniteAggregate { .. }
         | LayoutError::NonFiniteSplitterExtent { .. }
-        | LayoutError::Geometry(_) => DockspaceRuntimeErrorKind::InvalidConfiguration,
+        | LayoutError::Geometry(_) => DockspaceErrorKind::InvalidConfiguration,
         LayoutError::LengthMismatch { .. }
         | LayoutError::UnfinishedRoot { .. }
         | LayoutError::CentralIndexOutOfBounds { .. }
@@ -328,32 +312,28 @@ const fn layout_error_kind(error: &LayoutError) -> DockspaceRuntimeErrorKind {
         | LayoutError::DuplicateTrackWeightOverride { .. }
         | LayoutError::TrackWeightOverrideNodeNotTracks { .. }
         | LayoutError::TrackWeightOverrideLengthMismatch { .. }
-        | LayoutError::TrackWeightOverrideNotNormalized { .. } => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | LayoutError::TrackWeightOverrideNotNormalized { .. } => DockspaceErrorKind::Internal,
     }
 }
 
 pub(super) const fn presentation_observation_error_kind(
     error: PresentationObservationError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         PresentationObservationError::PendingRosterMismatch
         | PresentationObservationError::CaptureGenerationExhausted
-        | PresentationObservationError::BackendReportConflict => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | PresentationObservationError::BackendReportConflict => DockspaceErrorKind::Internal,
     }
 }
 
-pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeErrorKind {
+pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceErrorKind {
     match error {
-        EngineError::InvalidWorkspace(_) => DockspaceRuntimeErrorKind::InvalidConfiguration,
+        EngineError::InvalidWorkspace(_) => DockspaceErrorKind::InvalidConfiguration,
         EngineError::WorkspaceReplacementPolicyDenied { .. }
         | EngineError::HostSurfaceUnavailable { .. }
         | EngineError::NativeWorkspaceChildAlreadyHosted { .. }
         | EngineError::NativeWorkspaceRootUnavailable { .. } => {
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         }
         EngineError::PointerJournal { source } => pointer_journal_error_kind(source),
         EngineError::HostLocalPointerCommit { source } => {
@@ -372,10 +352,10 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
         | EngineError::PresentationHostRetired { .. }
         | EngineError::PresentationHostRetiredCompacted { .. }
         | EngineError::GlobalFocusBindingUnavailable { .. } => {
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         }
         #[cfg(test)]
-        EngineError::HostLocalPointerProducerRequired => DockspaceRuntimeErrorKind::HostProtocol,
+        EngineError::HostLocalPointerProducerRequired => DockspaceErrorKind::HostProtocol,
         EngineError::PointerReceiverReceipt { .. }
         | EngineError::PointerProviderHostOutsideFrameScope { .. }
         | EngineError::HostFramePointerProviderStale { .. }
@@ -399,7 +379,7 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
         | EngineError::HostFrameSupplementaryPresentationScopeStale { .. }
         | EngineError::HostFrameContributionRosterIncomplete { .. }
         | EngineError::HostFramePresentationObligationRosterIncomplete { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
         EngineError::EngineAuthorityDomainExhausted
         | EngineError::InputSequenceExhausted
@@ -441,41 +421,41 @@ pub(super) const fn engine_error_kind(error: &EngineError) -> DockspaceRuntimeEr
         | EngineError::SurfaceRoster { .. }
         | EngineError::SurfaceRecovery { .. }
         | EngineError::MissingSurfaceRoster { .. }
-        | EngineError::ConflictingSurfaceRecovery { .. } => DockspaceRuntimeErrorKind::Internal,
+        | EngineError::ConflictingSurfaceRecovery { .. } => DockspaceErrorKind::Internal,
     }
 }
 
 const fn platform_provider_error_kind(
     error: PlatformObservationAuthorityError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         PlatformObservationAuthorityError::ProviderAlreadyActive { .. }
         | PlatformObservationAuthorityError::ProviderReplacementPending { .. }
         | PlatformObservationAuthorityError::ProviderAuthorityRetired
         | PlatformObservationAuthorityError::SupersededLease { .. }
         | PlatformObservationAuthorityError::RetiredLease { .. } => {
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         }
         PlatformObservationAuthorityError::ForeignLease { .. }
         | PlatformObservationAuthorityError::UnknownLease { .. }
         | PlatformObservationAuthorityError::ForeignReplacementTicket { .. }
         | PlatformObservationAuthorityError::UnknownReplacementTicket => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
         PlatformObservationAuthorityError::ProviderIncarnationExhausted
         | PlatformObservationAuthorityError::ProviderAuthorityFrontierExhausted => {
-            DockspaceRuntimeErrorKind::Internal
+            DockspaceErrorKind::Internal
         }
     }
 }
 
 const fn pointer_receiver_geometry_error_kind(
     error: PointerReceiverGeometryError,
-) -> DockspaceRuntimeErrorKind {
+) -> DockspaceErrorKind {
     match error {
         PointerReceiverGeometryError::InteractionManifestUnavailable { .. }
         | PointerReceiverGeometryError::ReceiverWinnerAmbiguous { .. } => {
-            DockspaceRuntimeErrorKind::Internal
+            DockspaceErrorKind::Internal
         }
         PointerReceiverGeometryError::LogicalPointUnavailable { .. }
         | PointerReceiverGeometryError::AbsenceSurfaceMismatch { .. }
@@ -485,30 +465,22 @@ const fn pointer_receiver_geometry_error_kind(
         | PointerReceiverGeometryError::SurfaceMismatch { .. }
         | PointerReceiverGeometryError::RegionDoesNotCoverPoint { .. }
         | PointerReceiverGeometryError::ReceiverWinnerMismatch { .. } => {
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         }
     }
 }
 
-pub(super) const fn interaction_error_kind(
-    error: DockspaceInteractionError,
-) -> DockspaceRuntimeErrorKind {
+pub(super) const fn interaction_error_kind(error: DockspaceInteractionError) -> DockspaceErrorKind {
     match error {
-        DockspaceInteractionError::PointerProviderUnavailable => {
-            DockspaceRuntimeErrorKind::Unsupported
-        }
+        DockspaceInteractionError::PointerProviderUnavailable => DockspaceErrorKind::Unsupported,
         DockspaceInteractionError::SurfaceNotPaintable { .. }
         | DockspaceInteractionError::EncodingPassUnavailable
         | DockspaceInteractionError::PointerInputAlreadySubmitted
-        | DockspaceInteractionError::PointerFrameInFlight => {
-            DockspaceRuntimeErrorKind::OperationConflict
-        }
+        | DockspaceInteractionError::PointerFrameInFlight => DockspaceErrorKind::OperationConflict,
         DockspaceInteractionError::MeasurementRosterInvariant
         | DockspaceInteractionError::PointerIdentityExhausted
         | DockspaceInteractionError::PointerSequenceExhausted
-        | DockspaceInteractionError::PointerProtocolInvariant => {
-            DockspaceRuntimeErrorKind::Internal
-        }
+        | DockspaceInteractionError::PointerProtocolInvariant => DockspaceErrorKind::Internal,
         DockspaceInteractionError::InvalidMeasurementProfile
         | DockspaceInteractionError::SurfaceOutsideRoster { .. }
         | DockspaceInteractionError::SurfaceAlreadyAnswered { .. }
@@ -516,13 +488,13 @@ pub(super) const fn interaction_error_kind(
         | DockspaceInteractionError::EncodingPassExhausted
         | DockspaceInteractionError::MeasurementAnswerMismatch
         | DockspaceInteractionError::PointerBatchEmpty
-        | DockspaceInteractionError::InvalidScrollSample => DockspaceRuntimeErrorKind::HostProtocol,
+        | DockspaceInteractionError::InvalidScrollSample => DockspaceErrorKind::HostProtocol,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DockspaceRuntimeError, DockspaceRuntimeErrorKind};
+    use super::super::{DockspaceErrorKind, DockspaceRuntimeError};
     use crate::engine::{CoreHostFrameError, SurfaceContributionPrepareError};
     use crate::ids::SurfaceId;
     use crate::input::ingress::BackendIngressError;
@@ -535,13 +507,13 @@ mod tests {
         for (error, expected) in [
             (
                 CoreHostFrameError::CausalOrdinalExhausted,
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 CoreHostFrameError::InputPrefixReductionFailed {
                     source: Box::new(crate::engine::EngineError::InputSequenceExhausted),
                 },
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 CoreHostFrameError::InputPrefixReductionFailed {
@@ -549,27 +521,27 @@ mod tests {
                         source: BackendIngressError::ProviderUnavailable,
                     }),
                 },
-                DockspaceRuntimeErrorKind::Unsupported,
+                DockspaceErrorKind::Unsupported,
             ),
             (
                 CoreHostFrameError::BackendIngressRejected {
                     source: BackendIngressError::ProviderUnavailable,
                 },
-                DockspaceRuntimeErrorKind::Unsupported,
+                DockspaceErrorKind::Unsupported,
             ),
             (
                 CoreHostFrameError::BackendIngressRejected {
                     source: BackendIngressError::ProviderReplacementPending,
                 },
-                DockspaceRuntimeErrorKind::OperationConflict,
+                DockspaceErrorKind::OperationConflict,
             ),
             (
                 CoreHostFrameError::BackendIngressRequired,
-                DockspaceRuntimeErrorKind::HostProtocol,
+                DockspaceErrorKind::HostProtocol,
             ),
             (
                 CoreHostFrameError::PresentationObligationsNotIssued,
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
         ] {
             assert_eq!(DockspaceRuntimeError::from(error).kind(), expected);
@@ -585,19 +557,19 @@ mod tests {
                     expected: vec![surface],
                     submitted: Vec::new(),
                 },
-                DockspaceRuntimeErrorKind::HostProtocol,
+                DockspaceErrorKind::HostProtocol,
             ),
             (
                 crate::engine::EngineError::HostFramePoisoned {
                     source: CoreHostFrameError::PresentationObligationsNotIssued,
                 },
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 crate::engine::EngineError::BackendIngress {
                     source: BackendIngressError::ProviderReplacementPending,
                 },
-                DockspaceRuntimeErrorKind::OperationConflict,
+                DockspaceErrorKind::OperationConflict,
             ),
         ] {
             assert_eq!(DockspaceRuntimeError::from(error).kind(), expected);
@@ -610,33 +582,33 @@ mod tests {
         for (error, expected) in [
             (
                 SurfaceContributionPrepareError::SurfaceOutsideRoster { surface },
-                DockspaceRuntimeErrorKind::HostProtocol,
+                DockspaceErrorKind::HostProtocol,
             ),
             (
                 SurfaceContributionPrepareError::Compilation(
                     PresentationCompilationError::RequirementsVanished { surface },
                 ),
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 SurfaceContributionPrepareError::Compilation(PresentationCompilationError::Scene(
                     SceneCompilationError::InvalidDockFraction,
                 )),
-                DockspaceRuntimeErrorKind::InvalidConfiguration,
+                DockspaceErrorKind::InvalidConfiguration,
             ),
             (
                 SurfaceContributionPrepareError::Validation(
                     SceneBuildError::SurfaceSceneRevisionExhausted { surface },
                 ),
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 SurfaceContributionPrepareError::RetainedCandidateUnavailable { surface },
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
             (
                 SurfaceContributionPrepareError::CoordinateAuthorityChanged { surface },
-                DockspaceRuntimeErrorKind::Internal,
+                DockspaceErrorKind::Internal,
             ),
         ] {
             assert_eq!(DockspaceRuntimeError::from(error).kind(), expected);
@@ -652,7 +624,7 @@ mod tests {
         ] {
             assert_eq!(
                 DockspaceRuntimeError::from(error).kind(),
-                DockspaceRuntimeErrorKind::Internal
+                DockspaceErrorKind::Internal
             );
         }
     }

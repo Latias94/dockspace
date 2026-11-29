@@ -38,24 +38,21 @@ and presentation rules. The independent consumer in
 public `dockspace` APIs; it does not depend on egui or an OS window.
 
 ```rust
-use dockspace::model::{
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
-    RootId, SurfaceId,
-};
+use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::DockspaceSession;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let item = ItemId::new(1);
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        SurfaceId::new(1),
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::central_tabs([item])),
-    )])?;
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([item]))?;
     let session = DockspaceSession::from_layout(layout, DockPolicy::default())?;
     assert!(session.view().item(item).is_some());
     Ok(())
 }
 ```
+
+`DockspaceLayout::single` uses `SurfaceId::new(1)` and `RootId::new(1)`.
+Use `DockspaceLayout::single_surface(surface, root, node)` to supply both IDs.
 
 ## Composable layouts
 
@@ -262,12 +259,15 @@ actions, pending close decisions, pure rendering and unpublished frames do not
 dirty the layout. Hosts own notification delivery and storage; core retains no
 notification history.
 
-Use `session.prepare_move(source, target)` for menu and application moves.
+Use `frame.move_current(source, target)` to stage a move against the current
+frame, or `session.prepare_move(source, target)` to prepare one for later
+submission against the published revision. Captured tabs and tabs groups keep
+their original session and revision through both paths.
 `DockMoveSource` selects an Item, captured Tab, captured Tabs group, or complete
 Root. `DockMoveTarget` selects docking, contained floating, or a new native window.
 A native target may request explicit physical bounds or derive placement from
 current platform facts; source ownership still waits for exact first-live admission.
-The source never widens to a representative pane or refreshes its captured revision.
+A root move carries its complete layout.
 
 For a fixed host, call `session.retain_host_surface(host_surface)` once before
 starting frames. Pointer previews, releases, menus and application actions then
@@ -817,14 +817,14 @@ qualification work.
 ## Native Window Resources
 
 Hosts with their own platform backend can use
-`runtime::NativeWindows<K, T>` directly, without winit or another crate. `K` is
+`runtime::native::NativeWindows<K, T>` directly, without winit or another crate. `K` is
 the framework's window ID (`Copy + Eq + Hash + Debug`); `T` holds the host's
 window and renderer resources without `Clone`, `Send` or `Debug` requirements.
 The optional `native-windows` feature on `dockspace_winit` specializes this
 registry for winit's `WindowId`.
 
 ```rust,no_run
-use dockspace::runtime::{NativeWindowBinding, NativeWindowInsertError, NativeWindows};
+use dockspace::runtime::native::{NativeWindowBinding, NativeWindowInsertError, NativeWindows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AppWindowId(u64);
@@ -865,7 +865,7 @@ container does not replace an adapter's prepaid callback storage guarantees.
 
 ## Budgeted Native Input
 
-Declare backend support through `runtime::NativeHostCapabilities` and supply
+Declare backend support through `runtime::native::NativeHostCapabilities` and supply
 independent event-time facts. Core derives a source mode from exact ownership
 and complete payload: Preserve content drags do not require whole-window
 `PointerHitTestControl`; PassThrough drags do. Inventory, hover, desktop pointer,
@@ -1237,9 +1237,9 @@ create and first-live handoff. Keep the existing and successor window visuals
 exclusive during that handoff.
 
 For a provisional native window, retain the preview's `key` and pass
-`Some(key)` with the edge. Only a committed
-`CreateWindow` request whose `drag_tear_off()` returns the same key may adopt
-that window. Move the same host-owned `(window_id, resources)` into
+`Some(key)` with the edge. A committed `NativeEffectOperation::CreateWindow`
+can adopt that window when its `drag_tear_off` field matches the retained key.
+Move the same host-owned `(window_id, resources)` into
 `NativeWindows::insert` under the requested binding, then dispatch and report
 preparation normally. Core does not receive raw OS handles or allocate another
 provisional resource registry. If there is no provisional window, pass `None`;
@@ -1555,7 +1555,7 @@ does not require serde, JSON, document lineage or a second docking session:
 
 ```rust
 use dockspace::model::DockspaceLayout;
-use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
 
 fn apply_default(
     session: &mut DockspaceSession,

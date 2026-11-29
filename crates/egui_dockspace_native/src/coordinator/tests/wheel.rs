@@ -1,9 +1,15 @@
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativeReceiverAnswer, NativeSurfaceBinding,
-    PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
-    ScrollMomentum, ScrollPhase, ScrollSequenceId, SurfaceUnavailableReason,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativeReceiverAnswer,
+        NativeSurfaceBinding,
+    },
+    paint::SurfaceUnavailableReason,
+    pointer::{
+        PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+        ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    },
 };
 use eframe::egui::{self, ViewportId};
 use winit::dpi::PhysicalPosition;
@@ -703,7 +709,7 @@ fn cross_window_started_cancels_orphaned_scroll_and_begins_on_target_window() {
                 Some(second),
                 ScrollPhase::Cancel {
                     sequence: ScrollSequenceId::new(1),
-                    reason: dockspace::runtime::ScrollCancelReason::PlatformCancelled,
+                    reason: dockspace::runtime::pointer::ScrollCancelReason::PlatformCancelled,
                 },
             ),
             pressed: phaseful_scroll_input(

@@ -1,7 +1,7 @@
 //! Contained-floating chrome and semantic keyboard/accessibility actions.
 
 use dockspace::model::TabLabel;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     ContainedPaintRecord, ContainedResizeDirection, PreparedSurfaceAction,
     SurfaceContainedResizeAdjustment, SurfacePaintDisposition, SurfacePaintProgramRoot,
 };

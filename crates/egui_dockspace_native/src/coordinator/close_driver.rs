@@ -2,7 +2,9 @@
 
 use dockspace::close::CloseDecision;
 use dockspace::runtime::{
-    HostFrameReport, NativeInputBudget, NativeReceiverAnswer, SurfaceUnavailableReason,
+    HostFrameReport,
+    native::{NativeInputBudget, NativeReceiverAnswer},
+    paint::SurfaceUnavailableReason,
 };
 
 use super::*;

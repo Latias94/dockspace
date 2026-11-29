@@ -9,11 +9,14 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceErrorKind,
-    DockspaceRuntimeErrorKind, DockspaceSession, HostInputOutcome, HostPointerCapture,
-    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    HostWindowToken, NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer, PointerId,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceSession, HostInputOutcome,
+    native::{HostWindowToken, NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer},
+    paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceErrorKind},
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerId,
+    },
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x73; 16]);
@@ -286,7 +289,7 @@ fn live_restore_atomically_publishes_document_state_and_stales_prior_actions() {
     let error = restore
         .select_item_current(first)
         .expect_err("document replacement must remain the final semantic mutation");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     restore
         .measure_surface(SURFACE, metrics())
         .expect("the restored surface measures");
@@ -369,7 +372,7 @@ fn prepared_restore_stales_when_document_sidecars_change() {
         Ok(_) => panic!("a prepared restore must not overwrite newer key history"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
 }
 
 #[test]
@@ -399,7 +402,7 @@ fn live_restore_rejects_non_empty_host_pointer_input_before_advancing_it() {
             HostPointerReceiverFacts::unknown(),
         ))
         .expect_err("document replacement must reject later physical input");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     restore
         .measure_surface(SURFACE, metrics())
         .expect("the restore remains committable after the rejected edge");
@@ -459,7 +462,7 @@ fn standalone_restore_rejects_a_prepared_candidate_when_managed_native_is_active
         Err(error) => error,
     };
 
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(
         error.native_kind(),
         Some(NativeHostErrorKind::OperationConflict)
@@ -570,9 +573,12 @@ fn managed_native_restore_joins_the_native_host_frame_atomically() {
 #[test]
 fn managed_restore_resumes_a_budget_paused_candidate_before_admitting_new_document_items() {
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
-        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
-        NativePointerOwner, PointerId,
+        native::{
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+            NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+            NativePointerOwner,
+        },
+        pointer::PointerId,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};

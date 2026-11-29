@@ -8,13 +8,19 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockItemRule, DockPolicy};
 use dockspace::runtime::{
-    DockspaceCloseInertReason, DockspaceClosePhase, DockspaceClosePlan, DockspaceCloseResolution,
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken,
-    NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeSurfaceCloseAction, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{
+        DockspaceCloseInertReason, DockspaceClosePhase, DockspaceClosePlan,
+        DockspaceCloseResolution,
+    },
+    native::{
+        HostWindowToken, NativeCloseDisposition, NativeCloseEffectAcknowledgement,
+        NativeCloseState, NativeEffectAcknowledgement, NativeEffectOperation,
+        NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeSurfaceCloseAction, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

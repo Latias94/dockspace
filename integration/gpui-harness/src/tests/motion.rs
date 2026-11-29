@@ -3,7 +3,7 @@
 use dockspace::{
     model::DockPlacement,
     motion::{MotionMode, MotionPreference, MotionSettings},
-    runtime::SurfaceUnavailableReason,
+    runtime::paint::SurfaceUnavailableReason,
 };
 
 use super::*;

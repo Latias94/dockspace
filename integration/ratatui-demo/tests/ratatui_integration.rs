@@ -9,7 +9,9 @@ use dockspace::model::{
     DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId,
 };
-use dockspace::runtime::{DockspaceDropDirection, SurfacePresentationResult, TabStripControlKind};
+use dockspace::runtime::paint::{
+    DockspaceDropDirection, SurfacePresentationResult, TabStripControlKind,
+};
 use dockspace_ratatui_demo::{
     DemoPane, MAIN_SURFACE, RatatuiDockApp, logical_point_to_cell, split_status_bar,
 };

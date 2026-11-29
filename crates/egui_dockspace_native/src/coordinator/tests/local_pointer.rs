@@ -1,16 +1,25 @@
-use dockspace::runtime::{NativeWindowBinding, NativeWindowHit, SurfacePresentationArtifact};
+use dockspace::runtime::{
+    native::{NativeWindowBinding, NativeWindowHit},
+    paint::SurfacePresentationArtifact,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dockspace::geometry::{LogicalPoint, PhysicalPoint, PhysicalSize};
 use dockspace::runtime::{
-    DockspaceManipulationCancelReason as CancelReason, DockspaceManipulationDelivery as Delivery,
-    DockspaceManipulationFeedback, DockspaceManipulationStatus as Status, DockspacePreviewVisual,
-    DockspaceReceiverDescriptor, DockspaceSemanticOutput, NativeHostCapability,
-    NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation, NativeMonotonicClock,
-    NativePointerEvent, NativePointerOwner, NativeReceiverPurpose, PointerButton,
-    PointerDeviceKind, PointerEventMetadata, PointerId,
+    native::{
+        NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact,
+        NativeLocalPointerLocation, NativeMonotonicClock, NativePointerEvent, NativePointerOwner,
+        NativeReceiverPurpose,
+    },
+    paint::{DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceSemanticOutput},
+    pointer::{
+        DockspaceManipulationCancelReason as CancelReason,
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
+        DockspaceManipulationStatus as Status, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize as WinitPhysicalSize};
 use winit::event::{

@@ -11,7 +11,7 @@ impl NativeCoordinator {
     fn resolve_exact_close(
         &self,
         context: &eframe::egui::Context,
-        close: dockspace::runtime::NativeSurfaceCloseRequest,
+        close: dockspace::runtime::native::NativeSurfaceCloseRequest,
         decision: eframe::NativeViewportCloseDecision,
     ) -> Option<ViewportId> {
         let request = self
@@ -40,7 +40,7 @@ impl NativeCoordinator {
         &mut self,
         context: &eframe::egui::Context,
         request: NativeEffectRequest,
-        close: dockspace::runtime::NativeSurfaceCloseRequest,
+        close: dockspace::runtime::native::NativeSurfaceCloseRequest,
     ) -> Result<(), NativeRuntimeError> {
         let dispatch = request.begin_dispatch();
         let Some(viewport) =
@@ -209,6 +209,7 @@ impl NativeCoordinator {
                     binding,
                     placement,
                     role,
+                    ..
                 }
                 | NativeEffectOperation::RequestReplacement {
                     binding,
@@ -552,8 +553,8 @@ impl NativeCoordinator {
     pub(crate) fn retain_viewport_effect(
         &mut self,
         viewport: ViewportId,
-        request: dockspace::runtime::NativeEffectRequest,
-    ) -> Result<NativeViewportEffectPlan, dockspace::runtime::NativeEffectRequest> {
+        request: dockspace::runtime::native::NativeEffectRequest,
+    ) -> Result<NativeViewportEffectPlan, dockspace::runtime::native::NativeEffectRequest> {
         let Some(plan) = self.effects.plan(viewport, &request) else {
             return Err(request);
         };
@@ -617,7 +618,7 @@ impl NativeCoordinator {
 
     pub(super) fn native_close_retirement_binding(
         &self,
-        close: dockspace::runtime::NativeSurfaceCloseRequest,
+        close: dockspace::runtime::native::NativeSurfaceCloseRequest,
     ) -> Option<NativeSurfaceBinding> {
         let viewport = self.exact_viewport_for_binding(close.binding())?;
         let binding = self

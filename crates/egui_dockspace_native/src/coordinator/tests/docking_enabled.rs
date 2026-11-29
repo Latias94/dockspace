@@ -3,9 +3,9 @@ use std::time::Duration;
 use dockspace::geometry::LogicalPoint;
 use dockspace::model::TabGroupDockMode;
 use dockspace::runtime::{
-    DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
-    DockspacePreviewVisual, DockspaceReceiverDescriptor, NativeInputStorageLimit,
-    NativeReceiverPurpose,
+    native::{NativeInputStorageLimit, NativeReceiverPurpose},
+    paint::{DockspacePreviewVisual, DockspaceReceiverDescriptor},
+    pointer::{DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status},
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton, PointerEventFacts, PointerWindowRoute};
@@ -492,9 +492,9 @@ fn presented_routes() -> (
     NativeSurfaceBinding,
 ) {
     // Direct input helpers and raw callback admission share one monotonic clock.
-    let mut native = coordinator_with_clock(dockspace::runtime::NativeMonotonicClock::new(|| {
-        Duration::from_millis(40)
-    }));
+    let mut native = coordinator_with_clock(dockspace::runtime::native::NativeMonotonicClock::new(
+        || Duration::from_millis(40),
+    ));
     let (first, second) = register_roots(&mut native);
     for (viewport, window, binding) in [
         (ViewportId::ROOT, WindowId::from(11), first),
@@ -559,7 +559,7 @@ fn shared_routes_with_coordinator(
             original.window(),
             &[FIRST_SURFACE, SECOND_SURFACE].map(|surface| {
                 let x = if surface == FIRST_SURFACE { 0.0 } else { 720.0 };
-                dockspace::runtime::NativeSurfacePlacement::new(
+                dockspace::runtime::native::NativeSurfacePlacement::new(
                     surface,
                     LogicalSize::new(640.0, 480.0).unwrap(),
                     dockspace::geometry::PhysicalPoint::new(x, 0.0).unwrap(),
@@ -584,9 +584,9 @@ fn shared_routes_with_coordinator(
 struct RecordedSource {
     descriptor: DockspaceReceiverDescriptor,
     artifacts: Vec<(
-        dockspace::runtime::NativeWindowBinding,
-        dockspace::runtime::NativeSurfacePlacement,
-        dockspace::runtime::SurfacePresentationArtifact,
+        dockspace::runtime::native::NativeWindowBinding,
+        dockspace::runtime::native::NativeSurfacePlacement,
+        dockspace::runtime::paint::SurfacePresentationArtifact,
     )>,
 }
 
@@ -700,8 +700,10 @@ fn resolve(query: NativeReceiverQuery, source: &RecordedSource) -> NativeReceive
                         *window == query.window() && placement.clip().contains(query.point())
                     })
                     .map_or(
-                        dockspace::runtime::NativeWindowHit::Unknown,
-                        |(_, _, artifact)| dockspace::runtime::NativeWindowHit::Surface(*artifact),
+                        dockspace::runtime::native::NativeWindowHit::Unknown,
+                        |(_, _, artifact)| {
+                            dockspace::runtime::native::NativeWindowHit::Surface(*artifact)
+                        },
                     ),
             );
         }
@@ -1411,7 +1413,7 @@ fn shift_disables_direct_guide_targeting() {
         .visit_surface_program(|step| {
             if let SurfacePaintProgramStep::DropGuide { structural, .. } = step
                 && let Some(center) = structural.targets().find(|target| {
-                    target.direction() == dockspace::runtime::DockspaceDropDirection::Center
+                    target.direction() == dockspace::runtime::paint::DockspaceDropDirection::Center
                 })
             {
                 let bounds = center.hit_bounds();

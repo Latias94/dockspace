@@ -7,8 +7,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, PaintedSurfaceOutput,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -358,7 +361,7 @@ fn configuration_replacement_retains_the_encoded_scene_without_reviving_its_inpu
         let old_artifact = old_output.presentation_artifact();
         let mut frame = session.begin_host_frame().unwrap();
         if replace_geometry {
-            let config = dockspace::runtime::DockPresentationConfig::builder()
+            let config = dockspace::runtime::paint::DockPresentationConfig::builder()
                 .tab_bar_height(36.0)
                 .build()
                 .unwrap();

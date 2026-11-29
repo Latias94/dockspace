@@ -328,7 +328,7 @@ mod tests {
             DockPlacement, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
             DockspaceSurfaceLayout, RootId,
         };
-        use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+        use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
 
         let original = [SurfaceId::new(2), SurfaceId::new(3), SurfaceId::new(4)];
         let layout = DockspaceLayout::new(

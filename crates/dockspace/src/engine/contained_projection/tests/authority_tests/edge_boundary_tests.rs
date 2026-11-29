@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::runtime::{SurfaceWork, SurfaceWorkDeferred, TabGroupDragRegionKind};
+use crate::runtime::paint::{SurfaceWork, SurfaceWorkDeferred, TabGroupDragRegionKind};
 
 struct BoundaryPaint {
     outer: LogicalRect,

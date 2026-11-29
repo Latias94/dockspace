@@ -19,7 +19,7 @@ struct EditorScene {
     panes: Vec<(ItemId, LogicalRect)>,
     splitters: Vec<(
         DockspaceAxis,
-        dockspace::runtime::DockspaceVisualId,
+        dockspace::runtime::paint::DockspaceVisualId,
         DockspaceReceiverDescriptor,
     )>,
     junctions: Vec<LogicalRect>,

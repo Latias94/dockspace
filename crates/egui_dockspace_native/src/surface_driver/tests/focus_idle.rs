@@ -10,7 +10,7 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{DockspaceSession, SurfacePresentationResult};
+use dockspace::runtime::{DockspaceSession, paint::SurfacePresentationResult};
 use eframe::{NativeOutputToken, egui};
 use egui_dockspace::native_support;
 use egui_dockspace::{DockInputConfig, DockStyle, PaneResponse, PaneView};

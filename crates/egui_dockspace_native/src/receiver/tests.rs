@@ -7,13 +7,21 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverRole, DockspaceSession, HostInputOutcome, HostWindowToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton,
-    PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
-    ScrollPhase, SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceReceiverRole, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+        ScrollMomentum, ScrollPhase,
+    },
 };
 use egui::{Id, RawInput, Rect, Sense, Ui, Vec2};
 use egui_dockspace::{DockStyle, PaneView, native_support};
@@ -910,7 +918,7 @@ fn front_contained_chrome_blocks_a_background_tab_strip_control() {
 
 #[test]
 fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_tabs() {
-    use dockspace::runtime::TabStripControlKind;
+    use dockspace::runtime::paint::TabStripControlKind;
 
     let first = ItemId::new(1);
     let second = ItemId::new(2);
@@ -2435,7 +2443,8 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
         .iter()
         .copied()
         .find(|candidate| {
-            candidate.receiver.role() == dockspace::runtime::DockspaceReceiverRole::TabStripScroll
+            candidate.receiver.role()
+                == dockspace::runtime::paint::DockspaceReceiverRole::TabStripScroll
         })
         .expect("the overflowing tab strip paints one scroll receiver");
     let hit_authority = context

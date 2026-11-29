@@ -6,17 +6,22 @@ use dockspace::model::{
 };
 use dockspace::policy::{DockPolicy, DockTargetRule, DockTargetRuleKey};
 use dockspace::runtime::{
-    ContainedResizeDirection as Direction, DockspaceDragSourceKind as DragSourceKind,
-    DockspaceDropDirection as DropDirection, DockspaceDropEligibility as Eligibility,
-    DockspaceGuideScope as GuideScope, DockspaceManipulationDelivery as Delivery,
-    DockspaceManipulationStatus as Status, DockspacePreviewVisual, DockspaceReceiverDescriptor,
-    DockspaceReceiverRole as Role, DockspaceRuntimeError, DockspaceRuntimeErrorKind,
-    DockspaceSession, DockspaceVisualId, DockspaceVisualKind as Kind, HostFrameReport,
-    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button, PointerEventMetadata,
-    PointerId, SurfacePaintDisposition as Paint, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, TabGroupDragRegionKind, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
+    paint::{
+        ContainedResizeDirection as Direction, DockspaceDragSourceKind as DragSourceKind,
+        DockspaceDropDirection as DropDirection, DockspaceDropEligibility as Eligibility,
+        DockspaceGuideScope as GuideScope, DockspacePreviewVisual, DockspaceReceiverDescriptor,
+        DockspaceReceiverRole as Role, DockspaceVisualId, DockspaceVisualKind as Kind,
+        PaintedSurfaceOutput, SurfacePaintDisposition as Paint,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult as Disposition, SurfaceUnavailableReason, TabGroupDragRegionKind,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -1019,7 +1024,7 @@ fn release_before_paint_commits_once_and_presented_or_dropped_outputs_preserve_i
                     assert!(!duplicate.workspace_changed());
                     assert!(duplicate.manipulation_feedback().is_empty());
                 }
-                Err(error) => assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol),
+                Err(error) => assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol),
             }
             assert!(!settle(&mut session).workspace_changed());
             assert_eq!(session.version(), terminal_version);

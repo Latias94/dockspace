@@ -7,8 +7,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster, NativePointerState,
-    NativeSurfaceBinding, SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster, NativePointerState, NativeSurfaceBinding},
+    paint::SurfaceUnavailableReason,
 };
 use winit::event::{PointerEventFacts, PointerWindowRoute};
 use winit::window::WindowId;

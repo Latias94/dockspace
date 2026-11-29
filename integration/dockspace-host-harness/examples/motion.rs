@@ -14,8 +14,8 @@ use dockspace::{
     motion::{Curve, MotionFrame, MotionMode, MotionPreference, MotionSettings, Transition},
     policy::DockPolicy,
     runtime::{
-        DockspaceSession, SurfacePresentationResult, SurfaceUnavailableReason,
-        UniformSurfaceMetrics,
+        DockspaceSession,
+        paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
     },
 };
 

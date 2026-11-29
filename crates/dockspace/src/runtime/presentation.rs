@@ -1159,8 +1159,9 @@ mod tests {
     use crate::model::{DockAnchor, DockPlacement};
     use crate::policy::DockPolicy;
     use crate::runtime::{
-        DockspaceSession, NativePointerRoster, NativeReceiverAnswer, SurfaceUnavailableReason,
-        UniformSurfaceMetrics,
+        DockspaceSession,
+        native::{NativePointerRoster, NativeReceiverAnswer},
+        paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
     };
 
     fn single_surface_session() -> DockspaceSession {

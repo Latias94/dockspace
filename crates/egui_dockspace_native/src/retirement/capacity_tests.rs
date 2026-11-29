@@ -9,10 +9,13 @@ use dockspace::model::{
     DockspaceSurfaceLayout, ItemId, RootId, SurfaceId,
 };
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken,
-    NativeCloseState, NativeEffectAcknowledgement, NativePointerRoster, NativeSurfaceCloseAction,
-    NativeSurfacePlacement, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativeEffectAcknowledgement, NativePointerRoster,
+        NativeSurfaceCloseAction, NativeSurfacePlacement, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 use eframe::NativeViewportCreateFailureKind;
 
@@ -79,7 +82,8 @@ fn failed_create(
     viewport: ViewportId,
     binding: NativeSurfaceBinding,
 ) -> (NativeCreateReceipt, u64) {
-    let mut journal = HostIngressJournal::new(dockspace::runtime::NativeMonotonicClock::system());
+    let mut journal =
+        HostIngressJournal::new(dockspace::runtime::native::NativeMonotonicClock::system());
     failed_create_in(&mut journal, viewport, binding)
 }
 
@@ -990,7 +994,8 @@ fn quiescence_cursor_orders_mixed_owners_and_keeps_a_blocked_candidate() {
     let mut state = NativeRetirementState::with_capacity_limit(3).unwrap();
     let baseline = state.owned_data_capacity_bytes();
     let backing = state.entries.as_ptr();
-    let mut journal = HostIngressJournal::new(dockspace::runtime::NativeMonotonicClock::system());
+    let mut journal =
+        HostIngressJournal::new(dockspace::runtime::native::NativeMonotonicClock::system());
     let (last, last_ordinal) = failed_create_in(&mut journal, viewport, bindings[2]);
     state
         .begin_unmaterialized_quiescence(viewport, bindings[2], last)

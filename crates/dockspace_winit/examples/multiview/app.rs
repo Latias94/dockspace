@@ -8,8 +8,9 @@ use std::{
 use dockspace::{
     geometry::LogicalRect,
     runtime::{
-        DockspaceSession, HostWindowToken, NativeCloseState, NativeReceiverAnswer,
-        NativeWindowBinding, SurfacePresentationResult,
+        DockspaceSession,
+        native::{HostWindowToken, NativeCloseState, NativeReceiverAnswer, NativeWindowBinding},
+        paint::SurfacePresentationResult,
     },
 };
 use dockspace_winit::backend::{

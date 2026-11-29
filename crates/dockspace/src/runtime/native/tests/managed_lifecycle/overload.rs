@@ -4,8 +4,10 @@ use crate::geometry::LogicalPoint;
 use crate::graph::Axis;
 use crate::input::journal::AnyButtonDownAuthority;
 use crate::runtime::{
-    ContainedResizeDirection, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    HostInputOutcome, NativeHostErrorKind, NativeInputBudget, NativeMonotonicClock,
+    HostInputOutcome,
+    native::{NativeHostErrorKind, NativeInputBudget, NativeMonotonicClock},
+    paint::ContainedResizeDirection,
+    pointer::{DockspaceManipulationDelivery, DockspaceManipulationStatus},
 };
 use std::time::Duration;
 
@@ -1051,7 +1053,7 @@ fn overload_cancel_preserves_an_accepted_native_create_lifecycle() {
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Hidden)
                         .with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Created,
+                            crate::runtime::native::NativeCreateReadiness::Created,
                             Some(created),
                         ),
                 ),

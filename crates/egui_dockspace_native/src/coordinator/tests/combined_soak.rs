@@ -134,7 +134,7 @@ fn combined_model_reuses_one_coordinator_for_ten_thousand_quiescent_lifetimes() 
         DockspaceSession::from_layout(layout(), DockPolicy::default()).unwrap(),
         NativePointerRoster::Exact(Vec::new()),
         profile,
-        dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
+        dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
     )
     .expect("the complete combined profile enrolls once");
     let context = egui::Context::default();
@@ -395,7 +395,7 @@ fn configured_maximum_roster_and_terminal_fanout_survive_ordinary_freeze_and_ret
         DockspaceSession::from_layout(layout, DockPolicy::default()).unwrap(),
         NativePointerRoster::Exact(Vec::new()),
         profile,
-        dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
+        dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
     )
     .unwrap();
     let context = egui::Context::default();
@@ -959,8 +959,8 @@ fn assert_close_create_and_output_pressure(
         NativeWindowPlacement,
     };
     use dockspace::runtime::{
-        DockspaceManipulationDelivery, DockspaceManipulationStatus, NativeProducerStorageLimit,
-        NativeReceiverPurpose, NativeReportStorageLimit,
+        native::{NativeProducerStorageLimit, NativeReceiverPurpose, NativeReportStorageLimit},
+        pointer::{DockspaceManipulationDelivery, DockspaceManipulationStatus},
     };
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::event::{
@@ -1035,7 +1035,7 @@ fn assert_close_create_and_output_pressure(
         DockspaceSession::from_layout(layout, policy).unwrap(),
         NativePointerRoster::Exact(Vec::new()),
         profile,
-        dockspace::runtime::NativeMonotonicClock::new(move || {
+        dockspace::runtime::native::NativeMonotonicClock::new(move || {
             Duration::from_millis(clock.load(Ordering::Relaxed))
         }),
     )
@@ -1347,11 +1347,11 @@ fn assert_close_create_and_output_pressure(
                 return NativeReceiverAnswer::WindowHit(
                     if query.window() == input_binding.window() {
                         input_artifact.map_or(
-                            dockspace::runtime::NativeWindowHit::Unknown,
-                            dockspace::runtime::NativeWindowHit::Surface,
+                            dockspace::runtime::native::NativeWindowHit::Unknown,
+                            dockspace::runtime::native::NativeWindowHit::Surface,
                         )
                     } else {
-                        dockspace::runtime::NativeWindowHit::Unknown
+                        dockspace::runtime::native::NativeWindowHit::Unknown
                     },
                 );
             }

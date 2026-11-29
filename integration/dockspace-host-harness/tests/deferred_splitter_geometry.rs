@@ -7,9 +7,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DeferredSurfaceAction, DockspaceSession, HostInputOutcome, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfaceSplitterAdjustment, UniformSurfaceMetrics,
+    DockspaceSession, HostInputOutcome,
+    paint::{
+        DeferredSurfaceAction, SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfaceSplitterAdjustment, UniformSurfaceMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

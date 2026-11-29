@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use dockspace::runtime::{NativePointerEvent, NativeWindowBinding, PointerButton};
+use dockspace::runtime::{
+    native::{NativePointerEvent, NativeWindowBinding},
+    pointer::PointerButton,
+};
 use winit::event::PointerPressToken;
 
 use crate::event::{NativePointerRouteSnapshot, NativePointerRoutes};

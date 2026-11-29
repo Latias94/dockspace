@@ -12,22 +12,29 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspacePresentationCommand, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeCreateReadiness,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
-    NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose,
-    NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceReceiverQuery,
-    NativeWindowBinding, NativeWindowFacts, NativeWindowHit, NativeWindowHitQuery,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
-    ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    ScrollSequenceId, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-    SurfacePresentationArtifact, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateReadiness, NativeDesktopPointerLocation,
+        NativeDesktopPosition, NativeDragSourceInput, NativeEffectAcknowledgement,
+        NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativeLocalGeometry,
+        NativeLocalPointerFact, NativeLocalPointerLocation, NativeLocalToDesktopHandoff,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+        NativeSurfaceBinding, NativeSurfacePlacement, NativeSurfaceReceiverQuery,
+        NativeWindowBinding, NativeWindowFacts, NativeWindowHit, NativeWindowHitQuery,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
+        NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePresentationCommand, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationArtifact,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, PointerButton,
+        PointerDeviceKind, PointerEventMetadata, PointerId, ScrollDelta, ScrollDeviceId,
+        ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

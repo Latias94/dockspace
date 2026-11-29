@@ -1,6 +1,6 @@
 //! Exact native-focus command and callback correlation.
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeEffectRequest, NativeGlobalFocus, NativeSurfaceBinding, NativeWindowBinding,
 };
 use eframe::{
@@ -344,7 +344,7 @@ impl<Request> NativeFocusControl<Request> {
 
     pub(crate) fn take_terminal_window(
         &mut self,
-        window: dockspace::runtime::NativeWindowBinding,
+        window: dockspace::runtime::native::NativeWindowBinding,
     ) -> Option<NativeFocusTermination<Request>> {
         if self
             .pending

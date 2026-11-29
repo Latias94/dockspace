@@ -1,7 +1,7 @@
 //! Fatal cleanup must make progress after rendering has stopped.
 
 use super::*;
-use dockspace::runtime::NativeMonotonicClock;
+use dockspace::runtime::native::NativeMonotonicClock;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ fn standalone_service_drains_fatal_native_work_without_an_output_scope() {
     let context = egui::Context::default();
     let mut frame = state
         .coordinator
-        .begin_host_frame(|_| dockspace::runtime::NativeReceiverAnswer::Unknown)
+        .begin_host_frame(|_| dockspace::runtime::native::NativeReceiverAnswer::Unknown)
         .unwrap();
     frame
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
@@ -146,14 +146,14 @@ fn standalone_service_drains_fatal_native_work_without_an_output_scope() {
 #[test]
 fn fatal_service_commits_the_first_queued_backend_roster_before_terminal_inventory() {
     use dockspace::geometry::{PhysicalRect, ScaleFactor};
-    use dockspace::runtime::{NativeWindowFacts, NativeWindowPresentationState};
+    use dockspace::runtime::native::{NativeWindowFacts, NativeWindowPresentationState};
 
     for valid_geometry in [false, true] {
         let mut state = shutdown_state(NativeMonotonicClock::new(|| Duration::ZERO));
         let context = egui::Context::default();
         let mut frame = state
             .coordinator
-            .begin_host_frame(|_| dockspace::runtime::NativeReceiverAnswer::Unknown)
+            .begin_host_frame(|_| dockspace::runtime::native::NativeReceiverAnswer::Unknown)
             .unwrap();
         frame
             .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)

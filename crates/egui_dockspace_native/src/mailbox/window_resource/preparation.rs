@@ -1,6 +1,6 @@
 //! Eframe's renderer preparation belongs to the exact physical window owner.
 
-use dockspace::runtime::{NativeCreateReadiness, NativeSurfaceBinding};
+use dockspace::runtime::native::{NativeCreateReadiness, NativeSurfaceBinding};
 use eframe::{
     NativeViewportVisibilityCommandToken, NativeViewportVisibilityStatus, NativeWindowSnapshot,
 };

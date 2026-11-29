@@ -4,8 +4,10 @@ use std::mem::size_of;
 
 use dockspace::model::SurfaceId;
 use dockspace::runtime::{
-    DockspaceSession, NativeLocalCoordinates, NativeRootContinuation, NativeSurfaceBinding,
-    NativeWindowBinding,
+    DockspaceSession,
+    native::{
+        NativeLocalCoordinates, NativeRootContinuation, NativeSurfaceBinding, NativeWindowBinding,
+    },
 };
 use eframe::{NativeViewportCreateAttempt, egui::ViewportId};
 use winit::window::WindowId;
@@ -1416,8 +1418,9 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster,
-        SurfaceUnavailableReason,
+        DockspaceSession, HostInputOutcome,
+        native::{HostWindowToken, NativePointerRoster},
+        paint::SurfaceUnavailableReason,
     };
 
     use super::*;
@@ -1483,7 +1486,7 @@ mod tests {
         let two_attached = routes.owned_data_capacity_bytes();
         assert_eq!(two_attached, attached);
         let mut journal = crate::mailbox::journal::HostIngressJournal::new(
-            dockspace::runtime::NativeMonotonicClock::system(),
+            dockspace::runtime::native::NativeMonotonicClock::system(),
         );
         assert_eq!(
             routes.receive_window_destroyed(

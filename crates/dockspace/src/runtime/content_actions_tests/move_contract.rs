@@ -124,6 +124,27 @@ fn move_of_a_tabs_group_or_tabs_root_respects_explicit_center_insertion() {
 }
 
 #[test]
+fn move_current_uses_the_latest_frame_revision_for_items_and_roots() {
+    for moving in [DockMoveSource::Item(FIRST), DockMoveSource::Root(ROOT)] {
+        let mut session = session();
+        let published = session.version();
+        let mut frame = session.begin_host_frame().unwrap();
+        frame.select_item_current(SECOND).unwrap();
+        assert_ne!(frame.version(), published);
+        let submitted = frame
+            .move_current(moving, dock_target(TabGroupDockMode::MergeTabs))
+            .unwrap();
+        let report = commit(frame);
+
+        assert!(matches!(
+            report.submitted_action_outcome(submitted),
+            Some(HostInputOutcome::ProductActionApplied(_))
+        ));
+        assert_eq!(session.view().item(FIRST).unwrap().surface(), OTHER_SURFACE);
+    }
+}
+
+#[test]
 fn move_capture_keeps_its_original_session_and_revision_for_every_destination() {
     for kind in [1, 2] {
         for target in [
@@ -139,11 +160,11 @@ fn move_capture_keeps_its_original_session_and_revision_for_every_destination() 
             let original = session.version();
             let select = session.prepare_select_item(SECOND);
             assert!(apply_action(&mut session, select));
-            let action = session.prepare_move(captured, target);
+            let action = session.prepare_move(captured.clone(), target);
             assert_eq!(action.expected_version(), original);
             let current = session.version();
             let mut frame = session.begin_host_frame().unwrap();
-            let submitted = frame.submit_prepared_action(action).unwrap();
+            let submitted = frame.move_current(captured, target).unwrap();
             let report = commit(frame);
             assert_eq!(
                 report.submitted_action_outcome(submitted),
@@ -152,9 +173,10 @@ fn move_capture_keeps_its_original_session_and_revision_for_every_destination() 
                     accepted: current,
                 })
             );
-            let action = session.prepare_move(source(&foreign, kind), target);
             let mut frame = session.begin_host_frame().unwrap();
-            let error = frame.submit_prepared_action(action).unwrap_err();
+            let error = frame
+                .move_current(source(&foreign, kind), target)
+                .unwrap_err();
             assert!(error.is_foreign_prepared_action());
             drop(frame);
             assert_eq!(session.version(), current);

@@ -54,7 +54,7 @@ pub use coordinator::NativeStorageLimit;
 pub use dockspace::motion;
 pub use dockspace::runtime::{
     DockspaceEvent, DockspaceEventId, DockspaceEventKind, DockspaceLayoutChange,
-    DockspaceNotification, NativeSurfacePlacement,
+    DockspaceNotification, native::NativeSurfacePlacement,
 };
 pub use error::{NativeRuntimeError, NativeRuntimeErrorKind};
 pub use layout_management::NativeLayoutRequestError;

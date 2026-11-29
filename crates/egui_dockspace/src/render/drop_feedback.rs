@@ -1,6 +1,6 @@
 //! Destination decoration consumes the same resolved target as the preview.
 
-use dockspace::runtime::DockspaceDragPreview;
+use dockspace::runtime::paint::DockspaceDragPreview;
 use egui::{CornerRadius, Stroke, UiBuilder};
 
 use crate::{DropPreview, DropPreviewTab};

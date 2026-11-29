@@ -10,10 +10,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceSession, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceSession,
+    paint::{
+        DockPresentationConfig, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabStripMetrics,
+    },
 };
 
 const DEPTH: usize = 10_000;

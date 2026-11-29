@@ -8,10 +8,13 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspacePresentationTransitionId, DockspacePresentationTransitionResult,
-    DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 
 const HOST: SurfaceId = SurfaceId::new(1);

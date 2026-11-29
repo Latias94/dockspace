@@ -93,12 +93,12 @@ impl SurfacePaintPlan<'_> {
     pub fn prepare_pane_close(
         self,
         pane: PanePaintRecord<'_>,
-    ) -> Option<crate::runtime::PreparedSurfaceAction> {
+    ) -> Option<crate::runtime::paint::PreparedSurfaceAction> {
         self.pane_menu_is_operable(pane).then_some(())?;
         self.candidate
             .item_close_is_available(pane.item())
             .then_some(())?;
-        Some(crate::runtime::PreparedSurfaceAction::close(
+        Some(crate::runtime::paint::PreparedSurfaceAction::close(
             self.authority_domain,
             self.version,
             self.scene,

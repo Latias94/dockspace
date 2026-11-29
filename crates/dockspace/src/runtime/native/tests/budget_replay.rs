@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::input::ingress::BackendIngressPayload;
-use crate::runtime::{DockspaceHostFrame, DockspaceRuntimeErrorKind};
+use crate::runtime::{DockspaceErrorKind, DockspaceHostFrame};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -388,17 +388,11 @@ fn pending_native_tail_rejects_current_and_prepared_actions_without_consuming_so
     let current_error = frame
         .select_item_current(ITEM)
         .expect_err("native backlog gates current actions");
-    assert_eq!(
-        current_error.kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
-    );
+    assert_eq!(current_error.kind(), DockspaceErrorKind::OperationConflict);
     let prepared_error = frame
         .submit_prepared_action(prepared)
         .expect_err("native backlog gates prepared actions");
-    assert_eq!(
-        prepared_error.kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
-    );
+    assert_eq!(prepared_error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(frame.next_source_sequence, source_before);
     assert!(commit_frame(frame).native_input_pending());
     assert_eq!(session.committed_source_sequence, source_before);

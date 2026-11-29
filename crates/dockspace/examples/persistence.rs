@@ -18,7 +18,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceSession, SurfaceUnavailableReason,
+    DockspaceSession,
+    paint::SurfaceUnavailableReason,
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

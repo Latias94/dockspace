@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use dockspace::model::{ItemId, SurfaceId};
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceInteractionError, DockspaceRuntimeError, DockspaceSession,
-    HostFrameReport, PaintedSurfaceOutput,
+    DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
+    paint::PaintedSurfaceOutput, pointer::DockspaceInteractionError,
 };
 use egui::{Id, Modifiers, Ui};
 

@@ -1,7 +1,7 @@
 //! Application tab callbacks over core-owned geometry and interaction.
 
 use dockspace::policy::TabBarInteraction;
-use dockspace::runtime::{SurfacePaintDisposition, TabBarPaintRecord, TabPaintRecord};
+use dockspace::runtime::paint::{SurfacePaintDisposition, TabBarPaintRecord, TabPaintRecord};
 use egui::{Align, Layout, Response, Stroke, UiBuilder};
 
 use crate::{Tab, TabBar, TabBarId, TabBarSlot, TabStylePreset, TabVisuals};

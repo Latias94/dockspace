@@ -2,10 +2,13 @@
 
 use dockspace::model::{RootId, TabGroupDockMode};
 use dockspace::runtime::{
-    ContainedPaintRecord, DockspacePresentationMenuAnchorKind, DockspaceRuntimeError,
-    DockspaceVisualId, DockspaceWorkspaceStamp, PanePaintRecord, PreparedSurfaceAction,
-    PresentationCommandPaintRecord, PresentationMenuAnchorPaintRecord, SurfacePaintDisposition,
-    TabBarPaintRecord, TabPaintRecord,
+    DockspaceRuntimeError,
+    paint::{
+        ContainedPaintRecord, DockspacePresentationMenuAnchorKind, DockspaceVisualId,
+        DockspaceWorkspaceStamp, PanePaintRecord, PreparedSurfaceAction,
+        PresentationCommandPaintRecord, PresentationMenuAnchorPaintRecord, SurfacePaintDisposition,
+        TabBarPaintRecord, TabPaintRecord,
+    },
 };
 use egui::accesskit::{Action, HasPopup, Role};
 use egui::{Color32, CornerRadius, Id, Key, PointerButton, Popup, Response, Sense};

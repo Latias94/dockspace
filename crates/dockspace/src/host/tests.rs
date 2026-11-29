@@ -9,13 +9,18 @@ use crate::model::{
 };
 use crate::policy::DockPolicy;
 use crate::runtime::{
-    ContainedResizeDirection, DockspaceDropDirection, DockspaceFocusTarget,
-    DockspacePaneFocusObservation, DockspaceSession, HostPointerCapture, HostPointerEvent,
-    HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton, ScrollDelta,
-    SurfacePaintDisposition, SurfacePaintProgramRoot, SurfacePaintProgramVisitError,
-    SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlKind,
+    DockspaceFocusTarget, DockspacePaneFocusObservation, DockspaceSession,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        ContainedResizeDirection, DockspaceDropDirection, SurfacePaintDisposition,
+        SurfacePaintProgramRoot, SurfacePaintProgramVisitError, SurfacePresentationResult,
+        SurfaceUnavailableReason, TabStripControlKind,
+    },
+    pointer::{HostPointerCapture, HostPointerEvent, PointerButton, ScrollDelta},
 };
 
 const SURFACE_A: SurfaceId = SurfaceId::new(1);
@@ -246,7 +251,7 @@ fn visitor_supports_minimal_overrides_and_propagates_sink_errors() {
         fn pane(
             &mut self,
             _root: SurfacePaintProgramRoot<'_>,
-            pane: crate::runtime::PanePaintRecord<'_>,
+            pane: crate::runtime::paint::PanePaintRecord<'_>,
             _paint: SurfacePaintDisposition,
         ) -> Result<(), Self::Error> {
             self.panes.push(pane.item());
@@ -256,7 +261,7 @@ fn visitor_supports_minimal_overrides_and_propagates_sink_errors() {
         fn splitter(
             &mut self,
             _root: SurfacePaintProgramRoot<'_>,
-            _splitter: crate::runtime::SplitterPaintRecord<'_>,
+            _splitter: crate::runtime::paint::SplitterPaintRecord<'_>,
             _paint: SurfacePaintDisposition,
         ) -> Result<(), Self::Error> {
             if self.fail_on_splitter {
@@ -356,7 +361,7 @@ fn native_report_digest_deduplicates_dirty_windows_and_enforces_quiescence_gates
         .register_native_root(SURFACE_A, shared_token)
         .unwrap();
     let mut frame = session
-        .begin_native_host_frame(|_| crate::runtime::NativeReceiverAnswer::Unknown)
+        .begin_native_host_frame(|_| crate::runtime::native::NativeReceiverAnswer::Unknown)
         .unwrap();
     frame
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
@@ -399,7 +404,7 @@ fn native_report_digest_deduplicates_dirty_windows_and_enforces_quiescence_gates
         ),
     ];
     let mut frame = session
-        .begin_native_host_frame(|_| crate::runtime::NativeReceiverAnswer::Unknown)
+        .begin_native_host_frame(|_| crate::runtime::native::NativeReceiverAnswer::Unknown)
         .unwrap();
     frame
         .set_native_surface_placements(binding_a, &placements)
@@ -414,7 +419,7 @@ fn native_report_digest_deduplicates_dirty_windows_and_enforces_quiescence_gates
 
     // Dirty BOTH SURFACE_A and SURFACE_B in one frame; dirty_windows must return window 77 once.
     let mut frame = session
-        .begin_native_host_frame(|_| crate::runtime::NativeReceiverAnswer::Unknown)
+        .begin_native_host_frame(|_| crate::runtime::native::NativeReceiverAnswer::Unknown)
         .unwrap();
     frame.select_item_current(ITEM_2).unwrap();
     frame.select_item_current(ITEM_4).unwrap();
@@ -449,7 +454,7 @@ fn native_report_digest_deduplicates_dirty_windows_and_enforces_quiescence_gates
         )
         .unwrap();
     session
-        .begin_native_host_frame(|_| crate::runtime::NativeReceiverAnswer::Unknown)
+        .begin_native_host_frame(|_| crate::runtime::native::NativeReceiverAnswer::Unknown)
         .unwrap()
         .commit()
         .unwrap();
@@ -891,7 +896,7 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
         fn tab_strip_control(
             &mut self,
             _root: SurfacePaintProgramRoot<'_>,
-            _control: crate::runtime::TabStripControlPaintRecord,
+            _control: crate::runtime::paint::TabStripControlPaintRecord,
             _paint: SurfacePaintDisposition,
         ) -> Result<(), Self::Error> {
             self.controls += 1;
@@ -900,7 +905,7 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
 
         fn popup_backdrop(
             &mut self,
-            _backdrop: crate::runtime::TabListMenuBackdropPaintRecord,
+            _backdrop: crate::runtime::paint::TabListMenuBackdropPaintRecord,
         ) -> Result<(), Self::Error> {
             self.popup_backdrops += 1;
             Ok(())
@@ -908,7 +913,7 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
 
         fn popup_menu(
             &mut self,
-            _menu: crate::runtime::TabListMenuPaintRecord<'_>,
+            _menu: crate::runtime::paint::TabListMenuPaintRecord<'_>,
             _paint: SurfacePaintDisposition,
         ) -> Result<(), Self::Error> {
             self.popup_menus += 1;
@@ -917,7 +922,7 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
 
         fn drag_preview(
             &mut self,
-            _preview: crate::runtime::DockspaceDragPreview<'_>,
+            _preview: crate::runtime::paint::DockspaceDragPreview<'_>,
         ) -> Result<(), Self::Error> {
             self.drag_previews += 1;
             Ok(())
@@ -925,8 +930,8 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
 
         fn drop_guide(
             &mut self,
-            _structural: crate::runtime::DropGuidePaintRecord<'_>,
-            _affordance: Option<crate::runtime::DropAffordanceClusterPaintRecord<'_>>,
+            _structural: crate::runtime::paint::DropGuidePaintRecord<'_>,
+            _affordance: Option<crate::runtime::paint::DropAffordanceClusterPaintRecord<'_>>,
         ) -> Result<(), Self::Error> {
             self.drop_guides += 1;
             Ok(())
@@ -934,7 +939,7 @@ fn visitor_receives_drag_and_popup_steps_matching_display_list() {
 
         fn drag_decoration(
             &mut self,
-            _decoration: crate::runtime::DockspaceDragDecoration<'_>,
+            _decoration: crate::runtime::paint::DockspaceDragDecoration<'_>,
         ) -> Result<(), Self::Error> {
             self.drag_decorations += 1;
             Ok(())

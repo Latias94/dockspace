@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use dockspace::runtime::{DockspaceUpdate, PaintedSurfaceOutput, SurfacePresentationResult};
+use dockspace::runtime::{
+    DockspaceUpdate,
+    paint::{PaintedSurfaceOutput, SurfacePresentationResult},
+};
 use open_gpui::{
     AcceptedFrameFence, App, Window, WindowFrameSubmissionOutcome, WindowFrameSubmissionTicket,
 };

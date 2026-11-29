@@ -6,7 +6,7 @@
 
 use dockspace::geometry::PhysicalRect;
 use dockspace::model::SurfaceId;
-use dockspace::runtime::{NativeSurfaceBinding, NativeSurfaceRole};
+use dockspace::runtime::native::{NativeSurfaceBinding, NativeSurfaceRole};
 use eframe::egui::{self, ViewportBuilder, ViewportClass, ViewportId};
 
 use crate::NativeChildWindowOptions;

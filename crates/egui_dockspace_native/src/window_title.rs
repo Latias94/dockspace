@@ -40,7 +40,7 @@ mod tests {
         ItemId, RootId,
     };
     use dockspace::policy::DockPolicy;
-    use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+    use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
 
     const SURFACE: SurfaceId = SurfaceId::new(2);
     const FIRST: ItemId = ItemId::new(1);

@@ -9,11 +9,17 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeSurfacePlacement, NativeWindowBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowBinding,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -432,7 +438,7 @@ fn workspace_reset_only_retires_previously_published_placements() {
     assert_ne!(before[1], edited[1]);
     assert_eq!(
         frame.submit_layout_reset(&reset).unwrap_err().kind(),
-        dockspace::runtime::DockspaceRuntimeErrorKind::OperationConflict,
+        dockspace::runtime::DockspaceErrorKind::OperationConflict,
         "the reset cannot retire a placement that has never been published"
     );
     finish(frame);

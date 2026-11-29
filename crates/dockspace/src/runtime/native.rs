@@ -19,11 +19,15 @@ mod window_resources;
 
 use thiserror::Error;
 
-use super::PointerId;
-use super::native_effect::{
-    NativeCloseEffectAcknowledgement, NativeCreateEffectAcknowledgement, NativeEffectResult,
-    NativeEffectSubmissionError, NativeInputEffectAcknowledgement,
+pub use super::native_effect::{
+    NativeCleanupCorrelationFailure, NativeCleanupObservation, NativeCloseDisposition,
+    NativeCloseEffectAcknowledgement, NativeCreateEffectAcknowledgement, NativeDispatchFailure,
+    NativeEffectAcknowledgement, NativeEffectDispatch, NativeEffectOperation, NativeEffectOutbox,
+    NativeEffectRequest, NativeEffectResult, NativeEffectSubmissionError,
+    NativeIndeterminateReason, NativeInputEffectAcknowledgement, NativeSurfaceRole,
+    NativeUnsupportedReason, NativeWindowObservationOutbox,
 };
+use super::pointer::PointerId;
 use super::{DockspaceRuntimeError, DockspaceSession};
 use crate::engine::EngineInput;
 use crate::geometry::{PhysicalRect, PhysicalSize, ScaleFactor};
@@ -32,6 +36,7 @@ use crate::input::ingress::{
     BackendIngressError, BackendIngressOrdinal, BackendIngressPrefixRetirementReceipt,
     BackendIngressRecorder,
 };
+pub use crate::interaction::NativeDragTearOff;
 pub use crate::platform::coordinates::NativeSurfacePlacement;
 use crate::platform::coordinates::WindowFrameInsets;
 use crate::platform::provider::PlatformObservationLease;
@@ -889,16 +894,14 @@ pub enum NativeHostErrorKind {
 impl NativeHostErrorKind {
     /// Maps this native-host failure to the stable renderer-neutral category.
     #[must_use]
-    pub const fn runtime_error_kind(self) -> super::DockspaceRuntimeErrorKind {
+    pub const fn runtime_error_kind(self) -> super::DockspaceErrorKind {
         match self {
-            Self::NotEnabled | Self::Unsupported => super::DockspaceRuntimeErrorKind::Unsupported,
+            Self::NotEnabled | Self::Unsupported => super::DockspaceErrorKind::Unsupported,
             Self::AlreadyEnabled | Self::OperationConflict | Self::InputCapacity => {
-                super::DockspaceRuntimeErrorKind::OperationConflict
+                super::DockspaceErrorKind::OperationConflict
             }
-            Self::StaleBinding | Self::InvalidFacts => {
-                super::DockspaceRuntimeErrorKind::HostProtocol
-            }
-            Self::Internal => super::DockspaceRuntimeErrorKind::Internal,
+            Self::StaleBinding | Self::InvalidFacts => super::DockspaceErrorKind::HostProtocol,
+            Self::Internal => super::DockspaceErrorKind::Internal,
         }
     }
 }

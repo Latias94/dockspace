@@ -4,10 +4,13 @@ use super::*;
 
 use crate::geometry::PhysicalPoint;
 use crate::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeSurfacePlacement, NativeWindowHit, PaintedSurfaceOutput, PointerButton,
-    PointerCancelReason, PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativeReceiverPurpose,
+        NativeReceiverQuery, NativeSurfacePlacement, NativeWindowHit,
+    },
+    paint::PaintedSurfaceOutput,
+    pointer::{PointerButton, PointerCancelReason, PointerId},
 };
 
 const TARGET_SURFACE: SurfaceId = SurfaceId::new(40);

@@ -1,5 +1,5 @@
 use dockspace::geometry::{PhysicalRect, PhysicalSize, ScaleFactor};
-use dockspace::runtime::{NativeWindowFacts, NativeWindowPresentationState};
+use dockspace::runtime::native::{NativeWindowFacts, NativeWindowPresentationState};
 
 use super::{NativeCoordinator, NativeSurfaceBinding, ready_window_facts};
 

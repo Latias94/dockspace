@@ -7,7 +7,7 @@ use dockspace::model::{
     DockAnchor, DockMoveSource, DockMoveTarget, DockPlacement, DockspaceNodeView, DockspaceView,
     TabGroupDockMode,
 };
-use dockspace::runtime::{DockspaceCloseItem, DockspaceCloseResolution};
+use dockspace::runtime::close::{DockspaceCloseItem, DockspaceCloseResolution};
 use egui_dockspace_native::NativeCommand;
 
 use super::*;

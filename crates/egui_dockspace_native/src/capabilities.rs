@@ -1,6 +1,6 @@
 //! Honest capability mapping for the attached native windowing backend.
 
-use dockspace::runtime::{NativeHostCapabilities, NativeHostCapability};
+use dockspace::runtime::native::{NativeHostCapabilities, NativeHostCapability};
 use eframe::NativeWindowingBackend;
 
 pub(crate) fn capabilities_for_backend(backend: NativeWindowingBackend) -> NativeHostCapabilities {

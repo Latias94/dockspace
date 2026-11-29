@@ -36,7 +36,7 @@ impl<'frame> HostFrameView<'frame> {
         target: crate::presentation::scene::SplitterResizeTarget,
         axis: Axis,
         step_size: f64,
-        steps: impl IntoIterator<Item = crate::runtime::SurfaceSplitterAdjustment>,
+        steps: impl IntoIterator<Item = crate::runtime::paint::SurfaceSplitterAdjustment>,
     ) -> Option<crate::interaction::ResizeAdjustment> {
         self.engine
             .prepare_splitter_adjustments(plan, target, axis, step_size, steps)

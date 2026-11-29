@@ -1,7 +1,7 @@
 //! Splitter rendering and semantic keyboard/accessibility actions.
 
 use dockspace::model::DockspaceAxis;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     PreparedSurfaceAction, SplitterJunctionPaintRecord, SurfacePaintDisposition, SurfacePaintPlan,
     SurfaceSplitterAdjustment,
 };
@@ -15,7 +15,7 @@ use super::actions::{effective_enabled, unambiguous_pointer_click};
 use super::geometry::{accesskit_bounds, egui_rect, inset_ui_rect};
 pub(crate) fn paint_splitter(
     context: &mut RenderContext<'_, '_, '_>,
-    splitter: dockspace::runtime::SplitterPaintRecord<'_>,
+    splitter: dockspace::runtime::paint::SplitterPaintRecord<'_>,
     paint: SurfacePaintDisposition,
 ) {
     if !context.plan.partition_available(splitter.root()) {
@@ -448,7 +448,7 @@ fn configure_accessibility(
     ui: &egui::Ui,
     plan: SurfacePaintPlan<'_>,
     response: &egui::Response,
-    splitter: dockspace::runtime::SplitterPaintRecord<'_>,
+    splitter: dockspace::runtime::paint::SplitterPaintRecord<'_>,
     enabled: bool,
 ) {
     ui.ctx().accesskit_node_builder(response.id, |node| {

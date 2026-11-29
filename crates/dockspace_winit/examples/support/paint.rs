@@ -5,12 +5,15 @@ use std::convert::Infallible;
 use dockspace::geometry::{LogicalRect, LogicalSize};
 use dockspace::model::{ItemId, SurfaceId, TabKey};
 use dockspace::runtime::{
-    ContainedPaintRecord, DockspaceDragPreview, DockspaceDropDirection, DockspaceDropEligibility,
-    DockspaceHostFrame, DockspacePreviewVisual, PanePaintRecord,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt, TabListMenuPaintRecord,
-    TabStripControlKind, TabStripMetrics,
+    DockspaceHostFrame,
+    paint::{
+        ContainedPaintRecord, DockspaceDragPreview, DockspaceDropDirection,
+        DockspaceDropEligibility, DockspacePreviewVisual, PanePaintRecord,
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt, TabListMenuPaintRecord,
+        TabStripControlKind, TabStripMetrics,
+    },
 };
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 

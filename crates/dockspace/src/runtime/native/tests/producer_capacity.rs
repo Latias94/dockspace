@@ -1,6 +1,9 @@
 use super::*;
 use crate::model::{DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout};
-use crate::runtime::{DockspaceHostFrame, NativeInputStorageLimit, NativeProducerStorageLimit};
+use crate::runtime::{
+    DockspaceHostFrame,
+    native::{NativeInputStorageLimit, NativeProducerStorageLimit},
+};
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 
@@ -491,7 +494,7 @@ fn reset_and_tear_off_reject_the_complete_prospective_registry_before_publish() 
     frame
         .move_root_to_new_window_current(
             ROOT,
-            crate::runtime::NativeWindowPlacement::new(
+            crate::model::NativeWindowPlacement::new(
                 PhysicalRect::new(920.0, 120.0, 420.0, 320.0).unwrap(),
             ),
         )
@@ -591,7 +594,9 @@ fn accepted_pointer_release_rejects_tear_off_at_capacity_and_commits_once() {
     let resolve = |query: NativeReceiverQuery| match query {
         NativeReceiverQuery::WindowHit(query) => {
             assert_eq!(query.window(), binding.window());
-            NativeReceiverAnswer::WindowHit(crate::runtime::NativeWindowHit::Surface(artifact))
+            NativeReceiverAnswer::WindowHit(crate::runtime::native::NativeWindowHit::Surface(
+                artifact,
+            ))
         }
         NativeReceiverQuery::Surface(query) => query
             .bind_receiver(&receiver.descriptor)
@@ -616,7 +621,7 @@ fn accepted_pointer_release_rejects_tear_off_at_capacity_and_commits_once() {
             .iter()
             .filter(|feedback| matches!(
                 feedback.status(),
-                crate::runtime::DockspaceManipulationStatus::Rejected(_)
+                crate::runtime::pointer::DockspaceManipulationStatus::Rejected(_)
             ))
             .count(),
         1,
@@ -646,7 +651,7 @@ fn accepted_pointer_release_rejects_tear_off_at_capacity_and_commits_once() {
     for request in report.take_native_effects() {
         assert!(!matches!(
             request.operation(),
-            crate::runtime::NativeEffectOperation::CreateWindow { .. }
+            crate::runtime::native::NativeEffectOperation::CreateWindow { .. }
         ));
         let _ = request.accepted();
     }

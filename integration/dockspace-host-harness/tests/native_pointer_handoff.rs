@@ -1,6 +1,9 @@
 //! Explicit native-local to desktop handoff through the public joined host API.
 
-use dockspace::runtime::{NativeWindowBinding, NativeWindowHit, SurfacePresentationArtifact};
+use dockspace::runtime::{
+    native::{NativeWindowBinding, NativeWindowHit},
+    paint::SurfacePresentationArtifact,
+};
 use std::cell::Cell;
 
 use std::time::Duration;
@@ -14,20 +17,28 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
-    DockspaceManipulationId, DockspaceManipulationStatus as Status, DockspacePreviewVisual,
-    DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceSession, HostFrameReport,
-    HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
-    NativeHostCapability, NativeHostErrorKind, NativeLocalCoordinates, NativeLocalGeometry,
-    NativeLocalPointerFact, NativeLocalPointerLocation, NativeLocalPointerSample,
-    NativeLocalToDesktopHandoff, NativePointerEvent as Event, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-    NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind, PointerEventMetadata,
-    PointerId, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, SurfaceWork,
-    SurfaceWorkDeferred, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativeLocalCoordinates,
+        NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
+        NativeLocalPointerSample, NativeLocalToDesktopHandoff, NativePointerEvent as Event,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
+        NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        PaintedSurfaceOutput, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+        SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
+        DockspaceManipulationId, DockspaceManipulationStatus as Status, PointerButton as Button,
+        PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -2067,7 +2078,7 @@ fn a_confirmed_exit_clears_the_latched_split_while_the_source_is_unavailable() {
             .unwrap();
         assert!(matches!(
             action,
-            Some(dockspace::runtime::DockspaceDropAction::Split { .. })
+            Some(dockspace::runtime::paint::DockspaceDropAction::Split { .. })
         ));
         if let Some(sibling) = overlapping_scene.as_ref() {
             reduce(&mut session, sibling, over_target(Event::Moved, split, 90));

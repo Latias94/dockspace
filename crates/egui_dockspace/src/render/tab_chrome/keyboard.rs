@@ -1,6 +1,6 @@
 //! Ordered tab-list commands retain one cursor and one final core action.
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     PreparedSurfaceAction, RetainedTabListOpener, TabListMenuPaintRecord,
     TabStripControlPaintRecord,
 };
@@ -387,7 +387,7 @@ fn earlier_local_menu_click(
 
 pub(super) fn row_click_is_presented(
     context: &RenderContext<'_, '_, '_>,
-    row: dockspace::runtime::TabListMenuRowPaintRecord<'_>,
+    row: dockspace::runtime::paint::TabListMenuRowPaintRecord<'_>,
 ) -> bool {
     !context.pointer_authority.supports_preview_gestures()
         || context.plan.tab_list_menu_row_is_presented(row)

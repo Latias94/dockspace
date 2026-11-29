@@ -10,15 +10,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceHostFrame, DockspaceManipulationDelivery,
-    DockspaceManipulationStatus, DockspacePaneFocusRequest, DockspacePreviewVisual,
-    DockspaceRuntimeErrorKind, DockspaceSession, DockspaceTouchEvent, DockspaceVisualKind,
-    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
-    PointerEventMetadata, PointerId, PresentedDockReceiver, ScrollDelta, ScrollDeviceId,
-    ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspacePaneFocusRequest, DockspaceSession,
+    HostFrameReport, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, DockspacePreviewVisual, DockspaceVisualKind,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceTouchEvent,
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+        PresentedDockReceiver, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+        ScrollMomentum, ScrollPhase,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -319,7 +324,7 @@ fn stationary_long_press_arms_once_and_requests_one_menu_after_dropped_frame_ret
         let mut stale = session.begin_host_frame().unwrap();
         assert_eq!(
             stale.submit_host_pointer(input).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         );
         drop(stale);
         assert_eq!(session.version(), before);

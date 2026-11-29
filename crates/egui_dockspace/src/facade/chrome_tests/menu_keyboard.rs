@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::TabKey;
-use dockspace::runtime::SurfacePaintProgramStep as Step;
+use dockspace::runtime::paint::SurfacePaintProgramStep as Step;
 
 use super::*;
 

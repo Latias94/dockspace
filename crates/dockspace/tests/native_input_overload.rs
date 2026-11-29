@@ -4,10 +4,14 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, PointerId,
-    SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    },
+    paint::SurfaceUnavailableReason,
+    pointer::PointerId,
 };
 use std::time::Duration;
 

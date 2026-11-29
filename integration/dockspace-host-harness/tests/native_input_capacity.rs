@@ -4,17 +4,21 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativeDesktopPointerLocation,
-    NativeDesktopPosition, NativeHostCapabilities, NativeHostErrorKind, NativeInputStorageLimit,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, PointerButton, PointerId, SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostErrorKind, NativeInputStorageLimit, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+    },
+    paint::SurfaceUnavailableReason,
+    pointer::{PointerButton, PointerId},
 };
 use std::num::NonZeroUsize;
 
 #[test]
 fn public_producer_limit_keeps_accepted_registration_and_quiescence_progress_without_reconfiguration()
  {
-    use dockspace::runtime::NativeProducerStorageLimit;
+    use dockspace::runtime::native::NativeProducerStorageLimit;
 
     let layout = |identities: &[u64]| {
         DockspaceLayout::new(identities.iter().copied().map(|identity| {
@@ -141,8 +145,10 @@ fn public_producer_limit_keeps_accepted_registration_and_quiescence_progress_wit
 fn public_report_allowance_defers_encoding_and_reuses_a_prepaid_output_slot() {
     use dockspace::geometry::{LogicalRect, LogicalSize};
     use dockspace::runtime::{
-        NativeReportStorageLimit, SurfacePresentationResult, SurfaceWork, SurfaceWorkDeferred,
-        UniformSurfaceMetrics,
+        native::NativeReportStorageLimit,
+        paint::{
+            SurfacePresentationResult, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+        },
     };
 
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
@@ -265,9 +271,13 @@ fn public_report_allowance_defers_encoding_and_reuses_a_prepaid_output_slot() {
 fn prepaid_stream_capacity_allows_a_drained_headless_surface_to_acquire_a_native_endpoint() {
     use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalSize, ScaleFactor};
     use dockspace::runtime::{
-        NativeHostCapability, NativeReportStorageLimit, NativeWindowFacts, NativeWindowInputState,
-        NativeWindowPresentationState, NativeWorkAreaRoster, SurfacePresentationResult,
-        SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+        native::{
+            NativeHostCapability, NativeReportStorageLimit, NativeWindowFacts,
+            NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        paint::{
+            SurfacePresentationResult, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+        },
     };
 
     let surface = SurfaceId::new(1);

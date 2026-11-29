@@ -7,7 +7,7 @@ use crate::{
 use dockspace::{
     geometry::LogicalRect,
     motion::MotionMode,
-    runtime::{SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step},
+    runtime::paint::{SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step},
 };
 use std::{
     num::NonZeroUsize,

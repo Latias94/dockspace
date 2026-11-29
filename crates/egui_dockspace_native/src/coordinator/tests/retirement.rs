@@ -1,8 +1,11 @@
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerState, PointerButton, PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalPointerFact,
+        NativeLocalPointerLocation, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativePointerState,
+    },
+    pointer::{PointerButton, PointerId},
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -651,7 +654,7 @@ fn destroyed_callback_records_one_binding_fact_for_all_devices() {
 fn pointer_button_record(
     ordinal: u64,
     window: WindowId,
-    binding: dockspace::runtime::NativeSurfaceBinding,
+    binding: dockspace::runtime::native::NativeSurfaceBinding,
     state: ElementState,
 ) -> NativeWindowEventRecord {
     NativeWindowEventRecord::for_test(

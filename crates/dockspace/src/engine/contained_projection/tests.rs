@@ -6,12 +6,17 @@ use crate::model::{
 use crate::policy::DockPolicy;
 use crate::presentation::compiler::{reset_surface_compilation_count, surface_compilation_count};
 use crate::runtime::{
-    ContainedResizeDirection, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession,
-    DockspaceVisualId, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton,
-    PointerCancelReason, PointerId, SurfacePaintDisposition,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession,
+    paint::{
+        ContainedResizeDirection, DockspaceReceiverDescriptor, DockspaceVisualId,
+        PaintedSurfaceOutput, SurfacePaintDisposition, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
+    },
 };
 
 mod authority_tests;

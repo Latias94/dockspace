@@ -13,10 +13,16 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverDescriptor, NativeHostCapabilities, NativeHostCapability, NativeLocalGeometry,
-    NativeMonotonicClock, NativeReceiverPurpose, NativeWindowHit, NativeWindowInputState,
-    NativeWindowPresentationState, PointerDeviceKind, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationArtifact, UniformSurfaceMetrics,
+    native::{
+        NativeHostCapabilities, NativeHostCapability, NativeLocalGeometry, NativeMonotonicClock,
+        NativeReceiverPurpose, NativeWindowHit, NativeWindowInputState,
+        NativeWindowPresentationState,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationArtifact, UniformSurfaceMetrics,
+    },
+    pointer::PointerDeviceKind,
 };
 use eframe::{NativeViewportPointerCaptureStatus as Status, NativeViewportPointerObservation};
 use winit::application::ApplicationHandler;
@@ -431,7 +437,7 @@ struct Core {
 impl Core {
     fn new(window: &Window, now: Arc<AtomicU64>, placement: SourcePlacement) -> Self {
         use dockspace::geometry::PhysicalPoint;
-        use dockspace::runtime::NativeSurfacePlacement;
+        use dockspace::runtime::native::NativeSurfacePlacement;
 
         let mut surfaces = vec![DockspaceSurfaceLayout::new(
             SURFACE,

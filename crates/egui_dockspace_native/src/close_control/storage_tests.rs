@@ -4,8 +4,8 @@
 //! transitions. Canonical fork token routing still requires the fork fixtures.
 
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, NativeCloseState, NativeEffectAcknowledgement,
-    NativeMonotonicClock,
+    DockspaceSession, HostInputOutcome,
+    native::{NativeCloseState, NativeEffectAcknowledgement, NativeMonotonicClock},
 };
 use std::time::Duration;
 use winit::event::WindowEvent;
@@ -284,7 +284,9 @@ fn full_owner_promotes_cancel_successor_only_after_clear_and_callback_commit_wit
         for _ in 0..2 {
             let mut frame = session.begin_host_frame().unwrap();
             frame
-                .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+                .complete_unpainted_surfaces(
+                    dockspace::runtime::paint::SurfaceUnavailableReason::Deferred,
+                )
                 .unwrap();
             drop(frame);
             assert_eq!(control.settle_clear(false), 1);

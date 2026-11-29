@@ -1,5 +1,5 @@
 use dockspace::geometry::{GeometryError, PhysicalRect, PhysicalSize, ScaleFactor};
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeWindowClientGeometry, NativeWindowFacts, NativeWindowFactsSample,
     compile_native_window_facts,
 };
@@ -99,7 +99,7 @@ fn rect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dockspace::runtime::NativeWindowPresentationState;
+    use dockspace::runtime::native::NativeWindowPresentationState;
 
     fn sample() -> Sample {
         Sample {

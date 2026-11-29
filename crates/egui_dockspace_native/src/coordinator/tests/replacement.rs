@@ -1,7 +1,7 @@
 use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalRect, ScaleFactor};
 use dockspace::runtime::{
-    NativeEffectOperation, NativeWindowInputState, NativeWindowPresentationState,
-    UniformSurfaceMetrics,
+    native::{NativeEffectOperation, NativeWindowInputState, NativeWindowPresentationState},
+    paint::UniformSurfaceMetrics,
 };
 
 use super::*;

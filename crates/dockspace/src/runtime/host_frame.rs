@@ -13,7 +13,9 @@ use crate::engine::{
 };
 use crate::graph::command::ContentCloseTarget;
 use crate::ids::{RootId, SourceSequence, StableInputSourceId, SurfaceId};
-use crate::model::{DockPlacement, DockspaceView, WorkspaceVersion};
+use crate::model::{
+    DockMoveSource, DockMoveTarget, DockPlacement, DockspaceView, WorkspaceVersion,
+};
 #[cfg(feature = "serde")]
 use crate::persistence::document::PendingRuntimeDocumentRestore;
 use crate::policy::DockPolicy;
@@ -622,6 +624,27 @@ impl<'session> DockspaceHostFrame<'session> {
             item,
             placement,
         })
+    }
+
+    /// Stages a move with an explicit source, destination, and insertion policy.
+    ///
+    /// Item and root sources use the frame's current candidate revision. Captured
+    /// tabs and tabs groups keep their original session and revision. Native moves
+    /// retain source ownership until the exact target first-live output is presented.
+    /// Look up the returned identity with [`HostFrameReport::submitted_action_outcome`]
+    /// after commit to see the outcome, including stale captures and product rejections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign capture or when the frame cannot accept
+    /// another semantic input.
+    pub fn move_current(
+        &mut self,
+        source: DockMoveSource,
+        target: DockMoveTarget,
+    ) -> Result<DockspaceSubmittedAction, DockspaceRuntimeError> {
+        let prepared = self.frame.candidate_engine().prepare_move(source, target);
+        self.submit_prepared_action(prepared)
     }
 
     /// Docks one currently open item at a stable product placement.

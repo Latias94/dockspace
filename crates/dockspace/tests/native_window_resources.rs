@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use dockspace::runtime::{NativeWindowRegistryError, NativeWindows};
+use dockspace::runtime::native::{NativeWindowRegistryError, NativeWindows};
 use dockspace::{
     geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor},
     model::{
@@ -9,10 +9,13 @@ use dockspace::{
     },
     policy::DockPolicy,
     runtime::{
-        DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken,
-        NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
-        NativeRootContinuation, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
-        NativeWorkAreaRoster, SurfaceUnavailableReason,
+        DockspaceHostFrame, DockspaceSession, HostFrameReport,
+        native::{
+            HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+            NativeReceiverAnswer, NativeRootContinuation, NativeSurfaceBinding,
+            NativeSurfacePlacement, NativeWindowFacts, NativeWorkAreaRoster,
+        },
+        paint::SurfaceUnavailableReason,
     },
 };
 

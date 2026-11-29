@@ -1,7 +1,7 @@
 //! Paint-only application decoration for core-owned docking-guide buttons.
 
-use dockspace::runtime::DropAffordanceTargetPaintRecord;
-pub use dockspace::runtime::{
+use dockspace::runtime::paint::DropAffordanceTargetPaintRecord;
+pub use dockspace::runtime::paint::{
     DockspaceDropDirection, DockspaceDropEligibility, DockspaceGuideScope,
 };
 use egui::{Color32, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui, vec2};

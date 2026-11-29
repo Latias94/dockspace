@@ -16,7 +16,7 @@ use crate::close::plan::{
 use crate::engine::EngineInput;
 use crate::engine::transition::ContentCloseRequestRejection;
 use crate::graph::command::ContentCloseTarget;
-use crate::ids::{EngineAuthorityDomainId, ItemId, RootId};
+use crate::ids::{EngineAuthorityDomainId, ItemId, RootId, SurfaceId};
 use crate::model::WorkspaceVersion;
 use crate::policy::CloseCapability;
 
@@ -590,4 +590,70 @@ mod tests {
         assert!(DockspaceClosePhase::Applied.is_terminal());
         assert!(DockspaceClosePhase::NotApplied.is_terminal());
     }
+}
+
+/// Product-visible topology change produced by an approved close decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockspaceCloseOutcome {
+    /// One item was removed from its root.
+    ItemClosed {
+        /// Closed item.
+        item: crate::ids::ItemId,
+        /// Root which owned the item before close.
+        root: crate::ids::RootId,
+    },
+    /// One complete root and all of its items were removed atomically.
+    RootClosed {
+        /// Closed root.
+        root: crate::ids::RootId,
+        /// Items removed with the root.
+        items: Vec<crate::ids::ItemId>,
+    },
+    /// One exact tabs group was removed atomically while sibling groups were retained.
+    TabsClosed {
+        /// Root which owned the group before close.
+        root: crate::ids::RootId,
+        /// Removed items in the close plan's original order.
+        items: Vec<crate::ids::ItemId>,
+    },
+    /// One layout tab and every real descendant were removed atomically.
+    TabClosed {
+        /// Root which owned the direct tab before close.
+        root: crate::ids::RootId,
+        /// Closed direct layout tab.
+        tab: crate::ids::TabKey,
+        /// Removed items in the close plan's original order.
+        items: Vec<crate::ids::ItemId>,
+    },
+    /// One complete surface roster and all of its items were removed atomically.
+    SurfaceClosed {
+        /// Closed surface.
+        surface: SurfaceId,
+        /// Items removed with the surface.
+        items: Vec<crate::ids::ItemId>,
+    },
+}
+
+/// Stable rejection category for an approved close whose topology commit failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum DockspaceCloseRejection {
+    /// Current policy rejected the close mutation.
+    #[error("current docking policy rejects the close")]
+    PolicyDenied,
+    /// Current topology no longer satisfies the frozen close plan.
+    #[error("current docking topology conflicts with the close plan")]
+    Conflict,
+    /// The core detected an internal invariant failure while applying the close.
+    #[error("dockspace could not apply the validated close plan")]
+    Internal,
+}
+
+/// Product-level origin of one close request.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCloseRequestOrigin {
+    /// The application explicitly requested a content close.
+    Application,
+    /// A presented pointer, keyboard, or accessibility receiver requested close.
+    Interaction,
 }

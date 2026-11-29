@@ -5,7 +5,7 @@ use dockspace::model::{
     DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
     ItemId, RootId, SurfaceId,
 };
-use dockspace::runtime::{DockspaceDropDirection, DockspaceReceiverRole};
+use dockspace::runtime::paint::{DockspaceDropDirection, DockspaceReceiverRole};
 use dockspace_host_conformance::scenario::{
     CadenceProfile, ItemAlias, JourneyId, MAGNETIC_DOCKING_BASINS, MagneticDockBasin,
     MagneticDockCase, ScenarioAdmission, ScenarioCapability, ScenarioId,
@@ -209,9 +209,11 @@ fn fractional_split_and_contained_layouts_do_not_emit_unaligned_debug_overlays()
 #[test]
 fn ordered_pointer_transport_preserves_explicit_batch_clock_and_unknown_samples() {
     use dockspace::runtime::{
-        DockspaceRuntimeErrorKind, HostPointerCapture, HostPointerEvent, HostPointerInput,
-        HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
-        PointerId,
+        DockspaceErrorKind,
+        pointer::{
+            HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+            HostPointerRoute, PointerDeviceKind, PointerEventMetadata, PointerId,
+        },
     };
 
     let context = Context::default();
@@ -263,7 +265,7 @@ fn ordered_pointer_transport_preserves_explicit_batch_clock_and_unknown_samples(
             )),
         )
         .unwrap_err();
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+    assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
 }
 
 #[test]
@@ -337,7 +339,7 @@ fn stationary_hover_selects_at_its_deadline_across_repainted_outputs_and_keeps_d
             assert!(!dockspace.view().item(FOURTH).unwrap().is_active());
         }
         {
-            use dockspace::runtime::{
+            use dockspace::runtime::pointer::{
                 HostPointerCapture, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
             };
             let surface = dockspace.session.presented_surface(SURFACE).unwrap();
@@ -360,7 +362,9 @@ fn stationary_hover_selects_at_its_deadline_across_repainted_outputs_and_keeps_d
                 ))
                 .unwrap();
             unknown_clock
-                .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+                .complete_unpainted_surfaces(
+                    dockspace::runtime::paint::SurfaceUnavailableReason::Deferred,
+                )
                 .unwrap();
             unknown_clock.commit().unwrap();
             assert_eq!(dockspace.session.pointer_continuation(), Some(wake));

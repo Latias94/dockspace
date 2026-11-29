@@ -1,7 +1,7 @@
 use super::*;
 use std::num::NonZeroUsize;
 
-use dockspace::runtime::{NativeInputStorageLimit, NativeProducerStorageLimit};
+use dockspace::runtime::native::{NativeInputStorageLimit, NativeProducerStorageLimit};
 
 use super::callback_prefix::commit_boundary;
 use crate::work_area::FrozenWorkAreaRoster;

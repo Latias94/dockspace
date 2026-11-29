@@ -4,7 +4,7 @@ use egui::{Color32, CornerRadius, Id, Rect, Response, Ui};
 
 use crate::{ItemId, RootId, SurfaceId, TabBarId, TabGroupDockMode, TabKey};
 
-pub use dockspace::runtime::DockspacePresentationCommandKind;
+pub use dockspace::runtime::paint::DockspacePresentationCommandKind;
 
 mod icons;
 

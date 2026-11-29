@@ -4,7 +4,7 @@ mod pane_input;
 pub(crate) use pane_input::retain_skipped_pane_keyboard;
 
 use dockspace::model::{ItemId, TabKey};
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceVisualId, PanePaintRecord, SurfacePaintProgramOperation as Operation,
     SurfacePaintProgramStep as Step, SurfaceTabInput, SurfaceTabNavigation,
 };
@@ -286,7 +286,10 @@ fn navigation_chunk<'a>(
     group: FocusedGroup,
     keys: &'a [TabKeyInput],
     selection: Option<(DockspaceVisualId, TabKey)>,
-) -> Option<(dockspace::runtime::PreparedSurfaceAction, &'a [TabKeyInput])> {
+) -> Option<(
+    dockspace::runtime::paint::PreparedSurfaceAction,
+    &'a [TabKeyInput],
+)> {
     let keys = if group.control.header().is_some() {
         keys
     } else {
@@ -554,7 +557,7 @@ fn prepare_navigation(
     group: FocusedGroup,
     inputs: &[TabKeyInput],
     selection: Option<(DockspaceVisualId, TabKey)>,
-) -> Option<dockspace::runtime::PreparedSurfaceAction> {
+) -> Option<dockspace::runtime::paint::PreparedSurfaceAction> {
     let first = inputs.first()?;
     let mut source = group.control.header();
     let mut selected = None;

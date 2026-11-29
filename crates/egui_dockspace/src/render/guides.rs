@@ -1,6 +1,6 @@
 //! Core-derived four-way and center docking-guide rendering.
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceDropDirection, DockspaceGuideScope, DropAffordanceClusterPaintRecord,
     DropAffordanceTargetPaintRecord,
 };

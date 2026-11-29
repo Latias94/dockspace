@@ -139,7 +139,7 @@ fn persistent_session(
     item_count: u64,
     propagation: ResizePropagation,
 ) -> DockspaceSession {
-    use crate::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use crate::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     let mut bootstrap = DockspaceDocumentBootstrap::new(DockspaceDocumentId::from_bytes([5; 16]));
     for id in 1..=item_count {

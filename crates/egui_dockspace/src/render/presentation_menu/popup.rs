@@ -1,6 +1,6 @@
 //! Product menus retain their source coordinates inside a viewport-wide overlay.
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceVisualId, SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
     SurfacePaintProgramStep as Step,
 };
@@ -17,7 +17,7 @@ use super::keyboard;
 struct MenuRun {
     instance: Id,
     popup: Id,
-    workspace: dockspace::runtime::DockspaceWorkspaceStamp,
+    workspace: dockspace::runtime::paint::DockspaceWorkspaceStamp,
     surface: dockspace::model::SurfaceId,
     visual: DockspaceVisualId,
     toggled_in: Option<(ViewportId, u64)>,
@@ -117,7 +117,7 @@ pub(super) fn show(
     source: &Ui,
     instance: Id,
     surface: dockspace::model::SurfaceId,
-    workspace: dockspace::runtime::DockspaceWorkspaceStamp,
+    workspace: dockspace::runtime::paint::DockspaceWorkspaceStamp,
     visual: DockspaceVisualId,
     popup: Id,
     anchor: &Response,

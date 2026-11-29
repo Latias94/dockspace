@@ -11,13 +11,16 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::{
-    DockspaceCloseInertReason, DockspaceCloseResolution, DockspacePresentationTransition,
-    DockspacePresentationTransitionResult, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostWorkAreaToken, NativeCloseState, NativeCreateReadiness, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspacePresentationTransition, DockspacePresentationTransitionResult, DockspaceSession,
+    HostFrameReport, HostInputOutcome,
+    close::{DockspaceCloseInertReason, DockspaceCloseResolution},
+    native::{
+        HostWorkAreaToken, NativeCloseState, NativeCreateReadiness, NativeEffectAcknowledgement,
+        NativeEffectOperation, NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
+        NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 use eframe::egui;
 use egui_dockspace::{DockStyle, DockspaceActionStatus, PaneView};
@@ -539,8 +542,8 @@ fn present_geometry(state: &mut NativeRuntimeState<Panes>, bounds: LogicalRect) 
             )
             .unwrap();
         let plan = match frame.frame.surface_work(surface).unwrap() {
-            dockspace::runtime::SurfaceWork::Ready(plan) => plan,
-            dockspace::runtime::SurfaceWork::Deferred(reason) => {
+            dockspace::runtime::paint::SurfaceWork::Ready(plan) => plan,
+            dockspace::runtime::paint::SurfaceWork::Deferred(reason) => {
                 panic!("measured surface {surface:?} deferred: {reason:?}")
             }
         };
@@ -1756,9 +1759,9 @@ fn dock_submission_preserves_phase_errors_outside_foreign_action_authority() {
         assert_eq!(
             error.kind(),
             if replacement_submitted {
-                dockspace::runtime::DockspaceRuntimeErrorKind::OperationConflict
+                dockspace::runtime::DockspaceErrorKind::OperationConflict
             } else {
-                dockspace::runtime::DockspaceRuntimeErrorKind::HostProtocol
+                dockspace::runtime::DockspaceErrorKind::HostProtocol
             }
         );
         drop(frame);
@@ -1895,7 +1898,7 @@ fn style_requests_share_the_command_slot_and_publish_only_after_commit() {
 
 #[test]
 fn candidate_style_and_core_geometry_encode_together_across_repeat_passes() {
-    use dockspace::runtime::{
+    use dockspace::runtime::paint::{
         SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
     };
 
@@ -2141,7 +2144,7 @@ fn style_updates_preserve_custom_core_only_settings() {
 fn request_plan(
     state: &mut NativeRuntimeState<Panes>,
     item: ItemId,
-) -> dockspace::runtime::DockspaceClosePlan {
+) -> dockspace::runtime::close::DockspaceClosePlan {
     let state_receipt = state
         .request_command(NativeCommand::CloseItem { item })
         .unwrap();
@@ -2220,10 +2223,9 @@ fn deferred_veto_and_close_reopen_keep_pane_data_and_exact_request_receipts() {
     assert!(matches!(
         take(&state_receipt),
         NativeActionStatus::CloseDecisionProcessed {
-            application: Some(Ok(dockspace::runtime::DockspaceCloseOutcome::ItemClosed {
-                item: FIRST,
-                ..
-            })),
+            application: Some(Ok(
+                dockspace::runtime::close::DockspaceCloseOutcome::ItemClosed { item: FIRST, .. }
+            )),
             changed: true,
             ..
         }
@@ -2312,10 +2314,12 @@ fn root_close_requires_all_votes_before_one_atomic_removal() {
                 status,
                 NativeActionStatus::CloseDecisionProcessed {
                     changed: true,
-                    application: Some(Ok(dockspace::runtime::DockspaceCloseOutcome::RootClosed {
-                        root: ROOT,
-                        ..
-                    })),
+                    application: Some(Ok(
+                        dockspace::runtime::close::DockspaceCloseOutcome::RootClosed {
+                            root: ROOT,
+                            ..
+                        }
+                    )),
                     ..
                 }
             ));

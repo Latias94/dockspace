@@ -7,12 +7,17 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeEffectOperation,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerRoster,
-    NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeEffectOperation, NativeHostCapabilities,
+        NativeHostCapability, NativeHostErrorKind, NativePointerRoster, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

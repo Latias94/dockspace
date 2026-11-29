@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeCreateEffectAcknowledgement, NativeSurfaceBinding, NativeWindowBinding,
 };
 use eframe::{
@@ -1238,12 +1238,18 @@ mod tests {
         DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
     };
     use dockspace::policy::DockPolicy;
-    use dockspace::runtime::{
-        DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken, NativeCloseState,
-        NativeEffectAcknowledgement, NativeEffectOperation, NativeMonotonicClock,
-        NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
-        NativeWindowPlacement, NativeWindowPresentationState, NativeWorkAreaRoster,
-        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    use dockspace::{
+        model::NativeWindowPlacement,
+        runtime::{
+            DockspaceSession, HostFrameReport, HostInputOutcome,
+            native::{
+                HostWindowToken, NativeCloseState, NativeEffectAcknowledgement,
+                NativeEffectOperation, NativeMonotonicClock, NativePointerRoster,
+                NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+                NativeWindowPresentationState, NativeWorkAreaRoster,
+            },
+            paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
+        },
     };
     use eframe::{
         NativeViewportFocusStatus, NativeViewportPointerPassthroughStatus,

@@ -8,15 +8,23 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, DockspaceSubmittedAction,
-    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerButton, PointerId, PresentedDockReceiver,
-    PresentedDockspaceSurface, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, DockspaceSubmittedAction, HostFrameReport,
+    HostInputOutcome,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerId, PresentedDockReceiver,
+        PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -189,7 +197,7 @@ fn assert_rejected(
     report: &HostFrameReport,
     submitted: DockspaceSubmittedAction,
     surface: SurfaceId,
-    reason: dockspace::runtime::LogicalSurfaceRejection,
+    reason: dockspace::model::LogicalSurfaceRejection,
 ) {
     assert_eq!(
         report.submitted_action_outcome(submitted),
@@ -235,7 +243,7 @@ fn logical_surface_journey_preserves_unaffected_presented_authority() {
     let (empty, _, output) = paint(&mut session, S2, None);
     assert!(empty.records.iter().any(
         |record| matches!(record, OwnedRecord::Geometry { visual, .. }
-                if visual.kind() == dockspace::runtime::DockspaceVisualKind::Tabs)
+                if visual.kind() == dockspace::runtime::paint::DockspaceVisualKind::Tabs)
     ));
     assert!(
         !empty

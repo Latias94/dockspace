@@ -147,7 +147,7 @@ fn same_physical_window_rebind_rejects_a_received_destroyed_receipt() {
         .unwrap()
         .successor();
     frame
-        .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+        .complete_unpainted_surfaces(dockspace::runtime::paint::SurfaceUnavailableReason::Deferred)
         .unwrap();
     bridge.push_record(HostRecord::WindowEvent(NativeWindowEventRecord::for_test(
         1,
@@ -241,7 +241,7 @@ fn awaiting_physical_window_rebind_preserves_one_terminal_owner() {
     let mut frame = session.begin_host_frame().unwrap();
     frame.submit_layout_reset(&reset).unwrap();
     frame
-        .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+        .complete_unpainted_surfaces(dockspace::runtime::paint::SurfaceUnavailableReason::Deferred)
         .unwrap();
     let (report, _) = bridge
         .commit_host_frame_with_staging(frame, false, None)
@@ -489,25 +489,27 @@ fn bindings() -> (NativeSurfaceBinding, NativeSurfaceBinding) {
     let mut session = DockspaceSession::from_layout(layout, DockPolicy::default())
         .expect("test session initializes");
     session
-        .enable_managed_native_host(dockspace::runtime::NativePointerRoster::Exact(Vec::new()))
+        .enable_managed_native_host(dockspace::runtime::native::NativePointerRoster::Exact(
+            Vec::new(),
+        ))
         .expect("native host enrolls");
     session
         .register_native_root(
             SurfaceId::new(1),
-            dockspace::runtime::HostWindowToken::new(1),
+            dockspace::runtime::native::HostWindowToken::new(1),
         )
         .expect("first root registers");
     session
         .register_native_root(
             SurfaceId::new(2),
-            dockspace::runtime::HostWindowToken::new(2),
+            dockspace::runtime::native::HostWindowToken::new(2),
         )
         .expect("second root registers");
     let mut frame = session
         .begin_host_frame()
         .expect("registration frame begins");
     frame
-        .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+        .complete_unpainted_surfaces(dockspace::runtime::paint::SurfaceUnavailableReason::Deferred)
         .expect("registration surfaces settle");
     let report = frame.commit().expect("registration frame commits");
     let mut found = report.inputs().iter().filter_map(|input| match input {
@@ -535,10 +537,12 @@ pub(super) fn workspace_root_fixture() -> (DockspaceSession, NativeHostBridge, N
 {
     use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalRect, ScaleFactor};
     use dockspace::runtime::{
-        HostInputOutcome, HostWindowToken, NativeCloseState, NativePointerRoster,
-        NativeReceiverAnswer, NativeWindowInputState, NativeWindowPresentationState,
-        NativeWorkAreaRoster, SurfacePresentationResult, SurfaceUnavailableReason,
-        UniformSurfaceMetrics,
+        HostInputOutcome,
+        native::{
+            HostWindowToken, NativeCloseState, NativePointerRoster, NativeReceiverAnswer,
+            NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
     };
 
     let mut session = DockspaceSession::from_layout(
@@ -648,7 +652,7 @@ pub(super) fn workspace_root_fixture() -> (DockspaceSession, NativeHostBridge, N
 
 #[test]
 fn workspace_root_continuation_moves_the_route_and_preserves_only_physical_authority() {
-    use dockspace::runtime::{NativeEffectOperation, SurfaceUnavailableReason};
+    use dockspace::runtime::{native::NativeEffectOperation, paint::SurfaceUnavailableReason};
 
     let (mut session, bridge, predecessor) = workspace_root_fixture();
     let reset = session
@@ -730,7 +734,7 @@ fn workspace_root_continuation_moves_the_route_and_preserves_only_physical_autho
 
 #[test]
 fn workspace_root_continuation_preserves_bootstrap_and_rejects_invalid_publication() {
-    use dockspace::runtime::{NativeReceiverAnswer, SurfaceUnavailableReason};
+    use dockspace::runtime::{native::NativeReceiverAnswer, paint::SurfaceUnavailableReason};
 
     for target_conflict in [true, false] {
         let (mut session, bridge, predecessor) = workspace_root_fixture();

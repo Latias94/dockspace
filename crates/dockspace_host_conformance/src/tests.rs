@@ -9,33 +9,48 @@ use dockspace::model::{
     DockspaceView, FloatingPresentationId, ItemId, RootId, SurfaceId, WorkspaceVersion,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{
-    ContainedPaintRecord, ContainedResizeDirection, DockspaceCloseOutcome, DockspaceClosePlan,
-    DockspaceCloseResolution, DockspaceDragDecoration, DockspaceDragPreview,
-    DockspaceDropDirection, DockspaceDropEligibility, DockspaceHostFrame,
-    DockspaceInteractionError, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceRuntimeError, DockspaceSession, DockspaceVisualKind, DropAffordanceTargetPaintRecord,
-    DropGuidePaintRecord, HostCloseRequestOrigin, HostFrameReport, HostInputOutcome,
-    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, HostSurfaceCommitStatus, HostWindowToken, HostWorkAreaToken,
-    NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectOutbox, NativeEffectRequest,
-    NativeGlobalFocus, NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeRegionWindowHit, NativeScrollReceiverChallenge, NativeSurfaceBinding,
-    NativeWindowBinding, NativeWindowClientGeometry, NativeWindowFacts, NativeWindowFactsSample,
-    NativeWindowHit, NativeWindowInputState, NativeWindowObservationOutbox, NativeWindowPlacement,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster, PanePaintRecord,
-    PointerButton, PointerCancelReason, PointerId, PresentedDockReceiver,
-    PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
-    ScrollMomentum, ScrollPhase, ScrollSequenceId, SplitterJunctionPaintRecord,
-    SplitterPaintRecord, SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePaintPlan, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
-    SurfaceSplitterAdjustment, SurfaceUnavailableReason, TabBarPaintRecord, TabPaintRecord,
-    TabStripMetrics, UniformSurfaceMetrics, compile_native_window_facts, resolve_region_window_hit,
+use dockspace::{
+    model::NativeWindowPlacement,
+    runtime::{
+        DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
+        HostInputOutcome, HostSurfaceCommitStatus,
+        close::{
+            DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseResolution,
+            HostCloseRequestOrigin,
+        },
+        native::{
+            HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeDesktopPointerLocation,
+            NativeDesktopPosition, NativeEffectAcknowledgement, NativeEffectOperation,
+            NativeEffectOutbox, NativeEffectRequest, NativeGlobalFocus, NativeHostCapabilities,
+            NativeHostCapability, NativeHostErrorKind, NativePointerEvent, NativePointerHover,
+            NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+            NativeReceiverPurpose, NativeReceiverQuery, NativeRegionWindowHit,
+            NativeScrollReceiverChallenge, NativeSurfaceBinding, NativeWindowBinding,
+            NativeWindowClientGeometry, NativeWindowFacts, NativeWindowFactsSample,
+            NativeWindowHit, NativeWindowInputState, NativeWindowObservationOutbox,
+            NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+            compile_native_window_facts, resolve_region_window_hit,
+        },
+        paint::{
+            ContainedPaintRecord, ContainedResizeDirection, DockspaceDragDecoration,
+            DockspaceDragPreview, DockspaceDropDirection, DockspaceDropEligibility,
+            DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+            DockspaceVisualKind, DropAffordanceTargetPaintRecord, DropGuidePaintRecord,
+            PanePaintRecord, SplitterJunctionPaintRecord, SplitterPaintRecord,
+            SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+            SurfacePaintPlan, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+            SurfacePresentationArtifact, SurfacePresentationResult, SurfaceSplitterAdjustment,
+            SurfaceUnavailableReason, TabBarPaintRecord, TabPaintRecord, TabStripMetrics,
+            UniformSurfaceMetrics,
+        },
+        pointer::{
+            DockspaceInteractionError, DockspaceManipulationDelivery, DockspaceManipulationStatus,
+            HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+            HostPointerRoute, PointerButton, PointerCancelReason, PointerId, PresentedDockReceiver,
+            PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
+            ScrollMomentum, ScrollPhase, ScrollSequenceId,
+        },
+    },
 };
 
 mod pane_visibility;
@@ -238,7 +253,7 @@ impl DeterministicHost {
 
     fn run_native(
         &mut self,
-        resolve: impl FnMut(dockspace::runtime::NativeReceiverQuery) -> NativeReceiverAnswer,
+        resolve: impl FnMut(dockspace::runtime::native::NativeReceiverQuery) -> NativeReceiverAnswer,
         mutate: impl FnOnce(&mut DockspaceHostFrame<'_>),
     ) -> HostFrameReport {
         let mut frame = self
@@ -1511,7 +1526,10 @@ fn native_window_observations_preserve_both_scales_and_emit_create_receipts_once
         visible: Some(true),
         ..NativeWindowFactsSample::default()
     })
-    .with_create_readiness(dockspace::runtime::NativeCreateReadiness::Created, None);
+    .with_create_readiness(
+        dockspace::runtime::native::NativeCreateReadiness::Created,
+        None,
+    );
     assert_eq!(
         facts,
         NativeWindowFacts::live()
@@ -1519,12 +1537,15 @@ fn native_window_observations_preserve_both_scales_and_emit_create_receipts_once
             .with_content_bounds(fixture.child_placement)
             .with_native_scale_factor(native)
             .with_presentation_scale_factor(renderer)
-            .with_create_readiness(dockspace::runtime::NativeCreateReadiness::Created, None)
+            .with_create_readiness(
+                dockspace::runtime::native::NativeCreateReadiness::Created,
+                None
+            )
     );
     let mut observations = NativeWindowObservationOutbox::new(child.window());
     assert_eq!(observations.observe(facts), Some(facts));
     let acknowledged = facts.with_create_readiness(
-        dockspace::runtime::NativeCreateReadiness::Created,
+        dockspace::runtime::native::NativeCreateReadiness::Created,
         Some(receipt),
     );
     assert_eq!(observations.observe(acknowledged), Some(acknowledged));
@@ -1556,7 +1577,7 @@ fn native_window_observations_preserve_both_scales_and_emit_create_receipts_once
 
 #[test]
 fn native_window_focus_survives_a_locally_ready_snapshot_without_minimized_state() {
-    use dockspace::runtime::NativeLocalReadiness;
+    use dockspace::runtime::native::NativeLocalReadiness;
 
     let mut fixture = ManagedLifecycleScenarioFixture::new();
     let window = fixture.root.window();
@@ -2092,7 +2113,7 @@ impl ManagedLifecycleScenarioFixture {
         &mut self,
     ) -> (
         NativeSurfaceBinding,
-        dockspace::runtime::NativeCreateEffectAcknowledgement,
+        dockspace::runtime::native::NativeCreateEffectAcknowledgement,
     ) {
         let (child, effect) = self.request_child_effect();
         let acknowledgement = match effect.accepted() {
@@ -2142,7 +2163,7 @@ impl ManagedLifecycleScenarioFixture {
     fn present_hidden_child(
         &mut self,
         child: NativeSurfaceBinding,
-        acknowledgement: dockspace::runtime::NativeCreateEffectAcknowledgement,
+        acknowledgement: dockspace::runtime::native::NativeCreateEffectAcknowledgement,
     ) {
         self.publish_hidden_child(child, Some(acknowledgement));
     }
@@ -2150,7 +2171,7 @@ impl ManagedLifecycleScenarioFixture {
     fn publish_hidden_child(
         &mut self,
         child: NativeSurfaceBinding,
-        acknowledgement: Option<dockspace::runtime::NativeCreateEffectAcknowledgement>,
+        acknowledgement: Option<dockspace::runtime::native::NativeCreateEffectAcknowledgement>,
     ) {
         self.host.report_managed_native_snapshot(
             [
@@ -2162,7 +2183,7 @@ impl ManagedLifecycleScenarioFixture {
                         NativeWindowPresentationState::Hidden,
                     )
                     .with_create_readiness(
-                        dockspace::runtime::NativeCreateReadiness::Created,
+                        dockspace::runtime::native::NativeCreateReadiness::Created,
                         acknowledgement,
                     ),
                 ),
@@ -2385,7 +2406,10 @@ fn scenario_child_facts(
 ) -> NativeWindowFacts {
     let scale = ScaleFactor::new(1.0).expect("the child scale is valid");
     NativeWindowFacts::live()
-        .with_create_readiness(dockspace::runtime::NativeCreateReadiness::Prepared, None)
+        .with_create_readiness(
+            dockspace::runtime::native::NativeCreateReadiness::Prepared,
+            None,
+        )
         .with_content_bounds(bounds)
         .with_outer_bounds(bounds)
         .with_native_scale_factor(scale)

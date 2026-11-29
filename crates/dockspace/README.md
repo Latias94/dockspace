@@ -50,7 +50,7 @@ use dockspace::model::{
     ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{PointerButton, SurfacePresentationResult};
+use dockspace::runtime::{paint::SurfacePresentationResult, pointer::PointerButton};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let surface = SurfaceId::new(1);

@@ -8,8 +8,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspaceSession, HostFrameReport, HostInputOutcome, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
+        UniformSurfaceMetrics,
+    },
 };
 
 const A: SurfaceId = SurfaceId::new(1);

@@ -12,15 +12,23 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceHostFrame,
-    DockspaceNativeSurfaceHosting, DockspacePersistenceErrorKind, DockspaceSession,
-    DockspaceSurfacePresentationPreference, DockspaceWindowPresentationPreference, HostFrameReport,
-    HostInputOutcome, HostWindowToken, HostWorkAreaToken, NativeCloseState,
-    NativeCreateEffectAcknowledgement, NativeCreateReadiness, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
-    NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster, PaintedSurfaceOutput,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeCreateEffectAcknowledgement,
+        NativeCreateReadiness, NativeEffectAcknowledgement, NativeEffectOperation,
+        NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    persistence::{
+        DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceNativeSurfaceHosting,
+        DockspacePersistenceErrorKind, DockspaceSurfacePresentationPreference,
+        DockspaceWindowPresentationPreference,
+    },
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x70; 16]);

@@ -9,14 +9,19 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDropDirection as Direction, DockspaceGuideScope as Scope, DockspaceHostFrame,
-    DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PaneOverflowPolicy, PointerButton as Button, PointerCancelReason,
-    PointerDeviceKind, PointerEventMetadata, PointerId, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    paint::{
+        DockspaceDropDirection as Direction, DockspaceGuideScope as Scope, DockspacePreviewVisual,
+        DockspaceReceiverDescriptor, PaneOverflowPolicy, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabStripMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerCancelReason, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

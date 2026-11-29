@@ -3,7 +3,10 @@
 use super::*;
 use crate::platform::frame::{BindingRetirementOrigin, NativeCreatePhase};
 use crate::platform::registry::ViewportAdmission;
-use crate::runtime::{HostInputOutcome, SurfacePaintDisposition, SurfacePaintProgramOperation};
+use crate::runtime::{
+    HostInputOutcome,
+    paint::{SurfacePaintDisposition, SurfacePaintProgramOperation},
+};
 
 const SECOND_HOST: SurfaceId = SurfaceId::new(2);
 const SECOND_ROOT: RootId = RootId::new(3);
@@ -150,7 +153,7 @@ fn multiple_pending_children() -> (
                 .with_close(NativeCloseState::Clear, None)
                 .with_presentation(NativeWindowPresentationState::Hidden)
                 .with_create_readiness(
-                    crate::runtime::NativeCreateReadiness::Created,
+                    crate::runtime::native::NativeCreateReadiness::Created,
                     Some(created),
                 ),
         ));
@@ -161,7 +164,10 @@ fn multiple_pending_children() -> (
     for (_, facts) in &mut observed {
         *facts = facts
             .with_presentation(NativeWindowPresentationState::Visible)
-            .with_create_readiness(crate::runtime::NativeCreateReadiness::Prepared, None);
+            .with_create_readiness(
+                crate::runtime::native::NativeCreateReadiness::Prepared,
+                None,
+            );
     }
     observe_all(&mut session, hosts, host_facts, &observed);
     assert_eq!(session.engine.workspace(), &source);

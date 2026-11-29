@@ -7,10 +7,15 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
 };
 use dockspace::runtime::{
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostWindowToken, NativeMonotonicClock, NativePointerRoster, NativeReceiverPurpose,
-    NativeReceiverQuery, NativeWindowHit, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-    SurfacePresentationArtifact, SurfacePresentationResult, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeMonotonicClock, NativePointerRoster, NativeReceiverPurpose,
+        NativeReceiverQuery, NativeWindowHit,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationArtifact, SurfacePresentationResult, UniformSurfaceMetrics,
+    },
 };
 
 use super::super::super::{
@@ -249,7 +254,7 @@ fn device_removal_retries_then_scrolls_the_overflowing_strip_with_a_fresh_identi
     native
         .report_snapshot(
             [(binding, ready_window_facts(0.0))],
-            dockspace::runtime::NativeWorkAreaRoster::Unknown,
+            dockspace::runtime::native::NativeWorkAreaRoster::Unknown,
             test_managed_capabilities(),
         )
         .unwrap();

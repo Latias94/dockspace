@@ -6,13 +6,16 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken,
-    NativeCloseState, NativeDesktopPointerLocation, NativeDesktopPosition, NativeEffectOperation,
-    NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReportStorageLimit,
-    NativeWindowFacts, NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
-    PointerButton, PointerId, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeDesktopPointerLocation,
+        NativeDesktopPosition, NativeEffectOperation, NativeInputStorageLimit, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeReportStorageLimit, NativeWindowFacts,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
+    pointer::{PointerButton, PointerId},
 };
 use std::num::NonZeroUsize;
 
@@ -219,17 +222,17 @@ fn input_fixture(effect_slots: usize) -> InputFixture {
     let mut report = complete(
         session
             .begin_native_host_frame(|query| match query {
-                dockspace::runtime::NativeReceiverQuery::WindowHit(query)
+                dockspace::runtime::native::NativeReceiverQuery::WindowHit(query)
                     if query.window() == binding.window() =>
                 {
-                    NativeReceiverAnswer::WindowHit(dockspace::runtime::NativeWindowHit::Surface(
-                        artifact,
-                    ))
+                    NativeReceiverAnswer::WindowHit(
+                        dockspace::runtime::native::NativeWindowHit::Surface(artifact),
+                    )
                 }
-                dockspace::runtime::NativeReceiverQuery::WindowHit(_) => {
+                dockspace::runtime::native::NativeReceiverQuery::WindowHit(_) => {
                     NativeReceiverAnswer::Unknown
                 }
-                dockspace::runtime::NativeReceiverQuery::Surface(query) => query
+                dockspace::runtime::native::NativeReceiverQuery::Surface(query) => query
                     .bind_receiver(&receiver)
                     .map_or(NativeReceiverAnswer::Unknown, NativeReceiverAnswer::Dock),
             })

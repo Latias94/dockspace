@@ -9,11 +9,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostWindowToken, NativeHostCapabilities, NativeHostCapability,
-    NativeInputBudget, NativeMonotonicClock, NativePointerRoster, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativeInputBudget,
+        NativeMonotonicClock, NativePointerRoster, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -171,7 +173,7 @@ fn layout_reset_preserves_native_snapshot_settlement_and_retry_watermarks() {
                         .defer_surface(SURFACE, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame
                     .commit()
@@ -332,7 +334,8 @@ fn retained_root_predecessors_quiesce_through_the_original_native_prefix_after_r
 mod document_restore {
     use super::*;
     use dockspace::runtime::{
-        DockspaceDocumentBootstrap, DockspaceDocumentId, NativeGlobalFocus, NativeHostErrorKind,
+        native::{NativeGlobalFocus, NativeHostErrorKind},
+        persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
     };
 
     const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x73; 16]);

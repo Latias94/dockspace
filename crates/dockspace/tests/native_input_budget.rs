@@ -5,9 +5,13 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, PointerId, SurfaceUnavailableReason,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    },
+    paint::SurfaceUnavailableReason,
+    pointer::PointerId,
 };
 use std::time::Duration;
 

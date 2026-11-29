@@ -10,17 +10,22 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DockPresentationConfig, DockspaceHostFrame,
-    DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
-    DockspaceReceiverDescriptor, DockspaceReceiverRole as Role, DockspaceRuntimeErrorKind,
-    DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome, HostPointerCapture,
-    HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind as Device,
-    PointerEventMetadata, PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult as Disposition, SurfaceUnavailableReason, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, DockPresentationConfig, DockspaceReceiverDescriptor,
+        DockspaceReceiverRole as Role, PaintedSurfaceOutput, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult as Disposition, SurfaceUnavailableReason, TabStripControlMetric,
+        TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationStatus as Status,
+        DockspaceTouchEvent, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton as Button,
+        PointerDeviceKind as Device, PointerEventMetadata, PointerId, PresentedDockReceiver,
+        PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -651,7 +656,7 @@ fn false_touch_drag_absence_rejects_atomically_and_corrected_press_retries_once(
             .with_metadata(PointerEventMetadata::new(Device::Touch, Duration::ZERO)),
         )
         .expect_err("Drag EmptyLane cannot conceal the expanded touch resize winner");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+    assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
     drop(rejected);
     assert_eq!(durable(&session), before);
     assert!(!session.has_active_gesture());

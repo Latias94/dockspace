@@ -30,15 +30,15 @@ fn product_layout_and_views_retain_double_precision_split_weights() {
         ],
     )
     .unwrap();
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(MAIN_ROOT, split),
-    )])
-    .unwrap();
-    let weights = layout
+    let layout = DockspaceLayout::single_surface(MAIN_SURFACE, MAIN_ROOT, split).unwrap();
+    let root = layout
         .view()
-        .root(MAIN_ROOT)
+        .surface(MAIN_SURFACE)
         .unwrap()
+        .main_root()
+        .unwrap();
+    assert_eq!(root.id(), MAIN_ROOT);
+    let weights = root
         .content()
         .unwrap()
         .split()
@@ -149,20 +149,16 @@ fn product_layout_builds_central_nary_contained_and_rootless_topology() {
 
 #[test]
 fn product_layout_rejects_invalid_stable_declarations() {
-    let duplicate_item = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(
-            MAIN_ROOT,
-            DockspaceNode::equal_split(
-                DockspaceAxis::Vertical,
-                [
-                    DockspaceNode::tabs([ItemId::new(7)]),
-                    DockspaceNode::tabs([ItemId::new(7)]),
-                ],
-            )
-            .expect("the split shape itself is valid"),
-        ),
-    )])
+    let duplicate_item = DockspaceLayout::single(
+        DockspaceNode::equal_split(
+            DockspaceAxis::Vertical,
+            [
+                DockspaceNode::tabs([ItemId::new(7)]),
+                DockspaceNode::tabs([ItemId::new(7)]),
+            ],
+        )
+        .expect("the split shape itself is valid"),
+    )
     .expect_err("one stable item cannot appear in two leaves");
     assert_eq!(
         duplicate_item,

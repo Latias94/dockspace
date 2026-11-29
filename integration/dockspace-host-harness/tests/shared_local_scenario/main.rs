@@ -9,11 +9,14 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceHostFrame, DockspaceSession, HostCloseRequestOrigin,
-    HostFrameReport, HostInputOutcome, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::HostCloseRequestOrigin,
+    paint::{
+        ContainedResizeDirection, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_conformance::scenario::{
     ItemAlias, LOCAL_TAB_CLOSE_SPLITTER_AND_CONTAINED, NATIVE_CREATE_REDOCK_RETIREMENT,

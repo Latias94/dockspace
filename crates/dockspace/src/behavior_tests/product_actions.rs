@@ -3,19 +3,24 @@ use crate::geometry::{LogicalRect, LogicalSize, PhysicalRect, ScaleFactor};
 use crate::ids::TabKey;
 use crate::ids::{FloatingPresentationId, ItemId, RootId, SurfaceId};
 use crate::model::{
-    DockAnchor, DockEdge, DockFraction, DockPlacement, DockspaceActionOutcome,
+    DockAnchor, DockEdge, DockFraction, DockMoveSource, DockPlacement, DockspaceActionOutcome,
     DockspaceActionRejection, DockspaceAxis, DockspaceContainedLayout, DockspaceLayout,
     DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, NativeWindowPlacement,
 };
 use crate::runtime::{
-    DockPresentationConfig, DockspaceCloseRequestRejection, DockspaceHostFrame,
-    DockspacePresentationCommand, DockspacePresentationTransitionResult, DockspaceRuntimeErrorKind,
-    DockspaceSession, HostCloseRequestOrigin, HostFrameReport, HostInputOutcome, HostWindowToken,
-    HostWorkAreaToken, NativeEffectOperation, NativeHostCapabilities, NativeHostCapability,
-    NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspacePresentationTransitionResult,
+    DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{DockspaceCloseRequestRejection, HostCloseRequestOrigin},
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeEffectOperation, NativeHostCapabilities,
+        NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockPresentationConfig, DockspacePresentationCommand, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 
 mod focus;
@@ -569,13 +574,14 @@ fn submitted_action_token_does_not_cross_rollback_frame_attempts() {
 }
 
 #[test]
-fn prepared_move_root_to_new_window_rejects_a_newer_workspace_revision() {
+fn prepared_native_root_move_rejects_a_newer_workspace_revision() {
     let mut session = session();
     let expected = session.version();
     let placement = NativeWindowPlacement::new(
         PhysicalRect::new(900.0, 120.0, 420.0, 320.0).expect("native placement validates"),
     );
-    let prepared = session.prepare_move_root_to_new_window(CONTAINED_ROOT, placement);
+    let prepared =
+        session.prepare_move_to_new_window(DockMoveSource::Root(CONTAINED_ROOT), placement);
 
     let mut frame = session
         .begin_host_frame()
@@ -1699,7 +1705,7 @@ fn prepared_product_actions_are_bound_to_the_preparing_session() {
     let error = frame
         .submit_prepared_action(prepared)
         .expect_err("foreign prepared action is rejected");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
 
     frame
         .select_item_current(SECOND)
@@ -2386,7 +2392,7 @@ fn product_close_requests_are_revision_and_session_bound() {
     let error = frame
         .submit_prepared_close_request(foreign)
         .expect_err("a prepared close request cannot cross sessions");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
 
     let mut frame = primary.begin_host_frame().expect("root close frame begins");
     frame
@@ -2473,7 +2479,7 @@ fn terminal_configuration_commits_after_semantic_actions() {
             },
             HostInputOutcome::PresentationConfigReplaced {
                 changed: true,
-                revision: dockspace::runtime::PresentationConfigRevision::new(1),
+                revision: dockspace::runtime::paint::PresentationConfigRevision::new(1),
             },
         ]
     );
@@ -2517,7 +2523,7 @@ fn terminal_configuration_is_rollbackable_and_rejects_later_semantic_input() {
     let error = rejected
         .select_item_current(SECOND)
         .expect_err("semantic input cannot follow terminal configuration");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+    assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
     drop(rejected);
     assert_eq!(session.policy(), &initial_policy);
     assert_eq!(session.presentation_config(), &initial_presentation);

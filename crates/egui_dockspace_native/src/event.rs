@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use dockspace::geometry::{PhysicalPoint, PhysicalSize, ScaleFactor};
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeLocalCoordinates, NativeLocalGeometry, NativeLocalPointerFact,
     NativeLocalPointerLocation, NativeLocalPointerSample, NativeSurfaceBinding,
     NativeWindowBinding,
@@ -656,13 +656,19 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-        NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
-        NativePointerLocation, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-        NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
-        ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
-        SurfaceUnavailableReason,
+        DockspaceSession,
+        native::{
+            HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+            NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover,
+            NativePointerInput, NativePointerLocation, NativePointerOwner, NativePointerRoster,
+            NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        paint::SurfaceUnavailableReason,
+        pointer::{
+            PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId, ScrollDelta,
+            ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+        },
     };
     use winit::dpi::{PhysicalPosition, PhysicalSize as WinitPhysicalSize};
     use winit::event::{
@@ -723,8 +729,8 @@ mod tests {
             .unwrap();
         session
             .configure_managed_native_capabilities(
-                dockspace::runtime::NativeHostCapabilities::none_supported()
-                    .with(dockspace::runtime::NativeHostCapability::AuthoritativeInventory),
+                dockspace::runtime::native::NativeHostCapabilities::none_supported()
+                    .with(dockspace::runtime::native::NativeHostCapability::AuthoritativeInventory),
             )
             .unwrap();
         session
@@ -744,7 +750,7 @@ mod tests {
         measure
             .measure_surface(
                 surface,
-                dockspace::runtime::UniformSurfaceMetrics::new(
+                dockspace::runtime::paint::UniformSurfaceMetrics::new(
                     dockspace::geometry::LogicalRect::new(0.0, 0.0, 800.0, 600.0).unwrap(),
                     dockspace::geometry::LogicalSize::new(32.0, 24.0).unwrap(),
                     80.0,
@@ -771,7 +777,7 @@ mod tests {
         session
             .report_surface_presentation(
                 output,
-                dockspace::runtime::SurfacePresentationResult::Presented,
+                dockspace::runtime::paint::SurfacePresentationResult::Presented,
             )
             .unwrap();
         let mut presented = session
@@ -1117,10 +1123,12 @@ mod tests {
                     NativePointerOwner::Native(binding.window()),
                     NativePointerOwner::Native(binding.window()),
                 )
-                .with_metadata(dockspace::runtime::PointerEventMetadata::new(
-                    dockspace::runtime::PointerDeviceKind::Mouse,
-                    captured_at,
-                ))
+                .with_metadata(
+                    dockspace::runtime::pointer::PointerEventMetadata::new(
+                        dockspace::runtime::pointer::PointerDeviceKind::Mouse,
+                        captured_at,
+                    )
+                )
             )
         );
     }

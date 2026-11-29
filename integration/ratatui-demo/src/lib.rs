@@ -22,10 +22,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceDropDirection, DockspaceRuntimeError, HostPointerCapture,
-    PointerButton, PointerCancelReason, ScrollDelta, SurfacePresentationResult, TabListMenuMetrics,
-    TabStripControlKind, TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement,
-    TabStripMetrics,
+    DockspaceRuntimeError,
+    paint::{
+        DockPresentationConfig, DockspaceDropDirection, SurfacePresentationResult,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics,
+    },
+    pointer::{HostPointerCapture, PointerButton, PointerCancelReason, ScrollDelta},
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

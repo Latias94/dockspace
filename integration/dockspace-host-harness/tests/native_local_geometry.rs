@@ -9,14 +9,19 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSemanticOutput, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerEvent,
-    NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton,
-    PointerId, SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceSemanticOutput, PaintedSurfaceOutput, SurfacePaintDisposition,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{PointerButton, PointerId},
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -228,7 +233,7 @@ fn record(frame: &mut DockspaceHostFrame<'_>, selected: ItemId) -> DockspaceSema
     assert!(recording.records.iter().any(|record| matches!(
         record,
         OwnedRecord::Geometry { visual, bounds, paint: SurfacePaintDisposition::Visible }
-            if visual.kind() == dockspace::runtime::DockspaceVisualKind::Tabs
+            if visual.kind() == dockspace::runtime::paint::DockspaceVisualKind::Tabs
                 && *bounds == local_bounds()
     )));
     let Some(OwnedRecord::SurfaceEnd(semantic)) = recording.records.last() else {

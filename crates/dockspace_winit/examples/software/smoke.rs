@@ -9,9 +9,12 @@ use dockspace::{
     geometry::{LogicalPoint, LogicalRect},
     model::{DockspaceAxis, ItemId, WorkspaceVersion},
     runtime::{
-        DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspacePreviewVisual,
-        DockspaceSession, HostFrameReport, SurfacePaintPlan,
-        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        DockspaceSession, HostFrameReport,
+        paint::{
+            DockspacePreviewVisual, SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
+            SurfacePaintProgramStep as Step,
+        },
+        pointer::{DockspaceManipulationCancelReason, DockspaceManipulationStatus},
     },
 };
 use dockspace_winit::{
@@ -70,7 +73,9 @@ pub(super) fn inspect(plan: SurfacePaintPlan<'_>) -> AppResult<Snapshot> {
                 ..
             } => {
                 for target in cluster.targets() {
-                    if target.direction() == dockspace::runtime::DockspaceDropDirection::Center {
+                    if target.direction()
+                        == dockspace::runtime::paint::DockspaceDropDirection::Center
+                    {
                         snapshot
                             .centers
                             .push((cluster.activation_bounds(), target.draw_bounds()));
@@ -387,7 +392,7 @@ mod tests {
     use super::*;
     use dockspace::{
         geometry::{PhysicalPoint, ScaleFactor},
-        runtime::SurfacePresentationResult,
+        runtime::paint::SurfacePresentationResult,
     };
 
     #[test]

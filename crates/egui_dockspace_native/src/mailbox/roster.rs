@@ -3,7 +3,7 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{
     NativeViewportRoster, NativeWindowSnapshot, NativeWindowingBackend, egui::ViewportId,
 };

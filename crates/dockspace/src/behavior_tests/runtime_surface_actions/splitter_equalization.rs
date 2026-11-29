@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::model::DockPlacement;
-use crate::runtime::DockPresentationConfig;
+use crate::runtime::paint::DockPresentationConfig;
 
 fn weighted(
     axis: DockspaceAxis,
@@ -428,8 +428,8 @@ fn a_nested_touching_minimum_stops_equalization_before_the_remote_pane_moves() {
     let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
     let mut first_container = None;
     plan.visit_surface_program(|step| {
-        if let crate::runtime::SurfacePaintProgramStep::Operation {
-            operation: crate::runtime::SurfacePaintProgramOperation::Tabs(tabs),
+        if let crate::runtime::paint::SurfacePaintProgramStep::Operation {
+            operation: crate::runtime::paint::SurfacePaintProgramOperation::Tabs(tabs),
             ..
         } = step
             && tabs.content_bounds() == bound(&before, FIRST)

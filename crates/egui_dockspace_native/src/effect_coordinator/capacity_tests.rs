@@ -5,12 +5,18 @@ use dockspace::model::{
     DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken,
-    NativeCloseState, NativeInputStorageLimit, NativePointerRoster, NativeReceiverAnswer,
-    NativeReportStorageLimit, NativeWindowFacts, NativeWindowInputState, NativeWindowPlacement,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+use dockspace::{
+    model::NativeWindowPlacement,
+    runtime::{
+        DockspaceHostFrame, DockspaceSession, HostFrameReport,
+        native::{
+            HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeInputStorageLimit,
+            NativePointerRoster, NativeReceiverAnswer, NativeReportStorageLimit, NativeWindowFacts,
+            NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
+            NativeWorkAreaRoster,
+        },
+        paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
+    },
 };
 use std::num::NonZeroUsize;
 

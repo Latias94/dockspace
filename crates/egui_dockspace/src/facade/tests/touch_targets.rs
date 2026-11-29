@@ -4,9 +4,14 @@ use super::*;
 use dockspace::geometry::LogicalRect;
 use dockspace::model::{DockspaceContainedLayout, FloatingPresentationId};
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspaceTouchEvent, PointerDeviceKind, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step,
+    paint::{
+        ContainedResizeDirection, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceTouchEvent,
+        PointerDeviceKind,
+    },
 };
 
 const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);

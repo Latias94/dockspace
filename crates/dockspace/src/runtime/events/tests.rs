@@ -11,9 +11,9 @@ use crate::model::{
 };
 use crate::policy::{CloseCapability, DockPolicy};
 use crate::runtime::{
-    DockspaceCloseOutcome, DockspaceCloseResolution, DockspaceEventKind, DockspaceHostFrame,
-    DockspaceSession, HostFrameReport, HostInputOutcome, SurfacePresentationResult,
-    UniformSurfaceMetrics,
+    DockspaceEventKind, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{DockspaceCloseOutcome, DockspaceCloseResolution},
+    paint::{SurfacePresentationResult, UniformSurfaceMetrics},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -421,7 +421,7 @@ fn placement_changes_are_actual_commits_rather_than_requested_actions() {
 #[cfg(feature = "serde")]
 #[test]
 fn restored_document_replaces_its_prefix_without_synthetic_open_or_close_events() {
-    use crate::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use crate::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     let document = DockspaceDocumentId::from_bytes([0x35; 16]);
     let mut bootstrap = DockspaceDocumentBootstrap::new(document);

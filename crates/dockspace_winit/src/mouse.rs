@@ -1,5 +1,5 @@
 use dockspace::geometry::{GeometryError, LogicalPoint};
-use dockspace::runtime::{HostPointerEvent, PointerButton, PointerCancelReason};
+use dockspace::runtime::pointer::{HostPointerEvent, PointerButton, PointerCancelReason};
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::keyboard::ModifiersState;

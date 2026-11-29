@@ -10,7 +10,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    HostInputOutcome, HostWindowToken, NativePointerRoster, SurfaceUnavailableReason,
+    HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster},
+    paint::SurfaceUnavailableReason,
 };
 use eframe::{NativeViewportPointerObservation, NativeViewportPropertyCommandRetirement};
 use winit::dpi::PhysicalPosition;

@@ -1,6 +1,6 @@
 //! Small vector-only chrome primitives using the core's published rectangles.
 
-use dockspace::runtime::DockspaceDropDirection;
+use dockspace::runtime::paint::DockspaceDropDirection;
 use open_gpui::{
     Bounds, BoxShadow, Corners, Hsla, Pixels, Window, fill, point, px, quad, size,
     transparent_black,

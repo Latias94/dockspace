@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use dockspace::runtime::{DockspaceVisualId, TabBarPaintRecord};
+use dockspace::runtime::paint::{DockspaceVisualId, TabBarPaintRecord};
 use egui::{Color32, CornerRadius, Galley, Painter, Rect, Response, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::{ItemId, RootId, TabKey};

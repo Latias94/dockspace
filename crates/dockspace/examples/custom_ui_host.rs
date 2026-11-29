@@ -23,8 +23,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    HostPointerEvent, PanePaintRecord, PointerButton, SplitterPaintRecord, SurfacePaintDisposition,
-    SurfacePaintProgramRoot, SurfacePresentationResult, TabPaintRecord,
+    paint::{
+        PanePaintRecord, SplitterPaintRecord, SurfacePaintDisposition, SurfacePaintProgramRoot,
+        SurfacePresentationResult, TabPaintRecord,
+    },
+    pointer::{HostPointerEvent, PointerButton},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

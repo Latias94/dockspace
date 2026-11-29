@@ -9,7 +9,7 @@ use crate::policy::TabBarInteraction;
 use crate::presentation::scene::{
     PresentationPlan, SurfacePlanScene, TabBarRecord, TabBarSceneId, TabRecord, TabSceneId,
 };
-use crate::runtime::{DeferredSurfaceAction, PreparedSurfaceAction, SurfaceTabInput};
+use crate::runtime::paint::{DeferredSurfaceAction, PreparedSurfaceAction, SurfaceTabInput};
 
 use super::{DockspaceVisualId, SurfacePaintPlan, TabBarPaintRecord, VisualIdentity};
 

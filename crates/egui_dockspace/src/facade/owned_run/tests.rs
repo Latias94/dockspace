@@ -12,10 +12,15 @@ use dockspace::model::{
     SurfaceId,
 };
 use dockspace::runtime::{
-    DockspaceContextMenuRequest, DockspaceReceiverRole, DockspaceTouchEvent, HostPointerCapture,
-    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
-    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePresentationResult,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
+    paint::{
+        DockspaceReceiverRole, SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork,
+        SurfaceWorkDeferred,
+    },
+    pointer::{
+        DockspaceContextMenuRequest, DockspaceTouchEvent, HostPointerCapture, HostPointerEvent,
+        HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 use egui::accesskit::Role;
 use egui::{

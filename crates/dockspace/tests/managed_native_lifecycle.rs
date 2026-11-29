@@ -6,12 +6,14 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeCreateReadiness,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateReadiness, NativeEffectAcknowledgement,
+        NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 
 const ROOT_SURFACE: SurfaceId = SurfaceId::new(1);
@@ -358,7 +360,9 @@ fn paint_and_present_all_surfaces(session: &mut DockspaceSession) -> HostFrameRe
     commit_native_frame(session)
 }
 
-fn take_only_effect(report: &mut HostFrameReport) -> dockspace::runtime::NativeEffectRequest {
+fn take_only_effect(
+    report: &mut HostFrameReport,
+) -> dockspace::runtime::native::NativeEffectRequest {
     let [effect] = report
         .take_native_effects()
         .try_into()

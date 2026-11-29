@@ -8,13 +8,18 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSemanticOutput, DockspaceSession, HostFrameReport,
-    HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement, NativeCreateReadiness,
-    NativeEffectAcknowledgement, NativeEffectOperation, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
+        NativeCreateReadiness, NativeEffectAcknowledgement, NativeEffectOperation,
+        NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceSemanticOutput, PaintedSurfaceOutput, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -204,7 +209,7 @@ fn managed_window_tokens_cannot_be_imported_as_external_registrations() {
         };
         assert_eq!(
             result.unwrap_err().native_kind(),
-            Some(dockspace::runtime::NativeHostErrorKind::InvalidFacts),
+            Some(dockspace::runtime::native::NativeHostErrorKind::InvalidFacts),
         );
         let mut report = idle(&mut destination.session);
         assert!(!report.workspace_changed());

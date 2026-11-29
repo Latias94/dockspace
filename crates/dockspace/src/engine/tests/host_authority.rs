@@ -1100,9 +1100,11 @@ fn retained_selection_encoding_restart_rejects_old_receipt_and_drops_atomically(
         reset_surface_compilation_count, surface_compilation_count,
     };
     use crate::runtime::{
-        DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession,
-        SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
-        SurfaceProgramExecutionReceipt, SurfaceUnavailableReason, UniformSurfaceMetrics,
+        DockspaceErrorKind, DockspaceHostFrame, DockspaceSession,
+        paint::{
+            SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
+            SurfaceProgramExecutionReceipt, SurfaceUnavailableReason, UniformSurfaceMetrics,
+        },
     };
 
     fn encode(
@@ -1194,7 +1196,7 @@ fn retained_selection_encoding_restart_rejects_old_receipt_and_drops_atomically(
             .confirm_surface_painted(discarded_receipt)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::HostProtocol,
+        DockspaceErrorKind::HostProtocol,
         "identical retained geometry cannot validate a discarded pass receipt",
     );
     frame.confirm_surface_painted(replacement_receipt).unwrap();

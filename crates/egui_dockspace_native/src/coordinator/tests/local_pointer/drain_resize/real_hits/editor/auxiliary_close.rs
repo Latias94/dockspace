@@ -5,7 +5,7 @@
 
 use dockspace::close::{CloseDecision, ClosePlanTarget, DeferredCloseDecision};
 use dockspace::policy::CloseCapability;
-use dockspace::runtime::{
+use dockspace::runtime::close::{
     DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseResolution, HostCloseRequestOrigin,
 };
 use egui_dockspace::native_support::EguiSurfaceAction;

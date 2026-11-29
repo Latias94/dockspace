@@ -1,6 +1,9 @@
 //! Joined native input uses committed client geometry without desktop placement.
 
-use dockspace::runtime::{NativeWindowBinding, NativeWindowHit, SurfacePresentationArtifact};
+use dockspace::runtime::{
+    native::{NativeWindowBinding, NativeWindowHit},
+    paint::SurfacePresentationArtifact,
+};
 use std::cell::Cell;
 
 use dockspace::geometry::{
@@ -12,19 +15,28 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
-    DockspaceManipulationId, DockspaceManipulationStatus as Status, DockspacePreviewVisual,
-    DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceSession, HostFrameReport,
-    HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
-    NativeHostCapability, NativeHostErrorKind, NativeLocalCoordinateError, NativeLocalCoordinates,
-    NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativeLocalPointerSample, NativePointerEvent as Event, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose,
-    NativeReceiverQuery, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PaintedSurfaceOutput,
-    PointerButton as Button, PointerId, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind,
+        NativeLocalCoordinateError, NativeLocalCoordinates, NativeLocalGeometry,
+        NativeLocalPointerFact, NativeLocalPointerLocation, NativeLocalPointerSample,
+        NativePointerEvent as Event, NativePointerHover, NativePointerInput, NativePointerOwner,
+        NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+        NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        PaintedSurfaceOutput, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+        SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery as Delivery, DockspaceManipulationFeedback,
+        DockspaceManipulationId, DockspaceManipulationStatus as Status, PointerButton as Button,
+        PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

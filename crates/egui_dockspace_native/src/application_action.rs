@@ -6,14 +6,21 @@ use dockspace::close::{
 use dockspace::model::{DockspaceActionRejection, SurfaceId, WorkspaceVersion};
 use dockspace::policy::DockPolicy;
 #[cfg(feature = "serde")]
-use dockspace::runtime::PreparedDockspaceDocumentRestore;
-use dockspace::runtime::{
-    DockPresentationConfig, DockspaceActionStatus, DockspaceCloseOutcome, DockspaceClosePlan,
-    DockspaceCloseRejection, DockspaceCloseRequestRejection, DockspaceCloseResolution,
-    DockspaceHostFrame, DockspacePresentationTransition, DockspacePresentationTransitionId,
-    DockspacePresentationTransitionResult, DockspaceRuntimeError, DockspaceRuntimeErrorKind,
-    DockspaceSubmittedAction, HostFrameReport, HostInputOutcome, NativeSurfaceBinding,
-    PreparedCloseRequest, PreparedDockAction, PreparedDockspaceLayoutReset,
+use dockspace::runtime::persistence::PreparedDockspaceDocumentRestore;
+use dockspace::{
+    model::PreparedDockAction,
+    runtime::{
+        DockspaceActionStatus, DockspaceErrorKind, DockspaceHostFrame,
+        DockspacePresentationTransition, DockspacePresentationTransitionId,
+        DockspacePresentationTransitionResult, DockspaceRuntimeError, DockspaceSubmittedAction,
+        HostFrameReport, HostInputOutcome, PreparedDockspaceLayoutReset,
+        close::{
+            DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseRejection,
+            DockspaceCloseRequestRejection, DockspaceCloseResolution, PreparedCloseRequest,
+        },
+        native::NativeSurfaceBinding,
+        paint::DockPresentationConfig,
+    },
 };
 use egui_dockspace::{DockInputConfig, DockStyle};
 
@@ -140,7 +147,7 @@ pub enum NativeActionStatus {
         /// Incoming logical Root before presentation identity rebasing.
         incoming_root: SurfaceId,
         /// Stable core category of the preparation rejection.
-        kind: DockspaceRuntimeErrorKind,
+        kind: DockspaceErrorKind,
     },
     /// A docking, selection, or reopening command reached its reported status.
     ///
@@ -697,8 +704,7 @@ fn root_continuation_rejection(
     // propagate so a poisoned candidate can never be committed as a rejection.
     if matches!(
         error.kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
-            | DockspaceRuntimeErrorKind::InvalidConfiguration
+        DockspaceErrorKind::OperationConflict | DockspaceErrorKind::InvalidConfiguration
     ) {
         Ok(NativeSubmittedApplicationAction::Terminal(
             NativeActionStatus::RootContinuationRejected {

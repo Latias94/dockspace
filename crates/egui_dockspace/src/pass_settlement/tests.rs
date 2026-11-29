@@ -11,8 +11,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, SurfacePresentationArtifact, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    paint::{
+        SurfacePresentationArtifact, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
 };
 use egui::{Color32, Context, FullOutput, RawInput, Rect, RepaintCause, Shape, Ui, ViewportId};
 

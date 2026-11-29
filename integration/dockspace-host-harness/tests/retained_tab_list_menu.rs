@@ -6,13 +6,17 @@ use dockspace::model::{
     DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
 };
 use dockspace::runtime::{
-    DeferredSurfaceAction, DockspaceHostFrame, DockspaceSession, HostInputOutcome,
-    RetainedTabListMenu, SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
-    SurfacePaintPlan, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceTabListInput as Input,
-    SurfaceTabListNavigation as Navigation, TabGroupDragRegionKind, TabListMenuMetrics,
-    TabListMenuPaintRecord, TabListMenuRowId, TabStripControlKind, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPaintRecord, TabStripControlPlacement, TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostInputOutcome,
+    paint::{
+        DeferredSurfaceAction, RetainedTabListMenu, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceTabListInput as Input,
+        SurfaceTabListNavigation as Navigation, TabGroupDragRegionKind, TabListMenuMetrics,
+        TabListMenuPaintRecord, TabListMenuRowId, TabStripControlKind, TabStripControlMetric,
+        TabStripControlMetrics, TabStripControlPaintRecord, TabStripControlPlacement,
+        TabStripMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(4);

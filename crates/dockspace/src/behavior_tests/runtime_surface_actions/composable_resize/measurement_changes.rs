@@ -1,7 +1,7 @@
 //! Fresh measurements must not reuse a direct Auto boundary after its cell map changes.
 
 use super::*;
-use crate::runtime::DockspaceManipulationCancelReason;
+use crate::runtime::pointer::DockspaceManipulationCancelReason;
 
 #[derive(Clone, Copy, Debug)]
 enum ResizeDriver {

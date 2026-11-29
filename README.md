@@ -102,7 +102,7 @@ use dockspace::model::{
     ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{PointerButton, SurfacePresentationResult};
+use dockspace::runtime::{paint::SurfacePresentationResult, pointer::PointerButton};
 
 let surface = SurfaceId::new(1);
 let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(

@@ -9,18 +9,26 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig, DockspaceHostFrame,
-    DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, HostWindowToken, NativeHostCapabilities, NativeHostCapability,
-    NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, PointerButton as Button, PointerId,
-    PreparedSurfaceAction, PresentedDockReceiver, PresentedDockspaceSurface, SplitterPaintRecord,
-    SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceSplitterAdjustment as Adjustment, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig,
+        DockspaceReceiverDescriptor, PreparedSurfaceAction, SplitterPaintRecord,
+        SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintPlan,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceSplitterAdjustment as Adjustment,
+        SurfaceUnavailableReason, TabStripMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerId, PresentedDockReceiver,
+        PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

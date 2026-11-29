@@ -6,7 +6,7 @@
 //! create, failure, or visibility-dispatch callback.
 
 use dockspace::geometry::PhysicalRect;
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeDispatchFailure, NativeEffectOperation, NativeEffectRequest, NativeEffectResult,
     NativeSurfaceBinding, NativeSurfaceRole, NativeUnsupportedReason,
 };
@@ -140,6 +140,7 @@ impl NativeEffectCoordinator {
                 binding,
                 placement,
                 role,
+                ..
             } => (
                 *binding,
                 *placement,

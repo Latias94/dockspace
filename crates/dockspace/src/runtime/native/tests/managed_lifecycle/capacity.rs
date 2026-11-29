@@ -1,7 +1,10 @@
 use super::*;
 use std::num::NonZeroUsize;
 
-fn pending_programmatic_create() -> (DockspaceSession, crate::runtime::NativeEffectRequest) {
+fn pending_programmatic_create() -> (
+    DockspaceSession,
+    crate::runtime::native::NativeEffectRequest,
+) {
     let (mut session, _) = programmatic_tear_off_session();
     assert!(session.abandoned_native_effects.is_quiescent());
     session.abandoned_native_effects =

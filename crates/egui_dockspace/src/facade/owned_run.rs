@@ -14,10 +14,16 @@ use crate::{
     DockspaceUnavailableReason, PaneView,
 };
 use dockspace::model::{ItemId, SurfaceId};
-use dockspace::runtime::{
-    DeferredSurfaceAction, DockspaceContextMenuRequest, DockspaceUpdate, HostFrameReport,
-    PreparedPaneFocusObservation, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
-    SurfaceWork, SurfaceWorkDeferred, WorkspaceVersion,
+use dockspace::{
+    model::WorkspaceVersion,
+    runtime::{
+        DockspaceUpdate, HostFrameReport, PreparedPaneFocusObservation,
+        paint::{
+            DeferredSurfaceAction, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
+            SurfaceWork, SurfaceWorkDeferred,
+        },
+        pointer::DockspaceContextMenuRequest,
+    },
 };
 use egui::emath::GuiRounding;
 use egui::{Context, RawInput, UiBuilder, UiStackInfo};
@@ -187,7 +193,7 @@ impl UiActionQueue {
             .iter()
             .find_map(|input| match input {
                 dockspace::runtime::HostInputOutcome::Touch(
-                    dockspace::runtime::DockspaceTouchEvent::ContextMenuRequested(request),
+                    dockspace::runtime::pointer::DockspaceTouchEvent::ContextMenuRequested(request),
                 ) => Some((run, *request)),
                 _ => None,
             })

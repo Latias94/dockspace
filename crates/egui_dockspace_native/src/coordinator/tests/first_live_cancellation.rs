@@ -1,7 +1,7 @@
 //! Tokenless shutdown cancels content-ready children without moving source ownership.
 
 use dockspace::model::{DockspaceContainedLayout, FloatingPresentationId, NativeWindowPlacement};
-use dockspace::runtime::{DockspacePresentationTransitionId, PaintedSurfaceOutput};
+use dockspace::runtime::{DockspacePresentationTransitionId, paint::PaintedSurfaceOutput};
 
 use super::*;
 use crate::window_snapshot::CompiledWindowObservation;
@@ -138,7 +138,7 @@ fn prepare_child_content(
             observations.iter().copied().chain([(
                 child,
                 ready_window_facts(x).with_create_readiness(
-                    dockspace::runtime::NativeCreateReadiness::Prepared,
+                    dockspace::runtime::native::NativeCreateReadiness::Prepared,
                     Some(acknowledgement),
                 ),
             )]),
@@ -213,7 +213,7 @@ fn quarantine_without_source_measurement(native: &mut NativeCoordinator) {
         .unwrap();
     configuration
         .replace_presentation_config(
-            dockspace::runtime::DockPresentationConfig::builder()
+            dockspace::runtime::paint::DockPresentationConfig::builder()
                 .tab_bar_height(31.0)
                 .build()
                 .unwrap(),
@@ -771,7 +771,7 @@ fn shutdown_cancels_content_ready_children_in_saga_order_one_per_boundary() {
             (
                 first_child,
                 ready_window_facts(1400.0).with_create_readiness(
-                    dockspace::runtime::NativeCreateReadiness::Created,
+                    dockspace::runtime::native::NativeCreateReadiness::Created,
                     None,
                 ),
             ),

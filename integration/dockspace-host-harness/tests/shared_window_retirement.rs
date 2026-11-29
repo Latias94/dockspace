@@ -9,11 +9,15 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativeHostErrorKind, NativeInputStorageLimit, NativePointerRoster,
-    NativeProducerStorageLimit, NativeReceiverAnswer, NativeSurfaceBinding, NativeSurfacePlacement,
-    NativeWindowBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind,
+        NativeInputStorageLimit, NativePointerRoster, NativeProducerStorageLimit,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowBinding,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 
 const A: SurfaceId = SurfaceId::new(1);
@@ -459,7 +463,7 @@ fn shared_retirement_releases_bounded_lifetimes_only_after_each_exact_lane_quies
 
 #[test]
 fn shared_close_tail_does_not_block_fresh_registration() {
-    use dockspace::runtime::NativeCloseState;
+    use dockspace::runtime::native::NativeCloseState;
     let (mut session, window, _placements) =
         shared_session_with_capacity(layout(&[A, B, INCOMING]), 6);
     session

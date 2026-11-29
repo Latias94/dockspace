@@ -10,9 +10,12 @@ use crate::motion::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
 use crate::policy::DockPolicy;
 use crate::presentation::compiler::{reset_surface_compilation_count, surface_compilation_count};
 use crate::runtime::{
-    DockspaceReceiverDescriptor, DockspaceSession, PaintedSurfaceOutput,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 
 mod selection_rebind_tests;
@@ -221,9 +224,12 @@ fn a_new_content_cap_applies_to_every_frame_of_an_in_flight_reflow() {
 #[test]
 fn popup_on_another_surface_preserves_the_running_layout_sample() {
     use crate::runtime::{
-        DockspaceHostFrame, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
-        TabStripControlPlacement, TabStripMetrics,
+        DockspaceHostFrame,
+        paint::{
+            SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabListMenuMetrics,
+            TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+            TabStripControlPlacement, TabStripMetrics,
+        },
     };
 
     let menu_surface = SurfaceId::new(2);
@@ -573,8 +579,8 @@ fn changing_surface_bounds_discards_trajectories_in_the_previous_coordinate_spac
 fn semantic_resize_action(
     session: &mut DockspaceSession,
     junction: bool,
-) -> crate::runtime::PreparedSurfaceAction {
-    use crate::runtime::SurfaceSplitterAdjustment;
+) -> crate::runtime::paint::PreparedSurfaceAction {
+    use crate::runtime::paint::SurfaceSplitterAdjustment;
 
     let mut frame = session.begin_host_frame().unwrap();
     let plan = frame.paint_plan(SURFACE).unwrap().unwrap();

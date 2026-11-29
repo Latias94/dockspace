@@ -11,18 +11,25 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceSession,
-    HostFrameReport, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerEvent as Event, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-    NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
-    NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerButton as Button, PointerId, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Request, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationArtifact, SurfacePresentationResult,
-    SurfaceUnavailableReason, TabListMenuMetrics, TabStripControlKind, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
+        NativeLocalPointerLocation, NativePointerEvent as Event, NativePointerHover,
+        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        NativeReceiverQuery, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
+        NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, DockspaceReceiverRole, PaintedSurfaceOutput,
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationArtifact, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics,
+    },
+    pointer::{PointerButton as Button, PointerId},
 };
 use dockspace_host_harness::RecordingRenderer;
 

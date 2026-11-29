@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dockspace::model::{SurfaceId, WorkspaceVersion};
 use dockspace::runtime::{
-    DeferredSurfaceAction, DockspaceContextMenuRequest, DockspaceSession, NativeSurfaceBinding,
-    PreparedPaneFocusObservation, PresentedDockspaceSurface, SurfacePresentationArtifact,
-    SurfacePresentationCommit,
+    DockspaceSession, PreparedPaneFocusObservation,
+    native::NativeSurfaceBinding,
+    paint::{DeferredSurfaceAction, SurfacePresentationArtifact, SurfacePresentationCommit},
+    pointer::{DockspaceContextMenuRequest, PresentedDockspaceSurface},
 };
 use eframe::{NativeOutputToken, egui};
 use egui_dockspace::native_support::DeferredEguiSurfaceAction;

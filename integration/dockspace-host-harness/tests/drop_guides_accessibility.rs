@@ -7,11 +7,16 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceDropDirection as Direction, DockspaceGuideScope as Scope,
-    DockspaceHostFrame, DockspaceSession, HostPointerCapture, HostPointerEvent as Event,
-    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton as Button,
-    PointerId, SurfacePaintProgramStep as Step, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession,
+    paint::{
+        DockPresentationConfig, DockspaceDropDirection as Direction, DockspaceGuideScope as Scope,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerId,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

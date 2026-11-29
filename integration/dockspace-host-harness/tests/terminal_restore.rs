@@ -12,12 +12,15 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceHostFrame,
-    DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
-    NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, PointerId,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+    },
+    paint::{DockPresentationConfig, SurfaceUnavailableReason, UniformSurfaceMetrics},
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
+    pointer::PointerId,
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x74; 16]);
@@ -149,7 +152,7 @@ fn ordinary_terminal_restore_retries_atomically_and_recognizes_unloaded_content(
                 .open_item_current(MISSING, DockPlacement::After(FIRST))
                 .unwrap_err()
                 .kind(),
-            DockspaceRuntimeErrorKind::HostProtocol
+            DockspaceErrorKind::HostProtocol
         );
     }
     assert_eq!(session.version(), before);
@@ -200,7 +203,7 @@ fn ordinary_terminal_restore_retries_atomically_and_recognizes_unloaded_content(
                         .defer_surface(SURFACE, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame
                     .commit()
@@ -323,7 +326,7 @@ fn bounded_native_prefix_and_terminal_restore_share_retry_watermarks_and_root_su
             .submit_document_restore(&prepared)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert!(commit_deferred(prefix).native_input_pending());
     assert_eq!(session.version(), before);
@@ -381,7 +384,7 @@ fn bounded_native_prefix_and_terminal_restore_share_retry_watermarks_and_root_su
                         .defer_surface(SURFACE, SurfaceUnavailableReason::Deferred)
                         .unwrap_err()
                         .kind(),
-                    DockspaceRuntimeErrorKind::HostProtocol
+                    DockspaceErrorKind::HostProtocol
                 );
                 frame
                     .commit()
@@ -511,7 +514,7 @@ fn foreign_stale_and_changed_sidecar_preparations_reject_without_publishing_the_
             assert_ne!(frame.version(), before);
             assert_eq!(
                 frame.submit_document_restore(&prepared).unwrap_err().kind(),
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             );
             assert_eq!(frame.view().item(FIRST).unwrap().root(), ROOT);
         }
@@ -575,7 +578,7 @@ fn locked_restore_rejects_and_successful_restore_closes_semantic_and_configurati
         let mut frame = session.begin_host_frame().unwrap();
         assert_eq!(
             frame.submit_document_restore(prepared).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         drop(frame);
         assert!(session.policy().arrangement_locked());
@@ -596,29 +599,29 @@ fn locked_restore_rejects_and_successful_restore_closes_semantic_and_configurati
     frame.submit_document_restore(&prepared).unwrap();
     assert_eq!(
         frame.select_item_current(FIRST).unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert_eq!(
         frame
             .request_close_item_current(MISSING)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert_eq!(
         frame.replace_policy(unlocked).unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert_eq!(
         frame
             .replace_presentation_config(DockPresentationConfig::default())
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     assert_eq!(
         frame.submit_document_restore(&prepared).unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     let report = commit_measured(frame);
     assert!(matches!(

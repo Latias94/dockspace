@@ -159,8 +159,8 @@ fn native_group_insertion_modes_share_the_same_edge_split_behavior() {
 #[test]
 fn a_complete_native_group_menu_does_not_offer_another_window_for_the_same_payload() {
     use dockspace::runtime::{
-        DockspacePresentationCommandUnavailable, DockspaceTabsGroupCommandKind, HostWindowToken,
-        NativePointerRoster,
+        native::{HostWindowToken, NativePointerRoster},
+        paint::{DockspacePresentationCommandUnavailable, DockspaceTabsGroupCommandKind},
     };
 
     let child_surface = SurfaceId::new(2);
@@ -263,8 +263,8 @@ fn a_complete_native_group_menu_does_not_offer_another_window_for_the_same_paylo
     let plan = frame.paint_plan(child_surface).unwrap().unwrap();
     let mut bar = None;
     plan.visit_surface_program(|step| {
-        if let dockspace::runtime::SurfacePaintProgramStep::Operation {
-            operation: dockspace::runtime::SurfacePaintProgramOperation::TabBar(record),
+        if let dockspace::runtime::paint::SurfacePaintProgramStep::Operation {
+            operation: dockspace::runtime::paint::SurfacePaintProgramOperation::TabBar(record),
             ..
         } = step
         {

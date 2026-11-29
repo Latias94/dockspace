@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use dockspace::model::TabGroupDockMode;
-use dockspace::runtime::{
+use dockspace::runtime::pointer::{
     DockspaceInteractionError, HostPointerEvent, PointerButton, PointerCancelReason,
     PointerDeviceKind, PointerId,
 };

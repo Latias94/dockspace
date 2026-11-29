@@ -6,7 +6,8 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
+    DockspaceSession,
+    native::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit},
 };
 use eframe::egui;
 use egui_dockspace::{DockStyle, PaneView};

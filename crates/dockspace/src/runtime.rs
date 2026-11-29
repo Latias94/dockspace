@@ -5,26 +5,30 @@
 //! close decisions, complete measurement answers, exact paint settlement, and
 //! lossless host-local pointer batches backed by concrete final-presentation
 //! authority.
+//!
+//! Use [`mod@pointer`] for host input, [`paint`] for rendering and output settlement,
+//! [`native`] for native windows and effects, and [`close`] for close plans.
+//! With the `serde` feature, `persistence` owns document capture and restore.
 
 mod action_status;
-mod close;
+pub mod close;
 #[cfg(test)]
 mod content_actions_tests;
 mod error_kind;
 mod events;
 mod focus;
 mod host_frame;
-mod interaction;
 mod layout_reset;
 mod local_action;
 mod manipulation_feedback;
 mod measurement;
-mod native;
+pub mod native;
 mod native_effect;
 mod notification;
-mod paint;
+pub mod paint;
 #[cfg(feature = "serde")]
-mod persistence;
+pub mod persistence;
+pub mod pointer;
 mod pointer_continuation;
 mod presentation;
 mod presentation_commands;
@@ -35,21 +39,12 @@ mod terminal_replacement_tests;
 mod touch;
 mod update;
 
-pub use crate::interaction::{NativeDragTearOff, PointerContinuationToken};
 pub use action_status::DockspaceActionStatus;
 pub use events::{DockspaceEvent, DockspaceEventId, DockspaceEventKind};
 pub use host_frame::{DockspaceHostFrame, PreparedDockspaceHostFrameCommit};
 pub use layout_reset::PreparedDockspaceLayoutReset;
-pub use manipulation_feedback::{
-    DockspaceManipulationCancelReason, DockspaceManipulationDelivery,
-    DockspaceManipulationFeedback, DockspaceManipulationFeedbackId, DockspaceManipulationId,
-    DockspaceManipulationPendingReason, DockspaceManipulationRejection,
-    DockspaceManipulationStatus,
-};
 pub use notification::{DockspaceLayoutChange, DockspaceNotification};
-pub use pointer_continuation::DockspacePointerContinuation;
 pub use session::DockspaceSession;
-pub use touch::{DockspaceContextMenuRequest, DockspaceTouchEvent};
 pub use update::DockspaceUpdate;
 
 use error_kind::{
@@ -58,119 +53,23 @@ use error_kind::{
 };
 use native::NativePlatformError;
 
-pub use crate::input::intent::{PointerButton, PointerId};
-pub use crate::input::journal::{PointerCancelReason, PointerDeviceKind, PointerEventMetadata};
-pub use crate::input::scroll::{
-    ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum,
-    ScrollPhase, ScrollSequenceId,
+use crate::model::{
+    LogicalSurfaceRejection, NativeWindowPlacement, PreparedDockAction, PreparedTab,
+    WorkspaceVersion,
 };
-pub use crate::model::{
-    DockMoveSource, DockMoveTarget, LogicalSurfaceRejection, NativeWindowPlacement,
-    PreparedDockAction, PreparedTab, PreparedTabsGroup, WorkspaceVersion,
-};
-pub use crate::presentation::config::{
-    DockPresentationConfig, DockPresentationConfigBuilder, DockPresentationConfigError,
-    PaneOverflowPolicy, PresentationConfigRevision, ResizePropagation,
-};
-use close::PreparedCloseRequestAuthorityMismatch;
-pub use close::{
-    DockspaceCloseInertReason, DockspaceCloseItem, DockspaceClosePhase, DockspaceClosePlan,
-    DockspaceCloseRequestRejection, DockspaceCloseResolution, PreparedCloseRequest,
-};
+use close::*;
 use focus::PreparedPaneFocusObservationAuthorityMismatch;
 pub use focus::{
     DockspaceFocusTarget, DockspaceHostFocus, DockspacePaneFocusObservation,
     DockspacePaneFocusRequest, PreparedPaneFocusObservation,
 };
-pub use interaction::{
-    DockspaceInteractionError, HostPointerCapture, HostPointerEvent, HostPointerHit,
-    HostPointerInput, HostPointerReceiverFacts, HostPointerRetirement, HostPointerRoute,
-    PresentedDockReceiver, PresentedDockspaceSurface,
-};
 use local_action::PreparedSurfaceActionAuthorityMismatch;
-pub use local_action::{
-    DeferredSurfaceAction, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
-    SurfaceSplitterAdjustment, SurfaceTabInput, SurfaceTabListInput, SurfaceTabListNavigation,
-    SurfaceTabNavigation,
-};
-pub use measurement::{
-    MeasurementValueError, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabListMenuMetrics,
-    TabStripControlMetric, TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
-    UniformSurfaceMetrics,
-};
-pub use native::{
-    DraggedPayloadSummary, NativeDragPreviewKind, NativeDragTearOffPreview,
-    NativeDragTearOffStatus, TearOffMode,
-};
-pub use native::{
-    HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeCreateReadiness,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragSourceInput, NativeGlobalFocus,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativeInputBudget,
-    NativeInputStorageLimit, NativeLocalCoordinateError, NativeLocalCoordinates,
-    NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativeLocalPointerSample, NativeLocalReadiness, NativeLocalToDesktopHandoff,
-    NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerLocation, NativePointerOwner, NativePointerRoster, NativePointerState,
-    NativeProducerStorageLimit, NativeProjectedScrollDelta, NativeReceiverAnswer,
-    NativeReceiverPurpose, NativeReceiverQuery, NativeReportStorageLimit, NativeRootContinuation,
-    NativeScrollReceiverChallenge, NativeSurfaceBinding, NativeSurfaceCloseAction,
-    NativeSurfaceCloseRejection, NativeSurfaceCloseRequest, NativeSurfacePlacement,
-    NativeSurfaceReceiverQuery, NativeWindowBinding, NativeWindowFacts, NativeWindowHit,
-    NativeWindowHitPurpose, NativeWindowHitQuery, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaBinding, NativeWorkAreaFacts,
-    NativeWorkAreaRoster,
-};
-pub use native::{NativePointerCaptureRequest, NativePointerContinuation};
-pub use native::{
-    NativeRegionWindowHit, NativeWindowClientGeometry, NativeWindowFactsSample,
-    compile_native_window_facts, resolve_region_window_hit,
-};
-pub use native::{NativeWindowInsertError, NativeWindowRegistryError, NativeWindows};
-pub use native_effect::{
-    NativeCleanupCorrelationFailure, NativeCleanupObservation, NativeCloseDisposition,
-    NativeCloseEffectAcknowledgement, NativeCreateEffectAcknowledgement, NativeDispatchFailure,
-    NativeEffectAcknowledgement, NativeEffectDispatch, NativeEffectOperation, NativeEffectOutbox,
-    NativeEffectRequest, NativeEffectResult, NativeEffectSubmissionError,
-    NativeIndeterminateReason, NativeInputEffectAcknowledgement, NativeSurfaceRole,
-    NativeUnsupportedReason, NativeWindowObservationOutbox,
-};
-pub use paint::{
-    ContainedPaintRecord, ContainedResizeDirection, ContainedResizePaintRecord,
-    DockspaceContainedTransformPreview, DockspaceContentId, DockspaceControlId,
-    DockspaceDragDecoration, DockspaceDragPreview, DockspaceDragSourceKind, DockspaceDropAction,
-    DockspaceDropDirection, DockspaceDropEligibility, DockspaceDropTargetFeedback,
-    DockspaceDropTargetScope, DockspaceGuideScope, DockspaceOpenItemId, DockspacePaintLayer,
-    DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspacePresentationMenuAnchorKind, DockspacePreviewTabBarPaintRecord,
-    DockspacePreviewTabPaintRecord, DockspacePreviewVisual, DockspaceReceiverDescriptor,
-    DockspaceReceiverRole, DockspaceSemanticOutput, DockspaceTabsGroupCommandKind,
-    DockspaceVisualId, DockspaceVisualKind, DockspaceWorkspaceStamp,
-    DropAffordanceClusterPaintRecord, DropAffordancePaintRecord, DropAffordanceTargetPaintRecord,
-    DropGuidePaintRecord, DropGuideTargetPaintRecord, DropTargetPaintRecord, PaneContentGeometry,
-    PanePaintRecord, PresentationCommandPaintRecord, PresentationMenuAnchorPaintRecord,
-    RetainedTabListMenu, RetainedTabListOpener, RetainedTabStrip, SplitterJunctionPaintRecord,
-    SplitterPaintRecord, SurfaceMeasurementRefresh, SurfacePaintDisposition, SurfacePaintPlan,
-    SurfacePaintProgramOperation, SurfacePaintProgramRoot, SurfacePaintProgramRootKind,
-    SurfacePaintProgramStep, SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt,
-    SurfaceSplitterRange, SurfaceWork, SurfaceWorkDeferred, TabBarPaintRecord,
-    TabGroupDragRegionKind, TabGroupDragRegionPaintRecord, TabListMenuBackdropPaintRecord,
-    TabListMenuPaintRecord, TabListMenuRowId, TabListMenuRowPaintRecord, TabPaintRecord,
-    TabStripControlKind, TabStripControlPaintRecord, TabStripMemberPaintRecord,
-    TabStripMemberVisibility, TabsPaintRecord,
-};
+use native::*;
+use paint::*;
 #[cfg(feature = "serde")]
-pub use persistence::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceNativeDocumentHostingError,
-    DockspaceNativeSurfaceHosting, DockspacePersistenceError, DockspacePersistenceErrorKind,
-    DockspaceSurfacePresentationPreference, DockspaceWindowPresentationPreference,
-    PreparedDockspaceDocumentRestore,
-};
+use persistence::*;
+use pointer::*;
 use presentation::PresentationObservationError;
-pub use presentation::{
-    PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationBatchReportError,
-    SurfacePresentationCommit, SurfacePresentationReportError, SurfacePresentationResult,
-};
-pub use presentation_commands::{DockspacePresentationCommand, DockspacePresentationCommands};
 
 use thiserror::Error;
 
@@ -183,90 +82,6 @@ use crate::ids::{HostPresentationAttemptId, RootId, SourceSequence, SurfaceId};
 use crate::model::{
     DockspaceActionOutcome, DockspaceActionRejection, PreparedDockActionAuthorityMismatch,
 };
-use crate::presentation::manifest::MeasurementUnavailableReason;
-
-/// Why a host could not provide one surface's measurements in the current frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SurfaceUnavailableReason {
-    /// The active renderer cannot measure the required values.
-    Unsupported,
-    /// The owning surface cannot currently be measured.
-    SurfaceUnavailable,
-    /// Application content required for measurement is not currently available.
-    ContentUnavailable,
-    /// Font or text shaping data is not ready for this contribution.
-    TextMetricsUnavailable,
-    /// The host intentionally deferred the contribution to a later frame.
-    Deferred,
-}
-
-impl From<SurfaceUnavailableReason> for MeasurementUnavailableReason {
-    fn from(reason: SurfaceUnavailableReason) -> Self {
-        match reason {
-            SurfaceUnavailableReason::Unsupported => Self::Unsupported,
-            SurfaceUnavailableReason::SurfaceUnavailable => Self::SurfaceUnavailable,
-            SurfaceUnavailableReason::ContentUnavailable => Self::ContentUnavailable,
-            SurfaceUnavailableReason::TextMetricsUnavailable => Self::TextMetricsUnavailable,
-            SurfaceUnavailableReason::Deferred => Self::Deferred,
-        }
-    }
-}
-
-/// Product-visible topology change produced by an approved close decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DockspaceCloseOutcome {
-    /// One item was removed from its root.
-    ItemClosed {
-        /// Closed item.
-        item: crate::ids::ItemId,
-        /// Root which owned the item before close.
-        root: crate::ids::RootId,
-    },
-    /// One complete root and all of its items were removed atomically.
-    RootClosed {
-        /// Closed root.
-        root: crate::ids::RootId,
-        /// Items removed with the root.
-        items: Vec<crate::ids::ItemId>,
-    },
-    /// One exact tabs group was removed atomically while sibling groups were retained.
-    TabsClosed {
-        /// Root which owned the group before close.
-        root: crate::ids::RootId,
-        /// Removed items in the close plan's original order.
-        items: Vec<crate::ids::ItemId>,
-    },
-    /// One layout tab and every real descendant were removed atomically.
-    TabClosed {
-        /// Root which owned the direct tab before close.
-        root: crate::ids::RootId,
-        /// Closed direct layout tab.
-        tab: crate::ids::TabKey,
-        /// Removed items in the close plan's original order.
-        items: Vec<crate::ids::ItemId>,
-    },
-    /// One complete surface roster and all of its items were removed atomically.
-    SurfaceClosed {
-        /// Closed surface.
-        surface: SurfaceId,
-        /// Items removed with the surface.
-        items: Vec<crate::ids::ItemId>,
-    },
-}
-
-/// Stable rejection category for an approved close whose topology commit failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum DockspaceCloseRejection {
-    /// Current policy rejected the close mutation.
-    #[error("current docking policy rejects the close")]
-    PolicyDenied,
-    /// Current topology no longer satisfies the frozen close plan.
-    #[error("current docking topology conflicts with the close plan")]
-    Conflict,
-    /// The core detected an internal invariant failure while applying the close.
-    #[error("dockspace could not apply the validated close plan")]
-    Internal,
-}
 
 /// Public actionable result produced by one facade-owned input.
 #[derive(Debug, PartialEq)]
@@ -479,16 +294,6 @@ pub enum HostInputOutcome {
         /// Frame-local version accepted by the reducer.
         accepted: WorkspaceVersion,
     },
-}
-
-/// Product-level origin of one close request.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostCloseRequestOrigin {
-    /// The application explicitly requested a content close.
-    Application,
-    /// A presented pointer, keyboard, or accessibility receiver requested close.
-    Interaction,
 }
 
 /// Product-level result of one surface contribution in a host frame.
@@ -903,7 +708,7 @@ impl HostFrameReport {
 /// Stable category for one renderer-neutral facade failure.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DockspaceRuntimeErrorKind {
+pub enum DockspaceErrorKind {
     /// Product layout or renderer-neutral configuration is invalid.
     InvalidConfiguration,
     /// Session-owned persistence validation or publication failed.
@@ -935,63 +740,57 @@ pub struct DockspaceRuntimeError {
 impl DockspaceRuntimeError {
     /// Returns the stable facade-level error category.
     #[must_use]
-    pub const fn kind(&self) -> DockspaceRuntimeErrorKind {
+    pub const fn kind(&self) -> DockspaceErrorKind {
         match &self.source {
-            DockspaceRuntimeErrorSource::UpdateInProgress => {
-                DockspaceRuntimeErrorKind::UpdateInProgress
-            }
-            DockspaceRuntimeErrorSource::ForeignUpdate => DockspaceRuntimeErrorKind::ForeignUpdate,
+            DockspaceRuntimeErrorSource::UpdateInProgress => DockspaceErrorKind::UpdateInProgress,
+            DockspaceRuntimeErrorSource::ForeignUpdate => DockspaceErrorKind::ForeignUpdate,
             DockspaceRuntimeErrorSource::Engine(error) => engine_error_kind(error),
             DockspaceRuntimeErrorSource::HostFrame(error) => host_frame_error_kind(error),
             DockspaceRuntimeErrorSource::PreparedActionAuthorityMismatch(_) => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
-            DockspaceRuntimeErrorSource::ArrangementLocked => {
-                DockspaceRuntimeErrorKind::OperationConflict
-            }
+            DockspaceRuntimeErrorSource::ArrangementLocked => DockspaceErrorKind::OperationConflict,
             DockspaceRuntimeErrorSource::PreparedCloseRequestAuthorityMismatch(_) => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
             DockspaceRuntimeErrorSource::PreparedSurfaceActionAuthorityMismatch(_) => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
             DockspaceRuntimeErrorSource::PreparedPaneFocusObservationAuthorityMismatch(_) => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
-            DockspaceRuntimeErrorSource::SourceSequenceExhausted => {
-                DockspaceRuntimeErrorKind::Internal
-            }
+            DockspaceRuntimeErrorSource::SourceSequenceExhausted => DockspaceErrorKind::Internal,
             DockspaceRuntimeErrorSource::PaneFocusObservationGenerationExhausted => {
-                DockspaceRuntimeErrorKind::Internal
+                DockspaceErrorKind::Internal
             }
             DockspaceRuntimeErrorSource::ReplacementAlreadySubmitted
             | DockspaceRuntimeErrorSource::ReplacementAfterNativePlacements
             | DockspaceRuntimeErrorSource::PreparedLayoutResetMismatch => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
             #[cfg(feature = "serde")]
             DockspaceRuntimeErrorSource::LayoutResetItemUnknown { .. } => {
-                DockspaceRuntimeErrorKind::InvalidConfiguration
+                DockspaceErrorKind::InvalidConfiguration
             }
             DockspaceRuntimeErrorSource::NativeRootSurfaceMissing { .. } => {
-                DockspaceRuntimeErrorKind::InvalidConfiguration
+                DockspaceErrorKind::InvalidConfiguration
             }
             DockspaceRuntimeErrorSource::NativeRootUnavailable { .. }
             | DockspaceRuntimeErrorSource::NativeRootContinuation(_) => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
             #[cfg(feature = "serde")]
             DockspaceRuntimeErrorSource::PreparedDocumentRestoreMismatch => {
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             }
             DockspaceRuntimeErrorSource::PaintObligationUnavailable { .. } => {
-                DockspaceRuntimeErrorKind::HostProtocol
+                DockspaceErrorKind::HostProtocol
             }
             DockspaceRuntimeErrorSource::SurfaceProgramInvariant { .. } => {
-                DockspaceRuntimeErrorKind::Internal
+                DockspaceErrorKind::Internal
             }
             DockspaceRuntimeErrorSource::SurfaceContributionBegin(_) => {
-                DockspaceRuntimeErrorKind::HostProtocol
+                DockspaceErrorKind::HostProtocol
             }
             DockspaceRuntimeErrorSource::SurfaceContributionPrepare(error) => {
                 surface_contribution_prepare_error_kind(error)
@@ -1002,20 +801,20 @@ impl DockspaceRuntimeError {
             }
             DockspaceRuntimeErrorSource::Native(error) => error.kind().runtime_error_kind(),
             #[cfg(feature = "serde")]
-            DockspaceRuntimeErrorSource::Persistence(_) => DockspaceRuntimeErrorKind::Persistence,
+            DockspaceRuntimeErrorSource::Persistence(_) => DockspaceErrorKind::Persistence,
             #[cfg(feature = "serde")]
             DockspaceRuntimeErrorSource::NativeDocumentHosting(error) => match error {
                 DockspaceNativeDocumentHostingError::RootWindowUnavailable { .. }
                 | DockspaceNativeDocumentHostingError::ChildAlreadyHosted { .. } => {
-                    DockspaceRuntimeErrorKind::OperationConflict
+                    DockspaceErrorKind::OperationConflict
                 }
                 DockspaceNativeDocumentHostingError::RootSurfaceMissing { .. }
                 | DockspaceNativeDocumentHostingError::RootDeclaredChild { .. }
                 | DockspaceNativeDocumentHostingError::RootMappingRequired
                 | DockspaceNativeDocumentHostingError::DuplicateRootMapping { .. } => {
-                    DockspaceRuntimeErrorKind::InvalidConfiguration
+                    DockspaceErrorKind::InvalidConfiguration
                 }
-                _ => DockspaceRuntimeErrorKind::Unsupported,
+                _ => DockspaceErrorKind::Unsupported,
             },
         }
     }

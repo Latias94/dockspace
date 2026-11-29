@@ -57,7 +57,7 @@ fn creation_stays_known_after_acknowledgement_without_claiming_renderer_preparat
     assert_eq!(resources.create_ack_count(), 1);
     assert!(resources.has_pending_work());
 
-    let facts = dockspace::runtime::NativeWindowFacts::live();
+    let facts = dockspace::runtime::native::NativeWindowFacts::live();
     let compile = |acknowledgement| {
         crate::window_snapshot::CompiledWindowObservation::new(binding, facts)
             .with_created(acknowledgement)
@@ -67,7 +67,7 @@ fn creation_stays_known_after_acknowledgement_without_claiming_renderer_preparat
     assert_eq!(
         observation.facts(),
         facts.with_create_readiness(
-            dockspace::runtime::NativeCreateReadiness::Created,
+            dockspace::runtime::native::NativeCreateReadiness::Created,
             Some(created),
         )
     );
@@ -80,7 +80,10 @@ fn creation_stays_known_after_acknowledgement_without_claiming_renderer_preparat
     assert!(!observation.create_acknowledged());
     assert_eq!(
         observation.facts(),
-        facts.with_create_readiness(dockspace::runtime::NativeCreateReadiness::Created, None)
+        facts.with_create_readiness(
+            dockspace::runtime::native::NativeCreateReadiness::Created,
+            None
+        )
     );
     resources.refresh_host_references(|_, _| false);
     assert_eq!(resources.created_ack(binding), Some(None));

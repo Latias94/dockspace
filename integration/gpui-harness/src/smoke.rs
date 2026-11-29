@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dockspace::{geometry::LogicalRect, runtime::DockspaceReceiverRole};
+use dockspace::{geometry::LogicalRect, runtime::paint::DockspaceReceiverRole};
 use open_gpui::{
     App, Bounds, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     PlatformInput, PlatformWindowPresentOutcome, Point, Window, point, px,

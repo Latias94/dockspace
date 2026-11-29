@@ -1,6 +1,6 @@
 //! Fixed geometry and egui-relative visual configuration for the adapter.
 
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockPresentationConfig, DockPresentationConfigBuilder, DockPresentationConfigError,
     PaneOverflowPolicy,
 };

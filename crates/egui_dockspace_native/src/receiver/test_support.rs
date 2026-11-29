@@ -1,6 +1,6 @@
 //! Completed renderer output setup shared by native input regressions.
 
-use dockspace::runtime::{NativeSurfaceBinding, PaintedSurfaceOutput};
+use dockspace::runtime::{native::NativeSurfaceBinding, paint::PaintedSurfaceOutput};
 use eframe::egui;
 
 use crate::host_frame::NativeSurfacePaint;

@@ -7,8 +7,8 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceCloseOutcome, DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
-    SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::DockspaceCloseOutcome, paint::SurfaceUnavailableReason,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

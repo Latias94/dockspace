@@ -1,7 +1,7 @@
 //! Product journeys from explicit touch contacts, including synthesized pointer duplicates.
 
 use super::*;
-use dockspace::runtime::DockspaceTouchEvent;
+use dockspace::runtime::pointer::DockspaceTouchEvent;
 
 fn frame(
     context: &Context,

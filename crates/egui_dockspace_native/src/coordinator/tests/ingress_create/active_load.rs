@@ -10,9 +10,13 @@ use std::time::{Duration, Instant};
 
 use dockspace::model::{DockspaceContainedLayout, FloatingPresentationId};
 use dockspace::runtime::{
-    DockspaceManipulationDelivery, DockspaceManipulationFeedback, DockspaceManipulationStatus,
-    DockspaceReceiverDescriptor, NativeMonotonicClock, NativeReceiverPurpose, NativeReceiverQuery,
-    SurfacePaintProgramOperation, SurfacePresentationArtifact,
+    native::{NativeMonotonicClock, NativeReceiverPurpose, NativeReceiverQuery},
+    paint::{
+        DockspaceReceiverDescriptor, SurfacePaintProgramOperation, SurfacePresentationArtifact,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationFeedback, DockspaceManipulationStatus,
+    },
 };
 
 use super::*;
@@ -25,7 +29,7 @@ const CADENCE: u64 = 16;
 
 #[derive(Clone, Copy)]
 struct Receivers {
-    window: dockspace::runtime::NativeWindowBinding,
+    window: dockspace::runtime::native::NativeWindowBinding,
     artifact: SurfacePresentationArtifact,
     source: DockspaceReceiverDescriptor,
     target: DockspaceReceiverDescriptor,
@@ -36,9 +40,9 @@ impl Receivers {
         let query = match query {
             NativeReceiverQuery::WindowHit(query) => {
                 return NativeReceiverAnswer::WindowHit(if query.window() == self.window {
-                    dockspace::runtime::NativeWindowHit::Surface(self.artifact)
+                    dockspace::runtime::native::NativeWindowHit::Surface(self.artifact)
                 } else {
-                    dockspace::runtime::NativeWindowHit::Unknown
+                    dockspace::runtime::native::NativeWindowHit::Unknown
                 });
             }
             NativeReceiverQuery::Surface(query) => query,

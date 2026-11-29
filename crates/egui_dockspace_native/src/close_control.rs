@@ -4,8 +4,11 @@ use dockspace::close::{CloseItemDecisionState, CloseRequestId};
 use std::mem::size_of;
 
 use dockspace::runtime::{
-    DockspaceClosePlan, NativeCloseEffectAcknowledgement, NativeSurfaceBinding,
-    NativeSurfaceCloseAction, NativeSurfaceCloseRequest, NativeWindowBinding,
+    close::DockspaceClosePlan,
+    native::{
+        NativeCloseEffectAcknowledgement, NativeSurfaceBinding, NativeSurfaceCloseAction,
+        NativeSurfaceCloseRequest, NativeWindowBinding,
+    },
 };
 use eframe::{NativeViewportCloseRequest, egui::ViewportId};
 use winit::window::WindowId;
@@ -866,9 +869,12 @@ mod capacity_tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken, NativeCloseState,
-        NativeEffectAcknowledgement, NativeMonotonicClock, NativePointerRoster, NativeWindowFacts,
-        NativeWorkAreaRoster, SurfaceUnavailableReason,
+        DockspaceSession, HostFrameReport, HostInputOutcome,
+        native::{
+            HostWindowToken, NativeCloseState, NativeEffectAcknowledgement, NativeMonotonicClock,
+            NativePointerRoster, NativeWindowFacts, NativeWorkAreaRoster,
+        },
+        paint::SurfaceUnavailableReason,
     };
     use winit::event::WindowEvent;
 

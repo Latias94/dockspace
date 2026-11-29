@@ -12,7 +12,8 @@ use crate::{
 };
 use dockspace::model::SurfaceId;
 use dockspace::runtime::{
-    HostFrameReport, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
+    HostFrameReport,
+    paint::{SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred},
 };
 use egui::emath::GuiRounding;
 use egui::{Sense, Ui};

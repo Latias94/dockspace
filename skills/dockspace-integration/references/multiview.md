@@ -22,7 +22,7 @@ GPUI native multiview coverage.
 ## Compose the current winit helpers
 
 For a framework that owns its platform implementation, use
-`dockspace::runtime::NativeWindows<K, T>` with the framework's window IDs. It has no UI or OS backend
+`dockspace::runtime::native::NativeWindows<K, T>` with the framework's window IDs. It has no UI or OS backend
 dependency. It manages resources and committed binding continuations; the
 framework still supplies its real observations, frame fences and callback
 retirement. It is an unbounded container and does not replace an adapter's

@@ -3,7 +3,8 @@
 use super::*;
 use crate::geometry::{AxisSizing, PaneSizing};
 use crate::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, ResizePropagation, SplitterPaintRecord,
+    DockspaceHostFrame,
+    paint::{DockPresentationConfig, ResizePropagation, SplitterPaintRecord},
 };
 
 mod sequences;

@@ -4,7 +4,7 @@
 //! `ScaleFactorChanged` callbacks or GPU presentation.
 
 use super::*;
-use dockspace::runtime::PaintedSurfaceOutput;
+use dockspace::runtime::paint::PaintedSurfaceOutput;
 
 mod capture_loss;
 mod schedules;

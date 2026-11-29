@@ -9,8 +9,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverDescriptor, DockspaceSession, PaintedSurfaceOutput, SurfacePresentationResult,
-    UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfacePresentationResult,
+        UniformSurfaceMetrics,
+    },
 };
 use egui::{Context, Event, Id, LayerId, Pos2, RawInput, Rect, Sense};
 
@@ -80,7 +83,9 @@ fn paint(session: &mut DockspaceSession) -> (PaintedSurfaceOutput, DockspaceRece
     (output, receiver)
 }
 
-fn settle(session: &mut DockspaceSession) -> Vec<dockspace::runtime::SurfacePresentationCommit> {
+fn settle(
+    session: &mut DockspaceSession,
+) -> Vec<dockspace::runtime::paint::SurfacePresentationCommit> {
     session
         .begin_host_frame()
         .unwrap()

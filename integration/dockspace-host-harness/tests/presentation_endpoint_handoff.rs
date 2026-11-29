@@ -9,11 +9,16 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativeInputStorageLimit, NativePointerRoster, NativeReportStorageLimit,
-    NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationResult,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativeInputStorageLimit,
+        NativePointerRoster, NativeReportStorageLimit, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork,
+        SurfaceWorkDeferred, UniformSurfaceMetrics,
+    },
 };
 
 const A: SurfaceId = SurfaceId::new(1);

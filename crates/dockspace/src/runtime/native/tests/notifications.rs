@@ -169,7 +169,7 @@ fn geometry_only_notification_can_capture_the_latest_persistent_placement() {
     use crate::model::{
         DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
     };
-    use crate::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use crate::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     let mut bootstrap =
         DockspaceDocumentBootstrap::new(DockspaceDocumentId::from_bytes([0x47; 16]));

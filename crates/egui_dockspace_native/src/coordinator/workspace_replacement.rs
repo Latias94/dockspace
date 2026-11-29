@@ -7,7 +7,7 @@ impl NativeCoordinator {
     #[cfg(feature = "serde")]
     pub(crate) fn save_document_json(
         &mut self,
-    ) -> Result<Vec<u8>, dockspace::runtime::DockspacePersistenceError> {
+    ) -> Result<Vec<u8>, dockspace::runtime::persistence::DockspacePersistenceError> {
         self.session.save_document_json()
     }
 

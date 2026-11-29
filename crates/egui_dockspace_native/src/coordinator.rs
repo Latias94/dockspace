@@ -5,18 +5,21 @@ use std::sync::Arc;
 
 use dockspace::geometry::PhysicalRect;
 use dockspace::model::SurfaceId;
+#[cfg(test)]
+use dockspace::runtime::native::{NativeWindowFacts, NativeWorkAreaBinding, NativeWorkAreaRoster};
 use dockspace::runtime::{
     DockspacePresentationTransition, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostWindowToken, NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
-    NativeCreateEffectAcknowledgement, NativeDispatchFailure, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeEffectRequest, NativeEffectResult, NativeEffectSubmissionError,
-    NativeGlobalFocus, NativeHostErrorKind, NativeIndeterminateReason, NativeInputBudget,
-    NativeInputStorageLimit, NativePointerInput, NativePointerRoster, NativeReceiverAnswer,
-    NativeReceiverQuery, NativeSurfaceBinding, NativeUnsupportedReason, PaintedSurfaceOutput,
-    SurfacePresentationResult, SurfaceUnavailableReason,
+    native::{
+        HostWindowToken, NativeCloseDisposition, NativeCloseEffectAcknowledgement,
+        NativeCloseState, NativeCreateEffectAcknowledgement, NativeDispatchFailure,
+        NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
+        NativeEffectResult, NativeEffectSubmissionError, NativeGlobalFocus, NativeHostErrorKind,
+        NativeIndeterminateReason, NativeInputBudget, NativeInputStorageLimit, NativePointerInput,
+        NativePointerRoster, NativeReceiverAnswer, NativeReceiverQuery, NativeSurfaceBinding,
+        NativeUnsupportedReason,
+    },
+    paint::{PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason},
 };
-#[cfg(test)]
-use dockspace::runtime::{NativeWindowFacts, NativeWorkAreaBinding, NativeWorkAreaRoster};
 use eframe::{
     NativeHostHandler, NativeHostWake, NativeOutputStatus, NativeOutputToken, NativePhysicalRect,
     NativeViewportCreateAttempt, NativeViewportCreateFailureKind, NativeViewportFocusStatus,
@@ -451,7 +454,7 @@ impl NativeCoordinator {
         &mut self,
         output: PaintedSurfaceOutput,
         result: SurfacePresentationResult,
-    ) -> Result<(), dockspace::runtime::SurfacePresentationReportError> {
+    ) -> Result<(), dockspace::runtime::paint::SurfacePresentationReportError> {
         self.session.report_surface_presentation(output, result)
     }
 
@@ -493,7 +496,7 @@ impl NativeCoordinator {
             session,
             initial_pointer_roster,
             limit,
-            dockspace::runtime::NativeMonotonicClock::system(),
+            dockspace::runtime::native::NativeMonotonicClock::system(),
         )
     }
 
@@ -501,7 +504,7 @@ impl NativeCoordinator {
         session: DockspaceSession,
         initial_pointer_roster: NativePointerRoster,
         limit: NativeCombinedStorageLimit,
-        clock: dockspace::runtime::NativeMonotonicClock,
+        clock: dockspace::runtime::native::NativeMonotonicClock,
     ) -> Result<Self, NativeRuntimeError> {
         Self::new_with_storage_allowance(
             session,
@@ -516,7 +519,7 @@ impl NativeCoordinator {
     #[cfg(test)]
     pub(crate) fn new_with_clock(
         session: DockspaceSession,
-        clock: dockspace::runtime::NativeMonotonicClock,
+        clock: dockspace::runtime::native::NativeMonotonicClock,
     ) -> Result<Self, NativeRuntimeError> {
         Self::new_with_storage_allowance(
             session,
@@ -534,7 +537,7 @@ impl NativeCoordinator {
         storage_limit: Option<NativeInputStorageLimit>,
         owner_limit: Option<NativeOwnerStorageLimit>,
         combined: Option<NativeCombinedStorageLimit>,
-        clock: Option<dockspace::runtime::NativeMonotonicClock>,
+        clock: Option<dockspace::runtime::native::NativeMonotonicClock>,
     ) -> Result<Self, NativeRuntimeError> {
         if let Some(limit) = combined {
             limit.validate()?;
@@ -1505,7 +1508,10 @@ impl NativeCoordinator {
         self.queue_focus_termination(termination);
     }
 
-    fn terminalize_focus_window(&mut self, window: dockspace::runtime::NativeWindowBinding) {
+    fn terminalize_focus_window(
+        &mut self,
+        window: dockspace::runtime::native::NativeWindowBinding,
+    ) {
         let Some(termination) = self.focus_control.take_terminal_window(window) else {
             return;
         };
@@ -2204,7 +2210,7 @@ impl NativeCoordinator {
         &mut self,
         windows: impl IntoIterator<Item = (NativeSurfaceBinding, NativeWindowFacts)>,
         work_areas: NativeWorkAreaRoster,
-        capabilities: dockspace::runtime::NativeHostCapabilities,
+        capabilities: dockspace::runtime::native::NativeHostCapabilities,
     ) -> Result<(), NativeRuntimeError> {
         self.session
             .configure_managed_native_capabilities(capabilities)?;
@@ -2261,7 +2267,7 @@ impl NativeCoordinator {
     ) -> Result<NativeHostFrame<'_>, NativeRuntimeError> {
         self.bridge.admission_dispatch();
         self.prepare_output_prefix(&mut NativeInputBudget::new(
-            &dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
+            &dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO),
         ))?;
         if self.bridge.has_pending_input() && !self.bridge.callback_boundary_pending() {
             return Err(NativeHostProtocolError::CallbackRecordPending.into());

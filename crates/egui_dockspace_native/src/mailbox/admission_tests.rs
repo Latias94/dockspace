@@ -7,8 +7,9 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster,
-    SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster},
+    paint::SurfaceUnavailableReason,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, PointerEventFacts, WindowEvent};
@@ -78,7 +79,7 @@ fn cursor(ordinal: u64, window: WindowId, binding: NativeSurfaceBinding) -> Host
 
 #[test]
 fn focus_refresh_settles_on_admission_and_stays_idle_for_unchanged_rosters() {
-    use dockspace::runtime::NativeGlobalFocus;
+    use dockspace::runtime::native::NativeGlobalFocus;
 
     let (bridge, _, binding, window) = bridge_with_clock();
     bridge.set_focus_reportable(&[binding]);
@@ -109,7 +110,7 @@ fn focus_refresh_settles_on_admission_and_stays_idle_for_unchanged_rosters() {
 
 #[test]
 fn rejected_focus_reobserves_unknown_after_recovery_with_or_without_a_pending_refresh() {
-    use dockspace::runtime::NativeGlobalFocus;
+    use dockspace::runtime::native::NativeGlobalFocus;
 
     for refresh_requested in [false, true] {
         let (bridge, _, binding, window) = bridge_with_clock();
@@ -169,7 +170,7 @@ fn selected_window_limit_rejects_whole_synthetic_rosters_before_minting() {
     assert!(bridge.configure_snapshot_storage_allowance(snapshot, 1, 1));
     let observations = [crate::window_snapshot::CompiledWindowObservation::new(
         binding,
-        dockspace::runtime::NativeWindowFacts::live(),
+        dockspace::runtime::native::NativeWindowFacts::live(),
     ); 2];
     let mut state = bridge.lock();
     let ordinal = state.journal.captured_through();

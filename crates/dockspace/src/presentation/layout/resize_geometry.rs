@@ -254,8 +254,11 @@ mod tests {
     use crate::presentation::config::ResizePropagation;
     use crate::presentation::layout::{LayoutMetrics, measure_root_sizing};
     use crate::runtime::{
-        DockPresentationConfig, DockspaceSession, SurfaceMeasurementAnswer,
-        SurfaceMeasurementRequest, SurfaceSplitterAdjustment, TabStripMetrics,
+        DockspaceSession,
+        paint::{
+            DockPresentationConfig, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+            SurfaceSplitterAdjustment, TabStripMetrics,
+        },
     };
 
     const SURFACE: SurfaceId = SurfaceId::new(1);

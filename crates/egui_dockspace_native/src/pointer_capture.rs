@@ -1,6 +1,6 @@
 //! Exact command receipts for the existing native gesture's capture duty.
 
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{
     NativeViewportPointerCaptureAction, NativeViewportPointerCaptureCommandToken,
     NativeViewportPointerCaptureResult, NativeViewportPointerCaptureStatus, egui::ViewportId,

@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 fn pending_created_window() -> (
     DockspaceSession,
     NativeSurfaceBinding,
-    crate::runtime::NativeEffectRequest,
+    crate::runtime::native::NativeEffectRequest,
 ) {
     let (mut session, root_binding) = programmatic_tear_off_session();
     assert!(session.abandoned_native_effects.is_quiescent());
@@ -44,7 +44,10 @@ fn pending_created_window() -> (
                         .with_presentation_scale_factor(native_scale())
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Hidden)
-                        .with_create_readiness(crate::runtime::NativeCreateReadiness::Created, None)
+                        .with_create_readiness(
+                            crate::runtime::native::NativeCreateReadiness::Created,
+                            None,
+                        )
                         .with_close(NativeCloseState::Clear, None),
                 ),
             ],

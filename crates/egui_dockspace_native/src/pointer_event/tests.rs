@@ -6,7 +6,7 @@ mod duplicate_release;
 use super::mouse::{MouseTransition, mouse_press_transition};
 use super::scroll::NativeScrollState;
 use super::*;
-use dockspace::runtime::ScrollSequenceId;
+use dockspace::runtime::pointer::ScrollSequenceId;
 use winit::event::DeviceId;
 
 #[test]
@@ -212,8 +212,9 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster,
-        SurfaceUnavailableReason,
+        DockspaceSession, HostInputOutcome,
+        native::{HostWindowToken, NativePointerRoster},
+        paint::SurfaceUnavailableReason,
     };
 
     let surface = SurfaceId::new(1);

@@ -3,7 +3,9 @@
 use std::sync::{Arc, mpsc};
 
 use dockspace::model::{DockPlacement, ItemId};
-use dockspace::runtime::{DockspaceEventKind, NativeReceiverAnswer, SurfaceUnavailableReason};
+use dockspace::runtime::{
+    DockspaceEventKind, native::NativeReceiverAnswer, paint::SurfaceUnavailableReason,
+};
 use eframe::NativeOutputPassFinalizer;
 
 use super::tests::{Pane, app};
@@ -124,7 +126,10 @@ fn notification_context_captures_committed_persistence_without_an_application_cy
         DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, RootId,
         SurfaceId,
     };
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceSession};
+    use dockspace::runtime::{
+        DockspaceSession,
+        persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
+    };
 
     let document = DockspaceDocumentId::from_bytes([0x68; 16]);
     let mut bootstrap = DockspaceDocumentBootstrap::new(document);

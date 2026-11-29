@@ -1,7 +1,7 @@
 //! Exact conversion from fork-owned window snapshots into core native facts.
 
 use dockspace::geometry::{PhysicalRect, PhysicalSize, ScaleFactor};
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeCreateEffectAcknowledgement, NativeCreateReadiness, NativeInputEffectAcknowledgement,
     NativeLocalReadiness, NativeSurfaceBinding, NativeWindowClientGeometry, NativeWindowFacts,
     NativeWindowFactsSample, NativeWindowInputState, NativeWindowPresentationState,
@@ -250,7 +250,9 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostWindowToken, NativePointerRoster, SurfaceUnavailableReason,
+        DockspaceSession,
+        native::{HostWindowToken, NativePointerRoster},
+        paint::SurfaceUnavailableReason,
     };
 
     use super::*;

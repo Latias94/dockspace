@@ -33,7 +33,7 @@ fn exact_touch_pair_uses_one_local_lane_even_with_finite_desktop_facts() {
         (
             TouchPhase::Cancelled,
             NativePointerEvent::StreamCancelled(
-                dockspace::runtime::PointerCancelReason::ExplicitPlatformCancellation,
+                dockspace::runtime::pointer::PointerCancelReason::ExplicitPlatformCancellation,
             ),
         ),
     ] {

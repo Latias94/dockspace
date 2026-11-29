@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeDispatchFailure, NativeEffectAcknowledgement, NativeEffectRequest, NativeEffectResult,
     NativeIndeterminateReason, NativeInputEffectAcknowledgement, NativeSurfaceBinding,
     NativeUnsupportedReason, NativeWindowBinding, NativeWindowInputState,

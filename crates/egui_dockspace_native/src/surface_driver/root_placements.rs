@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use dockspace::model::SurfaceId;
-use dockspace::runtime::{HostFrameReport, HostInputOutcome, NativeSurfacePlacement};
+use dockspace::runtime::{HostFrameReport, HostInputOutcome, native::NativeSurfacePlacement};
 use eframe::{NativeOutputToken, egui::ViewportId};
 
 use crate::coordinator::NativeCoordinator;
@@ -46,7 +46,7 @@ pub(super) enum NativeRootPlacementUpdate {
 pub(super) fn apply_root_placements(
     frame: &mut dockspace::runtime::DockspaceHostFrame<'_>,
     bridge: &NativeHostBridge,
-    window: dockspace::runtime::NativeWindowBinding,
+    window: dockspace::runtime::native::NativeWindowBinding,
     placements: &[NativeSurfacePlacement],
     declare_explicit: bool,
 ) -> Result<NativeRootPlacementUpdate, NativeRuntimeError> {
@@ -77,7 +77,7 @@ pub(super) fn apply_root_placements(
 
 pub(super) fn root_placements_match_frame(
     frame: &dockspace::runtime::DockspaceHostFrame<'_>,
-    window: dockspace::runtime::NativeWindowBinding,
+    window: dockspace::runtime::native::NativeWindowBinding,
     placements: &[NativeSurfacePlacement],
 ) -> bool {
     frame.native_surface_bindings_for_window(window).count() == placements.len()

@@ -301,7 +301,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use dockspace::runtime::NativeMonotonicClock;
+    use dockspace::runtime::native::NativeMonotonicClock;
 
     use super::*;
     use crate::event::NativeDeviceRemovalRecord;

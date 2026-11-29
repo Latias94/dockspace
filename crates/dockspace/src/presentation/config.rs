@@ -167,6 +167,68 @@ impl DockPresentationConfig {
         }
     }
 
+    /// Reports the first differing field in a deterministic order.
+    ///
+    /// Returns the core field name and the two debug-formatted values in
+    /// `self != other` order. Returns `None` when the configurations are equal
+    /// according to [`PartialEq`].
+    #[must_use]
+    pub fn first_difference(&self, other: &Self) -> Option<(&'static str, String)> {
+        macro_rules! compare_fields {
+            ($($field:ident),+ $(,)?) => {
+                // Exhaustive so adding a field requires adding its comparison.
+                let Self { $($field),+ } = self;
+                $(
+                    let value = $field;
+                    let other_value = &other.$field;
+                    if value.ne(other_value) {
+                        return Some((stringify!($field), format!("{value:?} != {other_value:?}")));
+                    }
+                )+
+            };
+        }
+
+        // The first 26 fields follow the native style diagnostic order.
+        compare_fields!(
+            hover_selection_delay,
+            touch_long_press_delay,
+            touch_press_slop_distance,
+            touch_resize_hit_extent,
+            tab_bar_height,
+            tab_strip_edge_scroll_band,
+            tab_strip_edge_scroll_interval,
+            tab_group_grip_extent,
+            tab_horizontal_padding,
+            tab_min_width,
+            tab_max_width,
+            tab_close_extent,
+            splitter_thickness,
+            splitter_hit_extent,
+            splitter_keyboard_step,
+            guide_extent,
+            guide_gap,
+            guide_hit_padding,
+            guide_outer_inset,
+            dock_fraction,
+            floating_title_height,
+            floating_border_width,
+            floating_resize_extent,
+            minimum_pane_size,
+            pane_overflow_policy,
+            minimum_floating_size,
+            tab_strip_scroll_line_extent,
+            resize_propagation,
+            pointer_drag_start_distance,
+            magnetic_center_fraction,
+            magnetic_outer_band_fraction,
+            magnetic_outer_band_minimum,
+            magnetic_outer_band_maximum,
+            target_release_hysteresis,
+            native_tear_off_edge_hysteresis,
+        );
+        None
+    }
+
     /// Returns the tab-bar height.
     #[must_use]
     pub const fn tab_bar_height(&self) -> f64 {
@@ -1120,6 +1182,32 @@ mod tests {
         assert_eq!(
             config.minimum_floating_size().height().to_bits(),
             120.0_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn first_difference_reports_the_first_core_field_and_its_values() {
+        let baseline = DockPresentationConfig::default();
+        let changed_edge = baseline
+            .to_builder()
+            .native_tear_off_edge_hysteresis(0.0)
+            .build()
+            .unwrap();
+        let changed_style = changed_edge
+            .to_builder()
+            .guide_gap(16.0)
+            .tab_close_extent(18.0)
+            .build()
+            .unwrap();
+
+        assert_eq!(baseline.first_difference(&baseline.clone()), None);
+        assert_eq!(
+            baseline.first_difference(&changed_edge),
+            Some(("native_tear_off_edge_hysteresis", "6.0 != 0.0".to_owned()))
+        );
+        assert_eq!(
+            changed_style.first_difference(&baseline),
+            Some(("tab_close_extent", "18.0 != 16.0".to_owned()))
         );
     }
 

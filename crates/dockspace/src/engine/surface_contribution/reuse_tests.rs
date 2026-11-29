@@ -10,8 +10,11 @@ use crate::presentation::manifest::{
     Measurement, PaneSizingKey, TabIntrinsic, TabIntrinsicKey, TabStripMetrics,
 };
 use crate::runtime::{
-    DockspaceSemanticOutput, DockspaceSession, PaintedSurfaceOutput, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceSemanticOutput, PaintedSurfaceOutput, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

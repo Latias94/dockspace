@@ -1,6 +1,9 @@
 use super::*;
 use crate::graph::{Node, RootRecord, Workspace};
-use crate::runtime::{DockspaceSession, SurfaceSplitterAdjustment, UniformSurfaceMetrics};
+use crate::runtime::{
+    DockspaceSession,
+    paint::{SurfaceSplitterAdjustment, UniformSurfaceMetrics},
+};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const ROOT: RootId = RootId::new(2);

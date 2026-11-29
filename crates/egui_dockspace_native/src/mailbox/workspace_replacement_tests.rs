@@ -5,7 +5,10 @@ use dockspace::model::{
     SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{HostWindowToken, NativePointerRoster, SurfaceUnavailableReason};
+use dockspace::runtime::{
+    native::{HostWindowToken, NativePointerRoster},
+    paint::SurfaceUnavailableReason,
+};
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 

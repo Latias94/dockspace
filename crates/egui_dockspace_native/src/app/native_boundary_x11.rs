@@ -19,9 +19,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    NativeInputStorageLimit, NativePointerContinuation, NativeProducerStorageLimit,
-    NativeReceiverAnswer, NativeReportStorageLimit, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfaceUnavailableReason,
+    native::{
+        NativeInputStorageLimit, NativePointerContinuation, NativeProducerStorageLimit,
+        NativeReceiverAnswer, NativeReportStorageLimit,
+    },
+    paint::{SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfaceUnavailableReason},
 };
 use eframe::{
     NativeOutputAdmission, NativeOutputResult, NativeOutputStatus, NativeViewportCloseRequest,

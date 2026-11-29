@@ -6,8 +6,9 @@ use std::sync::Arc;
 use crate::NativeCommand;
 use dockspace::model::{DockspaceView, SurfaceId};
 use dockspace::runtime::{
-    HostFrameReport, HostInputOutcome, HostWindowToken, NativeInputBudget, NativeSurfacePlacement,
-    SurfaceUnavailableReason,
+    HostFrameReport, HostInputOutcome,
+    native::{HostWindowToken, NativeInputBudget, NativeSurfacePlacement},
+    paint::SurfaceUnavailableReason,
 };
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::{self, Id, ViewportId};
@@ -413,8 +414,8 @@ impl<P: PaneView> NativeRuntimeState<P> {
                         for surface in surfaces {
                             if matches!(
                                 frame.frame.surface_work(surface)?,
-                                dockspace::runtime::SurfaceWork::Deferred(
-                                    dockspace::runtime::SurfaceWorkDeferred::OutputCapacity
+                                dockspace::runtime::paint::SurfaceWork::Deferred(
+                                    dockspace::runtime::paint::SurfaceWorkDeferred::OutputCapacity
                                 )
                             ) {
                                 blocked = true;
@@ -508,12 +509,13 @@ impl<P: PaneView> NativeRuntimeState<P> {
         let mut coordinator = match storage {
             Some(limit) => NativeCoordinator::new_with_combined_storage_limit(
                 session,
-                dockspace::runtime::NativePointerRoster::Unknown,
+                dockspace::runtime::native::NativePointerRoster::Unknown,
                 limit.combined,
             )?,
-            None => {
-                NativeCoordinator::new(session, dockspace::runtime::NativePointerRoster::Unknown)?
-            }
+            None => NativeCoordinator::new(
+                session,
+                dockspace::runtime::native::NativePointerRoster::Unknown,
+            )?,
         };
         coordinator.register_native_root(root_surface, ROOT_WINDOW_TOKEN)?;
         Ok(Self {
@@ -1113,14 +1115,14 @@ impl<P: PaneView> NativeRuntimeState<P> {
                 false
             } else {
                 match host_frame.frame.surface_work(surface)? {
-                    dockspace::runtime::SurfaceWork::Ready(plan) => {
+                    dockspace::runtime::paint::SurfaceWork::Ready(plan) => {
                         plan.measurement_refresh().is_allowed()
                     }
-                    dockspace::runtime::SurfaceWork::Deferred(
-                        dockspace::runtime::SurfaceWorkDeferred::Unmeasured,
+                    dockspace::runtime::paint::SurfaceWork::Deferred(
+                        dockspace::runtime::paint::SurfaceWorkDeferred::Unmeasured,
                     ) => true,
-                    dockspace::runtime::SurfaceWork::Deferred(
-                        dockspace::runtime::SurfaceWorkDeferred::OutputCapacity,
+                    dockspace::runtime::paint::SurfaceWork::Deferred(
+                        dockspace::runtime::paint::SurfaceWorkDeferred::OutputCapacity,
                     ) => {
                         retain_previous = true;
                         false
@@ -1150,7 +1152,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
             if !retain_previous
                 && !matches!(
                     host_frame.frame.surface_work(surface)?,
-                    dockspace::runtime::SurfaceWork::Ready(_)
+                    dockspace::runtime::paint::SurfaceWork::Ready(_)
                 )
             {
                 retain_previous = true;
@@ -1673,7 +1675,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
             .commit(&self.coordinator, self.root_surface, &report);
         if let Some(request) = report.inputs().iter().rev().find_map(|input| match input {
             HostInputOutcome::Touch(
-                dockspace::runtime::DockspaceTouchEvent::ContextMenuRequested(request),
+                dockspace::runtime::pointer::DockspaceTouchEvent::ContextMenuRequested(request),
             ) => Some(*request),
             _ => None,
         }) {
@@ -1824,7 +1826,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
     fn attach_root_window(
         &mut self,
         window: winit::window::WindowId,
-        observed: Option<dockspace::runtime::NativeSurfaceBinding>,
+        observed: Option<dockspace::runtime::native::NativeSurfaceBinding>,
     ) -> Result<(), NativeRuntimeError> {
         if self
             .coordinator

@@ -7,8 +7,8 @@ use dockspace::model::{
     DockAnchor, DockspaceActionRejection, DockspaceLayout, DockspaceView, ItemId, PreparedTab,
     PreparedTabsGroup, SurfaceId, TabKey,
 };
-use dockspace::runtime::DockspaceClosePlan;
-use dockspace::runtime::{DockspaceSession, NativeSurfacePlacement};
+use dockspace::runtime::close::DockspaceClosePlan;
+use dockspace::runtime::{DockspaceSession, native::NativeSurfacePlacement};
 use eframe::egui::{self, Id, ViewportClass, ViewportId};
 use eframe::{
     NativeHostHandler, NativeHostWake, NativeOutputPassFinalization, NativeOutputPassFinalizer,
@@ -789,7 +789,7 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
     pub fn request_document_restore_json(
         &self,
         bytes: &[u8],
-        recognize: impl Fn(dockspace::runtime::DockspaceDocumentId, &str) -> bool,
+        recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
         lock_state(&self.state).request_document_restore_json(bytes, recognize)
     }
@@ -811,7 +811,7 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
         &self,
         bytes: &[u8],
         incoming_root: SurfaceId,
-        recognize: impl Fn(dockspace::runtime::DockspaceDocumentId, &str) -> bool,
+        recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
         lock_state(&self.state).request_document_restore_json_rebinding_root(
             bytes,

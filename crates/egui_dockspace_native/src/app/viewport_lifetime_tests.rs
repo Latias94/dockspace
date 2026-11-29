@@ -2,8 +2,9 @@
 
 use dockspace::geometry::PhysicalRect;
 use dockspace::runtime::{
-    HostInputOutcome, HostWindowToken, NativePointerRoster, NativeSurfaceRole,
-    SurfaceUnavailableReason,
+    HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster, NativeSurfaceRole},
+    paint::SurfaceUnavailableReason,
 };
 
 use super::*;

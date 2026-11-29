@@ -11,16 +11,23 @@ use crate::model::{
 };
 use crate::policy::DockPolicy;
 use crate::runtime::{
-    DockspaceHostFrame, DockspacePreviewVisual, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeCloseState,
-    NativeGlobalFocus, NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativePointerEvent, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeSurfaceBinding,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintDisposition,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativeGlobalFocus, NativeHostCapabilities,
+        NativeHostCapability, NativeLocalPointerFact, NativeLocalPointerLocation,
+        NativePointerEvent, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeReceiverPurpose, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspacePreviewVisual, SurfacePaintDisposition, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 
 const HOST: SurfaceId = SurfaceId::new(1);
@@ -55,7 +62,10 @@ fn commit(mut frame: DockspaceHostFrame<'_>) -> HostFrameReport {
 
 fn measure_and_present(
     session: &mut DockspaceSession,
-) -> Vec<(SurfaceId, crate::runtime::SurfacePresentationArtifact)> {
+) -> Vec<(
+    SurfaceId,
+    crate::runtime::paint::SurfacePresentationArtifact,
+)> {
     let metrics = UniformSurfaceMetrics::new(
         rect(0.0, 0.0, 960.0, 720.0),
         LogicalSize::new(64.0, 48.0).unwrap(),
@@ -328,7 +338,7 @@ fn group_mode_changes_keep_the_drag_source_and_release_the_previewed_composition
             .find(|bar| bar.selected() == Some(FIRST.into()))
             .unwrap();
         let grip = source_bar
-            .group_drag_region(crate::runtime::TabGroupDragRegionKind::LeadingGrip)
+            .group_drag_region(crate::runtime::paint::TabGroupDragRegionKind::LeadingGrip)
             .unwrap();
         let start = center(grip.bounds());
         let target = plan
@@ -581,13 +591,13 @@ fn focused_root_controls_child_magnetism_but_unfocused_binding_is_inert() {
     let mut dragging = session
         .begin_native_host_frame(|query| {
             let query = match query {
-                crate::runtime::NativeReceiverQuery::WindowHit(query) => {
+                crate::runtime::native::NativeReceiverQuery::WindowHit(query) => {
                     assert_eq!(query.window(), child.window());
                     return NativeReceiverAnswer::WindowHit(
-                        crate::runtime::NativeWindowHit::Surface(artifact),
+                        crate::runtime::native::NativeWindowHit::Surface(artifact),
                     );
                 }
-                crate::runtime::NativeReceiverQuery::Surface(query) => query,
+                crate::runtime::native::NativeReceiverQuery::Surface(query) => query,
             };
             assert!(query.matches_native_binding(child));
             if matches!(query.purpose(), NativeReceiverPurpose::HoverHit) {
@@ -635,13 +645,13 @@ fn focused_root_controls_child_magnetism_but_unfocused_binding_is_inert() {
     let mut reacquired = session
         .begin_native_host_frame(|query| {
             let query = match query {
-                crate::runtime::NativeReceiverQuery::WindowHit(query) => {
+                crate::runtime::native::NativeReceiverQuery::WindowHit(query) => {
                     assert_eq!(query.window(), child.window());
                     return NativeReceiverAnswer::WindowHit(
-                        crate::runtime::NativeWindowHit::Surface(artifact),
+                        crate::runtime::native::NativeWindowHit::Surface(artifact),
                     );
                 }
-                crate::runtime::NativeReceiverQuery::Surface(query) => query,
+                crate::runtime::native::NativeReceiverQuery::Surface(query) => query,
             };
             assert!(matches!(query.purpose(), NativeReceiverPurpose::HoverHit));
             NativeReceiverAnswer::ClearHoverLane(query.presented_surface())
@@ -655,7 +665,7 @@ fn focused_root_controls_child_magnetism_but_unfocused_binding_is_inert() {
 
 #[test]
 fn suspending_docking_restarts_hover_dwell_and_edge_scroll() {
-    use crate::runtime::DockPresentationConfig;
+    use crate::runtime::paint::DockPresentationConfig;
 
     for edge_scroll in [false, true] {
         let items: Vec<_> = if edge_scroll {

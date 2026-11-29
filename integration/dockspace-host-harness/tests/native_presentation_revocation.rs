@@ -5,15 +5,22 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspaceSession,
-    HostFrameReport, HostWindowToken, HostWorkAreaToken, NativeCloseState,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
-    NativeHostCapability, NativePointerEvent, NativePointerHover, NativePointerInput,
-    NativePointerOwner, NativePointerRoster, NativeReceiverAnswer, NativeReceiverQuery,
-    NativeSurfaceBinding, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster, PaintedSurfaceOutput,
-    PointerButton, PointerId, SurfacePresentationArtifact, SurfacePresentationResult,
-    UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCloseState, NativeDesktopPointerLocation,
+        NativeDesktopPosition, NativeHostCapabilities, NativeHostCapability, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeReceiverQuery, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationResult,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationCancelReason, DockspaceManipulationStatus, PointerButton, PointerId,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::time::Duration;
 
-use dockspace::runtime::NativeMonotonicClock;
+use dockspace::runtime::native::NativeMonotonicClock;
 
 use super::{HostRecord, admission::RECORD_LIMIT};
 use crate::error::NativeHostProtocolError;

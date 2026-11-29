@@ -4,9 +4,12 @@ use std::num::NonZeroUsize;
 
 use dockspace::close::CloseDecision;
 use dockspace::runtime::{
-    NativeCloseDisposition, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerOwner,
-    NativeProducerStorageLimit, NativeReportStorageLimit, NativeSurfaceCloseAction, PointerId,
+    native::{
+        NativeCloseDisposition, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeInputStorageLimit, NativePointerEvent, NativePointerHover, NativePointerOwner,
+        NativeProducerStorageLimit, NativeReportStorageLimit, NativeSurfaceCloseAction,
+    },
+    pointer::PointerId,
 };
 
 use super::*;
@@ -384,7 +387,7 @@ fn shared_root_reset_settles_one_window_resource_and_every_exact_predecessor() {
             original.window(),
             &[FIRST_SURFACE, SECOND_SURFACE].map(|surface| {
                 let x = if surface == FIRST_SURFACE { 0.0 } else { 320.0 };
-                dockspace::runtime::NativeSurfacePlacement::new(
+                dockspace::runtime::native::NativeSurfacePlacement::new(
                     surface,
                     LogicalSize::new(320.0, 480.0).unwrap(),
                     dockspace::geometry::PhysicalPoint::new(x, 0.0).unwrap(),
@@ -569,7 +572,7 @@ fn shared_noncentral_sibling_with_input_storage(
             original.window(),
             &[FIRST_SURFACE, SECOND_SURFACE].map(|surface| {
                 let x = if surface == FIRST_SURFACE { 0.0 } else { 320.0 };
-                dockspace::runtime::NativeSurfacePlacement::new(
+                dockspace::runtime::native::NativeSurfacePlacement::new(
                     surface,
                     LogicalSize::new(320.0, 480.0).unwrap(),
                     dockspace::geometry::PhysicalPoint::new(x, 0.0).unwrap(),
@@ -1112,7 +1115,7 @@ fn bounded_root_rebinding_waits_for_late_output_then_reclaims_exact_predecessors
             .frame
             .measure_surface(
                 root_surface,
-                dockspace::runtime::UniformSurfaceMetrics::new(
+                dockspace::runtime::paint::UniformSurfaceMetrics::new(
                     dockspace::geometry::LogicalRect::new(0.0, 0.0, 640.0, 480.0).unwrap(),
                     dockspace::geometry::LogicalSize::new(32.0, 24.0).unwrap(),
                     96.0,
@@ -1418,7 +1421,7 @@ fn late_predecessor_paint_terminal_cannot_present_the_successor() {
 #[cfg(feature = "serde")]
 #[test]
 fn document_restore_rebinds_the_same_physical_root_from_the_complete_report() {
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     let document = DockspaceDocumentId::from_bytes([0x43; 16]);
     let persistent = || {
@@ -1507,7 +1510,7 @@ mod native_output {
         native: NativeCoordinator,
         root: NativeSurfaceBinding,
         paint: Option<(
-            dockspace::runtime::PaintedSurfaceOutput,
+            dockspace::runtime::paint::PaintedSurfaceOutput,
             crate::host_frame::NativeSurfacePaint,
         )>,
         replaced: Option<(NativeOutputToken, NativeSurfaceBinding)>,

@@ -6,13 +6,20 @@ use dockspace::model::{
     RootId,
 };
 use dockspace::runtime::{
-    DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceReceiverRole,
-    DockspaceSession, HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, PointerButton, PointerId, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceSession,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaRoster,
+    },
+    paint::{
+        DockspaceReceiverRole, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, PointerButton, PointerId,
+    },
 };
 use egui_dockspace::DockStyle;
 

@@ -1,10 +1,11 @@
 //! Public failures for the native coordinator boundary.
 
 use dockspace::model::SurfaceId;
-pub use dockspace::runtime::DockspaceRuntimeErrorKind as NativeRuntimeErrorKind;
+pub use dockspace::runtime::DockspaceErrorKind as NativeRuntimeErrorKind;
 use dockspace::runtime::{
-    DockspaceRuntimeError, NativeHostErrorKind, SurfacePresentationBatchReportError,
-    SurfacePresentationReportError,
+    DockspaceRuntimeError,
+    native::NativeHostErrorKind,
+    paint::{SurfacePresentationBatchReportError, SurfacePresentationReportError},
 };
 use eframe::egui::ViewportId;
 use egui_dockspace::{DockspaceError, DockspaceErrorKind};

@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::runtime::{
+use crate::runtime::pointer::{
     HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
     HostPointerRoute, PointerButton, PointerCancelReason, PointerId,
 };

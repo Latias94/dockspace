@@ -2,10 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use dockspace::{
-    model::NativeWindowPlacement,
-    runtime::{DockMoveSource, DockspaceSession},
-};
+use dockspace::{model::DockMoveSource, model::NativeWindowPlacement, runtime::DockspaceSession};
 
 use super::{AppResult, host::Host, workspace};
 

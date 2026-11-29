@@ -386,21 +386,6 @@ impl DockEngine {
         self.prepare_product_action(ProductAction::DockBackRoot { root })
     }
 
-    /// Prepares one complete-root move to a native window against the published version.
-    #[must_use]
-    pub fn prepare_move_root_to_new_window(
-        &self,
-        root: RootId,
-        placement: NativeWindowPlacement,
-    ) -> PreparedDockAction {
-        self.prepare_move(
-            DockMoveSource::Root(root),
-            DockMoveTarget::Native {
-                placement: Some(placement),
-            },
-        )
-    }
-
     pub(crate) fn capture_tabs_group(
         &self,
         anchor: DockAnchor,

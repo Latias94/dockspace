@@ -1,6 +1,6 @@
 //! Surface-local egui layout inside one real native viewport.
 
-use dockspace::runtime::NativeSurfacePlacement;
+use dockspace::runtime::native::NativeSurfacePlacement;
 use eframe::egui::{self, emath::TSTransform};
 
 use crate::error::NativeHostProtocolError;
@@ -297,7 +297,7 @@ mod tests {
             RootId,
         };
         use dockspace::policy::DockPolicy;
-        use dockspace::runtime::{DockspaceSession, SurfacePresentationResult};
+        use dockspace::runtime::{DockspaceSession, paint::SurfacePresentationResult};
         use egui_dockspace::{DockStyle, PaneView, native_support};
 
         struct Panes {
@@ -633,7 +633,7 @@ mod tests {
             RootId,
         };
         use dockspace::policy::DockPolicy;
-        use dockspace::runtime::{DockspaceSession, SurfaceUnavailableReason};
+        use dockspace::runtime::{DockspaceSession, paint::SurfaceUnavailableReason};
         use egui_dockspace::{DockStyle, PaneView, native_support};
 
         struct Panes;
@@ -778,7 +778,7 @@ mod tests {
         session
             .report_surface_presentations(
                 outputs,
-                dockspace::runtime::SurfacePresentationResult::Presented,
+                dockspace::runtime::paint::SurfacePresentationResult::Presented,
             )
             .unwrap();
     }

@@ -239,7 +239,7 @@ fn dropping_an_unretained_cursor_claim_leaves_its_exact_records_available() {
 
 #[test]
 fn translation_deadline_retains_only_the_translated_part_of_a_cursor_claim() {
-    use dockspace::runtime::NativeMonotonicClock;
+    use dockspace::runtime::native::NativeMonotonicClock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -355,7 +355,8 @@ fn foreign_cursor_prefix_rejection_keeps_raw_input_and_translator_unpublished() 
 fn active_drag_replays_every_cursor_point_identically_after_a_dropped_frame() {
     use dockspace::geometry::LogicalPoint;
     use dockspace::runtime::{
-        NativeMonotonicClock, NativeReceiverPurpose, PointerDeviceKind, PointerEventMetadata,
+        native::{NativeMonotonicClock, NativeReceiverPurpose},
+        pointer::{PointerDeviceKind, PointerEventMetadata},
     };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -427,7 +428,7 @@ fn active_drag_replays_every_cursor_point_identically_after_a_dropped_frame() {
                 NativeReceiverQuery::WindowHit(query) => {
                     assert_eq!(query.window(), binding.window());
                     return NativeReceiverAnswer::WindowHit(
-                        dockspace::runtime::NativeWindowHit::Surface(artifact),
+                        dockspace::runtime::native::NativeWindowHit::Surface(artifact),
                     );
                 }
                 NativeReceiverQuery::Surface(query) => query,
@@ -487,7 +488,7 @@ fn active_drag_replays_every_cursor_point_identically_after_a_dropped_frame() {
                     NativeReceiverQuery::WindowHit(query) => {
                         assert_eq!(query.window(), binding.window());
                         return NativeReceiverAnswer::WindowHit(
-                            dockspace::runtime::NativeWindowHit::Surface(artifact),
+                            dockspace::runtime::native::NativeWindowHit::Surface(artifact),
                         );
                     }
                     NativeReceiverQuery::Surface(query) => query,

@@ -10,8 +10,8 @@ use crate::presentation::observation::{
     HostPresentationContinuation, HostPresentationEndpoint, HostPresentationOutput,
 };
 use crate::runtime::{
-    DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspaceRuntimeErrorKind,
+    DockspaceErrorKind,
+    paint::{DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable},
 };
 
 fn observed_source_window(
@@ -501,7 +501,7 @@ fn source_recovery_cancels_first_live_projection_without_workspace_or_version_ch
             panic!("the revoked target must be rejected before requesting any measurements");
         })
         .expect_err("public measurement must reject the removed target at roster lookup");
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+    assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
 }
 
 #[test]

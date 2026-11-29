@@ -37,8 +37,8 @@ impl PaneView for Panes {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Divider {
     pub(super) axis: DockspaceAxis,
-    pub(super) visual: dockspace::runtime::DockspaceVisualId,
-    receiver_visual: dockspace::runtime::DockspaceVisualId,
+    pub(super) visual: dockspace::runtime::paint::DockspaceVisualId,
+    receiver_visual: dockspace::runtime::paint::DockspaceVisualId,
     hit: LogicalRect,
     pub(super) draw: LogicalRect,
 }
@@ -115,7 +115,7 @@ impl RenderedScene {
             .expect("the actual egui drag winner must belong to this exact paint");
         assert_eq!(
             receiver.role(),
-            dockspace::runtime::DockspaceReceiverRole::Splitter
+            dockspace::runtime::paint::DockspaceReceiverRole::Splitter
         );
         assert_eq!(receiver.visual_id(), divider.receiver_visual);
     }

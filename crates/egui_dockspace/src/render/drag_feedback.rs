@@ -1,6 +1,6 @@
 //! Non-interactive official-egui feedback for one core-owned drag source.
 
-use dockspace::runtime::DockspaceDragSourceKind;
+use dockspace::runtime::paint::DockspaceDragSourceKind;
 use egui::{CornerRadius, CursorIcon, Rect, Stroke, UiBuilder};
 
 use crate::DragPreview;
@@ -10,7 +10,7 @@ use super::geometry::egui_rect;
 
 pub(super) fn paint(
     context: &mut RenderContext<'_, '_, '_>,
-    decoration: dockspace::runtime::DockspaceDragDecoration<'_>,
+    decoration: dockspace::runtime::paint::DockspaceDragDecoration<'_>,
 ) {
     context.ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     if decoration.source_is_projected() {

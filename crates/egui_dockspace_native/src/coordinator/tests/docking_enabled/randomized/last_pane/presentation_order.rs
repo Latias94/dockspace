@@ -85,7 +85,7 @@ fn release(fixture: &mut DragFixture) -> DockspaceManipulationFeedback {
 
 fn assert_waiting(
     fixture: &mut DragFixture,
-    artifacts: &[dockspace::runtime::SurfacePresentationArtifact],
+    artifacts: &[dockspace::runtime::paint::SurfacePresentationArtifact],
 ) {
     let version = fixture.native.session.version();
     let mut report = commit_boundary(&mut fixture.native);

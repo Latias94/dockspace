@@ -15,7 +15,7 @@ use crate::presentation::scene::{
 use crate::presentation::tab_strip::{
     PopupRoutingRevision, TabListMenuSessionId, TabStripControlId,
 };
-use crate::runtime::{DeferredSurfaceAction, PreparedSurfaceAction, SurfaceTabListInput};
+use crate::runtime::paint::{DeferredSurfaceAction, PreparedSurfaceAction, SurfaceTabListInput};
 
 use super::{
     DockspaceControlId, DockspacePaintLayer, DockspaceSemanticOutput, DockspaceVisualId,

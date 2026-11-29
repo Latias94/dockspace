@@ -9,12 +9,17 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceManipulationDelivery, DockspaceManipulationStatus,
-    DockspacePaneFocusRequest, DockspaceReceiverDescriptor, DockspaceRuntimeErrorKind,
-    DockspaceSession, HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent,
-    HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
-    PointerEventMetadata, PointerId, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspacePaneFocusRequest, DockspaceSession,
+    HostFrameReport, HostInputOutcome,
+    paint::{
+        DockspaceReceiverDescriptor, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -241,7 +246,7 @@ fn stationary_hover_selects_once_at_deadline_and_dropped_frame_keeps_token_retry
                 let error = foreign
                     .submit_host_pointer(continuation(PointerId::new(2)))
                     .unwrap_err();
-                assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+                assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
                 drop(foreign);
                 assert_eq!(session.version(), before);
                 assert_eq!(session.has_active_gesture(), gesture_before);

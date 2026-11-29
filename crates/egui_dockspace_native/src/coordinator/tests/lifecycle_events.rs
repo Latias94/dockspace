@@ -3,7 +3,7 @@
 use std::sync::mpsc;
 
 use dockspace::close::CloseDecision;
-use dockspace::runtime::{DockspaceCloseOutcome, DockspaceEvent, DockspaceEventKind};
+use dockspace::runtime::{DockspaceEvent, DockspaceEventKind, close::DockspaceCloseOutcome};
 
 use super::*;
 

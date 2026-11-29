@@ -1,6 +1,6 @@
 //! Local host readiness grants paint admission, never an already presented receiver.
 
-use dockspace::runtime::{NativeGlobalFocus, NativeLocalReadiness};
+use dockspace::runtime::native::{NativeGlobalFocus, NativeLocalReadiness};
 
 use super::*;
 

@@ -10,11 +10,17 @@ use crate::platform::viewport::{InventoryGeneration, WindowIncarnation};
 use crate::policy::DockPolicy;
 use crate::runtime::native_effect::{NativeEffectDropQueue, NativeEffectRequest};
 use crate::runtime::{
-    DockspaceSemanticOutput, HostFrameReport, NativeDispatchFailure, NativeReceiverPurpose,
-    NativeReceiverQuery, PaintedSurfaceOutput, PointerButton, PresentedDockspaceSurface,
-    ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
-    ScrollSequenceId, SurfacePaintPlan, SurfacePaintProgramStep, SurfacePresentationResult,
-    SurfaceProgramExecutionReceipt, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    HostFrameReport,
+    native::{NativeDispatchFailure, NativeReceiverPurpose, NativeReceiverQuery},
+    paint::{
+        DockspaceSemanticOutput, PaintedSurfaceOutput, SurfacePaintPlan, SurfacePaintProgramStep,
+        SurfacePresentationResult, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        PointerButton, PresentedDockspaceSurface, ScrollDelta, ScrollDeviceId, ScrollEvent,
+        ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    },
 };
 
 mod binding_retired;
@@ -948,7 +954,7 @@ fn retired_binding_accepts_same_provider_effect_results() {
 #[test]
 fn effect_outbox_requires_the_exact_provider_to_claim_a_dispatch() {
     use crate::platform::provider::PlatformObservationAuthority;
-    use crate::runtime::NativeEffectOutbox;
+    use crate::runtime::native::NativeEffectOutbox;
 
     let domain = crate::ids::EngineAuthorityDomainId::new_for_test(1);
     let binding = ViewportBinding::new(
@@ -1052,7 +1058,7 @@ fn retired_binding_requires_cleanup_correlation_after_workspace_replacement() {
         .expect("one cleanup observation exists");
     let cleanup =
         NativeEffectRequest::from_emission(&cleanup_emission, NativeEffectDropQueue::default());
-    let Some(crate::runtime::NativeEffectAcknowledgement::Cleanup(observation)) =
+    let Some(crate::runtime::native::NativeEffectAcknowledgement::Cleanup(observation)) =
         cleanup.accepted()
     else {
         panic!("cleanup continuation yields one observation capability");

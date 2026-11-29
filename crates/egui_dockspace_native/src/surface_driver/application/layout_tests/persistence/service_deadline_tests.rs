@@ -11,13 +11,20 @@ use std::time::Duration;
 
 use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize};
 use dockspace::runtime::{
-    DockspaceManipulationDelivery, DockspaceManipulationFeedback, DockspaceManipulationStatus,
-    DockspaceReceiverDescriptor, NativeCreateReadiness, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeInputStorageLimit, NativeLocalGeometry,
-    NativeLocalPointerLocation, NativeProducerStorageLimit, NativeReceiverPurpose,
-    NativeReceiverQuery, NativeReportStorageLimit, NativeSurfaceBinding, NativeWindowBinding,
-    NativeWindowHit, PaintedSurfaceOutput, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-    SurfacePresentationArtifact, SurfacePresentationResult, UniformSurfaceMetrics,
+    native::{
+        NativeCreateReadiness, NativeEffectAcknowledgement, NativeEffectOperation,
+        NativeInputStorageLimit, NativeLocalGeometry, NativeLocalPointerLocation,
+        NativeProducerStorageLimit, NativeReceiverPurpose, NativeReceiverQuery,
+        NativeReportStorageLimit, NativeSurfaceBinding, NativeWindowBinding, NativeWindowHit,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfacePaintProgramOperation,
+        SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
+        UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationFeedback, DockspaceManipulationStatus,
+    },
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize as WinitPhysicalSize};
 use winit::event::{

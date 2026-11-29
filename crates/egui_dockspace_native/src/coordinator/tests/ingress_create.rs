@@ -3,9 +3,13 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
 };
 use dockspace::runtime::{
-    NativeEffectOperation, NativeInputEffectAcknowledgement, NativePointerRoster,
-    NativeWindowInputState, NativeWindowPresentationState, SurfacePaintPlan,
-    SurfacePaintProgramStep, SurfacePresentationResult, UniformSurfaceMetrics,
+    native::{
+        NativeEffectOperation, NativeInputEffectAcknowledgement, NativePointerRoster,
+        NativeWindowInputState, NativeWindowPresentationState,
+    },
+    paint::{
+        SurfacePaintPlan, SurfacePaintProgramStep, SurfacePresentationResult, UniformSurfaceMetrics,
+    },
 };
 use eframe::NativeViewportPointerPassthroughStatus;
 use winit::dpi::PhysicalPosition;
@@ -285,13 +289,13 @@ fn pointer_passthrough_roster(
 
 #[derive(Clone, Copy)]
 struct RecordedSourceReceiver {
-    descriptor: dockspace::runtime::DockspaceReceiverDescriptor,
-    window: dockspace::runtime::NativeWindowBinding,
-    artifact: dockspace::runtime::SurfacePresentationArtifact,
+    descriptor: dockspace::runtime::paint::DockspaceReceiverDescriptor,
+    window: dockspace::runtime::native::NativeWindowBinding,
+    artifact: dockspace::runtime::paint::SurfacePresentationArtifact,
 }
 
 impl std::ops::Deref for RecordedSourceReceiver {
-    type Target = dockspace::runtime::DockspaceReceiverDescriptor;
+    type Target = dockspace::runtime::paint::DockspaceReceiverDescriptor;
     fn deref(&self) -> &Self::Target {
         &self.descriptor
     }
@@ -331,8 +335,8 @@ fn measure_and_present_source_with_artifact(
     native: &mut NativeCoordinator,
     bounds: LogicalRect,
 ) -> (
-    dockspace::runtime::DockspaceReceiverDescriptor,
-    dockspace::runtime::SurfacePresentationArtifact,
+    dockspace::runtime::paint::DockspaceReceiverDescriptor,
+    dockspace::runtime::paint::SurfacePresentationArtifact,
 ) {
     let metrics = UniformSurfaceMetrics::new(
         bounds,
@@ -423,9 +427,9 @@ fn pointer_frame(
             let query = match query {
                 NativeReceiverQuery::WindowHit(query) => {
                     return NativeReceiverAnswer::WindowHit(if query.window() == receiver.window {
-                        dockspace::runtime::NativeWindowHit::Surface(receiver.artifact)
+                        dockspace::runtime::native::NativeWindowHit::Surface(receiver.artifact)
                     } else {
-                        dockspace::runtime::NativeWindowHit::Unknown
+                        dockspace::runtime::native::NativeWindowHit::Unknown
                     });
                 }
                 NativeReceiverQuery::Surface(query) => query,
@@ -1704,11 +1708,13 @@ fn assert_pre_admission_compensating_close(frozen: bool) {
                 (source_binding, NativeWindowFacts::live()),
                 (child, NativeWindowFacts::live()),
             ],
-            NativeWorkAreaRoster::Exact(vec![dockspace::runtime::NativeWorkAreaFacts::new(
-                dockspace::runtime::HostWorkAreaToken::new(1),
-                PhysicalRect::new(0.0, 0.0, 1920.0, 1040.0).expect("work-area bounds validate"),
-                ScaleFactor::new(1.0).expect("work-area scale validates"),
-            )]),
+            NativeWorkAreaRoster::Exact(vec![
+                dockspace::runtime::native::NativeWorkAreaFacts::new(
+                    dockspace::runtime::native::HostWorkAreaToken::new(1),
+                    PhysicalRect::new(0.0, 0.0, 1920.0, 1040.0).expect("work-area bounds validate"),
+                    ScaleFactor::new(1.0).expect("work-area scale validates"),
+                ),
+            ]),
             crate::capabilities::capabilities_for_backend(eframe::NativeWindowingBackend::X11),
         )
         .expect("the pending child becomes an observed live native window");
@@ -1883,7 +1889,7 @@ mod fatal_pre_transfer {
                         .with_input(NativeWindowInputState::ReceivesInput, None)
                         .with_presentation(NativeWindowPresentationState::Hidden)
                         .with_create_readiness(
-                            dockspace::runtime::NativeCreateReadiness::Created,
+                            dockspace::runtime::native::NativeCreateReadiness::Created,
                             Some(acknowledgement),
                         )
                         .with_close(NativeCloseState::Clear, None),
@@ -2127,12 +2133,15 @@ mod fatal_pre_transfer {
                 .unwrap();
             let work = frame.frame.surface_work(SOURCE_SURFACE).unwrap();
             if available {
-                assert!(matches!(work, dockspace::runtime::SurfaceWork::Ready(_)));
+                assert!(matches!(
+                    work,
+                    dockspace::runtime::paint::SurfaceWork::Ready(_)
+                ));
             } else {
                 assert!(matches!(
                     work,
-                    dockspace::runtime::SurfaceWork::Deferred(
-                        dockspace::runtime::SurfaceWorkDeferred::OutputCapacity
+                    dockspace::runtime::paint::SurfaceWork::Deferred(
+                        dockspace::runtime::paint::SurfaceWorkDeferred::OutputCapacity
                     )
                 ));
             }

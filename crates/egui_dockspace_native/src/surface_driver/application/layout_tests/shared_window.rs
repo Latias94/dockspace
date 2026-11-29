@@ -1,7 +1,7 @@
 //! A shared Root replaces logical areas without synthesizing more window routes.
 
 use dockspace::geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeCloseState, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
     NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
 };
@@ -747,7 +747,7 @@ fn replacement_queued_after_frozen_geometry_waits_and_keeps_explicit_predecessor
 
 #[cfg(feature = "serde")]
 mod document {
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     use super::*;
 

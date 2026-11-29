@@ -1,8 +1,11 @@
 //! Pane and tab rendering over opaque product paint records.
 
 use dockspace::runtime::{
-    DockspaceControlId, DockspaceRuntimeError, PanePaintRecord, SurfacePaintDisposition,
-    TabGroupDragRegionKind, TabPaintRecord, TabsPaintRecord,
+    DockspaceRuntimeError,
+    paint::{
+        DockspaceControlId, PanePaintRecord, SurfacePaintDisposition, TabGroupDragRegionKind,
+        TabPaintRecord, TabsPaintRecord,
+    },
 };
 use egui::accesskit::{Action, Role};
 use egui::{
@@ -71,7 +74,7 @@ pub(crate) fn paint_tabs(
 fn paint_empty_central(
     context: &mut RenderContext<'_, '_, '_>,
     tabs: TabsPaintRecord<'_>,
-    tabs_receiver: Option<dockspace::runtime::DockspaceReceiverDescriptor>,
+    tabs_receiver: Option<dockspace::runtime::paint::DockspaceReceiverDescriptor>,
 ) {
     let geometry = tabs.content_geometry();
     let Some(content_clip) = egui_rect(geometry.clip()) else {
@@ -130,7 +133,7 @@ fn paint_empty_central(
 fn register_content_widgets(
     context: &mut RenderContext<'_, '_, '_>,
     child_ui: &Ui,
-    receiver: Option<dockspace::runtime::DockspaceReceiverDescriptor>,
+    receiver: Option<dockspace::runtime::paint::DockspaceReceiverDescriptor>,
     bounds: egui::Rect,
     child_layer: egui::LayerId,
     pane_response: &crate::PaneResponse,
@@ -170,7 +173,7 @@ fn register_content_widgets(
 
 fn register_child_container_receiver(
     context: &mut RenderContext<'_, '_, '_>,
-    receiver: Option<dockspace::runtime::DockspaceReceiverDescriptor>,
+    receiver: Option<dockspace::runtime::paint::DockspaceReceiverDescriptor>,
     bounds: egui::Rect,
     child_id: Id,
     child_layer: egui::LayerId,
@@ -395,7 +398,7 @@ pub(crate) fn paint_pane(
 
 pub(crate) fn paint_tab_bar(
     context: &mut RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::TabBarPaintRecord<'_>,
+    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
     paint: SurfacePaintDisposition,
 ) {
     let paint_omitted = paint.is_source_gap();
@@ -430,9 +433,9 @@ pub(crate) fn paint_tab_bar(
 #[cfg(feature = "native-render-support")]
 fn publish_native_tab_strip_diagnostics(
     context: &RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::TabBarPaintRecord<'_>,
+    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
 ) {
-    use dockspace::runtime::TabStripMemberVisibility;
+    use dockspace::runtime::paint::TabStripMemberVisibility;
 
     if !super::native_drag_preview_diagnostic_enabled(context.ui.ctx()) {
         return;
@@ -488,7 +491,7 @@ fn publish_native_tab_strip_diagnostics(
 
 fn paint_group_drag_regions(
     context: &mut RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::TabBarPaintRecord<'_>,
+    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
     paint: SurfacePaintDisposition,
 ) {
     let bar_hovered =

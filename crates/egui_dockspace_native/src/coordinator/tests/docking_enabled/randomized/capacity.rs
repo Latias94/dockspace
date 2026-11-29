@@ -1,6 +1,6 @@
 //! Unequal native client areas use matching presentation and pointer geometry.
 
-use dockspace::runtime::{DockspaceDropDirection, DockspaceGuideScope};
+use dockspace::runtime::paint::{DockspaceDropDirection, DockspaceGuideScope};
 
 use super::*;
 

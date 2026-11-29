@@ -3,9 +3,12 @@
 use dockspace::{
     geometry::LogicalPoint,
     runtime::{
-        DockspaceHostFrame, HostPointerCapture, HostPointerEvent, HostPointerHit, HostPointerInput,
-        HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
-        PointerId,
+        DockspaceHostFrame,
+        pointer::{
+            HostPointerCapture, HostPointerEvent, HostPointerHit, HostPointerInput,
+            HostPointerReceiverFacts, HostPointerRoute, PointerDeviceKind, PointerEventMetadata,
+            PointerId,
+        },
     },
 };
 use open_gpui::{ElementGeometry, HitboxId, Modifiers, Pixels, Point, Window};

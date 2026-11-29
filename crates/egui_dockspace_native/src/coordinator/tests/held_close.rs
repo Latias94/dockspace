@@ -5,8 +5,11 @@
 //! routing, HoldClose/Veto delivery, or real platform cancellation callbacks.
 
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent, NativePointerHover,
-    NativePointerOwner, NativeSurfaceCloseRequest, PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+        NativePointerHover, NativePointerOwner, NativeSurfaceCloseRequest,
+    },
+    pointer::PointerId,
 };
 
 use super::close::{begin_model_cancellation, observe_model_close};

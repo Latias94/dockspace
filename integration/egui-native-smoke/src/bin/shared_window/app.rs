@@ -12,7 +12,7 @@ use dockspace::model::{
     SurfaceId,
 };
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{DockspaceSession, NativeSurfacePlacement};
+use dockspace::runtime::{DockspaceSession, native::NativeSurfacePlacement};
 use eframe::egui;
 use egui_dockspace::{DockStyle, PaneResponse, PaneView};
 use egui_dockspace_native::NativeDockspaceApp;

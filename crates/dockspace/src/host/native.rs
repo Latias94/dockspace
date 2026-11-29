@@ -1,7 +1,7 @@
 //! Shared native-multiview report synchronization and retirement helpers.
 //!
 //! These renderer-neutral utilities sit on top of [`NativeWindows`],
-//! [`crate::runtime::NativeEffectOutbox`], and [`HostFrameReport`] so every
+//! [`crate::runtime::native::NativeEffectOutbox`], and [`HostFrameReport`] so every
 //! multi-window UI framework handles root continuations, placement detachments,
 //! deduplicated window repaints, close requests, and exact quiescence
 //! preconditions identically.
@@ -11,10 +11,13 @@ use std::hash::Hash;
 
 use crate::model::SurfaceId;
 use crate::runtime::{
-    DockspaceClosePlan, DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
-    NativeCloseEffectAcknowledgement, NativeEffectRequest, NativeRootContinuation,
-    NativeSurfaceBinding, NativeSurfaceCloseRequest, NativeWindowBinding, NativeWindowFacts,
-    NativeWindowRegistryError, NativeWindows,
+    DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::DockspaceClosePlan,
+    native::{
+        NativeCloseEffectAcknowledgement, NativeEffectRequest, NativeRootContinuation,
+        NativeSurfaceBinding, NativeSurfaceCloseRequest, NativeWindowBinding, NativeWindowFacts,
+        NativeWindowRegistryError, NativeWindows,
+    },
 };
 
 /// Structured native-lifecycle outputs extracted from one committed [`HostFrameReport`].

@@ -1,6 +1,9 @@
 use super::*;
 use crate::input::journal::AnyButtonDownAuthority;
-use crate::runtime::{HostInputOutcome, NativeInputBudget, NativeMonotonicClock};
+use crate::runtime::{
+    HostInputOutcome,
+    native::{NativeInputBudget, NativeMonotonicClock},
+};
 use std::time::Duration;
 
 fn complete(mut frame: crate::runtime::DockspaceHostFrame<'_>) -> HostFrameReport {

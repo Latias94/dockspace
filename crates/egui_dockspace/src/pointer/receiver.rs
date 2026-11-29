@@ -7,10 +7,13 @@ use std::time::Duration;
 use dockspace::geometry::LogicalPoint;
 use dockspace::model::{ItemId, SurfaceId, TabGroupDockMode};
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspacePointerContinuation, DockspaceRuntimeError, HostPointerCapture,
-    HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute, PointerButton,
-    PointerDeviceKind, PointerEventMetadata, PointerId, PresentedDockReceiver,
-    PresentedDockspaceSurface, SurfacePresentationArtifact, SurfacePresentationCommit,
+    DockspaceHostFrame, DockspaceRuntimeError,
+    paint::{SurfacePresentationArtifact, SurfacePresentationCommit},
+    pointer::{
+        DockspacePointerContinuation, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
+    },
 };
 use egui::{AreaState, Context, Id, LayerId, Pos2, Rect, Ui, WidgetRect, WidgetRects};
 
@@ -488,7 +491,7 @@ impl<'a> PointerReceivers<'a> {
                 let target = if edge.device == PointerDeviceKind::Unknown
                     && let Some(receiver) = edge.delivery
                     && receiver.descriptor().role()
-                        == dockspace::runtime::DockspaceReceiverRole::TabBody
+                        == dockspace::runtime::paint::DockspaceReceiverRole::TabBody
                     && let Some(binding) = scene
                         .receivers
                         .iter()

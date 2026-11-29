@@ -5,9 +5,12 @@ use std::{fmt::Debug, hash::Hash};
 
 use dockspace::model::{DockspaceLayout, DockspaceView, ItemId, SurfaceId};
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, HostPointerRetirement, SurfaceUnavailableReason,
-    WorkspaceVersion,
+use dockspace::{
+    model::WorkspaceVersion,
+    runtime::{
+        DockspaceSession, HostFrameReport, paint::SurfaceUnavailableReason,
+        pointer::HostPointerRetirement,
+    },
 };
 use egui::Id;
 

@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerContinuation,
-    NativePointerHover, NativePointerInput, NativePointerOwner, NativeSurfaceBinding,
-    NativeWorkAreaBinding, PointerDeviceKind, PointerEventMetadata,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerContinuation,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativeSurfaceBinding,
+        NativeWorkAreaBinding,
+    },
+    pointer::{PointerDeviceKind, PointerEventMetadata},
 };
 use eframe::{
     NativeViewportPointerObservation, NativeViewportPointerObservationCommandToken,
@@ -88,7 +91,7 @@ impl NativePointerObservationRecord {
     pub(crate) fn into_input_event(
         self,
         request: NativePointerContinuation,
-        event: dockspace::runtime::NativePointerEvent,
+        event: dockspace::runtime::native::NativePointerEvent,
         captured_at: Duration,
         resolve_work_area: impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> Option<NativePointerInput> {
@@ -193,8 +196,9 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster,
-        SurfaceUnavailableReason,
+        DockspaceSession, HostInputOutcome,
+        native::{HostWindowToken, NativePointerRoster},
+        paint::SurfaceUnavailableReason,
     };
     use winit::dpi::PhysicalPosition;
     use winit::event::PointerEventFacts;

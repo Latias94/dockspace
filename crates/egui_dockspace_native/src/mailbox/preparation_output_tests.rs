@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use dockspace::runtime::NativeCreateReadiness;
+use dockspace::runtime::native::NativeCreateReadiness;
 use winit::platform::x11::EventLoopBuilderExtX11;
 
 use super::*;
@@ -129,7 +129,7 @@ impl eframe::App for App {
                 frame.submit_layout_reset(&reset).unwrap();
                 frame
                     .complete_unpainted_surfaces(
-                        dockspace::runtime::SurfaceUnavailableReason::Deferred,
+                        dockspace::runtime::paint::SurfaceUnavailableReason::Deferred,
                     )
                     .unwrap();
                 let (report, _) = bridge

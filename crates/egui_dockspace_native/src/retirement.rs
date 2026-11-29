@@ -10,7 +10,7 @@ use std::mem::size_of;
 use crate::error::NativeHostProtocolError;
 use crate::mailbox::journal::ReservedHostRecord;
 use crate::viewport_map::{NativeCreateReceipt, NativeWindowReceipt};
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeCleanupObservation, NativeCloseEffectAcknowledgement, NativeEffectResult,
     NativeSurfaceBinding, NativeWindowFacts,
 };
@@ -1034,8 +1034,9 @@ mod tests {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::{
-        DockspaceSession, HostInputOutcome, HostWindowToken, NativeMonotonicClock,
-        NativePointerRoster, SurfaceUnavailableReason,
+        DockspaceSession, HostInputOutcome,
+        native::{HostWindowToken, NativeMonotonicClock, NativePointerRoster},
+        paint::SurfaceUnavailableReason,
     };
 
     use super::*;

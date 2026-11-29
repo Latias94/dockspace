@@ -598,8 +598,8 @@ impl NativeHostBridge {
     pub(crate) fn bind_surface_outputs(
         &self,
         token: NativeOutputToken,
-        outputs: Vec<dockspace::runtime::PaintedSurfaceOutput>,
-    ) -> Result<(), Vec<dockspace::runtime::PaintedSurfaceOutput>> {
+        outputs: Vec<dockspace::runtime::paint::PaintedSurfaceOutput>,
+    ) -> Result<(), Vec<dockspace::runtime::paint::PaintedSurfaceOutput>> {
         let mut records = self.lock();
         let Some(resource) = records.output_resources.get_mut(&token) else {
             return Err(outputs);

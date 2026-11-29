@@ -4,7 +4,7 @@ use dockspace::{
         DockspaceSurfaceLayout, FloatingPresentationId, RootId,
     },
     policy::DockPolicy,
-    runtime::{DockspaceSession, SurfacePresentationResult},
+    runtime::{DockspaceSession, paint::SurfacePresentationResult},
 };
 
 use super::*;

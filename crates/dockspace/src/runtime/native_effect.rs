@@ -8,6 +8,7 @@ use thiserror::Error;
 use super::native::{NativeHostErrorKind, NativePlatformError, NativeSurfaceBinding};
 use crate::geometry::PhysicalRect;
 use crate::ids::WorkspaceEpoch;
+use crate::interaction::NativeDragTearOff;
 use crate::platform::effect::{
     CleanupObservationToken, DispatchFailureReason, EffectDispatchResult, EffectId,
     EffectIndeterminateReason, EffectResult, EffectUnsupportedReason, NativeCloseResolution,
@@ -53,6 +54,12 @@ pub enum NativeEffectOperation {
         placement: PhysicalRect,
         /// Requested ownership role.
         role: NativeSurfaceRole,
+        /// Originating drag for a pointer-driven create.
+        ///
+        /// A host may adopt its unregistered provisional window with the same
+        /// key and report readiness for the requested binding. Source content
+        /// remains with its current owner until first-live presentation.
+        drag_tear_off: Option<NativeDragTearOff>,
     },
     /// Destroy the exact window whose preparation was cancelled or failed.
     CompensatingClose {
@@ -165,7 +172,6 @@ enum NativeEffectCorrelationKind {
 #[derive(Debug)]
 pub struct NativeEffectRequest {
     operation: NativeEffectOperation,
-    drag_tear_off: Option<crate::runtime::NativeDragTearOff>,
     provider: PlatformObservationLease,
     binding: ViewportBinding,
     effect: EffectId,
@@ -179,18 +185,6 @@ pub struct NativeEffectRequest {
 }
 
 impl NativeEffectRequest {
-    /// Returns the exact drag whose provisional window this create may adopt.
-    ///
-    /// This is present only for a pointer-driven create. A host may bind its
-    /// unregistered provisional resource with the same key instead of allocating
-    /// another window. Consume the affine request normally and report readiness
-    /// for its exact binding. Source content remains retained until first-live
-    /// presentation; adopting a resource does not transfer content ownership.
-    #[must_use]
-    pub const fn drag_tear_off(&self) -> Option<crate::runtime::NativeDragTearOff> {
-        self.drag_tear_off
-    }
-
     #[cfg(test)]
     pub(super) fn from_emission(
         emission: &PlatformEffectEmission,
@@ -207,18 +201,18 @@ impl NativeEffectRequest {
     fn prepare_emission(emission: &PlatformEffectEmission) -> Self {
         let binding = emission.effect().binding();
         let native_binding = NativeSurfaceBinding::from_binding(emission.provider(), binding);
-        let drag_tear_off = match emission.effect() {
-            PlatformEffect::CreateWindow { drag_tear_off, .. } => *drag_tear_off,
-            _ => None,
-        };
         let (operation, correlation) = match emission.effect() {
             PlatformEffect::CreateWindow {
-                placement, role, ..
+                placement,
+                role,
+                drag_tear_off,
+                ..
             } => (
                 NativeEffectOperation::CreateWindow {
                     binding: native_binding,
                     placement: *placement,
                     role: (*role).into(),
+                    drag_tear_off: *drag_tear_off,
                 },
                 NativeEffectCorrelationKind::Create,
             ),
@@ -297,7 +291,6 @@ impl NativeEffectRequest {
         };
         Self {
             operation,
-            drag_tear_off,
             provider: emission.provider(),
             binding,
             effect: emission.id(),
@@ -419,7 +412,6 @@ impl NativeEffectRequest {
 impl PartialEq for NativeEffectRequest {
     fn eq(&self, other: &Self) -> bool {
         self.operation == other.operation
-            && self.drag_tear_off == other.drag_tear_off
             && self.provider == other.provider
             && self.binding == other.binding
             && self.effect == other.effect
@@ -470,12 +462,6 @@ pub struct NativeEffectDispatch {
 }
 
 impl NativeEffectDispatch {
-    /// Returns the original drag identity retained by this exact create request.
-    #[must_use]
-    pub const fn drag_tear_off(&self) -> Option<crate::runtime::NativeDragTearOff> {
-        self.request.drag_tear_off()
-    }
-
     /// Returns the exact operation being dispatched.
     #[must_use]
     pub const fn operation(&self) -> &NativeEffectOperation {

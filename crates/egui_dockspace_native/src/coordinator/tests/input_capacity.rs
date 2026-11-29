@@ -1,7 +1,7 @@
 use super::callback_prefix::{commit_boundary, pointer_record};
 use super::*;
 use crate::NativeRuntimeErrorKind;
-use dockspace::runtime::NativeInputStorageLimit;
+use dockspace::runtime::native::NativeInputStorageLimit;
 use std::num::NonZeroUsize;
 
 fn bounded_coordinator(slots: usize) -> (NativeCoordinator, NativeSurfaceBinding) {
@@ -88,7 +88,7 @@ fn a_single_input_record_remains_valid_for_the_renderer_neutral_core() {
 
 #[test]
 fn public_native_storage_configuration_rejects_a_one_record_transport() {
-    use dockspace::runtime::{NativeProducerStorageLimit, NativeReportStorageLimit};
+    use dockspace::runtime::native::{NativeProducerStorageLimit, NativeReportStorageLimit};
 
     let input = NativeInputStorageLimit::new(NonZeroUsize::MIN, 1024 * 1024)
         .with_producer_storage_limit(NativeProducerStorageLimit::new(

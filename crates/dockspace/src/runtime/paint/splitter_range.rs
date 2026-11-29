@@ -125,9 +125,11 @@ mod tests {
     };
     use crate::policy::DockPolicy;
     use crate::runtime::{
-        DockPresentationConfig, DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession,
-        ResizePropagation, SurfaceMeasurementAnswer, SurfaceMeasurementRequest, TabStripMetrics,
-        UniformSurfaceMetrics,
+        DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession,
+        paint::{
+            DockPresentationConfig, ResizePropagation, SurfaceMeasurementAnswer,
+            SurfaceMeasurementRequest, TabStripMetrics, UniformSurfaceMetrics,
+        },
     };
 
     const ROOT: RootId = RootId::new(1201);

@@ -4,8 +4,8 @@ use std::mem::size_of;
 
 use dockspace::geometry::{PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::runtime::{
-    DockspaceSession, HostWorkAreaToken, NativeWorkAreaBinding, NativeWorkAreaFacts,
-    NativeWorkAreaRoster,
+    DockspaceSession,
+    native::{HostWorkAreaToken, NativeWorkAreaBinding, NativeWorkAreaFacts, NativeWorkAreaRoster},
 };
 use eframe::{
     NativeDisplayId, NativePhysicalRect, NativeWorkAreaRecord,
@@ -425,7 +425,7 @@ mod capacity_tests;
 mod tests {
     use dockspace::model::DockspaceLayout;
     use dockspace::policy::DockPolicy;
-    use dockspace::runtime::{
+    use dockspace::runtime::native::{
         NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
     };
 
@@ -576,8 +576,8 @@ mod tests {
             session
                 .report_managed_native_snapshot(
                     std::iter::empty::<(
-                        dockspace::runtime::NativeWindowBinding,
-                        dockspace::runtime::NativeWindowFacts,
+                        dockspace::runtime::native::NativeWindowBinding,
+                        dockspace::runtime::native::NativeWindowFacts,
                     )>(),
                     roster,
                 )

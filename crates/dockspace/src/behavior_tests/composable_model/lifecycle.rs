@@ -11,10 +11,10 @@ use crate::model::{
 };
 use crate::policy::{CloseCapability, DockPolicy};
 use crate::runtime::{
-    DockspaceCloseOutcome as Closed, DockspaceCloseResolution as Resolution,
     DockspaceHostFrame as Frame, DockspaceSession as Session,
     DockspaceSubmittedAction as Submitted, HostFrameReport, HostInputOutcome as Input,
-    SurfaceUnavailableReason,
+    close::{DockspaceCloseOutcome as Closed, DockspaceCloseResolution as Resolution},
+    paint::SurfaceUnavailableReason,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(11);

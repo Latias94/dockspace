@@ -13,7 +13,7 @@ use crate::presentation::manifest::PaneSizingKey;
 use crate::presentation::scene::{
     SplitterOwner, SplitterRecord, SplitterResizeTarget, SplitterSceneId,
 };
-use crate::runtime::SurfaceSplitterAdjustment;
+use crate::runtime::paint::SurfaceSplitterAdjustment;
 
 use super::splitter_geometry::{ResizeLayout, prepare_projected_resize_axis_groups};
 use super::*;

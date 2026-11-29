@@ -7,7 +7,8 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockPresentationConfigError, DockspaceSession, UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{DockPresentationConfig, DockPresentationConfigError, UniformSurfaceMetrics},
 };
 
 #[test]

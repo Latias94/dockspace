@@ -217,7 +217,7 @@ impl PreparedDockspaceDocumentRestore {
     /// Returns a read-only projection of the declared layout before replacement.
     ///
     /// This view grants no presentation authority. The terminal replacement may
-    /// rebase [`RootId`](crate::model::RootId), [`SurfaceId`](crate::model::SurfaceId),
+    /// rebase [`RootId`](crate::model::RootId), [`SurfaceId`],
     /// and [`FloatingPresentationId`](crate::model::FloatingPresentationId) values
     /// before publication.
     #[must_use]

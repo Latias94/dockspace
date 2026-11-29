@@ -14,10 +14,14 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceTouchEvent, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativePointerRoster,
-    NativeReceiverAnswer, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
-    SurfacePresentationResult, SurfaceUnavailableReason,
+    HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster, NativeReceiverAnswer},
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason},
+    pointer::{
+        DockspaceTouchEvent, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 use eframe::egui;
 use egui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId};

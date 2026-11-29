@@ -3,8 +3,9 @@ use crate::close::{CloseDecision, DeferredCloseDecision, DeferredCloseToken};
 use crate::model::{DockAnchor, DockPlacement};
 use crate::policy::{CloseCapability, DockItemRule, DockPolicy};
 use crate::runtime::{
-    DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseResolution, DockspaceHostFrame,
-    DockspaceSession, HostFrameReport, HostInputOutcome, SurfaceUnavailableReason,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseResolution},
+    paint::SurfaceUnavailableReason,
 };
 
 fn commit(mut frame: DockspaceHostFrame<'_>) -> HostFrameReport {

@@ -3,9 +3,9 @@
 use std::{error::Error, fmt};
 
 use dockspace::model::SurfaceId;
-#[cfg(feature = "serde")]
-use dockspace::runtime::DockspacePersistenceError;
 use dockspace::runtime::DockspaceRuntimeError;
+#[cfg(feature = "serde")]
+use dockspace::runtime::persistence::DockspacePersistenceError;
 
 use crate::{NativeActionRequestError, NativeRuntimeErrorKind};
 

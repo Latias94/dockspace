@@ -8,11 +8,14 @@ use dockspace::model::{
     SurfaceId,
 };
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, NativeCloseState, NativeInputStorageLimit,
-    NativeMonotonicClock, NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
-    NativeReportStorageLimit, NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    SurfaceUnavailableReason,
+    DockspaceSession, HostFrameReport,
+    native::{
+        NativeCloseState, NativeInputStorageLimit, NativeMonotonicClock, NativePointerRoster,
+        NativeProducerStorageLimit, NativeReceiverAnswer, NativeReportStorageLimit,
+        NativeSurfaceBinding, NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 use eframe::egui::{self, ViewportId};
 use egui_dockspace::DockStyle;

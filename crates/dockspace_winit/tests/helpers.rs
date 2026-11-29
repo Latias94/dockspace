@@ -4,7 +4,7 @@ use backend::dpi::{PhysicalPosition, PhysicalSize};
 use backend::event::{DeviceId, ElementState, MouseButton, WindowEvent};
 use backend::keyboard::ModifiersState;
 use dockspace::geometry::{GeometryError, LogicalPoint, PhysicalPoint, ScaleFactor};
-use dockspace::runtime::{HostPointerEvent, PointerButton, PointerCancelReason};
+use dockspace::runtime::pointer::{HostPointerEvent, PointerButton, PointerCancelReason};
 use dockspace_winit::{
     MouseInput, RepaintScheduler, SurfaceCoordinates, backend, map_mouse_button,
 };

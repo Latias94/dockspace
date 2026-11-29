@@ -13,10 +13,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceReceiverRole, DockspaceSession, DockspaceVisualKind, SurfaceMeasurementAnswer,
-    SurfaceMeasurementRequest, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabStripMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceReceiverRole, DockspaceVisualKind, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabStripMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

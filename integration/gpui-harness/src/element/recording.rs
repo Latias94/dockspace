@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use dockspace::{
     geometry::LogicalRect,
     model::{ItemId, TabLabel},
-    runtime::{
+    runtime::paint::{
         DockspaceDropEligibility, DockspacePreviewVisual, DockspaceReceiverDescriptor,
         SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
         SurfacePaintProgramStep as Step,
@@ -22,7 +22,10 @@ pub(super) fn record(
     panels: &BTreeMap<ItemId, DockPane>,
     pointer: Option<dockspace::geometry::LogicalPoint>,
     colors: &DockspaceColors,
-) -> Result<(Packet, dockspace::runtime::SurfaceProgramExecutionReceipt)> {
+) -> Result<(
+    Packet,
+    dockspace::runtime::paint::SurfaceProgramExecutionReceipt,
+)> {
     let mut draws = Vec::new();
     let label = |item: Option<ItemId>| {
         item.and_then(|item| panels.get(&item))

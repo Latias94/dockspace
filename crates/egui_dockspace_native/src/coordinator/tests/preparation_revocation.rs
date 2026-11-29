@@ -1,7 +1,10 @@
 //! Real preparation state joins the coordinator's committed snapshot barrier.
 
 use dockspace::model::NativeWindowPlacement;
-use dockspace::runtime::{NativeCreateReadiness, PaintedSurfaceOutput, WorkspaceVersion};
+use dockspace::{
+    model::WorkspaceVersion,
+    runtime::{native::NativeCreateReadiness, paint::PaintedSurfaceOutput},
+};
 
 use super::*;
 use crate::window_snapshot::CompiledWindowObservation;

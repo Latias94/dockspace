@@ -8,13 +8,17 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DockspaceHostFrame, DockspaceManipulationDelivery,
-    DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostInputOutcome, HostPointerCapture, HostPointerEvent as Event, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton as Button,
-    PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerButton as Button, PointerId, PresentedDockReceiver, PresentedDockspaceSurface,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

@@ -1,7 +1,7 @@
 //! Pointer resize samples are direct manipulation, including an unseen release.
 
 use super::*;
-use dockspace::runtime::DockspaceManipulationCancelReason;
+use dockspace::runtime::pointer::DockspaceManipulationCancelReason;
 
 #[derive(Clone, Copy, Debug)]
 enum Sequence {

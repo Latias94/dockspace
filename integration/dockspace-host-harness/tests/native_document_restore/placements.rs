@@ -1,5 +1,5 @@
 use super::*;
-use dockspace::runtime::DockMoveSource;
+use dockspace::model::DockMoveSource;
 
 fn saved_root_bounds(session: &mut DockspaceSession) -> PhysicalRect {
     let bytes = session.save_document_json().unwrap();

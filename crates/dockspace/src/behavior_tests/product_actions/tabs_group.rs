@@ -208,7 +208,7 @@ fn group_actions_keep_the_capturing_session_authority() {
             };
             assert_eq!(
                 result.unwrap_err().kind(),
-                DockspaceRuntimeErrorKind::OperationConflict
+                DockspaceErrorKind::OperationConflict
             );
             frame.select_item_current(SECOND).unwrap();
             let report = commit(frame);

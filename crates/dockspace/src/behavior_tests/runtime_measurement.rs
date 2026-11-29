@@ -5,10 +5,13 @@ use crate::ids::{ItemId, RootId, SurfaceId};
 use crate::model::{DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout};
 use crate::policy::{DockPolicy, TabBarVisibility};
 use crate::runtime::{
-    DockPresentationConfig, DockspaceInteractionError, DockspaceRuntimeError, DockspaceSession,
-    DockspaceVisualKind, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, TabStripMetrics,
-    UniformSurfaceMetrics,
+    DockspaceRuntimeError, DockspaceSession,
+    paint::{
+        DockPresentationConfig, DockspaceVisualKind, SurfaceMeasurementAnswer,
+        SurfaceMeasurementRequest, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
+        TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::DockspaceInteractionError,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

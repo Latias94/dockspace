@@ -16,13 +16,18 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspaceReceiverDescriptor,
-    DockspaceSession, DockspaceVisualId, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata,
-    PointerId, SurfacePaintDisposition, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
-    SurfaceWork, UniformSurfaceMetrics,
+    DockspaceSession,
+    paint::{
+        DockspaceReceiverDescriptor, DockspaceVisualId, PaintedSurfaceOutput,
+        SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceProgramExecutionReceipt,
+        SurfaceUnavailableReason, SurfaceWork, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::OwnedRecord;
 

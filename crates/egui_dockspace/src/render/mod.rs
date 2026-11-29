@@ -29,16 +29,19 @@ mod tabs;
 mod wheel;
 
 use dockspace::model::ItemId;
-use dockspace::runtime::{
-    DeferredSurfaceAction, DockspaceContainedTransformPreview, DockspaceDragPreview,
-    DockspacePaneFocusObservation, DockspacePaneFocusRequest, DockspacePreviewVisual,
-    DockspaceReceiverDescriptor, DockspaceReceiverRole, DockspaceRuntimeError,
-    PreparedPaneFocusObservation, PreparedSurfaceAction, SurfacePaintDisposition, SurfacePaintPlan,
-    SurfacePaintProgramOperation, SurfacePaintProgramRoot, SurfacePaintProgramRootKind,
-    SurfacePaintProgramStep, SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt,
-};
 #[cfg(test)]
-use dockspace::runtime::{DockspaceDropDirection, DockspaceVisualId};
+use dockspace::runtime::paint::{DockspaceDropDirection, DockspaceVisualId};
+use dockspace::runtime::{
+    DockspacePaneFocusObservation, DockspacePaneFocusRequest, DockspaceRuntimeError,
+    PreparedPaneFocusObservation,
+    paint::{
+        DeferredSurfaceAction, DockspaceContainedTransformPreview, DockspaceDragPreview,
+        DockspacePreviewVisual, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        PreparedSurfaceAction, SurfacePaintDisposition, SurfacePaintPlan,
+        SurfacePaintProgramOperation, SurfacePaintProgramRoot, SurfacePaintProgramRootKind,
+        SurfacePaintProgramStep, SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt,
+    },
+};
 use egui::{Color32, Id, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder};
 
 use crate::pane::{PaneFocusState, PaneView};
@@ -123,7 +126,7 @@ impl DeferredEguiSurfaceAction {
     /// Returns the workspace version from which the underlying action was prepared.
     #[cfg(feature = "native-render-support")]
     #[must_use]
-    pub fn expected_version(&self) -> dockspace::runtime::WorkspaceVersion {
+    pub fn expected_version(&self) -> dockspace::model::WorkspaceVersion {
         self.action.expected_version()
     }
 }

@@ -127,22 +127,28 @@ pub use dockspace::model::{
 };
 #[cfg(feature = "motion")]
 pub use dockspace::motion;
-pub use dockspace::runtime::{
-    DockspaceCloseInertReason, DockspaceCloseOutcome as DockspaceAppliedClose, DockspaceClosePhase,
-    DockspaceCloseRejection as DockspaceCloseApplicationRejection, DockspaceCloseRequestRejection,
-    DockspaceCloseResolution, DockspaceContextMenuRequest, DockspaceEvent, DockspaceEventId,
-    DockspaceEventKind, DockspaceFocusTarget, DockspaceLayoutChange,
-    DockspaceManipulationCancelReason, DockspaceManipulationDelivery,
-    DockspaceManipulationFeedback, DockspaceManipulationFeedbackId, DockspaceManipulationId,
-    DockspaceManipulationPendingReason, DockspaceManipulationRejection,
-    DockspaceManipulationStatus, DockspaceNotification, DockspaceTouchEvent, PreparedCloseRequest,
-};
+pub use dockspace::runtime::paint::{PaneOverflowPolicy, SurfacePresentationResult};
 #[cfg(feature = "serde")]
-pub use dockspace::runtime::{
+pub use dockspace::runtime::persistence::{
     DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceError,
     DockspacePersistenceErrorKind,
 };
-pub use dockspace::runtime::{PaneOverflowPolicy, SurfacePresentationResult};
+pub use dockspace::runtime::{
+    DockspaceEvent, DockspaceEventId, DockspaceEventKind, DockspaceFocusTarget,
+    DockspaceLayoutChange, DockspaceNotification,
+    close::{
+        DockspaceCloseInertReason, DockspaceCloseOutcome as DockspaceAppliedClose,
+        DockspaceClosePhase, DockspaceCloseRejection as DockspaceCloseApplicationRejection,
+        DockspaceCloseRequestRejection, DockspaceCloseResolution, PreparedCloseRequest,
+    },
+    pointer::{
+        DockspaceContextMenuRequest, DockspaceManipulationCancelReason,
+        DockspaceManipulationDelivery, DockspaceManipulationFeedback,
+        DockspaceManipulationFeedbackId, DockspaceManipulationId,
+        DockspaceManipulationPendingReason, DockspaceManipulationRejection,
+        DockspaceManipulationStatus, DockspaceTouchEvent,
+    },
+};
 pub use drag_preview::{DockspaceDragSourceKind, DragPreview};
 pub use drop_guide::{
     DockspaceDropDirection, DockspaceDropEligibility, DockspaceGuideScope, DropGuide,

@@ -1957,8 +1957,9 @@ mod tests {
             DockspaceSurfaceLayout, FloatingPresentationId,
         };
         use crate::runtime::{
-            DockspaceDocumentBootstrap, DockspaceSession, HostInputOutcome,
-            SurfaceUnavailableReason, UniformSurfaceMetrics,
+            DockspaceSession, HostInputOutcome,
+            paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
+            persistence::DockspaceDocumentBootstrap,
         };
 
         let bootstrap = || {

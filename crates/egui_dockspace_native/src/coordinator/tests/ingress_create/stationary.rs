@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use dockspace::model::DockspaceActionOutcome;
 use dockspace::runtime::{
-    DockspaceReceiverDescriptor, NativeMonotonicClock, NativePointerContinuation,
-    NativeReceiverPurpose, NativeReceiverQuery, NativeWindowBinding, NativeWindowHit,
-    SurfacePresentationArtifact,
+    native::{
+        NativeMonotonicClock, NativePointerContinuation, NativeReceiverPurpose,
+        NativeReceiverQuery, NativeWindowBinding, NativeWindowHit,
+    },
+    paint::{DockspaceReceiverDescriptor, SurfacePresentationArtifact},
 };
 use eframe::NativeViewportPointerObservation;
 

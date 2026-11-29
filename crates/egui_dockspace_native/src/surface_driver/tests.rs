@@ -12,7 +12,7 @@ use dockspace::model::{
     DockAnchor, DockPlacement, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, RootId,
 };
-use dockspace::runtime::{SurfacePresentationResult, SurfaceUnavailableReason};
+use dockspace::runtime::paint::{SurfacePresentationResult, SurfaceUnavailableReason};
 use eframe::egui::{Ui, WidgetText};
 
 use super::*;
@@ -209,7 +209,7 @@ fn standalone_service_commits_overload_cancellation_without_ui_or_an_output_scop
 
     // Budget yielding has separate clock-driven tests. This semantic drain
     // must not depend on whether the OS deschedules one call for two milliseconds.
-    let clock = dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO);
+    let clock = dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO);
     let mut budget = NativeInputBudget::new(&clock);
     assert!(
         state
@@ -1070,7 +1070,7 @@ fn inert_keyboard_controls_drain_without_empty_host_frame_commits() {
 
     let mut state = test_state();
     let context = egui::Context::default();
-    let clock = dockspace::runtime::NativeMonotonicClock::new(|| std::time::Duration::ZERO);
+    let clock = dockspace::runtime::native::NativeMonotonicClock::new(|| std::time::Duration::ZERO);
     let mut initial_budget = NativeInputBudget::new(&clock);
     assert!(
         state

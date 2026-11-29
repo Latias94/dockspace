@@ -3,7 +3,7 @@
 use super::*;
 use crate::window_snapshot::CompiledWindowObservation;
 use dockspace::model::DockspaceActionOutcome;
-use dockspace::runtime::DockspaceManipulationFeedback;
+use dockspace::runtime::pointer::DockspaceManipulationFeedback;
 
 fn trace(seed: u64) -> Trace {
     Trace {

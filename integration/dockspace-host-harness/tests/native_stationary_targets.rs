@@ -1,6 +1,9 @@
 //! Native stationary scrolling and device-specific hit proofs through public input.
 
-use dockspace::runtime::{NativeWindowBinding, NativeWindowHit, SurfacePresentationArtifact};
+use dockspace::runtime::{
+    native::{NativeWindowBinding, NativeWindowHit},
+    paint::SurfacePresentationArtifact,
+};
 use std::cell::Cell;
 
 use std::time::Duration;
@@ -14,17 +17,25 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceReceiverRole,
-    DockspaceSession, DockspaceTouchEvent, HostFrameReport, HostInputOutcome, HostWindowToken,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostCapabilities,
-    NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact, NativeLocalPointerLocation,
-    NativePointerEvent as Event, NativePointerHover, NativePointerInput, NativePointerOwner,
-    NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-    NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton as Button, PointerDeviceKind,
-    PointerEventMetadata, PointerId, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeHostCapabilities, NativeHostCapability, NativeLocalGeometry, NativeLocalPointerFact,
+        NativeLocalPointerLocation, NativePointerEvent as Event, NativePointerHover,
+        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockPresentationConfig, DockspaceReceiverDescriptor, DockspaceReceiverRole,
+        PaintedSurfaceOutput, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult as Disposition,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceTouchEvent, PointerButton as Button, PointerDeviceKind, PointerEventMetadata,
+        PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 

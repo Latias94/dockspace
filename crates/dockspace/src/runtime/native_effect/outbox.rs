@@ -6,7 +6,7 @@ use super::{
     NativeCloseEffectAcknowledgement, NativeEffectDispatch, NativeEffectOperation,
     NativeEffectRequest, NativeEffectResult, NativeIndeterminateReason,
 };
-use crate::runtime::{
+use crate::runtime::native::{
     NativeCloseDisposition, NativeRootContinuation, NativeWindowBinding, NativeWindowFacts,
 };
 

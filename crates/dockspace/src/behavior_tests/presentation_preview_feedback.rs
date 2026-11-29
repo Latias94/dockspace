@@ -7,12 +7,17 @@ use crate::model::{
 };
 use crate::policy::DockPolicy;
 use crate::runtime::{
-    DockspaceManipulationDelivery, DockspaceManipulationStatus, DockspacePreviewVisual,
-    DockspaceSession, HostFrameReport, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerId,
-    SurfacePaintDisposition, SurfacePaintPlan, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    paint::{
+        DockspacePreviewVisual, PaintedSurfaceOutput, SurfacePaintDisposition, SurfacePaintPlan,
+        SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerButton, PointerId,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

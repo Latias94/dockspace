@@ -11,15 +11,19 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceEventKind, DockspaceHostFrame, DockspaceManipulationDelivery,
-    DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceRuntimeError,
-    DockspaceRuntimeErrorKind, DockspaceSemanticOutput, DockspaceSession, DockspaceUpdate,
-    HostFrameReport, HostInputOutcome, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PaintedSurfaceOutput, PointerButton,
-    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceEventKind, DockspaceHostFrame, DockspaceRuntimeError,
+    DockspaceSession, DockspaceUpdate, HostFrameReport, HostInputOutcome,
+    paint::{
+        DockspaceReceiverDescriptor, DockspaceSemanticOutput, PaintedSurfaceOutput,
+        SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        SurfaceWork, SurfaceWorkDeferred, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationDelivery, DockspaceManipulationStatus, HostPointerCapture,
+        HostPointerEvent, HostPointerInput, HostPointerReceiverFacts, HostPointerRoute,
+        PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -415,17 +419,17 @@ fn owned_update_rejects_competing_foreign_and_stale_session_authority_without_lo
     let update = origin.begin_update().unwrap();
     assert_eq!(
         origin.begin_update().unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::UpdateInProgress
+        DockspaceErrorKind::UpdateInProgress
     );
     assert_eq!(
         origin.begin_host_frame().err().unwrap().kind(),
-        DockspaceRuntimeErrorKind::UpdateInProgress
+        DockspaceErrorKind::UpdateInProgress
     );
 
     let foreign_update = foreign.begin_update().unwrap();
     assert_eq!(
         foreign.resume_update(update).err().unwrap().kind(),
-        DockspaceRuntimeErrorKind::ForeignUpdate
+        DockspaceErrorKind::ForeignUpdate
     );
     assert_eq!(origin.version(), before);
     assert!(origin.view().item(FIRST).unwrap().is_active());
@@ -433,7 +437,7 @@ fn owned_update_rejects_competing_foreign_and_stale_session_authority_without_lo
     drop(origin.begin_host_frame().unwrap());
     assert_eq!(
         foreign.begin_update().unwrap_err().kind(),
-        DockspaceRuntimeErrorKind::UpdateInProgress
+        DockspaceErrorKind::UpdateInProgress
     );
     drop(foreign.resume_update(foreign_update).unwrap());
     drop(foreign.begin_update().unwrap());
@@ -447,7 +451,7 @@ fn owned_update_rejects_competing_foreign_and_stale_session_authority_without_lo
         let update = frame.suspend();
         if native {
             stale
-                .enable_managed_native_host(dockspace::runtime::NativePointerRoster::Exact(
+                .enable_managed_native_host(dockspace::runtime::native::NativePointerRoster::Exact(
                     Vec::new(),
                 ))
                 .unwrap();
@@ -456,7 +460,7 @@ fn owned_update_rejects_competing_foreign_and_stale_session_authority_without_lo
         }
         assert_eq!(
             stale.resume_update(update).err().unwrap().kind(),
-            DockspaceRuntimeErrorKind::ForeignUpdate
+            DockspaceErrorKind::ForeignUpdate
         );
         assert_eq!(stale.version(), before);
         assert!(stale.view().item(FIRST).unwrap().is_active());
@@ -489,7 +493,7 @@ fn repeated_encoding_keeps_one_input_candidate_and_rejects_discarded_pass_receip
             .confirm_surface_painted(discarded_receipt)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::HostProtocol
+        DockspaceErrorKind::HostProtocol
     );
     encode(&mut frame, A);
     frame.restart_encoding_pass().unwrap();

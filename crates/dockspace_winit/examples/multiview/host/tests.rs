@@ -8,9 +8,12 @@ use dockspace::{
     },
     policy::DockPolicy,
     runtime::{
-        DockspaceRuntimeError, HostWindowToken, NativeHostCapabilities, NativeHostCapability,
-        NativeInputStorageLimit, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
-        NativeSurfacePlacement,
+        DockspaceRuntimeError,
+        native::{
+            HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativeInputStorageLimit,
+            NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
+            NativeSurfacePlacement,
+        },
     },
 };
 

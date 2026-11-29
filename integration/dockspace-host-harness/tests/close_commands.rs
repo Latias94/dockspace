@@ -10,11 +10,15 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockItemRule, DockPolicy};
 use dockspace::runtime::{
-    DockspaceCloseOutcome, DockspaceCloseResolution, DockspaceHostFrame, DockspaceSession,
-    HostFrameReport, HostInputOutcome, NativeDesktopPointerLocation, NativeDesktopPosition,
-    NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-    NativePointerInput, NativePointerOwner, NativePointerRoster, PointerId,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    close::{DockspaceCloseOutcome, DockspaceCloseResolution},
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativePointerRoster,
+    },
+    paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
+    pointer::PointerId,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

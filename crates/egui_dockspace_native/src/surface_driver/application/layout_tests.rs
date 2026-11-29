@@ -12,7 +12,7 @@ use dockspace::model::{
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
-    NativeReceiverAnswer, SurfaceUnavailableReason,
+    native::NativeReceiverAnswer, paint::SurfaceUnavailableReason,
 };
 use eframe::egui;
 use egui_dockspace::{DockStyle, PaneView};
@@ -381,10 +381,15 @@ mod persistence {
 
     use dockspace::geometry::{PhysicalRect, ScaleFactor};
     use dockspace::runtime::{
-        DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceError,
-        DockspacePersistenceErrorKind, HostWindowToken, NativeCloseState, NativeInputBudget,
-        NativeMonotonicClock, NativePointerRoster, NativeSurfaceRole, NativeWindowFacts,
-        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+        native::{
+            HostWindowToken, NativeCloseState, NativeInputBudget, NativeMonotonicClock,
+            NativePointerRoster, NativeSurfaceRole, NativeWindowFacts, NativeWindowInputState,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        persistence::{
+            DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceError,
+            DockspacePersistenceErrorKind,
+        },
     };
     use eframe::{NativeHostWake, NativeWindowingBackend};
     use winit::window::WindowId;
@@ -800,7 +805,7 @@ mod persistence {
             NativeActionStatus::RootContinuationRejected {
                 predecessor: root,
                 incoming_root: fresh,
-                kind: dockspace::runtime::DockspaceRuntimeErrorKind::OperationConflict,
+                kind: dockspace::runtime::DockspaceErrorKind::OperationConflict,
             }
         );
         assert_eq!(state.root_surface, root.surface());
@@ -922,7 +927,7 @@ mod persistence {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
 
-        use dockspace::runtime::{
+        use dockspace::runtime::native::{
             NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
         };
         use winit::dpi::PhysicalPosition;
@@ -1610,7 +1615,7 @@ fn initial_service_keeps_bootstrap_for_first_root_output() {
 
 #[test]
 fn repeated_resets_before_first_output_reclaim_unattached_root_bindings() {
-    use dockspace::runtime::{
+    use dockspace::runtime::native::{
         NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
     };
     use std::num::NonZeroUsize;

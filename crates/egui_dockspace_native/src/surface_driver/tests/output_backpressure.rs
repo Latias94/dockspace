@@ -344,7 +344,7 @@ impl eframe::App for RetainedTextApp {
         let before = self.calls.load(Ordering::SeqCst);
         if self.shared {
             use dockspace::geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
-            use dockspace::runtime::NativeSurfacePlacement;
+            use dockspace::runtime::native::NativeSurfacePlacement;
 
             let scale = f64::from(ui.ctx().pixels_per_point());
             let placements = [1, 2].map(|id| {
@@ -565,7 +565,7 @@ impl eframe::App for ExpandingRosterTextApp {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         use dockspace::geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
         use dockspace::model::SurfaceId;
-        use dockspace::runtime::NativeSurfacePlacement;
+        use dockspace::runtime::native::NativeSurfacePlacement;
 
         assert!(
             self.started.elapsed() < Duration::from_secs(15),
@@ -811,7 +811,7 @@ impl eframe::App for SwitchingRootEntryTextApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use dockspace::geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
         use dockspace::model::SurfaceId;
-        use dockspace::runtime::NativeSurfacePlacement;
+        use dockspace::runtime::native::NativeSurfacePlacement;
 
         assert!(
             self.started.elapsed() < Duration::from_secs(15),
@@ -1012,7 +1012,7 @@ impl eframe::App for RebindingRootEntryTextApp {
             DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
             RootId, SurfaceId,
         };
-        use dockspace::runtime::NativeSurfacePlacement;
+        use dockspace::runtime::native::NativeSurfacePlacement;
 
         const SIBLING: SurfaceId = SurfaceId::new(2);
         const INCOMING: SurfaceId = SurfaceId::new(3);

@@ -2,7 +2,7 @@
 
 use dockspace::close::ClosePlanTarget;
 use dockspace::model::{DockspaceGridShape, DockspaceTabView, NodeKey, TabKey};
-use dockspace::runtime::{DockspaceCloseOutcome, DockspaceCloseRequestRejection};
+use dockspace::runtime::close::{DockspaceCloseOutcome, DockspaceCloseRequestRejection};
 
 use super::*;
 

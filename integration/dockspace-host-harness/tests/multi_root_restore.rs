@@ -9,14 +9,19 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceHostFrame,
-    DockspaceNativeSurfaceHosting, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostWindowToken, HostWorkAreaToken, NativeCreateReadiness, NativeEffectAcknowledgement,
-    NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
-    NativeReceiverAnswer, NativeRootContinuation, NativeSurfaceBinding, NativeSurfaceRole,
-    NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateReadiness, NativeEffectAcknowledgement,
+        NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeRootContinuation, NativeSurfaceBinding, NativeSurfaceRole,
+        NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
+        NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationResult, SurfaceUnavailableReason,
+        UniformSurfaceMetrics,
+    },
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceNativeSurfaceHosting},
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -403,6 +408,7 @@ fn two_external_roots_swap_atomically_and_children_recover_to_their_own_anchors(
                 binding,
                 placement,
                 role: NativeSurfaceRole::Child,
+                drag_tear_off: None,
             } => {
                 assert_eq!(binding.surface(), CHILDREN[index]);
                 assert_eq!(*placement, child_bounds(index));
@@ -824,6 +830,7 @@ fn a_continuing_root_vacates_its_old_surface_for_a_restored_child() {
         binding,
         role: NativeSurfaceRole::Child,
         placement,
+        drag_tear_off: None,
     } if binding.surface() == CHILDREN[0]
         && *binding != displaced_root
         && binding.window_token() != displaced_root.window_token()

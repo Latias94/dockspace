@@ -4,7 +4,7 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
     SurfaceId,
 };
-use dockspace::runtime::SurfacePresentationResult;
+use dockspace::runtime::paint::SurfacePresentationResult;
 use egui::accesskit::{Node, NodeId, Role};
 use egui::{Context, Event, FullOutput, Key, Pos2, RawInput, Rect, Ui, vec2};
 

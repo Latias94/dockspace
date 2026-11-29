@@ -1,7 +1,7 @@
 //! Route wheel events against the completed egui pass before egui smooths them.
 
 use dockspace::geometry::LogicalPoint;
-use dockspace::runtime::{
+use dockspace::runtime::paint::{
     DockspaceReceiverDescriptor, DockspaceReceiverRole, PreparedSurfaceAction,
     SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
 };

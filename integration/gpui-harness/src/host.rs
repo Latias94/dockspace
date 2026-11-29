@@ -12,7 +12,7 @@ use dockspace::{
     geometry::{LogicalPoint, LogicalRect, LogicalSize},
     model::{DockspaceView, ItemId, SurfaceId},
     policy::{CloseCapability, DockItemRule},
-    runtime::{DockspaceSession, SurfacePresentationArtifact},
+    runtime::{DockspaceSession, paint::SurfacePresentationArtifact},
 };
 use open_gpui::{
     AnyView, App, Bounds, FocusHandle, GlobalElementId, IntoElement, Pixels, SharedString, Window,

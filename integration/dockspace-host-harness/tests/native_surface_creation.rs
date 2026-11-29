@@ -12,14 +12,20 @@ use dockspace::policy::{
     DockItemRule, DockOperation, DockPolicy, DockPresentationMode, DockSourceRule, DockSurfaceRule,
 };
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceRuntimeErrorKind, DockspaceSession, DockspaceSubmittedAction,
-    HostFrameReport, HostInputOutcome, HostWindowToken, HostWorkAreaToken, NativeCreateReadiness,
-    NativeDispatchFailure, NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
-    NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativeInputStorageLimit,
-    NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer, NativeSurfaceBinding,
-    NativeSurfaceRole, NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
-    NativeWorkAreaFacts, NativeWorkAreaRoster, PaintedSurfaceOutput, SurfacePresentationArtifact,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspaceSession, DockspaceSubmittedAction,
+    HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateReadiness, NativeDispatchFailure,
+        NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
+        NativeHostCapabilities, NativeHostCapability, NativeHostErrorKind, NativeInputStorageLimit,
+        NativePointerRoster, NativeProducerStorageLimit, NativeReceiverAnswer,
+        NativeSurfaceBinding, NativeSurfaceRole, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaFacts, NativeWorkAreaRoster,
+    },
+    paint::{
+        PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -387,6 +393,7 @@ fn take_create(
             binding: actual,
             placement: bounds,
             role: NativeSurfaceRole::Child,
+            drag_tear_off: None,
         } if *actual == binding && *bounds == placement()
     ));
     (binding, create)
@@ -467,7 +474,7 @@ fn assert_unpaintable(session: &mut DockspaceSession) {
         // Revocation can leave a retained scene outside the ordinary contribution roster.
         Err(error) => {
             assert!(!scheduled);
-            assert_eq!(error.kind(), DockspaceRuntimeErrorKind::HostProtocol);
+            assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
         }
     }
     let mut report = finish(frame);
@@ -876,7 +883,7 @@ fn dropped_and_failed_frames_retry_one_exact_binding_and_deliver_create_only_onc
             .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::HostProtocol
+        DockspaceErrorKind::HostProtocol
     );
     frame
         .commit()
@@ -927,7 +934,7 @@ fn dropped_and_failed_frames_retry_one_exact_binding_and_deliver_create_only_onc
             .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::HostProtocol
+        DockspaceErrorKind::HostProtocol
     );
     frame
         .commit()
@@ -966,7 +973,7 @@ fn dropped_and_failed_frames_retry_one_exact_binding_and_deliver_create_only_onc
             .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::HostProtocol
+        DockspaceErrorKind::HostProtocol
     );
     frame
         .commit()
@@ -1049,7 +1056,7 @@ fn cancellation_retry_keeps_its_owner_and_rejects_a_late_create_ack_for_the_new_
                     .defer_surface(HOST, SurfaceUnavailableReason::Deferred)
                     .unwrap_err()
                     .kind(),
-                DockspaceRuntimeErrorKind::HostProtocol
+                DockspaceErrorKind::HostProtocol
             );
             frame
                 .commit()

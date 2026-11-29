@@ -13,20 +13,28 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement, NativeCreateReadiness,
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragPreviewKind, NativeDragTearOff,
-    NativeDragTearOffStatus, NativeEffectAcknowledgement, NativeEffectOperation,
-    NativeEffectRequest, NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
-    NativeLocalPointerLocation, NativeLocalToDesktopHandoff, NativePointerEvent,
-    NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
-    NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWindows, NativeWorkAreaBinding, NativeWorkAreaFacts,
-    NativeWorkAreaRoster, PaintedSurfaceOutput, PointerButton, PointerCancelReason,
-    PointerDeviceKind, PointerEventMetadata, PointerId, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
-    SurfaceUnavailableReason, TearOffMode, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, HostWorkAreaToken, NativeCreateEffectAcknowledgement,
+        NativeCreateReadiness, NativeDesktopPointerLocation, NativeDesktopPosition,
+        NativeDragPreviewKind, NativeDragTearOff, NativeDragTearOffStatus,
+        NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
+        NativeHostCapabilities, NativeHostCapability, NativeLocalPointerFact,
+        NativeLocalPointerLocation, NativeLocalToDesktopHandoff, NativePointerEvent,
+        NativePointerHover, NativePointerInput, NativePointerOwner, NativePointerRoster,
+        NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery, NativeSurfaceBinding,
+        NativeSurfacePlacement, NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWindows, NativeWorkAreaBinding, NativeWorkAreaFacts,
+        NativeWorkAreaRoster, TearOffMode,
+    },
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfacePaintProgramOperation,
+        SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -549,6 +557,13 @@ fn requested_window(effect: &NativeEffectRequest) -> (NativeSurfaceBinding, Phys
     }
 }
 
+fn requested_drag(operation: &NativeEffectOperation) -> Option<NativeDragTearOff> {
+    match operation {
+        NativeEffectOperation::CreateWindow { drag_tear_off, .. } => *drag_tear_off,
+        operation => panic!("expected native creation, got {operation:?}"),
+    }
+}
+
 fn accept(effect: NativeEffectRequest) -> NativeCreateEffectAcknowledgement {
     let Some(NativeEffectAcknowledgement::Create(acknowledgement)) = effect.accepted() else {
         panic!("native creation must retain its exact acknowledgement");
@@ -614,7 +629,7 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
     );
     let release = fixture.foreign_release(Some(drag));
     let effect = fixture.release_request(release);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     let (child, placement) = requested_window(&effect);
     assert!(fixture.session.native_drag_tear_off().is_none());
     assert!(fixture.session.native_drag_tear_off_preview().is_none());
@@ -624,9 +639,9 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
     assert_eq!(fixture.session.native_drag_tear_off_status(drag), pending);
     assert!(fixture.session.has_pending_native_create());
     let dispatch = effect.begin_dispatch();
-    assert_eq!(dispatch.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(dispatch.operation()), Some(drag));
     let (owner, key, resource) = provisional.take().unwrap();
-    assert_eq!(dispatch.drag_tear_off(), Some(owner));
+    assert_eq!(requested_drag(dispatch.operation()), Some(owner));
     windows.insert(child, key, resource).unwrap();
     assert_eq!(windows.binding(key), Some(child.window()));
     assert_eq!(
@@ -634,7 +649,7 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
         allocation
     );
     let awaiting = dispatch.await_observation();
-    assert_eq!(awaiting.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(awaiting.operation()), Some(drag));
     fixture.observe(
         child,
         placement,
@@ -658,8 +673,8 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
     };
     assert_eq!(
         feedback.status(),
-        dockspace::runtime::DockspaceManipulationStatus::Delivered(
-            dockspace::runtime::DockspaceManipulationDelivery::Native,
+        dockspace::runtime::pointer::DockspaceManipulationStatus::Delivered(
+            dockspace::runtime::pointer::DockspaceManipulationDelivery::Native,
         ),
     );
     assert!(!fixture.session.has_pending_native_create());
@@ -684,7 +699,6 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
         assert!(
             matches!(effect.operation(), NativeEffectOperation::RetainChild { binding } if *binding == child)
         );
-        assert!(effect.drag_tear_off().is_none());
         assert!(effect.accepted().is_none());
     }
     assert!(fixture.settle().native_admissions().is_empty());
@@ -726,7 +740,7 @@ fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint()
     fixture.session.record_native_pointer(release).unwrap();
     let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
     let effect: NativeEffectRequest = effect;
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     assert_eq!(requested_window(&effect).1.x(), original.x() + 3.0);
     assert!(!fixture.session.has_pending_presentation());
     fixture.assert_source(before);
@@ -780,7 +794,7 @@ fn a_late_source_presentation_still_proves_the_same_native_cue() {
     fixture.session.record_native_pointer(release).unwrap();
     let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
     let effect: NativeEffectRequest = effect;
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     assert_eq!(
         requested_window(&effect).1.x(),
         scene.native_placement.unwrap().x() + 2.0
@@ -966,7 +980,7 @@ fn declared_frame_insets_align_the_provisional_client_and_create_outer_rects() {
         NativePointerOwner::Unknown,
     );
     let effect = fixture.release_request(release);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     assert_eq!(requested_window(&effect).1, outer);
     accept(effect);
 }
@@ -1013,7 +1027,7 @@ fn native_border_hysteresis_delays_reshow_but_preserves_exact_release() {
         NativePointerOwner::Unknown,
     );
     let effect = fixture.release_request(release);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     fixture.assert_source(before);
     accept(effect);
 }
@@ -1088,7 +1102,9 @@ fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() 
 
 #[test]
 fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentation() {
-    use dockspace::runtime::{DockspaceManipulationCancelReason, DockspaceManipulationStatus};
+    use dockspace::runtime::pointer::{
+        DockspaceManipulationCancelReason, DockspaceManipulationStatus,
+    };
 
     for change_placement in [false, true] {
         let mut fixture = Fixture::new();
@@ -1361,8 +1377,8 @@ fn foreign_release_without_fresh_intent_cancels_even_after_an_authorized_move() 
                 .iter()
                 .any(|feedback| matches!(
                     feedback.status(),
-                    dockspace::runtime::DockspaceManipulationStatus::Cancelled(
-                        dockspace::runtime::DockspaceManipulationCancelReason::OpaquePointerBlocker,
+                    dockspace::runtime::pointer::DockspaceManipulationStatus::Cancelled(
+                        dockspace::runtime::pointer::DockspaceManipulationCancelReason::OpaquePointerBlocker,
                     )
                 ))
         );
@@ -1392,7 +1408,7 @@ fn foreign_hover_over_a_dock_window_never_queries_the_covered_receiver() {
         .unwrap();
     let report = finish(frame);
     let effect = fixture.take_request(report, before);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     fixture.assert_source(before);
     accept(effect);
 }
@@ -1535,7 +1551,7 @@ fn exact_source_delivery_preserves_tear_off_through_unknown_capture() {
             release
         };
         let effect = fixture.release_request(release);
-        assert_eq!(effect.drag_tear_off(), Some(drag));
+        assert_eq!(requested_drag(effect.operation()), Some(drag));
         accept(effect);
     }
 }
@@ -1583,7 +1599,7 @@ fn native_tear_off_moves_selected_and_unselected_layout_tabs() {
             NativePointerOwner::None,
         );
         let effect = fixture.release_request(release);
-        assert_eq!(effect.drag_tear_off(), Some(drag));
+        assert_eq!(requested_drag(effect.operation()), Some(drag));
         let (child, child_placement) = requested_window(&effect);
         assert_eq!(child_placement, placement);
         fixture.observe(
@@ -1658,16 +1674,15 @@ fn atomic_press_move_release_correlates_the_original_drag_without_a_queried_toke
     assert!(fixture.session.native_drag_tear_off().is_none());
     let report = fixture.settle();
     let effect = fixture.take_request(report, before);
-    let origin = effect
-        .drag_tear_off()
+    let origin = requested_drag(effect.operation())
         .expect("the reduced drag supplies its original identity");
     let (child, placement) = requested_window(&effect);
     assert!(fixture.session.native_drag_tear_off().is_none());
     assert!(!fixture.session.has_active_gesture());
     let dispatch = effect.begin_dispatch();
-    assert_eq!(dispatch.drag_tear_off(), Some(origin));
+    assert_eq!(requested_drag(dispatch.operation()), Some(origin));
     let request = dispatch.await_observation();
-    assert_eq!(request.drag_tear_off(), Some(origin));
+    assert_eq!(requested_drag(request.operation()), Some(origin));
     fixture.observe(
         child,
         placement,
@@ -1744,7 +1759,7 @@ fn local_to_desktop_handoff_preserves_foreign_native_intent_in_one_batch() {
         .unwrap();
     let report = fixture.settle();
     let effect = fixture.take_request(report, before);
-    assert!(effect.drag_tear_off().is_some());
+    assert!(requested_drag(effect.operation()).is_some());
     fixture.assert_source(before);
     accept(effect);
 }
@@ -1777,7 +1792,7 @@ fn a_cancelled_drag_token_cannot_authorize_a_new_drag_of_the_same_pointer() {
     assert_ne!(fresh, current);
     let release = fixture.foreign_release(Some(fresh));
     let effect = fixture.release_request(release);
-    assert_eq!(effect.drag_tear_off(), Some(fresh));
+    assert_eq!(requested_drag(effect.operation()), Some(fresh));
     accept(effect);
     fixture.assert_source(before);
 }
@@ -1810,7 +1825,7 @@ fn discarded_release_candidate_retries_one_correlated_create() {
     let report = fixture.settle();
     let effect = fixture.take_request(report, before);
     let (child, placement) = requested_window(&effect);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     assert!(fixture.session.has_pending_native_create());
     assert!(!fixture.session.has_active_gesture());
     fixture.assert_source(before);
@@ -1831,7 +1846,7 @@ fn permanently_rejected_pointer_head_preserves_create_ownership_and_cannot_repla
     let release = fixture.foreign_release(Some(drag));
     let effect = fixture.release_request(release);
     let (child, _) = requested_window(&effect);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     fixture.session.record_native_pointer(release).unwrap();
     for _ in 0..2 {
         let error = fixture
@@ -1841,7 +1856,7 @@ fn permanently_rejected_pointer_head_preserves_create_ownership_and_cannot_repla
             .expect("a duplicate raw release permanently contradicts the button journal");
         assert_eq!(
             error.kind(),
-            dockspace::runtime::DockspaceRuntimeErrorKind::HostProtocol
+            dockspace::runtime::DockspaceErrorKind::HostProtocol
         );
         assert!(fixture.session.has_pending_native_input());
         assert!(fixture.session.has_pending_native_create());
@@ -1849,7 +1864,7 @@ fn permanently_rejected_pointer_head_preserves_create_ownership_and_cannot_repla
     }
     let result = effect
         .begin_dispatch()
-        .indeterminate(dockspace::runtime::NativeIndeterminateReason::AcknowledgementLost);
+        .indeterminate(dockspace::runtime::native::NativeIndeterminateReason::AcknowledgementLost);
     let mut reconstructed = Fixture::new();
     let failure = reconstructed
         .session
@@ -1891,7 +1906,7 @@ fn permanently_rejected_pointer_head_preserves_create_ownership_and_cannot_repla
         .expect_err("the failed generation's drag cannot name a new provider");
     assert_eq!(
         error.native_kind(),
-        Some(dockspace::runtime::NativeHostErrorKind::InvalidFacts)
+        Some(dockspace::runtime::native::NativeHostErrorKind::InvalidFacts)
     );
     assert!(!reconstructed.session.has_pending_native_input());
     assert_eq!(reconstructed.session.native_drag_tear_off(), Some(fresh));
@@ -1900,8 +1915,8 @@ fn permanently_rejected_pointer_head_preserves_create_ownership_and_cannot_repla
 #[test]
 fn cancelled_first_live_cannot_transfer_source_through_a_late_presented_output() {
     use dockspace::runtime::{
-        DockspaceManipulationCancelReason, DockspaceManipulationStatus,
         DockspacePresentationTransitionResult,
+        pointer::{DockspaceManipulationCancelReason, DockspaceManipulationStatus},
     };
 
     let mut fixture = Fixture::new();
@@ -1925,7 +1940,7 @@ fn cancelled_first_live_cannot_transfer_source_through_a_late_presented_output()
     let manipulation = pending.manipulation_id();
     let effect = fixture.take_request(release_report, before);
     let (child, placement) = requested_window(&effect);
-    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
     fixture.observe(
         child,
         placement,
@@ -1958,7 +1973,6 @@ fn cancelled_first_live_cannot_transfer_source_through_a_late_presented_output()
     assert!(
         matches!(close.operation(), NativeEffectOperation::CompensatingClose { binding } if *binding == child)
     );
-    assert!(close.drag_tear_off().is_none());
     assert!(matches!(
         close.accepted(),
         Some(NativeEffectAcknowledgement::Close(_))
@@ -2003,15 +2017,15 @@ fn programmatic_creation_does_not_borrow_a_previous_pointer_drag_identity() {
     let [effect] = report.take_native_effects().try_into().unwrap();
     let (_, requested) = requested_window(&effect);
     assert_eq!(requested, placement);
-    assert_ne!(effect.drag_tear_off(), Some(drag));
-    assert_eq!(effect.drag_tear_off(), None);
+    assert_ne!(requested_drag(effect.operation()), Some(drag));
+    assert_eq!(requested_drag(effect.operation()), None);
     assert!(fixture.session.has_pending_native_create());
     assert_eq!(
         fixture.session.native_drag_tear_off_status(drag),
         NativeDragTearOffStatus::Retired
     );
     let dispatch = effect.begin_dispatch();
-    assert_eq!(dispatch.drag_tear_off(), None);
+    assert_eq!(requested_drag(dispatch.operation()), None);
     accept(dispatch.await_observation());
     fixture.assert_source(before);
 }
@@ -2019,8 +2033,11 @@ fn programmatic_creation_does_not_borrow_a_previous_pointer_drag_identity() {
 #[test]
 fn failed_native_transfer_feedback_precedes_a_later_cancel_in_split_and_joined_frames() {
     use dockspace::runtime::{
-        DockspaceManipulationCancelReason, DockspaceManipulationRejection,
-        DockspaceManipulationStatus, DockspacePresentationTransitionResult,
+        DockspacePresentationTransitionResult,
+        pointer::{
+            DockspaceManipulationCancelReason, DockspaceManipulationRejection,
+            DockspaceManipulationStatus,
+        },
     };
 
     for (split, rollback, cancellation, reason) in

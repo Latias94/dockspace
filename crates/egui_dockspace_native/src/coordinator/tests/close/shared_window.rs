@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use dockspace::close::{CloseDecision, SurfaceCloseDisposition};
 use dockspace::geometry::PhysicalPoint;
-use dockspace::runtime::NativeSurfacePlacement;
+use dockspace::runtime::native::NativeSurfacePlacement;
 
 use super::*;
 

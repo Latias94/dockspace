@@ -5,10 +5,15 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    HostFrameReport, HostInputOutcome, NativeCloseState, NativeHostCapabilities,
-    NativeWindowInputState, NativeWindowPresentationState, SurfacePaintProgramOperation,
-    SurfacePaintProgramStep, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    HostFrameReport, HostInputOutcome,
+    native::{
+        NativeCloseState, NativeHostCapabilities, NativeWindowInputState,
+        NativeWindowPresentationState,
+    },
+    paint::{
+        SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use eframe::{NativeViewportVisibilityStatus, egui};
 use winit::event::WindowEvent;
@@ -45,9 +50,9 @@ const FIRST_SURFACE: SurfaceId = SurfaceId::new(1);
 const SECOND_SURFACE: SurfaceId = SurfaceId::new(2);
 
 fn test_budget() -> NativeInputBudget {
-    NativeInputBudget::new(&dockspace::runtime::NativeMonotonicClock::new(|| {
-        std::time::Duration::ZERO
-    }))
+    NativeInputBudget::new(&dockspace::runtime::native::NativeMonotonicClock::new(
+        || std::time::Duration::ZERO,
+    ))
 }
 
 fn test_managed_capabilities() -> NativeHostCapabilities {
@@ -233,7 +238,9 @@ fn coordinator() -> NativeCoordinator {
     .expect("managed coordinator enrolls")
 }
 
-fn coordinator_with_clock(clock: dockspace::runtime::NativeMonotonicClock) -> NativeCoordinator {
+fn coordinator_with_clock(
+    clock: dockspace::runtime::native::NativeMonotonicClock,
+) -> NativeCoordinator {
     NativeCoordinator::new_with_storage_allowance(
         coordinator_session(),
         NativePointerRoster::Exact(Vec::new()),
@@ -382,7 +389,7 @@ fn paint_and_present_all_surfaces_with_artifacts(
     HostFrameReport,
     Vec<(
         NativeSurfaceBinding,
-        dockspace::runtime::SurfacePresentationArtifact,
+        dockspace::runtime::paint::SurfacePresentationArtifact,
     )>,
 ) {
     let metrics = UniformSurfaceMetrics::new(
@@ -740,8 +747,11 @@ fn coordinator_owns_registration_and_viewport_identity() {
 fn core_active_gesture_prevents_idle_cursor_prefix_coalescing() {
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
-        NativePointerHover, NativePointerInput, NativePointerOwner, PointerButton, PointerId,
+        native::{
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+            NativePointerHover, NativePointerInput, NativePointerOwner,
+        },
+        pointer::{PointerButton, PointerId},
     };
 
     let mut native = coordinator();
@@ -832,9 +842,9 @@ fn core_active_gesture_prevents_idle_cursor_prefix_coalescing() {
     let mut gesture = native
         .begin_host_frame(|query| match query {
             NativeReceiverQuery::WindowHit(query) if query.window() == binding.window() => {
-                NativeReceiverAnswer::WindowHit(dockspace::runtime::NativeWindowHit::Surface(
-                    artifact,
-                ))
+                NativeReceiverAnswer::WindowHit(
+                    dockspace::runtime::native::NativeWindowHit::Surface(artifact),
+                )
             }
             NativeReceiverQuery::WindowHit(_) => NativeReceiverAnswer::Unknown,
             NativeReceiverQuery::Surface(query) => query
@@ -1794,7 +1804,7 @@ fn wayland_local_readiness_prepares_the_first_output_without_native_visibility()
         .with_content_size(dockspace::geometry::PhysicalSize::new(1280.0, 820.0).unwrap())
         .with_native_scale_factor(ScaleFactor::new(1.0).unwrap())
         .with_presentation_scale_factor(ScaleFactor::new(1.0).unwrap())
-        .with_local_readiness(dockspace::runtime::NativeLocalReadiness::Ready)
+        .with_local_readiness(dockspace::runtime::native::NativeLocalReadiness::Ready)
         .with_input(NativeWindowInputState::ReceivesInput, None);
     let roster = NativeViewportRosterRecord::for_test_with_backend_and_work_areas(
         [first, second]
@@ -1972,8 +1982,11 @@ fn pointer_routes_are_frozen_before_viewport_replacement() {
 fn pointer_translation_preserves_delivery_hover_and_capture() {
     use dockspace::geometry::PhysicalPoint;
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
-        NativePointerHover, NativePointerInput, NativePointerOwner, PointerButton, PointerId,
+        native::{
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerEvent,
+            NativePointerHover, NativePointerInput, NativePointerOwner,
+        },
+        pointer::{PointerButton, PointerId},
     };
     use winit::dpi::PhysicalPosition;
     use winit::event::{

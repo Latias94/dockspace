@@ -1,5 +1,5 @@
 use super::*;
-use dockspace::runtime::DockspaceManipulationCancelReason;
+use dockspace::runtime::pointer::DockspaceManipulationCancelReason;
 
 #[test]
 fn cross_window_drag_preserves_unknown_capture_and_accepts_an_exact_uncaptured_release() {
@@ -180,7 +180,7 @@ fn source_focus_loss_preserves_capture_during_a_normal_cross_window_drag() {
     );
     native
         .session
-        .report_native_global_focus(dockspace::runtime::NativeGlobalFocus::Dock(
+        .report_native_global_focus(dockspace::runtime::native::NativeGlobalFocus::Dock(
             target_binding.window(),
         ))
         .unwrap();

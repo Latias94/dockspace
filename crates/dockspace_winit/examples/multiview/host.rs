@@ -11,12 +11,15 @@ use dockspace::{
     geometry::{PhysicalRect, ScaleFactor},
     host::{NativeReportDigest, NativeWindowRetirementState},
     runtime::{
-        DockspaceClosePhase, DockspaceClosePlan, DockspaceSession, HostFrameReport,
-        NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
-        NativeCreateEffectAcknowledgement, NativeCreateReadiness, NativeDispatchFailure,
-        NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
-        NativeHostErrorKind, NativeSurfaceCloseAction, NativeSurfaceRole, NativeUnsupportedReason,
-        NativeWindowBinding, NativeWindowFacts, NativeWorkAreaRoster,
+        DockspaceSession, HostFrameReport,
+        close::{DockspaceClosePhase, DockspaceClosePlan},
+        native::{
+            NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
+            NativeCreateEffectAcknowledgement, NativeCreateReadiness, NativeDispatchFailure,
+            NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
+            NativeHostErrorKind, NativeSurfaceCloseAction, NativeSurfaceRole,
+            NativeUnsupportedReason, NativeWindowBinding, NativeWindowFacts, NativeWorkAreaRoster,
+        },
     },
 };
 use dockspace_winit::{
@@ -254,8 +257,9 @@ impl Host {
         session: &mut DockspaceSession,
     ) -> AppResult<()> {
         if !self.close_plans.is_empty() {
-            let mut frame = session
-                .begin_native_host_frame(|_| dockspace::runtime::NativeReceiverAnswer::Unknown)?;
+            let mut frame = session.begin_native_host_frame(|_| {
+                dockspace::runtime::native::NativeReceiverAnswer::Unknown
+            })?;
             // This example has no editable pane data. A real application asks
             // its document owners or saves before resolving these exact tokens.
             for plan in &self.close_plans {
@@ -274,6 +278,7 @@ impl Host {
                     binding,
                     placement,
                     role,
+                    ..
                 }
                 | NativeEffectOperation::RequestReplacement {
                     binding,

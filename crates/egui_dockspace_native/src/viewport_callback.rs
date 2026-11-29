@@ -4,7 +4,7 @@
 //! about dockspace bindings. The adapter freezes the exact binding at callback
 //! time and journals these small records before reducing them into core facts.
 
-use dockspace::runtime::NativeSurfaceBinding;
+use dockspace::runtime::native::NativeSurfaceBinding;
 use eframe::{
     NativeViewportCreateAttempt, NativeViewportCreateFailureKind,
     NativeViewportVisibilityCommandToken, NativeViewportVisibilityResult,

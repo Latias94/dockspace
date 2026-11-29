@@ -8,10 +8,12 @@ use dockspace::model::{
 };
 use dockspace::policy::{CloseCapability, DockPolicy, DockSourceRule};
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspacePaneFocusObservation,
-    DockspacePaneFocusRequest, DockspaceRuntimeErrorKind, DockspaceSession, HostFrameReport,
-    HostInputOutcome, SurfacePaintDisposition, SurfacePresentationResult, SurfaceUnavailableReason,
-    UniformSurfaceMetrics,
+    DockspaceErrorKind, DockspaceHostFrame, DockspacePaneFocusObservation,
+    DockspacePaneFocusRequest, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        DockPresentationConfig, SurfacePaintDisposition, SurfacePresentationResult,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
 };
 use dockspace_host_harness::{OwnedRecord, RecordingRenderer};
 
@@ -391,13 +393,13 @@ fn terminal_reset_rejects_locked_foreign_and_stale_preparations_without_mutation
             .prepare_layout_reset(defaults.clone())
             .unwrap_err()
             .kind(),
-        DockspaceRuntimeErrorKind::OperationConflict
+        DockspaceErrorKind::OperationConflict
     );
     let error = {
         let mut frame = session.begin_host_frame().unwrap();
         frame.submit_layout_reset(&prepared).unwrap_err()
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
 
     let mut unlocked = session.policy().clone();
     unlocked.set_arrangement_locked(false);
@@ -424,7 +426,7 @@ fn terminal_reset_rejects_locked_foreign_and_stale_preparations_without_mutation
         frame.select_item_current(FIRST).unwrap();
         error
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(other.version(), other_version);
     assert_eq!(assert_default_content(&other), other_ids);
 
@@ -436,7 +438,7 @@ fn terminal_reset_rejects_locked_foreign_and_stale_preparations_without_mutation
         let mut frame = session.begin_host_frame().unwrap();
         frame.submit_layout_reset(&prepared).unwrap_err()
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(session.version(), changed);
     assert!(session.view().item(FIRST).unwrap().is_active());
 
@@ -450,7 +452,7 @@ fn terminal_reset_rejects_locked_foreign_and_stale_preparations_without_mutation
         let mut frame = session.begin_host_frame().unwrap();
         frame.submit_layout_reset(&reset).unwrap_err()
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(session.version(), current);
 }
 
@@ -513,22 +515,22 @@ fn terminal_reset_preserves_declared_identities_and_retries_without_old_authorit
         assert_ne!(candidate.version(), prefix_version);
         assert_eq!(
             candidate.submit_layout_reset(&reset).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         assert_eq!(
             candidate.select_item_current(FIRST).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         assert_eq!(
             candidate.replace_policy(current_policy).unwrap_err().kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         assert_eq!(
             candidate
                 .replace_presentation_config(DockPresentationConfig::default())
                 .unwrap_err()
                 .kind(),
-            DockspaceRuntimeErrorKind::OperationConflict
+            DockspaceErrorKind::OperationConflict
         );
         measure(&mut candidate);
         let plan = candidate
@@ -659,9 +661,12 @@ fn terminal_reset_preserves_declared_identities_and_retries_without_old_authorit
 #[test]
 fn managed_native_prefix_and_reset_retry_share_one_publication_boundary() {
     use dockspace::runtime::{
-        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostErrorKind,
-        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-        NativePointerRoster, NativeReceiverAnswer, PointerId,
+        native::{
+            HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+            NativeHostErrorKind, NativePointerEvent, NativePointerHover, NativePointerInput,
+            NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        },
+        pointer::PointerId,
     };
 
     let mut session = session(single_pane_layout(FIRST));
@@ -686,7 +691,7 @@ fn managed_native_prefix_and_reset_retry_share_one_publication_boundary() {
         Ok(_) => panic!("managed input must join the native reset entry point"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(
         error.native_kind(),
         Some(NativeHostErrorKind::OperationConflict)
@@ -739,10 +744,12 @@ fn managed_native_prefix_and_reset_retry_share_one_publication_boundary() {
 #[test]
 fn budgeted_native_prefix_rejects_reset_until_the_final_poll() {
     use dockspace::runtime::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostErrorKind,
-        NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
-        NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
-        PointerId,
+        native::{
+            NativeDesktopPointerLocation, NativeDesktopPosition, NativeHostErrorKind,
+            NativeInputBudget, NativeMonotonicClock, NativePointerEvent, NativePointerHover,
+            NativePointerInput, NativePointerOwner, NativePointerRoster, NativeReceiverAnswer,
+        },
+        pointer::PointerId,
     };
     use std::time::Duration;
 
@@ -784,7 +791,7 @@ fn budgeted_native_prefix_rejects_reset_until_the_final_poll() {
     assert_eq!(budget.remaining_records(), 0);
     assert!(prefix.native_input_pending());
     let error = prefix.submit_layout_reset(&reset).unwrap_err();
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(
         error.native_kind(),
         Some(NativeHostErrorKind::OperationConflict)
@@ -822,12 +829,15 @@ fn budgeted_native_prefix_rejects_reset_until_the_final_poll() {
 fn budgeted_native_terminal_reset_resumes_receivers_and_retries_one_publication_boundary() {
     use dockspace::geometry::{PhysicalPoint, PhysicalRect, ScaleFactor};
     use dockspace::runtime::{
-        HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
-        NativeHostCapabilities, NativeHostCapability, NativeInputBudget, NativeMonotonicClock,
-        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-        NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
-        NativeWindowFacts, NativeWindowHit, NativeWindowInputState, NativeWindowPresentationState,
-        NativeWorkAreaRoster, PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId,
+        native::{
+            HostWindowToken, NativeDesktopPointerLocation, NativeDesktopPosition,
+            NativeHostCapabilities, NativeHostCapability, NativeInputBudget, NativeMonotonicClock,
+            NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
+            NativePointerRoster, NativeReceiverAnswer, NativeReceiverPurpose, NativeReceiverQuery,
+            NativeWindowFacts, NativeWindowHit, NativeWindowInputState,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
+        },
+        pointer::{PointerButton, PointerDeviceKind, PointerEventMetadata, PointerId},
     };
     use std::time::Duration;
 
@@ -1139,7 +1149,7 @@ fn budgeted_native_terminal_reset_resumes_receivers_and_retries_one_publication_
 #[cfg(feature = "serde")]
 #[test]
 fn document_bound_reset_reuses_closed_key_history_without_replacing_durable_sidecars() {
-    use dockspace::runtime::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 
     let document = DockspaceDocumentId::from_bytes([0x61; 16]);
     let keys = [
@@ -1189,10 +1199,7 @@ fn document_bound_reset_reuses_closed_key_history_without_replacing_durable_side
     let error = session
         .prepare_layout_reset(single_pane_layout(ItemId::new(99)))
         .unwrap_err();
-    assert_eq!(
-        error.kind(),
-        DockspaceRuntimeErrorKind::InvalidConfiguration
-    );
+    assert_eq!(error.kind(), DockspaceErrorKind::InvalidConfiguration);
     assert_eq!(session.version(), published);
     assert_eq!(session.next_document_generation(), generation);
     assert_eq!(session.item_id_for_external_key("later"), Some(later));

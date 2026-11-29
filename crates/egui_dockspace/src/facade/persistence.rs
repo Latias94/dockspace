@@ -5,7 +5,9 @@ use crate::{DockStyle, DockspaceError, DockspaceMutation};
 use dockspace::model::{DockspaceLayout, ItemId};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceSession, SurfaceUnavailableReason,
+    DockspaceSession,
+    paint::SurfaceUnavailableReason,
+    persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
 };
 use egui::Id;
 use std::{fmt::Debug, hash::Hash};

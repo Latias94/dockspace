@@ -7,14 +7,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PointerId, PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta,
-    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
-    SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintProgramOperation as Operation,
-    SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
-    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    paint::{
+        DockspaceReceiverDescriptor, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, TabListMenuMetrics,
+        TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerId, PresentedDockReceiver, PresentedDockspaceSurface, ScrollDelta,
+        ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+        ScrollSequenceId,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

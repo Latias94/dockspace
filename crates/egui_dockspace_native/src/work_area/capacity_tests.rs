@@ -1,6 +1,6 @@
 use dockspace::model::DockspaceLayout;
 use dockspace::policy::DockPolicy;
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeHostCapabilities, NativeHostCapability, NativePointerRoster, NativeReceiverAnswer,
 };
 
@@ -27,8 +27,8 @@ fn apply(session: &mut DockspaceSession, roster: NativeWorkAreaRoster) {
     session
         .report_managed_native_snapshot(
             std::iter::empty::<(
-                dockspace::runtime::NativeWindowBinding,
-                dockspace::runtime::NativeWindowFacts,
+                dockspace::runtime::native::NativeWindowBinding,
+                dockspace::runtime::native::NativeWindowFacts,
             )>(),
             roster,
         )

@@ -144,7 +144,7 @@ Compose helpers per window: keep `MouseInput` and `RepaintScheduler` in each hos
 
 Enabling **`native`** (or `native-windows` and `native-geometry` independently) adds:
 
-- **`NativeWindows<T>`** — Associates application resources (no `Clone` or `Send` bounds) with exact core-issued `NativeWindowBinding` values, rejecting conflicts without losing resources and following committed Root continuations. Resolve `WindowId` at event delivery; retain the binding for delayed callbacks. *(Specialization of `dockspace::runtime::NativeWindows<K, T>`.)*
+- **`NativeWindows<T>`** — Associates application resources (no `Clone` or `Send` bounds) with exact core-issued `NativeWindowBinding` values, rejecting conflicts without losing resources and following committed Root continuations. Resolve `WindowId` at event delivery; retain the binding for delayed callbacks. *(Specialization of `dockspace::runtime::native::NativeWindows<K, T>`.)*
 - **`observe_window`** — Samples actual client/outer geometry, native DPI, and known visibility/minimization. Supply the renderer's presentation scale separately; unavailable positions and zero-sized drawable geometry remain unknown.
 - **`window_attributes` & `request_outer_bounds`** — Apply physical placements while compensating observed decoration extents after initial window events. Retry `WindowPlacementError::GeometryChanged` after processing subsequent events if the client resized during sampling; requested placements still require a subsequent observation.
 

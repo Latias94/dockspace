@@ -1,8 +1,8 @@
 //! Physical Root/Child round trips, followed by retirement of the drained Child.
 
 use dockspace::geometry::PhysicalRect;
+use dockspace::model::NativeWindowPlacement;
 use dockspace::model::{DockMoveSource, DockMoveTarget, DockspaceActionOutcome, SurfaceId};
-use dockspace::runtime::NativeWindowPlacement;
 use egui_dockspace_native::{NativeActionStatus, NativeCommand};
 use std::io::{self, BufRead as _};
 use std::sync::mpsc::{self, Receiver};

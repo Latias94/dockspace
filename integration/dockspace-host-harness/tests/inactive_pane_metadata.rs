@@ -7,8 +7,11 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
-    SurfaceUnavailableReason, SurfaceWork, TabStripMetrics,
+    DockspaceSession,
+    paint::{
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Request,
+        SurfaceUnavailableReason, SurfaceWork, TabStripMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

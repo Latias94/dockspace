@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use dockspace::runtime::{NativeGlobalFocus, NativePointerRoster};
+use dockspace::runtime::native::{NativeGlobalFocus, NativePointerRoster};
 use egui_dockspace::{DockInputConfig, DockingActivation};
 
 use super::*;
@@ -109,9 +109,9 @@ fn routes(owned_child: bool) -> (NativeCoordinator, Vec<NativeSurfaceBinding>) {
         None,
         None,
         // Keep callback ages independent of scheduling delays during replay.
-        Some(dockspace::runtime::NativeMonotonicClock::new(|| {
-            Duration::ZERO
-        })),
+        Some(dockspace::runtime::native::NativeMonotonicClock::new(
+            || Duration::ZERO,
+        )),
     )
     .unwrap();
     native

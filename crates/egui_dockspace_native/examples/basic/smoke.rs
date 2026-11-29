@@ -13,7 +13,7 @@ use dockspace::close::{CloseDecision, CloseItemDecisionState, ClosePlanTarget, C
 use dockspace::model::{
     DockAnchor, DockMoveSource, DockMoveTarget, DockPlacement, DockspaceActionRejection,
 };
-use dockspace::runtime::{DockspaceCloseOutcome, DockspaceCloseResolution};
+use dockspace::runtime::close::{DockspaceCloseOutcome, DockspaceCloseResolution};
 
 use super::*;
 

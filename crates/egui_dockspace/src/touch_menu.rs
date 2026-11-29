@@ -1,7 +1,7 @@
 //! Single-use touch requests for exact root or typed-tab presentation menus.
 
 use dockspace::model::{RootId, SurfaceId, TabKey};
-use dockspace::runtime::DockspaceContextMenuRequest;
+use dockspace::runtime::pointer::DockspaceContextMenuRequest;
 use egui::{Id, Ui, ViewportId};
 
 #[derive(Clone, Copy)]

@@ -13,9 +13,12 @@ use crate::policy::{
     TabBarVisibility,
 };
 use crate::runtime::{
-    DockspaceHostFrame, DockspaceSession, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind, PointerId,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession,
+    paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerDeviceKind, PointerId,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

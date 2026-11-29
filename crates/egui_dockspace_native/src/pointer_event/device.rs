@@ -2,7 +2,10 @@
 
 use std::collections::btree_map::Entry;
 
-use dockspace::runtime::{NativeWindowBinding, PointerButton, PointerId, ScrollDeviceId};
+use dockspace::runtime::{
+    native::NativeWindowBinding,
+    pointer::{PointerButton, PointerId, ScrollDeviceId},
+};
 use winit::event::{DeviceId, ElementState, PointerPressToken, TouchPhase, WindowEvent};
 
 use crate::event::NativePointerRoutes;

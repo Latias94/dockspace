@@ -6,7 +6,7 @@
 //! Those tests must also cover held-close delivery, exact real-window Destroyed
 //! correlation, and cancellation-before-clear ordering across host updates.
 
-use dockspace::runtime::{
+use dockspace::runtime::native::{
     NativeCloseEffectAcknowledgement, NativeSurfaceCloseAction, NativeSurfaceCloseRequest,
 };
 use eframe::egui::ViewportCommand;

@@ -1,6 +1,6 @@
 //! One deadline-driven sampler for the existing committed native gesture.
 
-use dockspace::runtime::{NativePointerContinuation, PointerContinuationToken};
+use dockspace::runtime::{native::NativePointerContinuation, pointer::PointerContinuationToken};
 use winit::event::PointerPressToken;
 
 use super::*;
@@ -9,7 +9,7 @@ use crate::pointer_observation::NativePointerObservationKey;
 #[derive(Debug, Default)]
 pub(super) struct NativeStationaryState {
     pub(super) capture: Option<super::capture::NativeCaptureDuty>,
-    pub(super) capture_blocked: Option<dockspace::runtime::NativePointerCaptureRequest>,
+    pub(super) capture_blocked: Option<dockspace::runtime::native::NativePointerCaptureRequest>,
     prepared: Option<(NativeOutputToken, NativeStationaryPreparation)>,
     attempt: Option<StationaryAttempt>,
     blocked: Option<PointerContinuationToken>,
@@ -57,7 +57,7 @@ impl NativeStationaryState {
 impl NativeCoordinator {
     pub(super) fn rearm_stationary_after_capture_acquisition(
         &mut self,
-        request: dockspace::runtime::NativePointerCaptureRequest,
+        request: dockspace::runtime::native::NativePointerCaptureRequest,
     ) {
         if self.session.native_pointer_capture_request() == Some(request)
             && let Some(continuation) = self.session.native_pointer_continuation()

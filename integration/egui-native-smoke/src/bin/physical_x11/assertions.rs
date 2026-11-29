@@ -772,7 +772,7 @@ pub(super) fn tab_half_point(
     Ok((physical, point))
 }
 
-fn default_presentation_config() -> dockspace::runtime::DockPresentationConfig {
+fn default_presentation_config() -> dockspace::runtime::paint::DockPresentationConfig {
     egui_dockspace::DockStyle::default()
         .presentation_config()
         .expect("default dock style yields a valid presentation config")

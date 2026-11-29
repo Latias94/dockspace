@@ -6,9 +6,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFrame, HostFrameReport, HostWindowToken, NativePointerRoster,
-    NativeSurfacePlacement, NativeWindowFacts, NativeWindowInputState,
-    NativeWindowPresentationState, NativeWorkAreaRoster, SurfaceUnavailableReason,
+    DockspaceHostFrame, HostFrameReport,
+    native::{
+        HostWindowToken, NativePointerRoster, NativeSurfacePlacement, NativeWindowFacts,
+        NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 
 use super::*;

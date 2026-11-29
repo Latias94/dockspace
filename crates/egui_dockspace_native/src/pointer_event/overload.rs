@@ -9,9 +9,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostInputOutcome, HostWindowToken, NativePointerRoster, NativeSurfaceBinding,
-    ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
-    SurfaceUnavailableReason,
+    DockspaceSession, HostInputOutcome,
+    native::{HostWindowToken, NativePointerRoster, NativeSurfaceBinding},
+    paint::SurfaceUnavailableReason,
+    pointer::{
+        ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase, ScrollSequenceId,
+    },
 };
 use eframe::egui::ViewportId;
 use winit::dpi::PhysicalPosition;

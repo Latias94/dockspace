@@ -3,9 +3,12 @@ use std::time::Duration;
 
 use dockspace::close::{CloseDecision, CloseItemDecisionState, CloseRequestId};
 use dockspace::runtime::{
-    NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget, NativeMonotonicClock,
-    NativePointerEvent, NativePointerHover, NativePointerOwner, NativeSurfaceCloseRequest,
-    PointerId,
+    native::{
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeInputBudget,
+        NativeMonotonicClock, NativePointerEvent, NativePointerHover, NativePointerOwner,
+        NativeSurfaceCloseRequest,
+    },
+    pointer::PointerId,
 };
 
 use super::*;

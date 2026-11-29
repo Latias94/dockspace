@@ -7,7 +7,8 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceHostFocus, DockspaceSession, SurfacePresentationResult, UniformSurfaceMetrics,
+    DockspaceHostFocus, DockspaceSession,
+    paint::{SurfacePresentationResult, UniformSurfaceMetrics},
 };
 
 #[global_allocator]

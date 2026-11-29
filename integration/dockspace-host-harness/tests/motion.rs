@@ -12,11 +12,17 @@ use dockspace::model::{
 use dockspace::motion::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceManipulationStatus, DockspaceReceiverDescriptor, DockspaceSession, HostFrameReport,
-    HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PaintedSurfaceOutput, PointerButton, PointerDeviceKind, PointerEventMetadata,
-    PointerId, SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceSession, HostFrameReport,
+    paint::{
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        DockspaceManipulationStatus, HostPointerCapture, HostPointerEvent, HostPointerInput,
+        HostPointerReceiverFacts, HostPointerRoute, PointerButton, PointerDeviceKind,
+        PointerEventMetadata, PointerId,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

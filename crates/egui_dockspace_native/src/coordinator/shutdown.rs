@@ -1,7 +1,10 @@
 //! Fatal-session drain over the existing native host-frame protocol.
 
 use dockspace::model::SurfaceId;
-use dockspace::runtime::{HostInputOutcome, NativeDispatchFailure, NativeReceiverAnswer};
+use dockspace::runtime::{
+    HostInputOutcome,
+    native::{NativeDispatchFailure, NativeReceiverAnswer},
+};
 use eframe::NativeOutputToken;
 use eframe::egui::ViewportId;
 

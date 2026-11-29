@@ -7,10 +7,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig, DockspaceSession,
-    HostFrameReport, HostInputOutcome, SurfaceContainedResizeAdjustment,
-    SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question, SurfacePaintPlan,
-    SurfacePaintProgramStep as Step, TabStripMetrics,
+    DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig,
+        SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintPlan, SurfacePaintProgramStep as Step,
+        TabStripMetrics,
+    },
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

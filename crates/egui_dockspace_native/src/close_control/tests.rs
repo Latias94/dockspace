@@ -9,9 +9,12 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, HostInputOutcome, HostWindowToken, NativeCloseState,
-    NativeEffectAcknowledgement, NativePointerRoster, NativeWindowFacts, NativeWorkAreaRoster,
-    SurfaceUnavailableReason,
+    DockspaceSession, HostFrameReport, HostInputOutcome,
+    native::{
+        HostWindowToken, NativeCloseState, NativeEffectAcknowledgement, NativePointerRoster,
+        NativeWindowFacts, NativeWorkAreaRoster,
+    },
+    paint::SurfaceUnavailableReason,
 };
 use winit::event::WindowEvent;
 

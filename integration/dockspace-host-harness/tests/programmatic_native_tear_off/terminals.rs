@@ -62,7 +62,7 @@ fn retiring_a_retained_empty_surface_does_not_roll_back_create_cancellation() {
         report.submitted_action_outcome(retirement),
         Some(HostInputOutcome::LogicalSurfaceRejected {
             surface,
-            reason: dockspace::runtime::LogicalSurfaceRejection::SurfaceRequired,
+            reason: dockspace::model::LogicalSurfaceRejection::SurfaceRequired,
         }) if *surface == required
     ));
     assert_failed(

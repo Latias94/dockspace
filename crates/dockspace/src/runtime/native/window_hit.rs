@@ -6,7 +6,7 @@ use crate::input::journal::NativeSurfacePointerRoute;
 use crate::input::receiver::{
     NativeWindowHitReceipt, PointerReceiverCandidate, PointerReceiverProbeRequest,
 };
-use crate::runtime::{PointerEventMetadata, SurfacePresentationArtifact};
+use crate::runtime::{paint::SurfacePresentationArtifact, pointer::PointerEventMetadata};
 
 use super::NativeWindowBinding;
 
@@ -161,7 +161,7 @@ pub(super) fn validate_window_hit(
     let Some(projection) = view.interaction_projection(surface.output().surface()) else {
         return NativeWindowHitReceipt::Unknown;
     };
-    if !crate::runtime::interaction::PresentedDockspaceSurface::from_projection(projection)
+    if !crate::runtime::pointer::PresentedDockspaceSurface::from_projection(projection)
         .matches_presentation_artifact(surface)
     {
         return NativeWindowHitReceipt::Unknown;

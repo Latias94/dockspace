@@ -5,7 +5,7 @@ use crate::platform::viewport::{
     CloseObservationGeneration, InventoryGeneration, ViewportRole, WindowToken,
 };
 use crate::policy::CloseCapability;
-use crate::runtime::NativeSurfacePlacement;
+use crate::runtime::native::NativeSurfacePlacement;
 
 const A: SurfaceId = SurfaceId::new(1);
 const B: SurfaceId = SurfaceId::new(2);

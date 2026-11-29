@@ -5,8 +5,9 @@ use dockspace::model::{
     SurfaceId, TabGroupDockMode,
 };
 use dockspace::runtime::{
-    DockspaceManipulationCancelReason, DockspaceManipulationStatus, DockspaceSession,
-    HostPointerEvent, SurfaceUnavailableReason,
+    DockspaceSession,
+    paint::SurfaceUnavailableReason,
+    pointer::{DockspaceManipulationCancelReason, DockspaceManipulationStatus, HostPointerEvent},
 };
 use egui::accesskit::Role;
 use egui::{
@@ -344,7 +345,7 @@ fn modifier_markers_only_name_existing_generic_and_touch_streams() {
             .map(|marker| marker.pointer)
             .collect::<Vec<_>>(),
         [
-            dockspace::runtime::PointerId::new(1),
+            dockspace::runtime::pointer::PointerId::new(1),
             first.pointer,
             second.pointer
         ],

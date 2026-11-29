@@ -3,7 +3,7 @@ use super::*;
 use std::time::Duration;
 
 use crate::input::ingress::BackendIngressPayload;
-use crate::runtime::{PointerDeviceKind, PointerEventMetadata};
+use crate::runtime::pointer::{PointerDeviceKind, PointerEventMetadata};
 
 #[test]
 fn native_event_metadata_survives_recorder_handoff_drop_and_exact_retry() {

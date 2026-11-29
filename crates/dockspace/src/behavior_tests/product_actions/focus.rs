@@ -2,7 +2,7 @@ use super::*;
 use crate::ids::TabKey;
 use crate::runtime::{
     DockspaceFocusTarget, DockspacePaneFocusObservation, DockspacePaneFocusRequest,
-    NativeGlobalFocus,
+    native::NativeGlobalFocus,
 };
 
 const OTHER_SURFACE: SurfaceId = SurfaceId::new(40);

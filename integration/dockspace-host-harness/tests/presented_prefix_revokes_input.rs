@@ -9,13 +9,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockPresentationConfig, DockspaceHostFrame, DockspaceReceiverDescriptor, DockspaceSession,
-    HostFrameReport, HostPointerCapture, HostPointerEvent, HostPointerInput,
-    HostPointerReceiverFacts, HostPointerRoute, HostWindowToken, NativeHostCapabilities,
-    NativeHostCapability, NativePointerRoster, NativeReceiverAnswer, NativeWindowFacts,
-    NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
-    PaintedSurfaceOutput, PointerButton, PointerId, SurfacePresentationResult,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
+    paint::{
+        DockPresentationConfig, DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton, PointerId,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 
@@ -87,7 +94,7 @@ fn session() -> DockspaceSession {
 
 fn native_session_with_headless_authority() -> (
     DockspaceSession,
-    dockspace::runtime::NativeSurfaceBinding,
+    dockspace::runtime::native::NativeSurfaceBinding,
     PaintedSurfaceOutput,
 ) {
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(

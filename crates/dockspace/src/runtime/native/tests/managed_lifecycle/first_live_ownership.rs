@@ -5,9 +5,12 @@ use crate::model::WorkspaceVersion;
 use crate::platform::registry::ViewportAdmission;
 use crate::presentation::tab_strip::PopupPlaneRequirement;
 use crate::runtime::{
-    HostInputOutcome, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
-    SurfacePaintProgramOperation, TabListMenuMetrics, TabStripControlKind, TabStripControlMetric,
-    TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics,
+    HostInputOutcome,
+    paint::{
+        SurfaceMeasurementAnswer, SurfaceMeasurementRequest, SurfacePaintProgramOperation,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics,
+    },
 };
 
 #[inline(never)]
@@ -43,7 +46,7 @@ fn pending_first_live_native_create()
         .with_native_scale_factor(native_scale())
         .with_presentation_scale_factor(native_scale())
         .with_input(NativeWindowInputState::ReceivesInput, None)
-        .with_create_readiness(crate::runtime::NativeCreateReadiness::Created, None)
+        .with_create_readiness(crate::runtime::native::NativeCreateReadiness::Created, None)
         .with_close(NativeCloseState::Clear, None);
     session
         .report_managed_native_snapshot(
@@ -54,7 +57,7 @@ fn pending_first_live_native_create()
                     facts
                         .with_presentation(NativeWindowPresentationState::Hidden)
                         .with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Created,
+                            crate::runtime::native::NativeCreateReadiness::Created,
                             Some(created),
                         ),
                 ),
@@ -77,7 +80,7 @@ fn pending_first_live_native_create()
                     facts
                         .with_presentation(NativeWindowPresentationState::Visible)
                         .with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Prepared,
+                            crate::runtime::native::NativeCreateReadiness::Prepared,
                             None,
                         ),
                 ),
@@ -1205,7 +1208,10 @@ fn dropped_first_live_output_requires_new_measured_exact_presented_output() {
 
 #[test]
 fn revoked_prepared_readiness_rejects_old_first_live_output_after_identical_geometry_returns() {
-    for revoked_readiness in [None, Some(crate::runtime::NativeCreateReadiness::Created)] {
+    for revoked_readiness in [
+        None,
+        Some(crate::runtime::native::NativeCreateReadiness::Created),
+    ] {
         let (mut session, root, child) = pending_first_live_native_create();
         let version = session.version();
         let resources = session
@@ -1255,7 +1261,7 @@ fn revoked_prepared_readiness_rejects_old_first_live_output_after_identical_geom
                     (
                         child,
                         facts.with_create_readiness(
-                            crate::runtime::NativeCreateReadiness::Prepared,
+                            crate::runtime::native::NativeCreateReadiness::Prepared,
                             None,
                         ),
                     ),

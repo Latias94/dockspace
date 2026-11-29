@@ -13,7 +13,7 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
     WorkspaceVersion,
 };
-use dockspace::runtime::{DockspaceSession, PresentedDockspaceSurface};
+use dockspace::runtime::{DockspaceSession, pointer::PresentedDockspaceSurface};
 use eframe::egui;
 use eframe::{
     NativeHostHandler, NativeHostWake, NativeOutputPassFinalization, NativeOutputPassFinalizer,
@@ -543,8 +543,9 @@ impl eframe::App for DriverApp {
                 let plan = host.frame.paint_plan(SURFACE).unwrap().unwrap();
                 let mut top = None;
                 plan.visit_surface_program(|step| {
-                    if let dockspace::runtime::SurfacePaintProgramStep::Operation {
-                        operation: dockspace::runtime::SurfacePaintProgramOperation::Pane(pane),
+                    if let dockspace::runtime::paint::SurfacePaintProgramStep::Operation {
+                        operation:
+                            dockspace::runtime::paint::SurfacePaintProgramOperation::Pane(pane),
                         ..
                     } = step
                     {
@@ -636,7 +637,7 @@ fn run_owned_update(style_change: bool, service_before_output: bool) {
                 style.presentation_config().unwrap(),
             )
             .unwrap(),
-            dockspace::runtime::NativeMonotonicClock::new(move || {
+            dockspace::runtime::native::NativeMonotonicClock::new(move || {
                 Duration::from_millis(observed.load(Ordering::SeqCst))
             }),
         )

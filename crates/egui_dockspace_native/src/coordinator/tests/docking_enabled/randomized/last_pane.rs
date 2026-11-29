@@ -1,7 +1,7 @@
 //! Final-pane delivery waits for presentation before retiring its owned native child.
 
 use super::*;
-use dockspace::runtime::{
+use dockspace::runtime::pointer::{
     DockspaceManipulationCancelReason as CancelReason, DockspaceManipulationFeedback,
     DockspaceManipulationPendingReason as PendingReason,
 };

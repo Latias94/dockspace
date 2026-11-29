@@ -1,8 +1,8 @@
 //! Stable error details for the renderer-neutral product facade.
 
-#[cfg(feature = "serde")]
-use dockspace::runtime::DockspacePersistenceError;
 use dockspace::runtime::DockspaceRuntimeError;
+#[cfg(feature = "serde")]
+use dockspace::runtime::persistence::DockspacePersistenceError;
 use thiserror::Error;
 
 use crate::error::{DockspaceError, DockspaceErrorKind};
@@ -19,7 +19,7 @@ pub(crate) enum DockspaceErrorSource {
     Runtime(#[from] DockspaceRuntimeError),
     /// An exact renderer report no longer belongs to this output lane.
     #[error("dockspace presentation report failed: {0}")]
-    PresentationReport(#[from] dockspace::runtime::SurfacePresentationReportError),
+    PresentationReport(#[from] dockspace::runtime::paint::SurfacePresentationReportError),
     /// The session-owned document boundary rejected persistence input or output.
     #[cfg(feature = "serde")]
     #[error("dockspace persistence failed: {0}")]
@@ -64,26 +64,24 @@ impl DockspaceErrorSource {
             #[cfg(feature = "serde")]
             Self::Persistence(_) => DockspaceErrorKind::Persistence,
             Self::Runtime(error) => match error.kind() {
-                dockspace::runtime::DockspaceRuntimeErrorKind::InvalidConfiguration => {
+                dockspace::runtime::DockspaceErrorKind::InvalidConfiguration => {
                     DockspaceErrorKind::InvalidConfiguration
                 }
-                dockspace::runtime::DockspaceRuntimeErrorKind::Persistence => {
+                dockspace::runtime::DockspaceErrorKind::Persistence => {
                     DockspaceErrorKind::Persistence
                 }
-                dockspace::runtime::DockspaceRuntimeErrorKind::Unsupported => {
+                dockspace::runtime::DockspaceErrorKind::Unsupported => {
                     DockspaceErrorKind::Unsupported
                 }
-                dockspace::runtime::DockspaceRuntimeErrorKind::OperationConflict
-                | dockspace::runtime::DockspaceRuntimeErrorKind::UpdateInProgress => {
+                dockspace::runtime::DockspaceErrorKind::OperationConflict
+                | dockspace::runtime::DockspaceErrorKind::UpdateInProgress => {
                     DockspaceErrorKind::OperationConflict
                 }
-                dockspace::runtime::DockspaceRuntimeErrorKind::HostProtocol
-                | dockspace::runtime::DockspaceRuntimeErrorKind::ForeignUpdate => {
+                dockspace::runtime::DockspaceErrorKind::HostProtocol
+                | dockspace::runtime::DockspaceErrorKind::ForeignUpdate => {
                     DockspaceErrorKind::HostProtocol
                 }
-                dockspace::runtime::DockspaceRuntimeErrorKind::Internal => {
-                    DockspaceErrorKind::Internal
-                }
+                dockspace::runtime::DockspaceErrorKind::Internal => DockspaceErrorKind::Internal,
                 _ => DockspaceErrorKind::Internal,
             },
             Self::ApplicationOutcomeUnavailable { .. } => DockspaceErrorKind::Internal,

@@ -8,16 +8,20 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig, DockspaceHostFrame,
-    DockspacePresentationCommandKind, DockspaceSession, HostFrameReport, HostInputOutcome,
-    HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
-    HostPointerRoute, PointerButton as Button, PointerId, PreparedSurfaceAction,
-    SurfaceContainedResizeAdjustment, SurfaceMeasurementAnswer as Answer,
-    SurfaceMeasurementRequest as Question, SurfacePaintPlan,
-    SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-    SurfacePresentationResult, SurfaceSplitterAdjustment, SurfaceUnavailableReason,
-    TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
-    TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
+    paint::{
+        ContainedResizeDirection, DeferredSurfaceAction, DockPresentationConfig,
+        DockspacePresentationCommandKind, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
+        SurfaceMeasurementAnswer as Answer, SurfaceMeasurementRequest as Question,
+        SurfacePaintPlan, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceSplitterAdjustment,
+        SurfaceUnavailableReason, TabListMenuMetrics, TabStripControlKind, TabStripControlMetric,
+        TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+    },
+    pointer::{
+        HostPointerCapture, HostPointerEvent as Event, HostPointerInput, HostPointerReceiverFacts,
+        HostPointerRoute, PointerButton as Button, PointerId,
+    },
 };
 use dockspace_host_harness::RecordingRenderer;
 

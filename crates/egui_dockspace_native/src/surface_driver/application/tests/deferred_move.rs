@@ -240,7 +240,7 @@ fn a_deferred_close_stays_inert_after_native_migration_and_return_until_a_fresh_
         commit_exclusive(&mut state, &state_receipt),
         NativeActionStatus::CloseDecisionProcessed {
             resolution: DockspaceCloseResolution::Approved { request },
-            application: Some(Ok(dockspace::runtime::DockspaceCloseOutcome::ItemClosed {
+            application: Some(Ok(dockspace::runtime::close::DockspaceCloseOutcome::ItemClosed {
                 item: FIRST,
                 ..
             })),

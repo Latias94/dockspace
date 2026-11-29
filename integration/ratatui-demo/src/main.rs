@@ -3,7 +3,7 @@
 use std::io::{self, Write as _};
 use std::time::Duration;
 
-use dockspace::runtime::SurfacePresentationResult;
+use dockspace::runtime::paint::SurfacePresentationResult;
 use dockspace_ratatui_demo::{RatatuiDockApp, split_status_bar};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

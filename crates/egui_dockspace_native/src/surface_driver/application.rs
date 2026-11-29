@@ -7,7 +7,7 @@ use dockspace::model::{
     DockAnchor, DockspaceActionRejection, DockspaceLayout, DockspaceRootView, PreparedTab,
     PreparedTabsGroup, SurfaceId, TabKey,
 };
-use dockspace::runtime::{DockspaceClosePlan, NativeSurfaceBinding};
+use dockspace::runtime::{close::DockspaceClosePlan, native::NativeSurfaceBinding};
 use eframe::egui;
 use egui_dockspace::{DockInputConfig, DockStyle, PaneView};
 
@@ -152,7 +152,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
         &mut self,
         bytes: &[u8],
         incoming_root: SurfaceId,
-        recognize: impl Fn(dockspace::runtime::DockspaceDocumentId, &str) -> bool,
+        recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
         self.ensure_application_slot_available()?;
         if self.arrangement_locked() {
@@ -195,7 +195,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
     pub(crate) fn request_document_restore_json(
         &mut self,
         bytes: &[u8],
-        recognize: impl Fn(dockspace::runtime::DockspaceDocumentId, &str) -> bool,
+        recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
         self.ensure_application_slot_available()?;
         if self.arrangement_locked() {
@@ -224,7 +224,7 @@ impl<P: PaneView> NativeRuntimeState<P> {
     #[cfg(feature = "serde")]
     fn prepare_document_root_mappings(
         &self,
-        restore: &dockspace::runtime::PreparedDockspaceDocumentRestore,
+        restore: &dockspace::runtime::persistence::PreparedDockspaceDocumentRestore,
         existing_root: Option<NativeSurfaceBinding>,
         incoming_root: SurfaceId,
     ) -> Result<Vec<(NativeSurfaceBinding, SurfaceId)>, NativeLayoutRequestError> {

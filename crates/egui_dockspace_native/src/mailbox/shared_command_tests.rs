@@ -5,7 +5,8 @@ use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
 };
 use dockspace::runtime::{
-    HostWindowToken, NativePointerRoster, NativeSurfacePlacement, SurfaceUnavailableReason,
+    native::{HostWindowToken, NativePointerRoster, NativeSurfacePlacement},
+    paint::SurfaceUnavailableReason,
 };
 use eframe::{
     NativeViewportFocusStatus, NativeViewportPointerObservation,

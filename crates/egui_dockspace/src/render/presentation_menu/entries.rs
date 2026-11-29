@@ -4,10 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use dockspace::model::{DockspaceActionRejection, RootId, TabGroupDockMode, TabLabel};
 use dockspace::runtime::{
-    DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
-    DockspaceRuntimeError, DockspaceTabsGroupCommandKind, DockspaceVisualId, PanePaintRecord,
-    PresentationCommandPaintRecord, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-    TabBarPaintRecord,
+    DockspaceRuntimeError,
+    paint::{
+        DockspacePresentationCommandKind, DockspacePresentationCommandUnavailable,
+        DockspaceTabsGroupCommandKind, DockspaceVisualId, PanePaintRecord,
+        PresentationCommandPaintRecord, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        TabBarPaintRecord,
+    },
 };
 use egui::accesskit::{Action, HasPopup, Role};
 use egui::{Button, Id, Response, Ui, UiBuilder};
@@ -426,7 +429,7 @@ fn group_destination_label(
     bar: TabBarPaintRecord<'_>,
     label: TabLabel<'_>,
 ) -> String {
-    let member_title = |member: dockspace::runtime::TabStripMemberPaintRecord<'_>| {
+    let member_title = |member: dockspace::runtime::paint::TabStripMemberPaintRecord<'_>| {
         let title = context.resources.tab(member.key()).map_or_else(
             || label_text(context, member.label(), Some(member.key())),
             |resource| resource.title.clone(),

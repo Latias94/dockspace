@@ -1,6 +1,6 @@
 //! Capture effects share the existing stationary owner and window callback receipt.
 
-use dockspace::runtime::{NativePointerCaptureRequest, NativePointerContinuation};
+use dockspace::runtime::native::{NativePointerCaptureRequest, NativePointerContinuation};
 use eframe::{
     NativeViewportPointerCaptureAction as Action, NativeViewportPointerCaptureStatus as Status,
 };

@@ -191,7 +191,7 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use dockspace::runtime::{
+    use dockspace::runtime::native::{
         NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit,
     };
     use egui_dockspace_native::{NativeStorageLimit, NativeWindowClosePolicy};
@@ -527,7 +527,7 @@ fn close_app(deferred: bool) -> NativeExampleApp {
     let mut frame = session.begin_host_frame().unwrap();
     frame.request_close_root_current(INSPECTOR_ROOT).unwrap();
     frame
-        .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+        .complete_unpainted_surfaces(dockspace::runtime::paint::SurfaceUnavailableReason::Deferred)
         .unwrap();
     frame.commit().unwrap();
     if deferred {
@@ -542,7 +542,9 @@ fn close_app(deferred: bool) -> NativeExampleApp {
             .resolve_close(plan.request(), item.token(), CloseDecision::Deferred)
             .unwrap();
         frame
-            .complete_unpainted_surfaces(dockspace::runtime::SurfaceUnavailableReason::Deferred)
+            .complete_unpainted_surfaces(
+                dockspace::runtime::paint::SurfaceUnavailableReason::Deferred,
+            )
             .unwrap();
         frame.commit().unwrap();
     }

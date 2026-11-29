@@ -158,7 +158,7 @@ fn discarding_a_receipt_does_not_cancel_the_accepted_request() {
 
 #[test]
 fn a_final_native_record_yields_to_the_queued_command_at_the_budget_boundary() {
-    use dockspace::runtime::{NativeInputBudget, NativeMonotonicClock};
+    use dockspace::runtime::native::{NativeInputBudget, NativeMonotonicClock};
 
     let mut state = state();
     let receipt = state
@@ -206,7 +206,7 @@ fn a_final_native_record_yields_to_the_queued_command_at_the_budget_boundary() {
 
 #[test]
 fn a_service_deadline_never_leaves_a_ready_command_waiting_without_a_wake() {
-    use dockspace::runtime::{NativeInputBudget, NativeMonotonicClock};
+    use dockspace::runtime::native::{NativeInputBudget, NativeMonotonicClock};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -260,7 +260,7 @@ fn a_service_deadline_never_leaves_a_ready_command_waiting_without_a_wake() {
 fn configuration_failure_after_core_commit_reports_a_committed_interruption() {
     use crate::event::NativeWindowEventRecord;
     use crate::mailbox::HostRecord;
-    use dockspace::runtime::{
+    use dockspace::runtime::native::{
         NativeInputBudget, NativeInputStorageLimit, NativeMonotonicClock,
         NativeProducerStorageLimit, NativeReportStorageLimit,
     };

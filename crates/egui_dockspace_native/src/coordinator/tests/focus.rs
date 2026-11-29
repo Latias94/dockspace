@@ -1,5 +1,6 @@
 use dockspace::runtime::{
-    HostInputOutcome, NativeGlobalFocus, NativeWindowFacts, NativeWindowPresentationState,
+    HostInputOutcome,
+    native::{NativeGlobalFocus, NativeWindowFacts, NativeWindowPresentationState},
 };
 use eframe::{NativeGlobalFocus as EframeGlobalFocus, NativeViewportFocusStatus};
 
@@ -157,10 +158,9 @@ fn captured_dock_focus_is_unknown_after_hiding_and_preserves_the_foreign_success
 
     let now = Arc::new(AtomicU64::new(0));
     let clock = Arc::clone(&now);
-    let mut native =
-        coordinator_with_clock(dockspace::runtime::NativeMonotonicClock::new(move || {
-            Duration::from_millis(clock.load(Ordering::SeqCst))
-        }));
+    let mut native = coordinator_with_clock(dockspace::runtime::native::NativeMonotonicClock::new(
+        move || Duration::from_millis(clock.load(Ordering::SeqCst)),
+    ));
     let (root, binding) = register_roots(&mut native);
     let context = egui::Context::default();
     let child = ViewportId::from_hash_of("hidden-focus-child");

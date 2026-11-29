@@ -8,7 +8,7 @@ use dockspace::model::{
 use dockspace::policy::{CloseCapability, DockItemRule, DockPolicy};
 use dockspace::runtime::{
     DockspaceHostFrame, DockspaceSession, HostFrameReport, HostInputOutcome,
-    SurfaceUnavailableReason, UniformSurfaceMetrics,
+    paint::{SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -262,7 +262,8 @@ fn dropping_the_unlock_frame_preserves_published_lock_and_close_plan_stales_on_l
 #[test]
 fn live_layout_restore_requires_an_explicit_committed_unlock_and_preserves_rules() {
     use dockspace::runtime::{
-        DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceRuntimeErrorKind,
+        DockspaceErrorKind,
+        persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
     };
 
     let document = DockspaceDocumentId::from_bytes([0x43; 16]);
@@ -282,7 +283,7 @@ fn live_layout_restore_requires_an_explicit_committed_unlock_and_preserves_rules
         Ok(_) => panic!("a locked arrangement cannot accept a saved preset"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), DockspaceRuntimeErrorKind::OperationConflict);
+    assert_eq!(error.kind(), DockspaceErrorKind::OperationConflict);
     assert_eq!(session.version(), version);
     assert_eq!(session.next_document_generation(), generation);
     assert!(session.policy().arrangement_locked());
@@ -310,8 +311,11 @@ fn live_layout_restore_requires_an_explicit_committed_unlock_and_preserves_rules
 fn locked_tab_pointer_press_selects_without_arming_a_drag_or_changing_arrangement() {
     use dockspace::geometry::LogicalPoint;
     use dockspace::runtime::{
-        HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
-        HostPointerRoute, PointerButton, PointerId, SurfacePresentationResult,
+        paint::SurfacePresentationResult,
+        pointer::{
+            HostPointerCapture, HostPointerEvent, HostPointerInput, HostPointerReceiverFacts,
+            HostPointerRoute, PointerButton, PointerId,
+        },
     };
     use dockspace_host_harness::RecordingRenderer;
 
