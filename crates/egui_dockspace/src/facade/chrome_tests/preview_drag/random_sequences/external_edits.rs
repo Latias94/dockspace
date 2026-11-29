@@ -11,7 +11,7 @@ fn hiding_a_drag_source_or_destination_revokes_the_old_drop_without_losing_conte
         let point = harness.hover_guide(A, DockspaceDropDirection::Center);
         let result = harness
             .dockspace
-            .set_item_visibility_current(hidden, false)
+            .set_item_visibility(hidden, false)
             .unwrap();
         assert!(matches!(result.status(), DockspaceActionStatus::Applied(_)));
         harness.expected_hidden.insert(hidden);
@@ -41,10 +41,7 @@ fn hiding_a_drag_source_or_destination_revokes_the_old_drop_without_losing_conte
                 .key(),
             harness.cells[1]
         );
-        let result = harness
-            .dockspace
-            .set_item_visibility_current(hidden, true)
-            .unwrap();
+        let result = harness.dockspace.set_item_visibility(hidden, true).unwrap();
         assert!(matches!(result.status(), DockspaceActionStatus::Applied(_)));
         harness.expected_hidden.remove(&hidden);
         harness.settle();
@@ -75,10 +72,7 @@ fn a_hidden_grid_target_cannot_deliver_to_the_pane_that_reflows_under_its_old_gu
         );
         assert!(!harness.panes.bodies[&E].contains(stale));
 
-        let edit = harness
-            .dockspace
-            .set_item_visibility_current(D, false)
-            .unwrap();
+        let edit = harness.dockspace.set_item_visibility(D, false).unwrap();
         assert!(matches!(edit.status(), DockspaceActionStatus::Applied(_)));
         harness.expected_hidden.insert(D);
         let version = harness.dockspace.version();
@@ -116,7 +110,7 @@ fn an_application_move_revokes_the_old_drag_source_before_a_late_release() {
     let point = harness.hover_guide(A, DockspaceDropDirection::Center);
     let result = harness
         .dockspace
-        .dock_item_current(C, DockPlacement::Center(DockAnchor::Item(E)))
+        .dock_item(C, DockPlacement::Center(DockAnchor::Item(E)))
         .unwrap();
     assert!(matches!(result.status(), DockspaceActionStatus::Applied(_)));
     let version = harness.dockspace.version();
@@ -185,7 +179,7 @@ fn switching_a_layout_branch_during_grid_resize_discards_transient_shares_and_ol
         let moved = point + delta;
         harness.run(vec![Event::PointerMoved(moved)]);
         assert!(harness.dockspace.has_active_gesture());
-        let result = harness.dockspace.select_item_current(F).unwrap();
+        let result = harness.dockspace.select_item(F).unwrap();
         assert!(matches!(result.status(), DockspaceActionStatus::Applied(_)));
         let version = harness.dockspace.version();
         harness.run(Vec::new());

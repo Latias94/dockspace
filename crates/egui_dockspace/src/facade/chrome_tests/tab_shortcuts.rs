@@ -649,8 +649,9 @@ fn close_requests_for_batches(
             .unwrap();
         closed.extend(
             response
-                .close_requests()
-                .flat_map(|request| request.items().iter().map(|entry| entry.item())),
+                .close_request_events()
+                .iter()
+                .flat_map(|request| request.plan().items().iter().map(|entry| entry.item())),
         );
         output
             .into_parts()

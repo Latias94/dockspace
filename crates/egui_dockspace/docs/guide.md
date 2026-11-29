@@ -124,9 +124,9 @@ clipping and proportional compression.
 
 `PaneView` callbacks are synchronous and can run again in a later egui pass.
 Keep I/O and background computation in application-owned tasks. Transfer finished
-data to the UI thread, update pane state, and request a repaint. `Box<T>` forwards
-all pane callbacks, including custom focus observations; ordinary egui hosts can
-use borrowed or non-`Send` providers. The native adapter requires owned `Send`
+data to the UI thread, update pane state, and request a repaint. `Box<T>` and
+`&mut T` forward all pane callbacks, including custom focus observations.
+Ordinary egui hosts can use borrowed or non-`Send` providers. The native adapter requires owned `Send`
 providers because deferred viewport callbacks retain them.
 
 The [background save example](../examples/background_save.rs) defers a tab close,
@@ -141,12 +141,12 @@ It writes a new copy in the system temporary directory and uses no async runtime
 ## Complete-output hosts
 
 When the integration owns the complete official-egui run, use
-`Dockspace::run_single_surface` to retain one private candidate until the
+`Dockspace::run` to retain one private candidate until the
 terminal output and every output hook succeed:
 
 ```rust,ignore
 let (output, response) = dockspace
-    .run_single_surface(&context, raw_input, surface, panes)
+    .run(&context, raw_input, panes)
     .expect("the Dockspace update publishes");
 assert_eq!(
     response.presentation_settlement_capability(),
@@ -156,6 +156,9 @@ let (full_output, receipt) = output.into_parts();
 let result = renderer.present(full_output); // Host-owned Presented or Dropped result.
 receipt.report(result);
 ```
+
+`Dockspace::show(ui, panes)` uses the same sole-surface lookup inside an active
+egui callback. Use `single_surface_id()` when another API needs the current ID.
 
 For application menus, toolbars, sidebars or status panels, use the same atomic
 path with a composition callback:
@@ -196,8 +199,8 @@ current allocated rectangle and egui event filter to
 `with_pane_keyboard_input_at`. Wrap only the widget that owns the supplied ID.
 `with_pane_keyboard_input` also supports widgets placed directly at the current
 layout cursor using their previous size. `focus_target` identifies the default
-destination for a focus request. An opted-in pane can return `None` until its
-first draw registers that target. Other panes keep egui's ordinary input handling.
+destination for a focus request. Replay requires its own opt-in. An opted-in
+pane can return `None` until its first draw registers its target.
 
 During a handoff, later keyboard packets can wait for the earlier packet to
 finish. Layout retries cannot advance the queue. Closing a pane ends that
@@ -232,6 +235,9 @@ replays application callbacks. Split the returned
 presented, or `Dropped` if it is discarded. Receipt drop also retires its outputs.
 Core accepts only the exact emission after a successful later frame commit;
 output production alone grants no presentation or focus authority.
+`output()` and `output_mut()` let the host inspect or update egui output while
+keeping its receipt attached. Filtering, replacing, or reordering shapes requires a
+`Dropped` report.
 
 An owned run reserves output capacity before invoking egui or application UI.
 If earlier renderer outputs fill that budget, it returns
@@ -274,7 +280,6 @@ integrations is enabled:
 
 ```toml
 [dependencies]
-dockspace = "0.1"
 egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
@@ -284,23 +289,24 @@ egui = "0.37"
   Feed window events, take input, run Dockspace, and handle platform output.
   Schedule a new frame if `OutputResponse::repaint` is true. Your renderer
   settles the returned output receipt.
-- `wgpu` includes `winit` and exposes `run_native`, `NativeApp` and `NativeOptions`.
-  Implement `NativeApp::update` by returning the `DockspaceOutput` from
-  `run_single_surface`. The runner owns the window loop, renderer and exact
+- `wgpu` includes `winit` and exposes `run_native`, `WinitApp` and `NativeOptions`.
+  Implement `WinitApp::update` by returning the `DockspaceOutput` from
+  `Dockspace::run`. The runner owns the window loop, renderer and exact
   output settlement. `frame_finished` handles application commands after rendering.
 - `accesskit` adds the system accessibility adapter. The runner connects it
   automatically; an existing event loop calls `init_accesskit` and forwards its
   user events through `on_accesskit_event`. Create the window hidden, initialize
   the adapter, then show it for the first time.
 - `web` adds `run_web` and `WebOptions` on `wasm32-unknown-unknown`, using the
-  same full-output frame pipeline with asynchronous browser startup. Disable
-  default features and enable `web,motion` for a focused browser dependency.
+  same full-output frame pipeline with asynchronous browser startup.
+- `default_fonts` includes egui's bundled fonts. With defaults disabled, enable
+  this feature or install custom font definitions on the context before running it.
 
 The default backend features support X11 and Wayland. To build only one Linux
 backend, disable defaults and select it explicitly:
 
 ```toml
-egui_dockspace = { version = "0.1", default-features = false, features = ["motion", "wgpu", "x11"] }
+egui_dockspace = { version = "0.1", default-features = false, features = ["default_fonts", "motion", "wgpu", "x11"] }
 ```
 
 Replace `x11` with `wayland` for Wayland-only support. Add
@@ -308,9 +314,10 @@ Replace `x11` with `wayland` for Wayland-only support. Add
 desktop `eframe` examples enable both Linux backends through a development
 dependency. Windows and macOS use their native backends.
 
-The [small editor](../examples/winit.rs) shows this setup without custom event-loop
-code. Configure window attributes through `NativeOptions::window`, and configure
-fonts and theme on the supplied egui context. A root-window close request reaches
+The [small editor](../examples/winit.rs) uses the built-in event loop. Configure
+window attributes through `NativeOptions::window` and platform-specific event-loop
+settings through `NativeOptions::configure_event_loop`. Set the fonts and theme
+on the supplied egui context. A root-window close request reaches
 the application as viewport input; return `ViewportCommand::CancelClose` to keep
 the window open for saving or confirmation. This runner owns one OS window and
 reports an error for separate viewport or screenshot requests. Use a custom
@@ -328,7 +335,7 @@ acquisitions. Desktop WGPU initialization respects `WGPU_BACKEND`,
 `WGPU_ADAPTER_NAME`, and `WGPU_POWER_PREF`, retries with a software fallback
 adapter if no hardware adapter is available, clamps oversized surfaces to the
 device's `max_texture_dimension_2d`, and exits cleanly with
-`NativeError::DeviceLost` if the graphics device is lost at runtime. Scheduled
+`WinitError::DeviceLost` if the graphics device is lost at runtime. Scheduled
 hidden-window updates still process visibility and close commands,
 but run only when requested and at most once every 250 ms. Native input and
 window restoration can wake the UI immediately.
@@ -340,7 +347,7 @@ egui or renderer dependency. GPUI uses its own platform event integration.
 ### Browser startup and preferences
 
 On `wasm32-unknown-unknown`, `run_web` starts asynchronous GPU initialization and
-returns after installing event dispatch. Implement the same `NativeApp` callbacks
+returns after installing event dispatch. Implement the same `WinitApp` callbacks
 as the desktop runner; the host owns rendering and exact output settlement.
 `WebOptions::new(canvas)` configures an existing HTML canvas and background color.
 In `WebRenderer::Auto` mode, non-secure origins skip WebGPU and use WebGL2
@@ -348,7 +355,7 @@ directly; HTTPS and localhost prefer WebGPU and fall back to WebGL2 (replacing
 the canvas element when WebGPU already claimed it) if initialization fails, times
 out after five seconds, loses its device before the first frame, or cannot
 present its first frame. Runtime GPU device loss and DOM `webglcontextlost`
-events are delivered through `on_error` as `NativeError::DeviceLost`. The runner
+events are delivered through `on_error` as `WinitError::DeviceLost`. The runner
 supports one canvas and contained floating groups.
 
 The [browser workbench](../../../integration/egui-web-demo) reuses the desktop
@@ -598,16 +605,16 @@ After floating the main layout, dragging over blank canvas keeps it floating;
 the visible center docking guide returns it to the empty main area.
 
 The contained-window close button and `Close Layout` menu item request approval
-to close the whole root. `DockspaceResponse::close_request_events()` returns the
-plan; the application decides each pending item through `resolve_close` and, for
-deferred decisions, `resolve_deferred_close`. Until all required decisions allow
-closure, the layout keeps every item. Veto preserves the entire group. Replayed
-tokens are inert. The packaged examples consume these decisions and keep pane
-data owned by the application. The persistence example offers a closed-pane
-inventory and reopens stable items through `open_item_current`; it also applies
-application-owned named layout documents.
+to close the whole root. `allow_pending_closes(&response)` approves newly
+opened requests in one atomic update. `decide_pending_closes(&response, decide)`
+lets the application vote on each pending item and returns the resulting
+resolutions, including any tokens for `resolve_deferred_close`. Both helpers skip
+reused requests. Use `close_request_events()` and `resolve_close` when handling
+individual requests. The layout retains every item while decisions are pending,
+and one veto preserves the entire group. The persistence example keeps pane
+data in its application-owned catalog and reopens stable items with `open_item`.
 
-Use the distinct `Dock Back` menu item or `dock_root_back_current` to return
+Use the distinct `Dock Back` menu item or `dock_root_back` to return
 floating content to its docking destination while keeping it open. Closing and
 Dock Back share stable item/root identities, but execute different commands.
 
@@ -627,20 +634,20 @@ session reconstruction dismiss an open action popup rather than retargeting
 its old commands.
 
 For a complete tabs leaf, `capture_tabs_group(DockAnchor::Item(item))` returns a
-`PreparedTabsGroup`. Pass it by value to `dock_tabs_current` or
-`float_tabs_current`; the group moves in one transaction with its order and
+`PreparedTabsGroup`. Pass it by value to `dock_tabs` or
+`float_tabs`; the group moves in one transaction with its order and
 selected item preserved. A captured group belongs to its original session and
 workspace version. Recapture after layout changes rather than replaying an old
 anchor against a different group.
 
-Use `prepare_close_tabs(group)` or `request_close_tabs_current(group)` to request
+Use `prepare_close_tabs(group)` or `request_close_tabs(group)` to request
 atomic closure of a captured group through the same close-decision workflow.
 Every required approval must allow closure; a veto preserves all members.
 Deferred approval survives unrelated group changes and local tab reorder, but
 not changed membership, a different root/presentation owner, changed effective
 close permissions or workspace replacement. `ClosePlanTarget::Tabs` identifies
 the request using its root and exact container `NodeKey`; this identity never
-refreshes the frozen membership. `DockspaceCloseOutcome::TabsClosed` reports
+refreshes the frozen membership. `DockspaceCloseDecisionOutcome::TabsClosed` reports
 the original decision roster after the single topology commit. Closing one
 captured layout tab uses `ClosePlanTarget::Tab` and reports `TabClosed`, preserving
 its siblings. Both scopes include all real hidden and inactive descendants.
@@ -706,7 +713,7 @@ Programmatic actions distinguish publication failure from product rejection.
 that a menu command succeeded:
 
 ```rust,ignore
-let result = dockspace.open_item_current(item, placement)?;
+let result = dockspace.open_item(item, placement)?;
 match result.status() {
     egui_dockspace::DockspaceActionStatus::Applied(_) => show_opened(item),
     status => show_action_unavailable(status),
@@ -754,6 +761,7 @@ Applications continue to own document text and composition behavior.
 The default `motion` feature adds interruptible layout and drop-preview motion.
 Layout changes finish in 200 ms; drop previews finish in 125 ms. Its settings
 are independent of `DockStyle` and do not invalidate layout measurements.
+Set the initial policy with the builder's `motion_settings` and `motion_preference`.
 To disable all geometry motion at runtime:
 
 ```rust,ignore
@@ -833,15 +841,15 @@ fn build_dockspace(layout: DockspaceLayout) -> Result<Dockspace, DockspaceError>
 }
 ```
 
-Geometry remains explicit. To match a customized font or control density, call
-`DockStyle::from_egui(ui)` during a UI pass, then pass the result to the builder
-or `Dockspace::set_style`. This reads the actual font height and window border
-width; Comfortable density also respects the interaction height. Call it again after an application
-font/density change; whole-UI zoom already scales logical points and needs no
-extra geometry multiplication. Reapply any application geometry/color overrides
-to the derived style before submitting it. The `basic` example demonstrates
-theme and font changes. `DockStyle::default()` retains its fixed geometry for
-applications which configure these metrics directly.
+Use `DockStyle::from_egui_context(ctx, density)` to derive geometry during startup
+and pass it to the builder. It reads the active global style's configured font
+size, spacing and window border width. During a UI pass,
+`DockStyle::from_egui_with_density(ui, density)` measures the actual font row height
+and uses the local Ui style. `Comfortable` also respects the interaction height.
+After a font or density change, derive the style again, reapply any application
+overrides and submit it with `Dockspace::set_style`. Whole-UI zoom scales logical
+points automatically. `DockStyle::default()` supplies fixed geometry for direct
+configuration.
 
 For compact editor tabs, derive all related metrics together:
 
@@ -909,19 +917,17 @@ style.tab_corner_radius = egui::CornerRadius::same(8);
 style.tab_background_inset = egui::vec2(3.0, 2.0);
 ```
 
-`apply_tab_preset` sets tab geometry once and retains explicit color/stroke
-overrides and non-tab settings. Later metric edits stay in effect. To retain
-font-derived geometry, assign `style.tab_preset` directly instead. Colors resolve
-from the current Ui theme each pass, followed by `DockVisualOverrides` and then
-per-tab callbacks. The recipes affect appearance; docking and focus behavior
-remain shared. Change a live style with `set_style` between settled UI runs,
-after reporting the previous output's presentation result.
+`apply_tab_preset` sets the palette, corner radii, background insets and the
+treatment of the selected outline. It preserves the current metrics and close
+and grip visibility. Assign `style.tab_preset` directly to change the palette
+alone. Colors resolve from the current Ui theme each pass, followed by
+`DockVisualOverrides` and then per-tab callbacks. Change a live style with
+`set_style` between settled UI runs, after reporting the previous output's
+presentation result.
 
-Rounded applies six-point corner radii, two-point background insets, 24-point tab
-bars, eight-point horizontal padding and a 56-point minimum tab width. Its close
-targets are 18 points and the leading grip is 22 points. It has no
-default overline. The default painter retains the selected tab's active fill
-during hover, focus and press; `visuals.tab_active_fill` overrides that fill.
+Rounded applies six-point corner radii and two-point background insets. The
+default painter retains the selected tab's active fill during hover, focus and
+press. Use `visuals.tab_active_fill` to override that fill.
 
 `tab_background_inset` is an `egui::Vec2` giving the horizontal and vertical inset
 on each side of the background and outlines, including keyboard focus and preview tabs.
@@ -1072,12 +1078,13 @@ the supplied clip determines its visible and interactive portion. Use
 the supplied Ui's actual width and clip rather than the requested width. The
 callbacks render synchronously into the supplied Ui; queue workspace edits in
 application state and apply them after the docking call returns.
-`Box<dyn PaneView>` forwards every callback. Native windows share
-the same implementation and `PaneView` interface.
+`Box<T>` and `&mut T` forward every `PaneView` callback, including when `T` is a
+trait object. Native windows share the same implementation and `PaneView`
+interface.
 
 `DockStyle::tab_close_visibility` supports always-visible, selected-or-hovered,
 and hover-only icons. Keyboard focus reveals the icon in every mode. The icon
-size (`tab_close_icon_size`) is independent of the hit target (`tab_close_size`),
+size (`tab_close_icon_size`) is independent of the hit target (`tab_close_extent`),
 so reducing visual weight does not shrink the clickable area or move the title.
 Use the close painting callback for custom shapes or per-item colors.
 
@@ -1234,6 +1241,11 @@ outside them.
 
 Enable `serde` for layout documents; see the [Cargo feature table](../README.md#cargo-features)
 for the complete integration and backend options.
+
+`DockspaceBuilder::from_document_json(id, &bytes, recognize_external_item)`
+accepts the same style, policy and input configuration as the layout builder.
+`build()` strictly restores the complete document and calls the recognizer for
+every stored item key, including closed panes.
 
 Run the draggable editor persistence example with:
 

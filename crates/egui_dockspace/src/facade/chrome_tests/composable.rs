@@ -219,7 +219,7 @@ fn layout_tab_title_and_width_feed_the_tab_overflow_and_drag_ghost() {
 }
 
 fn activate(dockspace: &mut Dockspace, item: ItemId) {
-    let activated = dockspace.select_item_current(item).unwrap();
+    let activated = dockspace.select_item(item).unwrap();
     assert!(matches!(
         activated.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {
@@ -245,7 +245,7 @@ fn layout_tab_retains_its_title_and_only_active_real_panes_receive_ui() {
     assert!(layout_key.is_layout());
     assert_eq!(panes.tabs.len(), 2);
 
-    let activated = dockspace.select_item_current(A).unwrap();
+    let activated = dockspace.select_item(A).unwrap();
     assert!(matches!(
         activated.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {

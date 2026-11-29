@@ -28,10 +28,11 @@ mod callback;
 mod owned_run;
 #[cfg(feature = "serde")]
 mod persistence;
+mod single_surface;
 mod single_surface_frame;
 
 #[cfg(feature = "motion")]
-mod motion;
+pub(super) mod motion;
 
 #[cfg(test)]
 mod chrome_tests;

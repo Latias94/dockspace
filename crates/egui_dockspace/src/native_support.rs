@@ -25,6 +25,8 @@ use crate::pane::PaneView;
 use crate::render;
 use crate::style::DockStyle;
 
+#[cfg(feature = "motion")]
+pub use crate::facade::motion::motion_frame_for_ui;
 pub use crate::focus::{
     retain_skipped_pane_focus, retain_skipped_surface_input_state, sample_host_focus,
 };
@@ -102,7 +104,6 @@ pub fn style_presentation_mismatch(
     Ok(mapped
         .first_difference(accepted)
         .map(|(field, _)| match field {
-            "tab_close_extent" => "tab_close_size",
             "guide_extent" => "drop_guide_extent",
             "guide_gap" => "drop_guide_gap",
             "guide_hit_padding" => "drop_guide_hit_padding",
@@ -602,9 +603,9 @@ mod style_tests {
                 },
             ),
             (
-                "tab_close_size",
+                "tab_close_extent",
                 DockStyle {
-                    tab_close_size: 20.0,
+                    tab_close_extent: 20.0,
                     ..DockStyle::default()
                 },
             ),

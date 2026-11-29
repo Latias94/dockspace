@@ -695,7 +695,7 @@ fn a_retired_viewport_cannot_acknowledge_pane_focus_in_its_replacement() {
         harness.show_child_from_parent(true);
         let _ = harness.frame(Vec::new());
         let _ = harness.frame(Vec::new());
-        let selected = harness.dockspace.select_item_current(SECOND).unwrap();
+        let selected = harness.dockspace.select_item(SECOND).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(_)

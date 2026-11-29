@@ -891,10 +891,7 @@ impl GridHarness {
         let item = candidates[usize::from(selector) % candidates.len()];
         let visible = self.expected_hidden.contains(&item);
         trace.push(format!("visibility: {item:?} -> {visible}"));
-        let result = self
-            .dockspace
-            .set_item_visibility_current(item, visible)
-            .unwrap();
+        let result = self.dockspace.set_item_visibility(item, visible).unwrap();
         assert!(matches!(
             result.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {

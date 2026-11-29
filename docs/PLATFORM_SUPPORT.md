@@ -23,7 +23,7 @@ canvas when WebGPU already claimed its context) if initialization fails, times
 out after five seconds, loses its device before the first frame, or cannot
 present its first frame. Surfaces clamp to the device's `max_texture_dimension_2d`,
 and runtime GPU device loss or `webglcontextlost` events surface cleanly through
-`NativeError::DeviceLost`. A browser with WebGPU or WebGL2 and WebAssembly is
+`WinitError::DeviceLost`. A browser with WebGPU or WebGL2 and WebAssembly is
 required.
 
 The [browser workbench](../integration/egui-web-demo) reuses the desktop panes

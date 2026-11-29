@@ -237,7 +237,7 @@ fn item_local_state_and_focus_survive_moving_between_tab_groups() {
 
         let moved = harness
             .dock
-            .dock_item_current(EDITOR, DockPlacement::After(DESTINATION))
+            .dock_item(EDITOR, DockPlacement::After(DESTINATION))
             .unwrap();
         assert!(matches!(
             moved.status(),
@@ -288,7 +288,7 @@ fn declared_global_focus_target_stays_exact_after_docking() {
         assert_eq!(before.editor, target);
         let moved = harness
             .dock
-            .dock_item_current(EDITOR, DockPlacement::After(DESTINATION))
+            .dock_item(EDITOR, DockPlacement::After(DESTINATION))
             .unwrap();
         assert!(matches!(
             moved.status(),

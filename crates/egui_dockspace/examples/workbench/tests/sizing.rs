@@ -193,7 +193,7 @@ fn enabling_sizing_in_the_empty_editor_applies_after_restoring_all_panes() {
         .push_str("\n// retained");
     let edited = panes.panes[&EDITOR].text.clone();
     for item in panes.panes.keys() {
-        let request = dock.request_close_item_current(*item).unwrap();
+        let request = dock.request_close_item(*item).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = request.status() else {
             panic!("closing an open demo pane produces a close plan");
         };

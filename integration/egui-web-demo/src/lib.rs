@@ -11,9 +11,7 @@ use egui_dockspace::motion::MotionPreference;
 use egui_dockspace::{
     Dockspace, DockspaceOutput, DockspaceResponse, DockspaceTouchEvent, PaneView,
     SurfacePresentationResult,
-    winit::{
-        AppResult, FrameControl, NativeApp, NativeFrameReport, WebOptions, WebRenderer, run_web,
-    },
+    winit::{AppResult, FrameControl, FrameReport, WebOptions, WebRenderer, WinitApp, run_web},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 
@@ -177,7 +175,7 @@ impl Drop for SystemMotion {
 }
 
 impl Workbench {
-    fn publish_test_state(&mut self, frame: &NativeFrameReport<'_>) {
+    fn publish_test_state(&mut self, frame: &FrameReport<'_>) {
         let Some(test) = &mut self.test_state else {
             return;
         };
@@ -292,7 +290,7 @@ impl Workbench {
     }
 }
 
-impl NativeApp for Workbench {
+impl WinitApp for Workbench {
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {
         #[cfg(feature = "motion")]
         if let Some(preference) = self
@@ -336,7 +334,7 @@ impl NativeApp for Workbench {
         Ok(output)
     }
 
-    fn frame_finished(&mut self, frame: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, frame: FrameReport<'_>) -> AppResult<FrameControl> {
         // Observe the rendered state before any post-frame close or restore command.
         self.publish_test_state(&frame);
         let changed = editor::apply_editor_commands(

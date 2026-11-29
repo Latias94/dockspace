@@ -52,7 +52,6 @@ fn local_actions_become_current(dockspace: &mut Dockspace, context: &Context) ->
                 observed |= dockspace
                     .show_single_surface(SURFACE, ui, &mut pane)
                     .expect("fixture frame advances")
-                    .interaction_capabilities()
                     .local_actions_current();
             },
         );

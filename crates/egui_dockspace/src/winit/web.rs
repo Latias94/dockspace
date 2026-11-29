@@ -27,7 +27,7 @@ use winit::{
 };
 
 use super::{
-    FrameControl, NativeApp, NativeError, RepaintRequest, WgpuRendererOptions, WinitIntegration,
+    FrameControl, RepaintRequest, WgpuRendererOptions, WinitApp, WinitError, WinitIntegration,
     frame::{
         HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
         schedule_repaint,
@@ -81,13 +81,13 @@ impl WebOptions {
 
 enum InitOutcome {
     Ready(WgpuRenderer),
-    RetryWebGlOnFreshCanvas(NativeError),
-    Failed(NativeError),
+    RetryWebGlOnFreshCanvas(WinitError),
+    Failed(WinitError),
 }
 
 enum BackendInitError {
     SoftwareFallbackWebGpu,
-    Native(NativeError),
+    Native(WinitError),
 }
 
 fn is_secure_browser_context() -> bool {
@@ -205,7 +205,7 @@ async fn initialize_backend(
         Either::Left((Err(RendererInitError::Wgpu(error)), _)) => {
             Err(BackendInitError::Native(error.into()))
         }
-        Either::Right(((), _)) => Err(BackendInitError::Native(NativeError::RendererTimeout {
+        Either::Right(((), _)) => Err(BackendInitError::Native(WinitError::RendererTimeout {
             backend,
             timeout_seconds,
         })),
@@ -267,7 +267,7 @@ fn replace_canvas_in_dom(old: &HtmlCanvasElement) -> Option<HtmlCanvasElement> {
 /// canvas; additional viewports and browser windows are unsupported.
 ///
 /// `on_error` receives asynchronous initialization, frame, or runtime device/WebGL
-/// context-loss failures (such as [`NativeError::DeviceLost`]) before the event
+/// context-loss failures (such as [`WinitError::DeviceLost`]) before the event
 /// loop exits. Configure fonts and theme on `context` before starting.
 ///
 /// # Errors
@@ -277,9 +277,9 @@ fn replace_canvas_in_dom(old: &HtmlCanvasElement) -> Option<HtmlCanvasElement> {
 pub fn run_web(
     options: WebOptions,
     context: Context,
-    app: impl NativeApp + 'static,
-    on_error: impl FnMut(NativeError) + 'static,
-) -> Result<(), NativeError> {
+    app: impl WinitApp + 'static,
+    on_error: impl FnMut(WinitError) + 'static,
+) -> Result<(), WinitError> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let repaint_proxy = proxy.clone();
@@ -347,8 +347,8 @@ struct Runner<A, E> {
     initial_present_failures: u8,
 }
 
-impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), NativeError> {
+impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), WinitError> {
         if self.window.is_some() {
             self.repaint.resume();
             self.repaint.request(Instant::now());
@@ -398,7 +398,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
         Ok(())
     }
 
-    fn fallback_to_webgl(&mut self, event_loop: &ActiveEventLoop, original_error: NativeError) {
+    fn fallback_to_webgl(&mut self, event_loop: &ActiveEventLoop, original_error: WinitError) {
         // Drop the existing listener, window, and surface first so event handlers
         // and GPU resources detach before the canvas element is replaced in the DOM.
         self.context_lost_guard = None;
@@ -457,7 +457,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
         }
     }
 
-    fn fail(&mut self, event_loop: &ActiveEventLoop, error: NativeError) {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: WinitError) {
         self.context_lost_guard = None;
         self.window = None;
         (self.on_error)(error);
@@ -477,7 +477,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
             WebRenderer::Auto => "WebGPU",
             WebRenderer::WebGl => "WebGL2",
         };
-        let error = NativeError::DeviceLost { backend, reason };
+        let error = WinitError::DeviceLost { backend, reason };
         if !self.has_presented && self.active_renderer == WebRenderer::Auto {
             web_sys::console::warn_1(
                 &format!("{error}. Replacing canvas to fall back to WebGL2.").into(),
@@ -493,7 +493,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
             WebRenderer::Auto => "WebGPU",
             WebRenderer::WebGl => "WebGL2",
         };
-        let error = NativeError::InitialPresentationFailed {
+        let error = WinitError::InitialPresentationFailed {
             backend,
             reason: reason.description(),
         };
@@ -571,7 +571,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
     }
 }
 
-impl<A: NativeApp, E: FnMut(NativeError)> ApplicationHandler<UserEvent> for Runner<A, E> {
+impl<A: WinitApp, E: FnMut(WinitError)> ApplicationHandler<UserEvent> for Runner<A, E> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.open(event_loop) {
             self.fail(event_loop, error);

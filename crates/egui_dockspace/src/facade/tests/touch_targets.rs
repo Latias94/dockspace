@@ -67,7 +67,7 @@ fn frame(
                     .iter()
                     .map(|feedback| feedback.status()),
             );
-            result.closes += response.close_requests().count();
+            result.closes += response.close_request_events().len();
         };
         if matches!(barrier, Barrier::DisabledUi) {
             ui.add_enabled_ui(false, show);

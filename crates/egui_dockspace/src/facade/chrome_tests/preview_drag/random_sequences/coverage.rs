@@ -116,7 +116,7 @@ proptest! {
                     harness.random_visibility(selector, &mut trace);
                 }
             }
-            let selected = harness.dockspace.select_item_current(E).unwrap();
+            let selected = harness.dockspace.select_item(E).unwrap();
             assert!(matches!(selected.status(), DockspaceActionStatus::Applied(_)));
             harness.settle();
             let source = harness.tab_slots().into_iter().find(|slot| slot.key == E.into())

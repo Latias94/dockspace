@@ -435,9 +435,9 @@ mod native;
 mod renderer;
 mod repaint;
 #[cfg(feature = "wgpu")]
-pub use host::{AppResult, FrameControl, NativeApp, NativeError, NativeFrameReport};
+pub use host::{AppResult, FrameControl, FrameReport, WinitApp, WinitError};
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-pub use native::{NativeOptions, run_native};
+pub use native::{EventLoopBuilderHook, NativeOptions, WinitEvent, run_native};
 #[cfg(feature = "wgpu")]
 pub use renderer::{WgpuRenderer, WgpuRendererOptions};
 pub use repaint::RepaintRequest;

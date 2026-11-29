@@ -576,7 +576,7 @@ fn an_unregistered_pane_focus_target_is_not_requested() {
     let mut panes = UnregisteredFocusPanes(egui::Id::unique("unregistered-pane-focus-target"));
     let _ = run_pane_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let _ = run_pane_frame(&context, &mut dockspace, &mut panes, Vec::new());
-    let _ = dockspace.select_item_current(SECOND).unwrap();
+    let _ = dockspace.select_item(SECOND).unwrap();
     for _ in 0..3 {
         let _ = run_pane_frame(&context, &mut dockspace, &mut panes, Vec::new());
         assert!(

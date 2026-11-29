@@ -228,7 +228,7 @@ pub enum TabGroupGripVisibility {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockStyle {
     /// Theme-relative tab palette and hover behavior. Use [`Self::apply_tab_preset`]
-    /// to also apply the recipe's geometry; direct assignment preserves metrics.
+    /// to also apply the recipe's background shape and outline treatment.
     pub tab_preset: TabStylePreset,
     /// Delay before an active drag selects its hovered tab; `None` disables it.
     pub hover_selection_delay: Option<std::time::Duration>,
@@ -270,7 +270,7 @@ pub struct DockStyle {
     /// Maximum width of a tab.
     pub tab_max_width: f32,
     /// Width and height of a tab close control.
-    pub tab_close_size: f32,
+    pub tab_close_extent: f32,
     /// Positive visual cross size, clamped to the independent close hit target.
     pub tab_close_icon_size: f32,
     /// Controls icon painting without changing the tab's width or close target.
@@ -332,19 +332,38 @@ impl DockStyle {
     /// font/density changes. The returned style remains ordinary editable data.
     #[must_use]
     pub fn from_egui_with_density(ui: &egui::Ui, density: DockDensity) -> Self {
-        let font = egui::FontSelection::Default
-            .resolve_with_fallback(ui.style(), egui::TextStyle::Button.into());
+        let font = Self::tab_font(ui.style());
         let font_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+        Self::from_egui_metrics(ui.style(), density, font_height)
+    }
+
+    /// Derives initial docking geometry from the context's active global style.
+    ///
+    /// This can be used before the first egui pass. It uses the configured tab
+    /// font size as the basis for geometry, along with the global spacing and
+    /// window border width. Use [`Self::from_egui_with_density`] in a UI pass
+    /// to measure the actual font row height or honor a local Ui style.
+    #[must_use]
+    pub fn from_egui_context(context: &egui::Context, density: DockDensity) -> Self {
+        let style = context.global_style();
+        Self::from_egui_metrics(&style, density, Self::tab_font(&style).size)
+    }
+
+    fn tab_font(style: &EguiStyle) -> egui::FontId {
+        egui::FontSelection::Default.resolve_with_fallback(style, egui::TextStyle::Button.into())
+    }
+
+    fn from_egui_metrics(style: &EguiStyle, density: DockDensity, font_height: f32) -> Self {
         let compact = density == DockDensity::Compact;
         let height = if compact {
             (font_height + 8.0).max(24.0)
         } else {
             (font_height + 12.0)
                 .max(28.0)
-                .max(ui.spacing().interact_size.y)
+                .max(style.spacing.interact_size.y)
         };
         let padding = if compact { 8.0 } else { 10.0 };
-        let close_size = if compact {
+        let close_extent = if compact {
             (font_height + 2.0).max(18.0)
         } else {
             (font_height + 4.0).max(22.0)
@@ -354,14 +373,14 @@ impl DockStyle {
             tab_bar_height: height,
             floating_title_height: height + 4.0,
             tab_group_grip_extent: height - 2.0,
-            tab_close_size: close_size,
+            tab_close_extent: close_extent,
             tab_close_icon_size: if compact { 8.0 } else { 10.0 },
             tab_horizontal_padding: padding,
-            floating_border_width: ui.visuals().window_stroke.width,
+            floating_border_width: style.visuals.window_stroke.width,
             ..Self::default()
         };
         let minimum: f32 = if compact { 56.0 } else { 64.0 };
-        result.tab_min_width = minimum.max(close_size + padding * 2.0 + font_height);
+        result.tab_min_width = minimum.max(close_extent + padding * 2.0 + font_height);
         result.tab_max_width = result.tab_max_width.max(result.tab_min_width);
         result.floating_resize_extent = result
             .floating_resize_extent
@@ -466,7 +485,7 @@ impl DockStyle {
             .tab_horizontal_padding(f64::from(self.tab_horizontal_padding))
             .tab_min_width(f64::from(self.tab_min_width))
             .tab_max_width(f64::from(self.tab_max_width))
-            .tab_close_extent(f64::from(self.tab_close_size))
+            .tab_close_extent(f64::from(self.tab_close_extent))
             .splitter_thickness(f64::from(self.splitter_thickness))
             .splitter_hit_extent(f64::from(self.splitter_hit_extent))
             .splitter_keyboard_step(f64::from(self.splitter_keyboard_step))
@@ -553,7 +572,7 @@ impl Default for DockStyle {
             tab_horizontal_padding: 8.0,
             tab_min_width: 56.0,
             tab_max_width: geometry.tab_max_width() as f32,
-            tab_close_size: 18.0,
+            tab_close_extent: 18.0,
             tab_close_icon_size: 8.0,
             tab_close_visibility: TabCloseVisibility::default(),
             splitter_thickness: 1.0,
@@ -587,9 +606,8 @@ impl Default for DockStyle {
 pub enum DockStyleError {
     /// Core geometry or interaction timing is invalid.
     ///
-    /// Field names use the renderer-neutral configuration's vocabulary, such as
-    /// `tab_close_extent` for [`DockStyle::tab_close_size`]. The original error
-    /// and rejected value remain available through the error's source chain.
+    /// Field names follow the renderer-neutral configuration. The original
+    /// error and rejected value remain available through the error's source chain.
     #[error("invalid docking geometry: {0}")]
     Presentation(#[from] DockPresentationConfigError),
     /// An adapter-only metric is NaN or infinite.
@@ -702,17 +720,17 @@ mod tests {
                 let (compact, comfortable, row_height) = observed.unwrap();
                 assert!(compact.tab_bar_height < comfortable.tab_bar_height);
                 assert!(compact.tab_min_width <= comfortable.tab_min_width);
-                assert!(compact.tab_close_size < comfortable.tab_close_size);
+                assert!(compact.tab_close_extent < comfortable.tab_close_extent);
                 assert!(comfortable.tab_bar_height >= 40.0);
                 for style in [compact, comfortable] {
                     assert_eq!(style.validate(), Ok(()));
                     assert!(style.tab_bar_height >= row_height + 8.0);
-                    assert!(style.tab_close_size <= style.tab_bar_height - 4.0);
-                    assert!(style.tab_close_icon_size < style.tab_close_size);
+                    assert!(style.tab_close_extent <= style.tab_bar_height - 4.0);
+                    assert!(style.tab_close_icon_size < style.tab_close_extent);
                     assert!(style.tab_group_grip_extent < style.tab_bar_height);
                     assert!(
                         style.tab_min_width
-                            >= style.tab_close_size
+                            >= style.tab_close_extent
                                 + style.tab_horizontal_padding * 2.0
                                 + row_height
                     );
@@ -1211,7 +1229,7 @@ mod tests {
         use std::error::Error;
 
         let style = DockStyle {
-            tab_close_size: 40.0,
+            tab_close_extent: 40.0,
             ..DockStyle::default()
         };
         let error = style.presentation_config().unwrap_err();

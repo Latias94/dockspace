@@ -4,7 +4,7 @@ use dockspace::policy::{CloseCapability, DockPolicy};
 use egui_dockspace::{
     Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
-    winit::{AppResult, NativeApp, NativeOptions, run_native},
+    winit::{AppResult, NativeOptions, WinitApp, run_native},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -41,7 +41,7 @@ struct Editor {
     documents: Documents,
 }
 
-impl NativeApp for Editor {
+impl WinitApp for Editor {
     fn update(
         &mut self,
         context: &egui::Context,

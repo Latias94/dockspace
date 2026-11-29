@@ -314,7 +314,7 @@ fn a_new_pane_focus_request_delivers_the_first_text_after_registration() {
                 pane.target = pane.target.with("first-registration");
             }
             assert_eq!(context.memory(egui::Memory::focused), None);
-            let selected = dockspace.select_item_current(EDITOR).unwrap();
+            let selected = dockspace.select_item(EDITOR).unwrap();
             assert!(matches!(
                 selected.status(),
                 DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {
@@ -356,7 +356,7 @@ fn a_new_pane_focus_request_is_observed_as_gained_focus_by_its_callback() {
     for owned in [true, false] {
         let (context, mut dockspace, mut pane, _) = presented_editor(owned);
         assert_eq!(pane.focus_gains, 0);
-        let selected = dockspace.select_item_current(EDITOR).unwrap();
+        let selected = dockspace.select_item(EDITOR).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));
@@ -379,7 +379,7 @@ fn a_new_pane_focus_request_is_observed_as_gained_focus_by_its_callback() {
 fn pending_pane_focus_keeps_ime_composition_while_receipts_are_held() {
     for owned in [true, false] {
         let (context, mut dockspace, mut pane, _) = presented_editor(owned);
-        let selected = dockspace.select_item_current(EDITOR).unwrap();
+        let selected = dockspace.select_item(EDITOR).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));
@@ -641,7 +641,7 @@ fn an_owned_tab_press_yields_to_a_plugins_later_search_focus_in_a_child_viewport
 fn assert_pending_pane_focus_yields_to_search(owned: bool, hold_receipts: bool) {
     let mut search = SearchField::new();
     let (context, mut dockspace, mut pane, _) = presented_editor_with_ui(owned, |ui| search.ui(ui));
-    let selected = dockspace.select_item_current(EDITOR).unwrap();
+    let selected = dockspace.select_item(EDITOR).unwrap();
     assert!(matches!(
         selected.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));
@@ -788,7 +788,7 @@ fn a_stable_unfocused_request_idles_and_a_new_selection_can_request_focus_again(
         let mut search = SearchField::new();
         let (context, mut dockspace, mut pane, _) =
             presented_editor_with_ui(owned, |ui| search.ui(ui));
-        let selected = dockspace.select_item_current(EDITOR).unwrap();
+        let selected = dockspace.select_item(EDITOR).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));
@@ -834,7 +834,7 @@ fn a_stable_unfocused_request_idles_and_a_new_selection_can_request_focus_again(
             "an unchanged NotFocused observation must not request another immediate paint, owned={owned}"
         );
 
-        let selected = dockspace.select_item_current(EDITOR).unwrap();
+        let selected = dockspace.select_item(EDITOR).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));

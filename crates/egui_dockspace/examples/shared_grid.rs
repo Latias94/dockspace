@@ -9,9 +9,7 @@ use egui_dockspace::{
     DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceResponse, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, Splitter, SplitterKind,
     SurfaceId, Tab, TabKey, TabVisuals,
-    winit::{
-        AppResult, FrameControl, NativeApp, NativeFrameReport, NativeOptions, backend, run_native,
-    },
+    winit::{AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -92,7 +90,7 @@ impl Example {
     }
 }
 
-impl NativeApp for Example {
+impl WinitApp for Example {
     fn update(
         &mut self,
         context: &egui::Context,
@@ -116,7 +114,7 @@ impl NativeApp for Example {
         Ok(output)
     }
 
-    fn frame_finished(&mut self, _: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, _: FrameReport<'_>) -> AppResult<FrameControl> {
         if self.reset {
             self.dockspace.reset_layout(layout())?;
             return Ok(FrameControl::Repaint);

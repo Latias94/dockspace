@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use eframe::egui;
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, Dockspace, DockspaceActionStatus, DockspaceAxis,
-    DockspaceCloseOutcome, DockspaceCloseResolution, DockspaceLayout, DockspaceNode,
+    Dockspace, DockspaceActionStatus, DockspaceAxis, DockspaceLayout, DockspaceNode,
     DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
 };
 
@@ -80,7 +79,7 @@ impl eframe::App for Example {
                     {
                         let activated = self
                             .dockspace
-                            .select_item_current(item)
+                            .select_item(item)
                             .expect("the example content remains owned");
                         self.status = match activated.status() {
                             DockspaceActionStatus::Applied(_) => None,
@@ -105,36 +104,17 @@ impl eframe::App for Example {
                 .dockspace
                 .show_single_surface(SURFACE, ui, &mut self.panes)
                 .expect("the example surface is live");
-            for request in response
+            if response
                 .close_request_events()
                 .iter()
-                .filter(|request| !request.reused())
+                .any(|request| !request.reused())
             {
-                let plan = request.plan();
-                for item in plan
-                    .items()
-                    .iter()
-                    .filter(|item| item.state() == CloseItemDecisionState::Pending)
-                {
-                    let resolved = self
-                        .dockspace
-                        .resolve_close(plan.request(), item.token(), CloseDecision::Allow)
-                        .expect("the example content has no pending save");
-                    self.status = match resolved.outcome() {
-                        DockspaceCloseOutcome::Processed {
-                            resolution:
-                                DockspaceCloseResolution::Recorded { .. }
-                                | DockspaceCloseResolution::Approved { .. },
-                            application: None | Some(Ok(_)),
-                            ..
-                        } => None,
-                        outcome => Some(format!(
-                            "Could not close {}: {outcome:?}",
-                            title(item.item())
-                        )),
-                    };
-                    ui.ctx().request_repaint();
-                }
+                self.status = match self.dockspace.allow_pending_closes(&response) {
+                    Ok(mutation) if mutation.workspace_changed() => None,
+                    Ok(_) => Some("The requested content could not be closed.".to_owned()),
+                    Err(error) => Some(error.to_string()),
+                };
+                ui.ctx().request_repaint();
             }
         });
     }

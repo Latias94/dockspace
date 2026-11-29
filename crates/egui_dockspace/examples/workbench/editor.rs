@@ -121,7 +121,7 @@ pub(super) fn run_editor(
     panes: &mut DemoPanes,
     restore_layout: &mut bool,
 ) -> Result<(DockspaceOutput, Option<DockspaceResponse>), DockspaceError> {
-    // Apply geometry between settled runs, never from inside a paint callback.
+    // Apply the tab preset between settled runs.
     if panes.tab_preset != dockspace.style().tab_preset {
         let mut style = dockspace.style().clone();
         style.apply_tab_preset(panes.tab_preset);

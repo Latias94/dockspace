@@ -398,7 +398,7 @@ fn middle_click_on_inactive_tab_requests_close_once_without_selecting_it() {
             CloseDecision::Deferred,
         )
         .unwrap();
-    let DockspaceCloseOutcome::Processed {
+    let DockspaceCloseDecisionOutcome::Processed {
         resolution: DockspaceCloseResolution::Deferred { continuation, .. },
         ..
     } = deferred.outcome()
@@ -413,7 +413,7 @@ fn middle_click_on_inactive_tab_requests_close_once_without_selecting_it() {
         .unwrap();
     assert!(matches!(
         closed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Approved { .. },
             application: Some(Ok(crate::DockspaceAppliedClose::ItemClosed {
                 item: SECOND,

@@ -288,7 +288,7 @@ impl DockspaceCloseRequestResult {
 
 /// Product-level result of one initial or deferred close decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DockspaceCloseOutcome {
+pub enum DockspaceCloseDecisionOutcome {
     /// The exact decision token was consumed by the close workflow.
     Processed {
         /// Token-resolution result, including typed inert outcomes.
@@ -316,7 +316,7 @@ pub enum DockspaceCloseOutcome {
 #[must_use = "inspect outcome() because successful publication does not guarantee content was closed"]
 pub struct DockspaceCloseResult {
     mutation: DockspaceMutation,
-    outcome: DockspaceCloseOutcome,
+    outcome: DockspaceCloseDecisionOutcome,
 }
 
 impl DockspaceCloseResult {
@@ -330,13 +330,13 @@ impl DockspaceCloseResult {
                 plan,
                 application,
                 ..
-            } => DockspaceCloseOutcome::Processed {
+            } => DockspaceCloseDecisionOutcome::Processed {
                 resolution: *resolution,
                 plan: plan.clone(),
                 application: application.clone(),
             },
             HostInputOutcome::StaleRejected { expected, accepted } => {
-                DockspaceCloseOutcome::Stale {
+                DockspaceCloseDecisionOutcome::Stale {
                     expected: *expected,
                     accepted: *accepted,
                 }
@@ -357,7 +357,7 @@ impl DockspaceCloseResult {
 
     /// Returns the exact close-workflow result.
     #[must_use]
-    pub const fn outcome(&self) -> &DockspaceCloseOutcome {
+    pub const fn outcome(&self) -> &DockspaceCloseDecisionOutcome {
         &self.outcome
     }
 }
@@ -391,12 +391,8 @@ pub enum DockspaceCapability {
 pub enum DockspaceSurfaceStatus {
     /// The surface has a complete current plan.
     Ready,
-    /// The surface retains old geometry while current facts are unavailable.
-    Stale,
     /// The surface has no prior ready plan.
     Bootstrap,
-    /// The surface is outside the session roster.
-    Absent,
 }
 
 /// Why one product operation is unavailable.
@@ -410,80 +406,19 @@ pub enum DockspaceUnavailableReason {
     PresentationSettlementAbandoned,
     /// No ready scene can authorize placement.
     SurfaceBoundsUnavailable,
-    /// The surface is absent.
-    SurfaceAbsent,
     /// No exact native focus binding exists.
     PaneFocusBindingUnavailable,
-    /// The exact native window is not focused.
-    PaneFocusWindowNotFocused,
-    /// The pane did not expose a stable focus target.
-    PaneFocusTargetMissing {
-        /// Pane which did not expose a focus target.
-        item: ItemId,
-    },
     /// The pane focus state is not authoritative.
     PaneFocusStateUnknown {
         /// Pane whose actual focus state could not be observed.
         item: ItemId,
     },
-    /// More than one pane claimed focus.
-    ConflictingPaneFocus,
-    /// The focus observation identity domain was exhausted.
-    PaneFocusObservationGenerationExhausted,
-}
-
-/// Exact interaction lanes available for one product paint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DockspaceInteractionCapabilities {
-    local_actions_current: bool,
-    retained_presentation_current: bool,
-    pointer_receivers_current: bool,
-    scroll_receivers_current: bool,
-}
-
-impl DockspaceInteractionCapabilities {
-    const fn new(local_actions_current: bool) -> Self {
-        Self {
-            local_actions_current,
-            retained_presentation_current: false,
-            pointer_receivers_current: false,
-            scroll_receivers_current: false,
-        }
-    }
-
-    /// Returns whether current-pass egui responses may emit local actions.
-    #[must_use]
-    pub const fn local_actions_current(self) -> bool {
-        self.local_actions_current
-    }
-
-    /// Returns whether this paint matches a retained presented output.
-    #[must_use]
-    pub const fn retained_presentation_current(self) -> bool {
-        self.retained_presentation_current
-    }
-
-    /// Returns whether core-owned pointer receivers are authoritative.
-    #[must_use]
-    pub const fn pointer_receivers_current(self) -> bool {
-        self.pointer_receivers_current
-    }
-
-    /// Returns whether ordered scroll events have an exact delivery receiver.
-    ///
-    /// Official egui exposes only a frame aggregate and final hover
-    /// position, so this remains `false` on the callback-only product path.
-    /// Native hosts may use their separate event journal and receiver reports.
-    #[must_use]
-    pub const fn scroll_receivers_current(self) -> bool {
-        self.scroll_receivers_current
-    }
 }
 
 #[derive(Debug)]
 struct SurfacePaintResponse {
     missing_panes: Vec<ItemId>,
-    interaction_capabilities: DockspaceInteractionCapabilities,
+    local_actions_current: bool,
     surface_status: DockspaceSurfaceStatus,
     presentation_settlement_capability: DockspaceCapability,
     pane_focus_capability: DockspaceCapability,
@@ -555,9 +490,7 @@ impl DockspaceResponse {
             mutation: DockspaceMutation::from_runtime_report(report),
             paint: SurfacePaintResponse {
                 missing_panes,
-                interaction_capabilities: DockspaceInteractionCapabilities::new(
-                    local_actions_current,
-                ),
+                local_actions_current,
                 surface_status,
                 presentation_settlement_capability,
                 pane_focus_capability,
@@ -578,11 +511,6 @@ impl DockspaceResponse {
     #[must_use]
     pub const fn surface_commit_status(&self) -> DockspaceSurfaceCommitStatus {
         self.surface_commit_status
-    }
-
-    /// Iterates close plans requested by local controls in this call.
-    pub fn close_requests(&self) -> impl Iterator<Item = &DockspaceClosePlan> {
-        self.close_requests.iter().map(DockspaceCloseRequest::plan)
     }
 
     /// Returns close requests in causal order.
@@ -612,10 +540,10 @@ impl DockspaceResponse {
         &self.paint.missing_panes
     }
 
-    /// Returns independent interaction capabilities for this paint.
+    /// Returns whether current-pass egui responses may emit local actions.
     #[must_use]
-    pub const fn interaction_capabilities(&self) -> DockspaceInteractionCapabilities {
-        self.paint.interaction_capabilities
+    pub const fn local_actions_current(&self) -> bool {
+        self.paint.local_actions_current
     }
 
     /// Returns the core lifecycle state used for this paint.

@@ -5,7 +5,7 @@ use egui::accesskit::{Node, Role};
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui};
 use egui_dockspace::{
     CloseDecision, DockPlacement, Dockspace, DockspaceActionOutcome, DockspaceActionStatus,
-    DockspaceAppliedClose, DockspaceCloseOutcome, DockspaceCloseRequestStatus,
+    DockspaceAppliedClose, DockspaceCloseDecisionOutcome, DockspaceCloseRequestStatus,
     DockspaceCloseResolution, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
     SurfacePresentationResult,
@@ -74,7 +74,7 @@ impl Harness {
             events,
             ..RawInput::default()
         };
-        let output = if self.owned {
+        let mut output = if self.owned {
             self.dock
                 .run_single_surface(&self.context, input, SURFACE, &mut self.panes)
                 .unwrap()
@@ -86,9 +86,9 @@ impl Harness {
                     .unwrap();
             })
         };
-        let (mut output, receipt) = output.into_parts();
-        output.textures_delta.clear();
+        output.output_mut().textures_delta.clear();
         let nodes = output
+            .output()
             .platform_output
             .accesskit_update
             .as_ref()
@@ -97,6 +97,8 @@ impl Harness {
             .iter()
             .map(|(_, node)| node.clone())
             .collect();
+        let (output, receipt) = output.into_parts();
+        assert!(output.textures_delta.is_empty());
         output.drop_without_applying_deltas();
         receipt.report(SurfacePresentationResult::Presented);
         nodes
@@ -160,7 +162,7 @@ fn a_single_tab_can_be_revealed_and_roster_changes_restore_automatic_visibility(
 
         let opened = harness
             .dock
-            .open_item_current(SECOND, DockPlacement::After(FIRST))
+            .open_item(SECOND, DockPlacement::After(FIRST))
             .unwrap();
         assert!(matches!(
             opened.status(),
@@ -171,7 +173,7 @@ fn a_single_tab_can_be_revealed_and_roster_changes_restore_automatic_visibility(
             nodes.iter().filter(|node| node.role() == Role::Tab).count(),
             2
         );
-        let requested = harness.dock.request_close_item_current(SECOND).unwrap();
+        let requested = harness.dock.request_close_item(SECOND).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = requested.status() else {
             panic!("closing the extra tab opens a real close plan");
         };
@@ -186,7 +188,7 @@ fn a_single_tab_can_be_revealed_and_roster_changes_restore_automatic_visibility(
             .unwrap();
         assert!(matches!(
             closed.outcome(),
-            DockspaceCloseOutcome::Processed {
+            DockspaceCloseDecisionOutcome::Processed {
                 resolution: DockspaceCloseResolution::Approved { .. },
                 application: Some(Ok(DockspaceAppliedClose::ItemClosed { item: SECOND, .. })),
                 ..

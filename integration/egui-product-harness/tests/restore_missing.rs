@@ -3,9 +3,10 @@
 use dockspace::policy::DockPolicy;
 use egui::{Context, FullOutput, Pos2, RawInput, Rect, Ui, vec2};
 use egui_dockspace::{
-    DockStyle, Dockspace, DockspaceCapability, DockspaceDocumentBootstrap, DockspaceDocumentId,
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-    DockspaceUnavailableReason, ItemId, PaneView, RootId, SurfaceId, SurfacePresentationResult,
+    DockStyle, Dockspace, DockspaceActionStatus, DockspaceCapability, DockspaceDocumentBootstrap,
+    DockspaceDocumentId, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceSurfaceLayout, DockspaceUnavailableReason, ItemId, PaneView, RootId, SurfaceId,
+    SurfacePresentationResult,
 };
 
 const DOCUMENT: DockspaceDocumentId = DockspaceDocumentId::from_bytes([0x45; 16]);
@@ -107,7 +108,10 @@ fn recognized_missing_content_restores_as_a_stable_placeholder_then_recovers_in_
     };
     frame(&context, &mut dockspace, &mut registry);
     frame(&context, &mut dockspace, &mut registry);
-    dockspace.select_item_current(item).unwrap();
+    assert!(matches!(
+        dockspace.select_item(item).unwrap().status(),
+        DockspaceActionStatus::Applied(_),
+    ));
     let (output, missing, capability) = frame(&context, &mut dockspace, &mut registry);
     assert_eq!(missing, [item]);
     assert_eq!(registry.callbacks, 0);
@@ -140,7 +144,10 @@ fn recognized_missing_content_restores_as_a_stable_placeholder_then_recovers_in_
         !context.memory(|memory| memory.has_focus(registry.target)),
         "completed unavailable requests must not replay when content reappears"
     );
-    dockspace.select_item_current(item).unwrap();
+    assert!(matches!(
+        dockspace.select_item(item).unwrap().status(),
+        DockspaceActionStatus::Applied(_),
+    ));
     frame(&context, &mut dockspace, &mut registry);
     assert!(context.memory(|memory| memory.has_focus(registry.target)));
     let (_, missing, _) = frame(&context, &mut dockspace, &mut registry);

@@ -31,7 +31,7 @@ fn egui_facade_docks_a_complete_group_with_one_selected_result() {
             .unwrap();
         let result = if current {
             dockspace
-                .dock_tabs_current(group, DockPlacement::After(THIRD))
+                .dock_tabs(group, DockPlacement::After(THIRD))
                 .unwrap()
         } else {
             let action = dockspace.prepare_dock_tabs(group, DockPlacement::After(THIRD));
@@ -70,7 +70,7 @@ fn egui_facade_floats_only_the_captured_group_after_real_surface_measurement() {
             .capture_tabs_group(DockAnchor::Item(FIRST))
             .unwrap();
         let result = if current {
-            dockspace.float_tabs_current(group, SURFACE).unwrap()
+            dockspace.float_tabs(group, SURFACE).unwrap()
         } else {
             let action = dockspace.prepare_float_tabs(group, SURFACE);
             dockspace.submit_prepared_action(action).unwrap()
@@ -122,7 +122,7 @@ fn egui_facade_does_not_refresh_a_stored_group_after_its_anchor_moves() {
             .unwrap();
         let captured = group.expected_version();
         let moved = dockspace
-            .dock_item_current(FIRST, DockPlacement::After(THIRD))
+            .dock_item(FIRST, DockPlacement::After(THIRD))
             .unwrap();
         assert!(matches!(
             moved.status(),
@@ -134,10 +134,10 @@ fn egui_facade_does_not_refresh_a_stored_group_after_its_anchor_moves() {
         ));
         let accepted = dockspace.version();
         let result = if float {
-            dockspace.float_tabs_current(group, SURFACE).unwrap()
+            dockspace.float_tabs(group, SURFACE).unwrap()
         } else {
             dockspace
-                .dock_tabs_current(group, DockPlacement::After(THIRD))
+                .dock_tabs(group, DockPlacement::After(THIRD))
                 .unwrap()
         };
         assert_eq!(

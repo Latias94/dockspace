@@ -114,7 +114,7 @@ fn visibility_harness(
                             {
                                 let result = state
                                     .dockspace
-                                    .set_item_visibility_current(item, desired)
+                                    .set_item_visibility(item, desired)
                                     .expect("the application visibility command commits");
                                 assert!(matches!(
                                     result.status(),

@@ -539,12 +539,14 @@ fn old_tab_close_nodes_cannot_close_a_tab_in_the_replacement_workspace() {
         .0;
         fixture.run(vec![accesskit(original_close, Action::Click)]);
         let (_, response) = fixture.run_with_response(Vec::new());
-        assert!(response.close_requests().next().is_none());
+        assert!(response.close_request_events().is_empty());
         fixture.run(vec![accesskit(fresh_close, Action::Click)]);
         let (_, response) = fixture.run_with_response(Vec::new());
-        let mut close_requests = response.close_requests();
-        assert_eq!(close_requests.next().unwrap().items()[0].item(), SELECTED);
-        assert!(close_requests.next().is_none());
+        let [request] = response.close_request_events() else {
+            panic!("the fresh close node must open one request");
+        };
+        assert!(!request.reused());
+        assert_eq!(request.plan().items()[0].item(), SELECTED);
     }
 }
 
@@ -581,7 +583,7 @@ fn stale_menu_accesskit_rows_cannot_activate_a_replacement_layout() {
             "roster" => {
                 let _ = fixture
                     .dock
-                    .set_item_visibility_current(ItemId::new(2), false)
+                    .set_item_visibility(ItemId::new(2), false)
                     .unwrap();
             }
             "session" => fixture.dock = make_dock(),

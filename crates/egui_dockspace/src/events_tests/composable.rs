@@ -99,7 +99,7 @@ fn layout_tab_close_keeps_all_descendants_until_final_allow_and_any_veto_preserv
                 .unwrap();
             assert!(matches!(
                 recorded.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Recorded { item: recorded, .. },
                     application: None,
                     ..
@@ -127,14 +127,14 @@ fn layout_tab_close_keeps_all_descendants_until_final_allow_and_any_veto_preserv
         assert!(matches!(
             (resolved.outcome(), veto),
             (
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Vetoed { item: BARE, .. },
                     application: None,
                     ..
                 },
                 true
             ) | (
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     application: Some(Ok(_)),
                     ..

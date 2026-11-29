@@ -532,7 +532,7 @@ fn compact_density_keeps_short_tabs_operable_without_shrinking_fonts() {
         assert!(compact.tab_min_width <= comfortable.tab_min_width);
         assert!(compact.tab_horizontal_padding < comfortable.tab_horizontal_padding);
         assert!(compact.tab_group_grip_extent < compact.tab_bar_height);
-        assert!(compact.tab_close_size < comfortable.tab_close_size);
+        assert!(compact.tab_close_extent < comfortable.tab_close_extent);
         assert_eq!(
             compact.touch_resize_hit_extent,
             comfortable.touch_resize_hit_extent
@@ -557,7 +557,7 @@ fn compact_density_keeps_short_tabs_operable_without_shrinking_fonts() {
                 .1
                 .bounds()
                 .unwrap();
-            assert!(tab.x1 - tab.x0 >= f64::from(compact.tab_close_size));
+            assert!(tab.x1 - tab.x0 >= f64::from(compact.tab_close_extent));
             let close_title = format!("Close {title}");
             assert!(
                 nodes(&output)
@@ -1995,7 +1995,7 @@ fn empty_central_ui_renders_placeholder_handles_clicks_clears_docking_and_reappe
     // Closing the only central item leaves the empty central container and brings
     // empty_central_ui back.
     let close = dockspace
-        .request_close_item_current(ItemId::new(1))
+        .request_close_item(ItemId::new(1))
         .expect("close request submits");
     let crate::DockspaceCloseRequestStatus::Requested(request) = close.status() else {
         panic!("expected a pending close plan, got {:?}", close.status());

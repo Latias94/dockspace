@@ -74,7 +74,7 @@ fn an_unapplied_pane_focus_request_yields_to_new_accesskit_focus() {
             receipt.report(SurfacePresentationResult::Presented);
         }
         let splitter = splitter.expect("the presented separator owns its real framework widget");
-        let selected = dockspace.select_item_current(EDITOR).unwrap();
+        let selected = dockspace.select_item(EDITOR).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == EDITOR));
@@ -132,7 +132,7 @@ fn an_unaccepted_accesskit_focus_does_not_cancel_a_new_pane_focus_request() {
             };
             let (context, mut dockspace, mut pane, _) = presented_editor_with_ui(owned, register);
             assert_eq!(context.memory(egui::Memory::focused), None);
-            let selected = dockspace.select_item_current(EDITOR).unwrap();
+            let selected = dockspace.select_item(EDITOR).unwrap();
             assert!(matches!(
                 selected.status(),
                 DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {

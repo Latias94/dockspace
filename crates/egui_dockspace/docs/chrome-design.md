@@ -90,7 +90,7 @@ A race at submission still returns the ordinary stale/rejected status, which
 the adapter must consume.
 
 Group close uses the existing close-plan pipeline through `prepare_close_tabs`
-or `request_close_tabs_current`, with an exact captured-group target. One veto
+or `request_close_tabs`, with an exact captured-group target. One veto
 preserves the whole group; deferred decisions retain the existing tokens.
 Unrelated groups and tab reordering do not invalidate approval, while changes
 to the target membership, owner, close policy or workspace lifetime do.
@@ -116,15 +116,15 @@ feedback through the existing core lifecycle, including when release is missing.
 
 ## Density, geometry and narrow layouts
 
-All measurements are logical egui points. Let `F` be the current Button font's
-row height and `I` egui's interaction height. Derive these metrics when the
-application selects density or changes fonts; do not silently change measured
-chrome during painting. `from_egui_with_density` applies the formulas below.
+All measurements are logical egui points. Let `F` be the resolved tab font's
+row height and `I` egui's interaction height. `from_egui_with_density` measures
+the row height during a UI pass. `from_egui_context` uses the global style's
+configured font size for `F` and can be called during startup.
 
-Compose appearance first, density metrics second, and application overrides last.
-Assigning `tab_preset` retains font-derived metrics, whereas
-`apply_tab_preset` reapplies its fixed recipe. Keep that distinction explicit in
-examples and do not reapply either recipe on every paint pass.
+Derive metrics when the application changes density or fonts, then apply the
+tab preset and any application overrides. `apply_tab_preset` sets the palette,
+background insets, corners and selected outline treatment, preserving the
+derived metrics.
 Publish live geometry changes with `set_style` between settled runs. A native
 host must build its session from the same `DockStyle::presentation_config`;
 changing only painted dimensions would leave native hit geometry stale.

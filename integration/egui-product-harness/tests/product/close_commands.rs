@@ -1,7 +1,7 @@
 use super::*;
 use egui_dockspace::{
-    DeferredCloseDecision, DockspaceAppliedClose, DockspaceCloseInertReason, DockspaceCloseOutcome,
-    DockspaceClosePhase, DockspaceCloseResolution,
+    DeferredCloseDecision, DockspaceAppliedClose, DockspaceCloseDecisionOutcome,
+    DockspaceCloseInertReason, DockspaceClosePhase, DockspaceCloseResolution,
 };
 
 #[test]
@@ -107,7 +107,7 @@ fn reopened_group_close_menu_accepts_only_its_current_rows() {
 
         run_frame(&context, &mut dockspace, &mut panes, key_press(Key::Escape));
         let added = dockspace
-            .open_item_current(
+            .open_item(
                 SIXTH,
                 DockPlacement::Center(egui_dockspace::DockAnchor::Item(FIRST)),
             )
@@ -161,7 +161,7 @@ fn group_close_buttons_expire_when_their_membership_changes() {
         };
         let old = group_close_node(&context, &mut dockspace, &mut panes, None, label);
         let added = dockspace
-            .open_item_current(
+            .open_item(
                 SIXTH,
                 DockPlacement::Center(egui_dockspace::DockAnchor::Item(SECOND)),
             )
@@ -367,7 +367,7 @@ fn contained_group_close_waits_for_application_approval_for_every_activation() {
         assert!(
             matches!(
                 first.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Recorded { item: SECOND, .. },
                     application: None,
                     ..
@@ -388,7 +388,7 @@ fn contained_group_close_waits_for_application_approval_for_every_activation() {
         assert!(
             matches!(
                 last.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     plan: Some(plan),
                     application: Some(Ok(DockspaceAppliedClose::RootClosed { root: FLOATING_ROOT, items })),
@@ -431,7 +431,7 @@ fn a_protected_group_disables_close_but_keeps_dock_back_available() {
     assert!(frame.close_requests.is_empty());
     assert_eq!(dockspace.version(), before);
     assert!(dockspace.view().contained(FLOATING).is_some());
-    let result = dockspace.dock_root_back_current(FLOATING_ROOT).unwrap();
+    let result = dockspace.dock_root_back(FLOATING_ROOT).unwrap();
     assert!(result.mutation().workspace_changed());
     assert!(dockspace.view().contained(FLOATING).is_none());
     assert_eq!(root_tabs(&dockspace), Some(vec![FIRST, SECOND]));
@@ -455,7 +455,7 @@ fn contained_group_close_veto_preserves_every_item_through_the_public_facade() {
     let before_version = dockspace.version();
     let before_rect = contained_rect(&dockspace);
     let requested = dockspace
-        .request_close_root_current(FLOATING_ROOT)
+        .request_close_root(FLOATING_ROOT)
         .expect("the public facade requests the entire group");
     assert!(!requested.mutation().workspace_changed());
     let DockspaceCloseRequestStatus::Requested(request) = requested.status() else {
@@ -485,7 +485,7 @@ fn contained_group_close_veto_preserves_every_item_through_the_public_facade() {
     assert!(!allowed.mutation().workspace_changed());
     assert!(matches!(
         allowed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Recorded { item: SECOND, .. },
             application: None,
             ..
@@ -497,7 +497,7 @@ fn contained_group_close_veto_preserves_every_item_through_the_public_facade() {
     assert!(!vetoed.mutation().workspace_changed());
     assert!(matches!(
         vetoed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Vetoed { item: THIRD, .. },
             plan: Some(current),
             application: None,
@@ -510,7 +510,7 @@ fn contained_group_close_veto_preserves_every_item_through_the_public_facade() {
         assert!(!replay.mutation().workspace_changed());
         assert!(matches!(
             replay.outcome(),
-            DockspaceCloseOutcome::Processed {
+            DockspaceCloseDecisionOutcome::Processed {
                 resolution: DockspaceCloseResolution::Inert(
                     DockspaceCloseInertReason::RetiredRequest
                 ),
@@ -570,7 +570,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
     let before_version = dockspace.version();
     let before_rect = contained_rect(&dockspace);
     let requested = dockspace
-        .request_close_root_current(FLOATING_ROOT)
+        .request_close_root(FLOATING_ROOT)
         .expect("the public facade requests the entire group");
     assert!(!requested.mutation().workspace_changed());
     let DockspaceCloseRequestStatus::Requested(request) = requested.status() else {
@@ -598,7 +598,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
         )
         .expect("the initial vote issues an exact deferred continuation");
     assert!(!deferred.mutation().workspace_changed());
-    let DockspaceCloseOutcome::Processed {
+    let DockspaceCloseDecisionOutcome::Processed {
         resolution:
             DockspaceCloseResolution::Deferred {
                 request,
@@ -624,7 +624,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
     assert!(!allowed.mutation().workspace_changed());
     assert!(matches!(
         allowed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Recorded { item: THIRD, .. },
             application: None,
             ..
@@ -637,7 +637,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
         assert!(!replay.mutation().workspace_changed());
         assert!(matches!(
             replay.outcome(),
-            DockspaceCloseOutcome::Processed {
+            DockspaceCloseDecisionOutcome::Processed {
                 resolution: DockspaceCloseResolution::Inert(
                     DockspaceCloseInertReason::AlreadyResolved
                 ),
@@ -680,7 +680,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
     assert!(closed.mutation().workspace_changed());
     assert!(matches!(
         closed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Approved { .. },
             plan: Some(current),
             application: Some(Ok(DockspaceAppliedClose::RootClosed { root: FLOATING_ROOT, items })),
@@ -699,7 +699,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
         assert!(!replay.mutation().workspace_changed());
         assert!(matches!(
             replay.outcome(),
-            DockspaceCloseOutcome::Processed {
+            DockspaceCloseDecisionOutcome::Processed {
                 resolution: DockspaceCloseResolution::Inert(
                     DockspaceCloseInertReason::RetiredRequest
                 ),
@@ -714,7 +714,7 @@ fn contained_group_close_deferred_allow_commits_once_through_the_public_facade()
     assert!(!replay.mutation().workspace_changed());
     assert!(matches!(
         replay.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Inert(DockspaceCloseInertReason::RetiredRequest),
             application: None,
             ..
@@ -759,9 +759,9 @@ fn closing_the_focused_group_or_last_tab_focuses_the_persistent_workspace() {
         run_focus_frame(&context, &mut dockspace, &mut panes, Vec::new());
         assert!(context.memory(|memory| memory.has_focus(panes.target)));
         let request = if contained {
-            dockspace.request_close_root_current(FLOATING_ROOT)
+            dockspace.request_close_root(FLOATING_ROOT)
         } else {
-            dockspace.request_close_item_current(SECOND)
+            dockspace.request_close_item(SECOND)
         }
         .unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = request.status() else {
@@ -773,7 +773,7 @@ fn closing_the_focused_group_or_last_tab_focuses_the_persistent_workspace() {
                 .unwrap();
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     application: Some(Ok(_)),
                     ..
@@ -953,7 +953,7 @@ fn contained_presentation_menu_close_group_requests_a_root_close_plan() {
         if index + 1 == request.plan().items().len() {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     application: Some(Ok(DockspaceAppliedClose::RootClosed {
                         root: FLOATING_ROOT,
@@ -965,7 +965,7 @@ fn contained_presentation_menu_close_group_requests_a_root_close_plan() {
         } else {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Recorded { item: recorded, .. },
                     application: None,
                     ..

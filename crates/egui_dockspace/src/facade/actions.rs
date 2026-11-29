@@ -3,7 +3,9 @@
 use super::Dockspace;
 use crate::error_detail::DockspaceErrorSource;
 use crate::{
-    DockspaceActionResult, DockspaceCloseRequestResult, DockspaceCloseResult, DockspaceError,
+    DockspaceActionResult, DockspaceCloseItem, DockspaceCloseRequestResult,
+    DockspaceCloseResolution, DockspaceCloseResult, DockspaceError, DockspaceMutation,
+    DockspaceResponse,
 };
 use dockspace::close::{
     CloseDecision, CloseDecisionToken, CloseRequestId, DeferredCloseDecision, DeferredCloseToken,
@@ -12,7 +14,9 @@ use dockspace::model::{
     DockAnchor, DockMoveSource, DockMoveTarget, DockPlacement, DockspaceActionRejection, ItemId,
     PreparedDockAction, PreparedTab, PreparedTabsGroup, RootId, SurfaceId, TabKey,
 };
-use dockspace::runtime::{close::PreparedCloseRequest, paint::SurfaceUnavailableReason};
+use dockspace::runtime::{
+    HostFrameReport, HostInputOutcome, close::PreparedCloseRequest, paint::SurfaceUnavailableReason,
+};
 
 impl Dockspace {
     /// Prepares a revision-bound selection action.
@@ -176,10 +180,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the selection cannot be reduced atomically.
-    pub fn select_item_current(
-        &mut self,
-        item: ItemId,
-    ) -> Result<DockspaceActionResult, DockspaceError> {
+    pub fn select_item(&mut self, item: ItemId) -> Result<DockspaceActionResult, DockspaceError> {
         self.submit_prepared_action(self.prepare_select_item(item))
     }
 
@@ -191,7 +192,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the change cannot be published atomically.
-    pub fn set_item_visibility_current(
+    pub fn set_item_visibility(
         &mut self,
         item: ItemId,
         visible: bool,
@@ -209,7 +210,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the action cannot be published atomically.
-    pub fn open_item_current(
+    pub fn open_item(
         &mut self,
         item: ItemId,
         placement: DockPlacement,
@@ -224,12 +225,29 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the action cannot be published atomically.
-    pub fn dock_item_current(
+    pub fn dock_item(
         &mut self,
         item: ItemId,
         placement: DockPlacement,
     ) -> Result<DockspaceActionResult, DockspaceError> {
         self.submit_prepared_action(self.prepare_dock_item(item, placement))
+    }
+
+    /// Moves a node using the explicit source, target, and insertion policy.
+    ///
+    /// Items and roots use the current revision. Tab and group captures keep
+    /// their original session and revision. Inspect [`DockspaceActionResult::status`]
+    /// for rejection, stale capture, or a move awaiting native presentation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign capture or when the action cannot publish.
+    pub fn move_node(
+        &mut self,
+        source: DockMoveSource,
+        target: DockMoveTarget,
+    ) -> Result<DockspaceActionResult, DockspaceError> {
+        self.submit_prepared_action(self.prepare_move(source, target))
     }
 
     /// Docks a captured complete tabs group without refreshing its source authority.
@@ -239,7 +257,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error for a foreign capture or when the action cannot be published.
-    pub fn dock_tabs_current(
+    pub fn dock_tabs(
         &mut self,
         group: PreparedTabsGroup,
         placement: DockPlacement,
@@ -254,7 +272,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the action cannot be published atomically.
-    pub fn dock_root_current(
+    pub fn dock_root(
         &mut self,
         root: RootId,
         placement: DockPlacement,
@@ -269,7 +287,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the revision-bound action cannot be committed.
-    pub fn dock_root_back_current(
+    pub fn dock_root_back(
         &mut self,
         root: RootId,
     ) -> Result<DockspaceActionResult, DockspaceError> {
@@ -286,7 +304,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the action cannot be published atomically.
-    pub fn float_item_current(
+    pub fn float_item(
         &mut self,
         item: ItemId,
         surface: SurfaceId,
@@ -302,7 +320,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error for a foreign capture or when the action cannot be published.
-    pub fn float_tabs_current(
+    pub fn float_tabs(
         &mut self,
         group: PreparedTabsGroup,
         surface: SurfaceId,
@@ -317,7 +335,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the action cannot be published atomically.
-    pub fn raise_contained_current(
+    pub fn raise_contained(
         &mut self,
         item: ItemId,
     ) -> Result<DockspaceActionResult, DockspaceError> {
@@ -334,7 +352,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the atomic action frame cannot be committed.
-    pub fn bring_contained_into_view_current(
+    pub fn bring_contained_into_view(
         &mut self,
         item: ItemId,
     ) -> Result<DockspaceActionResult, DockspaceError> {
@@ -375,7 +393,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error for a foreign capture or when the request cannot be published.
-    pub fn request_close_tabs_current(
+    pub fn request_close_tabs(
         &mut self,
         group: PreparedTabsGroup,
     ) -> Result<DockspaceCloseRequestResult, DockspaceError> {
@@ -387,7 +405,7 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the atomic request frame cannot be committed.
-    pub fn request_close_item_current(
+    pub fn request_close_item(
         &mut self,
         item: ItemId,
     ) -> Result<DockspaceCloseRequestResult, DockspaceError> {
@@ -399,11 +417,107 @@ impl Dockspace {
     /// # Errors
     ///
     /// Returns an error when the atomic request frame cannot be committed.
-    pub fn request_close_root_current(
+    pub fn request_close_root(
         &mut self,
         root: RootId,
     ) -> Result<DockspaceCloseRequestResult, DockspaceError> {
         self.submit_prepared_close_request(self.prepare_close_root(root))
+    }
+
+    /// Allows all pending initial decisions on newly opened requests in `response`.
+    ///
+    /// Decisions publish together in one host frame. See
+    /// [`Self::decide_pending_closes`] for application-specific decisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decision frame cannot commit.
+    pub fn allow_pending_closes(
+        &mut self,
+        response: &DockspaceResponse,
+    ) -> Result<DockspaceMutation, DockspaceError> {
+        let report = self.submit_pending_close_decisions(response, |_| CloseDecision::Allow)?;
+        Ok(report.as_ref().map_or_else(
+            || DockspaceMutation::unchanged(self.version()),
+            DockspaceMutation::from_runtime_report,
+        ))
+    }
+
+    /// Decides pending initial close tokens from newly opened requests in `response`.
+    ///
+    /// Reused requests and tokens that are no longer pending are skipped. `decide`
+    /// runs in request and item order and stops visiting a plan on the first veto.
+    /// Decisions publish together. Start work that depends on a decision after
+    /// this method returns successfully. Returned resolutions include any
+    /// continuations issued for [`Self::resolve_deferred_close`]. The mutation
+    /// reports the topology changes that actually committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decision frame cannot commit.
+    pub fn decide_pending_closes(
+        &mut self,
+        response: &DockspaceResponse,
+        decide: impl FnMut(DockspaceCloseItem) -> CloseDecision,
+    ) -> Result<(DockspaceMutation, Vec<DockspaceCloseResolution>), DockspaceError> {
+        let Some(report) = self.submit_pending_close_decisions(response, decide)? else {
+            return Ok((DockspaceMutation::unchanged(self.version()), Vec::new()));
+        };
+        let resolutions = report
+            .inputs()
+            .iter()
+            .filter_map(|input| match input {
+                HostInputOutcome::CloseDecisionProcessed { resolution, .. } => Some(*resolution),
+                _ => None,
+            })
+            .collect();
+        Ok((DockspaceMutation::from_runtime_report(&report), resolutions))
+    }
+
+    fn submit_pending_close_decisions(
+        &mut self,
+        response: &DockspaceResponse,
+        mut decide: impl FnMut(DockspaceCloseItem) -> CloseDecision,
+    ) -> Result<Option<HostFrameReport>, DockspaceError> {
+        let mut requests = response
+            .close_request_events()
+            .iter()
+            .filter(|request| !request.reused())
+            .map(|request| request.plan().request())
+            .peekable();
+        if requests.peek().is_none() {
+            return Ok(None);
+        }
+
+        let mut frame = self
+            .session
+            .begin_host_frame()
+            .map_err(DockspaceError::from_detail)?;
+        let mut submitted = false;
+        for request in requests {
+            let pending = frame.pending_close_decisions(request).collect::<Vec<_>>();
+            for item in pending {
+                let decision = decide(item);
+                frame
+                    .resolve_close(request, item.token(), decision)
+                    .map_err(DockspaceError::from_detail)?;
+                submitted = true;
+                if decision == CloseDecision::Veto {
+                    break;
+                }
+            }
+        }
+        if !submitted {
+            return Ok(None);
+        }
+
+        frame
+            .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+            .map_err(DockspaceError::from_detail)?;
+        frame
+            .commit()
+            .map(Some)
+            .map_err(DockspaceError::from_detail)
     }
 
     /// Resolves one initial pane-close decision.

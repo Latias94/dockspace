@@ -12,7 +12,7 @@ use winit::{
 };
 
 use super::{
-    ActionRequested, FrameControl, NativeApp, NativeError, NativeFrameReport, RepaintRequest,
+    ActionRequested, FrameControl, FrameReport, RepaintRequest, WinitApp, WinitError,
     WinitIntegration, renderer::WgpuRenderer,
 };
 
@@ -28,17 +28,17 @@ impl HostWindow {
         &mut self,
         event_loop: &ActiveEventLoop,
         context: &Context,
-        app: &mut (impl NativeApp + ?Sized),
+        app: &mut (impl WinitApp + ?Sized),
         repaint: &mut RepaintScheduler,
-    ) -> Result<FrameControl, NativeError> {
+    ) -> Result<FrameControl, WinitError> {
         repaint.frame_started(Instant::now());
         let mut input = self.integration.take_input(&self.window);
         app.prepare_input(&mut input)
-            .map_err(NativeError::Application)?;
+            .map_err(WinitError::Application)?;
         let started = Instant::now();
         let output = app
             .update(context, input)
-            .map_err(NativeError::Application)?;
+            .map_err(WinitError::Application)?;
         let update_duration = started.elapsed();
         let (output, receipt) = output.into_parts();
         let id = self.window.id();
@@ -68,7 +68,7 @@ impl HostWindow {
             .iter()
             .any(|action| matches!(action, ActionRequested::Screenshot(_)))
         {
-            return Err(NativeError::ScreenshotUnsupported);
+            return Err(WinitError::ScreenshotUnsupported);
         }
         // Every redraw runs UI and attempts painting, satisfying PaintWhileHidden as well.
         let tessellation_started = Instant::now();
@@ -83,7 +83,7 @@ impl HostWindow {
         settle_presentation(&self.renderer, id, receipt, presentation, repaint, now);
         let frame_duration = started.elapsed();
         let control = app
-            .frame_finished(NativeFrameReport {
+            .frame_finished(FrameReport {
                 context,
                 presentation,
                 drop_reason: self
@@ -97,7 +97,7 @@ impl HostWindow {
                 paint_duration,
                 frame_duration,
             })
-            .map_err(NativeError::Application)?;
+            .map_err(WinitError::Application)?;
         if response.close_requested {
             Ok(FrameControl::Exit)
         } else {
@@ -109,7 +109,7 @@ impl HostWindow {
 pub(super) fn stage_output(
     mut output: FullOutput,
     stage: impl FnOnce(egui::TexturesDelta),
-) -> Result<FullOutput, NativeError> {
+) -> Result<FullOutput, WinitError> {
     // Take texture ownership even when rejecting output. Nonempty deltas must not be dropped.
     stage(std::mem::take(&mut output.textures_delta));
     if output
@@ -117,7 +117,7 @@ pub(super) fn stage_output(
         .keys()
         .any(|id| *id != ViewportId::ROOT)
     {
-        return Err(NativeError::AdditionalViewport);
+        return Err(WinitError::AdditionalViewport);
     }
     Ok(output)
 }
@@ -221,7 +221,7 @@ pub(super) fn set_repaint_wait(event_loop: &ActiveEventLoop, deadline: Option<In
 
 #[cfg(test)]
 mod tests {
-    use super::{NativeError, stage_output};
+    use super::{WinitError, stage_output};
 
     #[test]
     fn unsupported_viewport_retains_font_textures_without_panicking() {
@@ -240,7 +240,7 @@ mod tests {
         let result = stage_output(output, |delta| pending.append(delta));
         let retained = !pending.is_empty();
         pending.clear();
-        assert!(matches!(result, Err(NativeError::AdditionalViewport)));
+        assert!(matches!(result, Err(WinitError::AdditionalViewport)));
         assert!(
             retained,
             "shutdown must own and retire the pending textures"

@@ -24,7 +24,7 @@
 - **Composable `Pane` / `Tabs` / `Split` / `Grid` + contained floats** — Nest complete layouts inside a named tab, keep bare panes without forced tab bars, drag tabs with **Shift** to float inside the window, and resize shared `Grid` tracks or splitters atomically with per-pane `PaneSizing` constraints.
 - **Application-owned pane state & deferred close** — The layout stores stable `ItemId` values; your app owns documents, canvases, and widget state via `PaneView`, and can approve, veto, or hold a deferred close token while saving asynchronously.
 - **Customizable chrome, motion & AccessKit** — Compact rounded tabs follow the active `egui` theme out of the box, with `TabStylePreset` presets, `PaneView` chrome callbacks, interruptible `motion` (honoring `prefers-reduced-motion`), keyboard navigation, and optional `accesskit` delivery.
-- **One `NativeApp` for desktop and browser** — Run the same `NativeApp` on native desktop (`wgpu`) and `wasm32-unknown-unknown` (`web`), or plug `Dockspace` into your own renderer or `eframe::App::ui` callback.
+- **One `WinitApp` for desktop and browser** — Run the same `WinitApp` on native desktop (`wgpu`) and `wasm32-unknown-unknown` (`web`), or plug `Dockspace` into your own renderer or `eframe::App::ui` callback.
 
 ---
 
@@ -60,11 +60,10 @@ Complete-output hosts settle hit authority only after the renderer presents that
 
 ## Quickstart (`wgpu` Runner)
 
-Add `dockspace`, `egui_dockspace`, and `egui` to your `Cargo.toml`:
+Add `egui_dockspace` and `egui` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-dockspace = "0.1"
 egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
@@ -72,29 +71,24 @@ egui = "0.37"
 Keep pane data in your own struct, implement `PaneView`, and drive a single window with `winit::run_native`:
 
 ```rust
-use dockspace::policy::{CloseCapability, DockPolicy};
 use egui_dockspace::{
-    Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
-    winit::{AppResult, NativeApp, NativeOptions, run_native},
+    Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, ItemId, PaneResponse, PaneView,
+    policy::{CloseCapability, DockPolicy},
+    winit::{AppResult, NativeOptions, WinitApp, run_native},
 };
-
-const SURFACE: SurfaceId = SurfaceId::new(1);
 
 struct Editor {
     dockspace: Dockspace,
     documents: Documents,
 }
 
-impl NativeApp for Editor {
+impl WinitApp for Editor {
     fn update(
         &mut self,
         context: &egui::Context,
         input: egui::RawInput,
     ) -> AppResult<DockspaceOutput> {
-        let (output, _) =
-            self.dockspace
-                .run_single_surface(context, input, SURFACE, &mut self.documents)?;
+        let (output, _) = self.dockspace.run(context, input, &mut self.documents)?;
         Ok(output)
     }
 }
@@ -141,13 +135,10 @@ fn document_focus(item: ItemId) -> egui::Id {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        SURFACE,
-        DockspaceRootLayout::new(
-            RootId::new(1),
-            DockspaceNode::central_tabs([ItemId::new(1), ItemId::new(2)]),
-        ),
-    )])?;
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
+        ItemId::new(1),
+        ItemId::new(2),
+    ]))?;
     let mut policy = DockPolicy::default();
     policy.set_close_capability(CloseCapability::Disabled);
     let mut editor = Editor {
@@ -162,14 +153,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `NativeApp::frame_finished` for application commands after rendering, or enable the `winit` feature (without `wgpu`) to connect `WinitIntegration` to your own event loop and renderer. For non-`egui` frameworks on `winit`, see [`dockspace_winit`](https://github.com/Latias94/dockspace/tree/main/crates/dockspace_winit).
+Use `WinitApp::frame_finished` for application commands after rendering, or enable the `winit` feature (without `wgpu`) to connect `WinitIntegration` to your own event loop and renderer. For non-`egui` frameworks on `winit`, see [`dockspace_winit`](https://github.com/Latias94/dockspace/tree/main/crates/dockspace_winit).
 
 ---
 
 ## Pane Contract, Sizing & Async I/O
 
 - **Input ownership (`PaneResponse`)** — Return widget responses created inside `PaneView::ui` via `PaneResponse::from`, `with_content`, `with_content_ids`, or `with_scroll_area` (registering inner scrollable controls separately) so ordinary widgets retain pointer ownership during docking.
-- **Focus & missing panes** — Provide a stable `focus_target` (or override `focus_state` for multi-widget panes) so tab activation focuses your editor. Returning `None` from `title` preserves an unavailable pane's layout slot. `Box<dyn PaneView>` is supported.
+- **Focus & missing panes** — Provide a stable `focus_target` (or override `focus_state` for multi-widget panes) so tab activation focuses your editor. Returning `None` from `title` preserves an unavailable pane's layout slot. `Box<T>` and `&mut T` forward pane callbacks when `T` implements `PaneView`, including trait objects.
 - **Per-pane sizing (`PaneSizing`)** — Override `PaneView::sizing(&self, item: ItemId) -> PaneSizing` to declare minimum, preferred, maximum, or fixed dimensions. When the layout cannot fit inside the viewport, configure clipping vs. proportional compression via `DockStyle::pane_overflow_policy`.
 - **Synchronous callbacks & background tasks** — `PaneView::ui` is synchronous and may run across multiple `egui` passes. Perform I/O on application-owned background threads, merge results back on the UI thread, and request a repaint (see [`examples/background_save.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/background_save.rs)).
 
@@ -179,7 +170,7 @@ Use `NativeApp::frame_finished` for application commands after rendering, or ena
 
 ### Styling & input
 
-`DockStyle` derives from the active `egui` theme with compact `Rounded` tabs by default. Use `DockStyle::from_egui(ui)` or `DockStyle::from_egui_with_density(ui, DockDensity::Comfortable)` to scale metrics from your fonts, pick a preset from `TabStylePreset::{Dockspace, Rounded, EguiTiles}`, or tweak fields directly:
+`DockStyle` follows the active `egui` theme with compact `Rounded` tabs by default. Use `DockStyle::from_egui_context(ctx, density)` during startup to derive geometry from the global style's font size and spacing. Use `DockStyle::from_egui_with_density(ui, density)` during a UI pass to measure the font row height. `apply_tab_preset` sets the tab appearance while preserving the derived geometry. You can also edit the geometry directly.
 
 ```rust
 use egui_dockspace::DockStyle;
@@ -242,6 +233,7 @@ For browser deployment, follow [integration/egui-web-demo](https://github.com/La
 
 | Feature | Purpose |
 | --- | --- |
+| `default_fonts` *(default)* | Bundles egui's standard fonts |
 | `motion` *(default)* | Interruptible geometry with per-effect timing, curves, and runtime disable / reduced-motion controls |
 | `serde` | JSON layout document save/restore; pane data and file storage remain application-owned |
 | `winit` | Input and platform-output bridge (`WinitIntegration`) for an existing `winit` event loop and renderer |

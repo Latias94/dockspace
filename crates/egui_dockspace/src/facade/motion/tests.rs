@@ -74,7 +74,7 @@ fn present_frame(context: &egui::Context, dock: &mut Dockspace, time: f64) {
 
 fn reflow(dock: &mut Dockspace) {
     let moved = dock
-        .dock_item_current(ItemId::new(3), DockPlacement::After(ItemId::new(1)))
+        .dock_item(ItemId::new(3), DockPlacement::After(ItemId::new(1)))
         .unwrap();
     assert!(matches!(
         moved.status(),
@@ -148,9 +148,7 @@ fn default_unknown_preference_animates_and_restores_dividers_at_two_hundred_mill
 fn visibility_reflow_can_be_interrupted_by_showing_the_same_pane_again() {
     let (context, mut dock) = fixture();
     let before = sample(&mut dock).0;
-    let hidden = dock
-        .set_item_visibility_current(ItemId::new(3), false)
-        .unwrap();
+    let hidden = dock.set_item_visibility(ItemId::new(3), false).unwrap();
     assert!(matches!(
         hidden.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {
@@ -180,9 +178,7 @@ fn visibility_reflow_can_be_interrupted_by_showing_the_same_pane_again() {
     present_frame(&context, &mut dock, 1.08);
     let during_hide = sample(&mut dock).0;
     assert_ne!(during_hide, before);
-    let shown = dock
-        .set_item_visibility_current(ItemId::new(3), true)
-        .unwrap();
+    let shown = dock.set_item_visibility(ItemId::new(3), true).unwrap();
     assert!(matches!(
         shown.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {

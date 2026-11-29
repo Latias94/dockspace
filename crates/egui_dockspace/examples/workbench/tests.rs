@@ -103,7 +103,7 @@ fn rearranging_the_editor_tabs_does_not_leave_an_unlabelled_empty_pane() {
         (EDITOR, INSPECTOR, DockEdge::Top),
     ] {
         let moved = dock
-            .dock_item_current(
+            .dock_item(
                 item,
                 DockPlacement::InnerEdge {
                     anchor: DockAnchor::Item(anchor),
@@ -161,7 +161,7 @@ fn an_animated_editor_tab_can_start_another_docking_gesture() {
     let initial = workbench_frame(&context, &mut dock, &mut panes, Vec::new());
     let initial_editor = semantic_rect(&initial, Role::Tab, "Editor");
     let moved = dock
-        .dock_item_current(
+        .dock_item(
             PREVIEW,
             DockPlacement::InnerEdge {
                 anchor: DockAnchor::Item(EDITOR),

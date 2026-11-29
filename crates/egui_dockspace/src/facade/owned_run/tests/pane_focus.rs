@@ -131,7 +131,7 @@ fn named_editing_dock(id: &str, tabs: bool) -> Dockspace {
 
 fn select_document(dock: &mut Dockspace, item: ItemId) {
     assert!(matches!(
-        dock.select_item_current(item).unwrap().status(),
+        dock.select_item(item).unwrap().status(),
         DockspaceActionStatus::Applied(_)
     ));
 }
@@ -739,7 +739,7 @@ fn an_old_edit_cannot_reach_a_reopened_item_with_the_same_id() {
             vec![command(Key::A), Event::Cut, command(Key::S)],
         );
         assert_eq!(docs.text, ["alpha", "bravoX"]);
-        let request = dock.request_close_item_current(SECOND).unwrap();
+        let request = dock.request_close_item(SECOND).unwrap();
         let crate::DockspaceCloseRequestStatus::Requested(request) = request.status() else {
             panic!("the editor should have a close plan");
         };
@@ -753,7 +753,7 @@ fn an_old_edit_cannot_reach_a_reopened_item_with_the_same_id() {
             .unwrap();
         assert!(dock.view().item(SECOND).is_none());
         let opened = dock
-            .open_item_current(
+            .open_item(
                 SECOND,
                 crate::DockPlacement::Center(crate::DockAnchor::Item(FIRST)),
             )
@@ -2536,7 +2536,7 @@ fn each_text_packet_goes_to_the_selected_editor_once() {
                 };
                 paint(&mut dock, &mut editors, vec![]);
                 assert!(matches!(
-                    dock.select_item_current(FIRST).unwrap().status(),
+                    dock.select_item(FIRST).unwrap().status(),
                     DockspaceActionStatus::Applied(_)
                 ));
                 paint(&mut dock, &mut editors, vec![]);
@@ -2545,7 +2545,7 @@ fn each_text_packet_goes_to_the_selected_editor_once() {
                     editors.focus_target(FIRST)
                 );
                 assert!(matches!(
-                    dock.select_item_current(SECOND).unwrap().status(),
+                    dock.select_item(SECOND).unwrap().status(),
                     DockspaceActionStatus::Applied(_)
                 ));
                 paint(&mut dock, &mut editors, vec![Event::Text("!".into())]);
@@ -2642,7 +2642,7 @@ fn activating_a_partially_visible_editor_delivers_the_first_character() {
             receipt.report(SurfacePresentationResult::Presented);
         };
         paint(&mut dock, &mut panes, vec![]);
-        let selected = dock.select_item_current(FIRST).unwrap();
+        let selected = dock.select_item(FIRST).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(_)
@@ -2653,14 +2653,14 @@ fn activating_a_partially_visible_editor_delivers_the_first_character() {
             panes.focus_target(FIRST)
         );
         let activation = if move_document {
-            dock.dock_item_current(SECOND, crate::DockPlacement::After(destination))
+            dock.dock_item(SECOND, crate::DockPlacement::After(destination))
         } else {
             for visible in [false, true] {
-                let change = dock.set_item_visibility_current(SECOND, visible).unwrap();
+                let change = dock.set_item_visibility(SECOND, visible).unwrap();
                 assert!(matches!(change.status(), DockspaceActionStatus::Applied(_)));
                 paint(&mut dock, &mut panes, vec![]);
             }
-            dock.select_item_current(SECOND)
+            dock.select_item(SECOND)
         };
         assert!(matches!(
             activation.unwrap().status(),

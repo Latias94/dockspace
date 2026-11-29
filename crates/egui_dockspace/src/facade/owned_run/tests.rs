@@ -454,7 +454,7 @@ fn discarded_focus_keeps_the_core_request_without_reapplying_framework_focus() {
     let mut panes = EditablePanes(["first content".to_owned(), "second content".to_owned()]);
     let target = panes.focus_target(SECOND).unwrap();
     context.options_mut(|options| options.max_passes = 3.try_into().unwrap());
-    let selected = dockspace.select_item_current(SECOND).unwrap();
+    let selected = dockspace.select_item(SECOND).unwrap();
     assert!(matches!(
         selected.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == SECOND));
@@ -490,7 +490,7 @@ fn discarded_focus_keeps_the_core_request_without_reapplying_framework_focus() {
         receipt.report(SurfacePresentationResult::Presented);
     }
 
-    let selected = dockspace.select_item_current(SECOND).unwrap();
+    let selected = dockspace.select_item(SECOND).unwrap();
     assert!(matches!(
         selected.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == SECOND));
@@ -1195,7 +1195,7 @@ fn a_pending_pane_focus_request_does_not_steal_focus_from_an_application_modal()
     for pass in 0..8 {
         if pass == 4 {
             // Selecting the current item still publishes a real content-focus request.
-            let selected = dockspace.select_item_current(FIRST).unwrap();
+            let selected = dockspace.select_item(FIRST).unwrap();
             assert!(matches!(
                 selected.status(),
                 DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {

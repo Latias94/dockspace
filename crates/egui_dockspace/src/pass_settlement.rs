@@ -38,10 +38,26 @@ impl DockspaceOutput {
     pub(super) fn new(output: FullOutput, receipt: DockspaceOutputReceipt) -> Self {
         Self { output, receipt }
     }
+
+    /// Borrows the complete egui output before transferring it to the renderer.
+    #[must_use]
+    pub const fn output(&self) -> &FullOutput {
+        &self.output
+    }
+
+    /// Mutably borrows the egui output while retaining its settlement receipt.
+    ///
+    /// Use [`Self::into_parts`] to transfer the receipt. Report `Dropped` if
+    /// the output's shapes are filtered, replaced, or reordered.
+    #[must_use]
+    pub fn output_mut(&mut self) -> &mut FullOutput {
+        &mut self.output
+    }
+
     /// Transfers the output and its one-use settlement receipt to the host.
     ///
     /// The host must report `Presented` only after this complete output reaches
-    /// presentation. Filtering or replacing its shapes requires `Dropped`.
+    /// presentation. Filtering, replacing, or reordering its shapes requires `Dropped`.
     pub fn into_parts(self) -> (FullOutput, DockspaceOutputReceipt) {
         (self.output, self.receipt)
     }

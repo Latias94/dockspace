@@ -26,8 +26,9 @@ fn frame(
                 .expect("overlapping independent pointer lanes must commit");
             closed.extend(
                 response
-                    .close_requests()
-                    .flat_map(|plan| plan.items().iter().map(|item| item.item())),
+                    .close_request_events()
+                    .iter()
+                    .flat_map(|request| request.plan().items().iter().map(|item| item.item())),
             );
         },
     )
@@ -87,7 +88,7 @@ fn an_animated_close_over_another_tab_body_does_not_fail_the_pointer_protocol() 
         frame(&context, &mut dockspace, time, Vec::new());
     }
     let moved = dockspace
-        .dock_item_current(
+        .dock_item(
             FIRST,
             crate::DockPlacement::InnerEdge {
                 anchor: crate::DockAnchor::Item(SECOND),

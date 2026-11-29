@@ -52,6 +52,22 @@ impl Dockspace {
         style: DockStyle,
         recognize_external_item: impl Fn(DockspaceDocumentId, &str) -> bool,
     ) -> Result<Self, DockspaceError> {
+        Self::from_document_json_parts(
+            || Id::unique(("egui_dockspace", id_salt)),
+            bytes,
+            policy,
+            style,
+            recognize_external_item,
+        )
+    }
+
+    pub(crate) fn from_document_json_parts(
+        create_id: impl FnOnce() -> Id,
+        bytes: &[u8],
+        policy: DockPolicy,
+        style: DockStyle,
+        recognize_external_item: impl Fn(DockspaceDocumentId, &str) -> bool,
+    ) -> Result<Self, DockspaceError> {
         let presentation = style
             .presentation_config()
             .map_err(DockspaceError::from_detail)?;
@@ -62,11 +78,7 @@ impl Dockspace {
             recognize_external_item,
         )
         .map_err(DockspaceError::from_detail)?;
-        Ok(Self::from_session(
-            Id::unique(("egui_dockspace", id_salt)),
-            session,
-            style,
-        ))
+        Ok(Self::from_session(create_id(), session, style))
     }
 
     /// Returns the current durable document lineage, when configured.

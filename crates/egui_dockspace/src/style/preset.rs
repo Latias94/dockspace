@@ -2,15 +2,13 @@
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
-use super::{DockStyle, TabCloseVisibility, TabGroupGripVisibility};
+use super::DockStyle;
 
-/// Theme-relative tab appearance with compact reference geometry.
+/// Theme-relative tab appearance.
 ///
-/// These recipes keep dockspace's interaction and focus semantics. They do not
-/// replace the egui theme or reproduce another library's complete styling API.
-/// Use [`DockStyle::apply_tab_preset`] to apply the complete recipe, including
-/// rounding and tab height. Assigning [`DockStyle::tab_preset`] changes the
-/// palette while retaining the current geometry.
+/// Use [`DockStyle::apply_tab_preset`] to set the palette, background insets,
+/// corner radii and selected outline treatment. Assign [`DockStyle::tab_preset`]
+/// directly to change the palette alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabStylePreset {
     /// Flat tabs with egui interaction colors and no default outlines.
@@ -23,18 +21,12 @@ pub enum TabStylePreset {
 }
 
 impl DockStyle {
-    /// Applies a tab recipe's appearance and compact reference geometry.
+    /// Applies a tab recipe's palette, background shape and selected outline.
     ///
-    /// Only tab metrics, background insets, corners and close/grip visibility change.
-    /// Explicit [`super::DockVisualOverrides`] and non-tab settings are retained.
-    /// Colors continue to follow the current Ui's theme. Metrics are applied
-    /// once: subsequent field edits are retained until this is called again.
-    /// Use `tab_preset` directly to change only the palette, preserving metrics.
+    /// Docking geometry, close and grip visibility, and explicit visual
+    /// overrides retain their values. The palette follows the current Ui theme.
     pub fn apply_tab_preset(&mut self, preset: TabStylePreset) {
-        let defaults = Self::default();
         self.tab_preset = preset;
-        self.tab_close_visibility = TabCloseVisibility::SelectedOrHovered;
-        self.tab_group_grip_visibility = TabGroupGripVisibility::Always;
         self.tab_connect_to_pane = preset == TabStylePreset::EguiTiles;
         self.tab_corner_radius = if preset == TabStylePreset::Rounded {
             CornerRadius::same(6)
@@ -42,17 +34,10 @@ impl DockStyle {
             CornerRadius::ZERO
         };
         self.tab_background_inset = if preset == TabStylePreset::Rounded {
-            egui::vec2(2.0, 2.0)
+            egui::Vec2::splat(2.0)
         } else {
             egui::Vec2::ZERO
         };
-        self.tab_bar_height = defaults.tab_bar_height;
-        self.tab_group_grip_extent = defaults.tab_group_grip_extent;
-        self.tab_horizontal_padding = defaults.tab_horizontal_padding;
-        self.tab_min_width = defaults.tab_min_width;
-        self.tab_close_size = defaults.tab_close_size;
-        self.tab_close_icon_size = defaults.tab_close_icon_size;
-        self.tab_max_width = self.tab_max_width.max(self.tab_min_width);
     }
 }
 
@@ -106,7 +91,7 @@ impl TabStylePreset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DockFrameVisuals;
+    use crate::{DockDensity, DockFrameVisuals, TabCloseVisibility, TabGroupGripVisibility};
 
     #[test]
     fn switching_tab_recipes_retains_application_overrides_and_non_tab_configuration() {
@@ -150,20 +135,34 @@ mod tests {
     }
 
     #[test]
-    fn palette_only_selection_retains_font_derived_geometry() {
-        let mut style = DockStyle {
-            tab_preset: TabStylePreset::Dockspace,
-            tab_bar_height: 42.0,
-            tab_horizontal_padding: 12.0,
-            ..Default::default()
-        };
-        let geometry = style.presentation_config().unwrap();
-        style.tab_preset = TabStylePreset::Rounded;
-        assert_eq!(style.presentation_config().unwrap(), geometry);
-        let light = style.resolved_visuals(&Visuals::light());
-        let dark = style.resolved_visuals(&Visuals::dark());
-        assert_ne!(light.tab_active_fill, dark.tab_active_fill);
-        assert_eq!(style.tab_bar_height, 42.0);
-        assert_eq!(style.tab_horizontal_padding, 12.0);
+    fn applying_tab_presets_preserves_font_derived_geometry() {
+        let context = egui::Context::default();
+        context.global_style_mut(|style| {
+            style.override_font_id = Some(egui::FontId::proportional(32.0));
+        });
+        context
+            .run_ui(egui::RawInput::default(), |ui| {
+                for density in [DockDensity::Compact, DockDensity::Comfortable] {
+                    let mut style = DockStyle::from_egui_with_density(ui, density);
+                    style.tab_group_grip_visibility = TabGroupGripVisibility::Hidden;
+                    style.tab_close_visibility = TabCloseVisibility::Hovered;
+                    let geometry = style.presentation_config().unwrap();
+                    let grip_extent = style.tab_group_grip_extent;
+                    let icon_size = style.tab_close_icon_size;
+                    for preset in [
+                        TabStylePreset::Dockspace,
+                        TabStylePreset::EguiTiles,
+                        TabStylePreset::Rounded,
+                    ] {
+                        style.apply_tab_preset(preset);
+                        assert_eq!(style.tab_preset, preset);
+                        assert_eq!(style.presentation_config().unwrap(), geometry);
+                        assert_eq!(style.tab_group_grip_extent.to_bits(), grip_extent.to_bits());
+                        assert_eq!(style.tab_close_icon_size.to_bits(), icon_size.to_bits());
+                        assert_eq!(style.tab_close_visibility, TabCloseVisibility::Hovered);
+                    }
+                }
+            })
+            .drop_without_applying_deltas();
     }
 }

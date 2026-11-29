@@ -92,7 +92,7 @@ fn moving(entry: Entry, discarded_passes: usize) -> (Harness, Sample) {
     let before = harness.panes.bounds[&SECOND];
     let moved = harness
         .dockspace
-        .dock_item_current(THIRD, DockPlacement::After(FIRST))
+        .dock_item(THIRD, DockPlacement::After(FIRST))
         .unwrap();
     assert!(matches!(
         moved.status(),

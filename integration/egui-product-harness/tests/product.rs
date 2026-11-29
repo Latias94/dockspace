@@ -61,7 +61,7 @@ use egui::{
 use egui_dockspace::{
     CloseDecision, ClosePlanTarget, DockPlacement, DockStyle, Dockspace, DockspaceActionOutcome,
     DockspaceActionStatus, DockspaceAppliedClose, DockspaceAxis, DockspaceCapability,
-    DockspaceCloseOutcome, DockspaceCloseRequest, DockspaceCloseRequestRejection,
+    DockspaceCloseDecisionOutcome, DockspaceCloseRequest, DockspaceCloseRequestRejection,
     DockspaceCloseRequestStatus, DockspaceCloseResolution, DockspaceContainedLayout,
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
     DockspaceUnavailableReason, FloatingPresentationId, ItemId, LogicalRect, PaneFocusState,
@@ -1253,7 +1253,7 @@ fn default_features_expose_item_centric_contained_actions() {
     let _ = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
 
     let first_float = dockspace
-        .float_item_current(SECOND, SURFACE)
+        .float_item(SECOND, SURFACE)
         .expect("the first item floats through the product facade");
     assert!(
         matches!(
@@ -1271,7 +1271,7 @@ fn default_features_expose_item_centric_contained_actions() {
     let _ = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let _ = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let second_float = dockspace
-        .float_item_current(FIRST, SURFACE)
+        .float_item(FIRST, SURFACE)
         .expect("the singleton main root floats through the product facade");
     assert!(
         matches!(
@@ -1297,7 +1297,7 @@ fn default_features_expose_item_centric_contained_actions() {
     );
 
     let raised = dockspace
-        .raise_contained_current(SECOND)
+        .raise_contained(SECOND)
         .expect("contained raise through the product facade");
     assert!(matches!(
         raised.status(),
@@ -1342,7 +1342,7 @@ fn default_features_bring_contained_content_into_current_ready_bounds() {
     let _ = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let _ = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let result = dockspace
-        .bring_contained_into_view_current(SECOND)
+        .bring_contained_into_view(SECOND)
         .expect("the public product action uses current ready bounds");
     assert!(
         matches!(
@@ -1532,7 +1532,7 @@ fn contained_move_resize_select_focus_and_dock_back_preserve_exact_ownership() {
     // Accept the exact presented focus acknowledgement before changing roots.
     let _ = run_focus_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let recovered = dockspace
-        .dock_root_back_current(FLOATING_ROOT)
+        .dock_root_back(FLOATING_ROOT)
         .expect("the explicit Dock Back command preserves the source content");
     assert!(matches!(
         recovered.status(),
@@ -2009,15 +2009,11 @@ fn official_wheel_does_not_promote_final_hover_to_delivery_authority() {
     ]);
     let before = Cell::new(egui::Vec2::ZERO);
     let after = Cell::new(egui::Vec2::ZERO);
-    let mut scroll_receivers_current = true;
     let mut output = context.run_ui(input, |ui| {
         before.set(ui.input(|input| input.smooth_scroll_delta()));
-        let response = dockspace
-            .show_single_surface(SURFACE, ui, &mut panes)
+        dockspace
+            .show(ui, &mut panes)
             .expect("the product frame advances");
-        scroll_receivers_current = response
-            .interaction_capabilities()
-            .scroll_receivers_current();
         after.set(ui.input(|input| input.smooth_scroll_delta()));
     });
     output.textures_delta.clear();
@@ -2031,10 +2027,6 @@ fn official_wheel_does_not_promote_final_hover_to_delivery_authority() {
         after.get(),
         before.get(),
         "final hover cannot authorize Dockspace to consume an uncorrelated wheel aggregate",
-    );
-    assert!(
-        !scroll_receivers_current,
-        "official egui cannot advertise event-time scroll receiver authority",
     );
     let settled = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let (_, backward) = accesskit_node(&settled.output, Role::Button, "Scroll tabs backward");
@@ -3012,7 +3004,7 @@ fn default_features_close_request_can_be_resolved() {
         .expect("the close decision commits");
     assert!(matches!(
         closed.outcome(),
-        DockspaceCloseOutcome::Processed {
+        DockspaceCloseDecisionOutcome::Processed {
             resolution: DockspaceCloseResolution::Approved { .. },
             application: Some(Ok(DockspaceAppliedClose::ItemClosed { item: SECOND, .. })),
             ..
@@ -3027,7 +3019,7 @@ fn default_features_programmatic_root_close_uses_the_product_facade() {
         .build()
         .expect("the root-close product facade initializes");
     let root_request = root_dockspace
-        .request_close_root_current(ROOT)
+        .request_close_root(ROOT)
         .expect("the root close request is reduced");
     let DockspaceCloseRequestStatus::Requested(request) = root_request.status() else {
         panic!("the root close request must open a plan")
@@ -3043,7 +3035,7 @@ fn default_features_programmatic_root_close_uses_the_product_facade() {
         if index + 1 == request.plan().items().len() {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     application: Some(Ok(DockspaceAppliedClose::RootClosed { root: ROOT, .. })),
                     ..
@@ -3052,7 +3044,7 @@ fn default_features_programmatic_root_close_uses_the_product_facade() {
         } else {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Recorded { item: recorded, .. },
                     application: None,
                     ..
@@ -3071,7 +3063,7 @@ fn default_features_programmatic_close_reports_stale_and_root_rejection() {
     let prepared = stale_dockspace.prepare_close_item(FIRST);
     let expected = prepared.expected_version();
     let selection = stale_dockspace
-        .select_item_current(SECOND)
+        .select_item(SECOND)
         .expect("selection advances the product revision");
     assert!(matches!(
         selection.status(),
@@ -3098,7 +3090,7 @@ fn default_features_programmatic_close_reports_stale_and_root_rejection() {
             .build()
             .expect("the disabled-close product facade initializes");
     let rejected = disabled_dockspace
-        .request_close_root_current(ROOT)
+        .request_close_root(ROOT)
         .expect("the disabled root close request is reduced");
     assert_eq!(
         rejected.status(),
@@ -3117,7 +3109,7 @@ fn stale_prepared_dock_action_is_inert_in_the_product_executor() {
     let prepared = dockspace.prepare_dock_item(SECOND, DockPlacement::Before(FIRST));
     let expected = prepared.expected_version();
     let selection = dockspace
-        .select_item_current(SECOND)
+        .select_item(SECOND)
         .expect("selection advances the product revision");
     assert!(matches!(
         selection.status(),
@@ -3995,7 +3987,7 @@ fn unavailable_pane_focus_binding_terminates_without_guessing_a_target() {
         "an acknowledged unavailable request cannot replay when its binding appears",
     );
     let selected = dockspace
-        .select_item_current(SECOND)
+        .select_item(SECOND)
         .expect("a fresh explicit selection publishes a new focus request");
     assert!(matches!(
         selected.status(),
@@ -4027,7 +4019,7 @@ fn discarded_pane_focus_does_not_replay_over_later_application_focus() {
     let _ = run_focus_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let _ = run_focus_frame(&context, &mut dockspace, &mut panes, Vec::new());
     let selected = dockspace
-        .select_item_current(SECOND)
+        .select_item(SECOND)
         .expect("the exact pane-focus request precedes the discarded UI passes");
     assert!(matches!(
         selected.status(),
@@ -4054,7 +4046,7 @@ fn discarded_pane_focus_does_not_replay_over_later_application_focus() {
     assert!(!context.memory(|memory| memory.has_focus(panes.target)));
 
     let selected = dockspace
-        .select_item_current(SECOND)
+        .select_item(SECOND)
         .expect("a new explicit selection requests focus again");
     assert!(matches!(
         selected.status(),
@@ -4089,7 +4081,7 @@ fn default_features_unowned_run_ui_is_capability_negative() {
                 .expect("the paint-only product frame advances");
             presentation_capability = Some(response.presentation_settlement_capability());
             pane_focus_capability = Some(response.pane_focus_capability());
-            local_actions_current |= response.interaction_capabilities().local_actions_current();
+            local_actions_current |= response.local_actions_current();
         });
         output.textures_delta.clear();
     }

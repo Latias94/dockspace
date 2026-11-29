@@ -129,7 +129,7 @@ fn sample_resize(entry: Entry, axis: DockspaceAxis, sequence: Sequence) {
     {
         let moved = harness
             .dockspace
-            .dock_item_current(THIRD, crate::DockPlacement::After(FIRST))
+            .dock_item(THIRD, crate::DockPlacement::After(FIRST))
             .unwrap();
         assert!(matches!(
             moved.status(),

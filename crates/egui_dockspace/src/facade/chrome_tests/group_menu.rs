@@ -548,10 +548,7 @@ fn a_group_destination_page_expires_with_its_workspace_and_reopens_at_the_overvi
     );
     let output = settle(&mut harness);
     let stale_destination = entry(&output, TOOLS_DESTINATION);
-    let activated = harness
-        .dockspace
-        .select_item_current(ItemId::new(2))
-        .unwrap();
+    let activated = harness.dockspace.select_item(ItemId::new(2)).unwrap();
     assert!(matches!(
         activated.status(),
         crate::DockspaceActionStatus::Applied(crate::DockspaceActionOutcome::ItemActivated {
@@ -605,7 +602,7 @@ fn layout_change_dismisses_group_menu_and_rejects_its_old_widget_action() {
     assert!(matches!(
         harness
             .dockspace
-            .select_item_current(ItemId::new(2))
+            .select_item(ItemId::new(2))
             .unwrap()
             .status(),
         crate::DockspaceActionStatus::Applied(_)

@@ -1,8 +1,8 @@
 //! Practical IDE workflows on the complete-output `wgpu` runner.
 //!
 //! Covers high-frequency editor requirements in one runnable workspace:
-//! - Dynamic `+` tab creation in `TabBarSlot::AfterTabs` (`open_item_current`).
-//! - View menu visibility toggling (`set_item_visibility_current`) without closing slots.
+//! - Dynamic `+` tab creation in `TabBarSlot::AfterTabs` (`open_item`).
+//! - View menu visibility toggling (`set_item_visibility`) without closing slots.
 //! - Fine-grained `DockPolicy`: `TabBarVisibility::AutoHideSingle`, protected
 //!   non-closeable/non-undockable panes (`DockItemRule`), root resize axis lock
 //!   (`set_allow_root_resize_axis`), `RootAllocation::PreferCentral`, and
@@ -25,15 +25,13 @@ use dockspace::policy::{
 };
 use egui::{Context, Key, KeyboardShortcut, Modifiers, RawInput, Ui};
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, DockAnchor, DockInputConfig, DockPlacement,
-    DockingActivation, Dockspace, DockspaceActionStatus, DockspaceAxis, DockspaceEventKind,
+    DockAnchor, DockInputConfig, DockPlacement, DockingActivation, Dockspace,
+    DockspaceActionStatus, DockspaceAppliedClose, DockspaceAxis, DockspaceEventKind,
     DockspaceLayout, DockspaceMutation, DockspaceNode, DockspaceOutput, DockspaceResponse,
     DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneOverflowPolicy, PaneResponse,
     PaneSizing, PaneView, RootAllocation, RootId, SplitterDoubleClick, SurfaceId, TabBar, TabBarId,
     TabBarLayout, TabBarSlot,
-    winit::{
-        AppResult, FrameControl, NativeApp, NativeFrameReport, NativeOptions, backend, run_native,
-    },
+    winit::{AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -238,7 +236,7 @@ impl IdeApp {
                     } else {
                         DockPlacement::Center(DockAnchor::Central(MAIN_ROOT))
                     };
-                    let result = self.dockspace.open_item_current(item, placement)?;
+                    let result = self.dockspace.open_item(item, placement)?;
                     self.record_mutation(result.mutation());
                     match result.status() {
                         DockspaceActionStatus::Applied(_) => {
@@ -252,7 +250,7 @@ impl IdeApp {
                     }
                 }
                 PendingAction::ToggleVisibility(item, visible) => {
-                    let result = self.dockspace.set_item_visibility_current(item, visible)?;
+                    let result = self.dockspace.set_item_visibility(item, visible)?;
                     self.record_mutation(result.mutation());
                     self.controls.status = format!(
                         "{} {}",
@@ -310,32 +308,25 @@ impl IdeApp {
 
         if let Some(response) = self.last_response.take() {
             self.record_mutation(response.mutation());
-            for request in response
-                .close_request_events()
-                .iter()
-                .filter(|request| !request.reused())
-            {
-                let plan = request.plan();
-                for item in plan
-                    .items()
-                    .iter()
-                    .filter(|item| item.state() == CloseItemDecisionState::Pending)
-                {
-                    let resolved = self.dockspace.resolve_close(
-                        plan.request(),
-                        item.token(),
-                        CloseDecision::Allow,
-                    )?;
-                    self.record_mutation(resolved.mutation());
-                    if resolved.mutation().workspace_changed() {
-                        // Drop dynamic untitled buffers once closed; built-in panes stay reusable.
-                        if item.item().get() >= FIRST_DYNAMIC_ID {
-                            self.panes.documents.remove(&item.item());
+            let mutation = self.dockspace.allow_pending_closes(&response)?;
+            self.record_mutation(&mutation);
+            for event in mutation.events() {
+                if let DockspaceEventKind::Closed(outcome) = event.kind() {
+                    let items = match outcome {
+                        DockspaceAppliedClose::ItemClosed { item, .. } => {
+                            std::slice::from_ref(item)
                         }
-                        changed = true;
+                        DockspaceAppliedClose::RootClosed { items, .. }
+                        | DockspaceAppliedClose::TabsClosed { items, .. }
+                        | DockspaceAppliedClose::TabClosed { items, .. }
+                        | DockspaceAppliedClose::SurfaceClosed { items, .. } => items.as_slice(),
+                    };
+                    for item in items.iter().filter(|item| item.get() >= FIRST_DYNAMIC_ID) {
+                        self.panes.documents.remove(item);
                     }
                 }
             }
+            changed |= mutation.workspace_changed();
         }
         Ok(changed)
     }
@@ -461,7 +452,7 @@ fn draw_toolbar(
     });
 }
 
-impl NativeApp for IdeApp {
+impl WinitApp for IdeApp {
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {
         self.handle_dropped_files(&input);
         let view = self.dockspace.view();
@@ -499,7 +490,7 @@ impl NativeApp for IdeApp {
         Ok(output)
     }
 
-    fn frame_finished(&mut self, _: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, _: FrameReport<'_>) -> AppResult<FrameControl> {
         let changed = self.apply_pending_actions()?;
         Ok(if changed {
             FrameControl::Repaint
@@ -825,7 +816,7 @@ mod tests {
         let mut app = IdeApp::new();
         let close = app
             .dockspace
-            .request_close_item_current(OVERVIEW)
+            .request_close_item(OVERVIEW)
             .expect("close request evaluates");
         assert!(matches!(
             close.status(),
@@ -847,7 +838,7 @@ mod tests {
     fn ctrl_tab_cycles_tabs_in_focused_document_group() {
         let context = Context::default();
         let mut app = IdeApp::new();
-        let _ = app.dockspace.select_item_current(FIRST_DOC).unwrap();
+        let _ = app.dockspace.select_item(FIRST_DOC).unwrap();
         run_presented_frame(&context, &mut app, Vec::new());
         run_presented_frame(&context, &mut app, Vec::new());
         context.memory_mut(|memory| memory.request_focus(doc_focus_id(FIRST_DOC)));

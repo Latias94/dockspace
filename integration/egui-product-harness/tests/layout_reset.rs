@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use egui::{Context, Pos2, RawInput, Rect, Ui, vec2};
 use egui_dockspace::{
     CloseDecision, Dockspace, DockspaceActionOutcome, DockspaceActionStatus, DockspaceAppliedClose,
-    DockspaceCloseOutcome, DockspaceCloseRequestStatus, DockspaceCloseResolution, DockspaceLayout,
-    DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneView, RootId,
-    SurfaceId, SurfacePresentationResult,
+    DockspaceCloseDecisionOutcome, DockspaceCloseRequestStatus, DockspaceCloseResolution,
+    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneView,
+    RootId, SurfaceId, SurfacePresentationResult,
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -87,13 +87,13 @@ fn application_default_reset_preserves_semantic_identities_pane_data_and_rules()
     };
     frame(&context, &mut dockspace, &mut panes);
     frame(&context, &mut dockspace, &mut panes);
-    let selected = dockspace.select_item_current(SECOND).unwrap();
+    let selected = dockspace.select_item(SECOND).unwrap();
     assert!(matches!(
         selected.status(),
         DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated { item: selected_tab, .. }) if *selected_tab == SECOND));
     frame(&context, &mut dockspace, &mut panes);
     assert!(context.memory(|memory| memory.has_focus(panes.focus_target(SECOND).unwrap())));
-    let close = dockspace.request_close_root_current(ROOT).unwrap();
+    let close = dockspace.request_close_root(ROOT).unwrap();
     let DockspaceCloseRequestStatus::Requested(request) = close.status() else {
         panic!("the application approves closure through the ordinary public workflow");
     };
@@ -104,7 +104,7 @@ fn application_default_reset_preserves_semantic_identities_pane_data_and_rules()
         if index + 1 == request.plan().items().len() {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Approved { .. },
                     application: Some(Ok(DockspaceAppliedClose::RootClosed { root: ROOT, .. })),
                     ..
@@ -113,7 +113,7 @@ fn application_default_reset_preserves_semantic_identities_pane_data_and_rules()
         } else {
             assert!(matches!(
                 closed.outcome(),
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Recorded { item: recorded, .. },
                     application: None,
                     ..

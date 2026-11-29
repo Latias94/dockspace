@@ -69,7 +69,7 @@ fn cancel_across_output_results(
     {
         let moved = harness
             .dockspace
-            .dock_item_current(FOURTH, crate::DockPlacement::After(FIRST))
+            .dock_item(FOURTH, crate::DockPlacement::After(FIRST))
             .unwrap();
         assert!(matches!(
             moved.status(),

@@ -21,7 +21,7 @@ fn tab_cycling_and_accessibility_skip_hidden_tabs_until_restored() {
     for item in [2, 4, 5, 6] {
         let hidden = harness
             .dockspace
-            .set_item_visibility_current(ItemId::new(item), false)
+            .set_item_visibility(ItemId::new(item), false)
             .unwrap();
         assert!(matches!(
             hidden.status(),
@@ -62,7 +62,7 @@ fn tab_cycling_and_accessibility_skip_hidden_tabs_until_restored() {
     }
     let shown = harness
         .dockspace
-        .set_item_visibility_current(ItemId::new(2), true)
+        .set_item_visibility(ItemId::new(2), true)
         .unwrap();
     assert!(matches!(
         shown.status(),
@@ -125,7 +125,7 @@ fn keyboard_splitter_ranges_and_equalization_preserve_hidden_pane_shares() {
             .unwrap();
         let hidden = harness
             .dockspace
-            .set_item_visibility_current(ItemId::new(2), false)
+            .set_item_visibility(ItemId::new(2), false)
             .unwrap();
         assert!(matches!(
             hidden.status(),
@@ -197,7 +197,7 @@ fn keyboard_splitter_ranges_and_equalization_preserve_hidden_pane_shares() {
         assert!((after[2] - 0.35).abs() < 1e-5);
         let shown = harness
             .dockspace
-            .set_item_visibility_current(ItemId::new(2), true)
+            .set_item_visibility(ItemId::new(2), true)
             .unwrap();
         assert!(matches!(
             shown.status(),

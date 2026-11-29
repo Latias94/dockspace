@@ -23,10 +23,9 @@ use std::{sync::Arc, time::Duration};
 use dockspace_winit::RepaintScheduler;
 use egui::{Context, RawInput, ViewportCommand, ViewportId};
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, Dockspace, DockspaceAxis, DockspaceError,
-    DockspaceErrorKind, DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceOutputReceipt,
-    DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
-    SurfacePresentationResult,
+    Dockspace, DockspaceAxis, DockspaceError, DockspaceErrorKind, DockspaceLayout, DockspaceNode,
+    DockspaceOutput, DockspaceOutputReceipt, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
+    PaneResponse, PaneView, RootId, SurfaceId, SurfacePresentationResult,
     winit::{RepaintRequest, WgpuRenderer, WgpuRendererOptions, WinitIntegration},
 };
 use web_time::Instant;
@@ -190,24 +189,7 @@ impl EditorState {
         }
 
         // Approve tab close requests immediately while keeping document buffers in `self.panes`.
-        for request in response
-            .close_request_events()
-            .iter()
-            .filter(|request| !request.reused())
-        {
-            let plan = request.plan();
-            for item in plan
-                .items()
-                .iter()
-                .filter(|item| item.state() == CloseItemDecisionState::Pending)
-            {
-                let _ = self.dockspace.resolve_close(
-                    plan.request(),
-                    item.token(),
-                    CloseDecision::Allow,
-                )?;
-            }
-        }
+        self.dockspace.allow_pending_closes(&response)?;
         Ok(output)
     }
 }

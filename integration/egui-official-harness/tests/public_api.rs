@@ -59,19 +59,19 @@ fn public_facade_captures_and_moves_a_split_as_one_layout_tab() {
         .unwrap()
         .tabs()[1];
     let capture: PreparedTab = dockspace.capture_tab(key).unwrap();
-    let action = dockspace.prepare_move(
-        DockMoveSource::Tab(capture),
-        DockMoveTarget::Dock {
-            placement: DockPlacement::Center(DockAnchor::Item(target_item)),
-            mode: TabGroupDockMode::PreserveLayout,
-        },
-    );
-    assert!(
-        matches!(dockspace.submit_prepared_action(action).unwrap().status(),
-            DockspaceActionStatus::Applied(DockspaceActionOutcome::TabDocked { tab, items, .. })
-                if *tab == key && items == &[ITEM, SECOND_ITEM]
+    let action = dockspace
+        .move_node(
+            DockMoveSource::Tab(capture),
+            DockMoveTarget::Dock {
+                placement: DockPlacement::Center(DockAnchor::Item(target_item)),
+                mode: TabGroupDockMode::PreserveLayout,
+            },
         )
-    );
+        .unwrap();
+    assert!(matches!(action.status(),
+        DockspaceActionStatus::Applied(DockspaceActionOutcome::TabDocked { tab, items, .. })
+            if *tab == key && items == &[ITEM, SECOND_ITEM]
+    ));
     let view = dockspace.view();
     assert_eq!(view.item(ITEM).unwrap().root(), target_root);
     assert_eq!(view.item(SECOND_ITEM).unwrap().root(), target_root);
@@ -290,7 +290,7 @@ fn official_raw_egui_host_owns_terminal_settlement() {
                 .show_single_surface(SURFACE, ui, &mut panes)
                 .expect("the public facade advances an official-egui frame");
             assert!(response.missing_panes().is_empty());
-            local_actions_current |= response.interaction_capabilities().local_actions_current();
+            local_actions_current |= response.local_actions_current();
             presentation_settlement_capability =
                 Some(response.presentation_settlement_capability());
         });
@@ -469,7 +469,7 @@ fn missing_or_dropped_host_receipts_do_not_reapply_surrendered_focus() {
 
         // Framework focus application and exact presentation acknowledgement
         // have separate lifetimes. A new explicit intent may request focus again.
-        let selected = dockspace.select_item_current(SECOND_ITEM).unwrap();
+        let selected = dockspace.select_item(SECOND_ITEM).unwrap();
         assert!(matches!(
             selected.status(),
             DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemActivated {
@@ -688,8 +688,7 @@ fn official_eframe_app_reports_missing_terminal_settlement() {
                 .dockspace
                 .show_single_surface(SURFACE, ui, &mut self.panes)
                 .expect("the eframe application advances its Dockspace frame");
-            self.local_actions_current |=
-                response.interaction_capabilities().local_actions_current();
+            self.local_actions_current |= response.local_actions_current();
             self.presentation_settlement_capability =
                 Some(response.presentation_settlement_capability());
             self.pane_focus_capability = Some(response.pane_focus_capability());
@@ -832,7 +831,7 @@ fn manual_pass_keeps_local_actions_but_cannot_mint_terminal_evidence() {
         .inner
         .expect("the manual pass keeps current-call local actions")
     });
-    assert!(response.interaction_capabilities().local_actions_current());
+    assert!(response.local_actions_current());
     assert_eq!(
         response.presentation_settlement_capability(),
         DockspaceCapability::Unavailable(

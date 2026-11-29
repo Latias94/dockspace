@@ -11,7 +11,7 @@ pub type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Startup and execution failure of a complete-output winit host.
 #[derive(Debug, thiserror::Error)]
-pub enum NativeError {
+pub enum WinitError {
     /// The event loop could not start or continue.
     #[error("native event loop failed: {0}")]
     EventLoop(#[from] winit::error::EventLoopError),
@@ -74,7 +74,7 @@ pub enum FrameControl {
 ///
 /// Durations measure CPU work through the return from `queue.present`. They do
 /// not measure GPU completion, display scanout, or input delivery.
-pub struct NativeFrameReport<'frame> {
+pub struct FrameReport<'frame> {
     /// Context used by the application run which produced this output.
     pub context: &'frame Context,
     /// Exact renderer disposition already reported to the docking receipt.
@@ -85,7 +85,7 @@ pub struct NativeFrameReport<'frame> {
     pub accesskit_update: Option<&'frame egui::accesskit::TreeUpdate>,
     /// Tessellated paint primitives retained for this renderer attempt.
     pub primitives: &'frame [egui::ClippedPrimitive],
-    /// CPU time spent in [`NativeApp::update`].
+    /// CPU time spent in [`WinitApp::update`].
     pub update_duration: Duration,
     /// CPU time spent tessellating the output's shapes.
     pub tessellation_duration: Duration,
@@ -101,7 +101,7 @@ pub struct NativeFrameReport<'frame> {
 /// output of its owned egui run; the runner does not start a second egui run.
 /// The desktop runner may borrow the application; the browser runner owns it
 /// because browser event dispatch continues after startup returns.
-pub trait NativeApp {
+pub trait WinitApp {
     /// Optionally adjusts input before application timing begins.
     fn prepare_input(&mut self, _input: &mut RawInput) -> AppResult<()> {
         Ok(())
@@ -111,7 +111,7 @@ pub trait NativeApp {
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput>;
 
     /// Applies commands or observes diagnostics after exact renderer settlement.
-    fn frame_finished(&mut self, _frame: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, _frame: FrameReport<'_>) -> AppResult<FrameControl> {
         Ok(FrameControl::Continue)
     }
 }

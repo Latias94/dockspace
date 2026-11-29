@@ -97,20 +97,14 @@ impl Application {
                 },
             )
             .unwrap();
-        for request in response.close_requests() {
-            for item in request.items() {
+        let _ = self
+            .fixture
+            .dock
+            .decide_pending_closes(&response, |item| {
                 self.closed.push(item.item());
-                let _ = self
-                    .fixture
-                    .dock
-                    .resolve_close(
-                        request.request(),
-                        item.token(),
-                        egui_dockspace::CloseDecision::Allow,
-                    )
-                    .unwrap();
-            }
-        }
+                egui_dockspace::CloseDecision::Allow
+            })
+            .unwrap();
         let (mut output, receipt) = output.into_parts();
         receipt.report(SurfacePresentationResult::Presented);
         output.textures_delta.clear();
@@ -647,8 +641,8 @@ fn product_menu_confirmation_keeps_its_target_before_a_later_focus_event() {
             let mut requested = Vec::new();
             for packet in packets.into_iter().chain([Vec::new(), Vec::new()]) {
                 let (_, response) = fixture.run_with_response(packet);
-                for plan in response.close_requests() {
-                    requested.extend(plan.items().iter().map(|item| item.item().get()));
+                for request in response.close_request_events() {
+                    requested.extend(request.plan().items().iter().map(|item| item.item().get()));
                 }
             }
             assert_eq!(
@@ -689,12 +683,12 @@ fn a_stale_product_menu_click_does_not_interrupt_current_keyboard_input() {
         let click = accesskit(stale_close, Action::Click);
         if batched {
             let (_, response) = fixture.run_with_response(vec![click, key(Key::Enter)]);
-            assert_eq!(response.close_requests().count(), 0);
+            assert!(response.close_request_events().is_empty());
         } else {
             let (_, response) = fixture.run_with_response(vec![click]);
-            assert_eq!(response.close_requests().count(), 0);
+            assert!(response.close_request_events().is_empty());
             let (_, response) = fixture.run_with_response(vec![key(Key::Enter)]);
-            assert_eq!(response.close_requests().count(), 0);
+            assert!(response.close_request_events().is_empty());
         }
         let output = fixture.settle();
         assert!(
@@ -1144,10 +1138,7 @@ fn accessible_splitter_follows_the_same_pair_after_an_earlier_pane_closes() {
     render(&mut fixture, Vec::new());
     let original = dividers(&render(&mut fixture, Vec::new()));
     let id = original[1].0;
-    let close = fixture
-        .dock
-        .request_close_item_current(ItemId::new(1))
-        .unwrap();
+    let close = fixture.dock.request_close_item(ItemId::new(1)).unwrap();
     let DockspaceCloseRequestStatus::Requested(close) = close.status() else {
         panic!("first pane did not receive a close request");
     };

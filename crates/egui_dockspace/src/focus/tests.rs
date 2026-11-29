@@ -113,6 +113,7 @@ fn registered_editor_is_sampled_without_declaring_pointer_content() {
     let session = session(EDITOR);
     let mut pane = EditorPane::new();
     focus_editor(&context, &mut pane);
+    assert!(!pane.accepts_deferred_keyboard_input(EDITOR));
 
     run(&context, input(ViewportId::ROOT), |ui| {
         assert!(context.viewport(|viewport| {

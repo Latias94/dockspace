@@ -231,7 +231,7 @@ fn layout_tab_menu_names_and_floats_the_complete_subtree() {
 #[test]
 fn switching_an_ancestor_closes_the_inner_tab_menu_and_rejects_its_old_control() {
     let mut harness = composed();
-    let activated = harness.dockspace.select_item_current(A).unwrap();
+    let activated = harness.dockspace.select_item(A).unwrap();
     assert!(matches!(
         activated.status(),
         crate::DockspaceActionStatus::Applied(crate::DockspaceActionOutcome::ItemActivated {
@@ -241,7 +241,7 @@ fn switching_an_ancestor_closes_the_inner_tab_menu_and_rejects_its_old_control()
     ));
     let (output, _) = open(&mut harness, "Document 1", Open::Accessible);
     let old_float = menu_entry(&output, "Float Tab");
-    let activated = harness.dockspace.select_item_current(C).unwrap();
+    let activated = harness.dockspace.select_item(C).unwrap();
     assert!(matches!(
         activated.status(),
         crate::DockspaceActionStatus::Applied(crate::DockspaceActionOutcome::ItemActivated {

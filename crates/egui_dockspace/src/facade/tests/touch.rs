@@ -139,7 +139,7 @@ fn explicit_touch_close_control_checks_release_slop_and_keeps_ordinary_taps() {
                 let response = dockspace
                     .show_single_surface(SURFACE, ui, &mut panes)
                     .unwrap();
-                closes += response.close_requests().count();
+                closes += response.close_request_events().len();
                 touch.extend_from_slice(response.touch_events());
             });
             let (output, receipt) = output.into_parts();

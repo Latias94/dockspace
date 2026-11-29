@@ -49,16 +49,28 @@ impl Dockspace {
     }
 
     pub(super) fn motion_frame(&self, ui: &egui::Ui) -> MotionFrame {
-        MotionFrame {
-            now: Duration::try_from_secs_f64(ui.input(|input| input.time).max(0.0))
-                .unwrap_or(Duration::MAX),
-            settings: self.motion_settings,
-            preference: if ui.style().animation_time <= 0.0 {
-                MotionPreference::Reduced
-            } else {
-                self.motion_preference
-            },
-        }
+        let now = Duration::try_from_secs_f64(ui.input(|input| input.time).max(0.0))
+            .unwrap_or(Duration::MAX);
+        motion_frame_for_ui(now, ui, self.motion_settings, self.motion_preference)
+    }
+}
+
+/// Samples the shared motion policy using the host clock and active egui style.
+#[must_use]
+pub fn motion_frame_for_ui(
+    now: Duration,
+    ui: &egui::Ui,
+    settings: MotionSettings,
+    preference: MotionPreference,
+) -> MotionFrame {
+    MotionFrame {
+        now,
+        settings,
+        preference: if ui.style().animation_time <= 0.0 {
+            MotionPreference::Reduced
+        } else {
+            preference
+        },
     }
 }
 

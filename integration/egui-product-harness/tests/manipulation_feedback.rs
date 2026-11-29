@@ -311,9 +311,7 @@ fn programmatic_dock_back_and_close_cancel_an_active_transform_in_their_mutation
         );
         assert!(motion.is_empty(), "a held transform has no terminal result");
         let cancelled = if close {
-            let request = dockspace
-                .request_close_root_current(RootId::new(2))
-                .unwrap();
+            let request = dockspace.request_close_root(RootId::new(2)).unwrap();
             let DockspaceCloseRequestStatus::Requested(request) = request.status() else {
                 panic!("application root close must open a plan")
             };
@@ -330,7 +328,7 @@ fn programmatic_dock_back_and_close_cancel_an_active_transform_in_their_mutation
                 .to_vec()
         } else {
             dockspace
-                .dock_root_back_current(RootId::new(2))
+                .dock_root_back(RootId::new(2))
                 .unwrap()
                 .mutation()
                 .manipulation_feedback()

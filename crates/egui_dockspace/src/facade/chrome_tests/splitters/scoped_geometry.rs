@@ -216,7 +216,7 @@ fn nested_splitter_hit_preserves_parent_tab_click_and_drag_ownership() {
         if !drag {
             assert!(harness.dockspace.view().item(C).unwrap().is_active());
         }
-        let _ = harness.dockspace.select_item_current(A).unwrap();
+        let _ = harness.dockspace.select_item(A).unwrap();
         harness.settle();
         assert_eq!(harness.panes.splitters[0].rect, divider.rect);
 

@@ -9,9 +9,9 @@ use egui::{Context, Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Ui, 
 
 use crate::{
     CloseDecision, DeferredCloseDecision, DockStyle, Dockspace, DockspaceAppliedClose,
-    DockspaceCloseOutcome, DockspaceCloseRequestStatus, DockspaceCloseResolution, DockspaceEvent,
-    DockspaceEventKind, DockspaceLayout, DockspaceNode, DockspaceNotification, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
+    DockspaceCloseDecisionOutcome, DockspaceCloseRequestStatus, DockspaceCloseResolution,
+    DockspaceEvent, DockspaceEventKind, DockspaceLayout, DockspaceNode, DockspaceNotification,
+    DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
     SurfacePresentationResult, Tab, TabVisuals,
 };
 
@@ -125,7 +125,11 @@ impl Harness {
                 .unwrap()
         };
         let events = response.mutation().events().to_vec();
-        self.close_requests = response.close_requests().cloned().collect();
+        self.close_requests = response
+            .close_request_events()
+            .iter()
+            .map(|event| event.plan().clone())
+            .collect();
         self.notification = response.mutation().notification().clone();
         assert_eq!(
             self.notification.layout_change().is_some(),
@@ -295,13 +299,13 @@ fn deferred_close_and_programmatic_noops_share_the_mutation_event_api() {
     assert!(
         harness
             .dock
-            .select_item_current(FIRST)
+            .select_item(FIRST)
             .unwrap()
             .mutation()
             .events()
             .is_empty()
     );
-    let request = harness.dock.request_close_item_current(FIRST).unwrap();
+    let request = harness.dock.request_close_item(FIRST).unwrap();
     assert!(request.mutation().events().is_empty());
     let DockspaceCloseRequestStatus::Requested(request) = request.status() else {
         panic!("the application close request must produce its real plan");
@@ -316,7 +320,7 @@ fn deferred_close_and_programmatic_noops_share_the_mutation_event_api() {
         )
         .unwrap();
     assert!(deferred.mutation().events().is_empty());
-    let DockspaceCloseOutcome::Processed {
+    let DockspaceCloseDecisionOutcome::Processed {
         resolution: DockspaceCloseResolution::Deferred { continuation, .. },
         ..
     } = deferred.outcome()

@@ -53,7 +53,6 @@ Browse [docs/EXAMPLES.md](docs/EXAMPLES.md) for all runnable examples (shared gr
 
 ```toml
 [dependencies]
-dockspace = "0.1"
 egui_dockspace = { version = "0.1", features = ["wgpu"] }
 egui = "0.37"
 ```
@@ -80,7 +79,7 @@ impl PaneView for Documents {
 }
 ```
 
-Pass your `Documents` registry to `egui_dockspace::winit::run_native` (for full drag docking) or `Dockspace::show_single_surface` (inside an existing `eframe::App::ui`). See [crates/egui_dockspace/README.md](crates/egui_dockspace/README.md) and [examples/winit.rs](crates/egui_dockspace/examples/winit.rs).
+Use `egui_dockspace::winit::run_native` for full drag docking or `Dockspace::show` inside an existing `eframe::App::ui`. The adapter re-exports core types and modules through `egui_dockspace::dockspace` and exposes policies through `egui_dockspace::policy`. See [crates/egui_dockspace/README.md](crates/egui_dockspace/README.md) and [examples/winit.rs](crates/egui_dockspace/examples/winit.rs).
 
 ### Option B — Integrate Any Rust UI Framework (`dockspace::host`)
 

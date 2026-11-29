@@ -17,13 +17,11 @@ use std::time::Duration;
 
 use egui::{Context, RawInput, ViewportCommand};
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, DockAnchor, DockPlacement, Dockspace,
-    DockspaceActionStatus, DockspaceAxis, DockspaceDocumentBootstrap, DockspaceDocumentId,
-    DockspaceLayout, DockspaceMutation, DockspaceNode, DockspaceOutput, DockspaceResponse,
-    DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
-    winit::{
-        AppResult, FrameControl, NativeApp, NativeFrameReport, NativeOptions, backend, run_native,
-    },
+    DockAnchor, DockPlacement, Dockspace, DockspaceActionStatus, DockspaceAxis, DockspaceBuilder,
+    DockspaceDocumentBootstrap, DockspaceDocumentId, DockspaceLayout, DockspaceMutation,
+    DockspaceNode, DockspaceOutput, DockspaceResponse, DockspaceRootLayout, DockspaceSurfaceLayout,
+    ItemId, PaneResponse, PaneView, RootId, SurfaceId,
+    winit::{AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -168,15 +166,11 @@ impl PersistenceApp {
     }
 
     fn decode(bytes: &[u8]) -> Result<(Dockspace, Vec<ItemId>), Box<dyn std::error::Error>> {
-        let dockspace = Dockspace::from_document_json(
-            "persistence",
-            bytes,
-            Default::default(),
-            Default::default(),
-            |document, key| {
+        let dockspace =
+            DockspaceBuilder::from_document_json("persistence", bytes, |document, key| {
                 document == PERSISTENCE_DOCUMENT_ID && PANES.iter().any(|(known, _)| *known == key)
-            },
-        )?;
+            })
+            .build()?;
         // Reconnect the application registry through stable keys, not saved numeric IDs.
         let items = PANES
             .iter()
@@ -332,7 +326,7 @@ impl PersistenceApp {
                 DockPlacement::Center(DockAnchor::Item(anchor))
             }
         };
-        match self.dockspace.open_item_current(item, placement) {
+        match self.dockspace.open_item(item, placement) {
             Ok(result) => {
                 self.observe_mutation(result.mutation());
                 match result.status() {
@@ -389,30 +383,13 @@ impl PersistenceApp {
 
         if let Some(response) = self.last_response.take() {
             self.observe_mutation(response.mutation());
-            for request in response
-                .close_request_events()
-                .iter()
-                .filter(|request| !request.reused())
-            {
-                let plan = request.plan();
-                for item in plan
-                    .items()
-                    .iter()
-                    .filter(|item| item.state() == CloseItemDecisionState::Pending)
-                {
-                    // Only layout ownership closes. Application content remains in the catalog.
-                    match self.dockspace.resolve_close(
-                        plan.request(),
-                        item.token(),
-                        CloseDecision::Allow,
-                    ) {
-                        Ok(result) => {
-                            self.observe_mutation(result.mutation());
-                            repaint |= result.mutation().workspace_changed();
-                        }
-                        Err(error) => self.controls.status = error.to_string(),
-                    }
+            // Application content remains in the catalog after closing its layout items.
+            match self.dockspace.allow_pending_closes(&response) {
+                Ok(mutation) => {
+                    self.observe_mutation(&mutation);
+                    repaint |= mutation.workspace_changed();
                 }
+                Err(error) => self.controls.status = error.to_string(),
             }
         }
 
@@ -526,7 +503,7 @@ fn draw_controls(
     });
 }
 
-impl NativeApp for PersistenceApp {
+impl WinitApp for PersistenceApp {
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {
         let close_requested = input.viewport().close_requested();
         let locked = self.dockspace.policy().arrangement_locked();
@@ -574,7 +551,7 @@ impl NativeApp for PersistenceApp {
         Ok(output)
     }
 
-    fn frame_finished(&mut self, frame: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, frame: FrameReport<'_>) -> AppResult<FrameControl> {
         Ok(self.process_post_frame(frame.context))
     }
 }
@@ -710,8 +687,8 @@ mod tests {
     use super::*;
     use egui::accesskit::{Action, ActionRequest, Role, TreeId};
     use egui_dockspace::{
-        DockspaceActionOutcome, DockspaceCloseOutcome, DockspaceCloseRequestStatus,
-        DockspaceCloseResolution, SurfacePresentationResult,
+        CloseDecision, DockspaceActionOutcome, DockspaceCloseDecisionOutcome,
+        DockspaceCloseRequestStatus, DockspaceCloseResolution, SurfacePresentationResult,
     };
 
     fn run_frame_raw(
@@ -789,7 +766,7 @@ mod tests {
             .unwrap();
         let moved = app
             .dockspace
-            .dock_item_current(document, DockPlacement::Center(DockAnchor::Item(inspector)))
+            .dock_item(document, DockPlacement::Center(DockAnchor::Item(inspector)))
             .unwrap();
         assert!(matches!(
             moved.status(),
@@ -822,7 +799,7 @@ mod tests {
 
         let moved = app
             .dockspace
-            .dock_item_current(inspector, DockPlacement::Center(DockAnchor::Item(document)))
+            .dock_item(inspector, DockPlacement::Center(DockAnchor::Item(document)))
             .unwrap();
         assert!(matches!(
             moved.status(),
@@ -1127,7 +1104,7 @@ mod tests {
             .dockspace
             .item_id_for_external_key("pane/document")
             .unwrap();
-        let close = app.dockspace.request_close_root_current(ROOT).unwrap();
+        let close = app.dockspace.request_close_root(ROOT).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = close.status() else {
             panic!("the editor root must offer an ordinary application close plan");
         };
@@ -1140,7 +1117,7 @@ mod tests {
             if index + 1 == plan.items().len() {
                 assert!(matches!(
                     closed.outcome(),
-                    DockspaceCloseOutcome::Processed {
+                    DockspaceCloseDecisionOutcome::Processed {
                         resolution: DockspaceCloseResolution::Approved { .. },
                         application: Some(Ok(egui_dockspace::DockspaceAppliedClose::RootClosed {
                             root: ROOT,
@@ -1162,7 +1139,7 @@ mod tests {
         assert_eq!(surface.id(), SURFACE);
         let root = surface.main_root().unwrap().id();
         assert_eq!(root, ROOT);
-        let close = app.dockspace.request_close_item_current(document).unwrap();
+        let close = app.dockspace.request_close_item(document).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = close.status() else {
             panic!("the restored document must remain closeable");
         };
@@ -1177,7 +1154,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             closed.outcome(),
-            DockspaceCloseOutcome::Processed {
+            DockspaceCloseDecisionOutcome::Processed {
                 resolution: DockspaceCloseResolution::Approved { .. },
                 application: Some(Ok(egui_dockspace::DockspaceAppliedClose::ItemClosed {
                     item,

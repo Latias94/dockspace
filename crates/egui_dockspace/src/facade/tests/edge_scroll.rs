@@ -54,7 +54,7 @@ fn run(
         let response = dockspace
             .show_single_surface(SURFACE, ui, &mut OverflowPanes)
             .unwrap();
-        assert!(response.close_requests().next().is_none());
+        assert!(response.close_request_events().is_empty());
         if let Some(point) = blocker {
             let bounds = Rect::from_center_size(point, vec2(25.0, 20.0));
             let blocker = ui.interact(

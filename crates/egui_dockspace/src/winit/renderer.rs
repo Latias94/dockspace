@@ -19,7 +19,7 @@ use self::{
     surface::{AcquiredFrame, SurfaceState},
     textures::Textures,
 };
-use super::NativeError;
+use super::WinitError;
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
 use super::WinitIntegration;
 
@@ -139,7 +139,7 @@ pub(super) enum RendererInitError {
     Wgpu(#[from] egui_wgpu::WgpuError),
 }
 
-impl From<RendererInitError> for NativeError {
+impl From<RendererInitError> for WinitError {
     fn from(error: RendererInitError) -> Self {
         match error {
             RendererInitError::Wgpu(error) => error.into(),
@@ -409,7 +409,7 @@ impl WgpuRenderer {
     pub async fn new(
         window: Arc<Window>,
         options: WgpuRendererOptions,
-    ) -> Result<Self, NativeError> {
+    ) -> Result<Self, WinitError> {
         #[cfg(target_arch = "wasm32")]
         let options = if options
             .backends
@@ -561,7 +561,7 @@ impl WgpuRenderer {
         &mut self,
         window: Arc<Window>,
         clear_color: egui::Color32,
-    ) -> Result<(), NativeError> {
+    ) -> Result<(), WinitError> {
         self.check_device_health()?;
         let id = window.id();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.surfaces.entry(id) {
@@ -648,11 +648,11 @@ impl WgpuRenderer {
     ///
     /// # Errors
     ///
-    /// Returns [`NativeError::DeviceLost`] after an unexpected device loss or
+    /// Returns [`WinitError::DeviceLost`] after an unexpected device loss or
     /// an out-of-memory error. All attached windows share this failure.
-    pub fn check_device_health(&self) -> Result<(), NativeError> {
+    pub fn check_device_health(&self) -> Result<(), WinitError> {
         if let Some(reason) = self.device_lost_reason() {
-            Err(NativeError::DeviceLost {
+            Err(WinitError::DeviceLost {
                 backend: self.backend_name(),
                 reason,
             })

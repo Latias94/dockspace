@@ -9,12 +9,12 @@ use egui::Context;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowAttributes, WindowId},
 };
 
 use super::{
-    FrameControl, NativeApp, NativeError, RepaintRequest, WgpuRenderer, WgpuRendererOptions,
+    FrameControl, RepaintRequest, WgpuRenderer, WgpuRendererOptions, WinitApp, WinitError,
     WinitIntegration,
     frame::{
         HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
@@ -37,7 +37,12 @@ pub struct NativeOptions {
     pub window: WindowAttributes,
     /// Background under the complete egui output.
     pub clear_color: egui::Color32,
+    /// Configures the winit event loop before it is built.
+    pub configure_event_loop: Option<Box<EventLoopBuilderHook>>,
 }
+
+/// Configures the desktop runner's event loop, including winit platform extensions.
+pub type EventLoopBuilderHook = dyn FnOnce(&mut EventLoopBuilder<WinitEvent>);
 
 impl Default for NativeOptions {
     fn default() -> Self {
@@ -46,6 +51,7 @@ impl Default for NativeOptions {
                 .with_title("Dockspace")
                 .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0)),
             clear_color: egui::Color32::from_rgb(24, 26, 30),
+            configure_event_loop: None,
         }
     }
 }
@@ -60,17 +66,18 @@ impl Default for NativeOptions {
 /// Adapter selection respects `WGPU_BACKEND`, `WGPU_ADAPTER_NAME`, and
 /// `WGPU_POWER_PREF`, retries with a software fallback adapter when needed, clamps
 /// oversized surfaces to `max_texture_dimension_2d`, and reports runtime GPU loss
-/// through [`NativeError::DeviceLost`]. Surface recovery is paced, and
+/// through [`WinitError::DeviceLost`]. Surface recovery is paced, and
 /// hidden-window updates run only when requested. Those updates still process
 /// close and visibility commands on platforms which withhold redraw events for
 /// hidden windows.
+/// Use [`NativeOptions::configure_event_loop`] to set winit platform options before startup.
 ///
 /// Applications selected at runtime can be passed as borrowed trait objects:
 ///
 /// ```no_run
-/// use egui_dockspace::winit::{NativeApp, NativeError, NativeOptions, run_native};
+/// use egui_dockspace::winit::{WinitApp, WinitError, NativeOptions, run_native};
 ///
-/// fn launch(app: &mut dyn NativeApp) -> Result<(), NativeError> {
+/// fn launch(app: &mut dyn WinitApp) -> Result<(), WinitError> {
 ///     let context = egui::Context::default();
 ///     run_native(NativeOptions::default(), context, app)
 /// }
@@ -81,11 +88,15 @@ impl Default for NativeOptions {
 /// Returns startup failures, application callback failures, unsupported output,
 /// or an event-loop failure. Call this on the platform's event-loop thread.
 pub fn run_native(
-    options: NativeOptions,
+    mut options: NativeOptions,
     context: Context,
-    app: &mut (impl NativeApp + ?Sized),
-) -> Result<(), NativeError> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    app: &mut (impl WinitApp + ?Sized),
+) -> Result<(), WinitError> {
+    let mut builder = EventLoop::<WinitEvent>::with_user_event();
+    if let Some(configure) = options.configure_event_loop.take() {
+        configure(&mut builder);
+    }
+    let event_loop = builder.build()?;
     let mut runner = Runner {
         proxy: event_loop.create_proxy(),
         context,
@@ -99,6 +110,9 @@ pub fn run_native(
     runner.failure.map_or(Ok(()), Err)
 }
 
+/// Opaque event payload used by the desktop runner's winit event loop.
+pub struct WinitEvent(UserEvent);
+
 enum UserEvent {
     Repaint(RepaintRequest),
     DeviceLost(String),
@@ -107,24 +121,24 @@ enum UserEvent {
 }
 
 #[cfg(feature = "accesskit")]
-impl From<egui_winit::accesskit_winit::Event> for UserEvent {
+impl From<egui_winit::accesskit_winit::Event> for WinitEvent {
     fn from(event: egui_winit::accesskit_winit::Event) -> Self {
-        Self::AccessKit(event)
+        Self(UserEvent::AccessKit(event))
     }
 }
 
 struct Runner<'app, A: ?Sized> {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<WinitEvent>,
     context: Context,
     options: NativeOptions,
     app: &'app mut A,
     window: Option<HostWindow>,
     repaint: RepaintScheduler,
-    failure: Option<NativeError>,
+    failure: Option<WinitError>,
 }
 
-impl<A: NativeApp + ?Sized> Runner<'_, A> {
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), NativeError> {
+impl<A: WinitApp + ?Sized> Runner<'_, A> {
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), WinitError> {
         if self.window.is_some() {
             self.repaint.resume();
             self.repaint.request(Instant::now());
@@ -137,7 +151,7 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
         let mut options = WgpuRendererOptions::new(event_loop.owned_display_handle());
         options.clear_color = self.options.clear_color;
         let options = options.with_device_lost_callback(move |reason| {
-            let _ = lost_proxy.send_event(UserEvent::DeviceLost(reason));
+            let _ = lost_proxy.send_event(WinitEvent(UserEvent::DeviceLost(reason)));
         });
         let renderer = pollster::block_on(WgpuRenderer::new(Arc::clone(&window), options))?;
         let mut integration = WinitIntegration::new(self.context.clone(), &window, event_loop);
@@ -148,7 +162,7 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
         self.context.set_request_repaint_callback(move |request| {
             // Capture the deadline when requested, so queueing cannot restart its delay.
             if let Some(request) = RepaintRequest::new(request, Instant::now()) {
-                let _ = proxy.send_event(UserEvent::Repaint(request));
+                let _ = proxy.send_event(WinitEvent(UserEvent::Repaint(request)));
             }
         });
         window.set_visible(self.options.window.visible);
@@ -164,14 +178,14 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
         Ok(())
     }
 
-    fn render(&mut self, event_loop: &ActiveEventLoop) -> Result<FrameControl, NativeError> {
+    fn render(&mut self, event_loop: &ActiveEventLoop) -> Result<FrameControl, WinitError> {
         let Some(state) = &mut self.window else {
             return Ok(FrameControl::Continue);
         };
         state.render(event_loop, &self.context, self.app, &mut self.repaint)
     }
 
-    fn fail(&mut self, event_loop: &ActiveEventLoop, error: NativeError) {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: WinitError) {
         self.failure = Some(error);
         event_loop.exit();
     }
@@ -193,7 +207,7 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
             && let Some(reason) = state.renderer.device_lost_reason()
         {
             let backend = state.renderer.backend_name();
-            self.fail(event_loop, NativeError::DeviceLost { backend, reason });
+            self.fail(event_loop, WinitError::DeviceLost { backend, reason });
             return;
         }
         if self
@@ -217,7 +231,7 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
     }
 }
 
-impl<A: NativeApp + ?Sized> ApplicationHandler<UserEvent> for Runner<'_, A> {
+impl<A: WinitApp + ?Sized> ApplicationHandler<WinitEvent> for Runner<'_, A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.open(event_loop) {
             self.fail(event_loop, error);
@@ -248,8 +262,8 @@ impl<A: NativeApp + ?Sized> ApplicationHandler<UserEvent> for Runner<'_, A> {
         self.schedule(event_loop);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        match event {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WinitEvent) {
+        match event.0 {
             UserEvent::Repaint(request) => {
                 request_current_root_repaint(request, &self.context, &mut self.repaint);
             }
@@ -258,7 +272,7 @@ impl<A: NativeApp + ?Sized> ApplicationHandler<UserEvent> for Runner<'_, A> {
                     .window
                     .as_ref()
                     .map_or("WGPU", |state| state.renderer.backend_name());
-                self.fail(event_loop, NativeError::DeviceLost { backend, reason });
+                self.fail(event_loop, WinitError::DeviceLost { backend, reason });
                 return;
             }
             #[cfg(feature = "accesskit")]

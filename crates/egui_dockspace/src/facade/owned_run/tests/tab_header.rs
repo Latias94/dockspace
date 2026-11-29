@@ -41,7 +41,7 @@ fn a_neighbors_close_button_does_not_interrupt_custom_header_editing() {
     }
 
     let (context, mut dock, _, _) = presented_tabs("editable-tab-header");
-    let selected = dock.select_item_current(SECOND).unwrap();
+    let selected = dock.select_item(SECOND).unwrap();
     assert!(matches!(
         selected.status(),
         DockspaceActionStatus::Applied(_)

@@ -90,9 +90,7 @@ impl Harness {
                     .show_single_surface(SURFACE, ui, &mut Panes)
                     .unwrap();
                 if self.frame > 3 {
-                    let capabilities = response.interaction_capabilities();
-                    assert!(capabilities.local_actions_current());
-                    assert!(!capabilities.pointer_receivers_current());
+                    assert!(response.local_actions_current());
                 }
             },
         );

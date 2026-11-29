@@ -364,7 +364,7 @@ fn floating_dock_back_keeps_exact_tab_layout_and_bare_pane_scopes_and_expires_ol
         let (stale, command) = node(&output, Role::MenuItem, "Dock Back");
         assert!(!command.is_disabled(), "floating {scope:?} can dock back");
 
-        let activated = harness.dockspace.select_item_current(B).unwrap();
+        let activated = harness.dockspace.select_item(B).unwrap();
         assert!(matches!(
             activated.status(),
             crate::DockspaceActionStatus::Applied(crate::DockspaceActionOutcome::ItemActivated {

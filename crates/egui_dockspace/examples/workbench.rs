@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use egui::{Context, RawInput};
 use egui_dockspace::winit::{
-    AppResult, FrameControl, NativeApp, NativeFrameReport, NativeOptions, backend, run_native,
+    AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native,
 };
 use egui_dockspace::{Dockspace, DockspaceOutput, DockspaceResponse, SurfacePresentationResult};
 
@@ -79,7 +79,7 @@ struct Workbench {
     physical_smoke: Option<physical_smoke::PhysicalSmoke>,
 }
 
-impl NativeApp for Workbench {
+impl WinitApp for Workbench {
     fn prepare_input(&mut self, input: &mut RawInput) -> AppResult<()> {
         if let Some(exercise) = &mut self.exercise {
             exercise.prepare(input, &self.panes)?;
@@ -103,7 +103,7 @@ impl NativeApp for Workbench {
         Ok(output)
     }
 
-    fn frame_finished(&mut self, frame: NativeFrameReport<'_>) -> AppResult<FrameControl> {
+    fn frame_finished(&mut self, frame: FrameReport<'_>) -> AppResult<FrameControl> {
         let changed = apply_editor_commands(
             &mut self.dockspace,
             self.response.as_ref(),

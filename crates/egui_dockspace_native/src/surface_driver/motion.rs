@@ -30,15 +30,7 @@ impl Default for NativeMotionConfiguration {
 
 impl NativeMotionConfiguration {
     pub(crate) fn frame(self, now: Duration, ui: &egui::Ui) -> MotionFrame {
-        MotionFrame {
-            now,
-            settings: self.settings,
-            preference: if ui.style().animation_time <= 0.0 {
-                MotionPreference::Reduced
-            } else {
-                self.preference
-            },
-        }
+        egui_dockspace::native_support::motion_frame_for_ui(now, ui, self.settings, self.preference)
     }
 }
 

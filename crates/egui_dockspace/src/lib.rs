@@ -106,6 +106,7 @@ mod response;
 mod touch_menu;
 
 pub use builder::DockspaceBuilder;
+pub use dockspace;
 pub use dockspace::close::{
     CloseDecision, CloseDecisionToken, CloseItemDecisionState, ClosePlanTarget,
     ClosePlanTargetKind, CloseRequestId, DeferredCloseDecision, DeferredCloseToken,
@@ -118,16 +119,20 @@ pub use dockspace::model::{
     DockAnchor, DockEdge, DockFraction, DockMoveSource, DockMoveTarget, DockPlacement,
     DockspaceActionOutcome, DockspaceActionRejection, DockspaceAxis, DockspaceContainedLayout,
     DockspaceContainedView, DockspaceGridError, DockspaceGridShape, DockspaceGridShares,
-    DockspaceGridView, DockspaceLayout, DockspaceLayoutError, DockspaceNode, DockspaceNodeView,
-    DockspaceRootLayout, DockspaceRootView, DockspaceSplitView, DockspaceSurfaceLayout,
-    DockspaceSurfaceView, DockspaceTabView, DockspaceTabsView, DockspaceView,
-    FloatingPresentationId, InvalidDockFraction, ItemId, NodeKey, PreparedDockAction, PreparedTab,
-    PreparedTabsGroup, RootAllocation, RootId, SurfaceId, TabGroupDockMode, TabKey,
-    WorkspaceVersion,
+    DockspaceGridView, DockspaceItemView, DockspaceLayout, DockspaceLayoutError, DockspaceNode,
+    DockspaceNodeView, DockspaceRootLayout, DockspaceRootView, DockspaceSplitView,
+    DockspaceSurfaceLayout, DockspaceSurfaceView, DockspaceTabView, DockspaceTabsView,
+    DockspaceView, FloatingPresentationId, InvalidDockFraction, InvalidSplitWeights, ItemId,
+    NodeKey, PreparedDockAction, PreparedTab, PreparedTabsGroup, RootAllocation, RootId, SurfaceId,
+    TabGroupDockMode, TabKey, TabLabel, WorkspaceVersion,
 };
 #[cfg(feature = "motion")]
 pub use dockspace::motion;
-pub use dockspace::runtime::paint::{PaneOverflowPolicy, SurfacePresentationResult};
+pub use dockspace::policy;
+pub use dockspace::runtime::paint::{
+    DockPresentationConfig, DockPresentationConfigError, PaneOverflowPolicy,
+    SurfacePresentationResult,
+};
 #[cfg(feature = "serde")]
 pub use dockspace::runtime::persistence::{
     DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceError,
@@ -168,9 +173,9 @@ pub use pane::{PaneFocusState, PaneResponse, PaneView};
 pub use pass_settlement::{DockspaceOutput, DockspaceOutputReceipt, run_ui};
 pub use render::{pane_text_edit, with_pane_keyboard_input, with_pane_keyboard_input_at};
 pub use response::{
-    DockspaceActionResult, DockspaceActionStatus, DockspaceCapability, DockspaceCloseItem,
-    DockspaceCloseOutcome, DockspaceClosePlan, DockspaceCloseRequest, DockspaceCloseRequestResult,
-    DockspaceCloseRequestStatus, DockspaceCloseResult, DockspaceInteractionCapabilities,
+    DockspaceActionResult, DockspaceActionStatus, DockspaceCapability,
+    DockspaceCloseDecisionOutcome, DockspaceCloseItem, DockspaceClosePlan, DockspaceCloseRequest,
+    DockspaceCloseRequestResult, DockspaceCloseRequestStatus, DockspaceCloseResult,
     DockspaceMutation, DockspaceResponse, DockspaceSurfaceCommitStatus, DockspaceSurfaceStatus,
     DockspaceUnavailableReason,
 };

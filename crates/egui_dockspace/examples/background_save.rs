@@ -11,7 +11,7 @@ use dockspace::policy::{CloseCapability, DockPolicy};
 use eframe::egui;
 use egui_dockspace::{
     CloseDecision, CloseItemDecisionState, CloseRequestId, DeferredCloseDecision,
-    DeferredCloseToken, Dockspace, DockspaceCloseOutcome, DockspaceClosePlan,
+    DeferredCloseToken, Dockspace, DockspaceCloseDecisionOutcome, DockspaceClosePlan,
     DockspaceCloseResolution, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
 };
@@ -78,7 +78,7 @@ impl SaveApp {
             .resolve_close(plan.request(), item.token(), CloseDecision::Deferred)
         {
             Ok(result) => match result.outcome() {
-                DockspaceCloseOutcome::Processed {
+                DockspaceCloseDecisionOutcome::Processed {
                     resolution: DockspaceCloseResolution::Deferred { continuation, .. },
                     ..
                 } => Some((plan.request(), *continuation)),
@@ -163,12 +163,12 @@ impl SaveApp {
         {
             Ok(result) => {
                 self.status = match result.outcome() {
-                    DockspaceCloseOutcome::Processed {
+                    DockspaceCloseDecisionOutcome::Processed {
                         resolution: DockspaceCloseResolution::Approved { .. },
                         application: Some(Ok(_)),
                         ..
                     } => format!("{message} Document closed."),
-                    DockspaceCloseOutcome::Processed {
+                    DockspaceCloseDecisionOutcome::Processed {
                         resolution: DockspaceCloseResolution::Vetoed { .. },
                         ..
                     } => message,
@@ -317,7 +317,7 @@ mod tests {
 
     fn pending_save() -> (SaveApp, SyncSender<io::Result<()>>) {
         let mut app = SaveApp::new();
-        let result = app.dockspace.request_close_item_current(DOCUMENT).unwrap();
+        let result = app.dockspace.request_close_item(DOCUMENT).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = result.status() else {
             panic!("the document close request must be admitted");
         };
@@ -338,7 +338,7 @@ mod tests {
     fn worker_writes_the_snapshot_before_the_ui_allows_closure() {
         let mut app = SaveApp::new();
         let snapshot = app.document.text.clone();
-        let result = app.dockspace.request_close_item_current(DOCUMENT).unwrap();
+        let result = app.dockspace.request_close_item(DOCUMENT).unwrap();
         let DockspaceCloseRequestStatus::Requested(request) = result.status() else {
             panic!("the document close request must be admitted");
         };

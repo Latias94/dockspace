@@ -7,7 +7,7 @@ Read `crates/egui_dockspace/README.md` and the relevant sections of
 
 Use the `wgpu` feature and `egui_dockspace::winit::run_native` for the packaged
 single-window runner. Start with `crates/egui_dockspace/examples/winit.rs`:
-implement `NativeApp::update` and return the `DockspaceOutput` unchanged. The
+implement `WinitApp::update` and return the `DockspaceOutput` unchanged. The
 runner renders it and settles its receipt. Use `frame_finished` for collected
 application commands. The workbench is a reference for optional customization.
 The `winit` feature exposes the event/platform-output bridge for an existing
@@ -47,7 +47,7 @@ For application moves, use `Dockspace::capture_tab(TabKey)` and
 session and revision. Obtain the key from the current view and capture it on
 the same facade that will submit the move.
 
-Use `select_item_current(item)` to activate every containing tab choice. Showing
+Use `select_item(item)` to activate every containing tab choice. Showing
 hidden content retains selection until explicit activation. Pane state belongs
 to the application's registry throughout these changes. A surface containing
 bare Pane nodes, Grid or nested layout tabs currently settles its complete layout
@@ -76,9 +76,10 @@ pane frame, while normal layout keeps stored weights. Configure
 or no reset; see the guide's
 [pane sizing section](../../../crates/egui_dockspace/docs/guide.md#pane-rendering).
 
-Derive geometry from the current egui style with `DockStyle::from_egui` or
-`from_egui_with_density(..., DockDensity::Compact)`, then apply overrides. Keep
-geometry, visuals and `DockInputConfig` bindings separate. For custom chrome,
+Use `DockStyle::from_egui_context(ctx, density)` to derive initial geometry from
+the global egui style. Use `from_egui_with_density(ui, density)` during a UI pass
+for measured font height. Apply the tab preset and then application overrides.
+Keep geometry, visuals and `DockInputConfig` bindings separate. For custom chrome,
 start with the workbench's `tabs.rs`: `tab_ui`, `tab_close_ui`, `tab_bar_ui`,
 `drag_preview_ui`, `drop_guide_ui` and `drop_preview_ui` retain core targeting and
 adapter input behavior. Guide callbacks expose a stable ID for color/opacity

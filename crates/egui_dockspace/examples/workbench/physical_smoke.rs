@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput, Rect, accesskit::Orientation, accesskit::Role};
-use egui_dockspace::winit::NativeFrameReport;
+use egui_dockspace::winit::FrameReport;
 use egui_dockspace::{Dockspace, ItemId, RootId, SurfacePresentationResult, WorkspaceVersion};
 
 use super::editor::{CONSOLE, DemoPanes, EDITOR, INSPECTOR, MAIN_ROOT, OUTLINE, PREVIEW, SURFACE};
@@ -133,7 +133,7 @@ impl PhysicalSmoke {
         &mut self,
         panes: &DemoPanes,
         dock: &Dockspace,
-        frame: &NativeFrameReport<'_>,
+        frame: &FrameReport<'_>,
     ) -> Result<bool, String> {
         if self.started.elapsed() > Duration::from_secs(60) {
             let detail = (self.phase, self.primary_down, self.releases, dock.view());

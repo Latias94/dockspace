@@ -184,9 +184,9 @@ pub enum PaneFocusState {
 /// the docking frame. Queue commands from callbacks and apply them after the
 /// docking call succeeds, accounting for repeated invocations.
 ///
-/// Boxed providers, including borrowed and non-`Send` trait objects, delegate
-/// every callback to their inner provider. Native hosts may add their own
-/// threading and lifetime requirements.
+/// `Box<T>` and `&mut T` delegate every callback to the inner provider,
+/// including borrowed and non-`Send` trait objects. Native hosts may add their
+/// own threading and lifetime requirements.
 pub trait PaneView {
     /// Returns the current title for `item`.
     ///
@@ -380,7 +380,7 @@ pub trait PaneView {
     /// Return ordinary content registrations through [`PaneResponse`] so
     /// docking hover and drop guides stay clear over the placeholder while
     /// controls inside it remain interactive. Queue workspace commands such as
-    /// `open_item_current(..., DockPlacement::Center(DockAnchor::Central(root)))`
+    /// `open_item(..., DockPlacement::Center(DockAnchor::Central(root)))`
     /// and apply them after the docking update returns.
     ///
     /// The default renders nothing, leaving the workspace background fill.
@@ -407,7 +407,8 @@ pub trait PaneView {
     /// [`crate::with_pane_keyboard_input_at`]. The adapter delivers to the exact
     /// widget only while it remains focused and attached to this pane. A focus
     /// target of `None` with this opt-in means the target will be registered on
-    /// the first draw. The default leaves keyboard events with egui.
+    /// the first draw. The default leaves keyboard events with egui even when
+    /// the pane declares a focus target.
     fn accepts_deferred_keyboard_input(&self, _item: ItemId) -> bool {
         false
     }
@@ -454,87 +455,94 @@ pub trait PaneView {
     }
 }
 
-impl<T: PaneView + ?Sized> PaneView for Box<T> {
-    fn title(&self, item: ItemId) -> Option<WidgetText> {
-        (**self).title(item)
-    }
+macro_rules! forward_pane_view {
+    ($wrapper:ty) => {
+        impl<T: PaneView + ?Sized> PaneView for $wrapper {
+            fn title(&self, item: ItemId) -> Option<WidgetText> {
+                (**self).title(item)
+            }
 
-    fn ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
-        (**self).ui(item, ui)
-    }
+            fn ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
+                (**self).ui(item, ui)
+            }
 
-    fn empty_central_ui(&mut self, root: RootId, ui: &mut Ui) -> PaneResponse {
-        (**self).empty_central_ui(root, ui)
-    }
+            fn empty_central_ui(&mut self, root: RootId, ui: &mut Ui) -> PaneResponse {
+                (**self).empty_central_ui(root, ui)
+            }
 
-    fn layout_tab_title(&self, key: TabKey, default_title: &str) -> WidgetText {
-        (**self).layout_tab_title(key, default_title)
-    }
+            fn layout_tab_title(&self, key: TabKey, default_title: &str) -> WidgetText {
+                (**self).layout_tab_title(key, default_title)
+            }
 
-    fn tab_content_width(&self, key: TabKey, ui: &Ui, title: &egui::Galley) -> f32 {
-        (**self).tab_content_width(key, ui, title)
-    }
+            fn tab_content_width(&self, key: TabKey, ui: &Ui, title: &egui::Galley) -> f32 {
+                (**self).tab_content_width(key, ui, title)
+            }
 
-    fn tab_ui(&mut self, ui: &mut Ui, tab: &Tab<'_>) -> TabVisuals {
-        (**self).tab_ui(ui, tab)
-    }
+            fn tab_ui(&mut self, ui: &mut Ui, tab: &Tab<'_>) -> TabVisuals {
+                (**self).tab_ui(ui, tab)
+            }
 
-    fn tab_close_ui(&mut self, ui: &Ui, close: &TabClose<'_>) {
-        (**self).tab_close_ui(ui, close);
-    }
+            fn tab_close_ui(&mut self, ui: &Ui, close: &TabClose<'_>) {
+                (**self).tab_close_ui(ui, close);
+            }
 
-    fn splitter_ui(&mut self, painter: &egui::Painter, splitter: &Splitter) {
-        (**self).splitter_ui(painter, splitter);
-    }
+            fn splitter_ui(&mut self, painter: &egui::Painter, splitter: &Splitter) {
+                (**self).splitter_ui(painter, splitter);
+            }
 
-    fn menu_button_ui(&mut self, ui: &Ui, button: &DockMenuButton<'_>) {
-        (**self).menu_button_ui(ui, button);
-    }
+            fn menu_button_ui(&mut self, ui: &Ui, button: &DockMenuButton<'_>) {
+                (**self).menu_button_ui(ui, button);
+            }
 
-    fn customize_menu(&self, menu: &mut DockMenu) {
-        (**self).customize_menu(menu);
-    }
+            fn customize_menu(&self, menu: &mut DockMenu) {
+                (**self).customize_menu(menu);
+            }
 
-    fn on_menu_action(&mut self, action: DockMenuAction) {
-        (**self).on_menu_action(action);
-    }
+            fn on_menu_action(&mut self, action: DockMenuAction) {
+                (**self).on_menu_action(action);
+            }
 
-    fn drag_preview_ui(&mut self, ui: &Ui, preview: &DragPreview) {
-        (**self).drag_preview_ui(ui, preview);
-    }
+            fn drag_preview_ui(&mut self, ui: &Ui, preview: &DragPreview) {
+                (**self).drag_preview_ui(ui, preview);
+            }
 
-    fn drop_guide_ui(&mut self, ui: &Ui, guide: &DropGuide) {
-        (**self).drop_guide_ui(ui, guide);
-    }
+            fn drop_guide_ui(&mut self, ui: &Ui, guide: &DropGuide) {
+                (**self).drop_guide_ui(ui, guide);
+            }
 
-    fn drop_preview_ui(&mut self, ui: &Ui, preview: &DropPreview) {
-        (**self).drop_preview_ui(ui, preview);
-    }
+            fn drop_preview_ui(&mut self, ui: &Ui, preview: &DropPreview) {
+                (**self).drop_preview_ui(ui, preview);
+            }
 
-    fn tab_bar_layout(&self, bar: TabBarId, ui: &Ui) -> TabBarLayout {
-        (**self).tab_bar_layout(bar, ui)
-    }
+            fn tab_bar_layout(&self, bar: TabBarId, ui: &Ui) -> TabBarLayout {
+                (**self).tab_bar_layout(bar, ui)
+            }
 
-    fn tab_bar_ui(&mut self, ui: &mut Ui, bar: TabBar<'_>, slot: TabBarSlot) {
-        (**self).tab_bar_ui(ui, bar, slot);
-    }
+            fn tab_bar_ui(&mut self, ui: &mut Ui, bar: TabBar<'_>, slot: TabBarSlot) {
+                (**self).tab_bar_ui(ui, bar, slot);
+            }
 
-    fn focus_target(&self, item: ItemId) -> Option<Id> {
-        (**self).focus_target(item)
-    }
+            fn focus_target(&self, item: ItemId) -> Option<Id> {
+                (**self).focus_target(item)
+            }
 
-    fn accepts_deferred_keyboard_input(&self, item: ItemId) -> bool {
-        (**self).accepts_deferred_keyboard_input(item)
-    }
+            fn accepts_deferred_keyboard_input(&self, item: ItemId) -> bool {
+                (**self).accepts_deferred_keyboard_input(item)
+            }
 
-    fn focus_state(&self, item: ItemId, context: &Context) -> PaneFocusState {
-        (**self).focus_state(item, context)
-    }
+            fn focus_state(&self, item: ItemId, context: &Context) -> PaneFocusState {
+                (**self).focus_state(item, context)
+            }
 
-    fn sizing(&self, item: ItemId) -> PaneSizing {
-        (**self).sizing(item)
-    }
+            fn sizing(&self, item: ItemId) -> PaneSizing {
+                (**self).sizing(item)
+            }
+        }
+    };
 }
+
+forward_pane_view!(Box<T>);
+forward_pane_view!(&mut T);
 
 #[cfg(test)]
 mod tests {
@@ -588,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn boxed_borrowed_provider_preserves_custom_focus_and_painting() {
+    fn provider_wrappers_preserve_custom_focus_and_painting() {
         use std::{cell::Cell, rc::Rc};
 
         struct BorrowedPanes<'a> {
@@ -617,7 +625,11 @@ mod tests {
             }
 
             fn focus_target(&self, item: ItemId) -> Option<Id> {
-                Some(Id::unique(("boxed-provider", item)))
+                Some(Id::unique(("test-provider", item)))
+            }
+
+            fn accepts_deferred_keyboard_input(&self, _item: ItemId) -> bool {
+                true
             }
 
             fn sizing(&self, _item: ItemId) -> PaneSizing {
@@ -634,32 +646,39 @@ mod tests {
             .fixed_height(40.0)
             .build()
             .unwrap();
-        let mut boxed: Box<dyn PaneView + '_> = Box::new(BorrowedPanes {
+        let make_provider = || BorrowedPanes {
             title: &title,
             paints: Rc::clone(&paints),
             sizing,
-        });
-        // Coercing the box itself exercises its implementation, not deref lookup.
-        let provider: &mut dyn PaneView = &mut boxed;
+        };
+        let mut boxed: Box<dyn PaneView + '_> = Box::new(make_provider());
+        let mut borrowed_provider = make_provider();
+        let mut borrowed: &mut dyn PaneView = &mut borrowed_provider;
         let item = ItemId::new(8);
-        let context = Context::default();
-        assert_eq!(provider.title(item).unwrap().text(), title);
-        assert_eq!(provider.sizing(item), sizing);
-        assert_eq!(
-            provider.focus_target(item),
-            Some(Id::unique(("boxed-provider", item)))
-        );
-        assert_eq!(
-            provider.focus_state(item, &context),
-            PaneFocusState::Focused
-        );
-        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            let response = provider.ui(item, ui);
-            assert_eq!(response.content_widgets().count(), 1);
-            let empty = provider.empty_central_ui(RootId::new(1), ui);
-            assert_eq!(empty.content_widgets().count(), 1);
-        });
-        output.textures_delta.clear();
-        assert!(paints.get() >= 11);
+        // Coerce each wrapper itself to exercise the forwarding implementation.
+        for provider in [&mut boxed as &mut dyn PaneView, &mut borrowed] {
+            let context = Context::default();
+            paints.set(0);
+            assert_eq!(provider.title(item).unwrap().text(), title);
+            assert_eq!(provider.sizing(item), sizing);
+            assert_eq!(
+                provider.focus_target(item),
+                Some(Id::unique(("test-provider", item)))
+            );
+            assert!(provider.accepts_deferred_keyboard_input(item));
+            assert_eq!(
+                provider.focus_state(item, &context),
+                PaneFocusState::Focused
+            );
+            context
+                .run_ui(egui::RawInput::default(), |ui| {
+                    let response = provider.ui(item, ui);
+                    assert_eq!(response.content_widgets().count(), 1);
+                    let empty = provider.empty_central_ui(RootId::new(1), ui);
+                    assert_eq!(empty.content_widgets().count(), 1);
+                })
+                .drop_without_applying_deltas();
+            assert!(paints.get() >= 11);
+        }
     }
 }
