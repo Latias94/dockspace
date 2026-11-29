@@ -282,7 +282,8 @@ egui = "0.37"
 - `winit` exposes `egui_dockspace::winit::WinitIntegration` for an existing
   event loop and renderer (see the [custom winit example](../examples/custom_winit.rs)).
   Feed window events, take input, run Dockspace, and handle platform output.
-  Your renderer settles the returned output receipt.
+  Schedule a new frame if `OutputResponse::repaint` is true. Your renderer
+  settles the returned output receipt.
 - `wgpu` includes `winit` and exposes `run_native`, `NativeApp` and `NativeOptions`.
   Implement `NativeApp::update` by returning the `DockspaceOutput` from
   `run_single_surface`. The runner owns the window loop, renderer and exact
@@ -314,6 +315,13 @@ the application as viewport input; return `ViewportCommand::CancelClose` to keep
 the window open for saving or confirmation. This runner owns one OS window and
 reports an error for separate viewport or screenshot requests. Use a custom
 host when those capabilities are needed.
+
+A multi-window host can share a `WgpuRenderer` across windows that use one
+`egui::Context`. Create one `WinitIntegration::new_for_viewport` per window.
+Route `RepaintRequest` by viewport ID and stage each egui output's textures
+before painting that output. Attach the renderer surface when creating a
+window and detach it before releasing the window. The renderer returns the
+presentation disposition for each window separately.
 
 The runner discards stale egui repaint messages and paces failed surface
 acquisitions. Desktop WGPU initialization respects `WGPU_BACKEND`,

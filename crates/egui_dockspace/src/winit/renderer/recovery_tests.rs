@@ -17,8 +17,8 @@ use winit::{
 
 use super::*;
 use crate::winit::{
+    RepaintRequest,
     frame::{settle_presentation, stage_output},
-    repaint::RepaintRequest,
 };
 use crate::{
     Dockspace, DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
@@ -82,11 +82,9 @@ impl Journey {
             DockspaceRootLayout::new(RootId::new(1), content),
         )])
         .unwrap();
-        let renderer = pollster::block_on(WgpuRenderer::new_with_backends(
-            event_loop.owned_display_handle(),
+        let renderer = pollster::block_on(WgpuRenderer::new(
             Arc::clone(&window),
-            Color32::BLACK,
-            wgpu::Backends::GL,
+            gl_options(event_loop.owned_display_handle()),
         ))
         .unwrap();
         Self {
@@ -107,6 +105,11 @@ impl Journey {
             origin: 0.0,
             tabs: BTreeMap::new(),
         }
+    }
+
+    fn egui_renderer(&self) -> &egui_wgpu::Renderer {
+        let format = self.renderer.surfaces[&self.window.id()].config.format;
+        &self.renderer.egui_renderers[&format]
     }
 
     fn texture(&self, name: &str, color: Color32) -> TextureHandle {
@@ -145,7 +148,7 @@ impl Journey {
             pixels_per_point,
             platform_output,
             ..
-        } = stage_output(output, &mut self.renderer.pending_textures).unwrap();
+        } = stage_output(output, |delta| self.renderer.stage_textures(delta)).unwrap();
         self.tabs = platform_output
             .accesskit_update
             .unwrap()
@@ -165,7 +168,9 @@ impl Journey {
             })
             .collect();
         let primitives = self.context.tessellate(shapes, pixels_per_point);
+        let id = self.window.id();
         let result = self.renderer.paint_with_acquire(
+            id,
             &self.window,
             pixels_per_point,
             &primitives,
@@ -177,7 +182,7 @@ impl Journey {
                 None => surface.get_current_texture(),
             },
         );
-        assert_eq!(self.renderer.drop_reason, failure);
+        assert_eq!(self.renderer.drop_reason(id), failure);
         assert_eq!(
             result,
             if failure.is_some() {
@@ -186,11 +191,11 @@ impl Journey {
                 SurfacePresentationResult::Presented
             }
         );
-        settle_presentation(&self.renderer, receipt, result, &mut self.repaint, now);
+        settle_presentation(&self.renderer, id, receipt, result, &mut self.repaint, now);
         for info in self.requests.try_iter() {
             let request = RepaintRequest::new(info, now).unwrap();
             if request.is_current(&self.context) {
-                self.repaint.request(request.deadline);
+                self.repaint.request(request.deadline());
             }
         }
         if let Some(reason) = failure {
@@ -215,6 +220,13 @@ impl Journey {
     }
 }
 
+fn gl_options(display: OwnedDisplayHandle) -> WgpuRendererOptions {
+    let mut options = WgpuRendererOptions::new(display);
+    options.backends = wgpu::Backends::GL;
+    options.clear_color = Color32::BLACK;
+    options
+}
+
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
@@ -231,7 +243,7 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     for _ in 0..4 {
         test.step(None, Vec::new());
     }
-    assert!(test.renderer.renderer.texture(&obsolete_id).is_some());
+    assert!(test.egui_renderer().texture(&obsolete_id).is_some());
     test.click(test.tabs["Document 2"].center());
     assert_eq!(
         test.selected(),
@@ -245,9 +257,13 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     test.origin = 80.0;
     let version = test.dock.version();
     test.step(Some(DropReason::Lost), Vec::new());
-    assert!(test.renderer.surface.is_none());
-    assert!(test.renderer.renderer.texture(&retained.id()).is_none());
-    assert_eq!(test.renderer.pending_textures.set[&retained.id()].len(), 1);
+    let id = test.window.id();
+    assert!(test.renderer.surfaces[&id].surface.is_none());
+    assert!(test.egui_renderer().texture(&retained.id()).is_none());
+    assert_eq!(
+        test.renderer.textures.pending_textures.set[&retained.id()].len(),
+        1
+    );
     let position = test.tabs["Document 1"].center();
     assert!(position.y > test.origin);
 
@@ -262,7 +278,7 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
         vec![Event::PointerMoved(position), button(position, true)],
     );
     assert!(
-        test.renderer.surface.is_some(),
+        test.renderer.surfaces[&id].surface.is_some(),
         "Lost must recreate the real surface"
     );
     test.step(Some(DropReason::Outdated), vec![button(position, false)]);
@@ -273,9 +289,9 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     );
     assert_eq!(test.dock.version(), version);
     assert!(!test.dock.has_active_gesture());
-    assert!(test.renderer.renderer.texture(&retained.id()).is_none());
-    assert!(test.renderer.renderer.texture(&obsolete_id).is_some());
-    let pending = &test.renderer.pending_textures;
+    assert!(test.egui_renderer().texture(&retained.id()).is_none());
+    assert!(test.egui_renderer().texture(&obsolete_id).is_some());
+    let pending = &test.renderer.textures.pending_textures;
     assert_eq!(pending.set[&retained.id()].len(), 2);
     assert_eq!(pending.set[&retained.id()][0].pos, None);
     assert_eq!(pending.set[&retained.id()][1].pos, Some([1, 2]));
@@ -286,8 +302,8 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     );
 
     test.step(None, Vec::new());
-    assert!(test.renderer.pending_textures.is_empty());
-    let uploaded = test.renderer.renderer.texture(&retained.id()).unwrap();
+    assert!(test.renderer.textures.pending_textures.is_empty());
+    let uploaded = test.egui_renderer().texture(&retained.id()).unwrap();
     assert_eq!(
         uploaded.options,
         Some(egui::TextureOptions::LINEAR),
@@ -299,8 +315,41 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
         (4, 4),
         "a partial update must retain the full texture's dimensions"
     );
-    assert!(test.renderer.renderer.texture(&obsolete_id).is_none());
+    assert!(test.egui_renderer().texture(&obsolete_id).is_none());
+
+    // A second format joins after the delta stream became partial and after a free.
+    let new_format = if test.renderer.surfaces[&id].config.format == wgpu::TextureFormat::Rgba8Unorm
+    {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    test.renderer.textures.ensure_renderer(
+        &test.renderer.device,
+        &test.renderer.queue,
+        &mut test.renderer.egui_renderers,
+        new_format,
+    );
+    let other = &test.renderer.egui_renderers[&new_format];
+    assert!(other.texture(&egui::TextureId::Managed(0)).is_some());
+    assert!(other.texture(&obsolete_id).is_none());
+    let uploaded = other.texture(&retained.id()).unwrap();
+    let texture = uploaded.texture.as_ref().unwrap();
+    assert_eq!((texture.width(), texture.height()), (4, 4));
+    assert_eq!(uploaded.options, Some(egui::TextureOptions::LINEAR));
+
+    retained.set_partial(
+        [0, 0],
+        egui::ColorImage::filled([1, 1], Color32::WHITE),
+        egui::TextureOptions::NEAREST,
+    );
     test.step(None, Vec::new());
+    for renderer in test.renderer.egui_renderers.values() {
+        assert_eq!(
+            renderer.texture(&retained.id()).unwrap().options,
+            Some(egui::TextureOptions::NEAREST),
+        );
+    }
     test.click(test.tabs["Document 1"].center());
     assert_eq!(
         test.selected(),
@@ -317,9 +366,13 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
         "settled recovery must not leave a polling loop"
     );
     test.panes.image = None;
+    let retained_id = retained.id();
     drop(retained);
     test.step(None, Vec::new());
-    assert!(test.renderer.pending_textures.is_empty());
+    assert!(test.renderer.textures.pending_textures.is_empty());
+    for renderer in test.renderer.egui_renderers.values() {
+        assert!(renderer.texture(&retained_id).is_none());
+    }
 }
 
 #[test]
@@ -363,4 +416,16 @@ fn real_wgpu_surface_recovery_retains_textures_and_restores_presented_input() {
     let mut app = App::default();
     event_loop.run_app(&mut app).unwrap();
     assert!(app.completed);
+}
+
+#[test]
+#[ignore = "requires X11, a window manager and a software-capable WGPU backend"]
+fn real_wgpu_surface_recovery_isolates_windows_with_shared_textures() {
+    let event_loop = EventLoop::builder()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let options = gl_options(event_loop.owned_display_handle());
+    super::multi_window_smoke::run(event_loop, options).unwrap();
 }

@@ -1,34 +1,26 @@
 //! One unpublished docking update across the actual passes of an owned egui run.
 
+use super::single_surface_frame::{EncodedSurfacePass, SingleSurfaceInput, SingleSurfacePass};
 use super::{Dockspace, product_response};
 use crate::error_detail::DockspaceErrorSource;
 use crate::pass_settlement::{
-    DockspaceOutput, OwnedRunOutput, PendingPaneFocusObservation, ProductPassClaim,
-    ProductPassEnrollment, ProductPassSettlementBatch, ProductPassSettlementRun, RUN_SCOPE_TAG,
-    RunIdentity, pointer_packet,
+    DockspaceOutput, OwnedRunOutput, ProductPassClaim, ProductPassEnrollment,
+    ProductPassSettlementBatch, ProductPassSettlementRun, RUN_SCOPE_TAG, RunIdentity,
+    pointer_packet,
 };
-use crate::pointer::{PointerUpdate, ProductPointerPresentation};
-use crate::render;
-use crate::{
-    DockMenuAction, DockspaceCapability, DockspaceError, DockspaceResponse,
-    DockspaceUnavailableReason, PaneView,
-};
-use dockspace::model::{ItemId, SurfaceId};
+use crate::render::{self, PointerActionAuthority};
+use crate::{DockMenuAction, DockspaceCapability, DockspaceError, DockspaceResponse, PaneView};
+use dockspace::model::SurfaceId;
 use dockspace::{
     model::WorkspaceVersion,
     runtime::{
-        DockspaceUpdate, HostFrameReport, PreparedPaneFocusObservation,
-        paint::{
-            DeferredSurfaceAction, SurfaceProgramExecutionReceipt, SurfaceUnavailableReason,
-            SurfaceWork, SurfaceWorkDeferred,
-        },
+        DockspaceUpdate, HostFrameReport,
+        paint::{DeferredSurfaceAction, SurfaceUnavailableReason},
         pointer::DockspaceContextMenuRequest,
     },
 };
-use egui::emath::GuiRounding;
 use egui::{Context, RawInput, UiBuilder, UiStackInfo};
 use egui::{Id, Ui};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const UI_ACTION_CAPACITY: usize = 64;
@@ -245,22 +237,6 @@ mod tests;
 #[cfg(test)]
 mod backpressure_rebind_tests;
 
-struct EncodedPass {
-    claim: ProductPassClaim,
-    receipt: Option<SurfaceProgramExecutionReceipt>,
-    proof: Option<crate::output_proof::SurfaceOutputProof>,
-    missing: BTreeSet<ItemId>,
-    presentation: ProductPointerPresentation,
-    pane_focus: Option<PreparedPaneFocusObservation>,
-    pending_focus: Option<PendingPaneFocusObservation>,
-    focus_needs_repaint: bool,
-    #[cfg(feature = "motion")]
-    motion_needs_repaint: bool,
-    focus_capability: DockspaceCapability,
-    defer_measurement: bool,
-    had_plan: bool,
-}
-
 impl Dockspace {
     /// Owns a complete egui run for one docking surface.
     ///
@@ -318,21 +294,7 @@ impl Dockspace {
         panes: &mut dyn PaneView,
         mut before_docking: impl FnMut(&mut Ui),
     ) -> Result<(DockspaceOutput, DockspaceResponse), DockspaceError> {
-        let surfaces = self
-            .session
-            .view()
-            .surfaces()
-            .map(|entry| entry.id())
-            .collect::<Vec<_>>();
-        if surfaces.len() != 1 {
-            return Err(DockspaceErrorSource::SingleSurfaceRequiresOne {
-                count: surfaces.len(),
-            }
-            .into());
-        }
-        if surfaces[0] != surface {
-            return Err(DockspaceErrorSource::SurfaceOutsideRoster { surface }.into());
-        }
+        self.validate_single_surface(surface)?;
         let viewport = input.viewport_id;
         let run = ProductPassSettlementRun::begin(context, &input);
         let mut run_sequence = None;
@@ -340,31 +302,13 @@ impl Dockspace {
         let mut menu_action = None;
         let mut terminal = None;
         let mut error = None;
-        let mut pointer_update = PointerUpdate::default();
-        let mut focus_before_pointer = None;
-        let mut accepted_focus = Vec::new();
-        let mut preceding_feedback = Vec::new();
-        let mut retirement_repaint = false;
+        let mut frame_input = SingleSurfaceInput::default();
         let ready = self
             .pass_settlement
             .take_ready_before_run(context, input.viewport_id)
             .ok_or(DockspaceErrorSource::PassSettlementConflict)?;
         // Retire the old input before reserving output, which can defer this run.
-        if ready.lane_changed
-            && let Some(retired) = self.retire_viewport_input()?
-        {
-            preceding_feedback.extend_from_slice(retired.manipulation_feedback());
-            retirement_repaint |= retired.repaint_required();
-        }
-        for presentation in ready.presentations {
-            let artifact = presentation.output.presentation_artifact();
-            self.session
-                .report_surface_presentation(presentation.output, presentation.result)
-                .map_err(DockspaceError::from_detail)?;
-            if let Some(focus) = presentation.pane_focus_observation {
-                self.pending_focus.push(artifact, focus);
-            }
-        }
+        let retirement = self.admit_surface_presentations(ready)?;
         self.session
             .enable_host_pointer()
             .map_err(DockspaceError::from_detail)?;
@@ -400,7 +344,7 @@ impl Dockspace {
                     UiBuilder::new()
                         .id_salt(RUN_SCOPE_TAG)
                         .ui_stack_info(UiStackInfo::default().with_tag_value(RUN_SCOPE_TAG, scope)),
-                    |ui| -> Result<EncodedPass, DockspaceError> {
+                    |ui| -> Result<(ProductPassClaim, EncodedSurfacePass), DockspaceError> {
                         let ProductPassEnrollment::Acquired(claim) =
                             self.pass_settlement.enroll(ui)
                         else {
@@ -412,173 +356,42 @@ impl Dockspace {
                         run_sequence = Some(sequence);
                         #[cfg(feature = "motion")]
                         let motion = self.motion_frame(ui);
-                        let mut frame = self
-                            .session
-                            .resume_update(
-                                update
-                                    .take()
-                                    .ok_or(DockspaceErrorSource::PassSettlementConflict)?,
-                            )
-                            .map_err(DockspaceError::from_detail)?;
-                        if !first {
-                            frame
-                                .restart_encoding_pass()
-                                .map_err(DockspaceError::from_detail)?;
-                        }
-                        if first {
-                            #[cfg(feature = "motion")]
-                            frame
-                                .set_motion(motion)
-                                .map_err(DockspaceError::from_detail)?;
-                            let dock_rect = ui.available_rect_before_wrap();
-                            let actual_focus = frame.view().surface(surface).map(|view| {
-                                crate::focus::sample_host_focus(
-                                    ui.ctx(),
-                                    view,
-                                    panes,
-                                    ui.make_persistent_id((self.id, "workspace-focus", surface)),
-                                    ui.ctx()
-                                        .layer_transform_to_global(ui.layer_id())
-                                        .map_or(dock_rect, |transform| transform * dock_rect),
-                                    self.pointer.presented_focus_bindings(&frame, surface),
-                                )
-                            });
-                            accepted_focus = self
-                                .pending_focus
-                                .submit_current(&mut frame, surface)
-                                .map_err(DockspaceError::from_detail)?;
-                            if let Some(actual_focus) = actual_focus {
-                                frame
-                                    .report_host_focus(surface, actual_focus)
-                                    .map_err(DockspaceError::from_detail)?;
-                            }
-                            let focused = ui.memory(egui::Memory::focused);
-                            for action in self.ui_actions.before(sequence, focused) {
-                                frame
-                                    .submit_deferred_surface_action(action)
-                                    .map_err(DockspaceError::from_detail)?;
-                            }
-                            focus_before_pointer = frame.pane_focus_request(surface);
-                            pointer_update = self
-                                .pointer
-                                .submit(&mut frame, surface, ui)
-                                .map_err(DockspaceError::from_detail)?;
-                            frame
-                                .begin_encoding_pass()
-                                .map_err(DockspaceError::from_detail)?;
-                        }
-                        let mut resources = render::PaintResources::default();
-                        let presented_focus_bindings =
-                            self.pointer.presented_focus_bindings(&frame, surface);
-                        let candidate_version = frame.version();
-                        let (work, missing) = render::prepare_surface(
-                            &mut frame,
+                        let (session, mut surface_frame) = self.single_surface_frame_context(
                             surface,
-                            ui,
-                            ui.available_rect_before_wrap(),
-                            ui.ctx().input(egui::InputState::content_rect).round_ui(),
-                            panes,
-                            &self.style,
-                            Some(&mut resources),
+                            sequence,
+                            PointerActionAuthority::HostJournal,
+                        );
+                        let mut frame = session.resume_update(
+                            update
+                                .take()
+                                .ok_or(DockspaceErrorSource::PassSettlementConflict)?,
                         )?;
-                        let backpressured = matches!(
-                            &work,
-                            SurfaceWork::Deferred(SurfaceWorkDeferred::OutputCapacity)
-                        );
                         if first {
-                            // Opening is an input intent, not repeated painting.
-                            // Later passes retain egui's popup state, including
-                            // cancellation. Failed runs keep the queued request.
-                            self.ui_actions.stage_touch_menu(
-                                sequence,
-                                ui,
-                                self.id,
-                                surface,
-                                candidate_version,
-                            );
-                        }
-                        render::prepare_menu_layer(ui, self.id, surface);
-                        let capture = crate::output_proof::SurfaceOutputCapture::begin_multilayer(
-                            ui.painter(),
-                        );
-                        if backpressured {
-                            crate::focus::retain_presented_surface_input_state(
-                                &context,
-                                self.id,
-                                surface,
-                                presented_focus_bindings,
-                            );
-                        }
-                        let paint = match work {
-                            SurfaceWork::Ready(plan) => Some(
-                                render::paint_surface(
-                                    ui,
-                                    self.id,
-                                    plan,
-                                    panes,
-                                    &self.style,
-                                    &self.pointer.input(),
-                                    resources,
-                                    render::PointerActionAuthority::HostJournal,
-                                    #[cfg(feature = "native-render-support")]
-                                    None,
-                                )
-                                .map_err(DockspaceError::from_detail)?,
-                            ),
-                            SurfaceWork::Deferred(_) => {
-                                render::release_host_keys(ui, self.id, surface, Vec::new());
-                                None
-                            }
-                        };
-                        let had_plan = paint.is_some();
-                        let mut pass = EncodedPass {
-                            presentation: ProductPointerPresentation::new(
-                                ui,
-                                Some(claim.input_pass()),
-                            ),
-                            claim,
-                            receipt: None,
-                            proof: capture.finish(ui.painter()),
-                            missing,
-                            pane_focus: None,
-                            pending_focus: None,
-                            focus_needs_repaint: false,
                             #[cfg(feature = "motion")]
-                            motion_needs_repaint: false,
-                            focus_capability: DockspaceCapability::Unavailable(
-                                DockspaceUnavailableReason::SurfaceBoundsUnavailable,
-                            ),
-                            defer_measurement: false,
-                            had_plan,
-                        };
-                        if let Some(paint) = paint {
-                            menu_action = menu_action.or(paint.menu_action);
-                            pass.missing.extend(paint.missing_items);
-                            pass.receipt = paint.execution_receipt;
-                            pass.presentation.receivers = paint.receivers;
-                            pass.presentation.focus_bindings = paint.pane_focus_bindings;
-                            pass.pane_focus = paint.pane_focus_observation;
-                            pass.pending_focus = paint.pane_focus_pending;
-                            pass.focus_needs_repaint = paint.pane_focus_needs_repaint;
-                            #[cfg(feature = "motion")]
-                            {
-                                pass.motion_needs_repaint = paint.motion_needs_repaint;
-                            }
-                            pass.focus_capability = paint.pane_focus_capability;
-                            pass.defer_measurement = paint.defer_measurement;
-                            self.ui_actions.capture(
-                                &mut pending_actions,
-                                sequence,
-                                paint.local_actions,
+                            frame.set_motion(motion)?;
+                            frame_input = surface_frame.begin_encoding(
+                                &mut frame,
+                                ui,
+                                ui.available_rect_before_wrap(),
+                                panes,
                             )?;
-                            #[cfg(test)]
-                            {
-                                self.drop_target_observations = paint.drop_target_observations;
-                            }
+                        } else {
+                            frame.restart_encoding_pass()?;
                         }
-                        pointer_update.focus.apply(ui.ctx());
+                        let (pass, _) = surface_frame.encode(
+                            &mut frame,
+                            ui,
+                            panes,
+                            &mut pending_actions,
+                            SingleSurfacePass::Owned {
+                                claim: &claim,
+                                first,
+                            },
+                        )?;
+                        menu_action = menu_action.or(pass.menu_action);
+                        frame_input.pointer.focus.apply(ui.ctx());
                         update = Some(frame.suspend());
-                        Ok(pass)
+                        Ok((claim, pass))
                     },
                 )
                 .inner;
@@ -595,12 +408,12 @@ impl Dockspace {
             return Err(error);
         }
         let layer_order = run.layer_order_witness();
-        let Some(pass) = terminal else {
+        let Some((claim, mut pass)) = terminal else {
             return Err(DockspaceErrorSource::PassSettlementConflict.into());
         };
         if !run.owns_only(&self.pass_settlement)
             || (pass.had_plan && pass.receipt.is_none())
-            || (pass.had_plan && !output.check(pass.proof.as_ref(), &layer_order))
+            || (pass.had_plan && !output.check(pass.settlement.proof.as_ref(), &layer_order))
         {
             return Err(DockspaceErrorSource::PassSettlementConflict.into());
         }
@@ -608,7 +421,7 @@ impl Dockspace {
             .session
             .resume_update(update.take().unwrap())
             .map_err(DockspaceError::from_detail)?;
-        if let Some(receipt) = pass.receipt {
+        if let Some(receipt) = pass.receipt.take() {
             frame
                 .confirm_surface_painted(receipt)
                 .map_err(DockspaceError::from_detail)?;
@@ -617,54 +430,42 @@ impl Dockspace {
             .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
             .map_err(DockspaceError::from_detail)?;
         let mut report = frame.commit().map_err(DockspaceError::from_detail)?;
-        self.pointer.commit_input(&mut pointer_update);
-        pointer_update.focus.handoff_after_commit(
+        self.pointer.commit_input(&mut frame_input.pointer);
+        frame_input.pointer.focus.handoff_after_commit(
             context,
             self.id,
             viewport,
-            focus_before_pointer,
+            frame_input.focus_before_pointer,
             self.session.pane_focus_request(surface),
         );
         self.ui_actions
             .publish(pending_actions, run_sequence.unwrap(), &report);
+        let motion_active = pass.motion_is_active(&self.session, surface);
         let painted = self.pointer.settle_report(&mut report, pass.presentation);
-        self.pending_focus.settle(&accepted_focus, &report);
+        self.pending_focus
+            .settle(&frame_input.accepted_focus, &report);
         crate::pointer::schedule_pointer_continuation(
             &self.session,
             context,
             viewport,
-            pointer_update.observed_at,
+            frame_input.pointer.observed_at,
         );
-        let needs_repaint = pass.defer_measurement
-            || pass.focus_needs_repaint
-            || {
-                #[cfg(feature = "motion")]
-                {
-                    pass.had_plan
-                        && (self.session.surface_motion_is_active(surface)
-                            || pass.motion_needs_repaint)
-                }
-                #[cfg(not(feature = "motion"))]
-                {
-                    false
-                }
-            }
+        let needs_repaint = pass.settlement.needs_repaint
+            || motion_active
             || self
                 .session
                 .pointer_continuation_awaits_presentation(surface);
         if report.repaint_surfaces().contains(&surface)
             || !self.ui_actions.is_empty()
-            || retirement_repaint
+            || retirement.repaint_required
         {
             context.request_repaint_of(viewport);
         }
-        let staged = pass.claim.stage(ProductPassSettlementBatch {
+        let staged = claim.stage(ProductPassSettlementBatch {
             emission_incomplete: pass.had_plan && painted.is_none(),
             output: painted,
-            proof: pass.proof,
-            pane_focus_observation: pass.pane_focus,
-            pane_focus_pending: pass.pending_focus,
             needs_repaint,
+            ..pass.settlement
         });
         debug_assert!(staged, "the preflighted terminal enrollment remains exact");
         let mut response = product_response(
@@ -672,11 +473,10 @@ impl Dockspace {
             surface,
             pass.missing,
             pass.had_plan,
-            pass.had_plan,
             DockspaceCapability::Supported,
             pass.focus_capability,
         )?;
-        response.include_preceding_feedback(preceding_feedback);
+        response.include_preceding_feedback(retirement.feedback);
         output.restore_textures(texture_guard);
         let (output, receipt) = run.complete_owned(output);
         if let Some(action) = self

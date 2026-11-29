@@ -21,16 +21,18 @@ use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys},
     window::{Window, WindowAttributes, WindowId},
 };
 
 use super::{
-    FrameControl, NativeApp, NativeError, WinitIntegration,
-    frame::HostWindow,
+    FrameControl, NativeApp, NativeError, RepaintRequest, WgpuRendererOptions, WinitIntegration,
+    frame::{
+        HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
+        schedule_repaint,
+    },
     renderer::{DropReason, RendererInitError, WgpuRenderer},
-    repaint::RepaintRequest,
 };
 
 const WEBGPU_INIT_TIMEOUT_SECONDS: u32 = 5;
@@ -177,17 +179,16 @@ async fn initialize_backend(
     generation: u64,
     proxy: EventLoopProxy<UserEvent>,
 ) -> Result<WgpuRenderer, BackendInitError> {
-    let initialization = WgpuRenderer::new_with_backends_and_hooks(
-        display,
-        window,
-        clear_color,
-        backends,
-        reject_software_webgpu,
-        |claimed| canvas_claimed.set(claimed),
-        move |reason| {
-            let _ = proxy.send_event(UserEvent::DeviceLost { generation, reason });
-        },
-    );
+    let mut options = WgpuRendererOptions::new(display);
+    options.clear_color = clear_color;
+    options.backends = backends;
+    let options = options.with_device_lost_callback(move |reason| {
+        let _ = proxy.send_event(UserEvent::DeviceLost { generation, reason });
+    });
+    let initialization =
+        WgpuRenderer::new_with_canvas_hook(window, options, reject_software_webgpu, || {
+            canvas_claimed.set(true)
+        });
     match select(
         pin!(initialization),
         pin!(TimeoutFuture::new(timeout_seconds * 1_000)),
@@ -435,9 +436,9 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
                     self.handle_device_lost(event_loop, generation, reason);
                     return;
                 }
-                state.integration.set_max_texture_side(
-                    renderer.device.limits().max_texture_dimension_2d as usize,
-                );
+                state
+                    .integration
+                    .set_max_texture_side(renderer.max_texture_side());
                 self.window = Some(WebWindow::Ready(HostWindow {
                     renderer,
                     integration: state.integration,
@@ -512,7 +513,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
         };
         let render_result =
             state.render(event_loop, &self.context, &mut self.app, &mut self.repaint);
-        let drop_reason = state.renderer.drop_reason;
+        let drop_reason = state.renderer.drop_reason(state.window.id());
         let device_lost_reason = state.renderer.device_lost_reason();
         match render_result {
             Ok(control) => {
@@ -561,22 +562,12 @@ impl<A: NativeApp, E: FnMut(NativeError)> Runner<A, E> {
     }
 
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
-        if event_loop.exiting() {
-            return;
-        }
-        let Some(WebWindow::Ready(state)) = &self.window else {
-            // Pending input and repaint requests cannot spin while GPU init awaits JS.
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
+        // Pending input and repaint requests cannot spin while GPU init awaits JS.
+        let window = match &self.window {
+            Some(WebWindow::Ready(state)) => Some(state.window.as_ref()),
+            _ => None,
         };
-        if self.repaint.take_due(Instant::now()) {
-            state.window.request_redraw();
-        }
-        event_loop.set_control_flow(
-            self.repaint
-                .deadline()
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-        );
+        schedule_repaint(event_loop, window, &mut self.repaint, |_| false);
     }
 }
 
@@ -593,22 +584,13 @@ impl<A: NativeApp, E: FnMut(NativeError)> ApplicationHandler<UserEvent> for Runn
             return;
         };
         let (window, integration) = state.input_parts();
-        if window.id() != id {
-            return;
-        }
-        match event {
-            WindowEvent::Destroyed => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
-            _ => {
-                let response = integration.on_window_event(window, &event);
-                if response.repaint
-                    || matches!(
-                        event,
-                        WindowEvent::Resized(_) | WindowEvent::Occluded(false)
-                    )
-                {
-                    self.repaint.resume();
-                    self.repaint.request(Instant::now());
+        match process_window_event(window, integration, id, &event, &mut self.repaint) {
+            WindowUpdate::Ignored => return,
+            WindowUpdate::Destroyed => event_loop.exit(),
+            WindowUpdate::Redraw => self.redraw(event_loop),
+            WindowUpdate::Input => {
+                if let (WebWindow::Ready(state), WindowEvent::Resized(size)) = (state, event) {
+                    state.renderer.resize(id, size);
                 }
             }
         }
@@ -622,9 +604,7 @@ impl<A: NativeApp, E: FnMut(NativeError)> ApplicationHandler<UserEvent> for Runn
                 self.handle_device_lost(event_loop, generation, reason);
             }
             UserEvent::Repaint(request) => {
-                if request.is_current(&self.context) {
-                    self.repaint.request(request.deadline);
-                }
+                request_current_root_repaint(request, &self.context, &mut self.repaint);
             }
         }
         self.schedule(event_loop);

@@ -1,11 +1,15 @@
 //! Renderer-independent egui input and platform output for one winit window.
 //!
 //! Feed window events into [`WinitIntegration::on_window_event`], take one input
-//! before each egui run, then handle that run's platform output and root viewport
+//! before each egui run, then handle that run's platform output and viewport
 //! commands. The application owns rendering and reports the exact disposition of
 //! its [`crate::DockspaceOutputReceipt`] after rendering finishes.
 
-use ::winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
+use ::winit::{
+    event::WindowEvent,
+    event_loop::ActiveEventLoop,
+    window::{Window, WindowId},
+};
 use egui::{Context, PlatformOutput, RawInput, ViewportCommand, ViewportId, ViewportInfo};
 
 pub use dockspace_winit::backend;
@@ -17,20 +21,22 @@ pub use egui_winit::{ActionRequested, EventResponse};
 
 /// Platform decisions and renderer work left to the application after one output.
 #[derive(Debug)]
-#[must_use = "honor the close decision and handle the remaining renderer actions"]
+#[must_use = "handle the close decision, repaint request, and renderer actions"]
 pub struct OutputResponse {
-    /// Whether the application may close its root window after this update.
+    /// Whether the application may close this window after the update.
     ///
-    /// The request has already appeared in root viewport input, and this output
+    /// The request has already appeared in that viewport's input, and this output
     /// did not cancel it. This decision is returned once for that request.
     pub close_requested: bool,
+    /// Whether the host should schedule another frame to deliver queued input.
+    pub repaint: bool,
     /// Screenshot and hidden-paint requests which require the renderer owner.
     ///
     /// Cut, copy, and paste requests are translated into the next egui input.
     pub actions: Vec<ActionRequested>,
 }
 
-/// A single-root-window egui bridge which owns neither a renderer nor an event loop.
+/// Input and platform output for one egui viewport backed by a winit window.
 ///
 /// A native close request is delivered once through
 /// [`egui::ViewportInfo::close_requested`]. After that input's egui run,
@@ -44,8 +50,8 @@ pub struct OutputResponse {
 pub struct WinitIntegration {
     context: Context,
     state: egui_winit::State,
-    #[cfg(feature = "accesskit")]
-    window_id: ::winit::window::WindowId,
+    window_id: WindowId,
+    viewport_id: ViewportId,
     viewport_info: ViewportInfo,
     close: CloseState,
 }
@@ -58,21 +64,35 @@ impl WinitIntegration {
     /// before the first egui run.
     #[must_use]
     pub fn new(context: Context, window: &Window, event_loop: &ActiveEventLoop) -> Self {
+        Self::new_for_viewport(context, ViewportId::ROOT, window, event_loop)
+    }
+
+    /// Binds an existing winit window to one viewport of a shared egui context.
+    ///
+    /// Create one integration per window, with a distinct viewport ID in that
+    /// context. Route window input and viewport commands to the matching integration.
+    #[must_use]
+    pub fn new_for_viewport(
+        context: Context,
+        viewport_id: ViewportId,
+        window: &Window,
+        event_loop: &ActiveEventLoop,
+    ) -> Self {
         let state = egui_winit::State::new(
             context.clone(),
-            ViewportId::ROOT,
+            viewport_id,
             event_loop,
             Some(window.scale_factor() as f32),
             event_loop.system_theme(),
             None,
         );
         let mut viewport_info = ViewportInfo::default();
-        egui_winit::update_viewport_info(&mut viewport_info, &context, window, true);
+        update_viewport_info(&mut viewport_info, &context, window);
         Self {
             context,
             state,
-            #[cfg(feature = "accesskit")]
             window_id: window.id(),
+            viewport_id,
             viewport_info,
             close: CloseState::default(),
         }
@@ -82,6 +102,18 @@ impl WinitIntegration {
     #[must_use]
     pub fn context(&self) -> &Context {
         &self.context
+    }
+
+    /// Returns the winit window used by this integration.
+    #[must_use]
+    pub const fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
+    /// Returns the egui viewport used by this integration.
+    #[must_use]
+    pub const fn viewport_id(&self) -> ViewportId {
+        self.viewport_id
     }
 
     /// Installs the native accessibility adapter for this integration's window.
@@ -107,7 +139,7 @@ impl WinitIntegration {
             .init_accesskit(event_loop, window, event_loop_proxy);
     }
 
-    /// Handles a native accessibility event addressed to this root window.
+    /// Handles a native accessibility event addressed to this window.
     ///
     /// Events for other windows return an unconsumed response without changing
     /// egui state. A matching initial-tree request enables tree generation;
@@ -145,6 +177,9 @@ impl WinitIntegration {
     /// application to approve; it must not immediately exit the event loop.
     /// `Destroyed` remains a terminal window-lifecycle event owned by the caller.
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> EventResponse {
+        if window.id() != self.window_id {
+            return EventResponse::default();
+        }
         match event {
             WindowEvent::CloseRequested => self.close.request(),
             WindowEvent::Occluded(occluded) => self.viewport_info.occluded = Some(*occluded),
@@ -153,24 +188,24 @@ impl WinitIntegration {
         self.state.on_window_event(window, event)
     }
 
-    /// Takes accumulated input and fresh root-window geometry for one egui run.
+    /// Takes accumulated input and fresh geometry for this viewport's egui run.
     ///
     /// Call [`Self::handle_output`] for that run before taking its successor's
     /// input. Transient viewport events are consumed once, while geometry and
     /// visibility observations remain available to later runs.
     #[must_use]
     pub fn take_input(&mut self, window: &Window) -> RawInput {
-        egui_winit::update_viewport_info(&mut self.viewport_info, &self.context, window, false);
+        update_viewport_info(&mut self.viewport_info, &self.context, window);
         let mut input = self.state.take_egui_input(window);
         let mut viewport = self.viewport_info.take();
-        if let Some(state_viewport) = input.viewports.get_mut(&ViewportId::ROOT) {
+        if let Some(state_viewport) = input.viewports.get_mut(&self.viewport_id) {
             viewport.events.append(&mut state_viewport.events);
         }
         if self.close.take_request() && !viewport.close_requested() {
             viewport.events.push(egui::ViewportEvent::Close);
         }
         input.focused = viewport.focused.unwrap_or(input.focused);
-        input.viewports.insert(ViewportId::ROOT, viewport);
+        input.viewports.insert(self.viewport_id, viewport);
         input
     }
 
@@ -179,39 +214,41 @@ impl WinitIntegration {
         self.state.set_max_texture_side(max_texture_side);
     }
 
-    /// Applies one run's platform output and root-window viewport commands.
+    /// Applies one run's platform output and this window's viewport commands.
     ///
-    /// Pass only commands for [`ViewportId::ROOT`]. Clipboard, cursor, IME and URL
-    /// output go through egui-winit. Accessibility delivery requires the
+    /// Pass only commands for [`Self::viewport_id`]. Clipboard, cursor, IME and
+    /// URL output go through egui-winit. Accessibility delivery requires the
     /// `accesskit` feature and an initialized adapter. The active event loop lets
     /// egui-winit register custom cursor images as well as standard cursor icons.
-    /// Cut, copy, and paste commands enqueue ordinary egui input and request
-    /// another redraw; screenshot and hidden-paint actions are returned to the
-    /// renderer owner.
+    /// Cut, copy, and paste commands enqueue ordinary egui input and set
+    /// [`OutputResponse::repaint`]. Schedule that frame through the host event loop.
+    /// Screenshot and hidden-paint actions are returned to the renderer owner.
     ///
     /// Closing is approved only after a request was delivered by
-    /// [`Self::take_input`]. A new programmatic `Close` requests a redraw for its
+    /// [`Self::take_input`]. A new programmatic `Close` requests a frame for its
     /// next input delivery; any `CancelClose` in this output vetoes closing.
     pub fn handle_output(
         &mut self,
         window: &Window,
         event_loop: &ActiveEventLoop,
         platform_output: PlatformOutput,
-        root_commands: impl IntoIterator<Item = ViewportCommand>,
+        viewport_commands: impl IntoIterator<Item = ViewportCommand>,
     ) -> OutputResponse {
         let mut requested = false;
         let mut cancelled = false;
-        let commands = root_commands.into_iter().filter(|command| match command {
-            ViewportCommand::Close => {
-                requested = true;
-                false
-            }
-            ViewportCommand::CancelClose => {
-                cancelled = true;
-                false
-            }
-            _ => true,
-        });
+        let commands = viewport_commands
+            .into_iter()
+            .filter(|command| match command {
+                ViewportCommand::Close => {
+                    requested = true;
+                    false
+                }
+                ViewportCommand::CancelClose => {
+                    cancelled = true;
+                    false
+                }
+                _ => true,
+            });
         let mut requested_actions = Vec::new();
         egui_winit::process_viewport_commands(
             &self.context,
@@ -259,13 +296,31 @@ impl WinitIntegration {
                 }
             }
         }
-        if queued_input || self.close.is_pending() {
-            window.request_redraw();
-        }
         OutputResponse {
             close_requested,
+            repaint: queued_input || self.close.is_pending(),
             actions,
         }
+    }
+}
+
+fn update_viewport_info(info: &mut ViewportInfo, context: &Context, window: &Window) {
+    #[cfg(not(target_os = "macos"))]
+    egui_winit::update_viewport_info(info, context, window, false);
+    #[cfg(target_os = "macos")]
+    {
+        // The upstream helper queries AppKit's minimized state even for routine geometry.
+        let scale = egui_winit::pixels_per_point(context, window);
+        info.inner_rect = egui_winit::inner_rect_in_points(window, scale);
+        info.outer_rect = egui_winit::outer_rect_in_points(window, scale);
+        info.monitor_size = window.current_monitor().map(|monitor| {
+            let size = monitor.size().to_logical::<f32>(f64::from(scale));
+            egui::vec2(size.width, size.height)
+        });
+        info.title = Some(window.title());
+        info.native_pixels_per_point = Some(window.scale_factor() as f32);
+        info.fullscreen = Some(window.fullscreen().is_some());
+        info.focused = Some(window.has_focus());
     }
 }
 
@@ -378,12 +433,14 @@ mod host;
 mod native;
 #[cfg(feature = "wgpu")]
 mod renderer;
-#[cfg(feature = "wgpu")]
 mod repaint;
 #[cfg(feature = "wgpu")]
 pub use host::{AppResult, FrameControl, NativeApp, NativeError, NativeFrameReport};
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub use native::{NativeOptions, run_native};
+#[cfg(feature = "wgpu")]
+pub use renderer::{WgpuRenderer, WgpuRendererOptions};
+pub use repaint::RepaintRequest;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]

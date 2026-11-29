@@ -28,6 +28,7 @@ mod callback;
 mod owned_run;
 #[cfg(feature = "serde")]
 mod persistence;
+mod single_surface_frame;
 
 #[cfg(feature = "motion")]
 mod motion;
@@ -287,7 +288,6 @@ fn product_response(
     report: &HostFrameReport,
     surface: SurfaceId,
     missing: BTreeSet<ItemId>,
-    local_actions_current: bool,
     had_plan: bool,
     presentation_settlement_capability: DockspaceCapability,
     pane_focus_capability: DockspaceCapability,
@@ -296,7 +296,7 @@ fn product_response(
         report,
         surface,
         missing.into_iter().collect(),
-        local_actions_current,
+        had_plan,
         if had_plan {
             DockspaceSurfaceStatus::Ready
         } else {

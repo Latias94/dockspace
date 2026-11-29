@@ -29,6 +29,7 @@ use egui::{
 };
 
 use super::super::Dockspace;
+use crate::error_detail::DockspaceErrorSource;
 use crate::pane::PaneView;
 use crate::pass_settlement::{ProductPassSettlement, ReadyProductPassSettlementBatch};
 use crate::{DockspaceActionOutcome, DockspaceActionStatus, DockspaceErrorKind};
@@ -74,6 +75,118 @@ fn input(time: f64, events: Vec<Event>) -> RawInput {
         time: Some(time),
         events,
         ..RawInput::default()
+    }
+}
+
+#[test]
+fn callback_returns_a_rejected_presentation_report_before_painting() {
+    let context = Context::default();
+    context.options_mut(|options| options.max_passes = NonZeroUsize::new(1).unwrap());
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([FIRST])).unwrap();
+    let mut emitter = Dockspace::builder("report-emitter", layout.clone())
+        .build()
+        .unwrap();
+    let mut receiver = Dockspace::builder("report-receiver", layout)
+        .build()
+        .unwrap();
+    let mut panes = RunPanes::default();
+
+    let output = crate::run_ui(&context, input(0.0, Vec::new()), |ui| {
+        emitter
+            .show_single_surface(SURFACE, ui, &mut panes)
+            .unwrap();
+    });
+    let (output, receipt) = output.into_parts();
+    output.drop_without_applying_deltas();
+    receipt.report(SurfacePresentationResult::Presented);
+    // Keep the real output and its lane intact, but deliver it to a foreign session.
+    std::mem::swap(&mut emitter.pass_settlement, &mut receiver.pass_settlement);
+    panes.calls.clear();
+    let before = receiver.version();
+
+    let (output, receipt) = crate::run_ui(&context, input(1.0, Vec::new()), |ui| {
+        let error = receiver
+            .show_single_surface(SURFACE, ui, &mut panes)
+            .expect_err("the session must reject an output from another session");
+        assert_eq!(error.kind(), DockspaceErrorKind::HostProtocol);
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<DockspaceErrorSource>()),
+            Some(DockspaceErrorSource::PresentationReport(_))
+        ));
+    })
+    .into_parts();
+    output.drop_without_applying_deltas();
+    receipt.report(SurfacePresentationResult::Dropped);
+    assert!(panes.calls.is_empty());
+    assert_eq!(receiver.version(), before);
+}
+
+#[test]
+fn single_surface_entry_points_reject_empty_multiple_and_mismatched_surfaces() {
+    let other = SurfaceId::new(2);
+    let single = DockspaceLayout::single_surface(
+        other,
+        RootId::new(1),
+        DockspaceNode::central_tabs([FIRST]),
+    )
+    .unwrap();
+    let multiple = DockspaceLayout::new([1, 2, 3].map(|id| {
+        DockspaceSurfaceLayout::new(
+            SurfaceId::new(id),
+            DockspaceRootLayout::new(
+                RootId::new(id),
+                DockspaceNode::central_tabs([ItemId::new(id)]),
+            ),
+        )
+    }))
+    .unwrap();
+    for (layout, expected) in [
+        (
+            DockspaceLayout::empty(),
+            DockspaceErrorSource::SingleSurfaceRequiresOne { count: 0 },
+        ),
+        (
+            multiple,
+            DockspaceErrorSource::SingleSurfaceRequiresOne { count: 3 },
+        ),
+        (
+            single,
+            DockspaceErrorSource::SurfaceOutsideRoster { surface: SURFACE },
+        ),
+    ] {
+        let context = Context::default();
+        let mut dockspace = Dockspace::builder("invalid-surface", layout)
+            .build()
+            .unwrap();
+        let mut panes = RunPanes::default();
+        let before = dockspace.version();
+        let error = dockspace
+            .run_single_surface_with_ui(
+                &context,
+                input(0.0, Vec::new()),
+                SURFACE,
+                &mut panes,
+                |_| {
+                    panic!("the owned run must reject the surface before invoking application UI");
+                },
+            )
+            .err()
+            .expect("owned run must reject the surface");
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(error.to_string(), expected.to_string());
+
+        context
+            .run_ui(input(0.0, Vec::new()), |ui| {
+                let error = dockspace
+                    .show_single_surface(SURFACE, ui, &mut panes)
+                    .unwrap_err();
+                assert_eq!(error.kind(), expected.kind());
+                assert_eq!(error.to_string(), expected.to_string());
+            })
+            .drop_without_applying_deltas();
+        assert!(panes.calls.is_empty());
+        assert_eq!(dockspace.version(), before);
     }
 }
 

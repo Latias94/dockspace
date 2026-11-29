@@ -1,17 +1,30 @@
-//! WGPU presentation and texture-delta ownership for the single-window runner.
+//! WGPU presentation for multiple winit windows sharing one egui context.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use crate::SurfacePresentationResult;
 use egui_wgpu::wgpu;
+use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
-use winit::window::Window;
+use winit::window::{Window, WindowId};
+
+use self::{
+    surface::{AcquiredFrame, SurfaceState},
+    textures::Textures,
+};
+use super::NativeError;
+#[cfg(all(test, target_os = "linux", feature = "x11"))]
+use super::WinitIntegration;
+
+mod surface;
+mod textures;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DropReason {
@@ -62,7 +75,7 @@ impl DropReason {
 struct DeviceHealth {
     lost: AtomicBool,
     lost_reason: Mutex<Option<String>>,
-    last_error: Mutex<Option<String>>,
+    uncaptured_errors: AtomicUsize,
 }
 
 impl DeviceHealth {
@@ -84,22 +97,22 @@ impl DeviceHealth {
         self.lost.store(true, Ordering::Release);
     }
 
-    fn record_uncaptured_error(&self, error: &wgpu::Error) {
-        let message = error.to_string();
-        if let Ok(mut guard) = self.last_error.lock() {
-            *guard = Some(message);
-        }
-        if matches!(error, wgpu::Error::OutOfMemory { .. }) {
-            self.record_device_lost(wgpu::DeviceLostReason::Unknown, error.to_string());
-        }
-    }
-
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
     }
 
     fn lost_reason(&self) -> Option<String> {
         self.lost_reason.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn frame_health(&self, errors_before: usize) -> Result<(), DropReason> {
+        if self.is_lost() {
+            Err(DropReason::DeviceLost)
+        } else if self.uncaptured_errors.load(Ordering::Acquire) != errors_before {
+            Err(DropReason::Validation)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -126,22 +139,82 @@ pub(super) enum RendererInitError {
     Wgpu(#[from] egui_wgpu::WgpuError),
 }
 
-// Fields are ordered in strict reverse dependency order so GPU resources tear
-// down cleanly: egui renderer -> surface -> queue -> device -> adapter -> instance.
-pub(super) struct WgpuRenderer {
-    pub(super) drop_reason: Option<DropReason>,
-    backend: wgpu::Backend,
-    clear_color: wgpu::Color,
-    health: Arc<DeviceHealth>,
-    pub(super) config: wgpu::SurfaceConfiguration,
-    needs_reconfigure: bool,
-    pub(super) pending_textures: egui::TexturesDelta,
-    renderer: egui_wgpu::Renderer,
-    surface: Option<wgpu::Surface<'static>>,
+impl From<RendererInitError> for NativeError {
+    fn from(error: RendererInitError) -> Self {
+        match error {
+            RendererInitError::Wgpu(error) => error.into(),
+            RendererInitError::SoftwareFallbackWebGpu => Self::Renderer(
+                egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(error.to_string()),
+            ),
+        }
+    }
+}
+
+type DeviceLostCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Configuration for a [`WgpuRenderer`] and its first window.
+#[derive(Clone)]
+pub struct WgpuRendererOptions {
+    /// Background under the first window's egui output.
+    pub clear_color: egui::Color32,
+    /// WGPU backends eligible for the shared adapter.
+    pub backends: wgpu::Backends,
+    display: OwnedDisplayHandle,
+    on_device_lost: Option<DeviceLostCallback>,
+}
+
+impl WgpuRendererOptions {
+    /// Uses the owned display handle from the window's winit event loop.
+    ///
+    /// The instance retains the handle for the lifetime of all attached surfaces.
+    /// The default backend set honors `WGPU_BACKEND` where supported. Otherwise
+    /// it enables the primary and GL backends on desktop and WebGPU and WebGL2
+    /// in a browser.
+    #[must_use]
+    pub fn new(display: OwnedDisplayHandle) -> Self {
+        Self {
+            display,
+            clear_color: egui::Color32::from_rgb(24, 26, 30),
+            backends: wgpu::Backends::from_env().unwrap_or(if cfg!(target_arch = "wasm32") {
+                wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
+            } else {
+                wgpu::Backends::PRIMARY | wgpu::Backends::GL
+            }),
+            on_device_lost: None,
+        }
+    }
+
+    /// Installs a notification callback for unrecoverable GPU failures.
+    ///
+    /// Use it to wake the event loop, then call
+    /// [`WgpuRenderer::check_device_health`] to retrieve the failure.
+    #[must_use]
+    pub fn with_device_lost_callback(
+        mut self,
+        callback: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_device_lost = Some(Arc::new(callback));
+        self
+    }
+}
+
+/// Presents egui output to winit windows on a shared GPU device.
+///
+/// All attached windows share the texture namespace of one [`egui::Context`].
+/// For each output, stage its texture changes and attempt to paint its window
+/// before producing the next output. Retry a dropped attempt with fresh output.
+pub struct WgpuRenderer {
+    // Rust drops fields in declaration order. Release every surface and its
+    // retained window before the renderers, device, and instance.
+    surfaces: HashMap<WindowId, SurfaceState>,
+    egui_renderers: HashMap<wgpu::TextureFormat, egui_wgpu::Renderer>,
     queue: wgpu::Queue,
-    pub(super) device: wgpu::Device,
-    _adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    adapter: wgpu::Adapter,
     instance: wgpu::Instance,
+    backend: wgpu::Backend,
+    health: Arc<DeviceHealth>,
+    textures: Textures,
 }
 
 fn is_software_fallback_webgpu_adapter(adapter_info: &wgpu::AdapterInfo) -> bool {
@@ -244,6 +317,49 @@ fn log_gpu_diagnostic(is_error: bool, message: &str) {
     }
 }
 
+fn monitor_device_health(
+    device: &wgpu::Device,
+    on_device_lost: Option<DeviceLostCallback>,
+) -> Arc<DeviceHealth> {
+    let health = Arc::new(DeviceHealth::default());
+    {
+        let health = Arc::clone(&health);
+        let on_device_lost = on_device_lost.clone();
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            log_gpu_diagnostic(true, &format!("Dockspace WGPU uncaptured error: {error}"));
+            if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+                let reason = error.to_string();
+                health.record_device_lost(wgpu::DeviceLostReason::Unknown, reason.clone());
+                if let Some(callback) = &on_device_lost {
+                    callback(reason);
+                }
+            }
+            health.uncaptured_errors.fetch_add(1, Ordering::Release);
+        }));
+    }
+    {
+        let health = Arc::clone(&health);
+        device.set_device_lost_callback(move |reason, message| {
+            if reason == wgpu::DeviceLostReason::Destroyed {
+                return;
+            }
+            log_gpu_diagnostic(
+                true,
+                &format!("Dockspace WGPU device lost ({reason:?}): {message}"),
+            );
+            health.record_device_lost(reason, message);
+            if let Some(callback) = &on_device_lost {
+                callback(
+                    health
+                        .lost_reason()
+                        .unwrap_or_else(|| "unknown graphics device loss".to_owned()),
+                );
+            }
+        });
+    }
+    health
+}
+
 async fn request_best_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'_>>,
@@ -280,92 +396,65 @@ async fn request_best_adapter(
 }
 
 impl WgpuRenderer {
-    pub(super) fn needs_another_frame(&self) -> bool {
-        self.drop_reason.is_none() && self.needs_reconfigure
-    }
-
-    #[cfg(all(feature = "web", target_arch = "wasm32"))]
-    pub(super) const fn backend(&self) -> wgpu::Backend {
-        self.backend
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) const fn backend_name(&self) -> &'static str {
-        backend_display_name(self.backend)
-    }
-
-    pub(super) fn device_lost_reason(&self) -> Option<String> {
-        self.health.is_lost().then(|| {
-            self.health
-                .lost_reason()
-                .unwrap_or_else(|| "unknown graphics device loss".to_owned())
-        })
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) async fn new(
-        display: OwnedDisplayHandle,
+    /// Creates the shared device and attaches the first window.
+    ///
+    /// On the web, when both WebGPU and WebGL2 are enabled, initialization
+    /// can fall back to WebGL2 until WebGPU claims the canvas. A fallback after
+    /// that point needs a fresh canvas, as managed by `run_web`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no compatible adapter, device, or surface can be
+    /// initialized for the first window.
+    pub async fn new(
         window: Arc<Window>,
-        clear_color: egui::Color32,
-        on_device_lost: impl Fn(String) + Send + Sync + 'static,
-    ) -> Result<Self, egui_wgpu::WgpuError> {
-        let backends =
-            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
-        match Self::new_with_backends_and_hooks(
-            display,
-            window,
-            clear_color,
-            backends,
-            false,
-            |_| {},
-            on_device_lost,
-        )
-        .await
+        options: WgpuRendererOptions,
+    ) -> Result<Self, NativeError> {
+        #[cfg(target_arch = "wasm32")]
+        let options = if options
+            .backends
+            .contains(wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL)
         {
-            Ok(renderer) => Ok(renderer),
-            Err(RendererInitError::Wgpu(error)) => Err(error),
-            Err(RendererInitError::SoftwareFallbackWebGpu) => {
-                unreachable!("desktop renderer never rejects software WebGPU adapters")
+            let webgpu = WgpuRendererOptions {
+                backends: wgpu::Backends::BROWSER_WEBGPU,
+                ..options.clone()
+            };
+            let mut canvas_claimed = false;
+            match Self::new_with_canvas_hook(Arc::clone(&window), webgpu, true, || {
+                canvas_claimed = true;
+            })
+            .await
+            {
+                Ok(renderer) => {
+                    renderer.check_device_health()?;
+                    return Ok(renderer);
+                }
+                Err(error) if canvas_claimed => return Err(error.into()),
+                Err(_) => WgpuRendererOptions {
+                    backends: wgpu::Backends::GL,
+                    ..options
+                },
             }
-        }
+        } else {
+            options
+        };
+        let renderer = Self::new_with_canvas_hook(window, options, false, || {}).await?;
+        renderer.check_device_health()?;
+        Ok(renderer)
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "x11"))]
-    pub(super) async fn new_with_backends(
-        display: OwnedDisplayHandle,
+    pub(super) async fn new_with_canvas_hook(
         window: Arc<Window>,
-        clear_color: egui::Color32,
-        backends: wgpu::Backends,
-    ) -> Result<Self, egui_wgpu::WgpuError> {
-        match Self::new_with_backends_and_hooks(
-            display,
-            window,
-            clear_color,
-            backends,
-            false,
-            |_| {},
-            |_| {},
-        )
-        .await
-        {
-            Ok(renderer) => Ok(renderer),
-            Err(RendererInitError::Wgpu(error)) => Err(error),
-            Err(RendererInitError::SoftwareFallbackWebGpu) => {
-                unreachable!("desktop renderer never rejects software WebGPU adapters")
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn new_with_backends_and_hooks(
-        display: OwnedDisplayHandle,
-        window: Arc<Window>,
-        clear_color: egui::Color32,
-        backends: wgpu::Backends,
+        options: WgpuRendererOptions,
         reject_software_webgpu: bool,
-        mut on_canvas_claim: impl FnMut(bool),
-        on_device_lost: impl Fn(String) + Send + Sync + 'static,
+        mut on_canvas_claim: impl FnMut(),
     ) -> Result<Self, RendererInitError> {
+        let WgpuRendererOptions {
+            clear_color,
+            backends,
+            display,
+            on_device_lost,
+        } = options;
         let descriptor = wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::from_build_config().with_env(),
@@ -384,7 +473,7 @@ impl WgpuRenderer {
         // succeed before claiming it; WebGL needs its canvas to select an adapter.
         #[cfg(target_arch = "wasm32")]
         let surface = if backends.contains(wgpu::Backends::GL) {
-            on_canvas_claim(true);
+            on_canvas_claim();
             Some(
                 instance
                     .create_surface(Arc::clone(&window))
@@ -427,73 +516,17 @@ impl WgpuRenderer {
                 Err(error) => return Err(egui_wgpu::WgpuError::from(error).into()),
             }
         };
-        let health = Arc::new(DeviceHealth::default());
-        let on_device_lost = Arc::new(on_device_lost);
-        {
-            let health = Arc::clone(&health);
-            let on_device_lost = Arc::clone(&on_device_lost);
-            device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-                let message = format!("Dockspace WGPU uncaptured error: {error}");
-                log_gpu_diagnostic(true, &message);
-                let is_oom = matches!(error, wgpu::Error::OutOfMemory { .. });
-                health.record_uncaptured_error(&error);
-                if is_oom {
-                    on_device_lost(error.to_string());
-                }
-            }));
-        }
-        {
-            let health = Arc::clone(&health);
-            device.set_device_lost_callback(move |reason, message| {
-                if reason == wgpu::DeviceLostReason::Destroyed {
-                    return;
-                }
-                let formatted = format!("Dockspace WGPU device lost ({reason:?}): {message}");
-                log_gpu_diagnostic(true, &formatted);
-                health.record_device_lost(reason, message);
-                on_device_lost(
-                    health
-                        .lost_reason()
-                        .unwrap_or_else(|| "unknown graphics device loss".to_owned()),
-                );
-            });
-        }
+        let health = monitor_device_health(&device, on_device_lost);
         let surface = match surface {
             Some(surface) => surface,
             None => {
-                on_canvas_claim(true);
+                on_canvas_claim();
                 instance
                     .create_surface(Arc::clone(&window))
                     .map_err(egui_wgpu::WgpuError::from)?
             }
         };
-        let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let size = window.inner_size();
-        let (width, height) = (
-            size.width.max(1).min(max_dim),
-            size.height.max(1).min(max_dim),
-        );
-        let capabilities = surface.get_capabilities(&adapter);
-        let format = egui_wgpu::preferred_framebuffer_format(&capabilities.formats)?;
-        let default_config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable)?;
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width,
-            height,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: preferred_frame_latency(cfg!(target_os = "ios")),
-            alpha_mode: select_opaque_alpha_mode(&capabilities.alpha_modes),
-            view_formats: vec![format],
-            ..default_config
-        };
-        let renderer = egui_wgpu::Renderer::new(
-            &device,
-            config.format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let surface = SurfaceState::new(surface, &adapter, clear_color)?;
         log_gpu_diagnostic(
             false,
             &format!(
@@ -503,142 +536,249 @@ impl WgpuRenderer {
                 adapter_info.device_type
             ),
         );
-        let [r, g, b, a] = egui::Rgba::from(clear_color).to_array();
         Ok(Self {
-            backend: adapter_info.backend,
-            clear_color: wgpu::Color {
-                r: f64::from(r),
-                g: f64::from(g),
-                b: f64::from(b),
-                a: f64::from(a),
-            },
-            drop_reason: None,
-            health,
-            config,
-            needs_reconfigure: true,
-            pending_textures: egui::TexturesDelta::default(),
-            renderer,
-            surface: Some(surface),
+            surfaces: HashMap::from([(window.id(), surface)]),
+            egui_renderers: HashMap::new(),
             queue,
             device,
-            _adapter: adapter,
+            adapter,
             instance,
+            backend: adapter_info.backend,
+            health,
+            textures: Textures::default(),
         })
     }
 
-    pub(super) fn paint(
+    /// Attaches another window from the renderer's winit event loop.
+    ///
+    /// An already attached window keeps its current surface and clear color.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shared device was lost, the surface cannot be
+    /// created, or the shared adapter cannot present to it.
+    pub fn attach_window(
         &mut self,
+        window: Arc<Window>,
+        clear_color: egui::Color32,
+    ) -> Result<(), NativeError> {
+        self.check_device_health()?;
+        let id = window.id();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.surfaces.entry(id) {
+            let surface = self
+                .instance
+                .create_surface(window)
+                .map_err(egui_wgpu::WgpuError::from)?;
+            entry.insert(SurfaceState::new(surface, &self.adapter, clear_color)?);
+        }
+        Ok(())
+    }
+
+    /// Releases the window's surface and any renderer format it alone used.
+    ///
+    /// The shared device and live egui textures stay available for other
+    /// windows and later attachments. An unknown ID has no effect.
+    pub fn detach_window(&mut self, id: WindowId) {
+        if let Some(surface) = self.surfaces.remove(&id) {
+            let format = surface.config.format;
+            drop(surface);
+            self.release_unused_format(format);
+        }
+    }
+
+    /// Records a window's physical size for the next paint attempt.
+    ///
+    /// Zero-sized windows drop frames until resized again. An unknown ID has no
+    /// effect.
+    pub fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
+        if let Some(surface) = self.surfaces.get_mut(&id) {
+            surface.resize(size);
+        }
+    }
+
+    /// Stages the next output's shared texture changes before painting it.
+    ///
+    /// Stage every output from the context in order, including outputs with
+    /// empty deltas. Dropped acquisitions retain changes for the next window
+    /// that can present.
+    pub fn stage_textures(&mut self, delta: egui::TexturesDelta) {
+        self.textures.stage(delta);
+    }
+
+    /// Attempts to present the current output to the attached window.
+    ///
+    /// A successful attempt submits rendering and hands the frame to WGPU for
+    /// presentation. An unattached ID or a mismatched window drops the frame.
+    pub fn paint(
+        &mut self,
+        id: WindowId,
         window: &Arc<Window>,
         pixels_per_point: f32,
         clipped_primitives: &[egui::ClippedPrimitive],
     ) -> SurfacePresentationResult {
-        self.paint_with_acquire(window, pixels_per_point, clipped_primitives, |surface| {
-            surface.get_current_texture()
+        self.paint_with_acquire(
+            id,
+            window,
+            pixels_per_point,
+            clipped_primitives,
+            |surface| surface.get_current_texture(),
+        )
+    }
+
+    /// Maximum texture side in pixels for this device.
+    #[must_use]
+    pub fn max_texture_side(&self) -> usize {
+        self.device.limits().max_texture_dimension_2d as usize
+    }
+
+    /// Suggested wait before retrying a recoverable drop or painting again
+    /// after a suboptimal presentation.
+    #[must_use]
+    pub fn repaint_delay(&self, id: WindowId) -> Option<Duration> {
+        if self.needs_another_frame(id) {
+            Some(Duration::ZERO)
+        } else {
+            self.drop_reason(id)
+                .filter(|reason| reason.needs_retry())
+                .map(DropReason::retry_delay)
+        }
+    }
+
+    /// Checks whether the shared GPU device can keep rendering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeError::DeviceLost`] after an unexpected device loss or
+    /// an out-of-memory error. All attached windows share this failure.
+    pub fn check_device_health(&self) -> Result<(), NativeError> {
+        if let Some(reason) = self.device_lost_reason() {
+            Err(NativeError::DeviceLost {
+                backend: self.backend_name(),
+                reason,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn drop_reason(&self, id: WindowId) -> Option<DropReason> {
+        self.surfaces.get(&id).and_then(|state| state.drop_reason)
+    }
+
+    pub(super) fn needs_another_frame(&self, id: WindowId) -> bool {
+        self.surfaces
+            .get(&id)
+            .is_some_and(|state| state.drop_reason.is_none() && state.needs_reconfigure)
+    }
+
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    pub(super) const fn backend(&self) -> wgpu::Backend {
+        self.backend
+    }
+
+    pub(super) const fn backend_name(&self) -> &'static str {
+        backend_display_name(self.backend)
+    }
+
+    pub(super) fn device_lost_reason(&self) -> Option<String> {
+        self.health.is_lost().then(|| {
+            self.health
+                .lost_reason()
+                .unwrap_or_else(|| "unknown graphics device loss".to_owned())
         })
+    }
+
+    fn release_unused_format(&mut self, format: wgpu::TextureFormat) {
+        if !self
+            .surfaces
+            .values()
+            .any(|state| state.config.format == format)
+        {
+            self.egui_renderers.remove(&format);
+        }
     }
 
     fn paint_with_acquire(
         &mut self,
+        id: WindowId,
         window: &Arc<Window>,
         pixels_per_point: f32,
         clipped_primitives: &[egui::ClippedPrimitive],
         acquire: impl FnOnce(&wgpu::Surface<'_>) -> wgpu::CurrentSurfaceTexture,
     ) -> SurfacePresentationResult {
-        self.drop_reason = None;
-        if self.health.is_lost() {
-            self.drop_reason = Some(DropReason::DeviceLost);
-            return SurfacePresentationResult::Dropped;
-        }
-        let size = window.inner_size();
-        let max_dim = self.device.limits().max_texture_dimension_2d;
-        let Some((width, height)) = clamped_surface_size(size, max_dim) else {
-            self.drop_reason = Some(DropReason::ZeroSized);
+        let Some(state) = self.surfaces.get_mut(&id).filter(|_| id == window.id()) else {
             return SurfacePresentationResult::Dropped;
         };
-        if self.surface.is_none() {
-            match self.instance.create_surface(Arc::clone(window)) {
-                Ok(surface) => self.surface = Some(surface),
-                Err(error) => {
-                    self.drop_reason = Some(DropReason::RecreationFailed);
-                    log_gpu_diagnostic(
-                        true,
-                        &format!("Failed to recreate the dockspace surface: {error}"),
-                    );
-                    return SurfacePresentationResult::Dropped;
-                }
-            }
-            self.needs_reconfigure = true;
-        }
-        let surface = self
-            .surface
-            .as_ref()
-            .expect("the surface was created above");
-        if self.needs_reconfigure || self.config.width != width || self.config.height != height {
-            self.config.width = width;
-            self.config.height = height;
-            surface.configure(&self.device, &self.config);
-            self.needs_reconfigure = false;
-        }
-        let frame = match acquire(surface) {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Reconfigure only after this frame has been presented and released.
-                self.needs_reconfigure = true;
-                frame
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.drop_reason = Some(DropReason::Outdated);
-                self.needs_reconfigure = true;
-                return SurfacePresentationResult::Dropped;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                self.drop_reason = Some(DropReason::Lost);
-                // Release the lost surface before creating its replacement next frame.
-                self.surface = None;
-                return SurfacePresentationResult::Dropped;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                self.drop_reason = Some(DropReason::TimedOut);
-                return SurfacePresentationResult::Dropped;
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                self.drop_reason = Some(DropReason::Occluded);
-                return SurfacePresentationResult::Dropped;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                self.drop_reason = Some(DropReason::Validation);
-                return SurfacePresentationResult::Dropped;
-            }
+        let old_format = state.config.format;
+        let errors_before = self.health.uncaptured_errors.load(Ordering::Acquire);
+        let frame = if self.health.is_lost() {
+            Err(DropReason::DeviceLost)
+        } else {
+            state.acquire(
+                &self.instance,
+                &self.adapter,
+                &self.device,
+                window,
+                pixels_per_point,
+                acquire,
+            )
         };
+        if state.config.format != old_format {
+            self.release_unused_format(old_format);
+        }
+        let outcome = frame
+            .and_then(|frame| self.present_frame(window, frame, clipped_primitives, errors_before));
+        self.surfaces
+            .get_mut(&id)
+            .expect("the painted surface is still attached")
+            .drop_reason = outcome.err();
+        if outcome.is_ok() {
+            SurfacePresentationResult::Presented
+        } else {
+            SurfacePresentationResult::Dropped
+        }
+    }
 
+    fn present_frame(
+        &mut self,
+        window: &Window,
+        frame: AcquiredFrame,
+        clipped_primitives: &[egui::ClippedPrimitive],
+        errors_before: usize,
+    ) -> Result<(), DropReason> {
+        self.health.frame_health(errors_before)?;
+        let AcquiredFrame {
+            texture,
+            format,
+            clear_color,
+            screen_descriptor,
+        } = frame;
         let mut queue_guard = RendererQueueGuard {
             queue: &self.queue,
             submitted: false,
         };
 
-        // Acquire before consuming any deltas. Failed acquisitions retain the initial font atlas,
-        // subsequent patches, and deferred frees until a later frame can upload and submit them.
-        for (id, image_deltas) in self.pending_textures.set.drain() {
-            for image_delta in image_deltas {
-                self.renderer
-                    .update_texture(&self.device, &self.queue, id, &image_delta);
-            }
-        }
-        let screen_descriptor =
-            effective_screen_descriptor(size, (width, height), pixels_per_point);
+        self.textures
+            .ensure_renderer(&self.device, &self.queue, &mut self.egui_renderers, format);
+        self.textures
+            .upload_pending(&self.device, &self.queue, &mut self.egui_renderers);
+        let renderer = self
+            .egui_renderers
+            .get_mut(&format)
+            .expect("the required texture format was initialized above");
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dockspace encoder"),
             });
-        let user_commands = self.renderer.update_buffers(
+        let user_commands = renderer.update_buffers(
             &self.device,
             &self.queue,
             &mut encoder,
             clipped_primitives,
             &screen_descriptor,
         );
-        let view = frame
+        let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         {
@@ -649,13 +789,13 @@ impl WgpuRenderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
-            self.renderer.render(
+            renderer.render(
                 &mut render_pass.forget_lifetime(),
                 clipped_primitives,
                 &screen_descriptor,
@@ -665,26 +805,20 @@ impl WgpuRenderer {
             .submit(user_commands.into_iter().chain([encoder.finish()]));
         queue_guard.submitted = true;
         // Current-frame draws may still reference these textures until submission.
-        for id in self.pending_textures.free.drain() {
-            self.renderer.free_texture(&id);
-        }
+        self.textures.free_pending(&mut self.egui_renderers);
+        self.health.frame_health(errors_before)?;
         window.pre_present_notify();
-        self.queue.present(frame);
+        self.queue.present(texture);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.device.poll(wgpu::PollType::Poll);
-        SurfacePresentationResult::Presented
+        self.health.frame_health(errors_before)
     }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
+mod multi_window_smoke;
+#[cfg(all(test, target_os = "linux", feature = "x11"))]
 mod recovery_tests;
-
-impl Drop for WgpuRenderer {
-    fn drop(&mut self) {
-        // The renderer and context are shutting down; no future frame will use these deltas.
-        self.pending_textures.clear();
-    }
-}
 
 #[cfg(test)]
 mod tests {

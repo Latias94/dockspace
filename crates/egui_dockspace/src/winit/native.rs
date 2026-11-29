@@ -9,13 +9,17 @@ use egui::Context;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     window::{Window, WindowAttributes, WindowId},
 };
 
 use super::{
-    FrameControl, NativeApp, NativeError, WinitIntegration, frame::HostWindow,
-    renderer::WgpuRenderer, repaint::RepaintRequest,
+    FrameControl, NativeApp, NativeError, RepaintRequest, WgpuRenderer, WgpuRendererOptions,
+    WinitIntegration,
+    frame::{
+        HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
+        schedule_repaint, set_repaint_wait,
+    },
 };
 
 const HIDDEN_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
@@ -130,19 +134,16 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
         let window =
             Arc::new(event_loop.create_window(self.options.window.clone().with_visible(false))?);
         let lost_proxy = self.proxy.clone();
-        let renderer = pollster::block_on(WgpuRenderer::new(
-            event_loop.owned_display_handle(),
-            Arc::clone(&window),
-            self.options.clear_color,
-            move |reason| {
-                let _ = lost_proxy.send_event(UserEvent::DeviceLost(reason));
-            },
-        ))?;
+        let mut options = WgpuRendererOptions::new(event_loop.owned_display_handle());
+        options.clear_color = self.options.clear_color;
+        let options = options.with_device_lost_callback(move |reason| {
+            let _ = lost_proxy.send_event(UserEvent::DeviceLost(reason));
+        });
+        let renderer = pollster::block_on(WgpuRenderer::new(Arc::clone(&window), options))?;
         let mut integration = WinitIntegration::new(self.context.clone(), &window, event_loop);
         #[cfg(feature = "accesskit")]
         integration.init_accesskit(event_loop, &window, self.proxy.clone());
-        integration
-            .set_max_texture_side(renderer.device.limits().max_texture_dimension_2d as usize);
+        integration.set_max_texture_side(renderer.max_texture_side());
         let proxy = self.proxy.clone();
         self.context.set_request_repaint_callback(move |request| {
             // Capture the deadline when requested, so queueing cannot restart its delay.
@@ -208,23 +209,11 @@ impl<A: NativeApp + ?Sized> Runner<'_, A> {
     }
 
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
-        if event_loop.exiting() {
-            return;
+        let window = self.window.as_ref().map(|state| state.window.as_ref());
+        if schedule_repaint(event_loop, window, &mut self.repaint, needs_direct_update) {
+            self.redraw(event_loop);
+            set_repaint_wait(event_loop, self.repaint.deadline());
         }
-        if self.repaint.take_due(Instant::now()) {
-            if let Some(state) = &self.window {
-                if needs_direct_update(&state.window) {
-                    self.redraw(event_loop);
-                } else {
-                    state.window.request_redraw();
-                }
-            }
-        }
-        event_loop.set_control_flow(
-            self.repaint
-                .deadline()
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-        );
     }
 }
 
@@ -240,27 +229,21 @@ impl<A: NativeApp + ?Sized> ApplicationHandler<UserEvent> for Runner<'_, A> {
         let Some(state) = &mut self.window else {
             return;
         };
-        if state.window.id() != id {
-            return;
-        }
-        if matches!(event, WindowEvent::Destroyed) {
-            event_loop.exit();
-            return;
-        }
-        if matches!(event, WindowEvent::RedrawRequested) {
-            self.redraw(event_loop);
-            self.schedule(event_loop);
-            return;
-        }
-        let response = state.integration.on_window_event(&state.window, &event);
-        if response.repaint
-            || matches!(
-                event,
-                WindowEvent::Resized(_) | WindowEvent::Occluded(false)
-            )
-        {
-            self.repaint.resume();
-            self.repaint.request(Instant::now());
+        match process_window_event(
+            &state.window,
+            &mut state.integration,
+            id,
+            &event,
+            &mut self.repaint,
+        ) {
+            WindowUpdate::Ignored => return,
+            WindowUpdate::Destroyed => event_loop.exit(),
+            WindowUpdate::Redraw => self.redraw(event_loop),
+            WindowUpdate::Input => {
+                if let WindowEvent::Resized(size) = event {
+                    state.renderer.resize(id, size);
+                }
+            }
         }
         self.schedule(event_loop);
     }
@@ -268,9 +251,7 @@ impl<A: NativeApp + ?Sized> ApplicationHandler<UserEvent> for Runner<'_, A> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Repaint(request) => {
-                if request.is_current(&self.context) {
-                    self.repaint.request(request.deadline);
-                }
+                request_current_root_repaint(request, &self.context, &mut self.repaint);
             }
             UserEvent::DeviceLost(reason) => {
                 let backend = self
