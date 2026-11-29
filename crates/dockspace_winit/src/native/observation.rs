@@ -1,7 +1,7 @@
 use dockspace::geometry::{GeometryError, PhysicalRect, PhysicalSize, ScaleFactor};
 use dockspace::runtime::native::{
     NativeWindowClientGeometry, NativeWindowFacts, NativeWindowFactsSample,
-    compile_native_window_facts,
+    NativeWindowPresentationState, compile_native_window_facts,
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize as WindowSize};
 use winit::window::Window;
@@ -11,6 +11,8 @@ use winit::window::Window;
 /// `presentation_scale` is the renderer's actual pixels per logical point,
 /// including application zoom. It is independent of the native DPI scale.
 /// Missing desktop positions, visibility and zero-sized drawables remain unknown.
+/// Minimization is queried only on Windows. On macOS, AppKit's visibility is
+/// reported directly as visible or hidden.
 /// This does not infer input pass-through, create readiness, close state, focus,
 /// usable monitor work areas or presentation from a platform command.
 ///
@@ -32,7 +34,11 @@ pub fn observe_window(
             outer_position: window.outer_position().ok(),
             native_scale: window.scale_factor(),
             visible: window.is_visible(),
+            // Querying minimization through winit can deadlock on macOS.
+            #[cfg(target_os = "windows")]
             minimized: window.is_minimized(),
+            #[cfg(not(target_os = "windows"))]
+            minimized: None,
         },
         presentation_scale,
     )
@@ -74,14 +80,19 @@ fn facts(
     } else {
         None
     };
-    Ok(compile_native_window_facts(NativeWindowFactsSample {
+    let facts = compile_native_window_facts(NativeWindowFactsSample {
         client,
         outer_bounds,
         native_scale: Some(ScaleFactor::new(sample.native_scale)?),
         presentation_scale: Some(presentation_scale),
         visible: sample.visible,
         minimized: sample.minimized,
-    }))
+    });
+    if cfg!(target_os = "macos") && sample.visible == Some(true) && sample.minimized.is_none() {
+        // AppKit reports actual window visibility via NSWindow::isVisible.
+        return Ok(facts.with_presentation(NativeWindowPresentationState::Visible));
+    }
+    Ok(facts)
 }
 
 fn rect(
@@ -99,7 +110,6 @@ fn rect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dockspace::runtime::native::NativeWindowPresentationState;
 
     fn sample() -> Sample {
         Sample {
@@ -146,11 +156,32 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn zero_sized_drawable_and_partial_visibility_do_not_manufacture_ready_geometry() {
+    fn appkit_visibility_is_observed_without_querying_minimization() {
+        let scale = ScaleFactor::new(2.0).unwrap();
+        for (visible, expected) in [
+            (true, NativeWindowPresentationState::Visible),
+            (false, NativeWindowPresentationState::Hidden),
+        ] {
+            let observation = Sample {
+                visible: Some(visible),
+                minimized: None,
+                ..sample()
+            };
+            assert_eq!(
+                facts(observation, scale).unwrap().observed_presentation(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_sized_drawable_does_not_manufacture_ready_geometry() {
         let mut observation = sample();
         observation.client_size = WindowSize::new(0, 600);
         observation.outer_size = WindowSize::new(816, 0);
+        observation.visible = None;
         observation.minimized = None;
         let scale = ScaleFactor::new(2.0).unwrap();
         assert_eq!(

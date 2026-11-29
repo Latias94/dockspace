@@ -6,13 +6,19 @@ use dockspace::{model::DockMoveSource, model::NativeWindowPlacement, runtime::Do
 
 use super::{AppResult, host::Host, workspace};
 
+pub(super) const ROOT_SHUTDOWN: &str = if cfg!(target_os = "macos") {
+    "hidden-root shutdown"
+} else {
+    "minimized-root shutdown"
+};
+
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Detach,
     DockBack,
     CloseChild,
     Quit,
-    MinimizeMain,
+    MakeMainUnavailable,
 }
 
 pub(super) struct Smoke {
@@ -83,12 +89,12 @@ impl Smoke {
                 Some(Command::Detach)
             }
             6 if child_presented => {
-                if host.creations != 4 || host.windows.len() != 2 {
+                if host.creations != 4 || host.native.windows().len() != 2 {
                     return Err("native recreation did not retain exactly the main window and a fresh child".into());
                 }
-                Some(Command::MinimizeMain)
+                Some(Command::MakeMainUnavailable)
             }
-            7 if host.root_minimized() => Some(Command::Quit),
+            7 if host.root_unavailable_for_recovery() => Some(Command::Quit),
             _ => None,
         };
         if command.is_some() {
@@ -98,7 +104,12 @@ impl Smoke {
                 (_, Some(Command::DockBack)) => "Dock Back after recovery scene is ready",
                 (_, Some(Command::CloseChild)) => "close child and recover its content",
                 (_, Some(Command::Quit)) => "drain child and root before exit",
-                (_, Some(Command::MinimizeMain)) => "minimize the recovery window before shutdown",
+                (_, Some(Command::MakeMainUnavailable)) if cfg!(target_os = "macos") => {
+                    "hide the recovery window before shutdown"
+                }
+                (_, Some(Command::MakeMainUnavailable)) => {
+                    "minimize the recovery window before shutdown"
+                }
                 _ => unreachable!(),
             };
             println!("multiview smoke: {action}");

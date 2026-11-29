@@ -42,7 +42,7 @@ struct App {
 
 impl App {
     fn create_root(&mut self, event_loop: &ActiveEventLoop) -> AppResult<()> {
-        if !self.host.windows.is_empty() || self.shutdown.is_some() {
+        if !self.host.native.windows().is_empty() || self.shutdown.is_some() {
             return Ok(());
         }
         let window = event_loop.create_window(
@@ -62,10 +62,13 @@ impl App {
         let [binding] = report.native_bindings() else {
             return Err("native root registration did not produce one binding".into());
         };
-        self.host.windows.insert(*binding, id, state)?;
+        self.host
+            .native
+            .insert(*binding, id, state, None)
+            .map_err(|(error, _)| error)?;
         self.host.accept(&mut self.session, report)?;
         self.advance(event_loop)?;
-        for (_, _, state) in self.host.windows.iter() {
+        for (_, _, state) in self.host.native.windows().iter() {
             state.window.request_redraw();
         }
         Ok(())
@@ -115,10 +118,13 @@ impl App {
                         .publish_native_close(child, NativeCloseState::Requested, None)?;
                 }
             }
-            Command::MinimizeMain => {
+            Command::MakeMainUnavailable => {
                 let child = self.host.child();
-                for (binding, _, state) in self.host.windows.iter() {
+                for (binding, _, state) in self.host.native.windows().iter() {
                     if Some(binding) != child {
+                        #[cfg(target_os = "macos")]
+                        state.window.set_visible(false);
+                        #[cfg(not(target_os = "macos"))]
                         state.window.set_minimized(true);
                     }
                 }
@@ -131,14 +137,15 @@ impl App {
     fn draw(
         &mut self,
         event_loop: &ActiveEventLoop,
+        id: WindowId,
         binding: NativeWindowBinding,
     ) -> AppResult<()> {
-        if let Some(state) = self.host.windows.get_mut(binding) {
-            state.apply_initial_placement()?;
-        }
+        self.host
+            .native
+            .retry_initial_placement(id, WindowState::window_for_initial_placement)?;
         self.advance(event_loop)?;
         let child = self.host.child() == Some(binding);
-        let Some(state) = self.host.windows.get_mut(binding) else {
+        let Some(state) = self.host.native.window_mut(binding) else {
             return Ok(());
         };
         let size = state.window.inner_size();
@@ -196,7 +203,7 @@ impl App {
         event: WindowEvent,
     ) -> AppResult<()> {
         if matches!(event, WindowEvent::Destroyed) {
-            if let Some(binding) = self.host.windows.binding(id) {
+            if let Some(binding) = self.host.native.windows().binding(id) {
                 self.host.retire(&self.session, binding, None)?;
             }
             if self.host.destroyed(id) {
@@ -204,11 +211,11 @@ impl App {
             }
             return Ok(());
         }
-        let Some(binding) = self.host.windows.binding(id) else {
+        let Some(binding) = self.host.native.windows().binding(id) else {
             return Ok(());
         };
         match event {
-            WindowEvent::RedrawRequested => self.draw(event_loop, binding)?,
+            WindowEvent::RedrawRequested => self.draw(event_loop, id, binding)?,
             WindowEvent::CloseRequested => {
                 let command = if self.host.child() == Some(binding) {
                     Command::CloseChild
@@ -241,7 +248,7 @@ impl App {
             | WindowEvent::Moved(_)
             | WindowEvent::Occluded(_) => {
                 self.advance(event_loop)?;
-                if let Some(state) = self.host.windows.get(binding) {
+                if let Some(state) = self.host.native.windows().get(binding) {
                     state.window.request_redraw();
                 }
             }
@@ -266,7 +273,8 @@ impl App {
         {
             let root = self
                 .host
-                .windows
+                .native
+                .windows()
                 .iter()
                 .next()
                 .map(|(binding, _, _)| binding);
@@ -288,7 +296,8 @@ impl App {
                         );
                     }
                     println!(
-                        "multiview smoke passed: failed preparation cleanup, three live children, exact presentation, Dock Back, close recovery and minimized-root shutdown"
+                        "multiview smoke passed: failed preparation cleanup, three live children, exact presentation, Dock Back, close recovery and {}",
+                        smoke::ROOT_SHUTDOWN
                     );
                 }
                 event_loop.exit();
@@ -302,11 +311,11 @@ impl App {
             .chain(self.shutdown)
             .min();
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(format!("multiview lifecycle timed out: windows={}, creations={}, destructions={}, idle={}, pending_create={}, inspector_surface={:?}", self.host.windows.len(), self.host.creations, self.host.destructions, self.host.idle(), self.session.has_pending_native_create(), self.session.view().item(workspace::INSPECTOR).map(|item| item.surface())).into());
+            return Err(format!("multiview lifecycle timed out: windows={}, creations={}, destructions={}, idle={}, pending_create={}, inspector_surface={:?}", self.host.native.windows().len(), self.host.creations, self.host.destructions, self.host.idle(), self.session.has_pending_native_create(), self.session.view().item(workspace::INSPECTOR).map(|item| item.surface())).into());
         }
         let wake = if self.smoke.is_some() {
-            // Poll only the finite OS exercise, including asynchronous minimize
-            // completion. Ordinary interactive use has no polling loop.
+            // Poll only the finite OS exercise, including the recovery window's
+            // visibility change. Ordinary interactive use has no polling loop.
             deadline
                 .into_iter()
                 .chain([Instant::now() + Duration::from_millis(50)])

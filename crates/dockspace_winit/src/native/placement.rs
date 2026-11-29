@@ -87,6 +87,7 @@ pub fn request_outer_bounds(
     let before = window.inner_size();
     let observed_outer = window.outer_size();
     let after = window.inner_size();
+    #[cfg(target_os = "windows")]
     if window.is_minimized() == Some(true) {
         return Err(WindowPlacementError::GeometryUnavailable {
             client: before,

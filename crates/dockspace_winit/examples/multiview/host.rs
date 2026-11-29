@@ -1,24 +1,19 @@
 //! Physical resources and OS observations, separate from the docking workspace.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    num::NonZeroU32,
-    rc::Rc,
-};
+use std::{num::NonZeroU32, rc::Rc};
 
 use dockspace::{
     close::CloseDecision,
     geometry::{PhysicalRect, ScaleFactor},
-    host::{NativeReportDigest, NativeWindowRetirementState},
     runtime::{
         DockspaceSession, HostFrameReport,
         close::{DockspaceClosePhase, DockspaceClosePlan},
         native::{
             NativeCloseDisposition, NativeCloseEffectAcknowledgement, NativeCloseState,
             NativeCreateEffectAcknowledgement, NativeCreateReadiness, NativeDispatchFailure,
-            NativeEffectAcknowledgement, NativeEffectOperation, NativeEffectRequest,
-            NativeHostErrorKind, NativeSurfaceCloseAction, NativeSurfaceRole,
-            NativeUnsupportedReason, NativeWindowBinding, NativeWindowFacts, NativeWorkAreaRoster,
+            NativeEffectAcknowledgement, NativeEffectOperation, NativeSurfaceCloseAction,
+            NativeSurfaceRole, NativeUnsupportedReason, NativeWindowBinding, NativeWindowFacts,
+            NativeWindowPresentationState, NativeWorkAreaRoster,
         },
     },
 };
@@ -28,10 +23,7 @@ use dockspace_winit::{
         event_loop::{ActiveEventLoop, OwnedDisplayHandle},
         window::{Window, WindowId},
     },
-    native::{
-        NativeWindows, WindowPlacementError, observe_window, request_outer_bounds,
-        window_attributes,
-    },
+    native::{NativeWindowHost, observe_window, window_attributes},
 };
 
 use super::{AppResult, workspace};
@@ -44,7 +36,6 @@ pub(super) struct WindowState {
     create: Option<NativeCreateEffectAcknowledgement>,
     child: bool,
     failure: Option<String>,
-    pending_placement: Option<PhysicalRect>,
 }
 
 impl WindowState {
@@ -63,7 +54,6 @@ impl WindowState {
             create: None,
             child,
             failure,
-            pending_placement: None,
         };
         state.prepare();
         state
@@ -96,38 +86,38 @@ impl WindowState {
         self.failure.as_deref()
     }
 
-    pub fn apply_initial_placement(&mut self) -> AppResult<()> {
-        let Some(bounds) = self.pending_placement else {
-            return Ok(());
-        };
-        if self.failure.is_some() || self.window.is_visible() != Some(true) {
-            return Ok(());
+    pub fn window_for_initial_placement(&self) -> Option<&Window> {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        if self.window.is_minimized() == Some(true) {
+            return None;
         }
-        match request_outer_bounds(&self.window, bounds) {
-            Ok(_) => self.pending_placement = None,
-            Err(
-                WindowPlacementError::GeometryChanged { .. }
-                | WindowPlacementError::GeometryUnavailable { .. },
-            ) => {
-                self.window.request_redraw();
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
+        self.failure.is_none().then_some(self.window.as_ref())
     }
 
-    fn facts(&mut self) -> AppResult<NativeWindowFacts> {
+    fn facts(&mut self, placement_pending: bool) -> AppResult<NativeWindowFacts> {
         self.prepare();
         let mut facts =
             observe_window(&self.window, ScaleFactor::new(self.window.scale_factor())?)?;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            // On X11 the window manager reports minimization independently of mapping.
+            facts = match (self.window.is_visible(), self.window.is_minimized()) {
+                (_, Some(true)) => {
+                    facts.with_presentation(NativeWindowPresentationState::Minimized)
+                }
+                (Some(true), Some(false)) => {
+                    facts.with_presentation(NativeWindowPresentationState::Visible)
+                }
+                _ => facts,
+            };
+        }
         if self.child {
             facts = facts.with_create_readiness(
                 if self.failure.is_some() {
                     NativeCreateReadiness::Failed
-                } else if self.pending_placement.is_none()
+                } else if !placement_pending
                     && self.prepared_size.is_some()
-                    && self.window.is_visible() == Some(true)
-                    && self.window.is_minimized() == Some(false)
+                    && facts.observed_presentation() == Some(NativeWindowPresentationState::Visible)
                 {
                     NativeCreateReadiness::Prepared
                 } else {
@@ -141,11 +131,7 @@ impl WindowState {
 }
 
 pub(super) struct Host {
-    pub windows: NativeWindows<WindowState>,
-    effects: VecDeque<NativeEffectRequest>,
-    retiring: BTreeMap<WindowId, NativeWindowRetirementState>,
-    pending_records: bool,
-    last_snapshot: Vec<(NativeWindowBinding, NativeWindowFacts)>,
+    pub native: NativeWindowHost<WindowState>,
     close_action: NativeSurfaceCloseAction,
     close_plans: Vec<DockspaceClosePlan>,
     pub creations: usize,
@@ -156,11 +142,7 @@ pub(super) struct Host {
 impl Host {
     pub fn new() -> Self {
         Self {
-            windows: NativeWindows::new(),
-            effects: VecDeque::new(),
-            retiring: BTreeMap::new(),
-            pending_records: false,
-            last_snapshot: Vec::new(),
+            native: NativeWindowHost::new(),
             close_action: NativeSurfaceCloseAction::RecoverPresentation,
             close_plans: Vec::new(),
             creations: 0,
@@ -174,12 +156,10 @@ impl Host {
         session: &mut DockspaceSession,
         mut report: HostFrameReport,
     ) -> AppResult<()> {
-        // Retain the entire ordered suffix before doing anything fallible.
-        let mut digest = NativeReportDigest::take_from(&mut report);
-        self.effects.extend(digest.take_effects());
-        for retired in digest.apply_to_windows(&mut self.windows)? {
+        let (digest, retired_placements) = self.native.accept_report(&mut report)?;
+        // The example settles every paint output synchronously before accepting reports.
+        for retired in retired_placements {
             session.report_native_binding_quiescence(retired)?;
-            self.pending_records = true;
         }
         for plan in digest.close_plans() {
             if self.close_action == NativeSurfaceCloseAction::RetainLayout
@@ -191,61 +171,32 @@ impl Host {
         for close in digest.close_requests() {
             if close.binding().surface() != workspace::MAIN {
                 session.request_native_surface_close(*close, self.close_action)?;
-                self.pending_records = true;
             }
         }
-        for (binding, _) in digest.dirty_windows(session, &self.windows) {
-            if let Some(state) = self.windows.get(binding) {
+        for (binding, _) in digest.dirty_windows(session, self.native.windows()) {
+            if let Some(state) = self.native.windows().get(binding) {
                 state.window.request_redraw();
             }
         }
         Ok(())
     }
 
-    /// Publishes complete observations only when all physical resources can be
-    /// sampled, or their destruction has actually been delivered by winit.
-    pub fn observe(&mut self, session: &mut DockspaceSession) -> AppResult<bool> {
-        if self
-            .retiring
-            .values()
-            .any(|entry| !entry.is_native_destroyed())
-        {
-            return Ok(false);
-        }
-        let mut facts = Vec::new();
-        for (binding, _, state) in self.windows.iter_mut() {
-            facts.push((binding, state.facts()?));
-        }
-        for entry in self.retiring.values() {
-            if let Some(destroyed) = entry.destruction_facts() {
-                facts.push((entry.window(), destroyed));
-            }
-        }
-        if facts == self.last_snapshot {
-            return Ok(false);
-        }
-        session
-            .report_managed_native_snapshot(facts.iter().copied(), NativeWorkAreaRoster::Unknown)?;
-        self.last_snapshot = facts;
-        Ok(true)
-    }
-
     /// Commits observations and drains destroyed routes, including bounded ingress retries.
     pub fn settle_observations(&mut self, session: &mut DockspaceSession) -> AppResult<()> {
         loop {
-            self.observe(session)?;
-            let report = workspace::idle(session)?;
-            self.records_committed();
-            self.accept(session, report)?;
-            // observe() withholds a complete snapshot until every destruction arrives.
-            if self
-                .retiring
-                .values()
-                .all(NativeWindowRetirementState::is_native_destroyed)
-            {
-                self.drain_destroyed(session)?;
+            if self.native.observe(
+                session,
+                NativeWorkAreaRoster::Unknown,
+                |_, state, pending| state.facts(pending),
+            )? {
+                for (_, _, state) in self.native.iter_mut() {
+                    state.create = None;
+                }
             }
-            if !self.pending_records {
+            let report = workspace::idle(session)?;
+            self.accept(session, report)?;
+            self.native.drain_retirements(session)?;
+            if !session.has_pending_native_input() {
                 return Ok(());
             }
         }
@@ -271,7 +222,7 @@ impl Host {
             self.close_plans.clear();
             self.accept(session, report)?;
         }
-        while let Some(request) = self.effects.pop_front() {
+        while let Some(request) = self.native.take_next_effect() {
             let operation = request.operation().clone();
             match operation {
                 NativeEffectOperation::CreateWindow {
@@ -307,7 +258,6 @@ impl Host {
                         WindowState::new(event_loop, window, role == NativeSurfaceRole::Child);
                     // X11 decorations and client size can change during mapping.
                     // Process initial window events before compensating their extents.
-                    state.pending_placement = Some(placement);
                     if std::mem::take(&mut self.fail_next_preparation) {
                         state.surface = None;
                         state.prepared_size = None;
@@ -321,7 +271,9 @@ impl Host {
                     };
                     state.create = Some(ack);
                     state.window.request_redraw();
-                    self.windows.insert(binding, id, state)?;
+                    self.native
+                        .insert(binding, id, state, Some(placement))
+                        .map_err(|(error, _)| error)?;
                     self.creations += 1;
                 }
                 NativeEffectOperation::ReleaseChild { binding }
@@ -370,7 +322,7 @@ impl Host {
                     let _ = request.begin_dispatch().accepted();
                 }
                 NativeEffectOperation::RequestFocus { binding } => {
-                    if let Some(state) = self.windows.get(binding) {
+                    if let Some(state) = self.native.windows().get(binding) {
                         let dispatch = request.begin_dispatch();
                         state.window.focus_window();
                         let _ = dispatch.accepted();
@@ -397,14 +349,11 @@ impl Host {
         close: Option<NativeCloseEffectAcknowledgement>,
     ) -> AppResult<()> {
         let state = self
-            .windows
-            .remove(binding)
+            .native
+            .retire_window(session, binding, close)
             .ok_or("retiring window resources are missing")?;
-        let id = state.window.id();
-        let mut retirement = NativeWindowRetirementState::from_session(session, binding, close);
         // All outputs in this synchronous example are already settled before retiring.
-        retirement.mark_outputs_retired();
-        self.retiring.insert(id, retirement);
+        self.native.mark_outputs_retired(binding);
         // No window clones or deferred renderer work survive this point. This
         // is a close command; only the later Destroyed event proves destruction.
         drop(state);
@@ -412,65 +361,20 @@ impl Host {
     }
 
     pub fn destroyed(&mut self, id: WindowId) -> bool {
-        let Some(entry) = self.retiring.get_mut(&id) else {
+        let Some(binding) = self.native.record_destroyed(id) else {
             return false;
         };
-        entry.mark_native_destroyed();
-        entry.mark_callbacks_sealed();
+        self.native.mark_callbacks_sealed(binding);
         self.destructions += 1;
         true
     }
 
-    pub fn drain_destroyed(&mut self, session: &mut DockspaceSession) -> AppResult<()> {
-        let destroyed: Vec<_> = self
-            .retiring
-            .iter()
-            .filter_map(|(id, entry)| entry.is_ready_for_quiescence().then_some(*id))
-            .collect();
-        for id in destroyed {
-            let entry = self
-                .retiring
-                .get_mut(&id)
-                .ok_or("destroyed route is missing")?;
-            // All outputs were synchronously settled and the final OS event is
-            // consumed. Retain the unrecorded suffix if ingress is full.
-            let remaining_before = entry.placements().len();
-            match entry.report_quiescence_if_ready(session) {
-                Ok(true) => {
-                    if entry.placements().len() < remaining_before {
-                        self.pending_records = true;
-                    }
-                    let window = entry.window();
-                    self.last_snapshot.retain(|(binding, _)| *binding != window);
-                    self.retiring.remove(&id);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    if entry.placements().len() < remaining_before {
-                        self.pending_records = true;
-                    }
-                    if error.native_kind() == Some(NativeHostErrorKind::InputCapacity)
-                        && self.pending_records
-                    {
-                        return Ok(());
-                    }
-                    return Err(error.into());
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn idle(&self) -> bool {
-        self.retiring.is_empty() && !self.has_work()
+        !self.native.has_retiring_windows() && !self.has_work()
     }
 
     pub fn has_work(&self) -> bool {
-        !self.effects.is_empty() || self.pending_records || !self.close_plans.is_empty()
-    }
-
-    pub fn records_committed(&mut self) {
-        self.pending_records = false;
+        self.native.has_pending_effects() || !self.close_plans.is_empty()
     }
 
     pub fn begin_shutdown(&mut self) {
@@ -479,21 +383,34 @@ impl Host {
         self.close_action = NativeSurfaceCloseAction::RetainLayout;
     }
 
-    pub fn root_minimized(&self) -> bool {
-        self.windows
+    pub fn root_unavailable_for_recovery(&self) -> bool {
+        self.native
+            .windows()
             .iter()
-            .any(|(_, _, state)| !state.child && state.window.is_minimized() == Some(true))
+            .filter(|(_, _, state)| !state.child)
+            .any(|(_, _, state)| {
+                #[cfg(target_os = "macos")]
+                {
+                    state.window.is_visible() == Some(false)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    state.window.is_minimized() == Some(true)
+                }
+            })
     }
 
     pub fn child(&self) -> Option<NativeWindowBinding> {
-        self.windows
+        self.native
+            .windows()
             .iter()
             .find_map(|(binding, _, state)| state.child.then_some(binding))
     }
 
     pub fn child_placement(&self) -> AppResult<PhysicalRect> {
         let (_, _, root) = self
-            .windows
+            .native
+            .windows()
             .iter()
             .find(|(_, _, state)| !state.child)
             .ok_or("main window is missing")?;
@@ -508,6 +425,3 @@ impl Host {
         )?)
     }
 }
-
-#[cfg(test)]
-mod tests;
