@@ -426,10 +426,15 @@ impl InteractionState {
             && existing.public.tab_strip == tab_strip
         {
             let existing = existing.public.clone();
-            self.active_drag_mut(session)
+            let target = &mut self
+                .active_drag_mut(session)
                 .map_err(|_| InteractionCounterError::StateInvariant)?
-                .target
-                .set_acquisition(acquisition);
+                .target;
+            target
+                .preview_mut()
+                .ok_or(InteractionCounterError::StateInvariant)?
+                .live_native_placement = None;
+            target.set_acquisition(acquisition);
             return Ok((existing, false));
         }
         let sequence = self
@@ -453,12 +458,27 @@ impl InteractionState {
             PublishedPreview {
                 public: preview.clone(),
                 proof,
-                painted: false,
+                presented_on: None,
                 target_layout_basis: None,
+                live_native_placement: None,
             },
             acquisition,
         );
         Ok((preview, true))
+    }
+
+    pub(crate) fn set_live_native_placement(
+        &mut self,
+        session: DragSessionId,
+        placement: crate::platform::coordinates::TearOffPlacementProof,
+    ) -> Result<InteractionPreview, InteractionRejection> {
+        let preview = self
+            .active_drag_mut(session)?
+            .target
+            .preview_mut()
+            .ok_or(InteractionRejection::PreviewMissing)?;
+        preview.live_native_placement = Some(placement);
+        Ok(preview.public.clone())
     }
 
     pub(crate) fn bind_preview_layout_basis(
@@ -549,7 +569,7 @@ impl InteractionState {
 
     pub(crate) fn observe_presented_preview(
         &mut self,
-        surface: SurfaceId,
+        scene: SurfaceSceneStamp,
         token: PreviewToken,
     ) -> bool {
         let ActiveGesture::Dragging(drag) = &mut self.active else {
@@ -558,11 +578,11 @@ impl InteractionState {
         let Some(preview) = drag.target.preview_mut() else {
             return false;
         };
-        if preview.public.token != token || preview.public.visual.surface() != surface {
+        if preview.public.token != token || preview.public.visual.surface() != scene.surface() {
             return false;
         }
-        let changed = !preview.painted;
-        preview.painted = true;
+        let changed = !preview.painted();
+        preview.presented_on = Some(scene);
         changed
     }
 

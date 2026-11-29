@@ -95,8 +95,9 @@ impl DockspaceSession {
     pub fn native_drag_tear_off_preview(&self) -> Option<NativeDragTearOffPreview<'_>> {
         let drag = self.committed_desktop_drag()?;
         let reservation = drag.journal_presentation_reservation?;
+        let published = drag.preview();
         let (preview_kind, target_surface, placement) =
-            match drag.preview().map(|preview| preview.public().visual()) {
+            match published.map(|preview| preview.public().visual()) {
                 Some(&PreviewVisual::Native {
                     target_surface,
                     placement,
@@ -104,7 +105,11 @@ impl DockspaceSession {
                 }) => (
                     NativeDragPreviewKind::Native,
                     target_surface,
-                    Some(placement),
+                    Some(
+                        published
+                            .and_then(|preview| preview.native_placement())
+                            .map_or(placement, |proof| proof.physical_rect()),
+                    ),
                 ),
                 Some(&PreviewVisual::Dock { surface, .. }) => {
                     (NativeDragPreviewKind::Dock, surface, None)

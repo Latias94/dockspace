@@ -519,7 +519,7 @@ fn desktop_handoff_rebinds_the_source_and_discards_old_target_facts_atomically()
     state
         .bind_preview_layout_basis(session, Some(scene))
         .expect("test preview must retain its layout basis");
-    assert!(state.observe_presented_preview(target_surface, preview.token()));
+    assert!(state.observe_presented_preview(scene, preview.token()));
     state
         .set_drop_affordance(session, Some(affordance.expect("test guides are visible")))
         .expect("test guide affordance must install");
@@ -606,7 +606,7 @@ fn desktop_handoff_rebinds_the_source_and_discards_old_target_facts_atomically()
     assert_eq!(drag.target_acquisition(), None);
     assert_eq!(drag.target.current_pointer(None), None);
     assert_eq!(drag.current_pointer(), drag.initial_pointer);
-    assert!(!state.observe_presented_preview(target_surface, preview.token()));
+    assert!(!state.observe_presented_preview(scene, preview.token()));
     assert_eq!(
         state.reconcile_drag_target(session, no_candidate, Some(point), 8.0),
         Ok(TargetLatchDecision::AcceptCandidate)

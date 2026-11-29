@@ -1,6 +1,8 @@
 //! Published drag previews and evaluation state.
 
 use super::*;
+use crate::input::intent::NativePlacementProof;
+use crate::platform::coordinates::TearOffPlacementProof;
 
 /// Opaque identity of one exact preview publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -284,8 +286,10 @@ impl ManipulationPositionKey {
 pub(crate) struct PublishedPreview {
     pub(super) public: InteractionPreview,
     pub(super) proof: PreviewProof,
-    pub(super) painted: bool,
+    pub(super) presented_on: Option<SurfaceSceneStamp>,
     pub(super) target_layout_basis: Option<SurfaceSceneStamp>,
+    // The latest desktop placement can advance independently of the source paint token.
+    pub(super) live_native_placement: Option<TearOffPlacementProof>,
 }
 
 impl PublishedPreview {
@@ -298,7 +302,21 @@ impl PublishedPreview {
     }
 
     pub(crate) const fn painted(&self) -> bool {
-        self.painted
+        self.presented_on.is_some()
+    }
+
+    pub(crate) const fn presented_on(&self) -> Option<SurfaceSceneStamp> {
+        self.presented_on
+    }
+
+    pub(crate) fn native_placement(&self) -> Option<TearOffPlacementProof> {
+        self.live_native_placement.or_else(|| match self.proof() {
+            PreviewProof::Native { offer, .. } => match offer.proposal().placement() {
+                NativePlacementProof::TearOff(placement) => Some(*placement),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     pub(crate) const fn target_layout_basis(&self) -> Option<SurfaceSceneStamp> {
@@ -508,8 +526,9 @@ impl InteractionState {
                 tab_strip: None,
             },
             proof,
-            painted: false,
+            presented_on: None,
             target_layout_basis: None,
+            live_native_placement: None,
         })
     }
 }

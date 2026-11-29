@@ -5,6 +5,24 @@ use crate::input::receiver::NativeWindowHitReceipt;
 use crate::interaction::ActiveDrag;
 
 impl DockEngine {
+    pub(in crate::engine) fn native_drag_source_is_presented(&self, drag: &ActiveDrag) -> bool {
+        let surface = drag.source_surface;
+        let Some(projection) = self.interaction_projection(surface) else {
+            return false;
+        };
+        self.presentation_requirements()
+            .surface(surface)
+            .is_some_and(|requirements| {
+                requirements.ticket() == projection.plan_stamp().requirement()
+            })
+            && projection.authority().binding() == drag.presentation.presented.binding()
+            && Self::coordinate_capture_matches_current(
+                projection.output().coordinate_capture(),
+                self.viewport.viewport(surface),
+                self.viewport.surface_coordinate_authority(surface),
+            )
+    }
+
     pub(in crate::engine) fn drag_source_presentation_allows_targeting(
         &self,
         drag: &ActiveDrag,

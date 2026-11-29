@@ -2311,9 +2311,13 @@ impl DockEngine {
                     .presentation_mut()
                     .observe_presented(promotion.key());
             }
-            if let Some(token) = interaction.drag_preview() {
+            if let Some(token) = interaction.drag_preview()
+                && self
+                    .interaction_authority(ticket.surface())
+                    .is_some_and(|authority| authority.emission() == promotion.key())
+            {
                 self.interaction
-                    .observe_presented_preview(ticket.surface(), token);
+                    .observe_presented_preview(ticket.scene_stamp(), token);
             }
             if let Some(token) = interaction.contained_transform_preview() {
                 self.interaction
@@ -2465,9 +2469,9 @@ impl DockEngine {
                     self.clear_drag_continuation(session);
                 }
                 if matches!(cause, ReductionCause::SurfaceContributionBatch { .. })
-                    && drag.preview().is_some_and(|preview| {
-                        !matches!(preview.proof(), PreviewProof::Native { .. })
-                            && self.drag_preview_authority_is_current(&drag)
+                    && drag.preview().is_some_and(|preview| match preview.proof() {
+                        PreviewProof::Native { .. } => self.native_drag_source_is_presented(&drag),
+                        _ => self.drag_preview_authority_is_current(&drag),
                     })
                 {
                     // Compiling a successor does not revoke a proposal resolved

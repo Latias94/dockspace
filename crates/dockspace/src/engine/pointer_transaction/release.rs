@@ -284,8 +284,23 @@ impl DockEngine {
         let existing = drag.preview().filter(|preview| {
             Self::release_decision_matches_preview(preview, &evaluation.decision)
         });
-        let awaits_preview = !existing.is_some_and(|preview| preview.painted())
-            && self.drag_release_has_native_resource_obligation(drag, &evaluation.decision);
+        let awaits_preview = match &evaluation.decision {
+            PreviewDecision::Publish { visual, proof, .. }
+                if matches!(proof.as_ref(), PreviewProof::Native { .. }) =>
+            {
+                self.reusable_native_placement(drag, &evaluation.decision)
+                    .is_none()
+                    || (self.drag_empties_native_child_source(drag)
+                        && !drag.preview().is_some_and(|preview| {
+                            preview.public().visual() == visual && preview.proof() == proof.as_ref()
+                        }))
+            }
+            PreviewDecision::Publish { visual, .. } if visual.surface() != drag.source_surface => {
+                !existing.is_some_and(|preview| preview.painted())
+                    && self.drag_empties_native_child_source(drag)
+            }
+            _ => false,
+        };
         let prepared_mutation = evaluation.prepared_mutation.take();
         let release_decision = if awaits_preview {
             // A release-time preview is published only if it becomes an exact
@@ -375,21 +390,10 @@ impl DockEngine {
             })
     }
 
-    fn drag_release_has_native_resource_obligation(
-        &self,
-        drag: &crate::interaction::ActiveDrag,
-        decision: &PreviewDecision,
-    ) -> bool {
-        let PreviewDecision::Publish { visual, proof, .. } = decision else {
-            return false;
-        };
-        if matches!(proof.as_ref(), PreviewProof::Native { .. }) {
-            return true;
-        }
-        if visual.surface() == drag.source_surface
-            || !self
-                .bound_surface_recoveries
-                .contains_key(&drag.source_surface)
+    fn drag_empties_native_child_source(&self, drag: &crate::interaction::ActiveDrag) -> bool {
+        if !self
+            .bound_surface_recoveries
+            .contains_key(&drag.source_surface)
         {
             return false;
         }

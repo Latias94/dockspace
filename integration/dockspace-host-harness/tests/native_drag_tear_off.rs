@@ -235,6 +235,16 @@ impl Fixture {
         .with_native_tear_off(self.work_area(), drag)
     }
 
+    fn move_over_foreign_blocker(&mut self) {
+        let moved = self.outside(
+            NativePointerEvent::Moved,
+            NativePointerHover::Foreign,
+            NativePointerOwner::Native(self.root.window()),
+        );
+        self.session.record_native_pointer(moved).unwrap();
+        assert!(self.settle().take_native_effects().is_empty());
+    }
+
     fn release_request(&mut self, release: NativePointerInput) -> NativeEffectRequest {
         let before = self.session.version();
         self.session.record_native_pointer(release).unwrap();
@@ -671,6 +681,49 @@ fn foreign_intent_adopts_the_same_resource_and_waits_for_exact_first_live() {
 }
 
 #[test]
+fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    let original = fixture.scene.native_placement.unwrap();
+    for delta in [1.0, 2.0] {
+        let point = PhysicalPoint::new(outside_point().x() + delta, outside_point().y()).unwrap();
+        let moved = fixture.input(
+            NativePointerEvent::Moved,
+            NativeDesktopPosition::Exact(point),
+            NativePointerHover::OutsideAll,
+            NativePointerOwner::Unknown,
+        );
+        fixture.session.record_native_pointer(moved).unwrap();
+        let mut report = fixture.settle();
+        assert!(report.take_native_effects().is_empty());
+        assert!(
+            !report.repaint_surfaces().contains(&HOST),
+            "motion by {delta} px woke the source"
+        );
+        let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+        assert_eq!(preview.key, drag);
+        assert_eq!(preview.placement.unwrap().x(), original.x() + delta);
+    }
+
+    let point = PhysicalPoint::new(outside_point().x() + 3.0, outside_point().y()).unwrap();
+    let release = fixture.input(
+        NativePointerEvent::ButtonReleased(NativePointerButton::Primary),
+        NativeDesktopPosition::Exact(point),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(release).unwrap();
+    let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
+    let effect: NativeEffectRequest = effect;
+    assert_eq!(effect.drag_tear_off(), Some(drag));
+    assert_eq!(requested_window(&effect).1.x(), original.x() + 3.0);
+    assert!(!fixture.session.has_pending_presentation());
+    fixture.assert_source(before);
+    accept(effect);
+}
+
+#[test]
 fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() {
     let mut fixture = Fixture::new();
     let group = fixture
@@ -699,13 +752,7 @@ fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() 
     assert_eq!(preview.payload.source_size.width(), root_bounds().width());
     assert!(preview.payload.subtree.unwrap().tabs().is_some());
 
-    let moved = fixture.outside(
-        NativePointerEvent::Moved,
-        NativePointerHover::Foreign,
-        NativePointerOwner::Native(fixture.root.window()),
-    );
-    fixture.session.record_native_pointer(moved).unwrap();
-    assert!(fixture.settle().take_native_effects().is_empty());
+    fixture.move_over_foreign_blocker();
     let preview = fixture.session.native_drag_tear_off_preview().unwrap();
     assert_eq!(preview.key, key);
     assert_eq!(preview.preview_kind, NativeDragPreviewKind::None);
@@ -1513,6 +1560,7 @@ fn cancelled_first_live_cannot_transfer_source_through_a_late_presented_output()
     let mut fixture = Fixture::new();
     let before = fixture.session.version();
     let drag = fixture.start_drag();
+    fixture.move_over_foreign_blocker();
     let release = fixture.foreign_release(Some(drag));
     fixture.session.record_native_pointer(release).unwrap();
     let release_report = fixture.settle();
@@ -1657,6 +1705,7 @@ fn failed_native_transfer_feedback_precedes_a_later_cancel_in_split_and_joined_f
         let mut fixture = Fixture::new();
         let before = fixture.session.version();
         let drag = fixture.start_drag();
+        fixture.move_over_foreign_blocker();
         let release = fixture.foreign_release(Some(drag));
         fixture.session.record_native_pointer(release).unwrap();
         let report = fixture.settle();

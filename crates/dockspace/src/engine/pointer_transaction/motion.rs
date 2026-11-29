@@ -469,6 +469,19 @@ impl DockEngine {
                 preview: Some(preview),
                 status: PreviewResolutionStatus::Resolved,
             })
+        } else if let Some(placement) = self.reusable_native_placement(drag, &evaluation.decision) {
+            let preview = self
+                .interaction
+                .set_live_native_placement(session, placement)
+                .map_err(|source| EngineError::PointerInteractionInvariant {
+                    cause,
+                    detail: format!("{source:?}"),
+                })?;
+            Some(InteractionOutcome::PreviewUpdated {
+                session,
+                preview: Some(preview),
+                status: PreviewResolutionStatus::Resolved,
+            })
         } else {
             self.apply_preview_evaluation(cause, owner, session, evaluation, interaction_events)?
         };

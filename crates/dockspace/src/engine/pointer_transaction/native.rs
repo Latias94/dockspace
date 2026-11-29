@@ -249,6 +249,60 @@ impl DockEngine {
         })
     }
 
+    /// Finds a fresh external placement that shares an already presented source cue.
+    pub(super) fn reusable_native_placement(
+        &self,
+        drag: &crate::interaction::ActiveDrag,
+        decision: &PreviewDecision,
+    ) -> Option<crate::platform::coordinates::TearOffPlacementProof> {
+        let PreviewDecision::Publish {
+            scene,
+            visual:
+                PreviewVisual::Native {
+                    host_surface,
+                    target_surface,
+                    ..
+                },
+            proof,
+            ..
+        } = decision
+        else {
+            return None;
+        };
+        let previous = drag.preview()?;
+        let PreviewVisual::Native {
+            host_surface: previous_host,
+            target_surface: previous_target,
+            ..
+        } = previous.public().visual()
+        else {
+            return None;
+        };
+        let (
+            PreviewProof::Native {
+                command: previous_command,
+                ..
+            },
+            PreviewProof::Native { command, offer },
+        ) = (previous.proof(), proof.as_ref())
+        else {
+            return None;
+        };
+        let NativePlacementProof::TearOff(placement) = offer.proposal().placement() else {
+            return None;
+        };
+        (host_surface == previous_host
+            && target_surface == previous_target
+            && command == previous_command
+            && previous.presented_on() == Some(*scene)
+            && self.native_drag_source_is_presented(drag)
+            && self
+                .scene()
+                .ready_candidate(*host_surface)
+                .is_some_and(|candidate| candidate.stamp() == *scene))
+        .then_some(*placement)
+    }
+
     pub(super) fn physical_drag_has_route(
         &self,
         drag: &crate::interaction::ActiveDrag,
