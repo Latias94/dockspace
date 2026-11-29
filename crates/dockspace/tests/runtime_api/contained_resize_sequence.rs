@@ -1,6 +1,88 @@
 //! Cardinal-edge batches reuse the same constraints as separate semantic actions.
 
-use super::*;
+use dockspace::geometry::{LogicalRect, LogicalSize};
+use dockspace::model::{
+    DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
+};
+use dockspace::policy::DockPolicy;
+use dockspace::runtime::{
+    DockspaceSession,
+    paint::{
+        ContainedResizeDirection, SurfaceContainedResizeAdjustment, SurfacePaintPlan,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
+    },
+};
+
+const SURFACE: SurfaceId = SurfaceId::new(1);
+const ROOT: RootId = RootId::new(1);
+const FLOATING_ROOT: RootId = RootId::new(2);
+const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
+const FIRST: ItemId = ItemId::new(1);
+const SECOND: ItemId = ItemId::new(2);
+const THIRD: ItemId = ItemId::new(3);
+
+fn contained_session(policy: DockPolicy) -> DockspaceSession {
+    let contained_rect =
+        LogicalRect::new(160.0, 120.0, 320.0, 240.0).expect("contained rectangle validates");
+    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+        SURFACE,
+        DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([FIRST, THIRD])),
+    )
+    .with_contained(DockspaceContainedLayout::new(
+        FLOATING,
+        DockspaceRootLayout::new(FLOATING_ROOT, DockspaceNode::tabs([SECOND])),
+        contained_rect,
+    ))])
+    .expect("contained surface-action layout validates");
+    DockspaceSession::from_layout(layout, policy)
+        .expect("contained surface-action session initializes")
+}
+
+fn contained_rect(session: &DockspaceSession) -> LogicalRect {
+    session
+        .view()
+        .contained(FLOATING)
+        .expect("the test contained presentation remains open")
+        .rect()
+}
+
+fn metrics() -> UniformSurfaceMetrics {
+    UniformSurfaceMetrics::new(
+        LogicalRect::new(0.0, 0.0, 800.0, 600.0).expect("test bounds validate"),
+        LogicalSize::new(64.0, 48.0).expect("test minimum validates"),
+        96.0,
+    )
+    .expect("test metrics validate")
+}
+
+fn install_ready_candidate(session: &mut DockspaceSession) {
+    let mut frame = session
+        .begin_host_frame()
+        .expect("measurement frame begins");
+    frame
+        .measure_surface(SURFACE, metrics())
+        .expect("surface measurement succeeds");
+    frame.commit().expect("ready candidate commits");
+}
+
+fn inspect_surface<R>(
+    session: &mut DockspaceSession,
+    inspect: impl FnOnce(SurfacePaintPlan<'_>) -> R,
+) -> R {
+    let mut frame = session.begin_host_frame().expect("inspection frame begins");
+    let result = inspect(
+        frame
+            .paint_plan(SURFACE)
+            .expect("inspection plan lookup succeeds")
+            .expect("the current candidate is paintable"),
+    );
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .expect("inspection retains the surface roster");
+    frame.commit().expect("inspection finishes before input");
+    result
+}
 
 fn apply(
     session: &mut DockspaceSession,

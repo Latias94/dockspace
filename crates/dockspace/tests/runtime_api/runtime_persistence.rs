@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize};
+use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
     SurfaceId,

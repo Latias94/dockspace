@@ -1,9 +1,8 @@
-use crate::geometry::LogicalRect;
-use crate::ids::TabKey;
-use crate::ids::{FloatingPresentationId, ItemId, RootId, SurfaceId};
-use crate::model::{
+use dockspace::geometry::LogicalRect;
+use dockspace::model::{
     DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceLayoutError, DockspaceNode,
-    DockspaceRootLayout, DockspaceSurfaceLayout,
+    DockspaceRootLayout, DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
+    TabKey,
 };
 
 const MAIN_SURFACE: SurfaceId = SurfaceId::new(10);

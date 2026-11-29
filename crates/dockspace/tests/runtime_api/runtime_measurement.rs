@@ -1,15 +1,19 @@
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 
-use crate::geometry::{LogicalRect, LogicalSize};
-use crate::ids::{ItemId, RootId, SurfaceId};
-use crate::model::{DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout};
-use crate::policy::{DockPolicy, TabBarVisibility};
-use crate::runtime::{
+use dockspace::geometry::{LogicalRect, LogicalSize};
+use dockspace::model::{
+    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
+    SurfaceId, TabLabel,
+};
+use dockspace::policy::{DockPolicy, TabBarVisibility};
+use dockspace::runtime::{
     DockspaceRuntimeError, DockspaceSession,
     paint::{
         DockPresentationConfig, DockspaceVisualKind, SurfaceMeasurementAnswer,
-        SurfaceMeasurementRequest, SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred,
-        TabStripMetrics, UniformSurfaceMetrics,
+        SurfaceMeasurementRequest, SurfacePaintProgramOperation, SurfacePaintProgramStep,
+        SurfaceUnavailableReason, SurfaceWork, SurfaceWorkDeferred, TabStripMetrics,
+        UniformSurfaceMetrics,
     },
     pointer::DockspaceInteractionError,
 };
@@ -72,7 +76,7 @@ fn product_measurement_seam_hides_manifest_keys_and_builds_a_ready_plan() {
         .expect("measurement frame begins");
     frame
         .measure_surface_with(SURFACE, |request| {
-            Ok::<_, crate::runtime::DockspaceRuntimeError>(match request {
+            Ok::<_, DockspaceRuntimeError>(match request {
                 SurfaceMeasurementRequest::DockBounds { surface } => {
                     assert_eq!(surface, SURFACE);
                     dock_bounds += 1;
@@ -96,11 +100,11 @@ fn product_measurement_seam_hides_manifest_keys_and_builds_a_ready_plan() {
                     assert_eq!(visual.kind(), DockspaceVisualKind::Tab);
                     assert_eq!(bar.kind(), DockspaceVisualKind::TabBar);
                     match label {
-                        crate::model::TabLabel::Item(item) => {
+                        TabLabel::Item(item) => {
                             assert_eq!(key.item(), Some(item));
                             tab_items.insert(item);
                         }
-                        crate::model::TabLabel::Layout { title } => {
+                        TabLabel::Layout { title } => {
                             assert!(key.item().is_none());
                             layout_labels.push(title.to_owned());
                         }
@@ -131,16 +135,34 @@ fn product_measurement_seam_hides_manifest_keys_and_builds_a_ready_plan() {
         .paint_plan(SURFACE)
         .expect("ready plan lookup succeeds")
         .expect("ready plan is paintable");
-    let bar = plan
-        .tab_bars()
-        .next()
-        .expect("the central tabs leaf has one tab bar")
-        .visual_id();
+    let mut first_tab_bar = None;
+    let mut pane_bar_ids = Vec::new();
+    let mut tab_bar_ids = Vec::new();
+    plan.visit_surface_program(|step| {
+        if let SurfacePaintProgramStep::Operation { operation, .. } = step {
+            match operation {
+                SurfacePaintProgramOperation::TabBar(bar) if first_tab_bar.is_none() => {
+                    first_tab_bar = Some(bar.visual_id());
+                }
+                SurfacePaintProgramOperation::Pane(pane) => {
+                    pane_bar_ids.push(pane.tab_bar_visual_id());
+                }
+                SurfacePaintProgramOperation::Tab(tab) => {
+                    tab_bar_ids.push(tab.tab_bar_visual_id());
+                }
+                _ => {}
+            }
+        }
+        Ok::<_, Infallible>(())
+    })
+    .expect("the ready plan exposes its paint program");
+    let bar = first_tab_bar.expect("the central tabs leaf has one tab bar");
     assert!(
-        plan.panes()
-            .all(|pane| pane.tab_bar_visual_id() == Some(bar))
+        pane_bar_ids
+            .into_iter()
+            .all(|pane_bar| pane_bar == Some(bar))
     );
-    assert!(plan.tabs().all(|tab| tab.tab_bar_visual_id() == bar));
+    assert!(tab_bar_ids.into_iter().all(|tab_bar| tab_bar == bar));
 }
 
 #[test]
@@ -375,14 +397,26 @@ fn explicit_presentation_config_controls_compiled_geometry() {
     let mut paint = session
         .begin_host_frame()
         .expect("custom paint frame begins");
-    let bar = paint
+    let plan = paint
         .paint_plan(SURFACE)
         .expect("custom paint plan lookup succeeds")
-        .expect("custom ready plan is paintable")
-        .tab_bars()
-        .next()
-        .expect("custom plan has one tab bar");
-    assert_eq!(bar.bounds().height(), 44.0);
+        .expect("custom ready plan is paintable");
+    let mut first_tab_bar_height = None;
+    plan.visit_surface_program(|step| {
+        if let SurfacePaintProgramStep::Operation {
+            operation: SurfacePaintProgramOperation::TabBar(bar),
+            ..
+        } = step
+        {
+            first_tab_bar_height.get_or_insert(bar.bounds().height());
+        }
+        Ok::<_, Infallible>(())
+    })
+    .expect("the custom plan exposes its paint program");
+    assert_eq!(
+        first_tab_bar_height.expect("custom plan has one tab bar"),
+        44.0
+    );
 }
 
 #[test]

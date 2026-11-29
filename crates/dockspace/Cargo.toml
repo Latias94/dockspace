@@ -11,7 +11,7 @@ homepage = "https://frankorz.com/dockspace/"
 readme = "README.md"
 keywords = ["docking", "layout", "gui", "tabs", "editor"]
 categories = ["gui"]
-exclude = ["proptest-regressions/", "**/*.proptest-regressions"]
+exclude = ["tests/", "docs/", "proptest-regressions/", "**/*.proptest-regressions"]
 
 [package.metadata.docs.rs]
 all-features = true
