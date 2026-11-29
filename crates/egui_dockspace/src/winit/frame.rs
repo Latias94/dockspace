@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
+use dockspace_winit::RepaintScheduler;
 use egui::{Context, FullOutput, ViewportId};
 use web_time::Instant;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
 use super::{
     ActionRequested, FrameControl, NativeApp, NativeError, NativeFrameReport, WinitIntegration,
-    renderer::WgpuRenderer, repaint::Repaint,
+    renderer::WgpuRenderer,
 };
 
 // The renderer releases its surface before the retained window is dropped.
@@ -24,7 +25,7 @@ impl HostWindow {
         event_loop: &ActiveEventLoop,
         context: &Context,
         app: &mut (impl NativeApp + ?Sized),
-        repaint: &mut Repaint,
+        repaint: &mut RepaintScheduler,
     ) -> Result<FrameControl, NativeError> {
         repaint.frame_started(Instant::now());
         let mut input = self.integration.take_input(&self.window);
@@ -117,7 +118,7 @@ pub(super) fn settle_presentation(
     renderer: &WgpuRenderer,
     receipt: crate::DockspaceOutputReceipt,
     presentation: crate::SurfacePresentationResult,
-    repaint: &mut Repaint,
+    repaint: &mut RepaintScheduler,
     now: Instant,
 ) {
     if let Some(reason) = renderer.drop_reason {

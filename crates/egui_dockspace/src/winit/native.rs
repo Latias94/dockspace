@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use web_time::Instant;
 
+use dockspace_winit::RepaintScheduler;
 use egui::Context;
 use winit::{
     application::ApplicationHandler,
@@ -13,10 +14,8 @@ use winit::{
 };
 
 use super::{
-    FrameControl, NativeApp, NativeError, WinitIntegration,
-    frame::HostWindow,
-    renderer::WgpuRenderer,
-    repaint::{Repaint, RepaintRequest},
+    FrameControl, NativeApp, NativeError, WinitIntegration, frame::HostWindow,
+    renderer::WgpuRenderer, repaint::RepaintRequest,
 };
 
 const HIDDEN_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
@@ -89,7 +88,7 @@ pub fn run_native(
         options,
         app,
         window: None,
-        repaint: Repaint::default(),
+        repaint: RepaintScheduler::default(),
         failure: None,
     };
     event_loop.run_app(&mut runner)?;
@@ -116,7 +115,7 @@ struct Runner<'app, A: ?Sized> {
     options: NativeOptions,
     app: &'app mut A,
     window: Option<HostWindow>,
-    repaint: Repaint,
+    repaint: RepaintScheduler,
     failure: Option<NativeError>,
 }
 

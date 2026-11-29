@@ -4,6 +4,7 @@
 
 use std::{collections::BTreeMap, sync::mpsc};
 
+use dockspace_winit::RepaintScheduler;
 use egui::{Color32, Context, Event, FullOutput, Pos2, RawInput, Rect, TextureHandle, Ui, vec2};
 use web_time::Instant;
 use winit::{
@@ -17,7 +18,7 @@ use winit::{
 use super::*;
 use crate::winit::{
     frame::{settle_presentation, stage_output},
-    repaint::{Repaint, RepaintRequest},
+    repaint::RepaintRequest,
 };
 use crate::{
     Dockspace, DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
@@ -53,7 +54,7 @@ struct Journey {
     panes: Panes,
     window: Arc<Window>,
     renderer: WgpuRenderer,
-    repaint: Repaint,
+    repaint: RepaintScheduler,
     requests: mpsc::Receiver<egui::RequestRepaintInfo>,
     started: Instant,
     frame: u32,
@@ -99,7 +100,7 @@ impl Journey {
             },
             window,
             renderer,
-            repaint: Repaint::default(),
+            repaint: RepaintScheduler::default(),
             requests,
             started: Instant::now(),
             frame: 0,

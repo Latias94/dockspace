@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use dockspace_winit::RepaintScheduler;
 use egui::Context;
 use egui_wgpu::wgpu;
 use futures_util::future::{Either, select};
@@ -29,7 +30,7 @@ use super::{
     FrameControl, NativeApp, NativeError, WinitIntegration,
     frame::HostWindow,
     renderer::{DropReason, RendererInitError, WgpuRenderer},
-    repaint::{Repaint, RepaintRequest},
+    repaint::RepaintRequest,
 };
 
 const WEBGPU_INIT_TIMEOUT_SECONDS: u32 = 5;
@@ -297,7 +298,7 @@ pub fn run_web(
         window: None,
         context_lost_guard: None,
         generation: Arc::new(AtomicU64::new(0)),
-        repaint: Repaint::default(),
+        repaint: RepaintScheduler::default(),
         has_presented: false,
         initial_present_failures: 0,
     });
@@ -340,7 +341,7 @@ struct Runner<A, E> {
     window: Option<WebWindow>,
     context_lost_guard: Option<WebGlContextLostGuard>,
     generation: Arc<AtomicU64>,
-    repaint: Repaint,
+    repaint: RepaintScheduler,
     has_presented: bool,
     initial_present_failures: u8,
 }

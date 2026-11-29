@@ -84,8 +84,8 @@ pub(super) fn window_input(
             .transpose()?
             .flatten();
         (sample.event, position, !sample.modifiers.shift_key())
-    } else if let WindowEvent::ModifiersChanged(modifiers) = event {
-        let enabled = !modifiers.state().shift_key();
+    } else if matches!(event, WindowEvent::ModifiersChanged(_)) {
+        let enabled = !mouse.modifiers().shift_key();
         (
             HostPointerEvent::DockingEnabledChanged { enabled },
             None,

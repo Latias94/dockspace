@@ -58,6 +58,12 @@ pub struct MouseInput {
 }
 
 impl MouseInput {
+    /// Returns the latest modifiers observed for this window.
+    #[must_use]
+    pub const fn modifiers(&self) -> ModifiersState {
+        self.modifiers
+    }
+
     /// Forgets a previously observed position and returns its invalidation edge.
     ///
     /// Submit the returned unknown-position [`HostPointerEvent::Moved`] through

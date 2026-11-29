@@ -7,7 +7,7 @@
 //!   logical points, including application zoom in the supplied scale.
 //! - [`MouseInput`] samples per-window mouse events and invalidates stale positions
 //!   after geometry changes, cursor departure and DPI changes.
-//! - [`RepaintScheduler`] tracks repaint deadlines without a polling loop.
+//! - [`RepaintScheduler`] and [`MultiWindowRepaintScheduler`] track repaint deadlines without a polling loop.
 //! - [`backend`] re-exports the matching winit version.
 //!
 //! # Map a surface's coordinates
@@ -62,5 +62,5 @@ pub mod native;
 
 pub use coordinates::SurfaceCoordinates;
 pub use mouse::{MouseInput, MouseSample, map_mouse_button};
-pub use repaint::RepaintScheduler;
+pub use repaint::{MultiWindowRepaintScheduler, RepaintScheduler};
 pub use winit as backend;

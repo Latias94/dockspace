@@ -1,12 +1,15 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use backend::dpi::{PhysicalPosition, PhysicalSize};
 use backend::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+use backend::event_loop::ControlFlow;
 use backend::keyboard::ModifiersState;
 use dockspace::geometry::{GeometryError, LogicalPoint, PhysicalPoint, ScaleFactor};
 use dockspace::runtime::pointer::{HostPointerEvent, PointerButton, PointerCancelReason};
 use dockspace_winit::{
-    MouseInput, RepaintScheduler, SurfaceCoordinates, backend, map_mouse_button,
+    MouseInput, MultiWindowRepaintScheduler, RepaintScheduler, SurfaceCoordinates, backend,
+    map_mouse_button,
 };
 
 #[test]
@@ -49,6 +52,77 @@ fn late_repaint_delivery_uses_the_original_absolute_deadline() {
     let mut scheduler = RepaintScheduler::default();
     scheduler.request(deadline);
     assert!(scheduler.take_due(delivered));
+}
+
+#[test]
+fn recovery_pacing_coalesces_immediate_requests_without_postponing_retry() {
+    let now = Instant::now();
+    let retry = now + Duration::from_millis(250);
+    let mut repaint = RepaintScheduler::default();
+    repaint.request(now);
+    repaint.defer_until(retry);
+    for millis in [0, 20, 100, 249] {
+        let arrival = now + Duration::from_millis(millis);
+        repaint.request(arrival);
+        assert_eq!(repaint.deadline(), Some(retry));
+        assert!(!repaint.take_due(arrival));
+    }
+    assert!(repaint.take_due(retry));
+    assert!(!repaint.take_due(retry));
+    assert_eq!(
+        repaint.deadline(),
+        None,
+        "no polling without another request"
+    );
+}
+
+#[test]
+fn native_input_can_present_before_retry_and_restore_immediate_repaints() {
+    let now = Instant::now();
+    let mut repaint = RepaintScheduler::default();
+    repaint.defer_until(now + Duration::from_millis(250));
+    repaint.frame_started(now);
+    repaint.resume();
+    repaint.request(now);
+    assert!(repaint.take_due(now));
+}
+
+#[test]
+fn recovery_does_not_accelerate_a_later_application_timer() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    let mut repaint = RepaintScheduler::default();
+    repaint.request(later);
+    repaint.defer_until(now + Duration::from_millis(250));
+    assert_eq!(repaint.deadline(), Some(later));
+    assert!(!repaint.take_due(now + Duration::from_millis(250)));
+    assert!(repaint.take_due(later));
+}
+
+#[test]
+fn multi_window_deadline_considers_recovery_per_window() {
+    let now = Instant::now();
+    let early = now + Duration::from_millis(5);
+    let retry = now + Duration::from_millis(20);
+    let mut scheduler = MultiWindowRepaintScheduler::default();
+    scheduler.for_window(1).request(now);
+    scheduler.for_window(1).defer_until(retry);
+    scheduler.for_window(2).request(early);
+    scheduler.for_window(3).request(early);
+
+    assert_eq!(scheduler.control_flow(), ControlFlow::WaitUntil(early));
+    assert_eq!(scheduler.take_due(now).count(), 0);
+    assert_eq!(
+        scheduler.take_due(early).collect::<HashSet<_>>(),
+        HashSet::from([2, 3])
+    );
+    assert_eq!(scheduler.control_flow(), ControlFlow::WaitUntil(retry));
+    assert_eq!(scheduler.take_due(retry).collect::<Vec<_>>(), [1]);
+    assert_eq!(scheduler.control_flow(), ControlFlow::Wait);
+
+    scheduler.for_window(3).request(retry);
+    scheduler.remove(3);
+    assert_eq!(scheduler.control_flow(), ControlFlow::Wait);
 }
 
 #[test]
@@ -111,6 +185,7 @@ fn mouse_buttons_retain_cursor_and_ordered_modifiers() {
             .is_none()
     );
     let motion = mouse.on_window_event(&moved(position)).unwrap();
+    assert_eq!(mouse.modifiers(), ModifiersState::SHIFT);
     assert_eq!(motion.event, HostPointerEvent::Moved);
     assert_eq!(motion.position, Some(position));
     assert_eq!(motion.modifiers, ModifiersState::SHIFT);
