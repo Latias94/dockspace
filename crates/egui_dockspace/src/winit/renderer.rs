@@ -256,35 +256,28 @@ fn required_limits_candidates(
     vec![primary, downlevel]
 }
 
-fn clamped_surface_size(
-    size: winit::dpi::PhysicalSize<u32>,
-    max_texture_dimension_2d: u32,
-) -> Option<(u32, u32)> {
-    if size.width == 0 || size.height == 0 {
-        return None;
-    }
-    let limit = max_texture_dimension_2d.max(1);
-    Some((size.width.min(limit), size.height.min(limit)))
-}
-
 #[allow(clippy::cast_precision_loss)]
 fn effective_screen_descriptor(
     physical_size: winit::dpi::PhysicalSize<u32>,
-    clamped_size: (u32, u32),
+    max_texture_dimension_2d: u32,
     pixels_per_point: f32,
-) -> egui_wgpu::ScreenDescriptor {
-    let effective_ppp =
-        if clamped_size.0 == physical_size.width && clamped_size.1 == physical_size.height {
-            pixels_per_point
-        } else {
-            let scale_x = clamped_size.0 as f32 / physical_size.width.max(1) as f32;
-            let scale_y = clamped_size.1 as f32 / physical_size.height.max(1) as f32;
-            (pixels_per_point * scale_x.min(scale_y)).max(f32::EPSILON)
-        };
-    egui_wgpu::ScreenDescriptor {
-        size_in_pixels: [clamped_size.0, clamped_size.1],
-        pixels_per_point: effective_ppp,
+) -> Option<egui_wgpu::ScreenDescriptor> {
+    let winit::dpi::PhysicalSize { width, height } = physical_size;
+    if width == 0 || height == 0 {
+        return None;
     }
+    let longest = width.max(height);
+    let capped = longest.min(max_texture_dimension_2d.max(1));
+    // Use the same ratio for both axes and PPP. Integer division rounds the
+    // framebuffer extents down without shifting the scale used by egui input.
+    let scale_extent = |extent| {
+        u32::try_from((u64::from(extent) * u64::from(capped) / u64::from(longest)).max(1)).ok()
+    };
+    let scale = capped as f32 / longest as f32;
+    Some(egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [scale_extent(width)?, scale_extent(height)?],
+        pixels_per_point: pixels_per_point * scale,
+    })
 }
 
 fn select_opaque_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
@@ -898,9 +891,9 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceHealth, DropReason, RepaintPacing, acquire_in_scope, clamped_surface_size,
-        effective_screen_descriptor, is_software_fallback_webgpu_adapter, preferred_frame_latency,
-        required_limits_candidates, select_opaque_alpha_mode,
+        DeviceHealth, DropReason, RepaintPacing, acquire_in_scope, effective_screen_descriptor,
+        is_software_fallback_webgpu_adapter, preferred_frame_latency, required_limits_candidates,
+        select_opaque_alpha_mode,
     };
     use dockspace_winit::RepaintScheduler;
     use egui_wgpu::wgpu;
@@ -969,28 +962,58 @@ mod tests {
     }
 
     #[test]
-    fn clamped_surface_size_rejects_zero_and_caps_oversized_dimensions() {
-        assert_eq!(clamped_surface_size(PhysicalSize::new(0, 800), 4096), None);
-        assert_eq!(clamped_surface_size(PhysicalSize::new(800, 0), 4096), None);
-        assert_eq!(
-            clamped_surface_size(PhysicalSize::new(1920, 1080), 4096),
-            Some((1920, 1080))
-        );
-        assert_eq!(
-            clamped_surface_size(PhysicalSize::new(5120, 2880), 4096),
-            Some((4096, 2880))
-        );
+    fn effective_screen_descriptor_rejects_zero_sized_frames() {
+        for size in [PhysicalSize::new(0, 800), PhysicalSize::new(800, 0)] {
+            assert!(effective_screen_descriptor(size, 4096, 1.0).is_none());
+        }
     }
 
     #[test]
-    fn effective_screen_descriptor_preserves_unclamped_and_scales_clamped_frames() {
-        let normal = effective_screen_descriptor(PhysicalSize::new(1600, 900), (1600, 900), 2.0);
+    fn effective_screen_descriptor_preserves_unclamped_frames() {
+        let normal = effective_screen_descriptor(PhysicalSize::new(1600, 900), 4096, 2.0).unwrap();
         assert_eq!(normal.size_in_pixels, [1600, 900]);
         assert!((normal.pixels_per_point - 2.0).abs() < f32::EPSILON);
+    }
 
-        let clamped = effective_screen_descriptor(PhysicalSize::new(8192, 4096), (4096, 4096), 2.0);
-        assert_eq!(clamped.size_in_pixels, [4096, 4096]);
-        assert!((clamped.pixels_per_point - 1.0).abs() < 1e-6);
+    #[test]
+    fn oversized_surface_and_input_use_the_same_scale_on_both_axes() {
+        const NATIVE_PPP: f32 = 2.0;
+        for ((width, height), expected, logical_size, physical_pointer) in [
+            (
+                (5120, 2880),
+                [4096, 2304],
+                [2560.0, 1440.0],
+                [4864.0, 2736.0],
+            ),
+            (
+                (2880, 5120),
+                [2304, 4096],
+                [1440.0, 2560.0],
+                [2736.0, 4864.0],
+            ),
+        ] {
+            let size = PhysicalSize::new(width, height);
+            let screen = effective_screen_descriptor(size, 4096, NATIVE_PPP).unwrap();
+            assert_eq!(screen.size_in_pixels, expected);
+            for (extent, expected_extent, pointer) in [
+                (
+                    screen.size_in_pixels[0],
+                    logical_size[0],
+                    physical_pointer[0],
+                ),
+                (
+                    screen.size_in_pixels[1],
+                    logical_size[1],
+                    physical_pointer[1],
+                ),
+            ] {
+                let input_points = pointer / NATIVE_PPP;
+                let render_points =
+                    f32::from(u16::try_from(extent).unwrap()) / screen.pixels_per_point;
+                assert!((render_points - expected_extent).abs() < 1e-3);
+                assert!((input_points / render_points - 0.95).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

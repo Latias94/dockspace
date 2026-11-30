@@ -4,8 +4,8 @@ use egui_wgpu::{WgpuError, wgpu};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use super::{
-    DropReason, clamped_surface_size, effective_screen_descriptor, log_gpu_diagnostic,
-    preferred_frame_latency, select_opaque_alpha_mode,
+    DropReason, effective_screen_descriptor, log_gpu_diagnostic, preferred_frame_latency,
+    select_opaque_alpha_mode,
 };
 
 pub(super) struct SurfaceState {
@@ -58,8 +58,13 @@ impl SurfaceState {
         acquire: impl FnOnce(&wgpu::Surface<'_>) -> wgpu::CurrentSurfaceTexture,
     ) -> Result<AcquiredFrame, DropReason> {
         let size = self.size.unwrap_or_else(|| window.inner_size());
-        let (width, height) = clamped_surface_size(size, device.limits().max_texture_dimension_2d)
-            .ok_or(DropReason::ZeroSized)?;
+        let screen_descriptor = effective_screen_descriptor(
+            size,
+            device.limits().max_texture_dimension_2d,
+            pixels_per_point,
+        )
+        .ok_or(DropReason::ZeroSized)?;
+        let [width, height] = screen_descriptor.size_in_pixels;
         // A host may temporarily detach the window's view inside `acquire`.
         // Set up the surface while the native handle still has its normal view hierarchy.
         if self.surface.is_none() {
@@ -112,7 +117,7 @@ impl SurfaceState {
             texture,
             format: self.config.format,
             clear_color: self.clear_color,
-            screen_descriptor: effective_screen_descriptor(size, (width, height), pixels_per_point),
+            screen_descriptor,
         })
     }
 }
