@@ -123,6 +123,17 @@ impl DockEngine {
         self.viewport_focus
             .reconcile_workspace_replacement(reconciliation.rebound());
         self.version = WorkspaceVersion::new(epoch, WorkspaceRevision::default());
+        let mut detached_windows = reconciliation
+            .retired()
+            .iter()
+            .map(|binding| binding.window())
+            .collect::<BTreeSet<_>>();
+        // A shared window can lose one placement while continuing on a sibling.
+        for (predecessor, _) in reconciliation.rebound() {
+            detached_windows.remove(&predecessor.window());
+        }
+        self.close
+            .invalidate_plans_for_detached_windows(&detached_windows);
         self.close.invalidate_stale(self.close_authority());
         self.rebuild_presentation_requirements(input)?;
         *application_base = self.version;

@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::platform::viewport::WindowBinding;
+
 use super::*;
 
 /// Failure to create a plan or mint a required protocol identity.
@@ -1531,6 +1533,31 @@ impl<P> CloseCoordinator<P> {
             request,
             from,
             to: ClosePlanPhase::ExternallyDestroyedUnproved,
+        }
+    }
+
+    /// Invalidates native close plans whose windows were detached by workspace replacement.
+    ///
+    /// The viewport coordinator now owns any remaining platform settlement.
+    /// Normal terminal-plan compaction releases both token indexes after publication.
+    pub(crate) fn invalidate_plans_for_detached_windows(
+        &mut self,
+        detached_windows: &BTreeSet<WindowBinding>,
+    ) {
+        if detached_windows.is_empty() {
+            return;
+        }
+        for record in self.requests.values_mut() {
+            if !record.plan.is_terminal()
+                && record
+                    .native
+                    .is_some_and(|native| detached_windows.contains(&native.binding.window()))
+            {
+                record.prepared_revoked = true;
+                record.plan.destruction = CloseDestructionState::None;
+                record.plan.cancellation = CloseCancellationState::None;
+                record.plan.phase = ClosePlanPhase::Stale;
+            }
         }
     }
 
