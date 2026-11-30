@@ -628,6 +628,11 @@ pub(crate) fn paint_tab(
         },
         receiver,
     );
+    if operable && !preview_gestures_available {
+        context
+            .wheel_owned_widgets
+            .push((response.id, response.interact_rect));
+    }
     let scope_hint = if tab.key().is_layout() {
         "Actions affect this layout tab and its complete nested layout."
     } else {
