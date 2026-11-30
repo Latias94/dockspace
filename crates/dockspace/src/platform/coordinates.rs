@@ -577,16 +577,37 @@ impl CoordinateSnapshot {
     }
 
     pub(crate) fn same_facts(self, other: Self) -> bool {
-        self.binding == other.binding
-            && self.content_size == other.content_size
+        self.same_local_geometry(other)
             && self.content_bounds() == other.content_bounds()
             && self.outer_bounds == other.outer_bounds
+    }
+
+    fn same_local_geometry(self, other: Self) -> bool {
+        self.binding == other.binding
+            && self.content_size == other.content_size
             && self.native_scale_factor == other.native_scale_factor
             && self.surface_client == other.surface_client
     }
 
+    pub(crate) fn is_pure_translation_to(self, other: Self) -> bool {
+        self.same_local_geometry(other)
+            && self
+                .content_bounds()
+                .zip(other.content_bounds())
+                .is_some_and(|(before, after)| {
+                    before.min() != after.min() && before.size() == after.size()
+                })
+            && self.outer_bounds.map(PhysicalRect::size)
+                == other.outer_bounds.map(PhysicalRect::size)
+    }
+
     pub(crate) fn same_projection_authority(self, other: Self) -> bool {
-        self.coordinate_generation == other.coordinate_generation && self.same_facts(other)
+        // The registry can advance the desktop generation during a source drag
+        // while retaining the exact surface-local projection generation.
+        self.coordinate_generation == other.coordinate_generation
+            && (self.same_facts(other)
+                || self.window_coordinate_generation != other.window_coordinate_generation
+                    && self.same_local_geometry(other))
     }
 
     #[cfg(test)]
@@ -675,6 +696,7 @@ impl CoordinateSnapshot {
         Ok(ViewportPlacementProof {
             binding: self.binding,
             coordinate_generation: self.coordinate_generation,
+            window_coordinate_generation: self.window_coordinate_generation,
             work_area_generation,
             work_area: work_area.token(),
             logical_rect,
@@ -761,6 +783,7 @@ pub(crate) fn select_native_work_area(
 pub struct ViewportPlacementProof {
     binding: ViewportBinding,
     coordinate_generation: CoordinateGeneration,
+    window_coordinate_generation: CoordinateGeneration,
     work_area_generation: WorkAreaGeneration,
     work_area: WorkAreaToken,
     logical_rect: LogicalRect,
@@ -803,12 +826,12 @@ impl ViewportPlacementProof {
 
     pub(crate) fn is_current(
         &self,
-        binding: ViewportBinding,
-        coordinate_generation: CoordinateGeneration,
+        coordinates: CoordinateSnapshot,
         work_area_generation: WorkAreaGeneration,
     ) -> bool {
-        self.binding == binding
-            && self.coordinate_generation == coordinate_generation
+        self.binding == coordinates.binding
+            && self.coordinate_generation == coordinates.coordinate_generation
+            && self.window_coordinate_generation == coordinates.window_coordinate_generation
             && self.work_area_generation == work_area_generation
     }
 }
@@ -1343,30 +1366,30 @@ mod tests {
                 WorkAreaGeneration::new(8),
             )
             .expect("placement must be available");
-        assert!(proof.is_current(
-            snapshot.binding,
-            snapshot.coordinate_generation,
+        assert!(proof.is_current(snapshot, WorkAreaGeneration::new(8)));
+        assert!(!proof.is_current(
+            snapshot.with_generation(CoordinateGeneration::new(12)),
             WorkAreaGeneration::new(8),
         ));
         assert!(!proof.is_current(
-            snapshot.binding,
-            CoordinateGeneration::new(12),
+            CoordinateSnapshot {
+                window_coordinate_generation: CoordinateGeneration::new(12),
+                ..snapshot
+            },
             WorkAreaGeneration::new(8),
         ));
+        assert!(!proof.is_current(snapshot, WorkAreaGeneration::new(9)));
         assert!(!proof.is_current(
-            snapshot.binding,
-            snapshot.coordinate_generation,
-            WorkAreaGeneration::new(9),
-        ));
-        assert!(!proof.is_current(
-            ViewportBinding::new(
-                snapshot.binding.authority_domain(),
-                snapshot.binding.epoch(),
-                snapshot.binding.surface(),
-                snapshot.binding.token(),
-                WindowIncarnation::new(6),
-            ),
-            snapshot.coordinate_generation,
+            CoordinateSnapshot {
+                binding: ViewportBinding::new(
+                    snapshot.binding.authority_domain(),
+                    snapshot.binding.epoch(),
+                    snapshot.binding.surface(),
+                    snapshot.binding.token(),
+                    WindowIncarnation::new(6),
+                ),
+                ..snapshot
+            },
             WorkAreaGeneration::new(8),
         ));
     }

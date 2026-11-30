@@ -1389,11 +1389,24 @@ struct PreparedContainedTabOrigin {
 struct PlatformInteractionDependencies {
     owner_bindings: BTreeSet<crate::platform::viewport::ViewportBinding>,
     target_bindings: BTreeSet<crate::platform::viewport::ViewportBinding>,
-    route_input: Option<crate::platform::NativeDragSourceInput>,
+    desktop_route: Option<(
+        crate::platform::viewport::ViewportBinding,
+        crate::platform::NativeDragSourceInput,
+    )>,
     native: bool,
 }
 
 impl PlatformInteractionDependencies {
+    fn route_input(&self) -> Option<crate::platform::NativeDragSourceInput> {
+        self.desktop_route.map(|(_, input)| input)
+    }
+
+    fn moving_source(&self) -> Option<crate::platform::viewport::ViewportBinding> {
+        self.desktop_route.and_then(|(binding, input)| {
+            (input == crate::platform::NativeDragSourceInput::PassThrough).then_some(binding)
+        })
+    }
+
     fn has_revoked_coordinates(
         &self,
         mut revoked: impl FnMut(crate::platform::viewport::ViewportBinding) -> bool,

@@ -112,7 +112,7 @@ impl DockEngine {
     ) {
         if let Some((binding, input)) = pending.physical_route {
             dependencies.owner_bindings.insert(binding);
-            dependencies.route_input = Some(input);
+            dependencies.desktop_route = Some((binding, input));
         } else {
             self.insert_current_viewport_binding(
                 &mut dependencies.owner_bindings,
@@ -161,7 +161,12 @@ impl DockEngine {
         };
         if let Some(binding) = self.viewport.drag_source(drag.owner.pointer()) {
             dependencies.owner_bindings.insert(binding);
-            dependencies.route_input = self.viewport.drag_source_input(drag.owner.pointer());
+            if drag.owner.is_desktop() {
+                dependencies.desktop_route = self
+                    .viewport
+                    .drag_source_input(drag.owner.pointer())
+                    .map(|input| (binding, input));
+            }
         } else if let Some(surface) = self.payload_surface(&drag.payload) {
             self.insert_current_viewport_binding(&mut dependencies.owner_bindings, surface);
         }
@@ -270,7 +275,7 @@ impl DockEngine {
         target_authority_lost |= dependencies
             .has_revoked_coordinates(|binding| invalidated_scene_bindings.contains(&binding));
         let source_input = dependencies
-            .route_input
+            .route_input()
             .unwrap_or(crate::platform::NativeDragSourceInput::Preserve);
         let current_physical_native_drag =
             self.viewport.physical_native_drag_capability(source_input);
@@ -290,7 +295,7 @@ impl DockEngine {
         let current_physical_cross_surface_drag = self
             .viewport
             .physical_cross_surface_drag_capability(source_input);
-        if dependencies.route_input.is_some()
+        if dependencies.desktop_route.is_some()
             && previous_physical_cross_surface_drag.is_supported()
             && !current_physical_cross_surface_drag.is_supported()
         {

@@ -847,6 +847,7 @@ impl ViewportRegistry {
                 inventory,
                 retired_bindings,
                 terminal_binding_guards,
+                None,
             )
         })
     }
@@ -1018,6 +1019,7 @@ impl ViewportRegistry {
         inventory: Option<&[ViewportBinding]>,
         retired_bindings: &BTreeSet<ViewportBinding>,
         terminal_binding_guards: &BTreeSet<ViewportBinding>,
+        moving_source: Option<ViewportBinding>,
     ) -> Result<RegistryTransition, ViewportRegistryError> {
         self.validate_snapshot_bindings(snapshot, retired_bindings, terminal_binding_guards)?;
         let generation = self
@@ -1172,7 +1174,15 @@ impl ViewportRegistry {
                 if record.admission == ViewportAdmission::Admitted {
                     native_window_placement_changed |= persistent_placement_changed;
                 }
-                if changed
+                // This drag source carries the same local pixels as the OS moves it.
+                // The window generation still advances for desktop coordinate proofs.
+                let drag_translation = Some(record.binding) == moving_source
+                    && record.admission == ViewportAdmission::Admitted
+                    && before
+                        .zip(record.coordinates)
+                        .is_some_and(|(before, after)| before.is_pure_translation_to(after))
+                    && has_same_moving_source_authority(&previous, window);
+                if (changed && !drag_translation)
                     || before_authority != has_authority
                     || before_local_authority != has_local_authority
                     || destroyed
@@ -2042,12 +2052,10 @@ impl ViewportRegistry {
         self.record(proof.binding().surface())
             .is_some_and(|record| {
                 record.binding() == proof.binding()
-                    && proof.is_current(
-                        record.binding(),
-                        record.coordinate_generation(),
-                        work_area_generation,
-                    )
                     && record.has_coordinate_authority()
+                    && record.coordinates().is_some_and(|coordinates| {
+                        proof.is_current(coordinates, work_area_generation)
+                    })
             })
     }
 
@@ -2110,6 +2118,29 @@ fn window_has_coordinate_authority(window: &WindowRecord) -> bool {
             .current()
             .and_then(WindowPresentationObservation::known_state)
             == Some(WindowPresentationState::Visible)
+}
+
+fn has_same_moving_source_authority(before: &WindowRecord, after: &WindowRecord) -> bool {
+    let input = |window: &WindowRecord| {
+        window
+            .input_observations
+            .current()
+            .and_then(WindowInputObservation::known_state)
+    };
+    let presentation_scale = |window: &WindowRecord| {
+        window
+            .coordinate_observations
+            .current()
+            .and_then(|observation| observation.presentation_scale_factor().known().copied())
+    };
+    before.lifecycle == ViewportLifecycle::Ready
+        && after.lifecycle == ViewportLifecycle::Ready
+        && window_has_coordinate_authority(before)
+        && window_has_coordinate_authority(after)
+        && window_has_local_coordinate_authority(before)
+        && window_has_local_coordinate_authority(after)
+        && input(before).is_some_and(|state| Some(state) == input(after))
+        && presentation_scale(before) == presentation_scale(after)
 }
 
 /// Physical placement eligible for both document capture and its change signal.

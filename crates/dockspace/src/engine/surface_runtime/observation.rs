@@ -43,7 +43,7 @@ impl DockEngine {
             active_drag_pointer.and_then(|pointer| self.viewport.confirmed_drag_source(pointer));
         let interaction_dependencies = self.platform_interaction_dependencies();
         let source_input = interaction_dependencies
-            .route_input
+            .route_input()
             .unwrap_or(crate::platform::NativeDragSourceInput::Preserve);
         let previous_physical_native_drag =
             self.viewport.physical_native_drag_capability(source_input);
@@ -53,7 +53,7 @@ impl DockEngine {
         let version_before_actions = self.version;
         let transition = self
             .viewport
-            .publish_snapshot(snapshot)
+            .publish_snapshot_with_moving_source(snapshot, interaction_dependencies.moving_source())
             .map_err(|source| EngineError::Viewport { input, source })?;
         let destroyed_bindings = transition
             .registry_events()
@@ -205,7 +205,7 @@ impl DockEngine {
 
         let interaction_dependencies = self.platform_interaction_dependencies();
         let source_input = interaction_dependencies
-            .route_input
+            .route_input()
             .unwrap_or(crate::platform::NativeDragSourceInput::Preserve);
         let previous_physical_native_drag =
             self.viewport.physical_native_drag_capability(source_input);

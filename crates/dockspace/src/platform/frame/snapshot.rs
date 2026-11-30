@@ -3,10 +3,19 @@
 use crate::platform::frame::*;
 
 impl ViewportCoordinator {
-    /// Atomically publishes one complete platform snapshot.
+    #[cfg(test)]
     pub(crate) fn publish_snapshot(
         &mut self,
         snapshot: &PlatformSnapshot,
+    ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
+        self.publish_snapshot_with_moving_source(snapshot, None)
+    }
+
+    /// Atomically publishes one complete platform snapshot.
+    pub(crate) fn publish_snapshot_with_moving_source(
+        &mut self,
+        snapshot: &PlatformSnapshot,
+        moving_source: Option<ViewportBinding>,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
         let provider = self.active_platform_provider()?;
         if let Some(current) = self
@@ -54,7 +63,7 @@ impl ViewportCoordinator {
             }
         }
         try_mutate(self, |candidate| {
-            candidate.publish_snapshot_in_place(provider, snapshot)
+            candidate.publish_snapshot_in_place(provider, snapshot, moving_source)
         })
     }
 
@@ -62,6 +71,7 @@ impl ViewportCoordinator {
         &mut self,
         provider: PlatformObservationLease,
         snapshot: &PlatformSnapshot,
+        moving_source: Option<ViewportBinding>,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
         self.capability_observations
             .observe(Some(snapshot.capability_observation().clone()));
@@ -133,6 +143,7 @@ impl ViewportCoordinator {
                 inventory,
                 &retired_bindings,
                 self.binding_cleanup.terminal_bindings(),
+                moving_source,
             )
             .map_err(ViewportCoordinatorError::Registry)?;
         for binding in registry.events().iter().filter_map(|event| match event {

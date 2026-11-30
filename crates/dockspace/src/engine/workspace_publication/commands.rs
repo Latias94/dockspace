@@ -341,17 +341,7 @@ impl DockEngine {
                         record.has_local_coordinate_authority()
                             && record.coordinate_generation() == authority_generation
                             && record.coordinates().is_some_and(|current| {
-                                current.binding() == coordinates.binding()
-                                    && current.coordinate_generation()
-                                        == coordinates.coordinate_generation()
-                                    && current.content_size() == coordinates.content_size()
-                                    && current.content_bounds() == coordinates.content_bounds()
-                                    && current.native_scale_factor()
-                                        == coordinates.native_scale_factor()
-                                    && current.presentation_scale_factor()
-                                        == coordinates.presentation_scale_factor()
-                                    && current.surface_client_geometry()
-                                        == coordinates.surface_client_geometry()
+                                current.same_projection_authority(coordinates)
                             })
                     })
             }

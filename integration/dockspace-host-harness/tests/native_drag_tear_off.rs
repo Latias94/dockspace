@@ -1312,11 +1312,49 @@ fn group_projection_preserves_tab_order_and_selection_when_the_preview_clears() 
 
 #[test]
 fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentation() {
+    check_child_geometry_during_redock(&[
+        ChildGeometryChange::ResizeClient,
+        ChildGeometryChange::ResizePlacement,
+    ]);
+}
+
+#[test]
+fn translating_a_child_does_not_hide_other_source_authority_changes() {
+    check_child_geometry_during_redock(&[
+        ChildGeometryChange::TranslateAndScale,
+        ChildGeometryChange::TranslateAndHide,
+        ChildGeometryChange::TranslateAndRestoreInput,
+    ]);
+}
+
+#[test]
+fn moving_the_existing_child_keeps_native_and_root_feedback_until_redock() {
+    check_child_geometry_during_redock(&[ChildGeometryChange::TranslateDuringDrag]);
+}
+
+#[test]
+fn moving_the_existing_child_does_not_cancel_a_pending_redock() {
+    check_child_geometry_during_redock(&[ChildGeometryChange::TranslateAfterRelease]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildGeometryChange {
+    ResizeClient,
+    ResizePlacement,
+    TranslateAndScale,
+    TranslateAndHide,
+    TranslateAndRestoreInput,
+    TranslateDuringDrag,
+    TranslateAfterRelease,
+}
+
+fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
     use dockspace::runtime::pointer::{
-        DockspaceManipulationCancelReason, DockspaceManipulationStatus,
+        DockspaceManipulationCancelReason, DockspaceManipulationDelivery,
+        DockspaceManipulationStatus,
     };
 
-    for change_placement in [false, true] {
+    for &change in changes {
         let mut fixture = Fixture::new();
         let drag = fixture.start_drag();
         let release = fixture.foreign_release(Some(drag));
@@ -1404,6 +1442,15 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
         };
         let child_facts =
             |bounds| window_facts(bounds).with_input(NativeWindowInputState::PassThrough, None);
+        let observe_child = |session: &mut DockspaceSession, facts| {
+            session
+                .report_managed_native_snapshot(
+                    [(root, window_facts(root_bounds())), (child, facts)],
+                    work_areas(),
+                )
+                .unwrap();
+            finish(frame(session, None))
+        };
         session
             .report_managed_native_snapshot(
                 [
@@ -1444,7 +1491,40 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
             }
         );
         assert_eq!(preview.payload.items, [MOVED]);
+        let native_preview_placement = preview.placement;
         assert_eq!(session.native_window_bindings().count(), 2);
+        let translate = |offset| {
+            PhysicalRect::new(
+                child_bounds.x() + offset,
+                child_bounds.y() + offset,
+                child_bounds.width(),
+                child_bounds.height(),
+            )
+            .unwrap()
+        };
+        if change == ChildGeometryChange::TranslateDuringDrag {
+            observe_child(session, child_facts(translate(50.0)));
+            let preview = session.native_drag_tear_off_preview().unwrap();
+            assert_eq!(preview.preview_kind, NativeDragPreviewKind::Native);
+            assert_eq!(preview.placement, native_preview_placement);
+            session
+                .record_native_pointer(pointer(
+                    NativePointerEvent::Moved,
+                    destination,
+                    root,
+                    capture,
+                ))
+                .unwrap();
+            finish(frame_with_scenes(session, &[source, target]));
+            let preview = session.native_drag_tear_off_preview().unwrap();
+            assert_eq!(preview.preview_kind, NativeDragPreviewKind::Dock);
+            assert_eq!(preview.target_surface, HOST);
+
+            observe_child(session, child_facts(translate(75.0)));
+            let preview = session.native_drag_tear_off_preview().unwrap();
+            assert_eq!(preview.preview_kind, NativeDragPreviewKind::Dock);
+            assert_eq!(preview.target_surface, HOST);
+        }
         session
             .record_native_pointer_batch([
                 pointer(NativePointerEvent::Moved, destination, root, capture),
@@ -1481,49 +1561,73 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
         let [preview] = report.take_painted_outputs().try_into().unwrap();
         let artifact = preview.presentation_artifact();
 
-        let retired = if change_placement {
-            let inset = 48.0;
-            let mut frame = frame(session, None);
-            frame
-                .set_native_surface_placements(
-                    child.window(),
-                    &[NativeSurfacePlacement::new(
-                        child.surface(),
-                        LogicalSize::new(child_bounds.width(), child_bounds.height() - inset)
+        let observed = match change {
+            ChildGeometryChange::ResizePlacement => {
+                let inset = 48.0;
+                let mut frame = frame(session, None);
+                frame
+                    .set_native_surface_placements(
+                        child.window(),
+                        &[NativeSurfacePlacement::new(
+                            child.surface(),
+                            LogicalSize::new(child_bounds.width(), child_bounds.height() - inset)
+                                .unwrap(),
+                            PhysicalPoint::new(0.0, inset).unwrap(),
+                            ScaleFactor::new(1.0).unwrap(),
+                            PhysicalRect::new(
+                                0.0,
+                                inset,
+                                child_bounds.width(),
+                                child_bounds.height() - inset,
+                            )
                             .unwrap(),
-                        PhysicalPoint::new(0.0, inset).unwrap(),
-                        ScaleFactor::new(1.0).unwrap(),
-                        PhysicalRect::new(
-                            0.0,
-                            inset,
-                            child_bounds.width(),
-                            child_bounds.height() - inset,
-                        )
-                        .unwrap(),
-                    )],
+                        )],
+                    )
+                    .unwrap();
+                finish(frame)
+            }
+            ChildGeometryChange::ResizeClient => {
+                let smaller = PhysicalRect::new(
+                    child_bounds.x(),
+                    child_bounds.y(),
+                    child_bounds.width(),
+                    child_bounds.height() - 48.0,
                 )
                 .unwrap();
-            finish(frame)
-        } else {
-            let smaller = PhysicalRect::new(
-                child_bounds.x(),
-                child_bounds.y(),
-                child_bounds.width(),
-                child_bounds.height() - 48.0,
-            )
-            .unwrap();
-            session
-                .report_managed_native_snapshot(
-                    [
-                        (root, window_facts(root_bounds())),
-                        (child, child_facts(smaller)),
-                    ],
-                    work_areas(),
-                )
-                .unwrap();
-            finish(frame(session, None))
+                observe_child(session, child_facts(smaller))
+            }
+            ChildGeometryChange::TranslateAndScale => observe_child(
+                session,
+                child_facts(translate(100.0))
+                    .with_presentation_scale_factor(ScaleFactor::new(2.0).unwrap()),
+            ),
+            ChildGeometryChange::TranslateAndHide => observe_child(
+                session,
+                child_facts(translate(100.0))
+                    .with_presentation(NativeWindowPresentationState::Hidden),
+            ),
+            ChildGeometryChange::TranslateAndRestoreInput => {
+                observe_child(session, window_facts(translate(100.0)))
+            }
+            ChildGeometryChange::TranslateDuringDrag
+            | ChildGeometryChange::TranslateAfterRelease => {
+                observe_child(session, child_facts(translate(100.0)))
+            }
         };
-        assert!(session.presented_surface(child.surface()).is_none());
+        let translated = matches!(
+            change,
+            ChildGeometryChange::TranslateDuringDrag | ChildGeometryChange::TranslateAfterRelease
+        );
+        assert_eq!(session.version(), version);
+        assert_eq!(
+            session.view().item(MOVED).unwrap().surface(),
+            child.surface()
+        );
+        if translated {
+            assert!(observed.manipulation_feedback().is_empty(), "{observed:?}");
+        } else {
+            assert!(session.presented_surface(child.surface()).is_none());
+        }
         session
             .report_surface_presentation(preview, SurfacePresentationResult::Presented)
             .unwrap();
@@ -1533,15 +1637,30 @@ fn changing_the_source_geometry_revokes_a_cross_window_release_before_presentati
                 .iter()
                 .any(|commit| commit.settles(artifact))
         );
+        assert!(!session.has_pending_presentation());
+        if translated {
+            let [delivered] = late.manipulation_feedback() else {
+                panic!(
+                    "the exact target output must complete the redock: {:?}",
+                    late.manipulation_feedback()
+                );
+            };
+            assert_eq!(delivered.manipulation_id(), manipulation);
+            assert_eq!(
+                delivered.status(),
+                DockspaceManipulationStatus::Delivered(DockspaceManipulationDelivery::Dock)
+            );
+            assert_eq!(session.view().item(MOVED).unwrap().surface(), HOST);
+            continue;
+        }
         assert_eq!(
             session.view().item(MOVED).unwrap().surface(),
             child.surface(),
-            "placement change: {change_placement}"
+            "{change:?}"
         );
         assert_eq!(session.version(), version);
-        assert!(!session.has_pending_presentation());
         assert!(late.manipulation_feedback().is_empty());
-        let [cancelled] = retired.manipulation_feedback() else {
+        let [cancelled] = observed.manipulation_feedback() else {
             panic!("the geometry change must publish one terminal cancellation");
         };
         assert_eq!(cancelled.manipulation_id(), manipulation);
