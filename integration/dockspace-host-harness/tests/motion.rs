@@ -12,7 +12,7 @@ use dockspace::model::{
 use dockspace::motion::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport,
+    DockspaceSession, HostFrameReport, HostSurfaceCommitStatus,
     paint::{
         DockspaceReceiverDescriptor, PaintedSurfaceOutput,
         SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
@@ -199,6 +199,90 @@ fn set_visibility(session: &mut DockspaceSession, item: ItemId, visible: bool) {
             },
         )) if *changed == item && *actual == visible
     ));
+}
+
+fn active_visibility_reflow() -> (DockspaceSession, Sample) {
+    let (mut session, _) = fixture();
+    set_visibility(&mut session, C, false);
+    let (_, output) = paint(&mut session, motion(1000));
+    present(&mut session, output);
+    let (moving, output) = paint(&mut session, motion(1080));
+    present(&mut session, output);
+    assert!(session.surface_motion_is_active(SURFACE));
+    assert!(!moving.partition);
+    (session, moving)
+}
+
+#[test]
+fn backward_frame_settles_layout_motion_before_presentation() {
+    let (mut session, _) = active_visibility_reflow();
+    // This sample is earlier than the preceding frame but later than the track start.
+    let (settled, output) = paint(&mut session, motion(1040));
+    assert!(!session.surface_motion_is_active(SURFACE));
+    assert!(settled.partition);
+    assert_eq!(settled.splitters, 1);
+    let splitter = &settled.splitter_receivers[0].0;
+    assert!(session.bind_presented_receiver(splitter).is_none());
+    present(&mut session, output);
+    assert!(session.bind_presented_receiver(splitter).is_some());
+}
+
+fn assert_unavailable_motion_stopped(session: &DockspaceSession, report: &HostFrameReport) {
+    let [commit] = report.surface_commits() else {
+        panic!(
+            "expected one unavailable contribution, got {:?}",
+            report.surface_commits()
+        );
+    };
+    assert_eq!(commit.surface(), SURFACE);
+    assert_eq!(commit.status(), HostSurfaceCommitStatus::Unavailable);
+    assert!(!session.surface_motion_is_active(SURFACE));
+}
+
+#[test]
+fn empty_bounds_discard_layout_motion_after_deferred_paint() {
+    let (mut session, moving) = active_visibility_reflow();
+    settle(&mut session);
+    assert!(session.surface_motion_is_active(SURFACE));
+    let receiver = &moving.receivers[&A];
+    assert!(session.bind_presented_receiver(receiver).is_some());
+
+    let mut frame = session.begin_host_frame().unwrap();
+    let empty = UniformSurfaceMetrics::new(
+        LogicalRect::new(0.0, 0.0, 0.0, 600.0).unwrap(),
+        LogicalSize::new(40.0, 30.0).unwrap(),
+        80.0,
+    )
+    .unwrap();
+    frame.measure_surface(SURFACE, empty).unwrap();
+    let report = frame.commit().unwrap();
+    assert_unavailable_motion_stopped(&session, &report);
+    assert!(session.bind_presented_receiver(receiver).is_none());
+
+    let (restored, output) = paint(&mut session, motion(1120));
+    assert!(restored.partition);
+    assert!(!session.surface_motion_is_active(SURFACE));
+    present(&mut session, output);
+}
+
+#[test]
+fn unavailable_measurements_discard_layout_motion() {
+    let (mut session, moving) = active_visibility_reflow();
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .defer_surface(SURFACE, SurfaceUnavailableReason::TextMetricsUnavailable)
+        .unwrap();
+    let report = frame.commit().unwrap();
+    assert_unavailable_motion_stopped(&session, &report);
+    assert!(
+        session
+            .bind_presented_receiver(&moving.receivers[&A])
+            .is_none()
+    );
+
+    let (restored, output) = paint(&mut session, motion(1120));
+    assert_eq!(restored.panes, moving.panes);
+    present(&mut session, output);
 }
 
 #[test]

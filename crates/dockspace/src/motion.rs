@@ -284,6 +284,14 @@ impl MotionState {
             Self::Spring { response, .. } => Transition::CriticalSpring { response },
         }
     }
+
+    fn clock_is_discontinuous(self, now: Duration) -> bool {
+        now == Duration::MAX
+            || match self {
+                Self::Settled { .. } => false,
+                Self::Tween { started, .. } | Self::Spring { started, .. } => now < started,
+            }
+    }
 }
 
 impl RectMotion {
@@ -302,10 +310,12 @@ impl RectMotion {
     /// inherit position and restart their fixed timeline. Repeating an unchanged
     /// target and transition leaves that timeline intact. Changing settings uses
     /// this same retarget rule. An immediate transition discards velocity.
+    /// A saturated timestamp or a time before the trajectory start settles
+    /// immediately at the new target.
     /// Numeric overflow explicitly settles to target and reports a constraint.
     pub fn retarget(&mut self, target: LogicalRect, transition: Transition, now: Duration) {
         let transition = transition.normalized();
-        if transition == Transition::Instant {
+        if transition == Transition::Instant || self.state.clock_is_discontinuous(now) {
             self.settle(target);
             return;
         }
@@ -370,14 +380,18 @@ impl RectMotion {
     /// Analytically samples at `now`, without advancing or accumulating time.
     ///
     /// Equal timestamps produce equal results regardless of prior frame rate.
-    /// Hosts must provide a monotonic clock; times before the trajectory start
-    /// use its initial state. A long pause uses one analytic evaluation.
+    /// Hosts supply a monotonic clock. [`Duration::MAX`] and times before the
+    /// trajectory start sample the settled target. A long pause uses one
+    /// analytic evaluation.
     #[must_use]
     pub fn sample(&self, now: Duration) -> RectMotionSample {
         let end = components(self.target);
         let (position, velocity) = match self.state {
             MotionState::Settled { constrained } => {
                 return RectMotionSample::settled(self.target, constrained);
+            }
+            _ if self.state.clock_is_discontinuous(now) => {
+                return RectMotionSample::settled(self.target, false);
             }
             MotionState::Tween {
                 start,
@@ -386,7 +400,7 @@ impl RectMotion {
                 duration,
                 curve,
             } => {
-                let elapsed = now.saturating_sub(started);
+                let elapsed = now - started;
                 if elapsed >= duration {
                     return RectMotionSample::settled(self.target, false);
                 }
@@ -406,7 +420,7 @@ impl RectMotion {
                 started,
                 ..
             } => {
-                let elapsed = now.saturating_sub(started).as_secs_f64();
+                let elapsed = (now - started).as_secs_f64();
                 if elapsed == 0.0 {
                     return project_sample(start, velocity, self.target);
                 }
@@ -500,3 +514,86 @@ fn project_sample(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    const TRANSITIONS: [Transition; 2] = [
+        Transition::Tween {
+            duration: Duration::from_millis(200),
+            curve: Curve::Linear,
+        },
+        Transition::CriticalSpring {
+            response: Duration::from_millis(200),
+        },
+    ];
+
+    fn rect(x: f64) -> LogicalRect {
+        LogicalRect::new(x, 0.0, 80.0, 60.0).unwrap()
+    }
+
+    fn assert_settled(motion: &RectMotion, now: Duration, target: LogicalRect) {
+        let sample = motion.sample(now);
+        assert!(!sample.is_active(), "motion still active at {now:?}");
+        assert_eq!(sample.rect(), target);
+        assert_eq!(sample.velocity(), RectVelocity::ZERO);
+    }
+
+    #[test]
+    fn saturated_retarget_does_not_start_motion() {
+        let start = rect(0.0);
+        let target = rect(100.0);
+        for transition in TRANSITIONS {
+            let mut motion = RectMotion::new(start);
+            motion.retarget(target, transition, Duration::MAX);
+            assert_settled(&motion, Duration::MAX, target);
+
+            let now = Duration::from_secs(1);
+            motion.retarget(start, transition, now);
+            let resumed = motion.sample(now);
+            assert!(resumed.is_active());
+            assert_eq!(resumed.rect(), target);
+        }
+    }
+
+    #[test]
+    fn saturated_sample_settles_motion() {
+        let target = rect(100.0);
+        let started = Duration::MAX - Duration::from_millis(1);
+        for transition in TRANSITIONS {
+            let mut motion = RectMotion::new(rect(0.0));
+            motion.retarget(target, transition, started);
+            assert!(motion.sample(started).is_active());
+            assert_settled(&motion, Duration::MAX, target);
+        }
+    }
+
+    #[test]
+    fn sample_before_start_settles_motion() {
+        let target = rect(100.0);
+        let started = Duration::from_secs(2);
+        for transition in TRANSITIONS {
+            let mut motion = RectMotion::new(rect(0.0));
+            motion.retarget(target, transition, started);
+            assert!(motion.sample(started).is_active());
+            assert_settled(&motion, Duration::from_secs(1), target);
+        }
+    }
+
+    #[test]
+    fn backward_retarget_discards_the_trajectory() {
+        let target = rect(100.0);
+        let started = Duration::from_secs(2);
+        let rewind = started - Duration::from_millis(1);
+        for transition in TRANSITIONS {
+            let mut motion = RectMotion::new(rect(0.0));
+            motion.retarget(target, transition, started);
+            for new_target in [target, rect(200.0)] {
+                let mut rewound = motion;
+                rewound.retarget(new_target, transition, rewind);
+                assert_settled(&rewound, started, new_target);
+            }
+        }
+    }
+}

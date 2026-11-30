@@ -276,6 +276,14 @@ impl DockEngine {
             ),
         }
         .map_err(|source| Self::contribution_invariant(cause, source.to_string()))?;
+        #[cfg(feature = "motion")]
+        if matches!(
+            reason,
+            SurfaceContributionUnavailableReason::EmptyBounds
+                | SurfaceContributionUnavailableReason::MeasurementsUnavailable(_)
+        ) {
+            self.presentation_authority.motion.surfaces.remove(&surface);
+        }
         Ok(SurfaceContributionOutcome::Unavailable {
             surface,
             stamp,

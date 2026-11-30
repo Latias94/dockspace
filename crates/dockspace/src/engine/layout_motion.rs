@@ -199,6 +199,13 @@ impl DockEngine {
             contribution.next_motion = Some(Arc::clone(old));
             return Ok(contribution);
         }
+        // A rewound frame may still be after the trajectory's start. Settle
+        // its tracks through the normal contribution path.
+        let transition = if old.is_some_and(|state| state.active && frame.now < state.frame.now) {
+            Transition::Instant
+        } else {
+            transition
+        };
         let prior_snapshot =
             std::cell::LazyCell::new(|| prior.map(presented_snapshot).unwrap_or_default());
         let target_main_root = self
