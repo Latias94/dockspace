@@ -13,7 +13,6 @@ use dockspace::{
 };
 use dockspace_winit::native::{request_outer_bounds, window_attributes};
 use egui_dockspace::{native_support, winit::WinitIntegration};
-use winit::window::WindowLevel;
 
 use super::{lifecycle::show_without_activation, *};
 use crate::app::AppState;
@@ -28,6 +27,7 @@ pub(super) struct ProvisionalWindow {
     pub(super) override_redirect: bool,
     pub(super) handoff: Option<NativeWindowBinding>,
     pub(super) content: DragContent,
+    pub(super) options: crate::NativeChildWindowOptions,
     source: SurfaceId,
     last_placement: PhysicalRect,
     painted: bool,
@@ -208,7 +208,15 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 .unwrap_or_else(|| "Dockspace panel".to_owned());
             (state.options_for(placement.target_surface), title)
         };
-        let decorated = !override_redirect && options.decorations.unwrap_or(true);
+        let options = crate::NativeChildWindowOptions {
+            decorations: Some(!override_redirect && options.decorations.unwrap_or(true)),
+            window_level: Some(egui::WindowLevel::AlwaysOnTop),
+            resizable: None,
+            min_inner_size: None,
+            max_inner_size: None,
+            ..options
+        };
+        let decorated = options.decorations == Some(true);
         let bounds = if decorated {
             placement.outer
         } else {
@@ -217,9 +225,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let attributes = options
             .attributes(title)
             .with_visible(false)
-            .with_active(false)
-            .with_decorations(decorated)
-            .with_window_level(WindowLevel::AlwaysOnTop);
+            .with_active(false);
         #[cfg(target_os = "linux")]
         let attributes = {
             use winit::platform::x11::WindowAttributesExtX11 as _;
@@ -249,6 +255,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             override_redirect,
             handoff: None,
             content: placement.content,
+            options,
             painted: false,
         })
     }

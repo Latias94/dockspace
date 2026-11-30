@@ -863,16 +863,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             let window = provisional.window;
             window.set_title(&title);
-            let previous = NativeChildWindowOptions {
-                decorations: Some(window.is_decorated()),
-                window_level: Some(egui::WindowLevel::AlwaysOnTop),
-                ..NativeChildWindowOptions::default()
-            };
             let adopted_options = NativeChildWindowOptions {
-                window_level: previous.window_level,
+                window_level: provisional.options.window_level,
                 ..options.clone()
             };
-            adopted_options.apply_changes(&window, &previous);
+            adopted_options.apply_changes(&window, &provisional.options);
             if request_outer_bounds(&window, placement).is_ok() {
                 initial_outer_bounds = None;
             }

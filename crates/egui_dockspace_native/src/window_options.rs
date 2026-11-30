@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use egui::{IconData, WindowLevel};
+use winit::dpi::LogicalSize;
 use winit::window::{Icon, Window, WindowAttributes};
 
 /// Appearance defaults or per-surface overrides for managed child OS windows.
@@ -25,6 +26,12 @@ use winit::window::{Icon, Window, WindowAttributes};
 pub struct NativeChildWindowOptions {
     /// Whether the platform should draw window decorations; defaults to `true`.
     pub decorations: Option<bool>,
+    /// Whether the user can resize this window; defaults to `true`.
+    pub resizable: Option<bool>,
+    /// Minimum client size in native logical points, when supplied.
+    pub min_inner_size: Option<LogicalSize<u32>>,
+    /// Maximum client size in native logical points, when supplied.
+    pub max_inner_size: Option<LogicalSize<u32>>,
     /// Whether a new child should appear in the Windows taskbar; defaults to `true`.
     ///
     /// This is fixed at the first declaration of each native window lifetime.
@@ -47,6 +54,9 @@ impl NativeChildWindowOptions {
     pub(crate) fn with_overrides(&self, overrides: &Self) -> Self {
         Self {
             decorations: overrides.decorations.or(self.decorations),
+            resizable: overrides.resizable.or(self.resizable),
+            min_inner_size: overrides.min_inner_size.or(self.min_inner_size),
+            max_inner_size: overrides.max_inner_size.or(self.max_inner_size),
             taskbar: overrides.taskbar.or(self.taskbar),
             window_level: overrides.window_level.or(self.window_level),
             icon: overrides.icon.as_ref().or(self.icon.as_ref()).cloned(),
@@ -54,11 +64,14 @@ impl NativeChildWindowOptions {
     }
 
     pub(crate) fn attributes(&self, title: String) -> WindowAttributes {
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_decorations(self.decorations.unwrap_or(true))
+            .with_resizable(self.resizable.unwrap_or(true))
             .with_window_level(self.level())
             .with_window_icon(self.window_icon());
+        attributes.min_inner_size = self.min_inner_size.map(Into::into);
+        attributes.max_inner_size = self.max_inner_size.map(Into::into);
         #[cfg(target_os = "windows")]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows as _;
@@ -70,6 +83,15 @@ impl NativeChildWindowOptions {
     pub(crate) fn apply_changes(&self, window: &Window, previous: &Self) {
         if self.decorations != previous.decorations {
             window.set_decorations(self.decorations.unwrap_or(true));
+        }
+        if self.resizable != previous.resizable {
+            window.set_resizable(self.resizable.unwrap_or(true));
+        }
+        if self.min_inner_size != previous.min_inner_size {
+            window.set_min_inner_size(self.min_inner_size);
+        }
+        if self.max_inner_size != previous.max_inner_size {
+            window.set_max_inner_size(self.max_inner_size);
         }
         if self.window_level != previous.window_level {
             window.set_window_level(self.level());
