@@ -2,6 +2,7 @@
 
 mod docking_enabled;
 mod duplicate_release;
+mod tear_off;
 
 use super::device::NativePhysicalDeviceKey;
 use super::mouse::{MouseTransition, mouse_press_transition};

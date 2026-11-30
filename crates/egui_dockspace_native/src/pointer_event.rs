@@ -10,8 +10,9 @@ use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
     DockspaceRuntimeError, DockspaceSession,
     native::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalGeometry,
-        NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeDragTearOff,
+        NativeDragTearOffStatus, NativeLocalGeometry, NativeLocalToDesktopHandoff,
+        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerLocation,
         NativePointerOwner, NativeWindowBinding, NativeWindows, NativeWorkAreaBinding,
     },
     pointer::{
@@ -48,6 +49,7 @@ pub(crate) struct NativePointerContext<'a, R> {
     pub(crate) session: &'a mut DockspaceSession,
     pub(crate) config: &'a DockInputConfig,
     pub(crate) work_areas: &'a NativeWorkAreas,
+    pub(crate) provisional: Option<(PointerId, NativeDragTearOff)>,
     /// Observation time measured from the runner's monotonic start.
     pub(crate) now: Duration,
 }
@@ -63,6 +65,45 @@ impl<R> NativePointerContext<'_, R> {
             .iter()
             .find(|(current, _, _)| *current == binding)?;
         (self.binding(id) == Some(binding)).then_some(id)
+    }
+
+    pub(crate) fn with_tear_off(&self, input: NativePointerInput) -> NativePointerInput {
+        let desktop = match input.location() {
+            NativePointerLocation::Desktop(desktop) => desktop,
+            NativePointerLocation::LocalToDesktop(handoff) => handoff.desktop(),
+            NativePointerLocation::NativeLocal(_) => return input,
+        };
+        if input.capture() == NativePointerOwner::Foreign
+            || !matches!(
+                input.event(),
+                NativePointerEvent::Moved
+                    | NativePointerEvent::ButtonReleased(PointerButton::Primary)
+                    | NativePointerEvent::ContactEnded(PointerButton::Primary)
+                    | NativePointerEvent::Continuation(_)
+                    | NativePointerEvent::CaptureAcquired(_)
+            )
+        {
+            return input;
+        }
+        let NativeDesktopPosition::Exact(point) = desktop.position() else {
+            return input;
+        };
+        let drag = self
+            .provisional
+            .filter(|(pointer, drag)| {
+                *pointer == input.pointer()
+                    && self.session.native_drag_tear_off_status(*drag)
+                        == NativeDragTearOffStatus::Active
+            })
+            .map(|(_, drag)| drag);
+        let work_area = match desktop.hover() {
+            NativePointerHover::Foreign => self.work_areas.binding_at(self.session, point),
+            NativePointerHover::OutsideAll if drag.is_some() => desktop.work_area(),
+            _ => None,
+        };
+        work_area.map_or(input, |work_area| {
+            input.with_native_tear_off(work_area, drag)
+        })
     }
 }
 
@@ -169,6 +210,7 @@ impl NativePointerState {
         let result = match translation {
             NativePointerTranslation::NotPointer | NativePointerTranslation::Ignored => Ok(false),
             NativePointerTranslation::Input(input) => {
+                let input = cx.with_tear_off(input);
                 cx.session.record_native_pointer(input).map(|()| true)
             }
             NativePointerTranslation::Restart { cancelled, pressed } => cx
@@ -594,12 +636,7 @@ fn native_input(
     let delivery = routes.delivery().owner();
     let capture = routes.capture().owner();
     let mut desktop_location = || {
-        let position = match record.event() {
-            WindowEvent::CursorMoved { facts, .. }
-            | WindowEvent::MouseInput { facts, .. }
-            | WindowEvent::MouseWheel { facts, .. } => facts.desktop_position,
-            _ => None,
-        };
+        let position = pointer_facts(record.event()).and_then(|facts| facts.desktop_position);
         native_desktop_location(position, routes.hover().hover(), resolve_work_area)
     };
     match record.pointer_location() {

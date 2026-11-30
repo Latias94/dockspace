@@ -157,15 +157,21 @@ impl NativeDesktopPointerLocation {
         }
     }
 
-    pub(super) const fn position(self) -> NativeDesktopPosition {
+    /// Returns the independently observed desktop position.
+    #[must_use]
+    pub const fn position(self) -> NativeDesktopPosition {
         self.position
     }
 
-    pub(super) const fn hover(self) -> NativePointerHover {
+    /// Returns the native hover observation at this edge.
+    #[must_use]
+    pub const fn hover(self) -> NativePointerHover {
         self.hover
     }
 
-    pub(super) const fn work_area(self) -> Option<NativeWorkAreaBinding> {
+    /// Returns the desktop location's work-area route, when supplied.
+    #[must_use]
+    pub const fn work_area(self) -> Option<NativeWorkAreaBinding> {
         self.work_area
     }
 }
@@ -360,7 +366,9 @@ impl NativePointerInput {
         self.delivery
     }
 
-    pub(super) const fn capture(self) -> NativePointerOwner {
+    /// Returns the event-time capture owner as reported by the host.
+    #[must_use]
+    pub const fn capture(self) -> NativePointerOwner {
         self.capture
     }
 

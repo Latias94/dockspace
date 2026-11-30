@@ -296,6 +296,7 @@ fn synchronous_ingress_orders_modifiers_replacement_and_retirement() {
                 session,
                 config: &config,
                 work_areas: &work_areas,
+                provisional: None,
                 now: Duration::from_millis(40),
             },
         )

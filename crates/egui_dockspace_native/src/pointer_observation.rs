@@ -102,6 +102,7 @@ impl NativeStationaryPointer {
             |window| cx.binding(window),
             |point| cx.work_areas.binding_at(cx.session, point),
         );
+        let input = cx.with_tear_off(input);
         cx.session.record_native_pointer(input)?;
         self.attempted = attempted;
         Ok(true)

@@ -308,6 +308,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     session: &mut state.session,
                     config: &config,
                     work_areas: &self.work_areas,
+                    provisional: None,
                     now: self.started_at.elapsed(),
                 },
             )?
@@ -334,6 +335,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 session: &mut state.session,
                 config: &config,
                 work_areas: &self.work_areas,
+                provisional: None,
                 now: self.started_at.elapsed(),
             },
         )?;

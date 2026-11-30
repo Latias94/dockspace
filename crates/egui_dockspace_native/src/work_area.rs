@@ -108,3 +108,17 @@ impl NativeWorkAreas {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl NativeWorkAreas {
+    pub(crate) fn test_display(bounds: PhysicalRect) -> (Self, NativeWorkAreaRoster) {
+        let mut areas = Self::default();
+        let roster = areas.update(Some(vec![DisplayArea {
+            id: 1,
+            display: bounds,
+            work_area: bounds,
+            scale: ScaleFactor::new(1.0).unwrap(),
+        }]));
+        (areas, roster)
+    }
+}
