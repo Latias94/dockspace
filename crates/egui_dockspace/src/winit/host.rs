@@ -13,13 +13,13 @@ pub type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 #[derive(Debug, thiserror::Error)]
 pub enum WinitError {
     /// The event loop could not start or continue.
-    #[error("native event loop failed: {0}")]
+    #[error("winit event loop failed: {0}")]
     EventLoop(#[from] winit::error::EventLoopError),
     /// The window system could not create the window.
-    #[error("native window creation failed: {0}")]
+    #[error("window creation failed: {0}")]
     Window(#[from] winit::error::OsError),
     /// WGPU could not initialize its renderer and presentation surface.
-    #[error("native renderer initialization failed: {0}")]
+    #[error("WGPU renderer initialization failed: {0}")]
     Renderer(#[from] egui_wgpu::WgpuError),
     /// A browser graphics backend did not finish its asynchronous requests.
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
@@ -48,7 +48,7 @@ pub enum WinitError {
         reason: String,
     },
     /// The application's frame callback failed.
-    #[error("native application failed: {0}")]
+    #[error("application callback failed: {0}")]
     Application(#[source] Box<dyn Error + Send + Sync>),
     /// A single-window runner cannot create another viewport.
     #[error("the single-window runner received a separate native viewport")]

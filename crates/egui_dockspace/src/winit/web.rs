@@ -32,7 +32,7 @@ use super::{
         HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
         schedule_repaint,
     },
-    renderer::{DropReason, RendererInitError, WgpuRenderer},
+    renderer::{DropReason, RendererInitError, Textures, WgpuRenderer},
 };
 
 const WEBGPU_INIT_TIMEOUT_SECONDS: u32 = 5;
@@ -87,7 +87,7 @@ enum InitOutcome {
 
 enum BackendInitError {
     SoftwareFallbackWebGpu,
-    Native(WinitError),
+    Winit(WinitError),
 }
 
 fn is_secure_browser_context() -> bool {
@@ -126,7 +126,7 @@ async fn initialize_renderer(
                             .into(),
                     );
                 }
-                Err(BackendInitError::Native(error)) => {
+                Err(BackendInitError::Winit(error)) => {
                     if canvas_claimed.get() {
                         web_sys::console::warn_1(
                             &format!("{error}. Replacing canvas to fall back to WebGL2 cleanly.")
@@ -159,7 +159,7 @@ async fn initialize_renderer(
     .await
     {
         Ok(renderer) => InitOutcome::Ready(renderer),
-        Err(BackendInitError::Native(error)) => InitOutcome::Failed(error),
+        Err(BackendInitError::Winit(error)) => InitOutcome::Failed(error),
         Err(BackendInitError::SoftwareFallbackWebGpu) => {
             unreachable!("WebGL2 never rejects software WebGPU adapters")
         }
@@ -203,9 +203,9 @@ async fn initialize_backend(
             Err(BackendInitError::SoftwareFallbackWebGpu)
         }
         Either::Left((Err(RendererInitError::Wgpu(error)), _)) => {
-            Err(BackendInitError::Native(error.into()))
+            Err(BackendInitError::Winit(error.into()))
         }
-        Either::Right(((), _)) => Err(BackendInitError::Native(WinitError::RendererTimeout {
+        Either::Right(((), _)) => Err(BackendInitError::Winit(WinitError::RendererTimeout {
             backend,
             timeout_seconds,
         })),
@@ -265,6 +265,8 @@ fn replace_canvas_in_dom(old: &HtmlCanvasElement) -> Option<HtmlCanvasElement> {
 /// The same frame pipeline as the desktop host reports Presented only after
 /// submitting and presenting that exact output. Panes may float inside the
 /// canvas; additional viewports and browser windows are unsupported.
+/// First-frame WebGPU fallback keeps the context and its staged and live textures
+/// when the canvas is replaced for WebGL2.
 ///
 /// `on_error` receives asynchronous initialization, frame, or runtime device/WebGL
 /// context-loss failures (such as [`WinitError::DeviceLost`]) before the event
@@ -316,11 +318,25 @@ struct InitializingWindow {
     integration: WinitIntegration,
     window: Arc<Window>,
     result: Rc<RefCell<Option<InitOutcome>>>,
+    textures: Textures,
 }
 
 enum WebWindow {
     Initializing(InitializingWindow),
     Ready(HostWindow),
+}
+
+impl InitializingWindow {
+    fn into_ready(mut self, mut renderer: WgpuRenderer) -> HostWindow {
+        renderer.textures = self.textures;
+        self.integration
+            .set_max_texture_side(renderer.max_texture_side());
+        HostWindow {
+            renderer,
+            integration: self.integration,
+            window: self.window,
+        }
+    }
 }
 
 impl WebWindow {
@@ -348,12 +364,7 @@ struct Runner<A, E> {
 }
 
 impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), WinitError> {
-        if self.window.is_some() {
-            self.repaint.resume();
-            self.repaint.request(Instant::now());
-            return Ok(());
-        }
+    fn open(&mut self, event_loop: &ActiveEventLoop, textures: Textures) -> Result<(), WinitError> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.context_lost_guard = WebGlContextLostGuard::attach(
             self.options.canvas.clone(),
@@ -375,6 +386,7 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
             integration,
             window: Arc::clone(&window),
             result,
+            textures,
         }));
         let display = event_loop.owned_display_handle();
         let clear_color = self.options.clear_color;
@@ -399,10 +411,14 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
     }
 
     fn fallback_to_webgl(&mut self, event_loop: &ActiveEventLoop, original_error: WinitError) {
-        // Drop the existing listener, window, and surface first so event handlers
-        // and GPU resources detach before the canvas element is replaced in the DOM.
+        // Release the old renderer and listener before replacing the canvas.
+        // The reused context may emit only patches for textures it already sent.
         self.context_lost_guard = None;
-        self.window = None;
+        let textures = match self.window.take() {
+            Some(WebWindow::Ready(state)) => state.renderer.textures,
+            Some(WebWindow::Initializing(state)) => state.textures,
+            None => Textures::default(),
+        };
         let Some(fresh_canvas) = replace_canvas_in_dom(&self.options.canvas) else {
             self.fail(event_loop, original_error);
             return;
@@ -410,17 +426,13 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
         self.options.canvas = fresh_canvas;
         self.active_renderer = WebRenderer::WebGl;
         self.initial_present_failures = 0;
-        if let Err(error) = self.open(event_loop) {
+        if let Err(error) = self.open(event_loop, textures) {
             self.fail(event_loop, error);
         }
     }
 
     fn finish_initialization(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.window.take() else {
-            return;
-        };
-        let WebWindow::Initializing(mut state) = state else {
-            self.window = Some(state);
+        let Some(WebWindow::Initializing(state)) = &self.window else {
             return;
         };
         let outcome = state.result.borrow_mut().take();
@@ -432,28 +444,22 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 if let Some(reason) = renderer.device_lost_reason() {
                     let generation = self.generation.load(Ordering::Acquire);
                     drop(renderer);
-                    drop(state);
                     self.handle_device_lost(event_loop, generation, reason);
                     return;
                 }
-                state
-                    .integration
-                    .set_max_texture_side(renderer.max_texture_side());
-                self.window = Some(WebWindow::Ready(HostWindow {
-                    renderer,
-                    integration: state.integration,
-                    window: state.window,
-                }));
+                let Some(WebWindow::Initializing(state)) = self.window.take() else {
+                    return;
+                };
+                self.window = Some(WebWindow::Ready(state.into_ready(renderer)));
                 self.initial_present_failures = 0;
                 self.repaint.resume();
                 self.repaint.request(Instant::now());
             }
             Some(InitOutcome::RetryWebGlOnFreshCanvas(error)) => {
-                drop(state);
                 self.fallback_to_webgl(event_loop, error);
             }
             Some(InitOutcome::Failed(error)) => self.fail(event_loop, error),
-            None => self.window = Some(WebWindow::Initializing(state)),
+            None => {}
         }
     }
 
@@ -573,7 +579,10 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
 
 impl<A: WinitApp, E: FnMut(WinitError)> ApplicationHandler<UserEvent> for Runner<A, E> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(error) = self.open(event_loop) {
+        if self.window.is_some() {
+            self.repaint.resume();
+            self.repaint.request(Instant::now());
+        } else if let Err(error) = self.open(event_loop, Textures::default()) {
             self.fail(event_loop, error);
         }
         self.schedule(event_loop);

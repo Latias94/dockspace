@@ -12,6 +12,9 @@ use ::winit::{
 };
 use egui::{Context, PlatformOutput, RawInput, ViewportCommand, ViewportId, ViewportInfo};
 
+#[cfg(feature = "accesskit")]
+mod accesskit;
+
 pub use dockspace_winit::backend;
 #[cfg(feature = "accesskit")]
 pub use egui_winit::accesskit_winit::{
@@ -54,6 +57,8 @@ pub struct WinitIntegration {
     viewport_id: ViewportId,
     viewport_info: ViewportInfo,
     close: CloseState,
+    #[cfg(feature = "accesskit")]
+    accesskit_activation: Option<accesskit::Activation>,
 }
 
 impl WinitIntegration {
@@ -95,6 +100,8 @@ impl WinitIntegration {
             viewport_id,
             viewport_info,
             close: CloseState::default(),
+            #[cfg(feature = "accesskit")]
+            accesskit_activation: None,
         }
     }
 
@@ -145,15 +152,26 @@ impl WinitIntegration {
     /// egui state. A matching initial-tree request enables tree generation;
     /// honor its repaint response promptly so the platform receives the tree.
     /// Matching actions enter the next [`Self::take_input`] and also request a
-    /// repaint. Deactivation disables tree generation without requesting one.
+    /// repaint. Tree generation stays enabled until the last active integration
+    /// sharing the context deactivates or is dropped.
     #[cfg(feature = "accesskit")]
     pub fn on_accesskit_event(&mut self, window: &Window, event: &AccessKitEvent) -> EventResponse {
-        if window.id() != self.window_id || event.window_id != self.window_id {
+        self.on_accesskit_event_for_window(window.id(), event)
+    }
+
+    #[cfg(feature = "accesskit")]
+    fn on_accesskit_event_for_window(
+        &mut self,
+        window_id: WindowId,
+        event: &AccessKitEvent,
+    ) -> EventResponse {
+        if window_id != self.window_id || event.window_id != self.window_id {
             return EventResponse::default();
         }
         let repaint = match &event.window_event {
             AccessKitWindowEvent::InitialTreeRequested => {
-                self.context.enable_accesskit();
+                self.accesskit_activation
+                    .get_or_insert_with(|| accesskit::Activation::new(&self.context));
                 true
             }
             AccessKitWindowEvent::ActionRequested(request) => {
@@ -161,7 +179,7 @@ impl WinitIntegration {
                 true
             }
             AccessKitWindowEvent::AccessibilityDeactivated => {
-                self.context.disable_accesskit();
+                self.accesskit_activation = None;
                 false
             }
         };
@@ -439,7 +457,7 @@ pub use host::{AppResult, FrameControl, FrameReport, WinitApp, WinitError};
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub use native::{EventLoopBuilderHook, NativeOptions, WinitEvent, run_native};
 #[cfg(feature = "wgpu")]
-pub use renderer::{WgpuRenderer, WgpuRendererOptions};
+pub use renderer::{RepaintPacing, WgpuRenderer, WgpuRendererOptions};
 pub use repaint::RepaintRequest;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod web;

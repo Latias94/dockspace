@@ -10,21 +10,45 @@ use std::{
 };
 
 use crate::SurfacePresentationResult;
+use dockspace_winit::RepaintScheduler;
 use egui_wgpu::wgpu;
+use web_time::Instant;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Window, WindowId};
 
-use self::{
-    surface::{AcquiredFrame, SurfaceState},
-    textures::Textures,
-};
+use self::surface::{AcquiredFrame, SurfaceState};
+pub(super) use self::textures::Textures;
 use super::WinitError;
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
 use super::WinitIntegration;
 
 mod surface;
 mod textures;
+
+/// Repaint scheduling after a renderer attempt for one window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepaintPacing {
+    /// Minimum delay for pending repaint requests, even without an automatic retry.
+    pub backoff: Option<Duration>,
+    /// Whether the renderer requests another frame at the applicable backoff.
+    pub auto_retry: bool,
+}
+
+impl RepaintPacing {
+    /// Applies renderer pacing and any automatic retry to the window's scheduler.
+    /// Outstanding repaint requests are preserved.
+    pub fn apply(self, repaint: &mut RepaintScheduler, now: Instant) {
+        if let Some(deadline) = self.backoff.and_then(|delay| now.checked_add(delay)) {
+            repaint.defer_until(deadline);
+        } else {
+            repaint.resume();
+        }
+        if self.auto_retry {
+            repaint.request(now);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DropReason {
@@ -52,21 +76,15 @@ impl DropReason {
         }
     }
 
-    pub(super) const fn needs_retry(self) -> bool {
-        matches!(
-            self,
-            Self::RecreationFailed | Self::Outdated | Self::Lost | Self::TimedOut
-        )
-    }
-
-    pub(super) const fn retry_delay(self) -> Duration {
-        match self {
-            Self::Outdated | Self::Lost | Self::TimedOut => Duration::from_millis(16),
-            Self::RecreationFailed
-            | Self::ZeroSized
-            | Self::Occluded
-            | Self::Validation
-            | Self::DeviceLost => Duration::from_millis(250),
+    const fn repaint_pacing(self) -> RepaintPacing {
+        let (millis, auto_retry) = match self {
+            Self::Outdated | Self::Lost | Self::TimedOut => (16, true),
+            Self::RecreationFailed => (250, true),
+            Self::ZeroSized | Self::Occluded | Self::Validation | Self::DeviceLost => (250, false),
+        };
+        RepaintPacing {
+            backoff: Some(Duration::from_millis(millis)),
+            auto_retry,
         }
     }
 }
@@ -214,7 +232,7 @@ pub struct WgpuRenderer {
     instance: wgpu::Instance,
     backend: wgpu::Backend,
     health: Arc<DeviceHealth>,
-    textures: Textures,
+    pub(super) textures: Textures,
 }
 
 fn is_software_fallback_webgpu_adapter(adapter_info: &wgpu::AdapterInfo) -> bool {
@@ -552,6 +570,8 @@ impl WgpuRenderer {
     /// Attaches another window from the renderer's winit event loop.
     ///
     /// An already attached window keeps its current surface and clear color.
+    /// The surface owns a window reference until [`Self::detach_window`] or
+    /// renderer drop.
     ///
     /// # Errors
     ///
@@ -575,6 +595,9 @@ impl WgpuRenderer {
     }
 
     /// Releases the window's surface and any renderer format it alone used.
+    ///
+    /// The surface retains an `Arc<Window>`. On close, detach the surface and
+    /// release the application's remaining window owners so winit can destroy it.
     ///
     /// The shared device and live egui textures stay available for other
     /// windows and later attachments. An unknown ID has no effect.
@@ -625,23 +648,65 @@ impl WgpuRenderer {
         )
     }
 
+    /// Paints with a host-provided scope around drawable acquisition.
+    ///
+    /// The renderer creates or recreates the surface and configures it before
+    /// invoking `with_acquisition`. A macOS host can temporarily detach a hidden
+    /// window's content view in that scope and restore it before rendering and
+    /// presentation. Invoke the supplied acquisition callback synchronously.
+    /// Skipping it drops the frame as occluded. Additional calls have no effect.
+    pub fn paint_with_acquisition(
+        &mut self,
+        id: WindowId,
+        window: &Arc<Window>,
+        pixels_per_point: f32,
+        clipped_primitives: &[egui::ClippedPrimitive],
+        with_acquisition: impl FnOnce(&mut dyn FnMut()),
+    ) -> SurfacePresentationResult {
+        self.paint_with_acquire(
+            id,
+            window,
+            pixels_per_point,
+            clipped_primitives,
+            |surface| acquire_in_scope(with_acquisition, || surface.get_current_texture()),
+        )
+    }
+
     /// Maximum texture side in pixels for this device.
     #[must_use]
     pub fn max_texture_side(&self) -> usize {
         self.device.limits().max_texture_dimension_2d as usize
     }
 
-    /// Suggested wait before retrying a recoverable drop or painting again
+    /// Current pacing for the attached window.
+    ///
+    /// Use [`RepaintPacing::apply`] with the host's repaint scheduler. A drop
+    /// can defer pending requests even when recovery requires a window event or
+    /// another application repaint request.
+    #[must_use]
+    pub fn repaint_pacing(&self, id: WindowId) -> RepaintPacing {
+        let Some(state) = self.surfaces.get(&id) else {
+            return RepaintPacing::default();
+        };
+        state.drop_reason.map_or(
+            RepaintPacing {
+                backoff: None,
+                auto_retry: state.needs_reconfigure,
+            },
+            DropReason::repaint_pacing,
+        )
+    }
+
+    /// Suggested wait before automatically retrying a recoverable drop or painting again
     /// after a suboptimal presentation.
+    ///
+    /// Use [`Self::repaint_pacing`] to also pace independently requested frames.
     #[must_use]
     pub fn repaint_delay(&self, id: WindowId) -> Option<Duration> {
-        if self.needs_another_frame(id) {
-            Some(Duration::ZERO)
-        } else {
-            self.drop_reason(id)
-                .filter(|reason| reason.needs_retry())
-                .map(DropReason::retry_delay)
-        }
+        let pacing = self.repaint_pacing(id);
+        pacing
+            .auto_retry
+            .then_some(pacing.backoff.unwrap_or_default())
     }
 
     /// Checks whether the shared GPU device can keep rendering.
@@ -663,12 +728,6 @@ impl WgpuRenderer {
 
     pub(super) fn drop_reason(&self, id: WindowId) -> Option<DropReason> {
         self.surfaces.get(&id).and_then(|state| state.drop_reason)
-    }
-
-    pub(super) fn needs_another_frame(&self, id: WindowId) -> bool {
-        self.surfaces
-            .get(&id)
-            .is_some_and(|state| state.drop_reason.is_none() && state.needs_reconfigure)
     }
 
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
@@ -758,10 +817,15 @@ impl WgpuRenderer {
             submitted: false,
         };
 
+        self.textures.upload_pending(|id, update| {
+            for renderer in self.egui_renderers.values_mut() {
+                renderer.update_texture(&self.device, &self.queue, id, update);
+            }
+        });
+        // New renderers start with the current full images. The new device's
+        // texture limit can cause egui to replace its font atlas in this output.
         self.textures
             .ensure_renderer(&self.device, &self.queue, &mut self.egui_renderers, format);
-        self.textures
-            .upload_pending(&self.device, &self.queue, &mut self.egui_renderers);
         let renderer = self
             .egui_renderers
             .get_mut(&format)
@@ -815,6 +879,17 @@ impl WgpuRenderer {
     }
 }
 
+fn acquire_in_scope(
+    with_acquisition: impl FnOnce(&mut dyn FnMut()),
+    mut acquire: impl FnMut() -> wgpu::CurrentSurfaceTexture,
+) -> wgpu::CurrentSurfaceTexture {
+    let mut result = None;
+    with_acquisition(&mut || {
+        result.get_or_insert_with(&mut acquire);
+    });
+    result.unwrap_or(wgpu::CurrentSurfaceTexture::Occluded)
+}
+
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
 mod multi_window_smoke;
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
@@ -823,34 +898,74 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceHealth, DropReason, clamped_surface_size, effective_screen_descriptor,
-        is_software_fallback_webgpu_adapter, preferred_frame_latency, required_limits_candidates,
-        select_opaque_alpha_mode,
+        DeviceHealth, DropReason, RepaintPacing, acquire_in_scope, clamped_surface_size,
+        effective_screen_descriptor, is_software_fallback_webgpu_adapter, preferred_frame_latency,
+        required_limits_candidates, select_opaque_alpha_mode,
     };
+    use dockspace_winit::RepaintScheduler;
     use egui_wgpu::wgpu;
     use std::time::Duration;
+    use web_time::Instant;
     use winit::dpi::PhysicalSize;
 
     #[test]
-    fn failed_surface_recreation_keeps_the_runner_wakeable() {
-        assert!(DropReason::RecreationFailed.needs_retry());
-        assert_eq!(
-            DropReason::RecreationFailed.retry_delay(),
-            Duration::from_millis(250)
-        );
+    fn recoverable_surface_drops_request_a_paced_retry() {
+        let now = Instant::now();
+        for (reason, millis) in [
+            (DropReason::Lost, 16),
+            (DropReason::Outdated, 16),
+            (DropReason::TimedOut, 16),
+            (DropReason::RecreationFailed, 250),
+        ] {
+            let mut repaint = RepaintScheduler::default();
+            reason.repaint_pacing().apply(&mut repaint, now);
+            assert_eq!(
+                repaint.deadline(),
+                Some(now + Duration::from_millis(millis))
+            );
+        }
     }
 
     #[test]
-    fn transient_surface_loss_keeps_the_fast_recovery_budget() {
-        assert_eq!(DropReason::Lost.retry_delay(), Duration::from_millis(16));
-        assert_eq!(
-            DropReason::Outdated.retry_delay(),
-            Duration::from_millis(16)
-        );
-        assert_eq!(
-            DropReason::TimedOut.retry_delay(),
-            Duration::from_millis(16)
-        );
+    fn non_retryable_surface_drops_only_defer_existing_repaints() {
+        let now = Instant::now();
+        for reason in [
+            DropReason::ZeroSized,
+            DropReason::Occluded,
+            DropReason::Validation,
+            DropReason::DeviceLost,
+        ] {
+            let mut repaint = RepaintScheduler::default();
+            reason.repaint_pacing().apply(&mut repaint, now);
+            assert_eq!(repaint.deadline(), None);
+            repaint.request(now);
+            assert_eq!(repaint.deadline(), Some(now + Duration::from_millis(250)));
+            RepaintPacing::default().apply(&mut repaint, now);
+            assert_eq!(repaint.deadline(), Some(now));
+        }
+    }
+
+    #[test]
+    fn host_acquisition_scope_can_decline_or_acquire_once() {
+        use wgpu::CurrentSurfaceTexture::{Lost, Occluded};
+
+        let mut acquisitions = 0;
+        let mut acquire = || {
+            acquisitions += 1;
+            Lost
+        };
+        assert!(matches!(acquire_in_scope(|_| {}, &mut acquire), Occluded));
+        assert!(matches!(
+            acquire_in_scope(
+                |acquire| {
+                    acquire();
+                    acquire();
+                },
+                &mut acquire,
+            ),
+            Lost
+        ));
+        assert_eq!(acquisitions, 1);
     }
 
     #[test]

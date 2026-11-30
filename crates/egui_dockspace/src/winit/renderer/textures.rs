@@ -6,9 +6,9 @@ use egui_wgpu::{Renderer, wgpu};
 use super::log_gpu_diagnostic;
 
 #[derive(Default)]
-pub(super) struct Textures {
+pub(in crate::winit) struct Textures {
     pub(super) pending_textures: TexturesDelta,
-    // A new format needs complete textures even if egui only emits patches now.
+    // A new format or device needs complete textures even if egui only emits patches now.
     live: HashMap<TextureId, ImageDelta>,
 }
 
@@ -24,6 +24,14 @@ impl Textures {
         });
         for (id, updates) in delta.set.drain() {
             for update in updates {
+                // Reject malformed uploads before they can replace the pending full image.
+                if !is_valid_image(&update.image) {
+                    log_gpu_diagnostic(
+                        true,
+                        &format!("Ignoring malformed egui texture delta: {id:?}"),
+                    );
+                    continue;
+                }
                 if update.is_whole() {
                     // A full upload replaces the retired generation.
                     pending.free.remove(&id);
@@ -52,12 +60,7 @@ impl Textures {
         });
     }
 
-    pub(super) fn upload_pending(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        renderers: &mut HashMap<wgpu::TextureFormat, Renderer>,
-    ) {
+    pub(super) fn upload_pending(&mut self, mut upload: impl FnMut(TextureId, &ImageDelta)) {
         for (id, updates) in self.pending_textures.set.drain() {
             for update in updates {
                 if let Some(offset) = update.pos
@@ -72,9 +75,7 @@ impl Textures {
                     );
                     continue;
                 }
-                for renderer in renderers.values_mut() {
-                    renderer.update_texture(device, queue, id, &update);
-                }
+                upload(id, &update);
                 if update.is_whole() {
                     self.live.insert(id, update);
                 }
@@ -99,6 +100,16 @@ impl Drop for Textures {
     }
 }
 
+fn is_valid_image(image: &ImageData) -> bool {
+    let ImageData::Color(image) = image;
+    let [width, height] = image.size;
+    width != 0
+        && height != 0
+        && width.checked_mul(height) == Some(image.pixels.len())
+        && u32::try_from(width).is_ok_and(|width| width.checked_mul(4).is_some())
+        && u32::try_from(height).is_ok()
+}
+
 fn patch_image(image: &mut ImageDelta, patch: &ImageDelta, [x, y]: [usize; 2]) -> bool {
     let ImageData::Color(full_image) = &mut image.image;
     let ImageData::Color(patch_image) = &patch.image;
@@ -106,8 +117,8 @@ fn patch_image(image: &mut ImageDelta, patch: &ImageDelta, [x, y]: [usize; 2]) -
     let [patch_width, patch_height] = patch_image.size;
     if patch_width == 0
         || patch_height == 0
-        || x.saturating_add(patch_width) > width
-        || y.saturating_add(patch_height) > height
+        || x.checked_add(patch_width).is_none_or(|end| end > width)
+        || y.checked_add(patch_height).is_none_or(|end| end > height)
     {
         return false;
     }
@@ -146,6 +157,101 @@ mod tests {
 
         textures.stage(TexturesDelta::default());
         assert!(textures.pending_textures.is_empty());
+    }
+
+    #[test]
+    fn first_frame_fallback_retains_live_images_and_pending_order() {
+        let atlas = TextureId::Managed(0);
+        let retired = TextureId::Managed(1);
+        let queued = TextureId::Managed(2);
+        let full =
+            |color| ImageDelta::full(ColorImage::filled([2, 1], color), TextureOptions::NEAREST);
+        let patch = |color| {
+            ImageDelta::partial(
+                [1, 0],
+                ColorImage::filled([1, 1], color),
+                TextureOptions::LINEAR,
+            )
+        };
+
+        let mut webgpu = Textures::default();
+        let mut first = TexturesDelta::default();
+        first.push(atlas, full(Color32::RED));
+        first.push(retired, full(Color32::BLUE));
+        webgpu.stage(first);
+        // A late presentation failure can leave fully uploaded CPU images.
+        webgpu.upload_pending(|_, _| {});
+
+        let mut dropped = TexturesDelta::default();
+        dropped.push(atlas, patch(Color32::GREEN));
+        dropped.push(retired, patch(Color32::WHITE));
+        dropped.push(queued, full(Color32::BLUE));
+        dropped.free(retired);
+        webgpu.stage(dropped);
+
+        // Canvas replacement moves the CPU texture state into the fresh renderer.
+        let mut webgl = webgpu;
+        let mut after_fallback = TexturesDelta::default();
+        after_fallback.push(atlas, patch(Color32::WHITE));
+        after_fallback.push(queued, patch(Color32::GREEN));
+        after_fallback.free(queued);
+        webgl.stage(after_fallback);
+
+        assert!(webgl.live[&atlas] == full(Color32::RED));
+        assert!(webgl.live[&retired] == full(Color32::BLUE));
+        let mut uploads = HashMap::<_, Vec<_>>::new();
+        webgl.upload_pending(|id, image| uploads.entry(id).or_default().push(image.clone()));
+        assert!(uploads[&atlas] == [patch(Color32::GREEN), patch(Color32::WHITE)]);
+        assert!(uploads[&queued] == [full(Color32::BLUE), patch(Color32::GREEN)]);
+        assert!(!uploads.contains_key(&retired));
+        let ImageData::Color(image) = &webgl.live[&atlas].image;
+        assert_eq!(image.pixels, [Color32::RED, Color32::WHITE]);
+        assert_eq!(webgl.live[&atlas].options, TextureOptions::LINEAR);
+        assert!(webgl.live.contains_key(&queued));
+
+        webgl.free_pending(&mut HashMap::new());
+        assert_eq!(webgl.live.len(), 1);
+        assert!(webgl.live.contains_key(&atlas));
+        assert!(webgl.pending_textures.is_empty());
+    }
+
+    #[test]
+    fn malformed_texture_deltas_do_not_replace_valid_pending_images() {
+        let id = TextureId::Managed(1);
+        let mut textures = Textures::default();
+        let valid = ImageDelta::full(
+            ColorImage::filled([2, 2], Color32::RED),
+            TextureOptions::NEAREST,
+        );
+        let mut initial = TexturesDelta::default();
+        initial.push(id, valid.clone());
+        textures.stage(initial);
+
+        let mut malformed = ColorImage::filled([2, 2], Color32::GREEN);
+        malformed.pixels.pop();
+        let mut newer = TexturesDelta::default();
+        newer.push(
+            id,
+            ImageDelta::full(malformed.clone(), TextureOptions::LINEAR),
+        );
+        newer.push(
+            id,
+            ImageDelta::partial([0, 0], malformed, TextureOptions::LINEAR),
+        );
+        newer.push(
+            id,
+            ImageDelta::partial(
+                [0, 0],
+                ColorImage::filled([0, 2], Color32::GREEN),
+                TextureOptions::LINEAR,
+            ),
+        );
+        textures.stage(newer);
+
+        assert!(
+            textures.pending_textures.set[&id].as_slice() == [valid],
+            "malformed updates must leave the valid pending upload intact"
+        );
     }
 
     #[test]

@@ -380,12 +380,9 @@ impl CustomWinitHost {
         if response.repaint {
             self.repaint.request(now);
         }
-        if let Some(delay) = host.renderer.repaint_delay(id) {
-            self.repaint.defer_until(now + delay);
-            self.repaint.request(now);
-        } else {
-            self.repaint.resume();
-        }
+        host.renderer
+            .repaint_pacing(id)
+            .apply(&mut self.repaint, now);
         if response.close_requested {
             event_loop.exit();
         }
@@ -475,14 +472,16 @@ impl ApplicationHandler<HostEvent> for CustomWinitHost {
             return;
         }
         let response = host.integration.on_window_event(&host.window, &event);
-        if response.repaint
-            || matches!(
-                event,
-                WindowEvent::CloseRequested
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::ScaleFactorChanged { .. }
-            )
-        {
+        let surface_changed = matches!(
+            event,
+            WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Occluded(false)
+        );
+        if surface_changed {
+            self.repaint.resume();
+        }
+        if response.repaint || surface_changed || event == WindowEvent::CloseRequested {
             self.repaint.request(Instant::now());
         }
         if event == WindowEvent::Destroyed {

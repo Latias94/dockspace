@@ -130,17 +130,7 @@ pub(super) fn settle_presentation(
     repaint: &mut RepaintScheduler,
     now: Instant,
 ) {
-    if let Some(reason) = renderer.drop_reason(id) {
-        repaint.defer_until(now + reason.retry_delay());
-        if reason.needs_retry() {
-            repaint.request(now);
-        }
-    } else {
-        repaint.resume();
-    }
-    if renderer.needs_another_frame(id) {
-        repaint.request(now);
-    }
+    renderer.repaint_pacing(id).apply(repaint, now);
     receipt.report(presentation);
 }
 

@@ -60,6 +60,8 @@ impl SurfaceState {
         let size = self.size.unwrap_or_else(|| window.inner_size());
         let (width, height) = clamped_surface_size(size, device.limits().max_texture_dimension_2d)
             .ok_or(DropReason::ZeroSized)?;
+        // A host may temporarily detach the window's view inside `acquire`.
+        // Set up the surface while the native handle still has its normal view hierarchy.
         if self.surface.is_none() {
             let replacement = instance
                 .create_surface(Arc::clone(window))

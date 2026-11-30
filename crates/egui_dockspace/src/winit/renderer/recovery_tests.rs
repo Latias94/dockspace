@@ -169,19 +169,29 @@ impl Journey {
             .collect();
         let primitives = self.context.tessellate(shapes, pixels_per_point);
         let id = self.window.id();
-        let result = self.renderer.paint_with_acquire(
-            id,
-            &self.window,
-            pixels_per_point,
-            &primitives,
-            |surface| match failure {
-                Some(DropReason::Lost) => wgpu::CurrentSurfaceTexture::Lost,
-                Some(DropReason::Outdated) => wgpu::CurrentSurfaceTexture::Outdated,
-                Some(DropReason::TimedOut) => wgpu::CurrentSurfaceTexture::Timeout,
-                Some(other) => panic!("unsupported injected fault: {other:?}"),
-                None => surface.get_current_texture(),
-            },
-        );
+        let result = if failure == Some(DropReason::Occluded) {
+            self.renderer.paint_with_acquisition(
+                id,
+                &self.window,
+                pixels_per_point,
+                &primitives,
+                |_| {},
+            )
+        } else {
+            self.renderer.paint_with_acquire(
+                id,
+                &self.window,
+                pixels_per_point,
+                &primitives,
+                |surface| match failure {
+                    Some(DropReason::Lost) => wgpu::CurrentSurfaceTexture::Lost,
+                    Some(DropReason::Outdated) => wgpu::CurrentSurfaceTexture::Outdated,
+                    Some(DropReason::TimedOut) => wgpu::CurrentSurfaceTexture::Timeout,
+                    Some(other) => panic!("unsupported injected fault: {other:?}"),
+                    None => surface.get_current_texture(),
+                },
+            )
+        };
         assert_eq!(self.renderer.drop_reason(id), failure);
         assert_eq!(
             result,
@@ -199,7 +209,21 @@ impl Journey {
             }
         }
         if let Some(reason) = failure {
-            assert_eq!(self.repaint.deadline(), Some(now + reason.retry_delay()));
+            let pacing = reason.repaint_pacing();
+            let delay = pacing.backoff.unwrap();
+            assert_eq!(
+                self.renderer.repaint_delay(id),
+                pacing.auto_retry.then_some(delay)
+            );
+            if pacing.auto_retry {
+                assert_eq!(self.repaint.deadline(), Some(now + delay));
+            } else {
+                assert!(
+                    self.repaint
+                        .deadline()
+                        .is_none_or(|deadline| deadline >= now + delay)
+                );
+            }
             assert!(!self.repaint.take_due(now));
         }
     }
@@ -266,6 +290,11 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     );
     let position = test.tabs["Document 1"].center();
     assert!(position.y > test.origin);
+    test.step(Some(DropReason::Occluded), Vec::new());
+    assert!(
+        test.renderer.surfaces[&id].surface.is_some(),
+        "surface recreation must succeed before entering a host acquisition scope"
+    );
 
     retained.set_partial(
         [1, 2],
@@ -276,10 +305,6 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     test.step(
         Some(DropReason::TimedOut),
         vec![Event::PointerMoved(position), button(position, true)],
-    );
-    assert!(
-        test.renderer.surfaces[&id].surface.is_some(),
-        "Lost must recreate the real surface"
     );
     test.step(Some(DropReason::Outdated), vec![button(position, false)]);
     assert_eq!(

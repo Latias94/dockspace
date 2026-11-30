@@ -222,6 +222,15 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
   await page.addInitScript(() => {
     window.graphicsContexts = [];
     window.webgpuConfigureAttempts = 0;
+    window.webglTextureUploads = [];
+    const texSubImage2D = WebGL2RenderingContext.prototype.texSubImage2D;
+    WebGL2RenderingContext.prototype.texSubImage2D = function (...args) {
+      const [, , x, y, width, height] = args;
+      if (this.canvas.id === 'dockspace-canvas' && args.length >= 9) {
+        window.webglTextureUploads.push({ x, y, width, height });
+      }
+      return texSubImage2D.apply(this, args);
+    };
     document.addEventListener('DOMContentLoaded', () => {
       const initial = document.getElementById('dockspace-canvas');
       if (initial) initial.__initialCanvas = true;
@@ -342,6 +351,7 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
   const result = await page.evaluate(() => ({
     contexts: window.graphicsContexts,
     configureAttempts: window.webgpuConfigureAttempts,
+    textureUploads: window.webglTextureUploads,
     stillInitialCanvas: Boolean(document.getElementById('dockspace-canvas')?.__initialCanvas),
     stateAttr: Boolean(document.getElementById('dockspace-canvas')?.getAttribute('data-dockspace-state')),
   }));
@@ -350,6 +360,8 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
   expect(result.configureAttempts).toBeGreaterThanOrEqual(3);
   expect(result.stillInitialCanvas).toBe(false);
   expect(result.stateAttr).toBe(true);
+  expect(result.textureUploads.some(({ x, y, width, height }) =>
+    x === 0 && y === 0 && width >= 1024 && height >= 32)).toBe(true);
   expect(errors).toEqual([]);
 });
 
