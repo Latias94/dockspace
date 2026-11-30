@@ -496,13 +496,24 @@ impl NativePointerTranslator {
                 };
                 self.input(device, event, record, routes, &mut resolve_work_area)
             }
-            WindowEvent::PointerCaptureChanged { .. } => self.input(
-                device,
-                NativePointerEvent::CaptureChanged,
-                record,
-                routes,
-                &mut resolve_work_area,
-            ),
+            WindowEvent::PointerCaptureChanged { capture, .. } => {
+                // X11 emits this callback with Unknown after invalidating a known
+                // grab on unmap, reparent, destruction, or device reset. The new
+                // owner is unknown, but the exact original press lost its route.
+                let x11_reset = cfg!(target_os = "linux")
+                    && *capture == winit::event::PointerWindowRoute::Unknown
+                    && matches!(self.devices.get(&device), Some(NativePointerDeviceEntry::Live(device))
+                        if matches!(device.mouse.active_press(PointerButton::Primary), Some(Some(_)))
+                            && !device.mouse.active_origin_mismatch(routes));
+                let event = if x11_reset {
+                    NativePointerEvent::StreamCancelled(
+                        PointerCancelReason::ExplicitPlatformCancellation,
+                    )
+                } else {
+                    NativePointerEvent::CaptureChanged
+                };
+                self.input(device, event, record, routes, &mut resolve_work_area)
+            }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let Some(delta) = delta_value(delta) else {
                     return NativePointerTranslation::Ignored;

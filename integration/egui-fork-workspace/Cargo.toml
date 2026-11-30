@@ -13,6 +13,6 @@ lto = "thin"
 codegen-units = 1
 
 [patch.crates-io]
-egui = { git = "https://github.com/Latias94/egui", tag = "v0.37.0-dockspace.2" }
-egui-winit = { git = "https://github.com/Latias94/egui", tag = "v0.37.0-dockspace.2" }
+egui = { git = "https://github.com/Latias94/egui", tag = "v0.37.0-dockspace.3" }
+egui-winit = { git = "https://github.com/Latias94/egui", tag = "v0.37.0-dockspace.3" }
 winit = { git = "https://github.com/Latias94/winit.git", tag = "v0.30.13-dockspace.2" }

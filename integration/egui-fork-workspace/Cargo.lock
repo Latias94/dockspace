@@ -829,7 +829,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/Latias94/egui?tag=v0.37.0-dockspace.2#1532d7d661192bfd75799c94d71051b09bfaf63e"
+source = "git+https://github.com/Latias94/egui?tag=v0.37.0-dockspace.3#239c0f292e2bdcc58a21bc23acf3a1919f1992da"
 dependencies = [
  "accesskit",
  "ahash",
@@ -891,7 +891,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/Latias94/egui?tag=v0.37.0-dockspace.2#1532d7d661192bfd75799c94d71051b09bfaf63e"
+source = "git+https://github.com/Latias94/egui?tag=v0.37.0-dockspace.3#239c0f292e2bdcc58a21bc23acf3a1919f1992da"
 dependencies = [
  "accesskit_winit",
  "arboard",
