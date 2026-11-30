@@ -1,12 +1,12 @@
 use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use dockspace::model::{
-    DockAnchor, DockEdge, DockFraction, DockPlacement, DockspaceAxis, DockspaceContainedLayout,
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-    FloatingPresentationId, ItemId, RootId, SurfaceId,
+    DockAnchor, DockEdge, DockFraction, DockPlacement, DockspaceActionOutcome, DockspaceAxis,
+    DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId,
 };
 use dockspace::policy::{DockPolicy, DockTargetRule, DockTargetRuleKey};
 use dockspace::runtime::{
-    DockspaceErrorKind, DockspaceRuntimeError, DockspaceSession, HostFrameReport,
+    DockspaceErrorKind, DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
     paint::{
         ContainedResizeDirection as Direction, DockspaceDragSourceKind as DragSourceKind,
         DockspaceDropDirection as DropDirection, DockspaceDropEligibility as Eligibility,
@@ -291,6 +291,99 @@ fn session_with_contained_rect(bounds: LogicalRect) -> DockspaceSession {
     session.enable_host_pointer().unwrap();
     measure(&mut session);
     session
+}
+
+#[test]
+fn measuring_a_smaller_viewport_alone_preserves_contained_bounds() {
+    let mut session = session_with_contained_rect(initial_rect());
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .measure_surface(
+            SURFACE,
+            UniformSurfaceMetrics::new(
+                rect(20.0, 10.0, 160.0, 120.0),
+                LogicalSize::new(64.0, 48.0).unwrap(),
+                96.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    frame.commit().unwrap();
+    assert_durable(&session, initial_rect());
+}
+
+#[test]
+fn fitting_contained_bounds_keeps_title_and_close_reachable_in_a_smaller_viewport() {
+    let mut session = session_with_contained_rect(initial_rect());
+    let viewport = rect(20.0, 10.0, 160.0, 120.0);
+    let mut frame = session.begin_host_frame().unwrap();
+    let submitted = frame
+        .fit_contained_to_surface_current(ROOT, SURFACE, viewport)
+        .unwrap();
+    frame
+        .measure_surface(
+            SURFACE,
+            UniformSurfaceMetrics::new(viewport, LogicalSize::new(64.0, 48.0).unwrap(), 96.0)
+                .unwrap(),
+        )
+        .unwrap();
+    let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+    let mut found = false;
+    plan.visit_surface_program(|step| {
+        if let Step::RootBegin { root, .. } = step
+            && let Some(contained) = root.contained()
+        {
+            assert_eq!(contained.floating(), FLOATING);
+            assert_eq!(contained.outer_bounds(), viewport);
+            for control in [
+                contained.title_drag_bounds(),
+                contained.close_bounds().unwrap(),
+            ] {
+                assert!(control.width() > 0.0 && control.height() > 0.0);
+                assert!(viewport.contains(control.min()));
+                assert!(control.max().x() <= viewport.max().x());
+                assert!(control.max().y() <= viewport.max().y());
+            }
+            assert!(plan.receiver_for_contained_title(contained).is_some());
+            assert!(plan.receiver_for_contained_close(contained).is_some());
+            found = true;
+        }
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert!(found);
+    let (_, receipt) = RecordingRenderer::execute(plan).unwrap();
+    frame.confirm_surface_painted(receipt).unwrap();
+    let mut report = frame.commit().unwrap();
+    assert_eq!(
+        report.submitted_action_outcome(submitted),
+        Some(&HostInputOutcome::ProductActionApplied(
+            DockspaceActionOutcome::ContainedBoundsUpdated {
+                root: ROOT,
+                surface: SURFACE,
+                floating: FLOATING,
+                changed: true,
+            }
+        ))
+    );
+    assert_durable(&session, viewport);
+    let [output] = report.take_painted_outputs().try_into().unwrap();
+    present(&mut session, output, Disposition::Presented);
+
+    let mut frame = session.begin_host_frame().unwrap();
+    let repeated = frame
+        .fit_contained_to_surface_current(ROOT, SURFACE, viewport)
+        .unwrap();
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    let report = frame.commit().unwrap();
+    assert!(matches!(
+        report.submitted_action_outcome(repeated),
+        Some(HostInputOutcome::ProductActionApplied(action)) if !action.changed()
+    ));
+    assert!(!report.workspace_changed());
+    assert_durable(&session, viewport);
 }
 
 fn edge_with_routes(

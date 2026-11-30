@@ -845,6 +845,33 @@ impl<'session> DockspaceHostFrame<'session> {
         })
     }
 
+    /// Fits one contained root into new logical bounds supplied by its surface host.
+    ///
+    /// Call before measuring or encoding this surface, for example after a viewport
+    /// shrink. A fitting window keeps its geometry. Otherwise the action repositions
+    /// it and shrinks any oversized dimension, reserving room for the title grip and
+    /// buttons when the viewport can accommodate them. Focus and stacking are preserved.
+    /// The new bounds require no prior measurement. The next output uses the usual
+    /// presentation settlement.
+    /// Inspect [`HostFrameReport::submitted_action_outcome`] for policy rejections,
+    /// invalid bounds or a root no longer contained on the supplied surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the frame cannot accept another semantic input.
+    pub fn fit_contained_to_surface_current(
+        &mut self,
+        root: RootId,
+        surface: SurfaceId,
+        bounds: crate::geometry::LogicalRect,
+    ) -> Result<DockspaceSubmittedAction, DockspaceRuntimeError> {
+        self.submit_current_product_action(crate::model::ProductAction::FitContainedToSurface {
+            root,
+            surface,
+            bounds,
+        })
+    }
+
     fn submit_current_product_action(
         &mut self,
         action: crate::model::ProductAction,

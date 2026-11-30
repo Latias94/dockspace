@@ -6,6 +6,7 @@
 
 mod action;
 mod grid;
+mod item_map;
 mod layout;
 mod revision;
 mod view;
@@ -22,6 +23,7 @@ pub use action::{
 };
 pub(crate) use action::{PreparedDockActionAuthorityMismatch, ProductAction};
 pub use grid::{DockspaceGridError, DockspaceGridShape, DockspaceGridShares};
+pub use item_map::ItemMap;
 pub use layout::{
     DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceLayoutError, DockspaceNode,
     DockspaceRootLayout, DockspaceSurfaceLayout, RootAllocation,

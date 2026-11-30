@@ -910,6 +910,11 @@ impl DockEngine {
             ProductAction::BringContainedIntoView { item } => {
                 self.compile_product_contained_bring_into_view(item)
             }
+            ProductAction::FitContainedToSurface {
+                root,
+                surface,
+                bounds,
+            } => self.compile_product_contained_fit(root, surface, bounds),
         }
     }
 
@@ -1434,7 +1439,8 @@ pub(super) const fn product_presentation_transition_root(action: &ProductAction)
     match action {
         ProductAction::DockRoot { root, .. }
         | ProductAction::DockBackRoot { root }
-        | ProductAction::FloatRoot { root, .. } => Some(*root),
+        | ProductAction::FloatRoot { root, .. }
+        | ProductAction::FitContainedToSurface { root, .. } => Some(*root),
         ProductAction::DockTab { tab, .. }
         | ProductAction::FloatTab { tab, .. }
         | ProductAction::TearOffNative {

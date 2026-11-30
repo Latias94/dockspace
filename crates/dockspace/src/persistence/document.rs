@@ -53,6 +53,24 @@ impl DockspaceDocumentId {
         Self(bytes)
     }
 
+    /// Creates a document identity from the big-endian bytes of an integer.
+    #[must_use]
+    pub const fn from_u128(value: u128) -> Self {
+        Self::from_bytes(value.to_be_bytes())
+    }
+
+    /// Creates a stable identity from the first 16 bytes of the name's BLAKE3 digest.
+    ///
+    /// Names are hashed as exact UTF-8 bytes. Use a stable application-specific
+    /// name to distinguish document lineages across sessions.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        let digest = blake3::hash(name.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest.as_bytes()[..16]);
+        Self::from_bytes(bytes)
+    }
+
     /// Returns the exact persisted document identity bytes.
     #[must_use]
     pub const fn as_bytes(self) -> [u8; 16] {

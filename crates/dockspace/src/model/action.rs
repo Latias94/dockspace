@@ -741,4 +741,9 @@ pub(crate) enum ProductAction {
     BringContainedIntoView {
         item: ItemId,
     },
+    FitContainedToSurface {
+        root: RootId,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+    },
 }

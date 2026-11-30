@@ -36,6 +36,27 @@ use super::{
 
 const DOCUMENT_ID: DockspaceDocumentId = DockspaceDocumentId::from_bytes(*b"malformed-map-id");
 
+#[test]
+fn document_identity_uses_big_endian_integers_and_a_stable_name_digest() {
+    const INTEGER_ID: DockspaceDocumentId =
+        DockspaceDocumentId::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+    assert_eq!(
+        INTEGER_ID.as_bytes(),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+    assert_eq!(
+        DockspaceDocumentId::from_name("abc").as_bytes(),
+        [
+            0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33, 0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a,
+            0x8d, 0xb5
+        ]
+    );
+    assert_ne!(
+        DockspaceDocumentId::from_name("abc"),
+        DockspaceDocumentId::from_name("ABC")
+    );
+}
+
 fn workspace() -> Workspace {
     let mut builder = Workspace::builder();
     let tabs = builder.insert_node(Node::tabs([ItemId::new(1)]));

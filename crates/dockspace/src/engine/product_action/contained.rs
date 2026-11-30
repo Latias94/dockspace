@@ -13,6 +13,25 @@ struct ProductContainedSource {
     roster: ContainedRosterSource,
 }
 
+impl ProductContainedSource {
+    fn update_rect(&self, rect: LogicalRect) -> ProductActionPlan {
+        ProductActionPlan::Command {
+            command: WorkspaceCommand::UpdateContainedRect {
+                surface: self.surface,
+                root: self.root,
+                floating: self.floating,
+                expected_rect: self.rect,
+                rect,
+            },
+            context: ProductCommandContext::SetContainedRect {
+                root: self.root,
+                surface: self.surface,
+                floating: self.floating,
+            },
+        }
+    }
+}
+
 enum ProductFloatSource {
     Item(ItemId),
     Tabs {
@@ -553,20 +572,43 @@ impl DockEngine {
             minimum,
         )
         .map_err(|_| DockspaceActionRejection::Conflict)?;
-        Ok(ProductActionPlan::Command {
-            command: WorkspaceCommand::UpdateContainedRect {
-                surface: contained.surface,
-                root: contained.root,
-                floating: contained.floating,
-                expected_rect: contained.rect,
-                rect,
-            },
-            context: ProductCommandContext::SetContainedRect {
-                root: contained.root,
-                surface: contained.surface,
-                floating: contained.floating,
-            },
-        })
+        Ok(contained.update_rect(rect))
+    }
+
+    pub(super) fn compile_product_contained_fit(
+        &self,
+        root: RootId,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+    ) -> Result<ProductActionPlan, DockspaceActionRejection> {
+        self.require_product_surface(surface)?;
+        let contained = self.capture_product_contained_root(root)?;
+        if contained.surface != surface {
+            return Err(DockspaceActionRejection::Conflict);
+        }
+        let rect = contained.rect;
+        if bounds.contains(rect.min())
+            && rect.max().x() <= bounds.max().x()
+            && rect.max().y() <= bounds.max().y()
+        {
+            return Ok(contained.update_rect(rect));
+        }
+
+        // Use the chrome alone so fitting also works before fresh pane measurements.
+        let config = self.presentation_config();
+        let borders = 2.0 * config.floating_border_width();
+        let resize_sides = 2.0 * config.floating_resize_extent();
+        let controls = 2.0 * config.tab_close_extent();
+        let gaps = 3.0 * config.tab_horizontal_padding();
+        let grip = config.tab_close_extent().max(1.0);
+        let minimum = LogicalSize::new(
+            borders + resize_sides + controls + gaps + grip,
+            borders + config.floating_title_height(),
+        )
+        .map_err(|_| DockspaceActionRejection::Conflict)?;
+        let rect = clamp_contained_rect(surface, bounds, rect, minimum)
+            .map_err(|_| DockspaceActionRejection::Conflict)?;
+        Ok(contained.update_rect(rect))
     }
 
     fn capture_product_contained(
