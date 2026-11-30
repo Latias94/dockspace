@@ -50,6 +50,8 @@ pub struct Dockspace {
     motion_settings: dockspace::motion::MotionSettings,
     #[cfg(feature = "motion")]
     motion_preference: dockspace::motion::MotionPreference,
+    #[cfg(feature = "motion")]
+    motion_clock: motion::MotionClock,
     #[cfg(test)]
     drop_target_observations: Vec<render::RegisteredDropTargetObservation>,
 }
@@ -73,6 +75,8 @@ impl Dockspace {
             motion_settings: dockspace::motion::MotionSettings::default(),
             #[cfg(feature = "motion")]
             motion_preference: dockspace::motion::MotionPreference::Unknown,
+            #[cfg(feature = "motion")]
+            motion_clock: motion::MotionClock::default(),
             #[cfg(test)]
             drop_target_observations: Vec::new(),
         }

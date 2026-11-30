@@ -6,6 +6,34 @@ use dockspace::motion::{MotionFrame, MotionPreference, MotionSettings};
 
 use super::Dockspace;
 
+#[derive(Default)]
+pub(super) struct MotionClock {
+    now: Duration,
+    frame: Option<(egui::ViewportId, u64)>,
+}
+
+impl MotionClock {
+    fn sample(&mut self, ui: &egui::Ui) -> Duration {
+        let (time, predicted_dt) = ui.input(|input| (input.time, input.predicted_dt));
+        let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+        if let Ok(now) = Duration::try_from_secs_f64(time)
+            && now != Duration::MAX
+        {
+            self.now = self.now.max(now);
+        } else if self.frame != Some(frame)
+            && let Ok(step) = Duration::try_from_secs_f32(predicted_dt)
+            && let Some(now) = self.now.checked_add(step)
+            && now != Duration::MAX
+        {
+            // Keep animations moving if the host clock is temporarily invalid.
+            // A discarded layout pass shares the same clock tick.
+            self.now = now;
+        }
+        self.frame = Some(frame);
+        self.now
+    }
+}
+
 impl Dockspace {
     /// Returns runtime motion settings; changing them does not remeasure layout.
     #[must_use]
@@ -48,9 +76,8 @@ impl Dockspace {
         self.motion_preference
     }
 
-    pub(super) fn motion_frame(&self, ui: &egui::Ui) -> MotionFrame {
-        let now = Duration::try_from_secs_f64(ui.input(|input| input.time).max(0.0))
-            .unwrap_or(Duration::MAX);
+    pub(super) fn motion_frame(&mut self, ui: &egui::Ui) -> MotionFrame {
+        let now = self.motion_clock.sample(ui);
         motion_frame_for_ui(now, ui, self.motion_settings, self.motion_preference)
     }
 }
@@ -66,10 +93,10 @@ pub fn motion_frame_for_ui(
     MotionFrame {
         now,
         settings,
-        preference: if ui.style().animation_time <= 0.0 {
-            MotionPreference::Reduced
-        } else {
+        preference: if ui.style().animation_time > 0.0 {
             preference
+        } else {
+            MotionPreference::Reduced
         },
     }
 }

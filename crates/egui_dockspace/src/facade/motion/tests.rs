@@ -86,6 +86,38 @@ fn reflow(dock: &mut Dockspace) {
     ));
 }
 
+#[test]
+fn invalid_egui_times_keep_a_running_monotonic_motion_clock() {
+    let (context, mut dock) = fixture();
+    let mut previous = Duration::ZERO;
+    let mut now = Duration::ZERO;
+    for time in [
+        1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        -1.0,
+        1.5,
+    ] {
+        context
+            .run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| now = dock.motion_frame(ui).now,
+            )
+            .drop_without_applying_deltas();
+        assert!(
+            now > previous && now <= Duration::from_millis(1500),
+            "{time} yielded {now:?}"
+        );
+        previous = now;
+    }
+    assert_eq!(now, Duration::from_millis(1500));
+}
+
 fn sample(dock: &mut Dockspace) -> (LogicalRect, bool, usize) {
     let mut frame = dock.session.begin_host_frame().unwrap();
     let plan = frame.paint_plan(SurfaceId::new(1)).unwrap().unwrap();
@@ -199,11 +231,12 @@ fn visibility_reflow_can_be_interrupted_by_showing_the_same_pane_again() {
 }
 
 #[test]
-fn runtime_off_system_reduction_and_zero_egui_animation_time_settle_active_motion() {
-    for (mode, preference, zero_time) in [
-        (MotionMode::Off, MotionPreference::Unknown, false),
-        (MotionMode::System, MotionPreference::Reduced, false),
-        (MotionMode::System, MotionPreference::Full, true),
+fn runtime_off_system_reduction_and_invalid_egui_animation_time_settle_active_motion() {
+    for (mode, preference, time_override) in [
+        (MotionMode::Off, MotionPreference::Unknown, None),
+        (MotionMode::System, MotionPreference::Reduced, None),
+        (MotionMode::System, MotionPreference::Full, Some(0.0)),
+        (MotionMode::System, MotionPreference::Full, Some(f32::NAN)),
     ] {
         let (context, mut dock) = fixture();
         let theme = context.theme();
@@ -215,13 +248,13 @@ fn runtime_off_system_reduction_and_zero_egui_animation_time_settle_active_motio
         settings.mode = mode;
         dock.set_motion_settings(settings);
         dock.set_motion_preference(preference);
-        if zero_time {
-            context.style_mut_of(theme, |style| style.animation_time = 0.0);
+        if let Some(time) = time_override {
+            context.style_mut_of(theme, |style| style.animation_time = time);
         }
         present_frame(&context, &mut dock, 1.01);
         assert!(
             !dock.session.surface_motion_is_active(SurfaceId::new(1)),
-            "{mode:?}/{preference:?}/zero_time={zero_time} must stop motion immediately"
+            "{mode:?}/{preference:?}/animation_time={time_override:?} must stop motion immediately"
         );
         let (completed, partition, splitters) = sample(&mut dock);
         assert!(partition);
