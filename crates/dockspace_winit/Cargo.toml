@@ -11,7 +11,6 @@ homepage = "https://frankorz.com/dockspace/"
 readme = "README.md"
 keywords = ["docking", "winit", "gui", "windowing", "editor"]
 categories = ["gui"]
-exclude = ["tests/"]
 
 [package.metadata.docs.rs]
 features = ["native"]
