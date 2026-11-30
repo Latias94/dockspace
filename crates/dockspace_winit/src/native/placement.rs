@@ -2,6 +2,8 @@ use dockspace::geometry::PhysicalRect;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{Window, WindowAttributes};
 
+use super::observation::is_minimized;
+
 /// A requested physical placement cannot be represented by a winit window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WindowPlacementError {
@@ -75,10 +77,10 @@ pub fn window_attributes(
 /// # Errors
 ///
 /// Returns an error before issuing either command if the requested placement is
-/// unrepresentable, geometry changed during sampling, or observed decorations
-/// leave no positive client area. Retry `GeometryChanged` after processing the
-/// next window events; do not busy-loop inside the event callback. In particular,
-/// defer initial compensation until the window manager has handled creation.
+/// unrepresentable, the window is known to be minimized, geometry is unavailable
+/// or changed during sampling, or observed decorations leave no positive client
+/// area. Retry transient geometry errors after processing window events. For
+/// initial compensation, wait for the window manager to handle creation.
 pub fn request_outer_bounds(
     window: &Window,
     bounds: PhysicalRect,
@@ -87,14 +89,7 @@ pub fn request_outer_bounds(
     let before = window.inner_size();
     let observed_outer = window.outer_size();
     let after = window.inner_size();
-    #[cfg(target_os = "windows")]
-    if window.is_minimized() == Some(true) {
-        return Err(WindowPlacementError::GeometryUnavailable {
-            client: before,
-            outer: observed_outer,
-        });
-    }
-    let client = stable_client_size(outer, before, observed_outer, after)?;
+    let client = stable_client_size(outer, before, observed_outer, after, is_minimized(window))?;
     window.set_outer_position(position);
     Ok(window.request_inner_size(client))
 }
@@ -104,7 +99,14 @@ fn stable_client_size(
     before: PhysicalSize<u32>,
     outer: PhysicalSize<u32>,
     after: PhysicalSize<u32>,
+    minimized: Option<bool>,
 ) -> Result<PhysicalSize<u32>, WindowPlacementError> {
+    if minimized == Some(true) {
+        return Err(WindowPlacementError::GeometryUnavailable {
+            client: before,
+            outer,
+        });
+    }
     if before != after {
         return Err(WindowPlacementError::GeometryChanged { before, after });
     }
@@ -173,7 +175,8 @@ mod tests {
                 PhysicalSize::new(420, 300),
                 before,
                 PhysicalSize::new(962, 665),
-                after
+                after,
+                Some(false),
             ),
             Err(WindowPlacementError::GeometryChanged { before, after }),
         );
@@ -182,9 +185,26 @@ mod tests {
                 PhysicalSize::new(420, 300),
                 after,
                 PhysicalSize::new(962, 665),
-                after
+                after,
+                None,
             ),
             Ok(PhysicalSize::new(418, 275)),
+        );
+    }
+
+    #[test]
+    fn minimized_window_cannot_use_stable_decoration_geometry() {
+        let client = PhysicalSize::new(600, 400);
+        let outer = PhysicalSize::new(612, 436);
+        assert_eq!(
+            stable_client_size(
+                PhysicalSize::new(420, 300),
+                client,
+                outer,
+                client,
+                Some(true)
+            ),
+            Err(WindowPlacementError::GeometryUnavailable { client, outer }),
         );
     }
 

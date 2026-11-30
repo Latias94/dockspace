@@ -301,7 +301,16 @@ impl App {
                     );
                 }
                 event_loop.exit();
+                return Ok(());
             }
+        }
+        // X11 updates its visibility flag after delivering the Occluded event.
+        if self
+            .host
+            .native
+            .retry_initial_placements(Instant::now(), WindowState::window_for_initial_placement)?
+        {
+            self.advance(event_loop)?;
         }
         let deadline = self
             .smoke
@@ -315,7 +324,7 @@ impl App {
         }
         let wake = if self.smoke.is_some() {
             // Poll only the finite OS exercise, including the recovery window's
-            // visibility change. Ordinary interactive use has no polling loop.
+            // visibility change.
             deadline
                 .into_iter()
                 .chain([Instant::now() + Duration::from_millis(50)])
@@ -323,6 +332,10 @@ impl App {
         } else {
             deadline
         };
+        let wake = wake
+            .into_iter()
+            .chain(self.host.native.initial_placement_retry_deadline())
+            .min();
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
     }

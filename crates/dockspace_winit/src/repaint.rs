@@ -35,6 +35,12 @@ impl RepaintScheduler {
         self.not_before = None;
     }
 
+    /// Reports whether recovery pacing still blocks a frame at `now`.
+    #[must_use]
+    pub fn is_deferred(&self, now: Instant) -> bool {
+        self.not_before.is_some_and(|deadline| now < deadline)
+    }
+
     /// Returns the earliest outstanding deadline, suitable for `ControlFlow::WaitUntil`.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {

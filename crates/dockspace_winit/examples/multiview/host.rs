@@ -87,10 +87,6 @@ impl WindowState {
     }
 
     pub fn window_for_initial_placement(&self) -> Option<&Window> {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        if self.window.is_minimized() == Some(true) {
-            return None;
-        }
         self.failure.is_none().then_some(self.window.as_ref())
     }
 
@@ -98,19 +94,6 @@ impl WindowState {
         self.prepare();
         let mut facts =
             observe_window(&self.window, ScaleFactor::new(self.window.scale_factor())?)?;
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            // On X11 the window manager reports minimization independently of mapping.
-            facts = match (self.window.is_visible(), self.window.is_minimized()) {
-                (_, Some(true)) => {
-                    facts.with_presentation(NativeWindowPresentationState::Minimized)
-                }
-                (Some(true), Some(false)) => {
-                    facts.with_presentation(NativeWindowPresentationState::Visible)
-                }
-                _ => facts,
-            };
-        }
         if self.child {
             facts = facts.with_create_readiness(
                 if self.failure.is_some() {

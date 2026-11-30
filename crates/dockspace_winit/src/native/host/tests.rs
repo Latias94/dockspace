@@ -13,6 +13,7 @@ use dockspace::{
         NativeWorkAreaFacts,
     },
 };
+use winit::dpi::PhysicalSize;
 
 use super::*;
 
@@ -49,7 +50,9 @@ fn observe(
         .with_presentation_scale_factor(ScaleFactor::new(1.0).unwrap()))
 }
 
-fn root_window() -> (DockspaceSession, NativeWindowHost<()>, NativeWindowBinding) {
+fn root_window(
+    initial_outer_bounds: Option<PhysicalRect>,
+) -> (DockspaceSession, NativeWindowHost<()>, NativeWindowBinding) {
     let mut session =
         DockspaceSession::from_layout(layout(&[1, 2]), DockPolicy::default()).unwrap();
     session
@@ -72,7 +75,8 @@ fn root_window() -> (DockspaceSession, NativeWindowHost<()>, NativeWindowBinding
     let report = commit(&mut session);
     let binding = report.native_bindings()[0].window();
     let mut host = NativeWindowHost::new();
-    host.insert(binding, window_id(), (), None).unwrap();
+    host.insert(binding, window_id(), (), initial_outer_bounds)
+        .unwrap();
     assert!(
         host.observe(&mut session, NativeWorkAreaRoster::Unknown, observe)
             .unwrap()
@@ -86,7 +90,7 @@ fn retiring_shared_window() -> (
     NativeWindowHost<()>,
     Vec<NativeSurfaceBinding>,
 ) {
-    let (mut session, mut host, binding) = root_window();
+    let (mut session, mut host, binding) = root_window(None);
     let mut frame = session
         .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .unwrap();
@@ -206,7 +210,7 @@ fn retirement_withholds_snapshot_and_waits_for_host_owners() {
 
 #[test]
 fn snapshot_deduplication_preserves_work_area_updates() {
-    let (mut session, mut host, _) = root_window();
+    let (mut session, mut host, _) = root_window(None);
     let token = HostWorkAreaToken::new(1);
     let work_areas = NativeWorkAreaRoster::Exact(vec![NativeWorkAreaFacts::new(
         token,
@@ -236,4 +240,133 @@ fn snapshot_deduplication_preserves_work_area_updates() {
     );
     commit(&mut session);
     assert!(session.native_work_area(token).is_none());
+}
+
+fn requested_bounds() -> PhysicalRect {
+    PhysicalRect::new(-100.0, 50.0, 420.0, 300.0).unwrap()
+}
+
+fn unavailable_geometry() -> WindowPlacementError {
+    WindowPlacementError::GeometryUnavailable {
+        client: PhysicalSize::new(0, 0),
+        outer: PhysicalSize::new(160, 28),
+    }
+}
+
+#[test]
+fn transient_initial_placement_retries_back_off_until_the_next_due_attempt() {
+    let bounds = requested_bounds();
+    let id = window_id();
+    let mut now = Instant::now();
+    let (_, mut host, _) = root_window(Some(bounds));
+    let changed = WindowPlacementError::GeometryChanged {
+        before: PhysicalSize::new(420, 300),
+        after: PhysicalSize::new(960, 640),
+    };
+    for (error, delay_ms) in [
+        (changed, 32),
+        (unavailable_geometry(), 64),
+        (unavailable_geometry(), 128),
+        (unavailable_geometry(), 250),
+        (unavailable_geometry(), 250),
+    ] {
+        assert!(
+            !host
+                .retry_initial_placements_at(now, |window, _, requested| {
+                    assert_eq!(window, id);
+                    assert_eq!(requested, bounds);
+                    Some(Err(error))
+                })
+                .unwrap()
+        );
+        let deadline = now + Duration::from_millis(delay_ms);
+        assert_eq!(host.initial_placement_retry_deadline(), Some(deadline));
+        assert!(
+            !host
+                .retry_initial_placements(deadline - Duration::from_millis(1), |_| {
+                    panic!("an early wake must preserve the retry deadline")
+                })
+                .unwrap()
+        );
+        assert_eq!(host.initial_placement_retry_deadline(), Some(deadline));
+        now = deadline;
+    }
+    // A later window event can still service a wake the application missed.
+    now += Duration::from_secs(1);
+    assert!(
+        host.retry_initial_placements_at(now, |_, _, _| Some(Ok(())))
+            .unwrap()
+    );
+    assert_eq!(host.initial_placement_retry_deadline(), None);
+}
+
+#[test]
+fn permanent_initial_placement_error_clears_the_pending_request() {
+    let (mut session, mut host, _) = root_window(Some(requested_bounds()));
+    let id = window_id();
+    let now = Instant::now();
+    host.retry_initial_placements_at(now, |_, _, _| Some(Err(unavailable_geometry())))
+        .unwrap();
+    let deadline = host.initial_placement_retry_deadline().unwrap();
+    let error = WindowPlacementError::DecorationsExceedBounds {
+        requested: PhysicalSize::new(420, 300),
+        client: PhysicalSize::new(420, 300),
+        outer: PhysicalSize::new(900, 640),
+    };
+    assert_eq!(
+        host.retry_initial_placements_at(deadline, |_, _, _| Some(Err(error))),
+        Err(error)
+    );
+    assert_eq!(host.initial_placement_retry_deadline(), None);
+    host.retry_initial_placement(id, |_| panic!("the request has been discarded"))
+        .unwrap();
+    host.observe(
+        &mut session,
+        NativeWorkAreaRoster::Unknown,
+        |binding, resource, pending| {
+            assert!(!pending);
+            observe(binding, resource, pending)
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn missing_resource_at_a_timed_retry_waits_for_an_event() {
+    let (_, mut host, _) = root_window(Some(requested_bounds()));
+    let id = window_id();
+    host.retry_initial_placement_at(id, Instant::now(), |_, _| Some(Err(unavailable_geometry())))
+        .unwrap();
+    let deadline = host.initial_placement_retry_deadline().unwrap();
+    let mut visited = false;
+    assert!(
+        !host
+            .retry_initial_placements(deadline, |_| {
+                visited = true;
+                None
+            })
+            .unwrap()
+    );
+    assert!(visited);
+    assert_eq!(host.initial_placement_retry_deadline(), None);
+    assert!(
+        host.retry_initial_placement_at(id, deadline, |_, _| Some(Ok(())))
+            .unwrap()
+    );
+}
+
+#[test]
+fn retiring_window_cancels_its_pending_initial_placement_wake() {
+    let (session, mut host, binding) = root_window(Some(requested_bounds()));
+    let id = window_id();
+    host.retry_initial_placement_at(id, Instant::now(), |_, _| Some(Err(unavailable_geometry())))
+        .unwrap();
+    let deadline = host.initial_placement_retry_deadline().unwrap();
+    assert_eq!(host.retire_window(&session, binding, None), Some(()));
+    assert_eq!(host.initial_placement_retry_deadline(), None);
+    assert!(
+        !host
+            .retry_initial_placements(deadline, |_| panic!("the resource has been retired"))
+            .unwrap()
+    );
 }

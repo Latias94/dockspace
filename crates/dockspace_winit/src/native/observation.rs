@@ -11,8 +11,8 @@ use winit::window::Window;
 /// `presentation_scale` is the renderer's actual pixels per logical point,
 /// including application zoom. It is independent of the native DPI scale.
 /// Missing desktop positions, visibility and zero-sized drawables remain unknown.
-/// Minimization is queried only on Windows. On macOS, AppKit's visibility is
-/// reported directly as visible or hidden.
+/// Windows and X11 report both visibility and minimization. Wayland reports
+/// neither. On macOS, AppKit's visibility is reported directly as visible or hidden.
 /// This does not infer input pass-through, create readiness, close state, focus,
 /// usable monitor work areas or presentation from a platform command.
 ///
@@ -34,14 +34,31 @@ pub fn observe_window(
             outer_position: window.outer_position().ok(),
             native_scale: window.scale_factor(),
             visible: window.is_visible(),
-            // Querying minimization through winit can deadlock on macOS.
-            #[cfg(target_os = "windows")]
-            minimized: window.is_minimized(),
-            #[cfg(not(target_os = "windows"))]
-            minimized: None,
+            minimized: is_minimized(window),
         },
         presentation_scale,
     )
+}
+
+pub(super) fn is_minimized(window: &Window) -> Option<bool> {
+    // Match winit's native X11/Wayland targets. The AppKit query can deadlock.
+    if cfg!(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(any(
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "redox",
+            )),
+        ),
+    )) {
+        window.is_minimized()
+    } else {
+        None
+    }
 }
 
 struct Sample {
@@ -197,6 +214,11 @@ mod tests {
         let scale = ScaleFactor::new(2.0).unwrap();
         for (visible, minimized, expected) in [
             (None, Some(true), NativeWindowPresentationState::Minimized),
+            (
+                Some(true),
+                Some(true),
+                NativeWindowPresentationState::Minimized,
+            ),
             (Some(false), None, NativeWindowPresentationState::Hidden),
             (
                 Some(false),

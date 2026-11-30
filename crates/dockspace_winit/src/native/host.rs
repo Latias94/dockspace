@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use dockspace::{
     geometry::PhysicalRect,
@@ -12,6 +12,7 @@ use dockspace::{
         },
     },
 };
+use web_time::Instant;
 use winit::window::{Window, WindowId};
 
 use super::{NativeWindowRegistryError, NativeWindows, WindowPlacementError, request_outer_bounds};
@@ -31,10 +32,58 @@ use super::{NativeWindowRegistryError, NativeWindows, WindowPlacementError, requ
 pub struct NativeWindowHost<R> {
     windows: NativeWindows<R>,
     // A committed root continuation keeps the same physical window and placement.
-    initial_placements: BTreeMap<WindowId, PhysicalRect>,
+    initial_placements: BTreeMap<WindowId, InitialPlacement>,
     effects: NativeEffectOutbox<()>,
     retiring: BTreeMap<WindowId, NativeWindowRetirementState>,
     last_snapshot: Option<Snapshot>,
+}
+
+#[derive(Debug)]
+struct InitialPlacement {
+    bounds: PhysicalRect,
+    retry: Option<PlacementRetry>,
+}
+
+enum PlacementAttempt {
+    Pending,
+    Finished(Result<(), WindowPlacementError>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlacementRetry {
+    deadline: Instant,
+    delay: Duration,
+}
+
+impl InitialPlacement {
+    fn attempt(
+        &mut self,
+        now: Instant,
+        place: impl FnOnce(PhysicalRect) -> Option<Result<(), WindowPlacementError>>,
+    ) -> PlacementAttempt {
+        if self.retry.is_some_and(|retry| now < retry.deadline) {
+            return PlacementAttempt::Pending;
+        }
+        match place(self.bounds) {
+            None => {
+                self.retry = None;
+                PlacementAttempt::Pending
+            }
+            Some(Err(
+                WindowPlacementError::GeometryChanged { .. }
+                | WindowPlacementError::GeometryUnavailable { .. },
+            )) => {
+                let delay = self.retry.map_or(Duration::from_millis(32), |retry| {
+                    (retry.delay * 2).min(Duration::from_millis(250))
+                });
+                self.retry = now
+                    .checked_add(delay)
+                    .map(|deadline| PlacementRetry { deadline, delay });
+                PlacementAttempt::Pending
+            }
+            Some(result) => PlacementAttempt::Finished(result),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,54 +167,120 @@ impl<R> NativeWindowHost<R> {
             .insert(binding, id, resource)
             .map_err(|error| (error.reason(), error.into_value()))?;
         if let Some(bounds) = initial_outer_bounds {
-            self.initial_placements.insert(id, bounds);
+            self.initial_placements.insert(
+                id,
+                InitialPlacement {
+                    bounds,
+                    retry: None,
+                },
+            );
         }
         Ok(())
     }
 
-    /// Compensates initial decorations once the window has been mapped.
+    /// Tries to compensate initial decorations after window events.
     ///
-    /// Call at the winit event boundary after initial configure events. `window`
-    /// can return `None` while the application is unable to apply placement.
-    /// Transient geometry errors retain the bounds and request a future redraw.
-    /// Successful dispatch clears the retry. Use [`super::observe_window`] to
-    /// sample subsequent actual geometry.
+    /// Call after initial configure events. `window` can return `None` while the
+    /// application is unable to apply placement. A known hidden window defers
+    /// placement. Backends with unknown visibility can still apply sizing.
+    /// Transient geometry errors retain the bounds and pace subsequent attempts.
+    /// Include [`Self::initial_placement_retry_deadline`] in the event loop's
+    /// wake deadline and call [`Self::retry_initial_placements`] after waking.
+    /// Use [`super::observe_window`] to sample subsequent actual geometry.
     ///
     /// # Errors
     ///
-    /// Returns a permanent placement error, including unrepresentable bounds.
+    /// Returns a permanent placement error and discards the pending placement.
     pub fn retry_initial_placement(
         &mut self,
         id: WindowId,
         window: impl FnOnce(&R) -> Option<&Window>,
     ) -> Result<(), WindowPlacementError> {
-        let Some(&bounds) = self.initial_placements.get(&id) else {
-            return Ok(());
-        };
-        let Some(window) = self
-            .windows
-            .binding(id)
-            .and_then(|binding| self.windows.get(binding))
-            .and_then(window)
-        else {
-            return Ok(());
-        };
-        if window.id() != id || window.is_visible() != Some(true) {
-            return Ok(());
-        }
-        match request_outer_bounds(window, bounds) {
-            Ok(_) => {
-                self.initial_placements.remove(&id);
-            }
-            Err(
-                WindowPlacementError::GeometryChanged { .. }
-                | WindowPlacementError::GeometryUnavailable { .. },
-            ) => {
-                window.request_redraw();
-            }
-            Err(error) => return Err(error),
-        }
+        self.retry_initial_placement_at(id, Instant::now(), |resource, bounds| {
+            place_initial_window(id, window(resource)?, bounds)
+        })?;
         Ok(())
+    }
+
+    /// Returns the earliest timed initial-placement retry for `ControlFlow::WaitUntil`.
+    ///
+    /// Recompute this deadline after servicing retries and merge it with other
+    /// wake deadlines. An overdue retry can still be serviced on a later event.
+    /// Retiring the window clears its deadline.
+    #[must_use]
+    pub fn initial_placement_retry_deadline(&self) -> Option<Instant> {
+        self.initial_placements
+            .values()
+            .filter_map(|placement| placement.retry.map(|retry| retry.deadline))
+            .min()
+    }
+
+    /// Services pending initial placements at an event-loop boundary.
+    ///
+    /// Call from `about_to_wait` after window events have been processed. This
+    /// also retries windows that became visible or whose resource became ready
+    /// without a redraw. Windows waiting for a resource or visibility have no
+    /// timer and are checked again after subsequent events. Returns whether any
+    /// placement request was dispatched.
+    ///
+    /// # Errors
+    ///
+    /// Discards the failing placement and returns its permanent error. Later
+    /// windows remain pending for the next call.
+    pub fn retry_initial_placements(
+        &mut self,
+        now: Instant,
+        mut window: impl FnMut(&R) -> Option<&Window>,
+    ) -> Result<bool, WindowPlacementError> {
+        self.retry_initial_placements_at(now, |id, resource, bounds| {
+            place_initial_window(id, window(resource)?, bounds)
+        })
+    }
+
+    fn retry_initial_placements_at(
+        &mut self,
+        now: Instant,
+        mut place: impl FnMut(WindowId, &R, PhysicalRect) -> Option<Result<(), WindowPlacementError>>,
+    ) -> Result<bool, WindowPlacementError> {
+        let mut result = Ok(false);
+        self.initial_placements.retain(|&id, pending| {
+            if result.is_err() {
+                return true;
+            }
+            match pending.attempt(now, |bounds| {
+                let resource = self.windows.get(self.windows.binding(id)?)?;
+                place(id, resource, bounds)
+            }) {
+                PlacementAttempt::Pending => true,
+                PlacementAttempt::Finished(dispatch) => {
+                    result = dispatch.map(|()| true);
+                    false
+                }
+            }
+        });
+        result
+    }
+
+    fn retry_initial_placement_at(
+        &mut self,
+        id: WindowId,
+        now: Instant,
+        place: impl FnOnce(&R, PhysicalRect) -> Option<Result<(), WindowPlacementError>>,
+    ) -> Result<bool, WindowPlacementError> {
+        let Some(pending) = self.initial_placements.get_mut(&id) else {
+            return Ok(false);
+        };
+        let attempt = pending.attempt(now, |bounds| {
+            let resource = self.windows.get(self.windows.binding(id)?)?;
+            place(resource, bounds)
+        });
+        match attempt {
+            PlacementAttempt::Pending => Ok(false),
+            PlacementAttempt::Finished(result) => {
+                self.initial_placements.remove(&id);
+                result.map(|()| true)
+            }
+        }
     }
 
     /// Queues a committed report's effects and applies its root continuations.
@@ -389,6 +504,17 @@ impl<R> NativeWindowHost<R> {
             .values_mut()
             .find(|entry| entry.window() == binding)
     }
+}
+
+fn place_initial_window(
+    id: WindowId,
+    window: &Window,
+    bounds: PhysicalRect,
+) -> Option<Result<(), WindowPlacementError>> {
+    if window.id() != id || window.is_visible() == Some(false) {
+        return None;
+    }
+    Some(request_outer_bounds(window, bounds).map(|_| ()))
 }
 
 impl Snapshot {

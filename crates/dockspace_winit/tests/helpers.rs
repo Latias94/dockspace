@@ -64,9 +64,11 @@ fn recovery_pacing_coalesces_immediate_requests_without_postponing_retry() {
     for millis in [0, 20, 100, 249] {
         let arrival = now + Duration::from_millis(millis);
         repaint.request(arrival);
+        assert!(repaint.is_deferred(arrival));
         assert_eq!(repaint.deadline(), Some(retry));
         assert!(!repaint.take_due(arrival));
     }
+    assert!(!repaint.is_deferred(retry));
     assert!(repaint.take_due(retry));
     assert!(!repaint.take_due(retry));
     assert_eq!(
@@ -81,8 +83,10 @@ fn native_input_can_present_before_retry_and_restore_immediate_repaints() {
     let now = Instant::now();
     let mut repaint = RepaintScheduler::default();
     repaint.defer_until(now + Duration::from_millis(250));
+    assert!(repaint.is_deferred(now));
     repaint.frame_started(now);
     repaint.resume();
+    assert!(!repaint.is_deferred(now));
     repaint.request(now);
     assert!(repaint.take_due(now));
 }
