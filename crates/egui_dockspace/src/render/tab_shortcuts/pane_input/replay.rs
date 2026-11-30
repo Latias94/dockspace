@@ -194,7 +194,7 @@ impl ScopedPaneInput {
         ui: &Ui,
         clip: Rect,
     ) {
-        let input = self.restore_scope();
+        let mut input = self.restore_scope();
         let Some(events) = input.unconsumed else {
             if self.context.will_discard() {
                 if let Some(widget) = self.target.widget {
@@ -229,6 +229,17 @@ impl ScopedPaneInput {
             }
             return;
         };
+        if let Some(FrameworkInput::Traverse(_, tail) | FrameworkInput::Surrender(tail)) =
+            &mut input.framework_input
+            && let crate::render::tab_shortcuts::TabKeyboard::PaneShortcut(cycle) =
+                &mut self.keyboard
+            && tail.contains(&cycle.shortcut)
+        {
+            // Framework focus handling took the shortcut along with the rest of
+            // the packet. Restore its suffix before handing off that same packet.
+            tail.append(&mut cycle.tail);
+            self.keyboard = crate::render::tab_shortcuts::TabKeyboard::Done;
+        }
         let keyboard = std::mem::replace(
             &mut self.keyboard,
             crate::render::tab_shortcuts::TabKeyboard::Done,

@@ -68,6 +68,10 @@ pub(super) fn focus_uninterrupted(ui: &Ui) -> bool {
     pointer_click_scope(ui).focus_uninterrupted
 }
 
+pub(super) fn keyboard_focus_available(ui: &Ui) -> bool {
+    focus_uninterrupted(ui) && !egui::Popup::is_any_open(ui.ctx()) && !ui.ctx().any_popup_open()
+}
+
 pub(super) fn effective_enabled(ui: &Ui, enabled: bool) -> bool {
     enabled && ui.is_enabled() && ui.memory(|memory| memory.allows_interaction(ui.layer_id()))
 }
@@ -142,6 +146,7 @@ pub(super) fn button_activation(
     if !effective_enabled(ui, response.enabled()) {
         return None;
     }
+    let keyboard = keyboard_focus_available(ui);
     let focused_at_end = response.has_focus();
     let focused_at_start = ui.memory(|memory| memory.had_focus_last_frame(response.id));
     let pointer = pointer_authority.accepts_local_pointer_actions()
@@ -168,7 +173,10 @@ pub(super) fn button_activation(
                         pressed: true,
                         modifiers,
                         ..
-                    } if focused && modifiers.matches_logically(egui::Modifiers::NONE) => {
+                    } if keyboard
+                        && focused
+                        && modifiers.matches_logically(egui::Modifiers::NONE) =>
+                    {
                         (response.id.with(("keyboard-activate", key)), true)
                     }
                     Event::AccessKitActionRequest(ActionRequest {

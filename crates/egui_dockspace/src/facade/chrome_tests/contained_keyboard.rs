@@ -35,6 +35,17 @@ fn setup(callback: bool, label: &str) -> Harness {
     harness
 }
 
+#[test]
+fn contained_resize_leaves_keys_to_popups_or_an_unfocused_window() {
+    for occlusion in KEYBOARD_OCCLUSIONS {
+        let mut harness = setup(true, "Resize floating right edge");
+        let before = geometry(&harness);
+        assert_occluded_keys_remain(&mut harness, WIDTH, &[Key::ArrowRight, Key::End], occlusion);
+        settle(&mut harness);
+        assert_eq!(geometry(&harness), before);
+    }
+}
+
 fn assert_batch_matches_separate_frames(keys: &[Key], at_maximum: bool, discards: usize) {
     for (label, horizontal) in [
         ("Resize floating right edge", true),

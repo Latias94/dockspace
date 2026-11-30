@@ -11,7 +11,7 @@ use egui::{CursorIcon, Event, EventFilter, Key, Sense};
 use crate::style::ResolvedContainedWindowVisuals;
 
 use super::RenderContext;
-use super::actions::{button_activation_origin, effective_enabled};
+use super::actions::{button_activation_origin, effective_enabled, keyboard_focus_available};
 use super::geometry::{accesskit_bounds, egui_rect};
 
 pub(crate) fn paint_background(
@@ -254,19 +254,21 @@ pub(crate) fn paint_controls(
                 orientation,
                 enabled,
             );
-            if enabled && response.has_focus() {
-                if !paint_omitted {
-                    let inset = if horizontal_arrows {
-                        egui::vec2((bounds.width() - 2.0).max(0.0) * 0.5, 0.0)
-                    } else {
-                        egui::vec2(0.0, (bounds.height() - 2.0).max(0.0) * 0.5)
-                    };
-                    context.ui.painter().rect_filled(
-                        bounds.shrink2(inset),
-                        0.0,
-                        context.splitter_fill(&response, true),
-                    );
-                }
+            let focused = enabled && response.has_focus();
+            if focused && !paint_omitted {
+                let inset = if horizontal_arrows {
+                    egui::vec2((bounds.width() - 2.0).max(0.0) * 0.5, 0.0)
+                } else {
+                    egui::vec2(0.0, (bounds.height() - 2.0).max(0.0) * 0.5)
+                };
+                context.ui.painter().rect_filled(
+                    bounds.shrink2(inset),
+                    0.0,
+                    context.splitter_fill(&response, true),
+                );
+            }
+            let keyboard_focused = focused && keyboard_focus_available(context.ui);
+            if keyboard_focused {
                 context.ui.memory_mut(|memory| {
                     memory.set_focus_lock_filter(
                         id,
@@ -283,7 +285,7 @@ pub(crate) fn paint_controls(
                     context.ui,
                     id,
                     resize.direction(),
-                    response.has_focus(),
+                    keyboard_focused,
                     |adjustments| {
                         context.plan.prepare_contained_resize_adjustment_sequence(
                             contained.floating(),

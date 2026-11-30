@@ -7,6 +7,19 @@ use dockspace::runtime::paint::SurfacePaintProgramStep as Step;
 
 use super::*;
 
+#[test]
+fn tab_list_button_leaves_activation_to_popups_or_an_unfocused_window() {
+    for occlusion in KEYBOARD_OCCLUSIONS {
+        let mut harness = setup(true);
+        harness.run(WIDTH, vec![key(Key::Escape)]);
+        settle(&mut harness);
+        assert!(menu_state(&mut harness).is_none());
+        harness.focus(WIDTH, Role::Button, "List tabs");
+        assert_occluded_keys_remain(&mut harness, WIDTH, &[Key::Enter, Key::Space], occlusion);
+        assert!(menu_state(&mut harness).is_none());
+    }
+}
+
 const WIDTH: f32 = 640.0;
 const LAST: ItemId = ItemId::new(40);
 

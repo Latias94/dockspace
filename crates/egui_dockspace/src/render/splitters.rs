@@ -11,7 +11,7 @@ use egui::{Color32, CursorIcon, Event, EventFilter, Key, PointerButton, Sense, U
 use crate::{Splitter, SplitterDoubleClick, SplitterKind};
 
 use super::RenderContext;
-use super::actions::{effective_enabled, unambiguous_pointer_click};
+use super::actions::{effective_enabled, keyboard_focus_available, unambiguous_pointer_click};
 use super::geometry::{accesskit_bounds, egui_rect, inset_ui_rect};
 pub(crate) fn paint_splitter(
     context: &mut RenderContext<'_, '_, '_>,
@@ -101,7 +101,8 @@ pub(crate) fn paint_splitter(
         return;
     }
     let horizontal = splitter.axis() == DockspaceAxis::Horizontal;
-    if focused {
+    let keyboard_focused = focused && keyboard_focus_available(context.ui);
+    if keyboard_focused {
         context.ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 id,
@@ -131,11 +132,17 @@ pub(crate) fn paint_splitter(
             .prepare_splitter_adjustment(splitter, adjustment)
             .map(|action| (origin, action))
     } else {
-        splitter_adjustment(context.ui, id, horizontal, focused, |adjustments| {
-            context
-                .plan
-                .prepare_splitter_adjustment_sequence(splitter, adjustments.iter().copied())
-        })
+        splitter_adjustment(
+            context.ui,
+            id,
+            horizontal,
+            keyboard_focused,
+            |adjustments| {
+                context
+                    .plan
+                    .prepare_splitter_adjustment_sequence(splitter, adjustments.iter().copied())
+            },
+        )
     };
     if let Some((origin, action)) = adjustment {
         context.push_local_action(origin, action);
@@ -222,8 +229,9 @@ pub(crate) fn paint_junction(
         }
         let horizontal = axis == DockspaceAxis::Horizontal;
         let axis_focused = axis_response.has_focus();
-        if axis_focused {
-            focused = true;
+        focused |= axis_focused;
+        let keyboard_focused = axis_focused && keyboard_focus_available(context.ui);
+        if keyboard_focused {
             context.ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     axis_response.id,
@@ -239,7 +247,7 @@ pub(crate) fn paint_junction(
             context.ui,
             axis_response.id,
             horizontal,
-            axis_focused,
+            keyboard_focused,
             |adjustments| {
                 context.plan.prepare_splitter_junction_adjustment_sequence(
                     junction,

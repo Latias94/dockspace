@@ -3,6 +3,8 @@ use super::*;
 struct Editors {
     text: [String; 2],
     consume_cycle: bool,
+    second_editor: Option<String>,
+    second_consumed_cycle: bool,
 }
 
 impl PaneView for Editors {
@@ -28,7 +30,22 @@ impl PaneView for Editors {
             id,
             egui::TextEdit::multiline(&mut self.text[usize::try_from(item.get()).unwrap() - 1]),
         );
-        PaneResponse::from(&response)
+        let mut content = PaneResponse::from(&response);
+        if item == ItemId::new(2)
+            && let Some(text) = &mut self.second_editor
+        {
+            let id = id.with("second-editor");
+            let edit = egui::TextEdit::singleline(text);
+            let response = crate::with_pane_keyboard_input(ui, id, edit.get_event_filter(), |ui| {
+                if ui.memory(|memory| memory.has_focus(id)) {
+                    self.second_consumed_cycle |=
+                        ui.input_mut(|input| input.consume_shortcut(&bindings().next_tab.unwrap()));
+                }
+                ui.add(edit.id(id))
+            });
+            content = content.with_content(&response);
+        }
+        content
     }
 }
 
@@ -60,6 +77,8 @@ impl Fixture {
             editors: Editors {
                 text: Default::default(),
                 consume_cycle: false,
+                second_editor: None,
+                second_consumed_cycle: false,
             },
             entry,
         };
@@ -260,5 +279,42 @@ fn an_editor_that_consumes_cycling_keeps_its_trailing_input() {
         fixture.settle();
         assert_selected(&fixture.harness, 1);
         assert_eq!(fixture.editors.text, ["firstsecond", ""], "{entry:?}");
+    }
+}
+
+#[test]
+fn replayed_tab_before_cycle_preserves_text_and_the_later_packet() {
+    for entry in ENTRIES {
+        let mut fixture = Fixture::new(entry);
+        fixture.editors.second_editor = Some(String::new());
+        fixture.focus_header("Document 2");
+        fixture.run(vec![
+            key(Key::Enter),
+            key(Key::Tab),
+            shortcut(bindings().next_tab.unwrap()),
+            Event::Text("x".into()),
+        ]);
+        fixture.run(vec![Event::Text("y".into())]);
+        fixture.settle();
+        fixture.settle();
+
+        assert_selected(&fixture.harness, 2);
+        let second_editor = fixture
+            .editors
+            .focus_target(ItemId::new(2))
+            .unwrap()
+            .with("second-editor");
+        assert_eq!(
+            fixture.harness.context.memory(egui::Memory::focused),
+            Some(second_editor),
+            "{entry:?}"
+        );
+        assert!(fixture.editors.second_consumed_cycle, "{entry:?}");
+        assert_eq!(fixture.editors.text, ["", ""], "{entry:?}");
+        assert_eq!(
+            fixture.editors.second_editor.as_deref(),
+            Some("xy"),
+            "{entry:?}"
+        );
     }
 }

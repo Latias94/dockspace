@@ -833,7 +833,7 @@ impl PaneView for DemoPanes {
                                 "Snapshot verified · pane content retained",
                             ),
                         ];
-                        let log = egui::ScrollArea::vertical()
+                        let mut log = egui::ScrollArea::vertical()
                             .id_salt("workbench-console")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -863,8 +863,7 @@ impl PaneView for DemoPanes {
                             });
                         pane.scroll_offset = log.state.clamped_offset().y;
                         pane.scroll_bounds = Some(log.inner_rect);
-                        let scrolling = PaneResponse::default().with_scroll_area(ui, &log);
-                        content = log.inner.with_content_ids(scrolling.content_widgets());
+                        content = std::mem::take(&mut log.inner).with_scroll_area(ui, &log);
                     }
                     PROFILER => {
                         let avail = ui.available_width();

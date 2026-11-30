@@ -126,6 +126,27 @@ fn settle_keyboard_resize(harness: &mut Harness) -> FullOutput {
     output
 }
 
+#[test]
+fn splitter_and_junction_leave_keys_to_popups_or_an_unfocused_window() {
+    for junction in [false, true] {
+        for occlusion in KEYBOARD_OCCLUSIONS {
+            let mut harness =
+                keyboard_resize_harness(crate::DockspaceAxis::Horizontal, junction, true);
+            let before = separator_geometry(&settle_keyboard_resize(&mut harness));
+            assert_occluded_keys_remain(
+                &mut harness,
+                800.0,
+                &[Key::ArrowRight, Key::End],
+                occlusion,
+            );
+            assert_eq!(
+                separator_geometry(&settle_keyboard_resize(&mut harness)),
+                before
+            );
+        }
+    }
+}
+
 fn resize_key_events(keys: &[Key]) -> Vec<Event> {
     keys.iter()
         .flat_map(|&key| {

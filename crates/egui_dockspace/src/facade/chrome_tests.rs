@@ -175,6 +175,76 @@ impl Harness {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum KeyboardOcclusion {
+    Popup,
+    MemoryPopup,
+    Unfocused,
+    FocusInterrupted,
+}
+
+const KEYBOARD_OCCLUSIONS: [KeyboardOcclusion; 4] = [
+    KeyboardOcclusion::Popup,
+    KeyboardOcclusion::MemoryPopup,
+    KeyboardOcclusion::Unfocused,
+    KeyboardOcclusion::FocusInterrupted,
+];
+
+fn assert_occluded_keys_remain(
+    harness: &mut Harness,
+    width: f32,
+    keys: &[Key],
+    occlusion: KeyboardOcclusion,
+) {
+    let mut events: Vec<_> = keys.iter().copied().map(key).collect();
+    if matches!(occlusion, KeyboardOcclusion::FocusInterrupted) {
+        events.splice(
+            ..0,
+            [Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+    }
+    harness.frame += 1;
+    let raw = RawInput {
+        focused: !matches!(occlusion, KeyboardOcclusion::Unfocused),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+        time: Some(f64::from(harness.frame) * 0.1),
+        events,
+        ..Default::default()
+    };
+    let popup_id = egui::Id::unique("occluding-chrome-keyboard-test");
+    let (output, receipt) = crate::run_ui(&harness.context, raw, |ui| {
+        if matches!(
+            occlusion,
+            KeyboardOcclusion::Popup | KeyboardOcclusion::MemoryPopup
+        ) {
+            let popup = egui::Popup::new(
+                popup_id,
+                ui.ctx().clone(),
+                Pos2::new(400.0, 100.0),
+                ui.layer_id(),
+            );
+            let popup = if matches!(occlusion, KeyboardOcclusion::MemoryPopup) {
+                egui::Popup::open_id(ui.ctx(), popup_id);
+                popup.open_memory(None)
+            } else {
+                popup
+            };
+            popup.show(|ui| ui.label("Popup content"));
+        }
+        harness.dockspace.show(ui, &mut harness.panes).unwrap();
+        for &key in keys {
+            assert!(
+                ui.input(|input| input.key_pressed(key)),
+                "{occlusion:?} consumed {key:?}"
+            );
+        }
+    })
+    .into_parts();
+    output.drop_without_applying_deltas();
+    receipt.report(SurfacePresentationResult::Presented);
+    egui::Popup::close_id(&harness.context, popup_id);
+}
+
 fn nodes(output: &FullOutput) -> &[(NodeId, Node)] {
     &output
         .platform_output
