@@ -303,9 +303,10 @@ impl SolarApp {
         }
         let placement = self.dockspace.with_panes(|panes| {
             let root = panes.orbit.root?;
+            let work_area = panes.orbit.work_area?;
             // Creation dimensions are a request, not an inferred child scale.
             // Once live, every movement uses that child's observed geometry.
-            let size = CHILD_SIZE * root.pixels_per_point;
+            let size = (CHILD_SIZE * root.pixels_per_point).min(work_area.size());
             let position = panes.orbit.physical_position(planet, size)?;
             PhysicalRect::new(
                 f64::from(position.x),
@@ -335,6 +336,45 @@ impl SolarApp {
         self.launch = Some(Launch::AwaitingOutcome { planet });
         Ok(())
     }
+
+    fn schedule_next_frame(&mut self, context: &egui::Context, geometry: GeometryAvailability) {
+        let animating = geometry == GeometryAvailability::Ready
+            && self.dockspace.with_panes(|panes| {
+                !panes.orbit.paused && panes.orbiting.into_iter().any(|orbiting| orbiting)
+            });
+        if self.animation.due(Instant::now(), animating) {
+            self.dockspace
+                .with_panes(|panes| panes.move_planets(context));
+        }
+        if let Some(delay) = self.animation.delay(Instant::now()) {
+            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+        } else if self.launch.is_some() || !self.queue.is_empty() || self.smoke.is_some() {
+            let delay = if geometry == GeometryAvailability::Waiting {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(100)
+            };
+            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+        }
+    }
+}
+
+fn orbit_work_area(frame: &NativeFrame<'_>) -> Option<egui::Rect> {
+    let bounds = if let Some(area) = frame.monitor_work_area() {
+        egui::Rect::from_min_max(
+            egui::pos2(area.x() as f32, area.y() as f32),
+            egui::pos2(area.max().x() as f32, area.max().y() as f32),
+        )
+    } else {
+        let monitor = frame.window().current_monitor()?;
+        let origin = monitor.position().cast::<f32>();
+        let size = monitor.size().cast::<f32>();
+        egui::Rect::from_min_size(
+            egui::pos2(origin.x, origin.y),
+            egui::vec2(size.width, size.height),
+        )
+    };
+    bounds.is_positive().then_some(bounds)
 }
 
 impl NativeMultiviewApp for SolarApp {
@@ -358,18 +398,20 @@ impl NativeMultiviewApp for SolarApp {
             }),
             context.pixels_per_point(),
         );
+        let work_area = root.and_then(|_| orbit_work_area(frame));
         let geometry = GeometryAvailability::observed(
             frame
                 .window()
                 .display_handle()
                 .ok()
                 .map(|display| display.as_raw()),
-            root,
+            root.filter(|_| work_area.is_some()),
         );
         let surfaces = self.surfaces();
         let launching = self.launch.is_some() || !self.queue.is_empty();
         self.dockspace.with_panes_mut(|panes| {
             panes.orbit.root = root;
+            panes.orbit.work_area = work_area;
             panes.reconcile_surfaces(surfaces, &context);
             // A manually combined window stays placed instead of receiving two orbits.
             panes.orbiting = std::array::from_fn(|planet| {
@@ -430,23 +472,7 @@ impl NativeMultiviewApp for SolarApp {
             smoke.advance(self, &context);
             self.smoke = Some(smoke);
         }
-        let animating = self.dockspace.with_panes(|panes| {
-            !panes.orbit.paused && panes.orbiting.into_iter().any(|orbiting| orbiting)
-        });
-        if self.animation.due(Instant::now(), animating) {
-            self.dockspace
-                .with_panes(|panes| panes.move_planets(&context));
-        }
-        if let Some(delay) = self.animation.delay(Instant::now()) {
-            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
-        } else {
-            let delay = if geometry == GeometryAvailability::Waiting {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(100)
-            };
-            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
-        }
+        self.schedule_next_frame(&context, geometry);
     }
 }
 
@@ -502,6 +528,27 @@ mod tests {
         app.advance_launch(GeometryAvailability::Waiting).unwrap();
         assert!(app.launch.is_none());
         assert!(poll_receipt(&mut app.receipt).is_none());
+    }
+
+    #[test]
+    fn paused_idle_orbit_stops_requesting_root_frames() {
+        let mut app = app();
+        app.queue.clear();
+        app.set_paused(true);
+        let context = egui::Context::default();
+        for _ in 0..3 {
+            context
+                .run_ui(egui::RawInput::default(), |_| {})
+                .drop_without_applying_deltas();
+        }
+        let mut output = context.run_ui(egui::RawInput::default(), |_| {
+            app.schedule_next_frame(&context, GeometryAvailability::Ready);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+        );
     }
 
     #[test]

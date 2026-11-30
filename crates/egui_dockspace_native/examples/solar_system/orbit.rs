@@ -88,6 +88,7 @@ impl WindowGeometry {
 #[derive(Default)]
 pub(super) struct Orbit {
     pub root: Option<WindowGeometry>,
+    pub work_area: Option<egui::Rect>,
     pub paused: bool,
     seconds: f32,
 }
@@ -101,15 +102,23 @@ impl Orbit {
 
     pub fn physical_position(&self, planet: usize, child_size: egui::Vec2) -> Option<egui::Pos2> {
         let root = self.root?;
+        let area = self.work_area?;
+        let positions = egui::Rect::from_min_max(area.min, area.max - child_size);
+        if positions.is_negative() {
+            return None;
+        }
         let angle = self.seconds * 0.22 + super::PLANETS[planet].phase;
         let gap = (18.0 + super::PLANETS[planet].lane) * root.pixels_per_point;
-        // At least one axis clears both rectangles, even at the ellipse's diagonals.
-        let radii = (root.physical.size() * 0.5 + child_size * 0.5 + egui::Vec2::splat(gap))
+        // The desired ellipse clears the Sun. Fit the complete orbit and the
+        // child's outer bounds inside the work area when the display is smaller.
+        let desired = (root.physical.size() * 0.5 + child_size * 0.5 + egui::Vec2::splat(gap))
             * std::f32::consts::SQRT_2;
-        Some(
-            root.physical.center() + egui::vec2(radii.x * angle.cos(), radii.y * angle.sin())
-                - child_size * 0.5,
-        )
+        let travel = positions.size() * 0.5;
+        let radii = desired.min(travel);
+        let centers = egui::Rect::from_center_size(positions.center(), (travel - radii) * 2.0)
+            .clamp(root.physical.center() - child_size * 0.5);
+        let position = centers + egui::vec2(radii.x * angle.cos(), radii.y * angle.sin());
+        Some(positions.clamp(position))
     }
 }
 
@@ -126,6 +135,10 @@ mod tests {
                 )),
                 2.0,
             ),
+            work_area: Some(egui::Rect::from_min_max(
+                egui::pos2(-1500.0, -1500.0),
+                egui::pos2(3500.0, 3500.0),
+            )),
             ..Orbit::default()
         }
     }
@@ -142,6 +155,41 @@ mod tests {
                     child_size,
                 );
                 assert!(!child.intersects(orbit.root.unwrap().physical));
+            }
+        }
+    }
+
+    #[test]
+    fn every_planet_stays_in_the_work_area_on_an_offset_small_display() {
+        let area = egui::Rect::from_min_size(egui::pos2(-1120.0, 40.0), egui::vec2(1000.0, 620.0));
+        let mut orbit = Orbit {
+            root: WindowGeometry::observed(
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(-640.0, 120.0),
+                    egui::vec2(500.0, 300.0),
+                )),
+                1.0,
+            ),
+            work_area: Some(area),
+            ..Orbit::default()
+        };
+        let child_size = egui::vec2(210.0, 150.0);
+        let first = orbit.physical_position(0, child_size).unwrap();
+        for angle in 0_u16..360 {
+            orbit.seconds = f32::from(angle).to_radians() / 0.22;
+            for planet in 0..super::super::PLANETS.len() {
+                let child = egui::Rect::from_min_size(
+                    orbit.physical_position(planet, child_size).unwrap(),
+                    child_size,
+                );
+                assert!(
+                    area.contains_rect(child),
+                    "angle {angle}, planet {planet}: {child:?}"
+                );
+            }
+            if angle == 180 {
+                let opposite = orbit.physical_position(0, child_size).unwrap();
+                assert!(first.x - opposite.x > 500.0);
             }
         }
     }

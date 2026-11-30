@@ -310,6 +310,10 @@ mod tests {
             )),
             1.0,
         );
+        panes.orbit.work_area = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1920.0, 1040.0),
+        ));
         let expected = panes
             .orbit
             .physical_position(0, child.geometry.physical.size())

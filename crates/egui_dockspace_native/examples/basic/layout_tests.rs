@@ -54,6 +54,7 @@ fn app_with_session(
         preset_name: "Working".to_owned(),
         action: ExampleActionState::Idle,
         action_receipt: None,
+        inspector_window_bounds: None,
         font_size: 13.0,
         density: DockDensity::Comfortable,
         showcase: false,
@@ -124,6 +125,79 @@ fn appearance_changes_keep_the_users_contained_window_placement() {
         app.action,
         ExampleActionState::AwaitingFreshPresentation("Appearance")
     ));
+}
+
+#[test]
+fn toolbar_theme_changes_use_the_appearance_request_and_respect_pending_actions() {
+    for pending in [false, true] {
+        let mut app = app(example_layout(), SURFACE);
+        if pending {
+            app.action = ExampleActionState::AwaitingLayoutOutcome("Selection");
+        }
+        let context = egui::Context::default();
+        context.set_theme(egui::Theme::Dark);
+        context.enable_accesskit();
+        let paint = |app: &mut NativeExampleApp, events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_controls(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let output = paint(&mut app, Vec::new());
+        let light = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Light"))
+            .expect("the top-right Light choice is exposed");
+        assert_eq!(light.1.is_disabled(), pending);
+        if !pending {
+            paint(
+                &mut app,
+                vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: light.0,
+                        data: None,
+                    },
+                )],
+            );
+            assert_eq!(context.theme(), egui::Theme::Light);
+            assert!(matches!(
+                app.action,
+                ExampleActionState::AwaitingLayoutOutcome("Appearance")
+            ));
+            assert!(app.action_receipt.is_some());
+        }
+    }
+}
+
+#[test]
+fn inspector_placement_uses_the_offset_display_and_scales_with_root_dpi() {
+    let area = PhysicalRect::new(-1920.0, 40.0, 1920.0, 1040.0).unwrap();
+    let root = PhysicalRect::new(-1840.0, 80.0, 900.0, 700.0).unwrap();
+    let scale = ScaleFactor::new(1.5).unwrap();
+    let size = (440.0, 340.0);
+    assert_eq!(
+        inspector_placement(area, root, scale, size),
+        Some(PhysicalRect::new(-904.0, 116.0, 660.0, 510.0).unwrap()),
+    );
+
+    let small = PhysicalRect::new(-620.0, 24.0, 600.0, 430.0).unwrap();
+    assert_eq!(inspector_placement(small, root, scale, size), Some(small));
 }
 
 #[test]

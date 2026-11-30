@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use dockspace::geometry::{LogicalRect, PhysicalRect};
+use dockspace::geometry::{LogicalRect, PhysicalRect, ScaleFactor};
 use dockspace::model::{
     DockMoveSource, DockMoveTarget, DockspaceActionOutcome, DockspaceAxis,
     DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
@@ -150,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preset_name: "Working".to_owned(),
         action: initial_action,
         action_receipt: None,
+        inspector_window_bounds: None,
         font_size: 13.0,
         density: DockDensity::default(),
         showcase,
@@ -229,6 +230,7 @@ struct NativeExampleApp {
     preset_name: String,
     action: ExampleActionState,
     action_receipt: Option<NativeActionReceipt>,
+    inspector_window_bounds: Option<PhysicalRect>,
     font_size: f32,
     density: DockDensity,
     showcase: bool,
@@ -274,6 +276,7 @@ impl NativeMultiviewApp for NativeExampleApp {
         ) {
             self.collect_action_status();
         }
+        self.inspector_window_bounds = inspector_window_bounds(frame, self.showcase);
         egui::Panel::top("native-example-controls").show(ui, |ui| {
             self.show_controls(ui);
         });
@@ -345,11 +348,7 @@ impl NativeExampleApp {
                             || ui.ctx().options(|options| options.theme_preference)
                                 != previous_theme
                         {
-                            ui.set_style(ui.ctx().global_style());
-                            let result = self
-                                .dockspace
-                                .request_style(DockStyle::from_egui_with_density(ui, self.density));
-                            self.begin_layout_action("Appearance", result);
+                            self.request_appearance(ui);
                         }
                     });
             });
@@ -385,12 +384,18 @@ impl NativeExampleApp {
             }
             self.show_layout_bar_items(ui, inspector, root_presented);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dark = ui.visuals().dark_mode;
-                if ui.selectable_label(dark, "Dark").clicked() {
-                    ui.ctx().set_theme(egui::Theme::Dark);
-                }
-                if ui.selectable_label(!dark, "Light").clicked() {
-                    ui.ctx().set_theme(egui::Theme::Light);
+                let selected = ui.ctx().theme();
+                for (theme, label) in [(egui::Theme::Dark, "Dark"), (egui::Theme::Light, "Light")] {
+                    if ui
+                        .add_enabled(
+                            self.controls_available(),
+                            egui::Button::selectable(theme == selected, label),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().set_theme(theme);
+                        self.request_appearance(ui);
+                    }
                 }
             });
         });
@@ -403,6 +408,14 @@ impl NativeExampleApp {
         {
             ui.small(format!("Last action: {status}"));
         }
+    }
+
+    fn request_appearance(&mut self, ui: &mut egui::Ui) {
+        ui.set_style(ui.ctx().global_style());
+        let result = self
+            .dockspace
+            .request_style(DockStyle::from_egui_with_density(ui, self.density));
+        self.begin_layout_action("Appearance", result);
     }
 
     fn show_pending_controls(&self, ui: &mut egui::Ui) {
@@ -517,21 +530,14 @@ impl NativeExampleApp {
     }
 
     fn request_inspector_window(&mut self, root: RootId) {
-        let bounds = if self.showcase {
-            PhysicalRect::new(852.0, 114.0, 460.0, 420.0)
-        } else {
-            PhysicalRect::new(760.0, 120.0, 440.0, 340.0)
-        }
-        .expect("the static child placement is valid");
-        self.request_native_window(root, bounds);
+        self.request_native_window(root, self.inspector_window_bounds);
     }
 
-    fn request_native_window(&mut self, root: RootId, bounds: PhysicalRect) {
-        let placement = NativeWindowPlacement::new(bounds);
+    fn request_native_window(&mut self, root: RootId, bounds: impl Into<Option<PhysicalRect>>) {
         match self.dockspace.request_command(NativeCommand::Move {
             source: DockMoveSource::Root(root),
             target: DockMoveTarget::Native {
-                placement: Some(placement),
+                placement: bounds.into().map(NativeWindowPlacement::new),
             },
         }) {
             Ok(receipt) => {
@@ -715,6 +721,55 @@ impl InspectorLocation {
     }
 }
 
+fn inspector_window_bounds(frame: &NativeFrame<'_>, showcase: bool) -> Option<PhysicalRect> {
+    let window = frame.window();
+    let rect = |position: winit::dpi::PhysicalPosition<i32>,
+                size: winit::dpi::PhysicalSize<u32>| {
+        PhysicalRect::new(
+            f64::from(position.x),
+            f64::from(position.y),
+            f64::from(size.width),
+            f64::from(size.height),
+        )
+        .ok()
+    };
+    let root = rect(window.outer_position().ok()?, window.outer_size())?;
+    let area = frame.monitor_work_area().or_else(|| {
+        let monitor = window.current_monitor()?;
+        rect(monitor.position(), monitor.size())
+    })?;
+    let scale = ScaleFactor::new(window.scale_factor()).ok()?;
+    let size = if showcase {
+        (460.0, 420.0)
+    } else {
+        (440.0, 340.0)
+    };
+    inspector_placement(area, root, scale, size)
+}
+
+fn inspector_placement(
+    area: PhysicalRect,
+    root: PhysicalRect,
+    scale: ScaleFactor,
+    (width, height): (f64, f64),
+) -> Option<PhysicalRect> {
+    let width = (width * scale.get()).min(area.width());
+    let height = (height * scale.get()).min(area.height());
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let gap = 24.0 * scale.get();
+    let right_edge = (area.max().x() - width).max(area.x());
+    let bottom_edge = (area.max().y() - height).max(area.y());
+    let available_x = area.x()..=right_edge;
+    let x = [root.max().x() + gap, root.x() - gap - width]
+        .into_iter()
+        .find(|x| available_x.contains(x))
+        .unwrap_or_else(|| (right_edge - gap).max(area.x()));
+    let y = (root.y() + gap).clamp(area.y(), bottom_edge);
+    PhysicalRect::new(x, y, width, height).ok()
+}
+
 fn example_layout() -> DockspaceLayout {
     editor_layout(false)
 }
@@ -884,6 +939,33 @@ fn pane_focus_id(item: ItemId) -> egui::Id {
     egui::Id::unique(("native-editor-content", item.get()))
 }
 
+const CONSOLE_LINE_COUNT: usize = 128;
+
+fn console_entry(ui: &mut egui::Ui, line: usize) -> egui::Response {
+    let messages = [
+        "[INFO ] Native host ready · Root surface presented",
+        "[SCENE] Loaded scenes/main.scene (3 entities)",
+        "[DOCK ] Floating Inspector group ready for native tear-off",
+        "[GPU  ] Frame pacing steady at 60 FPS (8.8 ms)",
+    ];
+    ui.monospace(format!(
+        "10:42:{:02} {}",
+        line % 60,
+        messages[line % messages.len()]
+    ))
+}
+
+fn paint_profiler(ui: &mut egui::Ui, summary: &str) -> PaneResponse {
+    let mut content = PaneResponse::default().with_content(&ui.label(summary));
+    for (stage, milliseconds) in [("Simulation", 2.6), ("Rendering", 5.4), ("UI", 0.8)] {
+        let label = ui.label(format!("{stage}: {milliseconds:.1} ms"));
+        let progress =
+            ui.add(egui::ProgressBar::new(milliseconds / 16.67).desired_width(f32::INFINITY));
+        content = content.with_content(&label).with_content(&progress);
+    }
+    content
+}
+
 fn paint_canvas(
     pane: &mut ExamplePane,
     ui: &mut egui::Ui,
@@ -1007,7 +1089,13 @@ impl PaneView for ExamplePanes {
             paint_canvas_preview(ui, ui.available_rect_before_wrap(), pane.pan, pane.zoom);
         } else {
             egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                if item == EDITOR {
+                if item == CONSOLE {
+                    for line in CONSOLE_LINE_COUNT - 6..CONSOLE_LINE_COUNT {
+                        console_entry(ui, line);
+                    }
+                } else if item == PROFILER {
+                    paint_profiler(ui, &pane.text);
+                } else if item == EDITOR {
                     let job = highlight_native_rust(
                         ui,
                         &pane.text,
@@ -1068,26 +1156,14 @@ impl PaneView for ExamplePanes {
         } else if item == CONSOLE {
             let description = ui.label(&pane.text);
             content = content.with_content(&description);
-            let mut inner_ids = Vec::with_capacity(129);
+            let mut inner_ids = Vec::with_capacity(1 + CONSOLE_LINE_COUNT);
             let log = egui::ScrollArea::vertical()
                 .id_salt(("native-editor-log", item.get()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     inner_ids.push(ui.unique_id());
-                    let messages = [
-                        "[INFO ] Native host ready · Root surface presented",
-                        "[SCENE] Loaded scenes/main.scene (3 entities)",
-                        "[DOCK ] Floating Inspector group ready for native tear-off",
-                        "[GPU  ] Frame pacing steady at 60 FPS (8.8 ms)",
-                    ];
-                    for line in 0..128 {
-                        let entry = ui.monospace(format!(
-                            "10:42:{:02} {}",
-                            line % 60,
-                            messages[line % messages.len()]
-                        ));
-                        inner_ids.push(entry.id);
-                    }
+                    inner_ids
+                        .extend((0..CONSOLE_LINE_COUNT).map(|line| console_entry(ui, line).id));
                 });
             if let Some(probe) = &self.probe {
                 probe.observe_scroll(ui, log.id, log.state.clamped_offset().y);
@@ -1096,15 +1172,7 @@ impl PaneView for ExamplePanes {
                 .with_scroll_area(ui, &log)
                 .with_content_ids(inner_ids);
         } else if item == PROFILER {
-            let description = ui.label(&pane.text);
-            content = content.with_content(&description);
-            for (stage, milliseconds) in [("Simulation", 2.6), ("Rendering", 5.4), ("UI", 0.8)] {
-                let label = ui.label(format!("{stage}: {milliseconds:.1} ms"));
-                content = content.with_content(&label);
-                let progress = ui
-                    .add(egui::ProgressBar::new(milliseconds / 16.67).desired_width(f32::INFINITY));
-                content = content.with_content(&progress);
-            }
+            content = paint_profiler(ui, &pane.text);
         } else {
             let id = pane_focus_id(item);
             let dark = ui.visuals().dark_mode;
