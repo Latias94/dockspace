@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use dockspace::model::{ItemId, SurfaceId};
+use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceHostFrame, PreparedPaneFocusObservation,
     native::NativeSurfaceReceiverQuery,
@@ -407,7 +408,32 @@ pub fn paint_dragged_content(
     item: Option<ItemId>,
     subtree: Option<dockspace::model::DockspaceNodeView<'_>>,
 ) {
-    render::provisional::paint(ui, style, panes, item, subtree);
+    paint_dragged_content_with_chrome(
+        ui,
+        style,
+        panes,
+        item,
+        subtree,
+        &DockPolicy::default(),
+        true,
+    );
+}
+
+/// Draws a passive native drag preview with the workspace's tab policy.
+///
+/// Pass the current window's decoration state. An undecorated preview paints
+/// its own frame inside the client bounds.
+#[doc(hidden)]
+pub fn paint_dragged_content_with_chrome(
+    ui: &mut Ui,
+    style: &DockStyle,
+    panes: &dyn PaneView,
+    item: Option<ItemId>,
+    subtree: Option<dockspace::model::DockspaceNodeView<'_>>,
+    policy: &DockPolicy,
+    decorated: bool,
+) {
+    render::provisional::paint(ui, style, panes, item, subtree, policy, decorated);
 }
 
 /// Registers the framework hit identity for a scroll receiver.
