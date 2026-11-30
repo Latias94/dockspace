@@ -18,6 +18,7 @@ impl NativePaintMapping {
         placement: NativeSurfacePlacement,
         pixels_per_point: f32,
         parent_clip: egui::Rect,
+        parent_transform: TSTransform,
     ) -> Result<Self, NativeHostProtocolError> {
         let invalid = NativeHostProtocolError::InvalidWindowSnapshot;
         let points = f64::from(pixels_per_point);
@@ -56,7 +57,7 @@ impl NativePaintMapping {
                     finite_f32(clip.max().y() / points).ok_or(invalid)?,
                 ),
             )
-            .intersect(parent_clip),
+            .intersect(parent_transform * parent_clip),
         );
         let local_clip =
             nonnegative_clip((transform.inverse() * viewport_clip).intersect(local_bounds));
@@ -88,7 +89,8 @@ impl NativePaintMapping {
         // The host already knows this area's complete geometry. Registering it
         // directly avoids Area's invisible first sizing pass and keeps the first
         // semantic output's pixels and widget hit authority in the same pass.
-        let interactable = parent.is_visible() && parent.is_enabled();
+        let interactable =
+            parent.is_visible() && parent.is_enabled() && self.local_clip.is_positive();
         parent.memory_mut(|memory| {
             memory.areas_mut().set_state(
                 layer,
@@ -163,7 +165,13 @@ mod tests {
             ScaleFactor::new(3.0).unwrap(),
             PhysicalRect::new(150.0, 90.0, 300.0, 180.0).unwrap(),
         );
-        let mapping = NativePaintMapping::new(placement, 2.0, egui::Rect::EVERYTHING).unwrap();
+        let mapping = NativePaintMapping::new(
+            placement,
+            2.0,
+            egui::Rect::EVERYTHING,
+            TSTransform::IDENTITY,
+        )
+        .unwrap();
         assert_eq!(mapping.local_bounds.size(), egui::vec2(200.0, 100.0));
         assert_eq!(
             mapping.transform * egui::pos2(10.0, 20.0),
@@ -192,6 +200,7 @@ mod tests {
             placement,
             1.0,
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 400.0)),
+            TSTransform::IDENTITY,
         )
         .unwrap();
         assert_eq!(mapping.local_bounds.size(), egui::vec2(200.0, 100.0));
@@ -227,7 +236,13 @@ mod tests {
                         )
                         .unwrap(),
                     );
-                    let mapping = NativePaintMapping::new(placement, 1.0, ui.clip_rect()).unwrap();
+                    let mapping = NativePaintMapping::new(
+                        placement,
+                        1.0,
+                        ui.clip_rect(),
+                        TSTransform::IDENTITY,
+                    )
+                    .unwrap();
                     let child = mapping.child_ui(
                         ui,
                         egui::Id::unique("placed-widget"),
@@ -421,7 +436,13 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let mapping = NativePaintMapping::new(placement, 1.0, ui.clip_rect()).unwrap();
+                    let mapping = NativePaintMapping::new(
+                        placement,
+                        1.0,
+                        ui.clip_rect(),
+                        TSTransform::IDENTITY,
+                    )
+                    .unwrap();
                     let mut child = mapping.child_ui(ui, instance, surface);
                     native_support::measure_surface(
                         &mut frame,
@@ -480,7 +501,9 @@ mod tests {
             assert_eq!(expanded, anchor_node.is_expanded().unwrap());
             assert_eq!(expanded, (1..5).contains(&phase));
             if custom {
-                let mapping = NativePaintMapping::new(placement, 1.0, viewport).unwrap();
+                let mapping =
+                    NativePaintMapping::new(placement, 1.0, viewport, TSTransform::IDENTITY)
+                        .unwrap();
                 assert!(output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
                         if rect.rect == mapping.transform * button_rect && rect.fill == egui::Color32::from_rgb(30, 120, 100))
@@ -702,7 +725,13 @@ mod tests {
                         )
                         .unwrap(),
                     );
-                    let mapping = NativePaintMapping::new(placement, 1.0, ui.clip_rect()).unwrap();
+                    let mapping = NativePaintMapping::new(
+                        placement,
+                        1.0,
+                        ui.clip_rect(),
+                        TSTransform::IDENTITY,
+                    )
+                    .unwrap();
                     let mut child = mapping.child_ui(
                         ui,
                         egui::Id::unique("real-composition"),

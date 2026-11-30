@@ -1,6 +1,6 @@
 //! Small helpers shared by the finite native integration journeys.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod accessibility;
 
 use egui_dockspace_native::{NativeActionReceipt, NativeActionStatus};

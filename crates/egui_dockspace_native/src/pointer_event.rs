@@ -113,6 +113,8 @@ pub(crate) struct NativePointerState {
     capture: NativePointerCapture,
     stationary: NativeStationaryPointer,
     modifiers: BTreeMap<NativeWindowBinding, ModifiersState>,
+    #[cfg(target_os = "linux")]
+    last_drag_motion: Option<(PointerId, PhysicalPoint)>,
 }
 
 impl NativePointerState {
@@ -218,7 +220,27 @@ impl NativePointerState {
             NativePointerTranslation::NotPointer | NativePointerTranslation::Ignored => Ok(false),
             NativePointerTranslation::Input(input) => {
                 let input = cx.with_tear_off(input);
-                cx.session.record_native_pointer(input).map(|()| true)
+                cx.session.record_native_pointer(input).map(|()| {
+                    #[cfg(target_os = "linux")]
+                    if input.event() == NativePointerEvent::Moved
+                        && input.capture() == NativePointerOwner::Native(binding)
+                        && input.delivery() == NativePointerOwner::Native(binding)
+                    {
+                        let desktop = match input.location() {
+                            NativePointerLocation::Desktop(location) => Some(location),
+                            NativePointerLocation::LocalToDesktop(handoff) => {
+                                Some(handoff.desktop())
+                            }
+                            NativePointerLocation::NativeLocal(_) => None,
+                        };
+                        if let Some(NativeDesktopPosition::Exact(point)) =
+                            desktop.map(NativeDesktopPointerLocation::position)
+                        {
+                            self.last_drag_motion = Some((input.pointer(), point));
+                        }
+                    }
+                    true
+                })
             }
             NativePointerTranslation::Restart { cancelled, pressed } => cx
                 .session
@@ -287,6 +309,21 @@ impl NativePointerState {
             })
         });
         self.capture.update(event_loop, request, source, cx.now);
+        #[cfg(target_os = "linux")]
+        if let (Some(request), Some(source)) = (request, source)
+            && request.source_input()
+                == dockspace::runtime::native::NativeDragSourceInput::PassThrough
+            && self.capture.is_acquired(request)
+            && let Some((pointer, last)) = self.last_drag_motion
+            && pointer == request.pointer()
+            && let Some((point, input)) = crate::pointer_observation::sample_moving_child_motion(
+                event_loop, source, pointer, last, &cx,
+            )
+        {
+            cx.session.record_native_pointer(input)?;
+            self.last_drag_motion = Some((pointer, point));
+            return Ok(true);
+        }
         self.stationary
             .sample(event_loop, &self.translator, &self.capture, request, cx)
     }

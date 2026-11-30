@@ -1,28 +1,56 @@
 //! Descriptive OS captions derived from the committed product view.
 
-use dockspace::model::{DockspaceView, SurfaceId};
+use dockspace::model::{
+    DockspaceNodeView, DockspaceSurfaceView, DockspaceTabView, DockspaceView, ItemId, SurfaceId,
+};
 use egui_dockspace::PaneView;
+
+pub(crate) fn provisional_window_title(
+    view: DockspaceView<'_>,
+    panes: &impl PaneView,
+    surface: SurfaceId,
+    item: Option<ItemId>,
+    subtree: Option<DockspaceNodeView<'_>>,
+) -> String {
+    if let Some(subtree) = subtree {
+        title_for_items(panes, surface, active_subtree_items(view, subtree))
+    } else {
+        title_for_items(panes, surface, item)
+    }
+}
 
 pub(crate) fn window_title(
     view: DockspaceView<'_>,
     panes: &impl PaneView,
     surface: SurfaceId,
 ) -> String {
+    title_for_items(
+        panes,
+        surface,
+        view.surface(surface)
+            .into_iter()
+            .flat_map(DockspaceSurfaceView::active_items),
+    )
+}
+
+fn title_for_items(
+    panes: &impl PaneView,
+    surface: SurfaceId,
+    items: impl IntoIterator<Item = ItemId>,
+) -> String {
     let mut title = String::new();
-    if let Some(surface) = view.surface(surface) {
-        for item in surface.active_items() {
-            if !title.is_empty() {
-                title.push_str(" · ");
-            }
-            if let Some(caption) = panes
-                .title(item)
-                .filter(|caption| !caption.text().trim().is_empty())
-            {
-                title.push_str(caption.text().trim());
-            } else {
-                use std::fmt::Write as _;
-                let _ = write!(title, "Pane {}", item.get());
-            }
+    for item in items {
+        if !title.is_empty() {
+            title.push_str(" · ");
+        }
+        if let Some(caption) = panes
+            .title(item)
+            .filter(|caption| !caption.text().trim().is_empty())
+        {
+            title.push_str(caption.text().trim());
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(title, "Pane {}", item.get());
         }
     }
     if title.is_empty() {
@@ -30,6 +58,36 @@ pub(crate) fn window_title(
     } else {
         title
     }
+}
+
+fn active_subtree_items<'a>(
+    view: DockspaceView<'a>,
+    subtree: DockspaceNodeView<'a>,
+) -> impl Iterator<Item = ItemId> + 'a {
+    // The dragged layout has its own selection even when an ancestor tab hides it.
+    let mut pending = vec![subtree];
+    std::iter::from_fn(move || {
+        while let Some(node) = pending.pop() {
+            if let Some(item) = node.item() {
+                if !view.item_is_hidden(item) {
+                    return Some(item);
+                }
+            } else if let Some(tabs) = node.tabs() {
+                match tabs.visible_selected().and_then(|tab| tabs.child(tab)) {
+                    Some(DockspaceTabView::Item(item)) => return Some(item),
+                    Some(DockspaceTabView::Layout(child)) => pending.push(child),
+                    None => {}
+                }
+            } else if let Some(split) = node.split() {
+                let first = pending.len();
+                pending.extend(split.children());
+                pending[first..].reverse();
+            } else if let Some(grid) = node.grid() {
+                pending.extend(grid.children().rev());
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -51,7 +109,7 @@ mod tests {
     impl PaneView for Panes {
         fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
             match item {
-                FIRST => Some("Inspector".into()),
+                FIRST => Some(" Inspector ".into()),
                 SECOND => Some("预览".into()),
                 _ => None,
             }
@@ -72,6 +130,57 @@ mod tests {
             DockPolicy::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn provisional_caption_uses_the_managed_childs_title_and_fallback() {
+        for (item, expected) in [(FIRST, "Inspector"), (ItemId::new(9), "Pane 9")] {
+            let session = session(DockspaceNode::pane(item));
+            assert_eq!(window_title(session.view(), &Panes, SURFACE), expected);
+            assert_eq!(
+                provisional_window_title(session.view(), &Panes, SURFACE, Some(item), None),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_layout_tab_caption_uses_the_selection_it_will_show_after_adoption() {
+        let tools = || {
+            DockspaceNode::equal_split(
+                DockspaceAxis::Horizontal,
+                [
+                    DockspaceNode::tabs([FIRST, SECOND]),
+                    DockspaceNode::pane(ItemId::new(9)),
+                ],
+            )
+            .unwrap()
+        };
+        let source = session(DockspaceNode::composed_tabs([
+            DockspaceNode::pane(ItemId::new(10)),
+            tools(),
+        ]));
+        let view = source.view();
+        assert_eq!(window_title(view, &Panes, SURFACE), "Pane 10");
+        let tabs = view
+            .surface(SURFACE)
+            .unwrap()
+            .main_root()
+            .unwrap()
+            .content()
+            .unwrap()
+            .tabs()
+            .unwrap();
+        let Some(DockspaceTabView::Layout(subtree)) = tabs.children().nth(1) else {
+            panic!("the dragged tab must contain the split layout");
+        };
+        let managed = session(tools());
+        let expected = "Inspector · Pane 9";
+        assert_eq!(window_title(managed.view(), &Panes, SURFACE), expected);
+        assert_eq!(
+            provisional_window_title(view, &Panes, SURFACE, Some(FIRST), Some(subtree)),
+            expected
+        );
     }
 
     #[test]

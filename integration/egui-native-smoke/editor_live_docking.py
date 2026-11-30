@@ -85,8 +85,16 @@ def foreign_path(screen: Bounds, source: Point, target: Point) -> tuple[tuple[Po
 
 def run_live_case(binary: Path, case: str, artifacts: Path, desktop) -> None:
     log = artifacts / f"{case}-events.log"
+    run_live_fixture(
+        [str(binary), "--docking-smoke", "--event-log", str(log)], case, artifacts, desktop,
+        lambda pid, marker: _run_journey(case, pid, log, desktop, marker), event_log=log,
+    )
+
+
+def run_live_fixture(command: list[str], case: str, artifacts: Path, desktop, journey,
+                     *, event_log: Path | None = None) -> None:
     process = subprocess.Popen(
-        [str(binary), "--docking-smoke", "--event-log", str(log)],
+        command,
         env=dict(os.environ, EGUI_DOCKSPACE_DOCKING_CASE=case),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
@@ -125,16 +133,16 @@ def run_live_case(binary: Path, case: str, artifacts: Path, desktop) -> None:
             name = name.removeprefix("editor-live-") if name.startswith("editor-live-") else ""
             if name == expected:
                 return payload.strip()
-            if name in ("ready", "guide", "edit", "focused", "adopted", "complete"):
+            if name in ("ready", "guide", "preview", "edit", "focused", "adopted", "complete"):
                 raise RuntimeError(f"unexpected fixture marker {line.strip()}; expected {expected}")
         raise RuntimeError(f"timed out waiting for fixture marker {expected}")
 
     try:
-        _run_journey(case, process.pid, log, desktop, marker)
+        journey(process.pid, marker)
         process.stdin.write("editor-live-observed\n")
         process.stdin.flush()
         status = process.wait(timeout=8)
-        if status or "\tfatal\t" in log.read_text():
+        if status or (event_log is not None and "\tfatal\t" in event_log.read_text()):
             raise RuntimeError(f"the fixture failed after OS verification; exit={status}")
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"{case}: {error}; artifacts={artifacts}") from error

@@ -40,6 +40,7 @@ struct ViewportObservations {
     tabs: BTreeMap<String, egui::Rect>,
     splitters: Vec<(egui::accesskit::Orientation, egui::Rect)>,
     primary_down: bool,
+    primary_presses: usize,
     left_while_pressed: bool,
     pressed_reentries: usize,
     client_rect: Option<egui::Rect>,
@@ -121,6 +122,7 @@ impl egui::plugin::Plugin for EditorProbe {
                     tabs.primary_down = *pressed;
                     tabs.left_while_pressed = false;
                     if *pressed {
+                        tabs.primary_presses += 1;
                         tabs.held_below_client = false;
                     } else {
                         tabs.releases += 1;
@@ -269,6 +271,9 @@ impl DockingSmoke {
             Ok("native-inspector-first") => {
                 Journey::Native(native::NativeSmoke::new([INSPECTOR, PREVIEW], true))
             }
+            Ok("native-inspector-focus") => Journey::Native(
+                native::NativeSmoke::new([INSPECTOR, PREVIEW], true).with_partial_redock_focus(),
+            ),
             Ok("native-preview-first") => {
                 Journey::Native(native::NativeSmoke::new([PREVIEW, INSPECTOR], false))
             }

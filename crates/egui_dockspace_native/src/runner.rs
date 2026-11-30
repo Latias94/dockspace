@@ -102,6 +102,7 @@ impl From<AccessKitEvent> for NativeEvent {
 /// Root composition context for this egui pass.
 pub struct NativeFrame<'a> {
     window: &'a Window,
+    work_areas: &'a crate::work_area::NativeWorkAreas,
     region: Option<RootRegion>,
     duplicate: bool,
 }
@@ -115,6 +116,15 @@ impl NativeFrame<'_> {
     /// Returns the actual OS window hosting this root egui pass.
     pub const fn window(&self) -> &Window {
         self.window
+    }
+
+    /// Returns the root window's current monitor work area in physical desktop pixels.
+    ///
+    /// Returns `None` if the backend cannot report an exact work area for the monitor.
+    pub fn monitor_work_area(&self) -> Option<dockspace::geometry::PhysicalRect> {
+        let monitor = self.window.current_monitor()?;
+        self.work_areas
+            .for_monitor(monitor.position(), monitor.size(), monitor.scale_factor())
     }
 
     /// Places the default root docking surface in the remaining UI space.
@@ -279,7 +289,8 @@ impl<'a, A: NativeMultiviewApp> NativeDockspaceRunner<'a, A> {
             pointer: Default::default(),
             work_areas: Default::default(),
             provisional: None,
-            moving_child: None,
+            handoff_overlays: Vec::new(),
+            moving_children: Vec::new(),
         })
     }
 
@@ -294,7 +305,8 @@ struct NativeDockspaceRunner<'a, A> {
     renderer: Option<WgpuRenderer>,
     windows: NativeWindowHost<ManagedWindow>,
     provisional: Option<provisional::ProvisionalWindow>,
-    moving_child: Option<provisional::MovingChild>,
+    handoff_overlays: Vec<provisional::ProvisionalHandoff>,
+    moving_children: Vec<provisional::MovingChild>,
     app: &'a mut A,
     options: NativeRunOptions,
     context: Context,
@@ -377,6 +389,8 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 let _ = self.proxy.send_event(NativeEvent(UserEvent::Wake));
             }
         }
+        drop(state);
+        self.retire_drag_visuals();
     }
 
     fn finish(&mut self, event_loop: &ActiveEventLoop, result: Result<(), NativeRuntimeError>) {
@@ -399,7 +413,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     if window.visible {
                         window.window.request_redraw();
                     } else {
-                        self.draw_provisional();
+                        self.draw_provisional(event_loop);
                     }
                 }
                 continue;
@@ -483,10 +497,14 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
                 {
                     // The adapter for an adoptable window already exists, but semantic
                     // accessibility actions begin only once the window is managed.
-                    if !matches!(event.window_event, AccessKitWindowEvent::ActionRequested(_)) {
-                        let _ = window
+                    if !matches!(event.window_event, AccessKitWindowEvent::ActionRequested(_))
+                        && window
                             .integration
-                            .on_accesskit_event(&window.window, &event);
+                            .on_accesskit_event(&window.window, &event)
+                            .repaint
+                        && window.wants_visible
+                    {
+                        self.request_redraw(event.window_id);
                     }
                 } else if let Some(binding) = self.windows.windows().binding(event.window_id)
                     && let Some(state) = self.windows.window_mut(binding)

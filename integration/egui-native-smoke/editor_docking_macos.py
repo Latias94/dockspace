@@ -27,6 +27,9 @@ import time
 from editor_live_docking import LIVE_CASES, Bounds, Point as LivePoint, Window, run_live_case, wait_for
 
 
+PARTIAL_FOCUS_CASE = "native-inspector-focus"
+
+
 class Point(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
@@ -674,6 +677,9 @@ def run_case(binary: Path, case: str, artifacts: Path, desktop: MacOSDesktop) ->
     native_windows: dict[str, int] = {}
     native_retired = False
     native_target: Point | None = None
+    focus_case = case == PARTIAL_FOCUS_CASE
+    focus_key_sent = False
+    focus_verified = False
     interrupt_case = case.startswith(("native-cancel-", "native-change-"))
     interrupt_verified = False
     interrupt_tail = False
@@ -751,6 +757,8 @@ def run_case(binary: Path, case: str, artifacts: Path, desktop: MacOSDesktop) ->
                     raise RuntimeError("content control was verified twice")
                 content_controls.add(control)
             elif line.startswith("editor-native-drag:"):
+                if focus_case and drags >= 2:
+                    raise RuntimeError("the partial focus journey ends after the second drag")
                 arguments = shlex.split(line.split(":", 1)[1])
 
                 def native_point(offset: int) -> tuple[Point, tuple[float, ...]]:
@@ -776,6 +784,13 @@ def run_case(binary: Path, case: str, artifacts: Path, desktop: MacOSDesktop) ->
                 mouse.press()
                 target, target_frame = native_point(4)
                 time.sleep(0.12)
+                if focus_case and drags == 1:
+                    source_viewport, target_viewport = arguments[0], arguments[4]
+                    if source_viewport == "FFFF" or target_viewport != "FFFF":
+                        raise RuntimeError("the focus gesture must start in Child and end in Root")
+                    child = native_windows[source_viewport]
+                    wait_for("key focus in the original Child before crossing to Root",
+                             lambda: desktop.focused(process.pid, child), timeout=2)
                 mouse.move(Point(source.x + 24, source.y + 4))
                 time.sleep(0.12)
                 if interrupt_case and not interrupt_verified:
@@ -807,9 +822,36 @@ def run_case(binary: Path, case: str, artifacts: Path, desktop: MacOSDesktop) ->
                 mouse.move(target)
                 time.sleep(0.2)
                 mouse.require_pointer_over(target, native_windows[viewport])
+                if focus_case and drags == 1:
+                    child, = set(native_windows.values()) - {native_windows["FFFF"]}
+                    if not desktop.focused(process.pid, child):
+                        raise RuntimeError("the original Child must still have key focus at the partial drop")
                 mouse.release()
                 native_target = None
                 drags += 1
+            elif line.startswith("editor-native-focus-type:"):
+                if not focus_case or drags != 2 or mouse.held or focus_key_sent:
+                    raise RuntimeError("focus typing must immediately follow the committed partial drop")
+                key = line.split(":", 1)[1].strip()
+                if key != "z":
+                    raise RuntimeError(f"unexpected partial focus probe key {key!r}")
+                # Send one key as the next OS input. A focus wait or navigation
+                # shortcut here would weaken the first-keystroke check.
+                mouse.key(6, key)  # kVK_ANSI_Z
+                focus_key_sent = True
+            elif line.startswith("editor-native-focus-verified:"):
+                if not focus_case or not focus_key_sent or focus_verified:
+                    raise RuntimeError("the focus confirmation must follow the one physical key")
+                root = native_windows["FFFF"]
+                onscreen = {window["kCGWindowNumber"] for window in mouse.windows(process.pid, onscreen=True)}
+                if len(native_windows) != 2 or onscreen != set(native_windows.values()):
+                    raise RuntimeError(f"expected the original Root and Child on screen, observed {onscreen}")
+                if not desktop.focused(process.pid, root):
+                    raise RuntimeError("the original Root did not receive native key focus")
+                assert process.stdin is not None
+                process.stdin.write("native-focus-windows-observed\n")
+                process.stdin.flush()
+                focus_verified = True
             elif line.startswith("editor-native-interrupt:"):
                 if not interrupt_case or not mouse.held or native_target is None:
                     raise RuntimeError("the interrupt must follow a held native drop preview")
@@ -956,7 +998,9 @@ def run_case(binary: Path, case: str, artifacts: Path, desktop: MacOSDesktop) ->
             raise RuntimeError(f"editor docking timed out for {case}; artifacts={artifacts}")
         status = process.wait(timeout=5)
         failed |= "\tfatal\t" in log.read_text()
-        if case.startswith("native-") and (drags != 4 or not native_retired):
+        if focus_case:
+            failed |= drags != 2 or not focus_verified
+        elif case.startswith("native-") and (drags != 4 or not native_retired):
             failed = True
         if interrupt_case and not interrupt_verified:
             failed = True
@@ -1003,7 +1047,7 @@ def main() -> None:
     ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=cases, action="append", dest="cases")
+    parser.add_argument("--case", choices=[*cases, PARTIAL_FOCUS_CASE], action="append", dest="cases")
     arguments = parser.parse_args()
     binary = arguments.binary.resolve(strict=True)
     selected = arguments.cases or cases

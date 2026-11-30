@@ -69,3 +69,24 @@ fn work_area_routes_wait_for_the_current_complete_roster_commit() {
     assert_eq!(areas.update(None), NativeWorkAreaRoster::Unknown);
     assert_eq!(areas.binding_at(&session, point), None);
 }
+
+#[test]
+fn monitor_work_area_requires_an_exact_unambiguous_display() {
+    let mut areas = NativeWorkAreas::default();
+    let display = area(-80.0);
+    let origin = PhysicalPosition::new(-100, -100);
+    let size = PhysicalSize::new(100, 100);
+    areas.update(Some(vec![display]));
+    assert_eq!(
+        areas.for_monitor(origin, size, 1.5),
+        Some(display.work_area)
+    );
+    assert_eq!(areas.for_monitor(origin, size, 2.0), None);
+    assert_eq!(
+        areas.for_monitor(origin, PhysicalSize::new(99, 100), 1.5),
+        None
+    );
+
+    areas.update(Some(vec![display, DisplayArea { id: 13, ..display }]));
+    assert_eq!(areas.for_monitor(origin, size, 1.5), None);
+}

@@ -242,8 +242,12 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         id: WindowId,
         event: WindowEvent,
     ) -> Result<(), NativeRuntimeError> {
-        if self.process_provisional_event(id, &event) {
-            return Ok(());
+        if self.process_provisional_event(event_loop, id, &event) {
+            return if matches!(event, WindowEvent::Destroyed) {
+                self.advance(event_loop)
+            } else {
+                Ok(())
+            };
         }
         if matches!(event, WindowEvent::Destroyed) {
             if let Some(binding) = self.windows.windows().binding(id) {
@@ -284,11 +288,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 | WindowEvent::Occluded(_)
                 | WindowEvent::Focused(_)
         ) {
-            self.windows
-                .retry_initial_placement(id, |resource| {
-                    resource.prepared.then_some(resource.window.as_ref())
-                })
-                .map_err(|error| NativeRuntimeError::native("place native window", error))?;
+            self.retry_initial_placement(id)?;
             self.repaint.for_window(id).resume();
             self.request_redraw(id);
             self.advance(event_loop)?;
@@ -333,6 +333,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 },
             )?
         };
+        drop(window);
         if input {
             self.advance(event_loop)?;
         }
@@ -414,13 +415,26 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         Ok(())
     }
 
-    pub(super) fn service_initial_placements(&mut self) -> Result<(), NativeRuntimeError> {
-        self.windows
-            .retry_initial_placements(Instant::now(), |resource| {
-                resource.prepared.then_some(resource.window.as_ref())
-            })
-            .map_err(|error| NativeRuntimeError::native("place native window", error))?;
+    pub(super) fn retry_initial_placement(
+        &mut self,
+        id: WindowId,
+    ) -> Result<(), NativeRuntimeError> {
+        finish_initial_placement(self.windows.retry_initial_placement(id, |resource| {
+            resource.prepared.then_some(resource.window.as_ref())
+        }))?;
         Ok(())
+    }
+
+    pub(super) fn service_initial_placements(&mut self) -> Result<(), NativeRuntimeError> {
+        let now = Instant::now();
+        loop {
+            let result = self.windows.retry_initial_placements(now, |resource| {
+                resource.prepared.then_some(resource.window.as_ref())
+            });
+            if finish_initial_placement(result)?.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     fn observe_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), NativeRuntimeError> {
@@ -649,6 +663,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         &mut self,
         report: &mut HostFrameReport,
     ) -> Result<(), NativeRuntimeError> {
+        self.record_drag_feedback(report);
         self.native_report_pending = report.native_input_pending();
         self.receivers
             .commit_presentations(report.surface_presentation_commits());
@@ -661,6 +676,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             {
                 record.window.set_window_level(record.options.level());
             }
+            self.settle_provisional_handoff(binding.window());
         }
         let mut redraw_root = !digest.admissions().is_empty()
             || !retired.is_empty()
@@ -847,7 +863,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let matching = self
             .provisional
             .as_ref()
-            .filter(|window| Some(window.drag) == drag && window.handoff.is_none());
+            .filter(|window| Some(window.drag) == drag);
         let reuse = matching.is_some_and(|window| !window.override_redirect);
         let handoff = matching
             .filter(|window| window.override_redirect)
@@ -855,17 +871,28 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let (options, title, at_capacity, stopping) = {
             let state = self.app.dockspace().state.borrow();
             let at_capacity = state.storage.is_some_and(|limit| {
-                let owned =
-                    self.windows.window_owner_count() + usize::from(self.provisional.is_some());
+                let owned = self.windows.window_owner_count() + self.provisional_owner_count();
                 !reuse && owned >= limit.resource_slots
             });
+            let title = matching.map_or_else(
+                || {
+                    crate::window_title::window_title(
+                        state.session.view(),
+                        &state.panes,
+                        binding.surface(),
+                    )
+                },
+                |window| {
+                    window.content.window_title(
+                        state.session.view(),
+                        &state.panes,
+                        binding.surface(),
+                    )
+                },
+            );
             (
                 state.options_for(binding.surface()),
-                crate::window_title::window_title(
-                    state.session.view(),
-                    &state.panes,
-                    binding.surface(),
-                ),
+                title,
                 at_capacity,
                 state.stopping,
             )
@@ -916,8 +943,10 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 window_level: provisional.options.window_level,
                 ..options.clone()
             };
+            let decorations_changed = adopted_options.decorations.unwrap_or(true)
+                != provisional.options.decorations.unwrap_or(true);
             adopted_options.apply_changes(&window, &provisional.options);
-            if request_outer_bounds(&window, placement).is_ok() {
+            if !decorations_changed && request_outer_bounds(&window, placement).is_ok() {
                 initial_outer_bounds = None;
             }
             let mut record = ManagedWindow::new(window, provisional.integration, role, true);
@@ -967,6 +996,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 content,
                 &self.app.dockspace().state.borrow(),
                 true,
+                event_loop,
             );
         }
         record.create = Some(ack);
@@ -982,10 +1012,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             return Err(NativeRuntimeError::native("register native child", error));
         }
-        if handoff.is_some()
-            && let Some(provisional) = &mut self.provisional
+        if prepared
+            && handoff.is_some()
+            && let Some(drag) = drag
         {
-            provisional.handoff = Some(binding.window());
+            self.accept_provisional_handoff(drag, binding.window());
         }
         if prepared {
             if window.is_visible() != Some(true) {
@@ -1040,6 +1071,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         binding: NativeWindowBinding,
         close: Option<NativeCloseEffectAcknowledgement>,
     ) {
+        self.settle_provisional_handoff(binding);
         let state = self.app.dockspace().state.borrow();
         if let Some(record) = self.windows.retire_window(&state.session, binding, close) {
             self.pointer.retire_binding(binding);
@@ -1095,11 +1127,13 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 applied.apply_changes(&record.window, &record.options);
                 record.options = options;
             }
-            let title =
-                crate::window_title::window_title(state.session.view(), &state.panes, surface);
-            if title != record.title {
-                record.window.set_title(&title);
-                record.title = title;
+            let view = state.session.view();
+            if view.surface(surface).is_some() {
+                let title = crate::window_title::window_title(view, &state.panes, surface);
+                if title != record.title {
+                    record.window.set_title(&title);
+                    record.title = title;
+                }
             }
         }
     }
@@ -1157,4 +1191,38 @@ fn record_effect_result(
     session
         .report_native_effect_result(result)
         .map_err(|error| NativeRuntimeError::native("settle native effect", error))
+}
+
+fn finish_initial_placement<T>(
+    result: Result<T, WindowPlacementError>,
+) -> Result<Option<T>, NativeRuntimeError> {
+    match result {
+        Ok(result) => Ok(Some(result)),
+        // The host discarded this override. Publish the window's actual geometry and let
+        // later windows in a timed batch try their own initial placement.
+        Err(WindowPlacementError::DecorationsExceedBounds { .. }) => Ok(None),
+        Err(error) => Err(NativeRuntimeError::native("place native window", error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn small_decorated_child_uses_observed_geometry_when_initial_outer_bounds_do_not_fit() {
+        // An undecorated root cannot supply an inset estimate before opening this child.
+        let too_small = WindowPlacementError::DecorationsExceedBounds {
+            requested: PhysicalSize::new(64, 24),
+            client: PhysicalSize::new(64, 24),
+            outer: PhysicalSize::new(80, 56),
+        };
+        assert!(matches!(
+            finish_initial_placement::<()>(Err(too_small)),
+            Ok(None)
+        ));
+        assert!(matches!(finish_initial_placement(Ok(true)), Ok(Some(true))));
+        assert!(finish_initial_placement::<()>(Err(WindowPlacementError::SizeOutOfRange)).is_err());
+    }
 }

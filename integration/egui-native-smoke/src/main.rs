@@ -1,4 +1,4 @@
-//! Real-window smoke for native close policies and programmatic redocking.
+//! Real-window smoke for native close, redocking, and managed-child movement.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -29,6 +29,9 @@ use egui_dockspace_native::{
 use winit::dpi::LogicalSize;
 use winit::window::Window;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod moving_child;
+
 const ROOT_SURFACE: SurfaceId = SurfaceId::new(1);
 const MAIN_ROOT: RootId = RootId::new(1);
 const CHILD_ROOT: RootId = RootId::new(2);
@@ -42,6 +45,11 @@ const STORAGE_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 const CLOSE_READY_TITLE: &str = "Dockspace native close ready";
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(case) = moving_child::Case::from_args() {
+        return moving_child::run(case);
+    }
+
     let scenario = configured_scenario()?;
     let storage_profile = configured_storage_profile()?;
     eprintln!(

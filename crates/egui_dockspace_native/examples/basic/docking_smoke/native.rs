@@ -14,8 +14,10 @@ use super::*;
 
 mod geometry;
 mod interrupt;
+mod partial_redock_focus;
 use interrupt::InterruptedDrag;
 pub(super) use interrupt::Interruption;
+use partial_redock_focus::PartialRedockFocus;
 
 pub(super) struct NativeSmoke {
     started: Instant,
@@ -37,6 +39,7 @@ pub(super) struct NativeSmoke {
     retirement_announced: bool,
     external_observation: Receiver<String>,
     interruption: Option<InterruptedDrag>,
+    partial_redock_focus: Option<PartialRedockFocus>,
     retired_child: Option<(egui::ViewportId, u64, SurfaceId)>,
 }
 
@@ -71,12 +74,18 @@ impl NativeSmoke {
             retirement_announced: false,
             external_observation,
             interruption: None,
+            partial_redock_focus: None,
             retired_child: None,
         }
     }
 
     pub(super) fn with_interruption(mut self, kind: Interruption) -> Self {
         self.interruption = Some(InterruptedDrag::new(kind));
+        self
+    }
+
+    pub(super) fn with_partial_redock_focus(mut self) -> Self {
+        self.partial_redock_focus = Some(PartialRedockFocus::default());
         self
     }
 
@@ -132,7 +141,23 @@ impl NativeSmoke {
             }
         }
         self.text.get_or_insert_with(|| text(app));
-        if !app.dockspace.is_quiescent() || !app.all_surfaces_presented() {
+        if self.step == 2
+            && let Some(focus) = &mut self.partial_redock_focus
+        {
+            return focus.advance(
+                app,
+                &observations.lock().unwrap(),
+                self.child.unwrap(),
+                self.text.as_ref().unwrap(),
+                &self.external_observation,
+            );
+        }
+        let awaiting_focus_drop =
+            self.partial_redock_focus.is_some() && self.step == 1 && self.announced;
+        // Start the keystroke probe on the first presented drop, even if the
+        // runner still has focus work queued.
+        if !app.all_surfaces_presented() || (!awaiting_focus_drop && !app.dockspace.is_quiescent())
+        {
             return false;
         }
         if !self.created {
@@ -351,6 +376,11 @@ impl NativeSmoke {
                     self.step
                 );
                 self.step += 1;
+                if self.step == 2
+                    && let Some(focus) = &mut self.partial_redock_focus
+                {
+                    focus.request_typing();
+                }
                 self.announced = false;
                 self.target_announced = false;
                 self.expected.clear();
@@ -455,6 +485,11 @@ impl NativeSmoke {
         expected.push(source);
         self.expected = expected;
         self.remaining = remaining;
+        if self.step == 1
+            && let Some(focus) = &mut self.partial_redock_focus
+        {
+            focus.before_drag(observations.root());
+        }
         eprintln!(
             "editor-native-drag: {source_viewport:?} {} {} {} {target_viewport:?} {} {} {}",
             source_sample.window.unwrap(),

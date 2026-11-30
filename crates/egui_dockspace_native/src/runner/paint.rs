@@ -4,9 +4,10 @@
 use std::time::Duration;
 
 use dockspace::{
+    geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor},
     model::SurfaceId,
     runtime::{
-        DockspaceUpdate, HostFrameReport,
+        DockspaceHostFrame, DockspaceSession, DockspaceUpdate, HostFrameReport,
         paint::{
             PaintedSurfaceOutput, SurfacePresentationResult, SurfaceWork, SurfaceWorkDeferred,
         },
@@ -65,21 +66,22 @@ impl PaintRun {
                 frame
             }
             None => {
+                let default_placement = if cx.region.placements.is_none() {
+                    default_root_placement(state, cx.binding, &cx.region.ui)
+                } else {
+                    None
+                };
                 let mut frame = state
                     .session
                     .begin_native_host_frame(|query| cx.receivers.resolve(query))?;
-                if let Some(placements) = cx.region.placements.as_deref() {
-                    let current: Vec<_> = frame
-                        .native_surface_bindings_for_window(cx.binding)
-                        .filter_map(|binding| frame.native_surface_placement(binding))
-                        .collect();
-                    if placements.len() != current.len()
-                        || !placements
-                            .iter()
-                            .all(|placement| current.contains(placement))
-                    {
-                        frame.set_native_surface_placements(cx.binding, placements)?;
-                    }
+                if let Some(placements) = cx
+                    .region
+                    .placements
+                    .as_deref()
+                    .or_else(|| default_placement.as_ref().map(std::slice::from_ref))
+                    && !native_placements_match(&frame, cx.binding, placements)
+                {
+                    frame.set_native_surface_placements(cx.binding, placements)?;
                 }
                 self.placements = cx.region.placements.clone();
                 #[cfg(feature = "motion")]
@@ -93,13 +95,19 @@ impl PaintRun {
             .collect();
         let mut regions = Vec::new();
         if let Some(placements) = cx.region.placements {
+            let parent = &mut cx.region.ui;
+            let parent_transform = parent
+                .ctx()
+                .layer_transform_to_global(parent.layer_id())
+                .unwrap_or_default();
             for placement in placements {
                 let mapping = NativePaintMapping::new(
                     placement,
-                    cx.region.ui.ctx().pixels_per_point(),
-                    cx.region.ui.clip_rect(),
+                    parent.ctx().pixels_per_point(),
+                    parent.clip_rect(),
+                    parent_transform,
                 )?;
-                let ui = mapping.child_ui(&mut cx.region.ui, state.instance, placement.surface());
+                let ui = mapping.child_ui(parent, state.instance, placement.surface());
                 regions.push((placement.surface(), ui, true));
             }
         } else if let [binding] = bindings.as_slice() {
@@ -269,6 +277,57 @@ impl PaintRun {
     }
 }
 
+fn default_root_placement(
+    state: &AppState<impl PaneView>,
+    window: NativeWindowBinding,
+    ui: &Ui,
+) -> Option<NativeSurfacePlacement> {
+    if ui.ctx().viewport_id() != ViewportId::ROOT {
+        return None;
+    }
+    // Default composition paints in viewport coordinates. The layout can start
+    // inside application chrome while its coordinate mapping covers the client.
+    let geometry = state.session.native_local_coordinates(window)?.geometry();
+    let client = geometry.content_size();
+    let scale =
+        ScaleFactor::new(geometry.native_scale_factor().get() * f64::from(ui.ctx().zoom_factor()))
+            .ok()?;
+    let origin = PhysicalPoint::new(0.0, 0.0).ok()?;
+    let size =
+        LogicalSize::new(client.width() / scale.get(), client.height() / scale.get()).ok()?;
+    let clip = PhysicalRect::from_min_size(origin, client).ok()?;
+    Some(NativeSurfacePlacement::new(
+        state.root_surface,
+        size,
+        origin,
+        scale,
+        clip,
+    ))
+}
+
+fn native_placements_match(
+    frame: &DockspaceHostFrame<'_>,
+    window: NativeWindowBinding,
+    placements: &[NativeSurfacePlacement],
+) -> bool {
+    if placements.is_empty() {
+        return false;
+    }
+    // The current roster has at most one binding per surface. Matching every
+    // current placement at equal cardinality also detects repeated declarations.
+    let mut current = frame.native_surface_bindings_for_window(window);
+    let matched = current
+        .by_ref()
+        .take(placements.len())
+        .filter(|&binding| {
+            frame
+                .native_surface_placement(binding)
+                .is_some_and(|placement| placements.contains(&placement))
+        })
+        .count();
+    matched == placements.len() && current.next().is_none()
+}
+
 struct Encode<'a, P> {
     state: &'a mut AppState<P>,
     region: RootRegion,
@@ -289,12 +348,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         if self.app.dockspace().state.borrow().stopping {
             return Ok(());
         }
-        self.windows
-            .retry_initial_placement(id, |resource| {
-                resource.prepared.then_some(resource.window.as_ref())
-            })
-            .map_err(|error| NativeRuntimeError::native("place native window", error))?;
+        self.retry_initial_placement(id)?;
         self.advance(event_loop)?;
+        if self.app.dockspace().state.borrow().stopping {
+            return Ok(());
+        }
         let Some(binding) = self.windows.windows().binding(id) else {
             return Ok(());
         };
@@ -350,6 +408,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             let mut native_frame = NativeFrame {
                 window: &window,
+                work_areas: &self.work_areas,
                 region: None,
                 duplicate: false,
             };
@@ -491,7 +550,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     requested |= paint.pane_focus_needs_repaint();
                     #[cfg(feature = "motion")]
                     {
-                        requested |= paint.motion_needs_repaint();
+                        requested |= paint_motion_needs_repaint(&state.session, &paint);
                     }
                 }
             }
@@ -587,7 +646,7 @@ struct OutputDraw {
 }
 
 fn surface_artifact(
-    session: &dockspace::runtime::DockspaceSession,
+    session: &DockspaceSession,
     window: NativeWindowBinding,
     surface: SurfaceId,
     outputs: &[PaintedSurfaceOutput],
@@ -598,3 +657,11 @@ fn surface_artifact(
         .find(|binding| output.matches_native_binding(*binding))?;
     Some((binding, output.presentation_artifact()))
 }
+
+#[cfg(feature = "motion")]
+fn paint_motion_needs_repaint(session: &DockspaceSession, paint: &NativeSurfacePaint) -> bool {
+    paint.motion_needs_repaint() || session.surface_motion_is_active(paint.surface())
+}
+
+#[cfg(test)]
+mod tests;

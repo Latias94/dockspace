@@ -126,6 +126,24 @@ survives, and preserve all eight pane identities, tab order, selection and text.
 The application waits for that independent OS observation before it exits.
 Use repeated `--case` options to select individual journeys.
 
+The opt-in `native-inspector-focus` case runs the first two drags from
+`native-inspector-first`. The second moves History from the focused Child to
+Root. The driver sends one real `z` keystroke as soon as the drop commits,
+without an intervening click, activation request, or focus wait. The fixture
+requires a single insertion in History's Root text editor, unchanged sibling
+text, and Inspector and Preview still docked in the original Child. The driver
+independently verifies native key focus and both original OS windows.
+
+```sh
+python3 -B integration/egui-native-smoke/editor_docking_macos.py \
+  integration/egui-fork-workspace/target/debug/examples/basic --case native-inspector-focus
+```
+
+Use the same 1920 × 1080 desktop at native scale 1 and the same Accessibility
+permissions as `native-inspector-first`. Install Python 3.10 or later and keep
+`editor_live_docking.py` beside the driver. This case uses the built `basic`
+example and system frameworks.
+
 `native-cancel-escape` and `native-cancel-deactivate` begin with a held cross-window
 drag and an application-observed drop preview. They respectively press Escape
 and hide/reactivate the owned application. The preview must disappear before
@@ -164,6 +182,66 @@ leave the value unchanged, and a fresh physical drag must change it again.
 Layout and all eight application texts remain unchanged.
 
 The eight `live-*` cases exercise moving-pointer tear-off and in-place adoption on macOS. They use three exposed desktop positions, or an independent AppKit window for `live-foreign`. Run them individually with `--case` to qualify a Retina desktop, since the separate Root/Child profile requires native scale 1. The [platform capability matrix](../../docs/PLATFORM_SUPPORT.md#macos-and-windows) defines the scope of stationary samples, output scaling and other native profiles.
+
+### Root window close decisions
+
+The [`root_close.py`](root_close.py) driver sends an OS close through the AppKit
+title-bar button or the X11 window manager. It verifies cancellation for locked
+arrangements, disabled pane closes and application vetoes. Deferred decisions
+must allow additional presented frames and application commands before they
+settle. Allowing the close shuts down the host and retains the pane layout.
+
+```sh
+cargo build --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui-native-smoke --bin root_close --locked
+python3 -B integration/egui-native-smoke/root_close.py integration/egui-fork-workspace/target/debug/root_close
+```
+
+On X11, provide an isolated display with a window manager and `wmctrl`. On
+macOS, use an unlocked desktop and grant Accessibility permission to the driver.
+
+### Moving a single-pane managed Child on AppKit and X11
+
+The separate [`editor_moving_child.py`](editor_moving_child.py) driver runs
+two `live-*` cases against the built `egui-native-smoke` binary.
+Each starts with one presented pane in a real managed Child. The same Child
+must follow three held pointer positions over the desktop.
+
+- `live-moving-child-redock` returns the pointer to Root and checks that the
+  Child holds its last desktop geometry while Root presents a merge preview.
+  Mouse-up must dock and select the pane in Root and retire the exact Child
+  OS window while the original Root stays alive.
+- `live-moving-child-escape` sends Escape while primary is still held over the
+  desktop. The original Child must recover its exact geometry and hit testing
+  before mouse-up. The late release must preserve the restored geometry and
+  the original two-window layout. AppKit checks CoreGraphics and AX bounds.
+  X11 checks the original client XID, its client and EWMH frame bounds, and
+  its key focus.
+
+```sh
+cargo build --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui-native-smoke --bin egui-native-smoke --locked -j1
+python3 -B integration/egui-native-smoke/editor_moving_child.py \
+  integration/egui-fork-workspace/target/debug/egui-native-smoke --expect-native-scale 2
+```
+
+Use `--case` to select a single journey. The Retina command requires native
+scale 2 on both windows. Run on an unlocked, dedicated AppKit desktop with
+Accessibility permission for the Python launcher and exposed desktop space
+below the two windows. The driver uses Python 3.10 or later and system
+frameworks. It shares the `live-*` process and input helpers with the editor
+driver.
+
+On Linux, run on an isolated X11 display with Openbox, XTEST, `xdotool`,
+`xprop`, `libX11` and a working WGPU backend. The driver uses native scale 1.
+On an existing Openbox display, invoke the same driver with the Linux binary
+and omit the Retina scale option. To start a dedicated Xvfb and Openbox session,
+run the following from the repository root.
+
+```sh
+xvfb-run -a --server-args="-screen 0 1280x800x24 +extension RANDR +extension XTEST" \
+  python3 -B integration/egui-native-smoke/with_openbox.py -- \
+  python3 -B integration/egui-native-smoke/editor_moving_child.py \
+  integration/egui-fork-workspace/target/debug/egui-native-smoke
+```
 
 ## Run physical input on Wayland
 

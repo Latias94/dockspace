@@ -111,6 +111,16 @@ impl DockspaceManipulationFeedback {
         self.manipulation
     }
 
+    /// Returns whether this publication belongs to the exact native drag.
+    #[must_use]
+    pub fn matches_native_drag(&self, drag: crate::runtime::native::NativeDragTearOff) -> bool {
+        self.manipulation
+            == DockspaceManipulationId {
+                domain: drag.stream().lease().authority_domain(),
+                identity: ManipulationIdentity::Drag(drag.session()),
+            }
+    }
+
     /// Returns the inert semantic status.
     #[must_use]
     pub const fn status(&self) -> DockspaceManipulationStatus {

@@ -10,6 +10,16 @@ use winit::event_loop::ActiveEventLoop;
 use winit::platform::desktop_work_area::{ActiveEventLoopExtDesktop as _, DesktopWorkArea};
 use winit::window::Window;
 
+fn physical_rect(origin: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> Option<PhysicalRect> {
+    PhysicalRect::new(
+        f64::from(origin.x),
+        f64::from(origin.y),
+        f64::from(size.width),
+        f64::from(size.height),
+    )
+    .ok()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DisplayArea {
     id: u64,
@@ -21,20 +31,11 @@ struct DisplayArea {
 
 impl DisplayArea {
     fn from_winit(area: DesktopWorkArea, frame: Option<ObservedFrame>) -> Option<Self> {
-        let rect = |origin: PhysicalPosition<i32>, size: PhysicalSize<u32>| {
-            PhysicalRect::new(
-                f64::from(origin.x),
-                f64::from(origin.y),
-                f64::from(size.width),
-                f64::from(size.height),
-            )
-            .ok()
-        };
         let scale = ScaleFactor::new(area.scale_factor()).ok()?;
         Some(Self {
             id: area.id(),
-            display: rect(area.display_position(), area.display_size())?,
-            work_area: rect(area.work_area_position(), area.work_area_size())?,
+            display: physical_rect(area.display_position(), area.display_size())?,
+            work_area: physical_rect(area.work_area_position(), area.work_area_size())?,
             scale,
             frame_insets: frame.and_then(|frame| frame.at_scale(scale)),
         })
@@ -91,6 +92,22 @@ pub(crate) struct NativeWorkAreas {
 }
 
 impl NativeWorkAreas {
+    pub(crate) fn for_monitor(
+        &self,
+        origin: PhysicalPosition<i32>,
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> Option<PhysicalRect> {
+        let display = physical_rect(origin, size)?;
+        let scale = ScaleFactor::new(scale).ok()?;
+        let mut matches = self
+            .displays
+            .iter()
+            .filter(|area| area.display == display && area.scale == scale);
+        let area = matches.next()?;
+        matches.next().is_none().then_some(area.work_area)
+    }
+
     /// Samples a complete roster for the next native window snapshot.
     pub(crate) fn refresh(
         &mut self,

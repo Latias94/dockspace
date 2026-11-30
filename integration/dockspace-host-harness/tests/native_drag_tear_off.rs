@@ -82,6 +82,14 @@ impl Fixture {
     }
 
     fn with_layout(layout: DockspaceLayout, tab: TabLabel<'static>) -> Self {
+        Self::with_capabilities(layout, tab, NativeHostCapabilities::none_supported())
+    }
+
+    fn with_capabilities(
+        layout: DockspaceLayout,
+        tab: TabLabel<'static>,
+        capabilities: NativeHostCapabilities,
+    ) -> Self {
         let mut policy = DockPolicy::default();
         policy.set_allow_native_surfaces(true);
         let mut session = DockspaceSession::from_layout(layout, policy).unwrap();
@@ -100,9 +108,7 @@ impl Fixture {
             NativeHostCapability::WorkArea,
         ]
         .into_iter()
-        .fold(NativeHostCapabilities::none_supported(), |caps, cap| {
-            caps.with(cap)
-        });
+        .fold(capabilities, NativeHostCapabilities::with);
         session
             .configure_managed_native_capabilities(capabilities)
             .unwrap();
@@ -1359,6 +1365,154 @@ fn moving_the_existing_child_does_not_cancel_a_pending_redock() {
         ChildGeometryChange::TranslateAfterRelease,
         ChildGeometryChange::TranslateAndRestoreInput,
     ]);
+}
+
+#[test]
+fn docking_one_pane_from_a_live_child_activates_the_destination_and_reveals_the_pane() {
+    use dockspace::runtime::native::NativeGlobalFocus;
+
+    let child_surface = SurfaceId::new(2);
+    let child_root = RootId::new(2);
+    let sibling = ItemId::new(3);
+    let layout = DockspaceLayout::new([
+        DockspaceSurfaceLayout::new(
+            HOST,
+            DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([RETAINED])),
+        ),
+        DockspaceSurfaceLayout::new(
+            child_surface,
+            DockspaceRootLayout::new(child_root, DockspaceNode::tabs([MOVED, sibling])),
+        ),
+    ])
+    .unwrap();
+    let capabilities = NativeHostCapabilities::none_supported()
+        .with(NativeHostCapability::GlobalFocusObservation)
+        .with(NativeHostCapability::WindowActivationControl);
+    let mut fixture = Fixture::with_capabilities(layout, TabLabel::Item(RETAINED), capabilities);
+    let session = &mut fixture.session;
+    session
+        .register_owned_native_child(child_surface, HostWindowToken::new(2), HOST)
+        .unwrap();
+    let child = *finish(frame(session, None))
+        .native_bindings()
+        .iter()
+        .find(|binding| binding.surface() == child_surface)
+        .unwrap();
+    let child_bounds = PhysicalRect::new(800.0, 100.0, 640.0, 480.0).unwrap();
+    session
+        .report_managed_native_snapshot(
+            [
+                (fixture.root, window_facts(root_bounds())),
+                (child, window_facts(child_bounds)),
+            ],
+            work_areas(),
+        )
+        .unwrap();
+    session
+        .report_native_global_focus(NativeGlobalFocus::Dock(child.window()))
+        .unwrap();
+    finish(frame(session, None));
+    let (source, output) = paint_tab(
+        frame(session, None),
+        child,
+        child_bounds,
+        TabLabel::Item(MOVED),
+    );
+    session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+    finish(frame(session, None));
+    let (target, output) = paint_tab(
+        frame(session, Some(source)),
+        fixture.root,
+        root_bounds(),
+        TabLabel::Item(RETAINED),
+    );
+    session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+    finish(frame(session, Some(source)));
+
+    let desktop_point = |bounds: PhysicalRect, point: LogicalPoint, dy: f64| {
+        PhysicalPoint::new(bounds.x() + point.x(), bounds.y() + point.y() + dy).unwrap()
+    };
+    let captured = NativePointerOwner::Native(child.window());
+    let pointer = |event, position, hovered: NativeSurfaceBinding, capture| {
+        NativePointerInput::new(
+            POINTER,
+            event,
+            NativeDesktopPointerLocation::new(
+                NativeDesktopPosition::Exact(position),
+                NativePointerHover::Dock(hovered.window()),
+                None,
+            ),
+            captured,
+            capture,
+        )
+    };
+    let primary = PointerButton::Primary;
+    let tab = source.tab.center();
+    session
+        .record_native_pointer_batch([
+            pointer(
+                NativePointerEvent::ButtonPressed(primary),
+                desktop_point(child_bounds, tab, 0.0),
+                child,
+                captured,
+            ),
+            pointer(
+                NativePointerEvent::Moved,
+                desktop_point(child_bounds, tab, 26.0),
+                child,
+                captured,
+            ),
+        ])
+        .unwrap();
+    let scenes = [source, target];
+    let mut pressed = finish(frame_with_scenes(session, &scenes));
+    assert!(pressed.take_native_effects().is_empty());
+    assert_eq!(
+        session.native_drag_tear_off_preview().unwrap().mode,
+        TearOffMode::CreateNewWindow
+    );
+    let destination = desktop_point(root_bounds(), target.center.unwrap().center(), 0.0);
+    session
+        .record_native_pointer_batch([
+            pointer(
+                NativePointerEvent::Moved,
+                destination,
+                fixture.root,
+                captured,
+            ),
+            pointer(
+                NativePointerEvent::ButtonReleased(primary),
+                destination,
+                fixture.root,
+                NativePointerOwner::None,
+            ),
+        ])
+        .unwrap();
+    let mut delivered = finish(frame_with_scenes(session, &scenes));
+    assert!(delivered.workspace_changed());
+    assert_eq!(session.view().item(MOVED).unwrap().surface(), HOST);
+    assert_eq!(
+        session.view().item(sibling).unwrap().surface(),
+        child_surface
+    );
+    let [activate] = delivered.take_native_effects().try_into().unwrap();
+    assert!(
+        matches!(activate.operation(), NativeEffectOperation::RequestFocus { binding } if *binding == fixture.root)
+    );
+    let _ = activate.accepted();
+    assert!(session.pane_focus_request(HOST).is_none());
+    session
+        .report_native_global_focus(NativeGlobalFocus::Dock(fixture.root.window()))
+        .unwrap();
+    finish(frame(session, None));
+    assert_eq!(
+        session.pane_focus_request(HOST).unwrap().item(),
+        Some(MOVED)
+    );
 }
 
 #[test]
@@ -2693,6 +2847,7 @@ fn failed_native_transfer_feedback_precedes_a_later_cancel_in_split_and_joined_f
             panic!("the first release must retain its original manipulation identity");
         };
         let original = pending.manipulation_id();
+        assert!(pending.matches_native_drag(drag));
         let effect = fixture.take_request(report, before);
         let (child, placement) = requested_window(&effect);
         let acknowledgement = accept(effect);
@@ -2760,6 +2915,8 @@ fn failed_native_transfer_feedback_precedes_a_later_cancel_in_split_and_joined_f
         );
         assert_eq!(feedback[0].manipulation_id(), original);
         assert_ne!(feedback[1].manipulation_id(), original);
+        assert!(feedback[0].matches_native_drag(drag));
+        assert!(!feedback[1].matches_native_drag(drag));
         let [terminal] = transitions.as_slice() else {
             panic!("only the original accepted create can publish a presentation terminal");
         };

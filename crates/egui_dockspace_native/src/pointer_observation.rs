@@ -129,6 +129,47 @@ fn observation_input(
     .with_metadata(PointerEventMetadata::new(PointerDeviceKind::Mouse, now))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn sample_moving_child_motion<R>(
+    event_loop: &ActiveEventLoop,
+    source: crate::pointer_capture::CaptureSource<'_>,
+    pointer: PointerId,
+    last: PhysicalPoint,
+    cx: &NativePointerContext<'_, R>,
+) -> Option<(PhysicalPoint, NativePointerInput)> {
+    // Winit's X11 callbacks can coalesce equal client coordinates as the source
+    // window moves. The drained native queue lets us recover a changed desktop
+    // point with independent proof of the original button, delivery, and capture.
+    let (facts, delivery) =
+        observe_pointer(event_loop, source.window, source.device, source.press)?;
+    let point = moving_child_motion(source.window, last, facts, delivery)?;
+    let input = observation_input(
+        pointer,
+        NativePointerEvent::Moved,
+        cx.now,
+        facts,
+        delivery,
+        |window| cx.binding(window),
+        |point| cx.work_areas.binding_at(cx.session, point),
+    );
+    Some((point, cx.with_tear_off(input)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn moving_child_motion(
+    source: WindowId,
+    last: PhysicalPoint,
+    facts: PointerEventFacts,
+    delivery: PointerWindowRoute,
+) -> Option<PhysicalPoint> {
+    if delivery != PointerWindowRoute::Window(source) || facts.capture != delivery {
+        return None;
+    }
+    let position = facts.desktop_position?;
+    let point = PhysicalPoint::new(position.x, position.y).ok()?;
+    (point != last).then_some(point)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +177,38 @@ mod tests {
         NativeDesktopPointerLocation, NativeDesktopPosition, NativePointerHover, NativePointerOwner,
     };
     use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn x11_moving_child_requires_changed_desktop_position_and_exact_capture() {
+        let source = WindowId::from(13);
+        let route = PointerWindowRoute::Window(source);
+        let last = PhysicalPoint::new(288.0, 537.0).unwrap();
+        let facts = PointerEventFacts {
+            surface_position: Some(PhysicalPosition::new(-58.0, 12.0)),
+            desktop_position: Some(PhysicalPosition::new(192.0, 537.0)),
+            capture: route,
+            ..Default::default()
+        };
+        let point = PhysicalPoint::new(192.0, 537.0).unwrap();
+        assert_eq!(moving_child_motion(source, last, facts, route), Some(point));
+        assert_eq!(moving_child_motion(source, point, facts, route), None);
+        assert_eq!(
+            moving_child_motion(source, last, facts, PointerWindowRoute::Unknown),
+            None
+        );
+        assert_eq!(
+            moving_child_motion(
+                source,
+                last,
+                PointerEventFacts {
+                    capture: PointerWindowRoute::Foreign,
+                    ..facts
+                },
+                route,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn stationary_observations_keep_foreign_and_unknown_routes_independent() {
