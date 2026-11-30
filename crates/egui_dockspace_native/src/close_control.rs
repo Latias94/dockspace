@@ -13,8 +13,8 @@ pub enum NativeWindowClosePolicy {
     /// Recover a managed child through its core-owned anchor.
     ///
     /// The external application root has no predecessor presentation to
-    /// recover into, so this default accepts that operating-system close and
-    /// retains its logical layout for application-owned shutdown handling.
+    /// recover into, so this default requests a close that retains the logical
+    /// layout for application-owned shutdown handling.
     #[default]
     RecoverPresentation,
     /// Keep the native window open.

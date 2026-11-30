@@ -8,6 +8,59 @@ use crate::platform::frame::PanelFocus;
 use crate::runtime::{HostInputOutcome, native::NativeCloseDisposition};
 
 #[test]
+fn host_shutdown_retires_a_policy_protected_root_without_consuming_panes() {
+    let (mut session, binding) =
+        native_root_session_with_profile(NativeHostProfile::ManagedDesktop);
+    let mut policy = session.policy().clone();
+    policy.set_arrangement_locked(true);
+    policy.set_close_capability(crate::policy::CloseCapability::Disabled);
+    let mut configured = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    configured.replace_policy(policy.clone()).unwrap();
+    configured
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    configured.commit().unwrap();
+    let layout = session.view().to_layout().into_workspace();
+
+    session
+        .publish_native_close(binding, NativeCloseState::Requested, None)
+        .unwrap();
+    let observed = commit_managed_frame_report(&mut session);
+    let [HostInputOutcome::NativeCloseObservationApplied { close_requests }] = observed.inputs()
+    else {
+        panic!("expected the exact root close edge");
+    };
+    let [close] = close_requests.as_slice() else {
+        panic!("one physical root produced one close edge");
+    };
+    session.retire_native_window_for_shutdown(*close).unwrap();
+    let mut requested = commit_managed_frame_report(&mut session);
+    assert!(session.pending_native_close_plans().next().is_none());
+    let effect = take_only_native_effect(&mut requested);
+    assert!(matches!(
+        effect.operation(),
+        NativeEffectOperation::ResolveNativeClose {
+            close: target,
+            resolution: NativeCloseDisposition::Accept,
+        } if target == close
+    ));
+    let Some(NativeEffectAcknowledgement::Close(ack)) = effect.accepted() else {
+        panic!("expected a correlation for observed root destruction");
+    };
+    session
+        .report_managed_native_snapshot(
+            [(binding, NativeWindowFacts::destroyed_after(ack))],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    commit_managed_frame_report(&mut session);
+    assert_eq!(session.view().to_layout().into_workspace(), layout);
+    assert_eq!(session.policy(), &policy);
+}
+
+#[test]
 fn layout_reset_reclaims_close_effect_after_root_rebound_quiescence() {
     let (mut session, binding) =
         native_root_session_with_profile(NativeHostProfile::ManagedDesktop);

@@ -376,6 +376,20 @@ impl DockspaceSession {
             })
             .map(DockspaceClosePlan::from_core)
     }
+
+    /// Returns published native surface close plans awaiting a decision or continuation.
+    ///
+    /// Plans retain core request order. Use their exact tokens to submit decisions through
+    /// a host frame. Observe native effects and their settlement through the native workflow.
+    pub fn pending_native_close_plans(&self) -> impl Iterator<Item = DockspaceClosePlan> + '_ {
+        self.engine
+            .close_plans()
+            .filter(|plan| {
+                matches!(plan.target(), ClosePlanTarget::Surface { .. })
+                    && DockspaceClosePhase::from_core(plan).requires_decision()
+            })
+            .map(DockspaceClosePlan::from_core)
+    }
 }
 
 /// Stable reason why a close decision was consumed without changing state.

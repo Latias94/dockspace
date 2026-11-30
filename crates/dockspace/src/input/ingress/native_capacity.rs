@@ -35,6 +35,7 @@ impl BackendIngressPayload {
                         | SurfaceCloseRequest::CloseContent,
                     ..
                 }
+                | EngineInput::RetireSurfaceForHostShutdown { .. }
                 | EngineInput::CancelSurfaceClose { .. } => Ok(size_of::<EngineInput>()),
                 _ => Err(BackendIngressError::UnsupportedNativePayloadCapacity),
             },

@@ -1,7 +1,7 @@
 //! Native resource ownership, observed facts, and direct effect dispatch.
 
 use dockspace::{
-    close::CloseDecision,
+    close::{CloseDecision, CloseItemDecisionState, DeferredCloseDecision},
     geometry::{PhysicalRect, ScaleFactor},
     runtime::{
         DockspaceSession, HostFrameReport, HostInputOutcome,
@@ -11,16 +11,15 @@ use dockspace::{
             NativeCloseState, NativeCreateEffectAcknowledgement, NativeCreateReadiness,
             NativeDispatchFailure, NativeEffectAcknowledgement, NativeEffectOperation,
             NativeEffectRequest, NativeEffectResult, NativeGlobalFocus, NativeLocalReadiness,
-            NativeSurfaceBinding, NativeSurfaceCloseAction, NativeSurfaceRole,
-            NativeUnsupportedReason, NativeWindowBinding, NativeWindowFacts,
-            NativeWindowInputState, NativeWindowPresentationState,
+            NativeSurfaceBinding, NativeSurfaceRole, NativeUnsupportedReason, NativeWindowBinding,
+            NativeWindowFacts, NativeWindowInputState, NativeWindowPresentationState,
         },
         pointer::DockspaceTouchEvent,
     },
 };
 use dockspace_winit::{
     MouseInput,
-    native::{observe_window, request_outer_bounds, window_attributes},
+    native::{WindowPlacementError, observe_window, request_outer_bounds, window_attributes},
 };
 use egui::ViewportInfo;
 use egui_dockspace::winit::{WgpuRendererOptions, WinitIntegration};
@@ -514,20 +513,18 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         if let Some(close) = self.close_requests.front().copied()
             && !state.session.has_pending_native_input()
         {
-            let root = self.root.and_then(|id| self.windows.windows().binding(id));
-            let external = root == Some(close.binding().window());
-            let policy = if state.stopping {
-                Some(NativeSurfaceCloseAction::RetainLayout)
+            if state.stopping {
+                state.session.retire_native_window_for_shutdown(close)?;
             } else {
-                state.close_policy.request(external)
-            };
-            if let Some(action) = policy {
-                state.session.request_native_surface_close(close, action)?;
-                if external {
-                    state.begin_shutdown(crate::NativeRuntimeErrorKind::OperationConflict);
+                let root = self.root.and_then(|id| self.windows.windows().binding(id));
+                if let Some(action) = state
+                    .close_policy
+                    .request(root == Some(close.binding().window()))
+                {
+                    state.session.request_native_surface_close(close, action)?;
+                } else {
+                    state.session.cancel_native_surface_close(close)?;
                 }
-            } else {
-                state.session.cancel_native_surface_close(close)?;
             }
             self.close_requests.pop_front();
         }
@@ -540,9 +537,18 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let stopping = state.stopping;
         let pending_create = state.session.has_pending_native_create();
         let pending_actions = !self.local_actions.is_empty() || !self.pending_focus.is_empty();
+        let shutdown_cancellations = if stopping && !pending_native {
+            state
+                .session
+                .pending_native_close_plans()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if !pending_native
             && !pending_actions
             && self.close_decisions.is_empty()
+            && shutdown_cancellations.is_empty()
             && (stopping || !state.application_actions.has_queued())
             && !pending_create
             && !self.native_report_pending
@@ -575,17 +581,42 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 }
                 work = true;
             }
-            for request in self.close_decisions.drain(..) {
-                let tokens: Vec<_> = frame
-                    .pending_close_decisions(request)
-                    .map(|item| item.token())
-                    .collect();
-                for token in tokens {
-                    frame.resolve_close(request, token, CloseDecision::Allow)?;
+            if stopping {
+                self.close_decisions.clear();
+                // A terminal host shutdown supersedes outstanding user decisions. Cancel
+                // these plans before issuing a fresh, layout-retaining retirement request.
+                for plan in shutdown_cancellations {
+                    if let Some(item) = plan.items().iter().find(|item| {
+                        item.state() == CloseItemDecisionState::Pending
+                            || item.deferred_token().is_some()
+                    }) {
+                        if let Some(token) = item.deferred_token() {
+                            frame.continue_deferred_close(
+                                plan.request(),
+                                token,
+                                DeferredCloseDecision::Veto,
+                            )?;
+                        } else {
+                            frame.resolve_close(
+                                plan.request(),
+                                item.token(),
+                                CloseDecision::Veto,
+                            )?;
+                        }
+                        work = true;
+                    }
                 }
-                work = true;
-            }
-            if !stopping {
+            } else {
+                for request in self.close_decisions.drain(..) {
+                    let tokens: Vec<_> = frame
+                        .pending_close_decisions(request)
+                        .map(|item| item.token())
+                        .collect();
+                    for token in tokens {
+                        frame.resolve_close(request, token, CloseDecision::Allow)?;
+                    }
+                    work = true;
+                }
                 submitted = state
                     .application_actions
                     .submit_queued(&mut frame, published)?;
@@ -653,13 +684,17 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             self.close_requests
                 .extend(digest.close_requests().iter().copied());
-            self.close_decisions.extend(
-                digest
-                    .close_plans()
-                    .iter()
-                    .filter(|plan| plan.phase() == DockspaceClosePhase::AwaitingDecision)
-                    .map(|plan| plan.request()),
-            );
+            if state.manual_native_close_decisions {
+                redraw_root |= !digest.close_plans().is_empty();
+            } else if !state.stopping {
+                self.close_decisions.extend(
+                    digest
+                        .close_plans()
+                        .iter()
+                        .filter(|plan| plan.phase() == DockspaceClosePhase::AwaitingDecision)
+                        .map(|plan| plan.request()),
+                );
+            }
             for (_, id) in digest.dirty_windows(&state.session, self.windows.windows()) {
                 self.repaint.for_window(id).request(Instant::now());
             }
@@ -726,7 +761,18 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     close,
                     resolution: NativeCloseDisposition::Accept,
                 } => {
-                    self.close_window(request, close.binding().window())?;
+                    let binding = close.binding().window();
+                    let closes_root = self
+                        .root
+                        .is_some_and(|id| self.windows.windows().binding(id) == Some(binding));
+                    self.close_window(request, binding)?;
+                    if closes_root {
+                        self.app
+                            .dockspace()
+                            .state
+                            .borrow_mut()
+                            .begin_shutdown(crate::NativeRuntimeErrorKind::OperationConflict);
+                    }
                 }
                 NativeEffectOperation::ResolveNativeClose {
                     close,

@@ -48,6 +48,7 @@ pub(crate) struct AppState<P> {
     #[cfg(feature = "motion")]
     pub(crate) motion: NativeMotionConfiguration,
     pub(crate) close_policy: NativeWindowClosePolicy,
+    pub(crate) manual_native_close_decisions: bool,
     pub(crate) close_progress: NativeCloseProgress,
     pub(crate) application_actions: NativeApplicationActions,
     pub(crate) root_context: Option<egui::Context>,
@@ -165,6 +166,7 @@ impl<P: PaneView> NativeDockspaceApp<P> {
                 #[cfg(feature = "motion")]
                 motion: NativeMotionConfiguration::default(),
                 close_policy: config.close_policy,
+                manual_native_close_decisions: false,
                 close_progress: NativeCloseProgress::default(),
                 application_actions: NativeApplicationActions::default(),
                 root_context: None,
@@ -363,8 +365,9 @@ impl<P: PaneView> NativeDockspaceApp<P> {
 
     /// Shuts down the native host and retains the committed layouts.
     ///
-    /// The runner drains window retirement before returning. This application
-    /// action is independent of the policy for operating-system close requests.
+    /// The runner cancels pending native close decisions and drains window
+    /// retirement before returning. This application action is independent
+    /// of the policy for operating-system close requests.
     pub fn request_shutdown(&self) {
         let mut state = self.state.borrow_mut();
         state.begin_shutdown(NativeRuntimeErrorKind::OperationConflict);
@@ -412,6 +415,27 @@ impl<P: PaneView> NativeDockspaceApp<P> {
     /// Returns active content-close plans owned by the application.
     pub fn pending_content_close_plans(&self) -> Vec<DockspaceClosePlan> {
         self.state.borrow().pending_content_close_plans()
+    }
+
+    /// Lets the application decide operating-system window closes that require pane approval.
+    ///
+    /// By default, the runner allows each pending native close decision. With this option,
+    /// read [`Self::pending_native_close_plans`] in the root UI and submit
+    /// [`NativeCommand::DecideClose`] or [`NativeCommand::ContinueClose`] using the plan's tokens.
+    /// The native close policy still selects the close action.
+    #[must_use]
+    pub fn with_manual_native_close_decisions(mut self) -> Self {
+        self.state.get_mut().manual_native_close_decisions = true;
+        self
+    }
+
+    /// Returns active operating-system close plans that still require a pane decision.
+    pub fn pending_native_close_plans(&self) -> Vec<DockspaceClosePlan> {
+        self.state
+            .borrow()
+            .session
+            .pending_native_close_plans()
+            .collect()
     }
 
     /// Returns the committed topology lock policy.

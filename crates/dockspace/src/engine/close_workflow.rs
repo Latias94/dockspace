@@ -569,16 +569,22 @@ impl DockEngine {
                 let mut recoveries = Vec::new();
                 for operation in operations {
                     match operation {
-                        PreparedCloseOperation::SurfaceRetain { roster, .. } => {
+                        PreparedCloseOperation::SurfaceRetain {
+                            roster,
+                            requires_pane_decisions,
+                            ..
+                        } => {
                             if !roster.matches_workspace(&self.workspace) {
                                 return Ok(false);
                             }
-                            let Ok(items) =
-                                self.capture_surface_close_requirements(roster, &self.policy)
-                            else {
-                                return Ok(false);
-                            };
-                            requirements.extend(items);
+                            if *requires_pane_decisions {
+                                let Ok(items) =
+                                    self.capture_surface_close_requirements(roster, &self.policy)
+                                else {
+                                    return Ok(false);
+                                };
+                                requirements.extend(items);
+                            }
                         }
                         PreparedCloseOperation::SurfaceContent {
                             roster, prepared, ..
@@ -666,9 +672,13 @@ impl DockEngine {
                 };
                 Ok(self.surface_close_candidate_is_publishable(operation, candidate))
             }
-            PreparedCloseOperation::SurfaceRetain { roster, .. } => Ok(roster
-                .matches_workspace(&self.workspace)
-                && self.retain_close_requirements_match_plan(request, roster)),
+            PreparedCloseOperation::SurfaceRetain {
+                roster,
+                requires_pane_decisions,
+                ..
+            } => Ok(roster.matches_workspace(&self.workspace)
+                && (!requires_pane_decisions
+                    || self.retain_close_requirements_match_plan(request, roster))),
             PreparedCloseOperation::SurfaceRehome {
                 roster,
                 transaction,
@@ -1350,7 +1360,7 @@ impl DockEngine {
         edge: NativeCloseEdge,
         request: SurfaceCloseRequest,
         application_base: WorkspaceVersion,
-        policy: &DockPolicySnapshot,
+        policy: Option<&DockPolicySnapshot>,
     ) -> Result<InputOutcome, EngineError> {
         if expected != application_base {
             return Ok(InputOutcome::StaleRejected {
@@ -1383,10 +1393,11 @@ impl DockEngine {
             .capabilities()
             .close_cancellation()
             .is_supported();
-        let accept_only_candidate = matches!(
-            &request,
-            SurfaceCloseRequest::RehomeAll { .. } | SurfaceCloseRequest::RecoverPresentation
-        );
+        let accept_only_candidate = policy.is_none()
+            || matches!(
+                &request,
+                SurfaceCloseRequest::RehomeAll { .. } | SurfaceCloseRequest::RecoverPresentation
+            );
         if !close_cancellation_supported && !accept_only_candidate {
             return Ok(self.reject_surface_close_without_cancellation(edge, request));
         }
@@ -1414,8 +1425,9 @@ impl DockEngine {
                 version: self.version,
             });
         }
-        if let PolicyDecision::Reject(reason) =
-            policy.evaluate(&DockPolicyRequest::CloseSurface { surface })
+        if let Some(policy) = policy
+            && let PolicyDecision::Reject(reason) =
+                policy.evaluate(&DockPolicyRequest::CloseSurface { surface })
         {
             if !close_cancellation_supported {
                 return Ok(self.reject_surface_close_without_cancellation(edge, request));
@@ -1428,7 +1440,17 @@ impl DockEngine {
             );
         }
 
-        let capture = match self.capture_surface_close(edge, &request, policy) {
+        let capture = match policy.map_or_else(
+            || {
+                self.capture_window_retention(edge)
+                    .map(|prepared| SurfaceCloseCapture {
+                        requirements: Vec::new(),
+                        prepared,
+                    })
+                    .map_err(|_| SurfaceCloseRequestRejection::SurfaceUnavailable { surface })
+            },
+            |policy| self.capture_surface_close(edge, &request, policy),
+        ) {
             Ok(capture) => capture,
             Err(reason) => {
                 if !close_cancellation_supported {
@@ -1487,7 +1509,7 @@ impl DockEngine {
         reason: SurfaceCloseRequestRejection,
     ) -> Result<InputOutcome, EngineError> {
         let prepared = self
-            .capture_window_retention_for_cancellation(edge)
+            .capture_window_retention(edge)
             .map_err(|source| EngineError::SurfaceRoster { input, source })?;
         let authority = self.close_authority();
         let plan = self
@@ -1578,7 +1600,7 @@ impl DockEngine {
             Some(request_id) => request_id,
             None => {
                 let surface = edge.binding().surface();
-                let prepared = match self.capture_window_retention_for_cancellation(edge) {
+                let prepared = match self.capture_window_retention(edge) {
                     Ok(prepared) => prepared,
                     Err(_) => {
                         return Ok(InputOutcome::SurfaceCloseRejected {
@@ -1655,7 +1677,7 @@ impl DockEngine {
         PaneFocusDisposition::from_record(self.viewport_focus.panel_focus(surface))
     }
 
-    fn capture_window_retention_for_cancellation(
+    fn capture_window_retention(
         &self,
         edge: NativeCloseEdge,
     ) -> Result<PreparedCloseOperation, SurfaceRosterCaptureError> {
@@ -1669,6 +1691,7 @@ impl DockEngine {
             operations.push(PreparedCloseOperation::SurfaceRetain {
                 roster: self.capture_surface_roster(binding.surface())?,
                 recovery_focus: self.frozen_surface_recovery_focus(binding.surface()),
+                requires_pane_decisions: false,
             });
         }
         Ok(PreparedCloseOperation::Window {
@@ -1743,6 +1766,7 @@ impl DockEngine {
                     prepared: PreparedCloseOperation::SurfaceRetain {
                         roster,
                         recovery_focus,
+                        requires_pane_decisions: true,
                     },
                 })
             }

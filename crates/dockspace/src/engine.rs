@@ -1143,6 +1143,7 @@ enum PreparedCloseOperation {
     SurfaceRetain {
         roster: SurfaceRosterDisposition,
         recovery_focus: PaneFocusDisposition,
+        requires_pane_decisions: bool,
     },
     SurfaceRehome {
         roster: SurfaceRosterDisposition,

@@ -361,6 +361,7 @@ impl DockEngine {
             PreparedCloseOperation::SurfaceRetain {
                 roster,
                 recovery_focus,
+                ..
             } => {
                 if !roster.matches_workspace(&self.workspace)
                     || self

@@ -1876,8 +1876,17 @@ impl DockEngine {
                 *edge,
                 request.clone(),
                 *application_base,
-                tick_start.policy,
+                Some(tick_start.policy),
             ),
+            EngineInput::RetireSurfaceForHostShutdown { expected, edge } => self
+                .reduce_surface_close_request(
+                    input.sequence,
+                    *expected,
+                    *edge,
+                    SurfaceCloseRequest::RetainLayout,
+                    *application_base,
+                    None,
+                ),
             EngineInput::CancelSurfaceClose { expected, edge } => self
                 .reduce_surface_close_cancellation(
                     input.sequence,

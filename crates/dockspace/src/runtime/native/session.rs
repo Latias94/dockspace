@@ -1127,6 +1127,33 @@ impl DockspaceSession {
         Ok(())
     }
 
+    /// Records exact native window retirement for terminal host shutdown.
+    ///
+    /// The close plan retains every logical surface on the window and does not require
+    /// pane decisions. OS close requests during normal operation should use
+    /// [`Self::request_native_surface_close`] with the application's close policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the edge belongs to a superseded provider or the native
+    /// input transport rejects the record.
+    pub fn retire_native_window_for_shutdown(
+        &mut self,
+        close: NativeSurfaceCloseRequest,
+    ) -> Result<(), DockspaceRuntimeError> {
+        let expected = self.version();
+        let native = self.native_state_mut()?;
+        validate_close_request(native, close)?;
+        native
+            .recorder_mut()
+            .record_semantic_input(EngineInput::RetireSurfaceForHostShutdown {
+                expected,
+                edge: close.edge,
+            })
+            .map_err(NativePlatformError::from_ingress)?;
+        Ok(())
+    }
+
     /// Records exact platform cancellation for one unresolved native close edge.
     ///
     /// # Errors

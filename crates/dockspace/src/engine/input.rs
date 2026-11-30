@@ -1052,6 +1052,11 @@ pub enum EngineInput {
         /// Complete explicit surface disposition.
         request: SurfaceCloseRequest,
     },
+    /// Retire the window for terminal host shutdown, retaining every logical surface.
+    RetireSurfaceForHostShutdown {
+        expected: WorkspaceVersion,
+        edge: NativeCloseEdge,
+    },
     /// Explicitly cancel one exact unresolved native close edge.
     ///
     /// This only asks the core to issue a compensating native effect. It does
@@ -1178,6 +1183,7 @@ impl EngineInput {
             | Self::CancelActiveInteraction { .. }
             | Self::CancelPreparedInteraction { .. }
             | Self::RequestSurfaceClose { .. }
+            | Self::RetireSurfaceForHostShutdown { .. }
             | Self::CancelSurfaceClose { .. }
             | Self::ResolveClose { .. }
             | Self::ContinueDeferredClose { .. } => InputPriority::ApplicationCommand,
