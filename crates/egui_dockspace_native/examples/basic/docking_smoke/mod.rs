@@ -17,8 +17,11 @@ use super::{
 
 mod content;
 mod drain;
+mod live;
 mod native;
 mod wayland;
+
+pub(super) use live::LiveCase;
 
 #[derive(Default)]
 struct EditorObservations {
@@ -50,12 +53,16 @@ struct ViewportObservations {
     moves: usize,
     controls: BTreeMap<content::Control, content::Sample>,
     center_guides: Vec<egui::Rect>,
+    floating_titles: Vec<egui::Rect>,
+    passive_panes: Vec<ItemId>,
+    focused: bool,
 }
 
 #[derive(Default)]
 struct PaintedObservations {
     preview_tabs: Option<Vec<ItemId>>,
     controls: BTreeMap<content::Control, content::Sample>,
+    passive_panes: Vec<ItemId>,
 }
 
 struct EditorProbe(Arc<Mutex<EditorObservations>>, egui::ViewportId);
@@ -74,14 +81,14 @@ impl EditorProbeHandle {
 
     pub(super) fn observe_preview(&self, ui: &egui::Ui, preview: &egui_dockspace::DropPreview) {
         self.observe_paint(ui, |paint| {
-            paint.preview_tabs = Some(
-                preview
-                    .tabs
-                    .iter()
-                    .map(|tab| tab.item().expect("smoke fixture contains only item tabs"))
-                    .collect(),
-            );
+            paint.preview_tabs = Some(preview.tabs.iter().filter_map(|tab| tab.item()).collect());
         });
+    }
+
+    pub(super) fn observe_pane(&self, ui: &egui::Ui, item: ItemId) {
+        if !ui.is_enabled() && current_native_output(ui.ctx()).is_none() {
+            self.observe_paint(ui, |paint| paint.passive_panes.push(item));
+        }
     }
 }
 
@@ -97,6 +104,7 @@ impl egui::plugin::Plugin for EditorProbe {
         // populate this separate sample after that UI has registered its region.
         observations.painting = Some((input.viewport_id, PaintedObservations::default()));
         let tabs = observations.viewports.entry(input.viewport_id).or_default();
+        tabs.focused = input.focused;
         if let Some(rect) = input.screen_rect {
             tabs.client_rect = Some(rect);
         }
@@ -185,6 +193,7 @@ impl egui::plugin::Plugin for EditorProbe {
         {
             tabs.preview_tabs = painted.preview_tabs;
             tabs.controls = painted.controls;
+            tabs.passive_panes = painted.passive_panes;
         }
         let Some(update) = &output.platform_output.accesskit_update else {
             return;
@@ -192,6 +201,7 @@ impl egui::plugin::Plugin for EditorProbe {
         tabs.tabs.clear();
         tabs.splitters.clear();
         tabs.center_guides.clear();
+        tabs.floating_titles.clear();
         for (_, node) in &update.nodes {
             let Some(rect) = node.bounds() else { continue };
             let rect = egui::Rect::from_min_max(
@@ -208,6 +218,9 @@ impl egui::plugin::Plugin for EditorProbe {
                     if node.label() == Some("Dockspace center drop guide") =>
                 {
                     tabs.center_guides.push(rect);
+                }
+                egui::accesskit::Role::TitleBar if !node.is_disabled() => {
+                    tabs.floating_titles.push(rect);
                 }
                 egui::accesskit::Role::Splitter
                     if !node.is_disabled() && node.label() == Some("Resize panes") =>
@@ -232,12 +245,16 @@ enum Journey {
     Drain(drain::DrainSmoke),
     Native(native::NativeSmoke),
     Content(content::ContentSmoke),
+    Live(live::LiveSmoke),
     Complete,
 }
 
 impl DockingSmoke {
     pub(super) fn new() -> Self {
         let journey = match std::env::var("EGUI_DOCKSPACE_DOCKING_CASE").as_deref() {
+            Ok(case) if case.starts_with("live-") => Journey::Live(live::LiveSmoke::new(
+                LiveCase::from_env().expect("known live tear-off case"),
+            )),
             Ok("console") => Journey::Merge(MergeSmoke::new(HISTORY, CONSOLE)),
             Ok("inspector") => Journey::Merge(MergeSmoke::new(HISTORY, INSPECTOR)),
             Ok("preview") => Journey::Merge(MergeSmoke::new(HISTORY, PREVIEW)),
@@ -304,6 +321,7 @@ impl DockingSmoke {
             Journey::Drain(smoke) => smoke.advance(app, context, &self.tabs),
             Journey::Native(smoke) => smoke.advance(app, context, &self.tabs),
             Journey::Content(smoke) => smoke.advance(app, &self.tabs),
+            Journey::Live(smoke) => smoke.advance(app, &self.tabs),
             Journey::Complete => return,
         };
         if complete {
@@ -325,7 +343,7 @@ struct MergeSmoke {
     remaining_source: Vec<ItemId>,
     reentries_before: usize,
     wayland_source: Option<wayland::SourcePress>,
-    wayland_guide_sent: bool,
+    guide_sent: bool,
     original_text: Option<BTreeMap<ItemId, String>>,
 }
 
@@ -341,7 +359,7 @@ impl MergeSmoke {
             remaining_source: Vec::new(),
             reentries_before: 0,
             wayland_source: None,
-            wayland_guide_sent: false,
+            guide_sent: false,
             original_text: None,
         }
     }
@@ -359,7 +377,7 @@ impl MergeSmoke {
         }
         assert!(
             self.started.elapsed() < Duration::from_secs(15),
-            "actual editor docking failed; view={:?}; target_content={:?}; center_guides={:?}; primary_down={}; wayland_guide_sent={}",
+            "actual editor docking failed; view={:?}; target_content={:?}; center_guides={:?}; primary_down={}; guide_sent={}",
             app.dockspace.with_view(|view| {
                 [self.source, self.target, EDITOR].map(|id| {
                     let item = view.item(id).unwrap();
@@ -378,7 +396,7 @@ impl MergeSmoke {
                 .with_panes(|panes| panes.panes[&self.target].content),
             tabs.lock().unwrap().root().center_guides,
             context.input(|input| input.pointer.primary_down()),
-            self.wayland_guide_sent,
+            self.guide_sent,
         );
         let ready = app.dockspace.is_surface_presented(SURFACE) && app.dockspace.is_quiescent();
         let target_selected = app
@@ -418,8 +436,7 @@ impl MergeSmoke {
         if !self.announced
             && ready
             && target_selected
-            && (self.wayland_source.is_none()
-                || !context.input(|input| input.pointer.primary_down()))
+            && !context.input(|input| input.pointer.primary_down())
             && let Some(source) = source
             && let Some((target, scale)) = app
                 .dockspace
@@ -464,35 +481,39 @@ impl MergeSmoke {
             self.announced = true;
         }
         if self.announced
-            && !self.wayland_guide_sent
+            && !self.guide_sent
             && self
                 .wayland_source
                 .as_ref()
-                .is_some_and(wayland::SourcePress::dragging)
+                .is_none_or(wayland::SourcePress::dragging)
             && context.input(|input| input.pointer.primary_down())
             && let Some((target, scale)) = app
                 .dockspace
                 .with_panes(|panes| panes.panes[&self.target].content)
         {
             let observed = tabs.lock().unwrap();
-            if let Some(guide) = observed
-                .root()
-                .center_guides
-                .iter()
-                .filter(|guide| target.contains(guide.center()))
-                .min_by(|a, b| {
-                    a.center()
-                        .distance_sq(target.center())
-                        .total_cmp(&b.center().distance_sq(target.center()))
-                })
+            let root = observed.root();
+            if let Some(window) = root.window
+                && let Some(guide) = root
+                    .center_guides
+                    .iter()
+                    .filter(|guide| target.contains(guide.center()))
+                    .min_by(|a, b| {
+                        a.center()
+                            .distance_sq(target.center())
+                            .total_cmp(&b.center().distance_sq(target.center()))
+                    })
             {
                 let point = guide.center() * scale;
-                eprintln!(
-                    "editor-wayland-target: {} {}",
-                    point.x.round(),
-                    point.y.round()
-                );
-                self.wayland_guide_sent = true;
+                if self.wayland_source.is_some() {
+                    eprintln!("editor-wayland-target: {:.0} {:.0}", point.x, point.y);
+                } else {
+                    eprintln!(
+                        "editor-docking-guide: {window} {:.0} {:.0}",
+                        point.x, point.y
+                    );
+                }
+                self.guide_sent = true;
             }
         }
         if self.announced && self.docked(app) && app.dockspace.is_quiescent() {
@@ -507,7 +528,7 @@ impl MergeSmoke {
             }));
             if self.wayland_source.is_some() {
                 assert!(
-                    self.wayland_guide_sent,
+                    self.guide_sent,
                     "the real center guide must precede release"
                 );
             }

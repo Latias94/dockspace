@@ -59,6 +59,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         command_smoke.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let smoke = std::env::args().any(|argument| argument == "--smoke");
     let docking_smoke = std::env::args().any(|argument| argument == "--docking-smoke");
+    let live_case = docking_smoke
+        .then(docking_smoke::LiveCase::from_env)
+        .flatten();
     let showcase = std::env::args().any(|argument| argument == "--showcase");
     // The finite journeys deliberately exercise their own initial geometry,
     // including an off-screen contained window for BringContainedIntoView.
@@ -75,6 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     panes.text_editable = !command_smoke;
     let default_layout = if command_smoke {
         command_smoke::layout()
+    } else if let Some(case) = live_case {
+        case.layout()
     } else if docking_smoke
         && std::env::var("EGUI_DOCKSPACE_DOCKING_CASE").as_deref() == Ok("native-preview-first")
     {
@@ -157,7 +162,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         operation_log,
     };
     let window = Window::default_attributes().with_title("Dockspace native editor");
-    let window = if showcase {
+    let window = if live_case.is_some() {
+        window
+            .with_inner_size(LogicalSize::new(680.0, 510.0))
+            .with_position(LogicalPosition::new(80.0, 90.0))
+    } else if showcase {
         window
             .with_inner_size(LogicalSize::new(800.0, 560.0))
             .with_position(LogicalPosition::new(30.0, 90.0))
@@ -988,6 +997,9 @@ impl PaneView for ExamplePanes {
     }
 
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
+        if let Some(probe) = &self.probe {
+            probe.observe_pane(ui, item);
+        }
         let Some(pane) = self.panes.get_mut(&item) else {
             ui.label("Missing pane");
             return PaneResponse::default();
