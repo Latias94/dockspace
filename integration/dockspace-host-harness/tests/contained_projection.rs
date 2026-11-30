@@ -386,6 +386,67 @@ fn fitting_contained_bounds_keeps_title_and_close_reachable_in_a_smaller_viewpor
     assert_durable(&session, viewport);
 }
 
+fn fit_contained(session: &mut DockspaceSession, viewport: LogicalRect) -> bool {
+    let mut frame = session.begin_host_frame().unwrap();
+    let submitted = frame
+        .fit_contained_to_surface_current(ROOT, SURFACE, viewport)
+        .unwrap();
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    let report = frame.commit().unwrap();
+    let outcome = report.submitted_action_outcome(submitted);
+    let Some(HostInputOutcome::ProductActionApplied(
+        DockspaceActionOutcome::ContainedBoundsUpdated {
+            root: ROOT,
+            surface: SURFACE,
+            floating: FLOATING,
+            changed,
+        },
+    )) = outcome
+    else {
+        panic!("unexpected fit outcome: {outcome:?}");
+    };
+    assert_eq!(report.workspace_changed(), *changed);
+    *changed
+}
+
+#[test]
+fn fitting_contained_bounds_at_fractional_origin_is_idempotent() {
+    let mut session = session_with_contained_rect(rect(10.8, 0.0, 200.0, 100.0));
+    let viewport = rect(0.8, 0.0, 80.0, 120.0);
+    let version_before_fit = session.version();
+
+    assert!(fit_contained(&mut session, viewport));
+    let fitted = session.view().contained(FLOATING).unwrap().rect();
+    let fitted_version = session.version();
+    assert_ne!(fitted_version, version_before_fit);
+
+    let changed_again = fit_contained(&mut session, viewport);
+    assert_eq!(
+        (fitted, changed_again, session.version()),
+        (rect(0.8, 0.0, 80.0, 100.0), false, fitted_version),
+        "the first fit must use the exact viewport edges and a repeated fit must be a no-op",
+    );
+}
+
+#[test]
+fn fitting_contained_bounds_at_fractional_origin_preserves_a_partial_extent() {
+    let requested = rect(80.0, 40.0, 112.0, 100.0);
+    let mut session = session_with_contained_rect(requested);
+    let viewport = rect(0.8, 0.0, 160.0, 120.0);
+
+    assert!(fit_contained(&mut session, viewport));
+    let fitted = session.view().contained(FLOATING).unwrap().rect();
+    assert!(viewport.contains(fitted.min()));
+    assert_eq!(fitted.max(), viewport.max());
+    assert_eq!(fitted.size(), requested.size());
+
+    let fitted_version = session.version();
+    assert!(!fit_contained(&mut session, viewport));
+    assert_eq!(session.version(), fitted_version);
+}
+
 fn edge_with_routes(
     session: &mut DockspaceSession,
     event: Event,

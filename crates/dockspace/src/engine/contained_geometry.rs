@@ -97,7 +97,12 @@ fn clamp_axis(
     requested_min: f64,
     extent: f64,
 ) -> Option<(f64, f64)> {
-    let latest_min = bounds_max - extent;
+    // Reconstructing either edge from the full extent can round past the original bound.
+    if extent >= bounds_max - bounds_min {
+        return Some((bounds_min, bounds_max));
+    }
+
+    let latest_min = (bounds_max - extent).max(bounds_min);
     let (minimum, maximum) = if requested_min <= bounds_min {
         (bounds_min, bounds_min + extent)
     } else if requested_min >= latest_min {
@@ -105,11 +110,8 @@ fn clamp_axis(
     } else {
         (requested_min, requested_min + extent)
     };
-    minimum
-        .is_finite()
-        .then_some(())
-        .filter(|()| maximum.is_finite() && minimum <= maximum)
-        .map(|()| (minimum, maximum))
+    let maximum = maximum.min(bounds_max);
+    (minimum.is_finite() && maximum.is_finite() && minimum <= maximum).then_some((minimum, maximum))
 }
 
 pub(super) fn translated_contained_rect(
