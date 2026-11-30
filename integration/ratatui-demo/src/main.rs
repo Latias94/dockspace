@@ -1,7 +1,6 @@
 //! Interactive terminal entrypoint (plus `--smoke` headless verification mode).
 
 use std::io::{self, Write as _};
-use std::time::Duration;
 
 use dockspace::runtime::paint::SurfacePresentationResult;
 use dockspace_ratatui_demo::{RatatuiDockApp, split_status_bar};
@@ -81,44 +80,39 @@ fn run_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = RatatuiDockApp::demo()?;
+    let mut resized = false;
     loop {
-        let size = terminal.size()?;
-        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-        let (dock_area, _) = split_status_bar(area);
-        if let Some((display_list, token)) = app.prepare_frame(dock_area)? {
-            let draw_result = terminal.draw(|frame| app.draw(frame, &display_list));
-            match draw_result {
-                Ok(_) => app.finish_frame(token, SurfacePresentationResult::Presented)?,
-                Err(error) => {
-                    let _ = app.finish_frame(token, SurfacePresentationResult::Dropped);
-                    return Err(error.into());
+        if resized || app.needs_redraw() {
+            resized = false;
+            let size = terminal.size()?;
+            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+            let (dock_area, _) = split_status_bar(area);
+            if let Some((display_list, token)) = app.prepare_frame(dock_area)? {
+                match terminal.draw(|frame| app.draw(frame, &display_list)) {
+                    Ok(_) => app.finish_frame(token, SurfacePresentationResult::Presented)?,
+                    Err(error) => {
+                        let _ = app.finish_frame(token, SurfacePresentationResult::Dropped);
+                        return Err(error.into());
+                    }
+                }
+                if app.needs_redraw() {
+                    continue;
                 }
             }
         }
 
-        if event::poll(Duration::from_millis(50))? {
-            loop {
-                match event::read()? {
-                    Event::Key(key) if should_quit(key) => return Ok(()),
-                    Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                        KeyCode::Char('m' | 'M') => app.toggle_modal(),
-                        KeyCode::Char('r' | 'R') => app = RatatuiDockApp::demo()?,
-                        KeyCode::Esc => {
-                            if app.is_modal_open() {
-                                app.toggle_modal();
-                            } else {
-                                app.cancel_interaction()?;
-                            }
-                        }
-                        _ => {}
-                    },
-                    Event::Mouse(mouse) => app.handle_mouse(mouse)?,
-                    _ => {}
-                }
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
-            }
+        match event::read()? {
+            Event::Key(key) if should_quit(key) => return Ok(()),
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Char('m' | 'M') => app.toggle_modal(),
+                KeyCode::Char('r' | 'R') => app = RatatuiDockApp::demo()?,
+                KeyCode::Esc if app.is_modal_open() => app.toggle_modal(),
+                KeyCode::Esc => app.cancel_interaction()?,
+                _ => {}
+            },
+            Event::Mouse(mouse) => app.handle_mouse(mouse)?,
+            Event::Resize(..) => resized = true,
+            _ => {}
         }
     }
 }

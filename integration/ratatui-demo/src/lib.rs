@@ -22,7 +22,7 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceRuntimeError,
+    DockspaceRuntimeError, HostFrameReport,
     paint::{
         DockPresentationConfig, DockspaceDropDirection, SurfacePresentationResult,
         TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
@@ -141,6 +141,7 @@ pub struct RatatuiDockApp {
     panes: BTreeMap<ItemId, DemoPane>,
     last_display_list: Option<SurfaceDisplayList>,
     last_dock_area: Rect,
+    redraw_requested: bool,
     modal_open: bool,
     status_note: String,
 }
@@ -186,7 +187,7 @@ impl RatatuiDockApp {
             manifest,
             DemoPane {
                 title: "Cargo.toml".into(),
-                body: "[dependencies]\ndockspace = \"0.1\"\nratatui = \"0.30\"\n\nZero unsafe, zero egui/gpui assumptions.".into(),
+                body: "[dependencies]\ndockspace = \"0.2\"\nratatui = \"0.30\"\n\nZero unsafe, zero egui/gpui assumptions.".into(),
                 accent: Color::Yellow,
             },
         );
@@ -230,6 +231,7 @@ impl RatatuiDockApp {
             panes,
             last_display_list: None,
             last_dock_area: Rect::default(),
+            redraw_requested: true,
             modal_open: false,
             status_note: "Click/drag tabs, drag splitters | [m] modal [r] reset [q/Ctrl+C] quit"
                 .into(),
@@ -245,7 +247,18 @@ impl RatatuiDockApp {
     /// Mutably borrows the underlying [`LogicalHost`].
     #[must_use]
     pub fn host_mut(&mut self) -> &mut LogicalHost {
+        self.redraw_requested = true;
         &mut self.host
+    }
+
+    /// Returns whether core or the application requested another frame.
+    #[must_use]
+    pub const fn needs_redraw(&self) -> bool {
+        self.redraw_requested
+    }
+
+    fn record_repaint(&mut self, report: &HostFrameReport) {
+        self.redraw_requested |= report.repaint_surfaces().contains(&MAIN_SURFACE);
     }
 
     /// Returns the most recently painted owned [`SurfaceDisplayList`].
@@ -263,6 +276,7 @@ impl RatatuiDockApp {
     /// Toggles the demo modal overlay used to demonstrate `PointerClearance::Blocked`.
     pub fn toggle_modal(&mut self) {
         self.modal_open = !self.modal_open;
+        self.redraw_requested = true;
         self.status_note = if self.modal_open {
             "Modal OPEN: clicks inside modal pass PointerClearance::Blocked (fail-closed)".into()
         } else {
@@ -298,6 +312,7 @@ impl RatatuiDockApp {
         &mut self,
         dock_area: Rect,
     ) -> Result<Option<(SurfaceDisplayList, LogicalPresentationToken)>, DockspaceRuntimeError> {
+        self.redraw_requested = false;
         self.last_dock_area = dock_area;
         let logical_bounds = rect_to_logical(dock_area);
         let button = TabStripControlMetric::new(
@@ -331,13 +346,15 @@ impl RatatuiDockApp {
             .with_tab_strip(tab_strip);
 
         let titles = &self.panes;
-        match self.host.paint_display_list_with(
+        let outcome = self.host.paint_display_list_with(
             MAIN_SURFACE,
             metrics.with_tab_width(|label| {
                 let text = resolve_borrowed_label(titles, label);
                 (text.chars().count().max(3) as f64) * CELL_WIDTH
             }),
-        )? {
+        )?;
+        self.record_repaint(outcome.report());
+        match outcome {
             LogicalPaintOutcome::Ready {
                 payload,
                 presentation,
@@ -360,7 +377,8 @@ impl RatatuiDockApp {
         token: LogicalPresentationToken,
         result: SurfacePresentationResult,
     ) -> Result<(), LogicalPresentationError> {
-        self.host.finish_presentation(token, result)?;
+        let report = self.host.finish_presentation(token, result)?;
+        self.record_repaint(&report);
         Ok(())
     }
 
@@ -422,60 +440,55 @@ impl RatatuiDockApp {
         let point = cell_to_logical_point(event.column, event.row);
         let docking_enabled = !event.modifiers.contains(KeyModifiers::SHIFT);
 
-        match event.kind {
-            MouseEventKind::Down(button) => {
-                if let Some(btn) = map_mouse_button(button) {
-                    self.host.submit_pointer(
-                        LogicalPointerEvent::pressed(MAIN_SURFACE, point, btn, clearance)
-                            .with_capture(HostPointerCapture::ProviderEndpoint)
-                            .with_docking_enabled(docking_enabled),
-                    )?;
-                }
-            }
-            MouseEventKind::Drag(_) => {
-                self.host.submit_pointer(
-                    LogicalPointerEvent::moved(MAIN_SURFACE, point, clearance)
-                        .with_capture(HostPointerCapture::ProviderEndpoint)
-                        .with_docking_enabled(docking_enabled),
-                )?;
-            }
-            MouseEventKind::Up(button) => {
-                if let Some(btn) = map_mouse_button(button) {
-                    self.host.submit_pointer(
-                        LogicalPointerEvent::released(MAIN_SURFACE, point, btn, clearance)
-                            .with_docking_enabled(docking_enabled),
-                    )?;
-                }
-            }
-            MouseEventKind::Moved => {
-                self.host.submit_pointer(
-                    LogicalPointerEvent::moved(MAIN_SURFACE, point, clearance)
-                        .with_docking_enabled(docking_enabled),
-                )?;
-            }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                self.host.submit_wheel(
+        let report = match event.kind {
+            MouseEventKind::Down(button) => self.host.submit_pointer(
+                LogicalPointerEvent::pressed(
                     MAIN_SURFACE,
                     point,
-                    ScrollDelta::LogicalPoints {
-                        x: -CELL_WIDTH * 4.0,
-                        y: 0.0,
-                    },
+                    map_mouse_button(button),
                     clearance,
-                )?;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
-                self.host.submit_wheel(
+                )
+                .with_capture(HostPointerCapture::ProviderEndpoint)
+                .with_docking_enabled(docking_enabled),
+            ),
+            MouseEventKind::Drag(_) => self.host.submit_pointer(
+                LogicalPointerEvent::moved(MAIN_SURFACE, point, clearance)
+                    .with_capture(HostPointerCapture::ProviderEndpoint)
+                    .with_docking_enabled(docking_enabled),
+            ),
+            MouseEventKind::Up(button) => self.host.submit_pointer(
+                LogicalPointerEvent::released(
                     MAIN_SURFACE,
                     point,
-                    ScrollDelta::LogicalPoints {
-                        x: CELL_WIDTH * 4.0,
-                        y: 0.0,
-                    },
+                    map_mouse_button(button),
                     clearance,
-                )?;
-            }
-        }
+                )
+                .with_docking_enabled(docking_enabled),
+            ),
+            MouseEventKind::Moved => self.host.submit_pointer(
+                LogicalPointerEvent::moved(MAIN_SURFACE, point, clearance)
+                    .with_docking_enabled(docking_enabled),
+            ),
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => self.host.submit_wheel(
+                MAIN_SURFACE,
+                point,
+                ScrollDelta::LogicalPoints {
+                    x: -CELL_WIDTH * 4.0,
+                    y: 0.0,
+                },
+                clearance,
+            ),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => self.host.submit_wheel(
+                MAIN_SURFACE,
+                point,
+                ScrollDelta::LogicalPoints {
+                    x: CELL_WIDTH * 4.0,
+                    y: 0.0,
+                },
+                clearance,
+            ),
+        }?;
+        self.record_repaint(&report);
         Ok(())
     }
 
@@ -485,11 +498,12 @@ impl RatatuiDockApp {
     ///
     /// Returns any `dockspace` cancellation error.
     pub fn cancel_interaction(&mut self) -> Result<(), DockspaceRuntimeError> {
-        self.host.cancel_pointer(
+        let report = self.host.cancel_pointer(
             DEFAULT_MOUSE_POINTER,
             MAIN_SURFACE,
             PointerCancelReason::ExplicitCancellation,
         )?;
+        self.record_repaint(&report);
         Ok(())
     }
 
@@ -557,12 +571,21 @@ impl RatatuiDockApp {
                             Style::default().bg(Color::Black).fg(Color::Gray)
                         };
                         fill_rect(frame, rect, ' ', style);
-                        let text = if tab.close_visual_bounds.is_some() && rect.width >= 4 {
-                            format!(" {label} ×")
-                        } else {
-                            format!(" {label}")
-                        };
-                        write_clipped(frame, rect, &text, style);
+                        if let Some(title) = logical_to_rect(tab.text_bounds, rect) {
+                            frame.buffer_mut().set_stringn(
+                                title.x,
+                                title.y,
+                                label,
+                                usize::from(title.width),
+                                style,
+                            );
+                        }
+                        if let Some(close) = tab
+                            .close_visual_bounds
+                            .and_then(|bounds| logical_to_rect(bounds, rect))
+                        {
+                            write_clipped(frame, close, "×", style);
+                        }
                     }
                 }
                 SurfaceDisplayStep::Splitter(splitter) => {
@@ -774,11 +797,11 @@ fn resolve_borrowed_label(panes: &BTreeMap<ItemId, DemoPane>, label: TabLabel<'_
     }
 }
 
-fn map_mouse_button(button: MouseButton) -> Option<PointerButton> {
+fn map_mouse_button(button: MouseButton) -> PointerButton {
     match button {
-        MouseButton::Left => Some(PointerButton::Primary),
-        MouseButton::Right => Some(PointerButton::Secondary),
-        MouseButton::Middle => Some(PointerButton::Middle),
+        MouseButton::Left => PointerButton::Primary,
+        MouseButton::Right => PointerButton::Secondary,
+        MouseButton::Middle => PointerButton::Middle,
     }
 }
 

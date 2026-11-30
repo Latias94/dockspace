@@ -132,10 +132,97 @@ fn ratatui_renders_workspace_switches_tabs_and_blocks_modal_clicks() {
 
     let (_, after_screen) = render_and_settle(&mut terminal, &mut app);
     assert!(app.host().view().item(ItemId::new(2)).unwrap().is_active());
+    assert!(after_screen.contains("dockspace = \"0.2\""));
     assert!(
         after_screen.contains("Zero unsafe, zero egui/gpui assumptions"),
         "rendered terminal buffer must switch to Cargo.toml body"
     );
+}
+
+#[test]
+fn ratatui_paints_tab_close_at_the_core_visible_close_cell() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let item = ItemId::new(1);
+    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+        MAIN_SURFACE,
+        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::tabs([item])),
+    )])
+    .unwrap();
+    let panes = BTreeMap::from([(
+        item,
+        DemoPane {
+            title: "A".into(),
+            body: String::new(),
+            accent: Color::Cyan,
+        },
+    )]);
+    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
+    let (display_list, _) = render_and_settle(&mut terminal, &mut app);
+    let tab = display_list
+        .tabs()
+        .find(|tab| tab.item == Some(item))
+        .expect("the short tab is visible");
+    let close = tab.close_visual_bounds.expect("tab has a close control");
+    let cell = logical_point_to_cell(rect_center(close));
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[cell].symbol(), "×");
+    assert_eq!(
+        (0..buffer.area.width)
+            .filter(|&column| buffer[(column, cell.1)].symbol() == "×")
+            .count(),
+        1,
+    );
+}
+
+#[test]
+fn ratatui_stays_idle_between_visual_changes() {
+    fn present_until_idle(
+        terminal: &mut Terminal<TestBackend>,
+        app: &mut RatatuiDockApp,
+    ) -> SurfaceDisplayList {
+        for _ in 0..3 {
+            let (display, _) = render_and_settle(terminal, app);
+            if !app.needs_redraw() {
+                return display;
+            }
+        }
+        panic!("presenting the workspace should settle its repaint requests");
+    }
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut app = RatatuiDockApp::demo().unwrap();
+    assert!(app.needs_redraw(), "the initial workspace needs a frame");
+    let display = present_until_idle(&mut terminal, &mut app);
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 0,
+        row: 29,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(
+        !app.needs_redraw(),
+        "moving over the status line changes no visuals"
+    );
+
+    let manifest = display
+        .tabs()
+        .find(|tab| tab.item == Some(ItemId::new(2)))
+        .unwrap();
+    let label = rect_center(manifest.text_bounds);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse(mouse(kind, label, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert!(app.needs_redraw(), "a newly selected tab needs a frame");
+    present_until_idle(&mut terminal, &mut app);
+
+    app.toggle_modal();
+    assert!(app.needs_redraw(), "the application overlay needs a frame");
 }
 
 #[test]
