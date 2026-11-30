@@ -25,6 +25,8 @@ pub(super) fn run(
         options: Some(options),
         windows: None,
         redrawn: [false; 2],
+        // AppKit can deliver an initial redraw before the windows become visible to Metal.
+        occluded: [cfg!(target_os = "macos"); 2],
         deadline: Instant::now() + Duration::from_secs(10),
         result: None,
     };
@@ -36,6 +38,7 @@ struct Smoke {
     options: Option<WgpuRendererOptions>,
     windows: Option<[Arc<Window>; 2]>,
     redrawn: [bool; 2],
+    occluded: [bool; 2],
     deadline: Instant,
     result: Option<Result<(), Box<dyn Error>>>,
 }
@@ -79,28 +82,37 @@ impl ApplicationHandler for Smoke {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(windows) = &self.windows else {
+    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(index) = self
+            .windows
+            .as_ref()
+            .and_then(|windows| windows.iter().position(|window| window.id() == id))
+        else {
             return;
         };
-        if event == WindowEvent::RedrawRequested
-            && let Some(index) = windows.iter().position(|window| window.id() == id)
-        {
-            self.redrawn[index] = true;
-            if self.redrawn.into_iter().all(|ready| ready)
-                && let Some(options) = self.options.take()
-            {
-                self.result = Some(journey(event_loop, windows, options));
-                event_loop.exit();
-            }
+        match event {
+            WindowEvent::RedrawRequested => self.redrawn[index] = true,
+            WindowEvent::Occluded(occluded) => self.occluded[index] = occluded,
+            _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.result.is_none() && Instant::now() >= self.deadline {
-            self.result = Some(Err(
-                "timed out waiting for both real windows to redraw".into()
-            ));
+        if self.result.is_some() {
+            return;
+        }
+        if self.redrawn.into_iter().all(|ready| ready)
+            && !self.occluded.contains(&true)
+            && let (Some(windows), Some(options)) = (&self.windows, self.options.take())
+        {
+            self.result = Some(journey(event_loop, windows, options));
+            event_loop.exit();
+        } else if Instant::now() >= self.deadline {
+            self.result = Some(Err(format!(
+                "timed out waiting for both real windows; redrawn={:?}, occluded={:?}",
+                self.redrawn, self.occluded
+            )
+            .into()));
             event_loop.exit();
         }
     }
