@@ -38,7 +38,7 @@ impl NativePointerTranslator {
         device: NativeInputDeviceKey,
         delta: ScrollDelta,
         phase: TouchPhase,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         routes: NativePointerRoutes,
         resolve_work_area: &mut impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {

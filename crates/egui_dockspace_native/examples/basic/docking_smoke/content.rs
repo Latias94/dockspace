@@ -58,14 +58,8 @@ impl EditorProbeHandle {
         response: &egui::Response,
         value: Value,
     ) {
-        self.0
-            .lock()
-            .unwrap()
-            .viewports
-            .entry(ui.ctx().viewport_id())
-            .or_default()
-            .controls
-            .insert(
+        self.observe_paint(ui, |paint| {
+            paint.controls.insert(
                 control,
                 Sample {
                     rect: response.rect.intersect(ui.clip_rect()) * ui.ctx().pixels_per_point(),
@@ -75,6 +69,7 @@ impl EditorProbeHandle {
                     value,
                 },
             );
+        });
     }
 
     pub(in super::super) fn observe_canvas(
@@ -113,11 +108,10 @@ enum Phase {
     Prepare,
     Drag {
         before: Value,
-        cancellations: usize,
         releases: usize,
     },
     Interrupt {
-        cancellations: usize,
+        focus_losses: usize,
         releases: usize,
     },
     Tail {
@@ -223,37 +217,37 @@ impl ContentSmoke {
                 announce("start", control, sample);
                 self.phase = Phase::Drag {
                     before: sample.value.clone(),
-                    cancellations: root.cancellations,
                     releases: root.releases,
                 };
             }
-            Phase::Drag {
-                before,
-                cancellations,
-                releases,
-            } if sample.held && sample.dragged && sample.value != *before => {
+            Phase::Drag { before, releases }
+                if sample.held && sample.dragged && sample.value != *before =>
+            {
                 eprintln!(
                     "editor-content-interrupt: {:?} {control:?}",
                     self.interruption
                 );
                 self.phase = Phase::Interrupt {
-                    cancellations: *cancellations,
+                    focus_losses: root.focus_losses,
                     releases: *releases,
                 };
             }
             Phase::Interrupt {
-                cancellations,
+                focus_losses,
                 releases,
             } if !sample.held
                 && !sample.dragged
                 && !sample.primary_down
                 && match self.interruption {
-                    Interruption::Deactivate => root.cancellations > *cancellations,
+                    Interruption::Deactivate => root.focus_losses > *focus_losses,
                     Interruption::OutsideRelease => root.releases > *releases,
                 } =>
             {
                 if matches!(self.interruption, Interruption::Deactivate) {
-                    assert_eq!(root.releases, *releases, "cancel must precede real up");
+                    assert_eq!(
+                        root.releases, *releases,
+                        "focus loss must clear capture before a button release"
+                    );
                 }
                 announce("cancelled", control, sample);
                 self.phase = Phase::Tail {

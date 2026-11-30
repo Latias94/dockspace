@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::model::{
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, RootId,
@@ -12,12 +10,11 @@ use dockspace::runtime::{
     },
     paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
 };
-use egui_dockspace::{PaneResponse, PaneView};
+use egui_dockspace::{DockStyle, PaneResponse, PaneView, native_support};
 
+use super::test_support::{present_completed_output, run_pass};
 use super::*;
-use crate::host_frame::{NativeHostFrame, retain_window_input_state};
-use crate::mailbox::NativeHostBridge;
-use crate::viewport_map::NativeViewportMap;
+use crate::host_frame::paint_surface;
 
 const ROOT_SURFACE: SurfaceId = SurfaceId::new(1);
 const SURFACE: SurfaceId = SurfaceId::new(2);
@@ -63,21 +60,19 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
         ),
     ])
     .unwrap();
+    let style = DockStyle::default();
+    let instance = egui::Id::unique("minimized-workspace");
     let mut session = DockspaceSession::from_layout_with_presentation_config(
         layout,
         Default::default(),
-        egui_dockspace::DockStyle::default()
-            .presentation_config()
-            .unwrap(),
+        style.presentation_config().unwrap(),
     )
     .unwrap();
     session
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .unwrap();
     session
         .register_native_root(ROOT_SURFACE, HostWindowToken::new(1))
@@ -131,10 +126,6 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
         .native_surface_bindings_for_window(window)
         .find(|binding| binding.surface() == SURFACE)
         .unwrap();
-    let root_binding = session
-        .native_surface_bindings_for_window(window)
-        .find(|binding| binding.surface() == ROOT_SURFACE)
-        .unwrap();
     let mut measured = session
         .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .unwrap();
@@ -150,76 +141,55 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
         )
         .unwrap();
     measured.commit().unwrap();
+    let context = egui::Context::default();
+    let mut editor = Editor {
+        target: egui::Id::unique("minimized-editor"),
+        text: "original".into(),
+    };
     let mut frame = session
         .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .unwrap();
-    let execution = frame
-        .paint_plan(SURFACE)
-        .unwrap()
-        .unwrap()
-        .execute_surface_program(|_| Ok::<(), ()>(()))
-        .unwrap();
-    frame.confirm_surface_painted(execution).unwrap();
+    let (full_output, mut paint) = run_pass(
+        &context,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 480.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let paint = paint_surface(
+                &mut frame,
+                instance,
+                SURFACE,
+                ui,
+                &mut editor,
+                &style,
+                &egui_dockspace::DockInputConfig::default(),
+            )
+            .unwrap();
+            ui.memory_mut(|memory| memory.request_focus(editor.target));
+            paint
+        },
+    );
+    assert!(paint.confirm_into(&mut frame).unwrap());
     let output = frame
         .commit()
         .unwrap()
         .take_painted_outputs()
         .pop()
         .unwrap();
-    let artifact = output.presentation_artifact();
-
-    let context = egui::Context::default();
-    let mut editor = Editor {
-        target: egui::Id::unique("minimized-editor"),
-        text: "original".into(),
-    };
-    context
-        .run_ui(egui::RawInput::default(), |ui| {
-            editor.ui(EDITOR, ui);
-            ui.memory_mut(|memory| memory.request_focus(editor.target));
-        })
-        .drop_without_applying_deltas();
     let mut receivers = NativeReceiverStore::default();
-    receivers.presented.insert(
-        SURFACE,
-        vec![PresentedReceiverSet {
-            binding,
-            viewport: egui::ViewportId::ROOT,
-            pixels_per_point: f64::from(context.pixels_per_point()),
-            hit_authority: Arc::new(
-                context
-                    .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
-                    .unwrap(),
-            ),
-            artifact,
-            receivers: Vec::new(),
-            scroll_receivers: Vec::new(),
-            focus_bindings: vec![(EDITOR, editor.target)],
-        }],
-    );
-    session
-        .report_surface_presentation(output, SurfacePresentationResult::Presented)
-        .unwrap();
-    let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
-    bridge
-        .bind_viewport_route(
-            egui::ViewportId::ROOT,
-            winit::window::WindowId::from(1),
-            root_binding,
-        )
-        .unwrap();
-    let mut settled = NativeHostFrame::new(
-        session
-            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-            .unwrap(),
-        Arc::clone(&bridge),
+    present_completed_output(
         &mut receivers,
-        None,
+        &mut session,
+        &context,
+        full_output,
+        binding,
+        output,
+        &paint,
     );
-    settled
-        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-        .unwrap();
-    settled.commit().unwrap();
     assert!(session.presented_surface(SURFACE).is_some());
     assert!(
         !receivers
@@ -260,24 +230,21 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
             NativeWorkAreaRoster::Unknown,
         )
         .unwrap();
-    let mut skipped = NativeHostFrame::new(
-        session
-            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-            .unwrap(),
-        Arc::clone(&bridge),
-        &mut receivers,
-        None,
-    );
-    assert!(skipped.frame.presented_surface(SURFACE).is_none());
+    let mut skipped = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    let current = skipped.presented_surface(SURFACE);
+    assert!(current.is_none());
     assert!(
-        skipped
-            .presented_focus_bindings(SURFACE, egui::ViewportId::ROOT)
+        receivers
+            .presented_focus_bindings(SURFACE, egui::ViewportId::ROOT, current)
             .is_empty()
     );
     skipped
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
         .unwrap();
-    skipped.commit().unwrap();
+    let report = skipped.commit().unwrap();
+    receivers.commit_presentations(report.surface_presentation_commits());
     assert!(
         receivers.presented.is_empty(),
         "the minimized scene retires the prior receiver artifact"
@@ -314,19 +281,12 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
     for pass in 0..2 {
         context
             .run_ui(egui::RawInput::default(), |_| {
-                retain_window_input_state(
-                    &session,
-                    &context,
-                    egui::Id::unique("minimized-workspace"),
-                    // Pass both the original physical-window route tag and the
-                    // current placement binding across the two skipped passes.
-                    if pass == 0 {
-                        initial_root
-                    } else {
-                        root_binding
-                    },
-                    &editor,
-                );
+                // The window's committed roster remains authoritative while the next frame is suspended.
+                for placement in session.native_surface_bindings_for_window(window) {
+                    if let Some(surface) = session.view().surface(placement.surface()) {
+                        native_support::retain_skipped_surface_input_state(&context, instance, surface, &editor);
+                    }
+                }
                 assert!(
                     context.viewport(|viewport| viewport
                         .this_pass
@@ -336,11 +296,11 @@ fn minimized_surface_keeps_editor_focus_without_presented_receiver_authority() {
                 );
                 if pass == 1 {
                     assert_eq!(
-                        egui_dockspace::native_support::sample_host_focus(
+                        native_support::sample_host_focus(
                             &context,
                             session.view().surface(SURFACE).unwrap(),
                             &editor,
-                            egui::Id::unique("minimized-workspace"),
+                            instance,
                             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0)),
                             retained_focus,
                         ),

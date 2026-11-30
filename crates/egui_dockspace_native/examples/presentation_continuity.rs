@@ -1,7 +1,6 @@
 //! Finite real-renderer regression for blank frames while changing tabs and moving windows.
 //! Pass `--single-pass` to exercise retention when egui cannot repeat its measurement pass.
 
-use egui_dockspace_native::NativeCommand;
 use std::time::{Duration, Instant};
 
 use dockspace::model::{
@@ -10,9 +9,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::DockspaceSession;
-use eframe::egui;
 use egui_dockspace::{DockStyle, PaneView};
-use egui_dockspace_native::NativeDockspaceApp;
+use egui_dockspace_native::{
+    NativeActionReceipt, NativeCommand, NativeDockspaceApp, NativeFrame, NativeMultiviewApp,
+    NativeOutputKey, NativeRunOptions, NativeRuntimeError, current_native_output,
+    run_native_multiview,
+};
+use winit::{dpi::LogicalSize, window::Window};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const FIRST: ItemId = ItemId::new(1);
@@ -20,8 +23,13 @@ const SECOND: ItemId = ItemId::new(2);
 
 #[derive(Default)]
 struct Panes {
-    paints: usize,
-    last_bounds: Option<egui::Rect>,
+    paint: Option<PanePaint>,
+}
+
+struct PanePaint {
+    output: NativeOutputKey,
+    pass: u64,
+    bounds: egui::Rect,
 }
 
 impl PaneView for Panes {
@@ -30,51 +38,63 @@ impl PaneView for Panes {
     }
 
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> egui_dockspace::PaneResponse {
-        self.paints += 1;
-        self.last_bounds = Some(ui.max_rect());
+        let context = ui.ctx();
+        self.paint = Some(PanePaint {
+            output: current_native_output(context).expect("native pane output"),
+            pass: context.cumulative_pass_nr(),
+            bounds: ui.max_rect(),
+        });
         ui.heading(format!("Visible pane {}", item.get()));
         egui_dockspace::PaneResponse::default()
     }
 }
 
+#[derive(Clone, Copy)]
+struct HostRegion {
+    output: NativeOutputKey,
+    pass: u64,
+    bounds: egui::Rect,
+}
+
 struct ContinuityApp {
     dockspace: NativeDockspaceApp<Panes>,
-    started: Instant,
+    started: Option<Instant>,
+    region: Option<HostRegion>,
     seen_content: bool,
+    spacer: bool,
     selections: usize,
-    pending: Option<(ItemId, egui_dockspace_native::NativeActionReceipt)>,
+    pending: Option<(ItemId, NativeActionReceipt)>,
     moves: usize,
     moving_to: Option<egui::Pos2>,
     layout_changes: usize,
 }
 
-impl eframe::App for ContinuityApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        assert!(self.started.elapsed() < Duration::from_secs(15));
-        if self.layout_changes % 2 == 1 {
+impl NativeMultiviewApp for ContinuityApp {
+    type Panes = Panes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
+        assert!(self.started.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(15));
+        let output = current_native_output(ui.ctx()).expect("native root output");
+        let first_pass = self.region.is_none_or(|region| region.output != output);
+        if first_pass {
+            self.check_previous_output();
+            self.spacer = self.layout_changes % 2 == 1;
+        }
+        if self.spacer {
             ui.add_space(80.0);
         }
-        let available = ui.available_rect_before_wrap();
-        let before = self.dockspace.with_panes(|panes| panes.paints);
-        self.dockspace.ui(ui, frame);
-        let painted = self.dockspace.with_panes(|panes| panes.paints) != before;
-        assert!(
-            !self.seen_content
-                || painted
-                || self.dockspace.current_output_is_retained()
-                || ui.ctx().will_discard(),
-            "a visible dockspace must paint its pane content or retain its previous framebuffer; selection {} produced a blank frame",
-            self.selections,
-        );
-        self.seen_content |= painted;
-        if painted {
-            let bounds = self
-                .dockspace
-                .with_panes(|panes| panes.last_bounds.unwrap());
-            assert!(
-                available.contains_rect(bounds),
-                "pane geometry must follow the current host Ui: {bounds:?} outside {available:?}",
-            );
+        self.region = Some(HostRegion {
+            output,
+            pass: ui.ctx().cumulative_pass_nr(),
+            bounds: ui.available_rect_before_wrap(),
+        });
+        frame.show(ui);
+        if !first_pass {
+            return;
         }
         assert!(self.dockspace.error_kind().is_none());
         if let Some((target, receipt)) = &self.pending {
@@ -138,11 +158,39 @@ impl eframe::App for ContinuityApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
-fn main() -> eframe::Result {
+impl ContinuityApp {
+    fn check_previous_output(&mut self) {
+        let Some(region) = self.region else { return };
+        let painted = self.dockspace.with_panes(|panes| {
+            panes
+                .paint
+                .as_ref()
+                .filter(|paint| paint.output == region.output && paint.pass == region.pass)
+                .map(|paint| paint.bounds)
+        });
+        if let Some(bounds) = painted {
+            assert!(
+                region.bounds.contains_rect(bounds),
+                "pane geometry must follow the current host Ui: {bounds:?} outside {:?}",
+                region.bounds,
+            );
+        }
+        if self.dockspace.is_surface_presented(SURFACE) && self.dockspace.is_quiescent() {
+            assert!(
+                !self.seen_content || painted.is_some(),
+                "a settled visible dockspace must paint its content; selection {} produced an empty pass",
+                self.selections,
+            );
+            self.seen_content |= painted.is_some();
+        }
+    }
+}
+
+fn main() -> Result<(), NativeRuntimeError> {
     let single_pass = std::env::args().any(|argument| argument == "--single-pass");
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
@@ -164,30 +212,27 @@ fn main() -> eframe::Result {
         style,
     )
     .unwrap();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([640.0, 480.0]),
-        native_host: Some(dockspace.native_host_handler()),
+    let options = NativeRunOptions {
+        window: Window::default_attributes()
+            .with_title("Dockspace presentation continuity regression")
+            .with_inner_size(LogicalSize::new(640.0, 480.0)),
         ..Default::default()
     };
-    eframe::run_native(
-        "Dockspace presentation continuity regression",
-        options,
-        Box::new(move |creation| {
-            if single_pass {
-                creation
-                    .egui_ctx
-                    .options_mut(|options| options.max_passes = 1.try_into().unwrap());
-            }
-            Ok(Box::new(ContinuityApp {
-                dockspace,
-                started: Instant::now(),
-                seen_content: false,
-                selections: 0,
-                pending: None,
-                moves: 0,
-                moving_to: None,
-                layout_changes: 0,
-            }))
-        }),
-    )
+    let context = egui::Context::default();
+    if single_pass {
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    }
+    let mut app = ContinuityApp {
+        dockspace,
+        started: None,
+        region: None,
+        seen_content: false,
+        spacer: false,
+        selections: 0,
+        pending: None,
+        moves: 0,
+        moving_to: None,
+        layout_changes: 0,
+    };
+    run_native_multiview(options, context, &mut app)
 }

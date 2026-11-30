@@ -15,19 +15,18 @@ use dockspace::runtime::{
     },
     paint::{
         DockspaceReceiverRole, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+        SurfaceUnavailableReason, UniformSurfaceMetrics,
     },
     pointer::{
         DockspaceManipulationDelivery, DockspaceManipulationStatus, PointerButton, PointerId,
     },
 };
-use egui_dockspace::DockStyle;
+use egui_dockspace::{DockInputConfig, DockStyle};
 
+use super::test_support::{present_completed_output, run_pass};
 use super::tests::TestPanes;
 use super::*;
-use crate::host_frame::NativeHostFrame;
-use crate::mailbox::NativeHostBridge;
-use crate::viewport_map::NativeViewportMap;
+use crate::host_frame::paint_surface;
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 
@@ -67,9 +66,7 @@ impl SplitterFixture {
             .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
             .unwrap();
         session
-            .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-                eframe::NativeWindowingBackend::Windows,
-            ))
+            .configure_managed_native_capabilities(super::test_support::managed_capabilities())
             .unwrap();
         session
             .register_native_root(SURFACE, HostWindowToken::new(1))
@@ -107,105 +104,92 @@ impl SplitterFixture {
     fn publish(&mut self) -> (LogicalRect, LogicalRect) {
         let screen =
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0) / self.zoom);
-        let mut painted = None;
-        let mut output = None;
-        let mut splitter = None;
-        let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
-        self.context
-            .run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let mut frame = NativeHostFrame::new_with_input(
-                        self.session
-                            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                            .unwrap(),
-                        egui_dockspace::DockInputConfig {
-                            splitter_double_click: self
-                                .equalize
-                                .then_some(egui_dockspace::SplitterDoubleClick::Equalize),
-                            ..Default::default()
-                        },
-                        Arc::clone(&bridge),
-                        &mut self.store,
-                        None,
-                    );
-                    frame
-                        .frame
-                        .measure_surface(
-                            SURFACE,
-                            UniformSurfaceMetrics::new(
-                                LogicalRect::new(
-                                    0.0,
-                                    0.0,
-                                    f64::from(screen.width()),
-                                    f64::from(screen.height()),
-                                )
-                                .unwrap(),
-                                LogicalSize::new(32.0, 24.0).unwrap(),
-                                80.0,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap();
-                    frame
-                        .frame
-                        .paint_plan(SURFACE)
-                        .unwrap()
-                        .unwrap()
-                        .visit_surface_program(|step| {
-                            if let SurfacePaintProgramStep::Operation {
-                                operation: SurfacePaintProgramOperation::Splitter(record),
-                                ..
-                            } = step
-                            {
-                                assert!(record.operable());
-                                assert!(
-                                    splitter
-                                        .replace((record.hit_bounds(), record.draw_bounds()))
-                                        .is_none()
-                                );
-                            }
-                            Ok::<_, ()>(())
-                        })
-                        .unwrap();
-                    let mut paint = frame
-                        .paint_surface(
-                            egui::Id::unique("native-splitter-lanes"),
-                            SURFACE,
-                            ui,
-                            &mut TestPanes,
-                            &DockStyle::default(),
-                        )
-                        .unwrap();
-                    assert!(paint.confirm_into(&mut frame.frame).unwrap());
-                    frame
-                        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-                        .unwrap();
-                    output = frame.commit().unwrap().take_painted_outputs().pop();
-                    painted = Some(paint);
-                },
-            )
-            .drop_without_applying_deltas();
-        let paint = painted.unwrap();
-        let output = output.unwrap();
-        super::test_support::present_completed_output(
-            &mut self.store,
-            &self.context,
-            self.zoom,
-            self.binding,
-            &output,
-            &paint,
-        )
-        .unwrap();
-        self.session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        let mut frame = self
+            .session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
             .unwrap();
-        let report = idle(&mut self.session);
-        self.store
-            .commit_presentations(report.surface_presentation_commits());
+        frame
+            .measure_surface(
+                SURFACE,
+                UniformSurfaceMetrics::new(
+                    LogicalRect::new(
+                        0.0,
+                        0.0,
+                        f64::from(screen.width()),
+                        f64::from(screen.height()),
+                    )
+                    .unwrap(),
+                    LogicalSize::new(32.0, 24.0).unwrap(),
+                    80.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut splitter = None;
+        frame
+            .paint_plan(SURFACE)
+            .unwrap()
+            .unwrap()
+            .visit_surface_program(|step| {
+                if let SurfacePaintProgramStep::Operation {
+                    operation: SurfacePaintProgramOperation::Splitter(record),
+                    ..
+                } = step
+                {
+                    assert!(record.operable());
+                    assert!(
+                        splitter
+                            .replace((record.hit_bounds(), record.draw_bounds()))
+                            .is_none()
+                    );
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        let input = DockInputConfig {
+            splitter_double_click: self
+                .equalize
+                .then_some(egui_dockspace::SplitterDoubleClick::Equalize),
+            ..Default::default()
+        };
+        let (full_output, mut paint) = run_pass(
+            &self.context,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                paint_surface(
+                    &mut frame,
+                    egui::Id::unique("native-splitter-lanes"),
+                    SURFACE,
+                    ui,
+                    &mut TestPanes,
+                    &DockStyle::default(),
+                    &input,
+                )
+                .unwrap()
+            },
+        );
+        assert!(paint.confirm_into(&mut frame).unwrap());
+        frame
+            .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+            .unwrap();
+        let output = frame
+            .commit()
+            .unwrap()
+            .take_painted_outputs()
+            .pop()
+            .unwrap();
+        present_completed_output(
+            &mut self.store,
+            &mut self.session,
+            &self.context,
+            full_output,
+            self.binding,
+            output,
+            &paint,
+        );
         assert_eq!(self.store.presented[&SURFACE].len(), 1);
         splitter.unwrap()
     }
@@ -442,9 +426,7 @@ fn scroll_area_pane_clears_native_hover_over_text_and_empty_space_while_undeclar
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Wayland,
-        ))
+        .configure_managed_native_capabilities(super::test_support::local_capabilities())
         .unwrap();
     session
         .register_native_root(SURFACE, HostWindowToken::new(1))
@@ -469,72 +451,61 @@ fn scroll_area_pane_clears_native_hover_over_text_and_empty_space_while_undeclar
     idle(&mut session);
     let context = egui::Context::default();
     let mut store = NativeReceiverStore::default();
-    let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0));
     let mut panes = ConsolePane {
         include_undeclared_button: true,
         button_center: None,
     };
     for _ in 0..3 {
-        let mut painted = None;
-        let mut output = None;
-        context
-            .run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let mut frame = NativeHostFrame::new_with_input(
-                        session
-                            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                            .unwrap(),
-                        Default::default(),
-                        Arc::clone(&bridge),
-                        &mut store,
-                        None,
-                    );
-                    frame
-                        .frame
-                        .measure_surface(
-                            SURFACE,
-                            UniformSurfaceMetrics::new(
-                                LogicalRect::new(0.0, 0.0, 1280.0, 820.0).unwrap(),
-                                LogicalSize::new(32.0, 24.0).unwrap(),
-                                80.0,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap();
-                    let mut paint = frame
-                        .paint_surface(
-                            egui::Id::unique("scroll-area-hover-clearance"),
-                            SURFACE,
-                            ui,
-                            &mut panes,
-                            &DockStyle::default(),
-                        )
-                        .unwrap();
-                    assert!(paint.confirm_into(&mut frame.frame).unwrap());
-                    frame
-                        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-                        .unwrap();
-                    output = frame.commit().unwrap().take_painted_outputs().pop();
-                    painted = Some(paint);
-                },
-            )
-            .drop_without_applying_deltas();
-        let paint = painted.unwrap();
-        let output = output.unwrap();
-        super::test_support::present_completed_output(
-            &mut store, &context, 1.0, binding, &output, &paint,
-        )
-        .unwrap();
-        session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        let mut frame = session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
             .unwrap();
-        let report = idle(&mut session);
-        store.commit_presentations(report.surface_presentation_commits());
+        frame
+            .measure_surface(
+                SURFACE,
+                UniformSurfaceMetrics::new(
+                    LogicalRect::new(0.0, 0.0, 1280.0, 820.0).unwrap(),
+                    LogicalSize::new(32.0, 24.0).unwrap(),
+                    80.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let (full_output, mut paint) = run_pass(
+            &context,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                paint_surface(
+                    &mut frame,
+                    egui::Id::unique("scroll-area-hover-clearance"),
+                    SURFACE,
+                    ui,
+                    &mut panes,
+                    &DockStyle::default(),
+                    &DockInputConfig::default(),
+                )
+                .unwrap()
+            },
+        );
+        assert!(paint.confirm_into(&mut frame).unwrap());
+        let output = frame
+            .commit()
+            .unwrap()
+            .take_painted_outputs()
+            .pop()
+            .unwrap();
+        present_completed_output(
+            &mut store,
+            &mut session,
+            &context,
+            full_output,
+            binding,
+            output,
+            &paint,
+        );
     }
 
     let entry = &store.presented[&SURFACE][0];
@@ -607,9 +578,7 @@ fn empty_central_placeholder_declared_content_clears_native_hover_while_undeclar
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Wayland,
-        ))
+        .configure_managed_native_capabilities(super::test_support::local_capabilities())
         .unwrap();
     session
         .register_native_root(SURFACE, HostWindowToken::new(1))
@@ -635,71 +604,60 @@ fn empty_central_placeholder_declared_content_clears_native_hover_while_undeclar
     let mut store = NativeReceiverStore::default();
     let context = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
-    let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
     let mut panes = PlaceholderPanes {
         declared_center: None,
         undeclared_center: None,
     };
     for _ in 0..3 {
-        let mut painted = None;
-        let mut output = None;
-        context
-            .run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let mut frame = NativeHostFrame::new_with_input(
-                        session
-                            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                            .unwrap(),
-                        Default::default(),
-                        Arc::clone(&bridge),
-                        &mut store,
-                        None,
-                    );
-                    frame
-                        .frame
-                        .measure_surface(
-                            SURFACE,
-                            UniformSurfaceMetrics::new(
-                                LogicalRect::new(0.0, 0.0, 640.0, 400.0).unwrap(),
-                                LogicalSize::new(32.0, 24.0).unwrap(),
-                                80.0,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap();
-                    let mut paint = frame
-                        .paint_surface(
-                            egui::Id::unique("empty-central-hover-clearance"),
-                            SURFACE,
-                            ui,
-                            &mut panes,
-                            &style,
-                        )
-                        .unwrap();
-                    assert!(paint.confirm_into(&mut frame.frame).unwrap());
-                    frame
-                        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-                        .unwrap();
-                    output = frame.commit().unwrap().take_painted_outputs().pop();
-                    painted = Some(paint);
-                },
-            )
-            .drop_without_applying_deltas();
-        let paint = painted.unwrap();
-        let output = output.unwrap();
-        super::test_support::present_completed_output(
-            &mut store, &context, 1.0, binding, &output, &paint,
-        )
-        .unwrap();
-        session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        let mut frame = session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
             .unwrap();
-        let report = idle(&mut session);
-        store.commit_presentations(report.surface_presentation_commits());
+        frame
+            .measure_surface(
+                SURFACE,
+                UniformSurfaceMetrics::new(
+                    LogicalRect::new(0.0, 0.0, 640.0, 400.0).unwrap(),
+                    LogicalSize::new(32.0, 24.0).unwrap(),
+                    80.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let (full_output, mut paint) = run_pass(
+            &context,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                paint_surface(
+                    &mut frame,
+                    egui::Id::unique("empty-central-hover-clearance"),
+                    SURFACE,
+                    ui,
+                    &mut panes,
+                    &style,
+                    &DockInputConfig::default(),
+                )
+                .unwrap()
+            },
+        );
+        assert!(paint.confirm_into(&mut frame).unwrap());
+        let output = frame
+            .commit()
+            .unwrap()
+            .take_painted_outputs()
+            .pop()
+            .unwrap();
+        present_completed_output(
+            &mut store,
+            &mut session,
+            &context,
+            full_output,
+            binding,
+            output,
+            &paint,
+        );
     }
 
     let entry = &store.presented[&SURFACE][0];

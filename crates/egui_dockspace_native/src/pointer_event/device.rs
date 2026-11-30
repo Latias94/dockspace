@@ -19,8 +19,6 @@ pub(super) enum NativePointerDeviceEntry {
     Live(NativePointerDeviceState),
     /// Late callbacks cannot reuse this identity without an explicit start.
     Removed,
-    /// A cancelled phaseful scroll ignores tails until an explicit start.
-    ScrollTail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,45 +47,6 @@ pub(super) struct NativePointerDeviceState {
 }
 
 impl NativePointerTranslator {
-    /// Counts inline storage, device/tombstone entries and button entries.
-    /// B-tree node and allocator overhead are excluded.
-    pub(crate) fn owned_data_capacity_bytes(&self) -> usize {
-        let bytes = size_of::<Self>().saturating_add(self.devices.len().saturating_mul(
-            size_of::<NativeInputDeviceKey>() + size_of::<NativePointerDeviceEntry>(),
-        ));
-        self.devices.values().fold(bytes, |bytes, entry| {
-            let NativePointerDeviceEntry::Live(device) = entry else {
-                return bytes;
-            };
-            bytes.saturating_add(device.mouse.owned_button_capacity_bytes())
-        })
-    }
-
-    /// Promises the current dynamic data and its overlapping retry candidate.
-    /// The permanent inline translator is counted by its coordinator owner.
-    pub(crate) fn reserved_translation_capacity_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(
-            self.owned_data_capacity_bytes()
-                .saturating_sub(size_of::<Self>())
-                .saturating_mul(2),
-        )
-    }
-
-    /// One callback can add at most one device and one button, in both copies.
-    /// Existing terminal transitions only replace entries in place.
-    pub(crate) const fn callback_translation_capacity_bytes() -> usize {
-        2 * (size_of::<NativeInputDeviceKey>()
-            + size_of::<NativePointerDeviceEntry>()
-            + NativeMouseState::button_slot_capacity_bytes())
-    }
-
-    pub(crate) fn can_coalesce_idle_cursor_moves(&self) -> bool {
-        self.devices.values().all(|entry| match entry {
-            NativePointerDeviceEntry::Live(device) => device.is_idle(),
-            NativePointerDeviceEntry::Removed | NativePointerDeviceEntry::ScrollTail => true,
-        })
-    }
-
     /// Finds an existing winit mouse device and its original Primary identity, if supplied.
     ///
     /// Native stationary continuations require an ongoing Primary press. This lookup
@@ -135,24 +94,6 @@ impl NativePointerTranslator {
         }
     }
 
-    /// Forgets adapter state after core overload cancellation commits.
-    ///
-    /// Core already terminated the semantic streams. Only phaseful scroll
-    /// lanes retain their existing slot until the next explicit start.
-    pub(crate) fn finish_overload_cancellation(&mut self) {
-        self.devices.retain(|_, entry| match entry {
-            NativePointerDeviceEntry::Live(device) => {
-                if matches!(device.scroll, NativeScrollState::Idle) {
-                    false
-                } else {
-                    *entry = NativePointerDeviceEntry::ScrollTail;
-                    true
-                }
-            }
-            NativePointerDeviceEntry::Removed | NativePointerDeviceEntry::ScrollTail => true,
-        });
-    }
-
     /// Installs local tail suppression after core records binding retirement.
     ///
     /// Touch tombstones and cancelled mouse buttons reuse their original slots;
@@ -187,6 +128,7 @@ impl NativePointerTranslator {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn references_binding(&self, binding: NativeWindowBinding) -> bool {
         self.devices.values().any(|entry| {
             matches!(entry, NativePointerDeviceEntry::Live(device) if device.references_binding(binding))
@@ -220,7 +162,7 @@ impl NativePointerTranslator {
         };
         match entry {
             NativePointerDeviceEntry::Live(device) => Some(device),
-            NativePointerDeviceEntry::Removed | NativePointerDeviceEntry::ScrollTail => {
+            NativePointerDeviceEntry::Removed => {
                 unreachable!("device enrollment installs a live identity")
             }
         }
@@ -249,14 +191,6 @@ impl NativePointerDeviceState {
         }
     }
 
-    pub(super) fn is_idle(&self) -> bool {
-        self.mouse.is_idle()
-            && matches!(
-                self.scroll,
-                NativeScrollState::Idle | NativeScrollState::Retired { .. }
-            )
-    }
-
     pub(super) fn retire_binding(&mut self, binding: NativeWindowBinding) -> bool {
         let mouse_retired = self.mouse.retire_binding(binding);
         let scroll_retired = matches!(
@@ -274,6 +208,7 @@ impl NativePointerDeviceState {
         mouse_retired || scroll_retired
     }
 
+    #[cfg(test)]
     pub(super) fn references_binding(&self, binding: NativeWindowBinding) -> bool {
         self.mouse.references_binding(binding)
             || matches!(

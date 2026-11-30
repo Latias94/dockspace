@@ -1,35 +1,41 @@
-//! Translation from callback-time winit pointer facts into core native input.
+//! Synchronous input routing and normalization for the native docking session.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use egui_dockspace::DockInputConfig;
+use egui_winit::egui;
 
 use dockspace::geometry::PhysicalPoint;
 use dockspace::runtime::{
+    DockspaceRuntimeError, DockspaceSession,
     native::{
-        NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalToDesktopHandoff,
-        NativePointerEvent, NativePointerHover, NativePointerInput, NativePointerOwner,
-        NativeWindowBinding, NativeWorkAreaBinding,
+        NativeDesktopPointerLocation, NativeDesktopPosition, NativeLocalGeometry,
+        NativeLocalToDesktopHandoff, NativePointerEvent, NativePointerHover, NativePointerInput,
+        NativePointerOwner, NativeWindowBinding, NativeWindows, NativeWorkAreaBinding,
     },
     pointer::{
         PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
         ScrollDelta,
     },
 };
-use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
-use winit::keyboard::ModifiersState;
+use winit::event::{DeviceId, ElementState, MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{Window, WindowId};
 
+use crate::error::{NativeHostProtocolError, NativeRuntimeError};
 use crate::event::{
     CapturedNativePointerLocation, NativePointerRouteSnapshot, NativePointerRoutes,
-    NativeWindowEventClass, NativeWindowEventRecord,
+    NativeWindowEventRecord, live_window_binding, local_geometry, pointer_facts,
 };
+use crate::pointer_capture::{CaptureSource, NativePointerCapture};
+use crate::pointer_observation::NativeStationaryPointer;
+use crate::work_area::NativeWorkAreas;
 
 use self::device::{
     NativeInputDeviceKey, NativePointerDeviceEntry, pointer_device, starts_reused_device_stream,
 };
-#[cfg(test)]
-use self::device::{NativePhysicalDeviceKey, pointer_device_for_physical};
 use self::mouse::MouseTransition;
 use self::scroll::{delta_value, scroll_delta_is_finite};
 
@@ -37,13 +43,244 @@ mod device;
 mod mouse;
 mod scroll;
 
+pub(crate) struct NativePointerContext<'a, R> {
+    pub(crate) windows: &'a NativeWindows<WindowId, R>,
+    pub(crate) session: &'a mut DockspaceSession,
+    pub(crate) config: &'a DockInputConfig,
+    pub(crate) work_areas: &'a NativeWorkAreas,
+    /// Observation time measured from the runner's monotonic start.
+    pub(crate) now: Duration,
+}
+
+impl<R> NativePointerContext<'_, R> {
+    pub(crate) fn binding(&self, window: WindowId) -> Option<NativeWindowBinding> {
+        live_window_binding(self.windows, self.session, window)
+    }
+
+    pub(crate) fn window_id(&self, binding: NativeWindowBinding) -> Option<WindowId> {
+        let (_, id, _) = self
+            .windows
+            .iter()
+            .find(|(current, _, _)| *current == binding)?;
+        (self.binding(id) == Some(binding)).then_some(id)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NativePointerState {
+    translator: NativePointerTranslator,
+    capture: NativePointerCapture,
+    stationary: NativeStationaryPointer,
+    modifiers: BTreeMap<NativeWindowBinding, ModifiersState>,
+}
+
+impl NativePointerState {
+    /// Records ordered input for a window still owned by this exact binding.
+    /// Returns whether the session accepted new input.
+    /// Commit earlier input before delivering an ordered keyboard shortcut.
+    pub(crate) fn record_event<R>(
+        &mut self,
+        binding: NativeWindowBinding,
+        window: &Window,
+        event: &WindowEvent,
+        modifiers: ModifiersState,
+        cx: NativePointerContext<'_, R>,
+    ) -> Result<bool, NativeRuntimeError> {
+        if cx.binding(window.id()) != Some(binding) {
+            return Ok(false);
+        }
+        let geometry = pointer_facts(event)
+            .filter(|facts| facts.geometry.is_some())
+            .and_then(|_| local_geometry(window.inner_size(), window.scale_factor()));
+        self.record_bound_event(binding, event, modifiers, geometry, cx)
+    }
+
+    fn record_bound_event<R>(
+        &mut self,
+        binding: NativeWindowBinding,
+        event: &WindowEvent,
+        modifiers: ModifiersState,
+        geometry: Option<NativeLocalGeometry>,
+        cx: NativePointerContext<'_, R>,
+    ) -> Result<bool, NativeRuntimeError> {
+        let modifiers = self.modifiers.get(&binding).copied().unwrap_or(modifiers);
+        match event {
+            WindowEvent::ModifiersChanged(observed) => {
+                // Check ingress capacity for both directives before recording either one.
+                if cx
+                    .session
+                    .prepare_native_pointer_capacity()?
+                    .is_some_and(|capacity| capacity < 2)
+                {
+                    return Err(NativeHostProtocolError::InputStorageUnavailable.into());
+                }
+                let observed = observed.state();
+                let modifiers = egui_modifiers(observed);
+                cx.session
+                    .report_native_docking_enabled(binding, cx.config.docking_enabled(modifiers))?;
+                cx.session.report_native_group_dock_mode(
+                    binding,
+                    cx.config.tab_group_dock_mode(modifiers),
+                )?;
+                self.modifiers.insert(binding, observed);
+                return Ok(true);
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                let Some((pointer, _)) = cx.session.native_pointer_gesture_source() else {
+                    return Ok(false);
+                };
+                if key_from_event(event)
+                    .is_some_and(|key| cx.config.cancel_matches(key, egui_modifiers(modifiers)))
+                {
+                    self.cancel_pointer(pointer, cx.session, cx.now)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            WindowEvent::Focused(false) => {
+                self.modifiers.remove(&binding);
+                return Ok(false);
+            }
+            _ => {}
+        }
+        let Some(device) = pointer_device(event) else {
+            return Ok(false);
+        };
+
+        let record = NativeWindowEventRecord::new(event, cx.session, binding, geometry, |window| {
+            cx.binding(window)
+        });
+        let previous = self.translator.devices.get(&device).cloned();
+        let counters = (
+            self.translator.next_device_identity,
+            self.translator.next_scroll_sequence,
+        );
+        let translation = self.translator.translate_captured_with_input(
+            &record,
+            cx.now,
+            cx.config,
+            modifiers,
+            |point| cx.work_areas.binding_at(cx.session, point),
+        );
+        let result = match translation {
+            NativePointerTranslation::NotPointer | NativePointerTranslation::Ignored => Ok(false),
+            NativePointerTranslation::Input(input) => {
+                cx.session.record_native_pointer(input).map(|()| true)
+            }
+            NativePointerTranslation::Restart { cancelled, pressed } => cx
+                .session
+                .record_native_pointer_batch([cancelled, pressed])
+                .map(|()| true),
+        };
+        if result.is_err() {
+            // Core declined the edge, so the same raw event may still be retried.
+            if let Some(entry) = previous {
+                self.translator.devices.insert(device, entry);
+            } else {
+                self.translator.devices.remove(&device);
+            }
+            (
+                self.translator.next_device_identity,
+                self.translator.next_scroll_sequence,
+            ) = counters;
+        } else if let Some(observed) = record.pointer_modifiers() {
+            self.modifiers.insert(binding, observed);
+        }
+        result.map_err(Into::into)
+    }
+
+    fn cancel_pointer(
+        &mut self,
+        pointer: PointerId,
+        session: &mut DockspaceSession,
+        now: Duration,
+    ) -> Result<(), DockspaceRuntimeError> {
+        // Keyboard delivery supplies neither pointer position nor capture.
+        session.record_native_pointer(
+            NativePointerInput::new(
+                pointer,
+                NativePointerEvent::StreamCancelled(PointerCancelReason::ExplicitCancellation),
+                NativeDesktopPointerLocation::new(
+                    NativeDesktopPosition::Unknown,
+                    NativePointerHover::Unknown,
+                    None,
+                ),
+                NativePointerOwner::Unknown,
+                NativePointerOwner::Unknown,
+            )
+            .with_metadata(PointerEventMetadata::new(PointerDeviceKind::Unknown, now)),
+        )?;
+        self.translator.finish_pointer_cancellation(pointer);
+        Ok(())
+    }
+
+    /// Reconciles capture and samples a due continuation after the native queue has drained.
+    pub(crate) fn stationary<R>(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        cx: NativePointerContext<'_, R>,
+    ) -> Result<bool, DockspaceRuntimeError> {
+        if cx.session.has_pending_native_input() {
+            return Ok(false);
+        }
+        let request = cx.session.native_pointer_capture_request();
+        let source = request.and_then(|request| {
+            let (device, press) = self.translator.mouse_press_for_pointer(request.pointer())?;
+            let window = cx.window_id(request.source_binding().window())?;
+            Some(CaptureSource {
+                window,
+                device,
+                press: press?,
+            })
+        });
+        self.capture.update(event_loop, request, source, cx.now);
+        self.stationary
+            .sample(event_loop, &self.translator, &self.capture, request, cx)
+    }
+
+    /// Returns the next wake on the same run-relative clock used for event recording.
+    pub(crate) fn next_deadline(&self, session: &DockspaceSession) -> Option<Duration> {
+        self.capture.next_deadline().or_else(|| {
+            let continuation = session.native_pointer_continuation()?;
+            self.stationary
+                .next_sample(
+                    continuation,
+                    &self.translator,
+                    &self.capture,
+                    session.native_pointer_capture_request(),
+                )
+                .map(|(_, deadline)| deadline)
+        })
+    }
+
+    /// Raw device IDs need not match the virtual devices attached to window events.
+    pub(crate) fn remove_device(
+        &mut self,
+        _device: DeviceId,
+        session: &mut DockspaceSession,
+    ) -> Result<(), DockspaceRuntimeError> {
+        session.report_native_input_device_removal()?;
+        self.translator.forget_removed_devices();
+        Ok(())
+    }
+
+    /// Ends local input tracking for an exact window removed from routing.
+    pub(crate) fn retire_binding(&mut self, binding: NativeWindowBinding) {
+        self.translator.retire_binding(binding);
+        self.capture.retire_binding(binding);
+        self.modifiers.remove(&binding);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NativePointerTranslator {
     devices: BTreeMap<NativeInputDeviceKey, NativePointerDeviceEntry>,
     next_device_identity: u64,
     next_scroll_sequence: u64,
-    #[cfg(test)]
-    translation_clock_cost: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,34 +296,21 @@ pub(crate) enum NativePointerTranslation {
 }
 
 impl NativePointerTranslator {
-    /// Charges completed callback work to the fixture's existing nanosecond clock.
-    /// Clock reads remain pure, and cloned retry candidates share the same source.
-    #[cfg(test)]
-    pub(crate) fn set_translation_clock_cost_for_test(
-        &mut self,
-        ticks: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        cost_nanos: u64,
-    ) {
-        self.translation_clock_cost = Some((ticks, cost_nanos));
-    }
-
     pub(crate) fn translate(
         &mut self,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         resolve_work_area: impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {
-        if NativeWindowEventClass::classify(record.event()) != NativeWindowEventClass::Pointer {
+        let Some(device) = pointer_device(record.event()) else {
             return NativePointerTranslation::NotPointer;
-        }
-        let device = pointer_device(record.event())
-            .expect("pointer event classification and device extraction must stay aligned");
+        };
         self.translate_for_device(record, device, resolve_work_area)
     }
 
     #[cfg(test)]
     pub(crate) fn translate_captured(
         &mut self,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         captured_at: Duration,
         resolve_work_area: impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {
@@ -99,10 +323,10 @@ impl NativePointerTranslator {
         )
     }
 
-    /// Retains the journal's original observation time across delayed replay.
+    /// Records this callback's observation time and event-time gesture directives.
     pub(crate) fn translate_captured_with_input(
         &mut self,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         captured_at: Duration,
         config: &DockInputConfig,
         window_modifiers: ModifiersState,
@@ -110,14 +334,6 @@ impl NativePointerTranslator {
     ) -> NativePointerTranslation {
         let starts_primary_press = self.starts_primary_press(record.event());
         let translation = self.translate(record, resolve_work_area);
-        #[cfg(test)]
-        if let Some((ticks, cost)) = &self.translation_clock_cost {
-            let _ = ticks.try_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |current| Some(current.saturating_add(*cost)),
-            );
-        }
         if matches!(
             translation,
             NativePointerTranslation::NotPointer | NativePointerTranslation::Ignored
@@ -189,7 +405,7 @@ impl NativePointerTranslator {
                 NativePointerDeviceEntry::Live(device) => {
                     device.mouse.starts_primary_press(primary_press.as_ref())
                 }
-                NativePointerDeviceEntry::Removed | NativePointerDeviceEntry::ScrollTail => true,
+                NativePointerDeviceEntry::Removed => true,
             })
         } else {
             !matches!(
@@ -200,36 +416,16 @@ impl NativePointerTranslator {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn translate_for_test_device(
-        &mut self,
-        record: &NativeWindowEventRecord,
-        device: u64,
-        resolve_work_area: impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
-    ) -> NativePointerTranslation {
-        if NativeWindowEventClass::classify(record.event()) != NativeWindowEventClass::Pointer {
-            return NativePointerTranslation::NotPointer;
-        }
-        let device =
-            pointer_device_for_physical(record.event(), NativePhysicalDeviceKey::Test(device))
-                .expect(
-                    "pointer event classification and test-device extraction must stay aligned",
-                );
-        self.translate_for_device(record, device, resolve_work_area)
-    }
-
     fn translate_for_device(
         &mut self,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         device: NativeInputDeviceKey,
         mut resolve_work_area: impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {
-        let routes = record.pointer_routes().unwrap_or_else(|| {
-            NativePointerRoutes::from_binding(record.binding().map(|binding| binding.window()))
-        });
+        let routes = record.pointer_routes();
         if matches!(
             self.devices.get(&device),
-            Some(NativePointerDeviceEntry::Removed | NativePointerDeviceEntry::ScrollTail)
+            Some(NativePointerDeviceEntry::Removed)
         ) && !starts_reused_device_stream(record.event())
         {
             return NativePointerTranslation::Ignored;
@@ -296,7 +492,7 @@ impl NativePointerTranslator {
     fn touch(
         &mut self,
         device: NativeInputDeviceKey,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         routes: NativePointerRoutes,
         resolve_work_area: &mut impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {
@@ -350,7 +546,7 @@ impl NativePointerTranslator {
         &mut self,
         device: NativeInputDeviceKey,
         event: NativePointerEvent,
-        record: &NativeWindowEventRecord,
+        record: &NativeWindowEventRecord<'_>,
         routes: NativePointerRoutes,
         resolve_work_area: &mut impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
     ) -> NativePointerTranslation {
@@ -369,8 +565,7 @@ impl NativePointerTranslator {
         }
         let pressed = native_input(device.pointer, event, record, routes, resolve_work_area);
         if transition == MouseTransition::CancelThenPress {
-            // The same callback owns both edges. The coordinator admits them as
-            // one batch before publishing this candidate translator state.
+            // The same callback owns both edges, so core admits them as one batch.
             NativePointerTranslation::Restart {
                 cancelled: native_input(
                     device.pointer,
@@ -392,52 +587,44 @@ impl NativePointerTranslator {
 fn native_input(
     pointer: PointerId,
     event: NativePointerEvent,
-    record: &NativeWindowEventRecord,
+    record: &NativeWindowEventRecord<'_>,
     routes: NativePointerRoutes,
     resolve_work_area: &mut impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
 ) -> NativePointerInput {
-    let delivery = native_owner(routes.delivery());
-    let capture = native_owner(routes.capture());
-    match record
-        .pointer_location()
-        .unwrap_or(CapturedNativePointerLocation::Desktop)
-    {
-        CapturedNativePointerLocation::Desktop => NativePointerInput::new(
-            pointer,
-            event,
-            native_desktop_location(record, routes, resolve_work_area),
-            delivery,
-            capture,
-        ),
+    let delivery = routes.delivery().owner();
+    let capture = routes.capture().owner();
+    let mut desktop_location = || {
+        let position = match record.event() {
+            WindowEvent::CursorMoved { facts, .. }
+            | WindowEvent::MouseInput { facts, .. }
+            | WindowEvent::MouseWheel { facts, .. } => facts.desktop_position,
+            _ => None,
+        };
+        native_desktop_location(position, routes.hover().hover(), resolve_work_area)
+    };
+    match record.pointer_location() {
+        CapturedNativePointerLocation::Desktop => {
+            NativePointerInput::new(pointer, event, desktop_location(), delivery, capture)
+        }
         CapturedNativePointerLocation::NativeLocal(location) => {
             NativePointerInput::new_local(pointer, event, location, delivery, capture)
         }
         CapturedNativePointerLocation::LocalToDesktop(sample) => NativePointerInput::new_handoff(
             pointer,
             event,
-            NativeLocalToDesktopHandoff::new(
-                sample,
-                native_desktop_location(record, routes, resolve_work_area),
-            ),
+            NativeLocalToDesktopHandoff::new(sample, desktop_location()),
             delivery,
             capture,
         ),
     }
 }
 
-fn native_desktop_location(
-    record: &NativeWindowEventRecord,
-    routes: NativePointerRoutes,
+pub(crate) fn native_desktop_location(
+    desktop_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    hover: NativePointerHover,
     resolve_work_area: &mut impl FnMut(PhysicalPoint) -> Option<NativeWorkAreaBinding>,
 ) -> NativeDesktopPointerLocation {
-    let desktop_position = match record.event() {
-        WindowEvent::CursorMoved { facts, .. }
-        | WindowEvent::MouseInput { facts, .. }
-        | WindowEvent::MouseWheel { facts, .. } => facts.desktop_position,
-        _ => None,
-    };
     let position = native_position(desktop_position);
-    let hover = native_hover(routes.hover());
     NativeDesktopPointerLocation::new(
         position,
         hover,
@@ -471,24 +658,6 @@ fn native_position(position: Option<winit::dpi::PhysicalPosition<f64>>) -> Nativ
         .map_or(NativeDesktopPosition::Unknown, NativeDesktopPosition::Exact)
 }
 
-fn native_owner(route: NativePointerRouteSnapshot) -> NativePointerOwner {
-    match route {
-        NativePointerRouteSnapshot::Unknown => NativePointerOwner::Unknown,
-        NativePointerRouteSnapshot::None => NativePointerOwner::None,
-        NativePointerRouteSnapshot::Dock(binding) => NativePointerOwner::Native(binding),
-        NativePointerRouteSnapshot::Foreign => NativePointerOwner::Foreign,
-    }
-}
-
-fn native_hover(route: NativePointerRouteSnapshot) -> NativePointerHover {
-    match route {
-        NativePointerRouteSnapshot::Unknown => NativePointerHover::Unknown,
-        NativePointerRouteSnapshot::None => NativePointerHover::OutsideAll,
-        NativePointerRouteSnapshot::Dock(binding) => NativePointerHover::Dock(binding),
-        NativePointerRouteSnapshot::Foreign => NativePointerHover::Foreign,
-    }
-}
-
 fn native_button(button: MouseButton) -> PointerButton {
     match button {
         MouseButton::Left => PointerButton::Primary,
@@ -500,10 +669,8 @@ fn native_button(button: MouseButton) -> PointerButton {
     }
 }
 
-pub(crate) fn egui_modifiers(
-    modifiers: winit::keyboard::ModifiersState,
-) -> eframe::egui::Modifiers {
-    eframe::egui::Modifiers {
+pub(crate) fn egui_modifiers(modifiers: winit::keyboard::ModifiersState) -> egui::Modifiers {
+    egui::Modifiers {
         alt: modifiers.alt_key(),
         ctrl: modifiers.control_key(),
         shift: modifiers.shift_key(),
@@ -516,8 +683,26 @@ pub(crate) fn egui_modifiers(
     }
 }
 
-#[cfg(test)]
-mod overload;
+fn key_from_event(event: &winit::event::KeyEvent) -> Option<egui::Key> {
+    let logical = match &event.logical_key {
+        Key::Named(NamedKey::Escape) => Some(egui::Key::Escape),
+        Key::Named(NamedKey::LaunchApplication1) => Some(egui::Key::LaunchApp1),
+        Key::Named(NamedKey::LaunchApplication2) => Some(egui::Key::LaunchApp2),
+        Key::Named(NamedKey::Standby) => Some(egui::Key::Sleep),
+        Key::Named(named) => egui::Key::from_name(&format!("{named:?}")),
+        Key::Character(text) => egui::Key::from_name(text),
+        _ => None,
+    };
+    logical.or_else(|| {
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return None;
+        };
+        match code {
+            winit::keyboard::KeyCode::Quote => Some(egui::Key::Quote),
+            _ => egui::Key::from_name(&format!("{code:?}")),
+        }
+    })
+}
 
 #[cfg(test)]
 mod tests;

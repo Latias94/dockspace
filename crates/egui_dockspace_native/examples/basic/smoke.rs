@@ -169,11 +169,16 @@ impl EditorSmoke {
         }
     }
 
-    pub(super) fn advance(&mut self, app: &mut NativeExampleApp, context: &egui::Context) {
+    pub(super) fn advance(
+        &mut self,
+        app: &mut NativeExampleApp,
+        context: &egui::Context,
+        window: &Window,
+    ) {
         if matches!(self.stage, Stage::Complete) {
             return;
         }
-        if let Err(error) = self.advance_inner(app) {
+        if let Err(error) = self.advance_inner(app, window) {
             eprintln!("editor-smoke: FAIL {error}");
             self.stage = Stage::Complete;
             context.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -196,17 +201,17 @@ impl EditorSmoke {
             context.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         } else {
             // Exceed the ingress age limit before the first real OS edit. Later
-            // root polls also observe state changed by deferred child UIs.
+            // root polls also observe state changed by managed child windows.
             let delay = if matches!(self.stage, Stage::RootInput) && self.announced {
                 Duration::from_secs(10)
             } else {
                 Duration::from_millis(16)
             };
-            context.request_repaint_after(delay);
+            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         }
     }
 
-    fn advance_inner(&mut self, app: &mut NativeExampleApp) -> Result<(), String> {
+    fn advance_inner(&mut self, app: &mut NativeExampleApp, window: &Window) -> Result<(), String> {
         let timeout = if cfg!(feature = "serde") { 90 } else { 60 }
             + if self.root_rebinding_enabled { 30 } else { 0 };
         if self.started.elapsed() > Duration::from_secs(timeout) {
@@ -254,7 +259,7 @@ impl EditorSmoke {
                 if location.is_some_and(|location| self.ready(app, location, false)) =>
             {
                 if self.input(app, INSPECTOR, "ROOT_EDIT", false)? {
-                    app.request_inspector_window(location.expect("ready Inspector").root);
+                    open_inspector(app, window, location.expect("ready Inspector").root);
                     self.expect_presentation_request(app)?;
                     self.set_stage(Stage::FirstChild);
                 }
@@ -284,7 +289,7 @@ impl EditorSmoke {
                 if location.is_some_and(|location| self.ready(app, location, false)) =>
             {
                 if self.input(app, INSPECTOR, "BACK_EDIT", false)? {
-                    app.request_inspector_window(location.expect("ready Inspector").root);
+                    open_inspector(app, window, location.expect("ready Inspector").root);
                     self.expect_presentation_request(app)?;
                     self.set_stage(Stage::SecondChild);
                 }
@@ -882,7 +887,7 @@ impl EditorSmoke {
                     return Err("the two source roots are not independently contained".to_owned());
                 }
                 self.check_text(app)?;
-                app.request_inspector_window(locations[0].root);
+                open_inspector(app, window, locations[0].root);
                 self.expect_presentation_request(app)?;
                 self.set_stage(Stage::NativeRestoreChild(0));
             }
@@ -1332,4 +1337,29 @@ impl EditorSmoke {
         self.announced = false;
         self.focus_announced = false;
     }
+}
+
+fn open_inspector(app: &mut NativeExampleApp, root_window: &Window, root: RootId) {
+    if cfg!(target_os = "macos")
+        && !app.showcase
+        && let Some(monitor) = root_window.current_monitor()
+    {
+        let scale = monitor.scale_factor();
+        let size = monitor.size().to_logical::<f64>(scale);
+        if size.width >= 1920.0 && size.height >= 1080.0 {
+            // Keep the non-activating child reachable beside the fixed smoke root.
+            let origin = monitor.position();
+            let position = LogicalPosition::new(1400.0, 120.0).to_physical::<f64>(scale);
+            let bounds = PhysicalRect::new(
+                f64::from(origin.x) + position.x,
+                f64::from(origin.y) + position.y,
+                440.0,
+                340.0,
+            )
+            .expect("the static smoke child placement is valid");
+            app.request_native_window(root, bounds);
+            return;
+        }
+    }
+    app.request_inspector_window(root);
 }

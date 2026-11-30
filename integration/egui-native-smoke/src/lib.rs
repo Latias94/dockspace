@@ -1,5 +1,8 @@
 //! Small helpers shared by the finite native integration journeys.
 
+#[cfg(target_os = "linux")]
+pub mod accessibility;
+
 use egui_dockspace_native::{NativeActionReceipt, NativeActionStatus};
 
 /// Polls the receipt owned by one journey, consuming it at the terminal boundary.

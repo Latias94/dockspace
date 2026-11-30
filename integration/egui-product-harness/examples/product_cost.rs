@@ -7,17 +7,19 @@ use std::time::Instant;
 
 use dockspace::policy::{CloseCapability, DockPolicy};
 use egui::{
-    Color32, Context, Event, FontId, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense,
-    TextStyle, Ui, Vec2, WidgetText,
+    Context, Event, FontId, Modifiers, PointerButton, Pos2, RawInput, Rect, TextStyle, Ui, Vec2,
+    WidgetText,
 };
 use egui_dockspace::{
-    DockStyle, Dockspace, DockspaceAxis, DockspaceCapability, DockspaceLayout, DockspaceNode,
-    DockspaceRootLayout, DockspaceSurfaceCommitStatus, DockspaceSurfaceLayout,
-    DockspaceSurfaceStatus, ItemId, PaneView, RootId, SurfaceId, SurfacePresentationResult,
+    DockStyle, Dockspace, DockspaceCapability, DockspaceLayout, DockspaceSurfaceCommitStatus,
+    DockspaceSurfaceStatus, ItemId, PaneView, SurfacePresentationResult,
 };
 
-const SURFACE: SurfaceId = SurfaceId::new(1);
-const ROOT: RootId = RootId::new(1);
+#[path = "product/fixture.rs"]
+mod product_fixture;
+
+use product_fixture::{SURFACE, balanced_node, draw_content};
+
 const WIDTH: f32 = 16_384.0;
 const RESIZED_WIDTH: f32 = 16_448.0;
 const HEIGHT: f32 = 16_384.0;
@@ -161,10 +163,7 @@ impl PaneView for Panes {
 
     fn ui(&mut self, item: ItemId, ui: &mut Ui) -> egui_dockspace::PaneResponse {
         let bounds = ui.available_rect_before_wrap();
-        let label = ui.label("Content").rect;
-        let (square, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-        ui.painter()
-            .rect_filled(square, 0.0, Color32::from_rgb(80, 160, 220));
+        let (label, square) = draw_content(ui);
         self.observations.push(ContentObservation {
             pass: ui.ctx().cumulative_pass_nr(),
             item,
@@ -176,33 +175,6 @@ impl PaneView for Panes {
         });
         egui_dockspace::PaneResponse::default()
     }
-}
-
-fn balanced_node(first_pane: usize, count: usize, depth: usize) -> Result<DockspaceNode> {
-    if count == 1 {
-        let first = first_pane
-            .checked_mul(2)
-            .and_then(|index| index.checked_add(1))
-            .and_then(|index| u64::try_from(index).ok())
-            .ok_or("item identity overflows")?;
-        return Ok(DockspaceNode::tabs([
-            ItemId::new(first),
-            ItemId::new(first.checked_add(1).ok_or("item identity overflows")?),
-        ]));
-    }
-    let half = count / 2;
-    DockspaceNode::equal_split(
-        if depth % 2 == 0 {
-            DockspaceAxis::Horizontal
-        } else {
-            DockspaceAxis::Vertical
-        },
-        [
-            balanced_node(first_pane, half, depth + 1)?,
-            balanced_node(first_pane + half, half, depth + 1)?,
-        ],
-    )
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -252,11 +224,8 @@ struct Harness {
 
 impl Harness {
     fn new(count: usize, scenario: Scenario) -> Result<Self> {
-        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-            SURFACE,
-            DockspaceRootLayout::new(ROOT, balanced_node(0, count, 0)?),
-        )])
-        .map_err(|error| error.to_string())?;
+        let layout = DockspaceLayout::single(balanced_node(0, count, 0)?)
+            .map_err(|error| error.to_string())?;
         let mut policy = DockPolicy::default();
         policy.set_close_capability(CloseCapability::Disabled);
         let style = DockStyle {
@@ -319,7 +288,8 @@ impl Harness {
             .dockspace
             .run_single_surface(&self.context, input, SURFACE, &mut self.panes)
             .map_err(|error| error.to_string())?;
-        let (output, receipt) = output.into_parts();
+        let (mut output, receipt) = output.into_parts();
+        output.textures_delta.clear();
         let first_titles = if inspect_titles {
             [
                 title_bounds(&output.shapes, &self.panes.titles[0])?,

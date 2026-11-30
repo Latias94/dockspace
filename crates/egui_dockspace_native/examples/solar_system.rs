@@ -15,12 +15,13 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::DockspaceSession;
-use eframe::egui;
 use egui_dockspace::{DockStyle, DockspaceActionStatus};
 use egui_dockspace_native::{
-    NativeActionReceipt, NativeActionStatus, NativeCommand, NativeDockspaceApp,
+    NativeActionReceipt, NativeActionStatus, NativeCommand, NativeDockspaceApp, NativeFrame,
+    NativeMultiviewApp, NativeRunOptions, run_native_multiview,
 };
 use winit::raw_window_handle::HasDisplayHandle;
+use winit::{dpi::LogicalSize, window::Window};
 
 #[path = "solar_system/orbit.rs"]
 mod orbit;
@@ -88,8 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Panes::default(),
         style,
     )?;
-    let native_host = dockspace.native_host_handler();
-    let app = SolarApp {
+    let mut app = SolarApp {
         dockspace,
         queue: (0..PLANETS.len()).collect(),
         launch: None,
@@ -99,20 +99,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         status: "Launching three planet windows…".to_owned(),
         smoke: smoke_mode.then(|| smoke::Smoke::new(Arc::clone(&outcome))),
     };
-    eframe::run_native(
-        "Dockspace · Solar system",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([500.0, 300.0])
-                .with_min_inner_size([400.0, 250.0]),
+    let context = egui::Context::default();
+    context.set_theme(egui::Theme::Light);
+    run_native_multiview(
+        NativeRunOptions {
+            window: Window::default_attributes()
+                .with_title("Dockspace · Solar system")
+                .with_inner_size(LogicalSize::new(500.0, 300.0))
+                .with_min_inner_size(LogicalSize::new(400.0, 250.0)),
             centered: true,
-            native_host: Some(native_host),
             ..Default::default()
         },
-        Box::new(move |creation| {
-            creation.egui_ctx.set_theme(egui::Theme::Light);
-            Ok(Box::new(app))
-        }),
+        context,
+        &mut app,
     )?;
     if smoke_mode {
         let result = outcome
@@ -338,8 +337,14 @@ impl SolarApp {
     }
 }
 
-impl eframe::App for SolarApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+impl NativeMultiviewApp for SolarApp {
+    type Panes = Panes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
         let context = ui.ctx().clone();
         let now = Instant::now();
         let elapsed = now.duration_since(std::mem::replace(&mut self.last_frame, now));
@@ -354,7 +359,11 @@ impl eframe::App for SolarApp {
             context.pixels_per_point(),
         );
         let geometry = GeometryAvailability::observed(
-            frame.display_handle().ok().map(|display| display.as_raw()),
+            frame
+                .window()
+                .display_handle()
+                .ok()
+                .map(|display| display.as_raw()),
             root,
         );
         let surfaces = self.surfaces();
@@ -405,7 +414,7 @@ impl eframe::App for SolarApp {
         if cancel {
             self.cancel_queued_launches();
         }
-        self.dockspace.ui(ui, frame);
+        frame.show(ui);
         let surfaces = self.surfaces();
         self.dockspace
             .with_panes_mut(|panes| panes.reconcile_surfaces(surfaces, &context));
@@ -429,13 +438,14 @@ impl eframe::App for SolarApp {
                 .with_panes(|panes| panes.move_planets(&context));
         }
         if let Some(delay) = self.animation.delay(Instant::now()) {
-            context.request_repaint_after(delay);
+            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         } else {
-            context.request_repaint_after(if geometry == GeometryAvailability::Waiting {
+            let delay = if geometry == GeometryAvailability::Waiting {
                 Duration::from_millis(500)
             } else {
                 Duration::from_millis(100)
-            });
+            };
+            context.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         }
     }
 }

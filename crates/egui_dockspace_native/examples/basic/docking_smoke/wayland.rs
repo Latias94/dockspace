@@ -1,7 +1,5 @@
 //! Optional real-seat source hover and press handshake for the Wayland driver.
 
-use eframe::egui;
-
 pub(super) struct SourcePress {
     source: egui::Pos2,
     hovered: bool,

@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use winit::raw_window_handle::RawDisplayHandle;
 
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);

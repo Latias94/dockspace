@@ -305,7 +305,7 @@ pub(crate) enum NativeApplicationCommand {
     },
     #[cfg(feature = "motion")]
     Motion {
-        configuration: Box<crate::surface_driver::NativeMotionConfiguration>,
+        configuration: Box<crate::app::NativeMotionConfiguration>,
         changed: bool,
     },
     LayoutReset(Box<PreparedDockspaceLayoutReset>),
@@ -513,7 +513,7 @@ pub(crate) enum NativeApplicationSubmission {
     },
     #[cfg(feature = "motion")]
     Motion {
-        configuration: Box<crate::surface_driver::NativeMotionConfiguration>,
+        configuration: Box<crate::app::NativeMotionConfiguration>,
         changed: bool,
     },
     Replacement(NativeWorkspaceReplacement),
@@ -549,7 +549,7 @@ pub(crate) enum NativeSubmittedApplicationAction {
     },
     #[cfg(feature = "motion")]
     Motion {
-        configuration: Box<crate::surface_driver::NativeMotionConfiguration>,
+        configuration: Box<crate::app::NativeMotionConfiguration>,
         changed: bool,
     },
     LayoutReset,
@@ -566,14 +566,6 @@ impl NativeSubmittedApplicationAction {
         let input = *input;
         *self = Self::Terminal(NativeActionStatus::InputChanged { changed: *changed });
         Some(input)
-    }
-
-    /// Uses the candidate style for this update's encoding before publication.
-    pub(crate) fn encoding_style(&self) -> Option<&DockStyle> {
-        match self {
-            Self::Style { style, .. } => Some(style),
-            _ => None,
-        }
     }
 
     /// Extracts adapter styling only after the matching core frame committed.

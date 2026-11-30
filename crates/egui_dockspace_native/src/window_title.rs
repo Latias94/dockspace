@@ -49,7 +49,7 @@ mod tests {
     struct Panes;
 
     impl PaneView for Panes {
-        fn title(&self, item: ItemId) -> Option<eframe::egui::WidgetText> {
+        fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
             match item {
                 FIRST => Some("Inspector".into()),
                 SECOND => Some("预览".into()),
@@ -57,7 +57,7 @@ mod tests {
             }
         }
 
-        fn ui(&mut self, _: ItemId, _: &mut eframe::egui::Ui) -> egui_dockspace::PaneResponse {
+        fn ui(&mut self, _: ItemId, _: &mut egui::Ui) -> egui_dockspace::PaneResponse {
             egui_dockspace::PaneResponse::default()
         }
     }

@@ -89,35 +89,17 @@ impl NativeApplicationActions {
         matches!(self.state, NativeApplicationActionState::Queued { .. })
     }
 
-    pub(crate) const fn has_queued_replacement(&self) -> bool {
-        matches!(
-            &self.state,
-            NativeApplicationActionState::Queued { action, .. } if action.is_replacement()
-        )
-    }
-
-    pub(crate) const fn has_pending_replacement(&self) -> bool {
-        self.has_queued_replacement()
-            || matches!(
-                self.state,
-                NativeApplicationActionState::UncommittedFrame { kind, .. }
-                    | NativeApplicationActionState::CommittedFrame { kind, .. }
-                    if kind.is_replacement()
-            )
-    }
-
-    /// A terminal replacement waits for frozen placement geometry to commit.
-    pub(crate) fn take_after_placements(
+    pub(crate) fn submit_queued(
         &mut self,
-        placements_unsettled: bool,
-    ) -> Option<NativeApplicationAction> {
-        if placements_unsettled && self.has_queued_replacement() {
-            return None;
-        }
+        frame: &mut DockspaceHostFrame<'_>,
+        published: WorkspaceVersion,
+    ) -> Result<Option<NativeSubmittedApplicationAction>, DockspaceRuntimeError> {
         self.take()
+            .map(|action| action.submit(frame, published)?.finish(frame))
+            .transpose()
     }
 
-    pub(crate) fn take(&mut self) -> Option<NativeApplicationAction> {
+    fn take(&mut self) -> Option<NativeApplicationAction> {
         let state = std::mem::take(&mut self.state);
         let NativeApplicationActionState::Queued { action, completion } = state else {
             self.state = state;

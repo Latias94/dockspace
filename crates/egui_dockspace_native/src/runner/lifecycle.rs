@@ -1,0 +1,975 @@
+//! Native resource ownership, observed facts, and direct effect dispatch.
+
+use dockspace::{
+    close::CloseDecision,
+    geometry::{PhysicalRect, ScaleFactor},
+    runtime::{
+        DockspaceSession, HostFrameReport, HostInputOutcome,
+        close::DockspaceClosePhase,
+        native::{
+            HostWindowToken, NativeCloseDisposition, NativeCloseEffectAcknowledgement,
+            NativeCloseState, NativeCreateEffectAcknowledgement, NativeCreateReadiness,
+            NativeDispatchFailure, NativeEffectAcknowledgement, NativeEffectOperation,
+            NativeEffectRequest, NativeEffectResult, NativeGlobalFocus, NativeLocalReadiness,
+            NativeSurfaceBinding, NativeSurfaceCloseAction, NativeSurfaceRole,
+            NativeUnsupportedReason, NativeWindowBinding, NativeWindowFacts,
+            NativeWindowInputState, NativeWindowPresentationState,
+        },
+        pointer::DockspaceTouchEvent,
+    },
+};
+use dockspace_winit::{
+    MouseInput,
+    native::{observe_window, window_attributes},
+};
+use egui::ViewportInfo;
+use egui_dockspace::winit::{WgpuRendererOptions, WinitIntegration};
+use winit::event_loop::ControlFlow;
+
+use super::*;
+use crate::{
+    NativeChildWindowOptions, NativePendingWork, NativeWaitReason,
+    capabilities::capabilities_for_event_loop, pointer_event::NativePointerContext,
+};
+
+pub(super) struct ManagedWindow {
+    pub(super) window: Arc<Window>,
+    pub(super) integration: WinitIntegration,
+    pub(super) last_viewport: ViewportInfo,
+    pub(super) commands: Vec<egui::ViewportCommand>,
+    mouse: MouseInput,
+    role: NativeSurfaceRole,
+    pub(super) prepared: bool,
+    create: Option<NativeCreateEffectAcknowledgement>,
+    input: NativeWindowInputState,
+    input_ack: Option<dockspace::runtime::native::NativeInputEffectAcknowledgement>,
+    close: NativeCloseState,
+    close_pending: bool,
+    close_ack: Option<NativeCloseEffectAcknowledgement>,
+    options: NativeChildWindowOptions,
+    title: String,
+}
+
+impl ManagedWindow {
+    fn facts(&self, placement_pending: bool) -> Result<NativeWindowFacts, NativeRuntimeError> {
+        let scale =
+            self.window.scale_factor() * f64::from(self.integration.context().zoom_factor());
+        let scale =
+            ScaleFactor::new(scale).map_err(|_| NativeHostProtocolError::InvalidWindowSnapshot)?;
+        let mut facts = observe_window(&self.window, scale)
+            .map_err(|_| NativeHostProtocolError::InvalidWindowSnapshot)?;
+        #[cfg(target_os = "linux")]
+        if let Some(minimized) = self.window.is_minimized() {
+            facts = match (self.window.is_visible(), minimized) {
+                (_, true) => facts.with_presentation(NativeWindowPresentationState::Minimized),
+                (Some(true), false) => {
+                    facts.with_presentation(NativeWindowPresentationState::Visible)
+                }
+                _ => facts,
+            };
+        }
+        let drawable = self.window.inner_size();
+        let usable = self.prepared && drawable.width > 0 && drawable.height > 0;
+        facts = facts
+            .with_input(self.input, self.input_ack)
+            .with_close(self.close, self.close_ack)
+            .with_local_readiness(if usable {
+                NativeLocalReadiness::Ready
+            } else {
+                NativeLocalReadiness::Unavailable
+            });
+        if self.create.is_some() || self.role == NativeSurfaceRole::Child {
+            let readiness = if !self.prepared {
+                NativeCreateReadiness::Failed
+            } else if usable
+                && !placement_pending
+                && facts.observed_presentation() == Some(NativeWindowPresentationState::Visible)
+            {
+                NativeCreateReadiness::Prepared
+            } else {
+                NativeCreateReadiness::Created
+            };
+            facts = facts.with_create_readiness(readiness, self.create);
+        }
+        Ok(facts)
+    }
+}
+
+impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
+    pub(super) fn open_root(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), NativeRuntimeError> {
+        if self.root.is_some() {
+            return Ok(());
+        }
+        let attrs = self.options.window.clone();
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs.clone().with_visible(false))
+                .map_err(WinitError::from)?,
+        );
+        if self.options.centered
+            && let Some(monitor) = window
+                .current_monitor()
+                .or_else(|| event_loop.primary_monitor())
+        {
+            let origin = monitor.position();
+            let extent = monitor.size();
+            let size = window.outer_size();
+            let offset = |extent: u32, size: u32| {
+                i32::try_from(extent.saturating_sub(size) / 2).unwrap_or(i32::MAX)
+            };
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                origin.x.saturating_add(offset(extent.width, size.width)),
+                origin.y.saturating_add(offset(extent.height, size.height)),
+            ));
+        }
+        let proxy = self.proxy.clone();
+        let mut renderer_options = WgpuRendererOptions::new(event_loop.owned_display_handle());
+        renderer_options.clear_color = self.options.clear_color;
+        self.renderer = Some(pollster::block_on(WgpuRenderer::new(
+            Arc::clone(&window),
+            renderer_options.with_device_lost_callback(move |_| {
+                let _ = proxy.send_event(NativeEvent(UserEvent::Wake));
+            }),
+        ))?);
+        let root_surface = self.app.dockspace().root_surface();
+        let mut report = {
+            let mut state = self.app.dockspace().state.borrow_mut();
+            state
+                .session
+                .configure_managed_native_capabilities(capabilities_for_event_loop(event_loop))?;
+            state
+                .session
+                .register_native_root(root_surface, HostWindowToken::new(1))?;
+            state
+                .session
+                .begin_native_host_frame(|query| self.receivers.resolve(query))?
+                .commit()?
+        };
+        let binding = report
+            .native_bindings()
+            .iter()
+            .copied()
+            .find(|binding| binding.surface() == root_surface)
+            .ok_or(NativeHostProtocolError::RootRegistrationRejected(
+                root_surface,
+            ))?;
+        let state = self.managed_window(
+            event_loop,
+            window,
+            ViewportId::ROOT,
+            NativeSurfaceRole::Root,
+            true,
+        );
+        let id = state.window.id();
+        self.windows
+            .insert(binding, id, state, None)
+            .map_err(|(error, _)| NativeRuntimeError::native("register root window", error))?;
+        {
+            let mut state = self.app.dockspace().state.borrow_mut();
+            state.root_context = Some(self.context.clone());
+        }
+        self.root = Some(id);
+        let state = self
+            .windows
+            .windows()
+            .get(binding)
+            .expect("registered root");
+        if attrs.visible {
+            if attrs.active {
+                state.window.set_visible(true);
+                state.window.focus_window();
+            } else {
+                show_without_activation(&state.window);
+            }
+        }
+        self.accept_report(&mut report)?;
+        self.request_redraw(id);
+        Ok(())
+    }
+
+    fn managed_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        viewport: ViewportId,
+        role: NativeSurfaceRole,
+        prepared: bool,
+    ) -> ManagedWindow {
+        let mut integration =
+            WinitIntegration::new_for_viewport(self.context.clone(), viewport, &window, event_loop);
+        integration.init_accesskit(event_loop, &window, self.proxy.clone());
+        if let Some(renderer) = &self.renderer {
+            integration.set_max_texture_side(renderer.max_texture_side());
+        }
+        ManagedWindow {
+            window,
+            integration,
+            last_viewport: ViewportInfo::default(),
+            commands: Vec::new(),
+            mouse: MouseInput::default(),
+            role,
+            prepared,
+            create: None,
+            input: NativeWindowInputState::ReceivesInput,
+            input_ack: None,
+            close: NativeCloseState::Clear,
+            close_pending: false,
+            close_ack: None,
+            options: NativeChildWindowOptions::default(),
+            title: String::new(),
+        }
+    }
+
+    pub(super) fn process_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) -> Result<(), NativeRuntimeError> {
+        if matches!(event, WindowEvent::Destroyed) {
+            if let Some(binding) = self.windows.windows().binding(id) {
+                self.retire_window(binding, None);
+                if self.root == Some(id) {
+                    self.app
+                        .dockspace()
+                        .state
+                        .borrow_mut()
+                        .begin_shutdown(crate::NativeRuntimeErrorKind::OperationConflict);
+                }
+            }
+            if let Some(binding) = self.windows.record_destroyed(id) {
+                self.windows.mark_callbacks_sealed(binding);
+            }
+            return self.advance(event_loop);
+        }
+        let Some(binding) = self.windows.windows().binding(id) else {
+            return Ok(());
+        };
+        if matches!(event, WindowEvent::CloseRequested) {
+            self.request_close(id);
+            return self.advance(event_loop);
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            return self.draw(event_loop, id);
+        }
+        if let WindowEvent::Resized(size) = event {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.resize(id, size);
+            }
+        }
+        if matches!(
+            event,
+            WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Moved(_)
+                | WindowEvent::Occluded(_)
+                | WindowEvent::Focused(_)
+        ) {
+            self.windows
+                .retry_initial_placement(id, |resource| {
+                    resource.prepared.then_some(resource.window.as_ref())
+                })
+                .map_err(|error| NativeRuntimeError::native("place native window", error))?;
+            self.repaint.for_window(id).resume();
+            self.request_redraw(id);
+            self.advance(event_loop)?;
+        }
+        let Some(record) = self.windows.window_mut(binding) else {
+            return Ok(());
+        };
+        let repaint = record
+            .integration
+            .on_window_event(&record.window, &event)
+            .repaint;
+        if matches!(
+            event,
+            WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(false)
+        ) {
+            let _ = record.mouse.on_window_event(&event);
+        }
+        let modifiers = record.mouse.modifiers();
+        let window = Arc::clone(&record.window);
+        if repaint {
+            self.request_redraw(id);
+        }
+        let input = {
+            let mut state = self.app.dockspace().state.borrow_mut();
+            let config = state.input;
+            self.pointer.record_event(
+                binding,
+                &window,
+                &event,
+                modifiers,
+                NativePointerContext {
+                    windows: self.windows.windows(),
+                    session: &mut state.session,
+                    config: &config,
+                    work_areas: &self.work_areas,
+                    now: self.started_at.elapsed(),
+                },
+            )?
+        };
+        if input {
+            self.advance(event_loop)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sample_pointer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), NativeRuntimeError> {
+        if self.root.is_none() {
+            return Ok(());
+        }
+        let mut state = self.app.dockspace().state.borrow_mut();
+        let config = state.input;
+        self.pointer.stationary(
+            event_loop,
+            NativePointerContext {
+                windows: self.windows.windows(),
+                session: &mut state.session,
+                config: &config,
+                work_areas: &self.work_areas,
+                now: self.started_at.elapsed(),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn pointer_deadline(&self) -> Option<Instant> {
+        let state = self.app.dockspace().state.borrow();
+        self.started_at
+            .checked_add(self.pointer.next_deadline(&state.session)?)
+    }
+
+    pub(super) fn remove_pointer_device(
+        &mut self,
+        device: DeviceId,
+    ) -> Result<(), NativeRuntimeError> {
+        self.pointer
+            .remove_device(device, &mut self.app.dockspace().state.borrow_mut().session)?;
+        Ok(())
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), NativeRuntimeError> {
+        if self.root.is_none() {
+            return Ok(());
+        }
+        if !self.app.dockspace().state.borrow().stopping
+            && let Some(renderer) = &self.renderer
+        {
+            renderer.check_device_health()?;
+        }
+        loop {
+            self.dispatch_effects(event_loop)?;
+            self.observe_windows(event_loop)?;
+            if let Some(mut report) = self.service_frame()? {
+                self.accept_report(&mut report)?;
+            } else {
+                break;
+            }
+        }
+        self.refresh_child_options();
+        self.refresh_pending_work();
+        if self.app.dockspace().state.borrow().stopping
+            && self.windows.windows().is_empty()
+            && !self.windows.has_retiring_windows()
+        {
+            let mut state = self.app.dockspace().state.borrow_mut();
+            state.drained = true;
+            state.application_actions.finish_shutdown_exhausted();
+            event_loop.set_control_flow(ControlFlow::Wait);
+            event_loop.exit();
+        }
+        Ok(())
+    }
+
+    fn observe_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), NativeRuntimeError> {
+        let mut state = self.app.dockspace().state.borrow_mut();
+        // Commit the earlier record prefix before trying to append another complete snapshot.
+        if state.session.has_pending_native_input() {
+            return Ok(());
+        }
+        if let Some(&binding) = self.pending_input_retirements.front() {
+            // Drain this terminal before recording destruction or the next binding's terminal.
+            state.session.report_native_input_binding_retired(binding)?;
+            self.pending_input_retirements.pop_front();
+            return Ok(());
+        }
+        let close_limit = state.storage.map_or(usize::MAX, |limit| limit.close_slots);
+        let mut close_count = self
+            .windows
+            .windows()
+            .iter()
+            .filter(|(_, _, record)| record.close == NativeCloseState::Requested)
+            .count();
+        for (_, _, record) in self.windows.iter_mut() {
+            if close_count >= close_limit {
+                break;
+            }
+            if (record.close_pending || state.stopping)
+                && record.close == NativeCloseState::Clear
+                && record.close_ack.is_none()
+            {
+                record.close = NativeCloseState::Requested;
+                record.close_pending = false;
+                state.close_progress.record_request();
+                close_count += 1;
+            }
+        }
+        let areas = self.work_areas.refresh(event_loop);
+        if self
+            .windows
+            .observe(&mut state.session, areas, |_, record, pending| {
+                record.facts(pending)
+            })?
+        {
+            let mut cancellations = 0;
+            for (_, _, record) in self.windows.iter_mut() {
+                record.create = None;
+                record.input_ack = None;
+                cancellations += usize::from(record.close_ack.take().is_some());
+            }
+            self.close_cancellations += cancellations;
+        }
+        let focus = {
+            let mut focused = self
+                .windows
+                .windows()
+                .iter()
+                .filter(|(_, _, window)| window.window.has_focus());
+            match (focused.next(), focused.next()) {
+                (Some((binding, _, _)), None)
+                    if state.session.native_binding_can_report_focus(binding) =>
+                {
+                    NativeGlobalFocus::Dock(binding)
+                }
+                _ => NativeGlobalFocus::Unknown,
+            }
+        };
+        if self.observed_focus != focus && !state.session.has_pending_native_input() {
+            state.session.report_native_global_focus(focus)?;
+            self.observed_focus = focus;
+        }
+        self.windows.drain_retirements(&mut state.session)?;
+        if !state.session.has_pending_native_input()
+            && let Some(&retired) = self.pending_placement_retirements.front()
+            && !self.receivers.references_binding(retired)
+        {
+            state.session.report_native_binding_quiescence(retired)?;
+            self.pending_placement_retirements.pop_front();
+        }
+        Ok(())
+    }
+
+    fn service_frame(&mut self) -> Result<Option<HostFrameReport>, NativeRuntimeError> {
+        let mut state = self.app.dockspace().state.borrow_mut();
+        if let Some(close) = self.close_requests.front().copied()
+            && !state.session.has_pending_native_input()
+        {
+            let root = self.root.and_then(|id| self.windows.windows().binding(id));
+            let external = root == Some(close.binding().window());
+            let policy = if state.stopping {
+                Some(NativeSurfaceCloseAction::RetainLayout)
+            } else {
+                state.close_policy.request(external)
+            };
+            if let Some(action) = policy {
+                state.session.request_native_surface_close(close, action)?;
+                if external {
+                    state.begin_shutdown(crate::NativeRuntimeErrorKind::OperationConflict);
+                }
+            } else {
+                state.session.cancel_native_surface_close(close)?;
+            }
+            self.close_requests.pop_front();
+        }
+        if !state.session.has_pending_native_input()
+            && let Some(result) = self.effect_results.pop_front()
+        {
+            record_effect_result(&mut state.session, result)?;
+        }
+        let pending_native = state.session.has_pending_native_input();
+        let stopping = state.stopping;
+        let pending_create = state.session.has_pending_native_create();
+        let pending_actions = !self.local_actions.is_empty() || !self.pending_focus.is_empty();
+        if !pending_native
+            && !pending_actions
+            && self.close_decisions.is_empty()
+            && (stopping || !state.application_actions.has_queued())
+            && !pending_create
+            && !self.native_report_pending
+        {
+            return Ok(None);
+        }
+        let state = &mut *state;
+        let published = state.session.version();
+        let mut frame = state
+            .session
+            .begin_native_host_frame(|query| self.receivers.resolve(query))?;
+        let mut work = pending_native || self.native_report_pending;
+        let mut submitted = None;
+        if !frame.native_input_pending() {
+            for (binding, action, focus) in self.local_actions.drain(..) {
+                if frame
+                    .native_surface_bindings_for_window(binding.window())
+                    .any(|current| current == binding)
+                {
+                    frame.submit_deferred_surface_action(action.resolve(focus))?;
+                }
+                work = true;
+            }
+            for (binding, artifact, observation) in self.pending_focus.drain(..) {
+                if frame
+                    .presented_surface(binding.surface())
+                    .is_some_and(|current| current.matches_presentation_artifact(artifact))
+                {
+                    frame.submit_pane_focus_observation(observation)?;
+                }
+                work = true;
+            }
+            for request in self.close_decisions.drain(..) {
+                let tokens: Vec<_> = frame
+                    .pending_close_decisions(request)
+                    .map(|item| item.token())
+                    .collect();
+                for token in tokens {
+                    frame.resolve_close(request, token, CloseDecision::Allow)?;
+                }
+                work = true;
+            }
+            if !stopping {
+                submitted = state
+                    .application_actions
+                    .submit_queued(&mut frame, published)?;
+                work |= submitted.is_some();
+            }
+            if pending_create && submitted.is_none() {
+                work |= if stopping {
+                    frame.cancel_next_native_create()?
+                } else {
+                    frame.advance_next_native_surface_create()?
+                };
+            }
+        }
+        if !work {
+            return Ok(None);
+        }
+        let report = frame.commit()?;
+        state
+            .close_progress
+            .record_cancellations(std::mem::take(&mut self.close_cancellations));
+        if state.settle_action(submitted, &report)? {
+            for (_, id, _) in self.windows.windows().iter() {
+                self.repaint.for_window(id).request(Instant::now());
+            }
+        }
+        Ok(Some(report))
+    }
+
+    pub(super) fn accept_report(
+        &mut self,
+        report: &mut HostFrameReport,
+    ) -> Result<(), NativeRuntimeError> {
+        self.native_report_pending = report.native_input_pending();
+        self.receivers
+            .commit_presentations(report.surface_presentation_commits());
+        let (digest, retired) = self.windows.accept_report(report).map_err(|error| {
+            NativeRuntimeError::native("apply native binding continuation", error)
+        })?;
+        let mut redraw_root = !digest.admissions().is_empty()
+            || !retired.is_empty()
+            || !report.notification().is_empty();
+        {
+            let mut state = self.app.dockspace().state.borrow_mut();
+            for continuation in digest.root_continuations() {
+                if state.root_surface == continuation.predecessor().surface() {
+                    state.root_surface = continuation.successor().surface();
+                }
+            }
+            for binding in retired {
+                self.receivers.retire_binding(binding);
+                if !state
+                    .session
+                    .recognizes_native_window_binding(binding.window())
+                {
+                    self.pointer.retire_binding(binding.window());
+                }
+                self.pending_placement_retirements.push_back(binding);
+            }
+            self.close_requests
+                .extend(digest.close_requests().iter().copied());
+            self.close_decisions.extend(
+                digest
+                    .close_plans()
+                    .iter()
+                    .filter(|plan| plan.phase() == DockspaceClosePhase::AwaitingDecision)
+                    .map(|plan| plan.request()),
+            );
+            for (_, id) in digest.dirty_windows(&state.session, self.windows.windows()) {
+                self.repaint.for_window(id).request(Instant::now());
+            }
+            if let Some(request) = report.inputs().iter().rev().find_map(|input| match input {
+                HostInputOutcome::Touch(DockspaceTouchEvent::ContextMenuRequested(request)) => {
+                    Some(*request)
+                }
+                _ => None,
+            }) {
+                let binding = state.session.native_window_bindings().find_map(|window| {
+                    state
+                        .session
+                        .native_surface_bindings_for_window(window)
+                        .find(|binding| binding.surface() == request.surface())
+                });
+                if let Some(binding) = binding {
+                    self.touch_menu = Some((binding, request));
+                    if let Some(record) = self.windows.windows().get(binding) {
+                        self.repaint
+                            .for_window(record.window.id())
+                            .request(Instant::now());
+                    }
+                }
+            }
+            if self.touch_menu.is_some_and(|(binding, request)| {
+                request.version() != state.session.version()
+                    || !state.session.is_current_native_binding(binding)
+            }) {
+                self.touch_menu = None;
+            }
+            redraw_root |= state
+                .application_actions
+                .settle_presentation_transitions(report.presentation_transitions())
+                .map_err(|()| NativeHostProtocolError::ApplicationActionOutcomeMissing)?;
+        }
+        self.app.dockspace().notify(report.notification());
+        if redraw_root {
+            self.redraw_root();
+        }
+        Ok(())
+    }
+
+    fn dispatch_effects(&mut self, event_loop: &ActiveEventLoop) -> Result<(), NativeRuntimeError> {
+        while let Some(request) = self.windows.take_next_effect() {
+            match request.operation().clone() {
+                NativeEffectOperation::CreateWindow {
+                    binding,
+                    placement,
+                    role,
+                    ..
+                }
+                | NativeEffectOperation::RequestReplacement {
+                    binding,
+                    placement,
+                    role,
+                } => {
+                    self.create_window(event_loop, request, binding, placement, role)?;
+                }
+                NativeEffectOperation::ReleaseChild { binding }
+                | NativeEffectOperation::CompensatingClose { binding } => {
+                    self.close_window(request, binding.window())?
+                }
+                NativeEffectOperation::ResolveNativeClose {
+                    close,
+                    resolution: NativeCloseDisposition::Accept,
+                } => {
+                    self.close_window(request, close.binding().window())?;
+                }
+                NativeEffectOperation::ResolveNativeClose {
+                    close,
+                    resolution: NativeCloseDisposition::Cancel,
+                } => {
+                    self.cancel_close(request, close.binding().window())?;
+                }
+                NativeEffectOperation::CancelRootClose { binding } => {
+                    self.cancel_close(request, binding.window())?
+                }
+                NativeEffectOperation::RetainChild { .. } => {
+                    let _ = request.begin_dispatch().accepted();
+                }
+                NativeEffectOperation::RequestFocus { binding } => {
+                    if let Some(record) = self.windows.windows().get(binding) {
+                        let dispatch = request.begin_dispatch();
+                        record.window.focus_window();
+                        let _ = dispatch.accepted();
+                    } else {
+                        self.effect_results.push_back(
+                            request.not_applied(NativeDispatchFailure::WindowUnavailable),
+                        );
+                    }
+                }
+                NativeEffectOperation::SetPointerPassthrough { binding, enabled } => {
+                    if let Some(record) = self.windows.window_mut(binding.window()) {
+                        let dispatch = request.begin_dispatch();
+                        if record.window.set_cursor_hittest(!enabled).is_ok() {
+                            let Some(NativeEffectAcknowledgement::Input(ack)) = dispatch.accepted()
+                            else {
+                                return Err(
+                                    NativeHostProtocolError::EffectAcknowledgementMismatch.into()
+                                );
+                            };
+                            record.input = if enabled {
+                                NativeWindowInputState::PassThrough
+                            } else {
+                                NativeWindowInputState::ReceivesInput
+                            };
+                            record.input_ack = Some(ack);
+                        } else {
+                            self.effect_results.push_back(
+                                dispatch.not_applied(NativeDispatchFailure::AdapterRejected),
+                            );
+                        }
+                    } else {
+                        self.effect_results.push_back(
+                            request.not_applied(NativeDispatchFailure::WindowUnavailable),
+                        );
+                    }
+                }
+                _ => self
+                    .effect_results
+                    .push_back(request.unsupported(NativeUnsupportedReason::BackendUnsupported)),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: NativeEffectRequest,
+        binding: NativeSurfaceBinding,
+        placement: PhysicalRect,
+        role: NativeSurfaceRole,
+    ) -> Result<(), NativeRuntimeError> {
+        let (options, title, at_capacity, stopping) = {
+            let state = self.app.dockspace().state.borrow();
+            let at_capacity = state
+                .storage
+                .is_some_and(|limit| self.windows.window_owner_count() >= limit.resource_slots);
+            (
+                state.options_for(binding.surface()),
+                crate::window_title::window_title(
+                    state.session.view(),
+                    &state.panes,
+                    binding.surface(),
+                ),
+                at_capacity,
+                state.stopping,
+            )
+        };
+        if at_capacity || stopping {
+            self.effect_results
+                .push_back(request.not_applied(if stopping {
+                    NativeDispatchFailure::ProviderStopped
+                } else {
+                    NativeDispatchFailure::AdapterRejected
+                }));
+            return Ok(());
+        }
+        let Ok(attributes) = window_attributes(
+            options
+                .attributes(title.clone())
+                .with_visible(false)
+                .with_active(false),
+            placement,
+        ) else {
+            self.effect_results
+                .push_back(request.not_applied(NativeDispatchFailure::AdapterRejected));
+            return Ok(());
+        };
+        let dispatch = request.begin_dispatch();
+        let Ok(window) = event_loop.create_window(attributes) else {
+            self.effect_results
+                .push_back(dispatch.not_applied(NativeDispatchFailure::AdapterRejected));
+            return Ok(());
+        };
+        let window = Arc::new(window);
+        let prepared = self.renderer.as_mut().is_some_and(|renderer| {
+            renderer
+                .attach_window(Arc::clone(&window), self.options.clear_color)
+                .is_ok()
+        });
+        let Some(NativeEffectAcknowledgement::Create(ack)) = dispatch.accepted() else {
+            return Err(NativeHostProtocolError::EffectAcknowledgementMismatch.into());
+        };
+        self.output_window_sequence = self
+            .output_window_sequence
+            .checked_add(1)
+            .ok_or(NativeHostProtocolError::OutputSequenceExhausted)?;
+        let viewport = ViewportId::from_hash_of(("dockspace-child", self.output_window_sequence));
+        let id = window.id();
+        let mut record =
+            self.managed_window(event_loop, Arc::clone(&window), viewport, role, prepared);
+        record.create = Some(ack);
+        record.options = options;
+        record.title = title;
+        self.windows
+            .insert(binding, id, record, Some(placement))
+            .map_err(|(error, _)| NativeRuntimeError::native("register native child", error))?;
+        if prepared {
+            show_without_activation(&window);
+            self.request_redraw(id);
+        }
+        self.redraw_root();
+        Ok(())
+    }
+
+    fn close_window(
+        &mut self,
+        request: NativeEffectRequest,
+        binding: NativeWindowBinding,
+    ) -> Result<(), NativeRuntimeError> {
+        if self.windows.windows().get(binding).is_none() {
+            self.effect_results
+                .push_back(request.not_applied(NativeDispatchFailure::WindowUnavailable));
+            return Ok(());
+        }
+        let Some(NativeEffectAcknowledgement::Close(ack)) = request.begin_dispatch().accepted()
+        else {
+            return Err(NativeHostProtocolError::EffectAcknowledgementMismatch.into());
+        };
+        self.retire_window(binding, Some(ack));
+        Ok(())
+    }
+
+    fn cancel_close(
+        &mut self,
+        request: NativeEffectRequest,
+        binding: NativeWindowBinding,
+    ) -> Result<(), NativeRuntimeError> {
+        if let Some(record) = self.windows.window_mut(binding) {
+            let Some(NativeEffectAcknowledgement::Close(ack)) = request.begin_dispatch().accepted()
+            else {
+                return Err(NativeHostProtocolError::EffectAcknowledgementMismatch.into());
+            };
+            record.close = NativeCloseState::Clear;
+            record.close_ack = Some(ack);
+            self.redraw_root();
+        } else {
+            self.effect_results
+                .push_back(request.not_applied(NativeDispatchFailure::WindowUnavailable));
+        }
+        Ok(())
+    }
+
+    fn retire_window(
+        &mut self,
+        binding: NativeWindowBinding,
+        close: Option<NativeCloseEffectAcknowledgement>,
+    ) {
+        let state = self.app.dockspace().state.borrow();
+        if let Some(record) = self.windows.retire_window(&state.session, binding, close) {
+            self.pointer.retire_binding(binding);
+            if state.session.recognizes_native_window_binding(binding) {
+                self.pending_input_retirements.push_back(binding);
+            }
+            self.receivers.retire_window(binding);
+            let id = record.window.id();
+            self.repaint.remove(id);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.detach_window(id);
+            }
+            self.windows.mark_outputs_retired(binding);
+        }
+    }
+
+    pub(super) fn request_close(&mut self, id: WindowId) {
+        let Some(binding) = self.windows.windows().binding(id) else {
+            return;
+        };
+        let Some(record) = self.windows.window_mut(binding) else {
+            return;
+        };
+        if record.close == NativeCloseState::Clear {
+            record.close_pending = true;
+        }
+    }
+
+    fn refresh_child_options(&mut self) {
+        let state = self.app.dockspace().state.borrow();
+        for (binding, id, record) in self.windows.iter_mut() {
+            if Some(id) == self.root {
+                continue;
+            }
+            let Some(surface) = state
+                .session
+                .native_surface_bindings_for_window(binding)
+                .next()
+                .map(NativeSurfaceBinding::surface)
+            else {
+                continue;
+            };
+            let options = state.options_for(surface);
+            if options != record.options {
+                options.apply_changes(&record.window, &record.options);
+                record.options = options;
+            }
+            let title =
+                crate::window_title::window_title(state.session.view(), &state.panes, surface);
+            if title != record.title {
+                record.window.set_title(&title);
+                record.title = title;
+            }
+        }
+    }
+
+    fn refresh_pending_work(&self) {
+        let mut work = NativePendingWork::default();
+        work.include(
+            NativeWaitReason::WindowRetirement,
+            self.windows.has_retiring_windows()
+                || !self.pending_input_retirements.is_empty()
+                || !self.pending_placement_retirements.is_empty(),
+        );
+        work.include(
+            NativeWaitReason::PlatformEffect,
+            self.windows.has_pending_effects()
+                || !self.effect_results.is_empty()
+                || !self.close_requests.is_empty()
+                || !self.close_decisions.is_empty(),
+        );
+        work.include(
+            NativeWaitReason::LocalAction,
+            !self.local_actions.is_empty() || !self.pending_focus.is_empty(),
+        );
+        work.include(
+            NativeWaitReason::Presentation,
+            self.receivers.has_pending_commit(),
+        );
+        work.include(
+            NativeWaitReason::HostEvents,
+            self.native_report_pending
+                || self
+                    .windows
+                    .windows()
+                    .iter()
+                    .any(|(_, _, record)| record.close_pending),
+        );
+        self.app.dockspace().state.borrow_mut().host_work = work;
+    }
+}
+
+fn show_without_activation(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS as _;
+        window.set_visible_non_activating(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    window.set_visible(true);
+}
+
+fn record_effect_result(
+    session: &mut DockspaceSession,
+    result: NativeEffectResult,
+) -> Result<(), NativeRuntimeError> {
+    session
+        .report_native_effect_result(result)
+        .map_err(|error| NativeRuntimeError::native("settle native effect", error))
+}

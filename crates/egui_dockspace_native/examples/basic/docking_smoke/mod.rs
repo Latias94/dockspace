@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dockspace::model::ItemId;
-use eframe::egui;
+use egui_dockspace_native::current_native_output;
 
 use super::{
     ASSETS, CONSOLE, EDITOR, HISTORY, INSPECTOR, NativeActionReceipt, NativeExampleApp, OUTLINE,
@@ -23,6 +23,7 @@ mod wayland;
 #[derive(Default)]
 struct EditorObservations {
     viewports: BTreeMap<egui::ViewportId, ViewportObservations>,
+    painting: Option<(egui::ViewportId, PaintedObservations)>,
 }
 
 impl EditorObservations {
@@ -46,10 +47,15 @@ struct ViewportObservations {
     escape_presses: usize,
     focus_losses: usize,
     releases: usize,
-    cancellations: usize,
     moves: usize,
     controls: BTreeMap<content::Control, content::Sample>,
     center_guides: Vec<egui::Rect>,
+}
+
+#[derive(Default)]
+struct PaintedObservations {
+    preview_tabs: Option<Vec<ItemId>>,
+    controls: BTreeMap<content::Control, content::Sample>,
 }
 
 struct EditorProbe(Arc<Mutex<EditorObservations>>, egui::ViewportId);
@@ -58,20 +64,24 @@ struct EditorProbe(Arc<Mutex<EditorObservations>>, egui::ViewportId);
 pub(super) struct EditorProbeHandle(Arc<Mutex<EditorObservations>>);
 
 impl EditorProbeHandle {
+    fn observe_paint(&self, ui: &egui::Ui, record: impl FnOnce(&mut PaintedObservations)) {
+        if let Some((viewport, paint)) = &mut self.0.lock().unwrap().painting
+            && *viewport == ui.ctx().viewport_id()
+        {
+            record(paint);
+        }
+    }
+
     pub(super) fn observe_preview(&self, ui: &egui::Ui, preview: &egui_dockspace::DropPreview) {
-        self.0
-            .lock()
-            .unwrap()
-            .viewports
-            .entry(ui.ctx().viewport_id())
-            .or_default()
-            .preview_tabs = Some(
-            preview
-                .tabs
-                .iter()
-                .map(|tab| tab.item().expect("smoke fixture contains only item tabs"))
-                .collect(),
-        );
+        self.observe_paint(ui, |paint| {
+            paint.preview_tabs = Some(
+                preview
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.item().expect("smoke fixture contains only item tabs"))
+                    .collect(),
+            );
+        });
     }
 }
 
@@ -83,11 +93,10 @@ impl egui::plugin::Plugin for EditorProbe {
     fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         self.1 = input.viewport_id;
         let mut observations = self.0.lock().unwrap();
+        // The next application UI reads the previous completed paint. Pane callbacks
+        // populate this separate sample after that UI has registered its region.
+        observations.painting = Some((input.viewport_id, PaintedObservations::default()));
         let tabs = observations.viewports.entry(input.viewport_id).or_default();
-        tabs.preview_tabs = None;
-        tabs.controls.clear();
-        tabs.window =
-            eframe::current_native_output_token().map(|token| u64::from(token.window_id()));
         if let Some(rect) = input.screen_rect {
             tabs.client_rect = Some(rect);
         }
@@ -116,7 +125,6 @@ impl egui::plugin::Plugin for EditorProbe {
                     ..
                 } => tabs.escape_presses += 1,
                 egui::Event::WindowFocused(false) => tabs.focus_losses += 1,
-                egui::Event::PointerCancelled => tabs.cancellations += 1,
                 egui::Event::PointerMoved(point)
                     if tabs.primary_down
                         && tabs.client_rect.is_some_and(|rect| !rect.contains(*point)) =>
@@ -159,12 +167,28 @@ impl egui::plugin::Plugin for EditorProbe {
             .sum();
         assert_eq!(unaligned, 0, "the actual editor emitted Unaligned overlays");
 
+        if output.platform_output.requested_discard()
+            && output.platform_output.num_completed_passes
+                < context.options(|options| options.max_passes.get())
+        {
+            return;
+        }
+        let mut observations = self.0.lock().unwrap();
+        let native_output = current_native_output(context);
+        let viewport = native_output.map_or(self.1, |output| output.viewport_id());
+        let painting = observations.painting.take();
+        let tabs = observations.viewports.entry(viewport).or_default();
+        tabs.window = native_output.map(|output| u64::from(output.window_id()));
+        tabs.scale = output.pixels_per_point;
+        if let Some((painted_viewport, painted)) = painting
+            && painted_viewport == viewport
+        {
+            tabs.preview_tabs = painted.preview_tabs;
+            tabs.controls = painted.controls;
+        }
         let Some(update) = &output.platform_output.accesskit_update else {
             return;
         };
-        let mut observations = self.0.lock().unwrap();
-        let tabs = observations.viewports.entry(self.1).or_default();
-        tabs.scale = context.pixels_per_point();
         tabs.tabs.clear();
         tabs.splitters.clear();
         tabs.center_guides.clear();
@@ -285,9 +309,9 @@ impl DockingSmoke {
         if complete {
             self.journey = Journey::Complete;
             eprintln!("editor-docking-complete: actual editor journey settled");
-            context.send_viewport_cmd(egui::ViewportCommand::Close);
+            context.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
-        context.request_repaint_after(Duration::from_millis(16));
+        context.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
     }
 }
 
@@ -356,9 +380,7 @@ impl MergeSmoke {
             context.input(|input| input.pointer.primary_down()),
             self.wayland_guide_sent,
         );
-        let ready = app.dockspace.is_surface_presented(SURFACE)
-            && app.dockspace.is_quiescent()
-            && !app.dockspace.current_output_is_retained();
+        let ready = app.dockspace.is_surface_presented(SURFACE) && app.dockspace.is_quiescent();
         let target_selected = app
             .dockspace
             .with_view(|view| view.item(self.target).unwrap().is_active());
@@ -376,11 +398,11 @@ impl MergeSmoke {
         {
             let point = rect.min + rect.size() * 0.35;
             let scale = context.pixels_per_point();
-            let token = eframe::current_native_output_token().unwrap();
+            let output = current_native_output(context).expect("native root output");
             self.wayland_source = wayland::SourcePress::from_env(point * scale, scale);
             eprintln!(
                 "editor-docking-select-target: {} {} {}",
-                u64::from(token.window_id()),
+                u64::from(output.window_id()),
                 (point.x * scale).round(),
                 (point.y * scale).round()
             );
@@ -428,11 +450,11 @@ impl MergeSmoke {
                 .into_iter()
                 .filter(|item| *item != self.source)
                 .collect();
-            let token = eframe::current_native_output_token().unwrap();
+            let output = current_native_output(context).expect("native root output");
             self.wayland_source = wayland::SourcePress::from_env(source, scale);
             eprintln!(
                 "editor-docking-ready: {} {} {} {} {}",
-                u64::from(token.window_id()),
+                u64::from(output.window_id()),
                 source.x.round(),
                 source.y.round(),
                 target.x.round(),

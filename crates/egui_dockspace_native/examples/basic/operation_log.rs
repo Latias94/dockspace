@@ -89,14 +89,7 @@ impl OperationLog {
         if !log.error_recorded {
             log.error_recorded = true;
             log.record("state", app.with_view(|view| format!("{view:?}")));
-            log.record(
-                "pending",
-                format!(
-                    "{:?}; outputs={:?}",
-                    app.pending_work(),
-                    app.output_backlog()
-                ),
-            );
+            log.record("pending", format!("{:?}", app.pending_work()));
         }
     }
 }
@@ -154,8 +147,11 @@ impl egui::plugin::Plugin for InputLog {
                     sampled
                 }
                 egui::Event::PointerButton { .. }
-                | egui::Event::PointerCancelled
                 | egui::Event::PointerGone
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                }
                 | egui::Event::WindowFocused(_)
                 | egui::Event::ModifiersChanged(_)
                 | egui::Event::MouseWheel { .. }
@@ -171,7 +167,7 @@ impl egui::plugin::Plugin for InputLog {
                     format!(
                         "viewport={:?} output={:?} time={:?} {event:?}",
                         input.viewport_id,
-                        eframe::current_native_output_token(),
+                        current_native_output(context),
                         input.time
                     ),
                 );

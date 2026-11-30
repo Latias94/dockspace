@@ -5,14 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dockspace::model::{DockspaceAxis, ItemId};
-use eframe::egui;
 use egui_dockspace::DockStyle;
 
 use super::super::{
     ASSETS, CONSOLE, EDITOR, HISTORY, INSPECTOR, INSPECTOR_FLOATING, INSPECTOR_ROOT, MAIN_ROOT,
     NativeExampleApp, OUTLINE, PREVIEW, PROFILER, SURFACE,
 };
-use super::{EditorObservations, MergeSmoke, ViewportObservations};
+use super::{EditorObservations, MergeSmoke, ViewportObservations, current_native_output};
 
 pub(super) struct DrainSmoke {
     started: Instant,
@@ -51,9 +50,9 @@ impl DrainSmoke {
     ) -> bool {
         assert!(
             self.started.elapsed() < Duration::from_secs(35),
-            "drain/resize journey timed out; pending={:?}; outputs={:?}",
+            "drain/resize journey timed out; pending={:?}; output={:?}",
             app.dockspace.pending_work(),
-            app.dockspace.output_backlog(),
+            current_native_output(context),
         );
         assert!(app.dockspace.error_kind().is_none());
         self.original_text.get_or_insert_with(|| text(app));
@@ -93,11 +92,11 @@ impl DrainSmoke {
                     let hit = splitter_bounds(tabs.lock().unwrap().root(), *axis);
                     let scale = context.pixels_per_point();
                     let (source, target) = resize_points(hit, *axis, scale);
-                    let token = eframe::current_native_output_token().unwrap();
+                    let output = current_native_output(context).expect("native root output");
                     let handshake = super::wayland::SourcePress::from_env(source, scale);
                     eprintln!(
                         "editor-docking-resize-ready: {} {} {} {} {}",
-                        u64::from(token.window_id()),
+                        u64::from(output.window_id()),
                         source.x,
                         source.y,
                         target.x,
@@ -157,7 +156,6 @@ pub(super) fn text(app: &NativeExampleApp) -> BTreeMap<ItemId, String> {
 fn ready(app: &NativeExampleApp, tabs: &Arc<Mutex<EditorObservations>>) -> bool {
     app.dockspace.is_surface_presented(SURFACE)
         && app.dockspace.is_quiescent()
-        && !app.dockspace.current_output_is_retained()
         && !tabs.lock().unwrap().root().primary_down
 }
 

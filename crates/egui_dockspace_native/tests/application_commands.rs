@@ -7,7 +7,6 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::DockspaceSession;
-use eframe::egui;
 use egui_dockspace::{DockStyle, PaneResponse, PaneView};
 use egui_dockspace_native::{NativeActionRequestError, NativeCommand, NativeDockspaceApp};
 
@@ -322,81 +321,5 @@ fn dropping_the_runtime_disconnects_an_uncommitted_receipt() {
     assert_eq!(
         receipt.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
-    );
-}
-
-fn service_until_idle(host: &dyn eframe::NativeHostHandler, context: &egui::Context) {
-    for _ in 0..16 {
-        match host.on_service(context) {
-            eframe::NativeHostWake::Wait => return,
-            eframe::NativeHostWake::ServiceAfterCurrent => {}
-            wake => panic!("unexpected service wake: {wake:?}"),
-        }
-    }
-    panic!("native service did not drain the accepted application request");
-}
-
-#[test]
-fn public_service_completes_independent_receipts_without_root_paint_or_result_reads() {
-    use egui_dockspace_native::NativeActionStatus;
-
-    let app = app();
-    let host = app.native_host_handler();
-    let context = egui::Context::default();
-    let pass = context.cumulative_pass_nr_for(egui::ViewportId::ROOT);
-    let first = app
-        .request_command(NativeCommand::SetArrangementLocked { locked: true })
-        .unwrap();
-    service_until_idle(host.as_ref(), &context);
-    assert!(app.arrangement_locked());
-    let second = app
-        .request_command(NativeCommand::SetArrangementLocked { locked: false })
-        .unwrap();
-    service_until_idle(host.as_ref(), &context);
-    assert!(!app.arrangement_locked());
-    assert!(matches!(
-        second.try_recv(),
-        Ok(Ok(NativeActionStatus::ArrangementLockChanged {
-            locked: false,
-            changed: true,
-            ..
-        }))
-    ));
-    assert!(matches!(
-        first.try_recv(),
-        Ok(Ok(NativeActionStatus::ArrangementLockChanged {
-            locked: true,
-            changed: true,
-            ..
-        }))
-    ));
-    assert_eq!(
-        first.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Disconnected)
-    );
-    assert_eq!(
-        second.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Disconnected)
-    );
-    assert_eq!(context.cumulative_pass_nr_for(egui::ViewportId::ROOT), pass);
-}
-
-#[test]
-fn dropping_a_receipt_does_not_cancel_the_accepted_request() {
-    let app = app();
-    let host = app.native_host_handler();
-    drop(
-        app.request_command(NativeCommand::SetArrangementLocked { locked: true })
-            .unwrap(),
-    );
-    let error = app
-        .request_command(NativeCommand::SelectItem { item: FIRST })
-        .unwrap_err();
-    assert_eq!(error.reason(), NativeActionRequestError::Busy);
-    service_until_idle(host.as_ref(), &egui::Context::default());
-    assert!(app.arrangement_locked());
-    drop(
-        app.request_command(NativeCommand::SelectItem { item: FIRST })
-            .unwrap(),
     );
 }

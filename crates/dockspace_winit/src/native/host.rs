@@ -316,6 +316,12 @@ impl<R> NativeWindowHost<R> {
         !self.retiring.is_empty()
     }
 
+    /// Returns the number of live and retiring native window owners.
+    #[must_use]
+    pub fn window_owner_count(&self) -> usize {
+        self.windows.len() + self.retiring.len()
+    }
+
     /// Records permanent quiescence after destruction, outputs and callbacks have retired.
     ///
     /// Waits for earlier native ingress and the complete destruction snapshot

@@ -10,14 +10,13 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn main() -> eframe::Result {
+fn main() -> Result<(), egui_dockspace_native::NativeRuntimeError> {
     x11::run()
 }
 
 #[cfg(target_os = "linux")]
 mod x11 {
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -30,10 +29,14 @@ mod x11 {
     };
     use dockspace::policy::DockPolicy;
     use dockspace::runtime::DockspaceSession;
-    use eframe::egui;
     use egui_dockspace::{DockStyle, PaneResponse, PaneView};
-    use egui_dockspace_native::NativeDockspaceApp;
+    use egui_dockspace_native::{
+        NativeDockspaceApp, NativeFrame, NativeMultiviewApp, NativeOutputKey, NativeRunOptions,
+        NativeRuntimeError, current_native_output, run_native_multiview,
+    };
+    use winit::dpi::{LogicalPosition, LogicalSize};
     use winit::platform::x11::EventLoopBuilderExtX11 as _;
+    use winit::window::Window;
 
     const SURFACE: SurfaceId = SurfaceId::new(1);
     const ROOT: RootId = RootId::new(1);
@@ -53,7 +56,7 @@ mod x11 {
 
     #[derive(Default)]
     struct Panes {
-        callbacks: usize,
+        last_paint: Option<(NativeOutputKey, u64)>,
         content: [Option<egui::Rect>; 2],
     }
 
@@ -65,7 +68,9 @@ mod x11 {
         fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
             let index = item_index(item);
             let response = ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
-            self.callbacks += 1;
+            let context = ui.ctx();
+            self.last_paint =
+                current_native_output(context).map(|output| (output, context.cumulative_pass_nr()));
             self.content[index] = Some(response.rect);
             ui.painter().rect_filled(
                 response.rect,
@@ -232,13 +237,14 @@ mod x11 {
         gestures: SyncSender<Drag>,
         driver_result: Receiver<bool>,
         driver_done: bool,
-        completed: Arc<AtomicBool>,
+        completed: bool,
         stage: Stage,
         stage_started: Instant,
         stage_pass: u64,
         stable_since: Option<Instant>,
         post_live: bool,
         passes: usize,
+        root_pass: Option<(NativeOutputKey, u64)>,
     }
 
     impl RegressionApp {
@@ -273,9 +279,9 @@ mod x11 {
             assert!(content.is_finite() && content.is_positive());
             assert!(content.contains(target));
             assert!(source.distance(target) > 32.0, "drag must leave the tab");
-            let token = eframe::current_native_output_token().expect("real native output callback");
+            let output = current_native_output(context).expect("native root output");
             Some(Drag {
-                window: u64::from(token.window_id()),
+                window: u64::from(output.window_id()),
                 pixels_per_point: context.pixels_per_point(),
                 source,
                 target,
@@ -283,23 +289,37 @@ mod x11 {
         }
     }
 
-    impl eframe::App for RegressionApp {
-        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    impl NativeMultiviewApp for RegressionApp {
+        type Panes = Panes;
+
+        fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+            &self.dockspace
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
             let surface = ui.available_rect_before_wrap();
-            let before = self.dockspace.with_panes(|panes| panes.callbacks);
-            self.dockspace.ui(ui, frame);
+            let context = ui.ctx();
+            let output = current_native_output(context).expect("native root output");
+            let previous = self
+                .root_pass
+                .replace((output, context.cumulative_pass_nr()));
+            frame.show(ui);
             self.passes += 1;
-            let painted = self.dockspace.with_panes(|panes| panes.callbacks) != before;
-            let retained = self.dockspace.current_output_is_retained();
-            let discarded = ui.ctx().will_discard();
+            if previous.is_some_and(|(previous_output, _)| previous_output == output) {
+                return;
+            }
+            let painted = previous.is_some_and(|pass| {
+                self.dockspace.with_panes(|panes| panes.last_paint) == Some(pass)
+            });
             let presented = self.dockspace.is_surface_presented(SURFACE);
-            self.post_live |= presented;
+            let settled = presented && self.dockspace.is_quiescent();
             assert!(
-                !self.post_live || painted || retained || discarded,
-                "blank native pass {} in {:?}: no PaneView callback, retention, or discard",
+                !self.post_live || !settled || painted,
+                "empty settled native output before pass {} in {:?}",
                 self.passes,
                 self.stage,
             );
+            self.post_live |= settled && painted;
             self.dockspace.with_errors(|primary, cleanup| {
                 assert!(
                     primary.is_none() && cleanup.is_empty(),
@@ -307,7 +327,6 @@ mod x11 {
                     self.stage,
                 );
             });
-            let settled = presented && self.dockspace.is_quiescent() && !retained && !discarded;
 
             if !self.driver_done {
                 match self.driver_result.try_recv() {
@@ -322,7 +341,7 @@ mod x11 {
             }
             assert!(
                 self.stage_started.elapsed() < STAGE_TIMEOUT,
-                "timed out in {:?}; presented={presented}, quiescent={}, retained={retained}, discarded={discarded}; view={:?}; tabs={:?}; content={:?}",
+                "timed out in {:?}; presented={presented}, quiescent={}; view={:?}; tabs={:?}; content={:?}",
                 self.stage,
                 self.dockspace.is_quiescent(),
                 self.dockspace.with_view(|view| format!("{view:?}")),
@@ -395,7 +414,7 @@ mod x11 {
                             })
                     });
                     if self.stable(redocked && settled && painted && self.driver_done) {
-                        self.completed.store(true, Ordering::SeqCst);
+                        self.completed = true;
                         self.advance(Stage::Done, ui.ctx());
                         eprintln!(
                             "contained-redock-x11: full-surface contained Second redocked to exact root tabs [First, Second], selected, without native errors or blank passes ({} UI passes)",
@@ -406,11 +425,12 @@ mod x11 {
                 }
                 Stage::Done => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            ui.ctx()
+                .request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
         }
     }
 
-    pub fn run() -> eframe::Result {
+    pub fn run() -> Result<(), NativeRuntimeError> {
         let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
             SURFACE,
             DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([FIRST, SECOND])),
@@ -433,14 +453,13 @@ mod x11 {
             style,
         )
         .expect("native dockspace initializes");
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([640.0, 480.0])
-                .with_position([40.0, 40.0])
+        let options = NativeRunOptions {
+            window: Window::default_attributes()
+                .with_title("Dockspace contained redock X11 regression")
+                .with_inner_size(LogicalSize::new(640.0, 480.0))
+                .with_position(LogicalPosition::new(40.0, 40.0))
                 .with_resizable(false),
-            native_host: Some(dockspace.native_host_handler()),
-            renderer: eframe::Renderer::Glow,
-            event_loop_builder: Some(Box::new(|builder| {
+            configure_event_loop: Some(Box::new(|builder| {
                 builder.with_x11();
             })),
             ..Default::default()
@@ -458,36 +477,31 @@ mod x11 {
                 result
             })
             .expect("spawn X11 input driver");
-        let completed = Arc::new(AtomicBool::new(false));
-        let app_completed = Arc::clone(&completed);
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let coordinates = Arc::new(Mutex::new(TabCoordinates::default()));
+        context.add_plugin(TabProbe(Arc::clone(&coordinates)));
+        let mut app = RegressionApp {
+            dockspace,
+            coordinates,
+            gestures,
+            driver_result,
+            driver_done: false,
+            completed: false,
+            stage: Stage::Live,
+            stage_started: Instant::now(),
+            stage_pass: 0,
+            stable_since: None,
+            post_live: false,
+            passes: 0,
+            root_pass: None,
+        };
         // Always join on the main thread, including when a UI assertion unwinds.
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            eframe::run_native(
-                "Dockspace contained redock X11 regression",
-                options,
-                Box::new(move |creation| {
-                    creation.egui_ctx.enable_accesskit();
-                    let coordinates = Arc::new(Mutex::new(TabCoordinates::default()));
-                    creation
-                        .egui_ctx
-                        .add_plugin(TabProbe(Arc::clone(&coordinates)));
-                    Ok(Box::new(RegressionApp {
-                        dockspace,
-                        coordinates,
-                        gestures,
-                        driver_result,
-                        driver_done: false,
-                        completed: app_completed,
-                        stage: Stage::Live,
-                        stage_started: Instant::now(),
-                        stage_pass: 0,
-                        stable_since: None,
-                        post_live: false,
-                        passes: 0,
-                    }))
-                }),
-            )
+            run_native_multiview(options, context, &mut app)
         }));
+        let completed = app.completed;
+        drop(app);
         let driven = driver.join();
         match run {
             Ok(result) => result?,
@@ -499,7 +513,7 @@ mod x11 {
             Err(panic) => std::panic::resume_unwind(panic),
         }
         assert!(
-            completed.load(Ordering::SeqCst),
+            completed,
             "native event loop exited before contained redocking completed",
         );
         Ok(())

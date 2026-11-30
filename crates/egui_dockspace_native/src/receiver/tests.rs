@@ -26,11 +26,13 @@ use dockspace::runtime::{
 use egui::{Id, RawInput, Rect, Sense, Ui, Vec2};
 use egui_dockspace::{DockStyle, PaneView, native_support};
 
+use super::test_support::{present_completed_output, run_pass};
 use super::*;
+use crate::host_frame::paint_surface;
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 
-fn binding(window: u64) -> NativeSurfaceBinding {
+pub(super) fn binding(window: u64) -> NativeSurfaceBinding {
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
         DockspaceRootLayout::new(
@@ -45,9 +47,7 @@ fn binding(window: u64) -> NativeSurfaceBinding {
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .expect("managed native host enrolls");
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .expect("managed native capabilities configure");
     session
         .register_native_root(SURFACE, HostWindowToken::new(window))
@@ -129,20 +129,12 @@ fn empty_hit_authority() -> Arc<egui::CompletedPassHitAuthority> {
     )
 }
 
-fn empty_pending_receiver(
-    binding: NativeSurfaceBinding,
-    viewport: egui::ViewportId,
-) -> PendingReceiverSet {
-    pending_receiver(binding, viewport, presentation_artifact())
-}
-
-fn pending_receiver(
+fn receiver_set(
     binding: NativeSurfaceBinding,
     viewport: egui::ViewportId,
     artifact: SurfacePresentationArtifact,
-) -> PendingReceiverSet {
-    PendingReceiverSet {
-        surface: SURFACE,
+) -> ReceiverSet {
+    ReceiverSet {
         binding,
         viewport,
         hit_authority: empty_hit_authority(),
@@ -316,19 +308,7 @@ fn completed_child_receiver_pass_uses_output_scale_in_root_context() {
 
 #[test]
 fn committed_child_receivers_use_output_scale_for_window_and_surface_queries() {
-    assert_completed_child_receiver_pipeline(None);
-}
-
-fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
-    use crate::host_frame::NativeHostFrame;
-    use crate::mailbox::NativeHostBridge;
-    use crate::viewport_map::NativeViewportMap;
-
-    let child = token.map_or_else(
-        || egui::ViewportId::from_hash_of("receiver-output-scale-pipeline-child"),
-        NativeOutputToken::viewport_id,
-    );
-    assert_ne!(child, egui::ViewportId::ROOT);
+    let child = egui::ViewportId::from_hash_of("receiver-output-scale-pipeline-child");
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
         DockspaceRootLayout::new(
@@ -349,9 +329,7 @@ fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .unwrap();
     session
         .register_native_root(SURFACE, HostWindowToken::new(103))
@@ -418,53 +396,55 @@ fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
             },
         );
     }
-    let mut root_output = context.run_ui(input.clone(), |_| {});
-    root_output.textures_delta.clear();
+    let (root_output, ()) = run_pass(&context, input.clone(), |_| {});
+    let root_pass = NativeReceiverPass::capture(
+        &context,
+        egui::ViewportId::ROOT,
+        root_output.pixels_per_point,
+    )
+    .unwrap();
+    root_output.drop_without_applying_deltas();
     input.viewport_id = child;
-    let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
     let mut store = NativeReceiverStore::default();
-    let mut painted = None;
-    let mut painted_output = None;
-    let mut logical_point = None;
-    let mut full_output = context.run_ui(input, |ui| {
-        let mut frame = NativeHostFrame::new(
-            session
-                .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                .unwrap(),
-            Arc::clone(&bridge),
-            &mut store,
-            None,
-        );
-        let plan = frame.frame.paint_plan(SURFACE).unwrap().unwrap();
-        let tab = plan.tab_receiver(ItemId::new(1)).unwrap().bounds();
-        logical_point = Some(
-            LogicalPoint::new(tab.x() + tab.width() * 0.25, tab.y() + tab.height() * 0.75).unwrap(),
-        );
-        let mut paint = frame
-            .paint_surface(
-                Id::unique("receiver-output-scale-pipeline"),
-                SURFACE,
-                ui,
-                &mut TestPanes,
-                &DockStyle::default(),
-            )
-            .unwrap();
-        assert!(paint.confirm_into(&mut frame.frame).unwrap());
-        frame
-            .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-            .unwrap();
-        painted_output = frame.commit().unwrap().take_painted_outputs().pop();
-        painted = Some(paint);
+    let mut frame = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+    let tab = plan.tab_receiver(ItemId::new(1)).unwrap().bounds();
+    let point =
+        LogicalPoint::new(tab.x() + tab.width() * 0.25, tab.y() + tab.height() * 0.75).unwrap();
+    context.begin_pass(input.clone());
+    let mut paint = context.root_ui(|ui| {
+        paint_surface(
+            &mut frame,
+            Id::unique("receiver-output-scale-pipeline"),
+            SURFACE,
+            ui,
+            &mut TestPanes,
+            &DockStyle::default(),
+            &egui_dockspace::DockInputConfig::default(),
+        )
+        .unwrap()
     });
-    full_output.textures_delta.clear();
+    assert!(matches!(
+        NativeReceiverPass::capture(&context, child, 2.0),
+        Err(NativeReceiverStageError::HitAuthorityMismatch)
+    ));
+    let mut full_output = context.end_pass();
+    assert!(paint.validate_final_output(&mut full_output));
+    assert!(paint.confirm_into(&mut frame).unwrap());
+    let output = frame
+        .commit()
+        .unwrap()
+        .take_painted_outputs()
+        .pop()
+        .unwrap();
+    let artifact = output.presentation_artifact();
     assert_eq!(context.viewport_id(), egui::ViewportId::ROOT);
     assert_eq!(context.pixels_per_point().to_bits(), 1.0_f32.to_bits());
     assert_eq!(full_output.pixels_per_point.to_bits(), 2.0_f32.to_bits());
-    let paint = painted.unwrap();
-    let output = painted_output.unwrap();
-    let artifact = output.presentation_artifact();
-    let point = logical_point.unwrap();
     let pass = NativeReceiverPass::capture(&context, child, full_output.pixels_per_point).unwrap();
+    full_output.drop_without_applying_deltas();
     let identity = pass
         .hit_authority
         .hit_test(logical_pos(point).unwrap())
@@ -478,33 +458,42 @@ fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
         })
         .unwrap();
     assert_eq!(receiver.role(), DockspaceReceiverRole::TabBody);
-    if let Some(token) = token {
-        store
-            .stage_outputs(
-                &pass,
-                token,
-                binding.window(),
-                &[binding],
-                std::slice::from_ref(&output),
-                std::slice::from_ref(&paint),
-            )
+    let stage = |pass: &NativeReceiverPass| {
+        NativeReceiverStore::stage_outputs(
+            pass,
+            binding.window(),
+            &[binding],
+            std::slice::from_ref(&output),
+            std::slice::from_ref(&paint),
+        )
+    };
+    let foreign_context = egui::Context::default();
+    let (foreign_output, ()) = run_pass(&foreign_context, input, |_| {});
+    let foreign_pass =
+        NativeReceiverPass::capture(&foreign_context, child, foreign_output.pixels_per_point)
             .unwrap();
-        assert_eq!(store.pending[&token][0].pixels_per_point, 2.0);
-        assert!(store.awaiting_core.is_empty() && store.presented.is_empty());
-        store.renderer_presented(token, binding.window());
-        assert!(!store.pending.contains_key(&token));
-    } else {
-        // Portable coverage starts at the same validated paint payload;
-        // opaque eframe token correlation is exercised by the X11 test.
-        let pending = PendingReceiverSet::from_paint(&pass, binding, &output, &paint).unwrap();
-        store.finish_renderer_presented(Some(pending), child, binding);
-    }
-    assert_eq!(store.awaiting_core.len(), 1);
-    assert_eq!(store.awaiting_core[0].pixels_per_point, 2.0);
+    foreign_output.drop_without_applying_deltas();
+    assert_eq!(
+        foreign_pass.hit_authority.cumulative_pass_nr(),
+        pass.hit_authority.cumulative_pass_nr()
+    );
+    assert_eq!(
+        stage(&root_pass).unwrap_err(),
+        NativeReceiverStageError::ViewportMismatch
+    );
+    assert_eq!(
+        stage(&foreign_pass).unwrap_err(),
+        NativeReceiverStageError::HitAuthorityMismatch
+    );
+    let staged = stage(&pass).unwrap();
+    assert!(!store.has_pending_commit());
     assert!(store.presented.is_empty());
     session
         .report_surface_presentation(output, SurfacePresentationResult::Presented)
         .unwrap();
+    store.renderer_presented(staged);
+    assert_eq!(store.awaiting_core.len(), 1);
+    assert_eq!(store.awaiting_core[0].pixels_per_point, 2.0);
     let mut presented = session
         .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .unwrap();
@@ -581,74 +570,6 @@ fn assert_completed_child_receiver_pipeline(token: Option<NativeOutputToken>) {
     assert_eq!(surface_lanes, [true, true]);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a real X11 display and renderer to mint a Child output token"]
-fn real_child_token_preserves_output_scale_through_receiver_publication() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-    use winit::platform::x11::EventLoopBuilderExtX11 as _;
-
-    struct TokenHost;
-    impl eframe::NativeHostHandler for TokenHost {}
-
-    struct App {
-        done: Arc<AtomicBool>,
-        started: Instant,
-    }
-
-    impl eframe::App for App {
-        fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-            assert!(self.started.elapsed() < Duration::from_secs(15));
-            if self.done.load(Ordering::SeqCst) {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-            let done = Arc::clone(&self.done);
-            ui.ctx().show_viewport_deferred(
-                egui::ViewportId::from_hash_of("receiver-output-scale-real-child"),
-                egui::ViewportBuilder::default().with_title("Receiver pipeline Child"),
-                move |ui, class| {
-                    assert!(class == egui::ViewportClass::Deferred);
-                    if done.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let token = eframe::current_native_output_token().unwrap();
-                    assert_eq!(token.viewport_id(), ui.ctx().viewport_id());
-                    // The real callback supplies identity only. The shared
-                    // fixture controls logical DPI, independent of monitors.
-                    assert_completed_child_receiver_pipeline(Some(token));
-                    done.store(true, Ordering::SeqCst);
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                },
-            );
-            ui.ctx().request_repaint_after(Duration::from_millis(10));
-        }
-    }
-
-    let done = Arc::new(AtomicBool::new(false));
-    let app_done = Arc::clone(&done);
-    eframe::run_native(
-        "Receiver publication DPI regression",
-        eframe::NativeOptions {
-            native_host: Some(Arc::new(TokenHost)),
-            renderer: eframe::Renderer::Glow,
-            event_loop_builder: Some(Box::new(|builder| {
-                builder.with_x11().with_any_thread(true);
-            })),
-            ..Default::default()
-        },
-        Box::new(move |_| {
-            Ok(Box::new(App {
-                done: app_done,
-                started: Instant::now(),
-            }))
-        }),
-    )
-    .unwrap();
-    assert!(done.load(Ordering::SeqCst));
-}
-
 #[test]
 fn presentation_menu_hit_blocks_native_docking_receivers() {
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
@@ -723,11 +644,7 @@ fn presentation_menu_hit_blocks_native_docking_receivers() {
             )
             .expect("presentation-menu anchor center validates");
             anchor_point = logical_pos(center);
-            let mut register_scroll_candidate = |ui: &Ui, rect: Rect, id: Id| {
-                let identity = ui.register_scroll_hit_candidate(rect, id);
-                (identity.id(), identity.layer_id())
-            };
-            let paint = native_support::paint_surface(
+            let paint = paint_surface(
                 &mut frame,
                 Id::unique("native-presentation-menu"),
                 SURFACE,
@@ -735,7 +652,6 @@ fn presentation_menu_hit_blocks_native_docking_receivers() {
                 &mut panes,
                 &DockStyle::default(),
                 &egui_dockspace::DockInputConfig::default(),
-                &mut register_scroll_candidate,
             )
             .expect("native presentation-menu surface paints");
             frame
@@ -875,11 +791,7 @@ fn front_contained_chrome_blocks_a_background_tab_strip_control() {
             control_point = logical_pos(point);
             background_control_id =
                 Some(ui.make_persistent_id((instance_id, "tab-strip-control", control.input_id())));
-            let mut register_scroll_candidate = |ui: &Ui, rect: Rect, id: Id| {
-                let identity = ui.register_scroll_hit_candidate(rect, id);
-                (identity.id(), identity.layer_id())
-            };
-            let paint = native_support::paint_surface(
+            let paint = paint_surface(
                 &mut frame,
                 instance_id,
                 SURFACE,
@@ -887,7 +799,6 @@ fn front_contained_chrome_blocks_a_background_tab_strip_control() {
                 &mut panes,
                 &style,
                 &egui_dockspace::DockInputConfig::default(),
-                &mut register_scroll_candidate,
             )
             .expect("overlapping native surface paints");
             frame
@@ -945,9 +856,7 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .expect("managed native host enrolls");
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .expect("managed native capabilities configure");
     session
         .register_native_root(SURFACE, HostWindowToken::new(103))
@@ -1065,17 +974,16 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
         let mut control_descriptor = None;
         let mut strip_offsets = None;
         let mut tab_bounds = Vec::new();
-        let mut painted = None;
-        let mut painted_output = None;
-        let mut full_output = context.run_ui(
+        let mut frame = session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+            .expect("overflow control paint frame begins");
+        let (full_output, mut paint) = run_pass(
+            &context,
             RawInput {
                 screen_rect: Some(screen_rect),
                 ..RawInput::default()
             },
             |ui| {
-                let mut frame = session
-                    .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                    .expect("overflow control paint frame begins");
                 let plan = frame
                     .paint_plan(SURFACE)
                     .expect("overflow control paint plan resolves")
@@ -1121,11 +1029,7 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                 if !enabled {
                     ui.memory_mut(|memory| memory.request_focus(control_id.unwrap()));
                 }
-                let mut register_scroll_candidate = |ui: &Ui, rect: Rect, id: Id| {
-                    let identity = ui.register_scroll_hit_candidate(rect, id);
-                    (identity.id(), identity.layer_id())
-                };
-                let mut paint = native_support::paint_surface(
+                let paint = paint_surface(
                     &mut frame,
                     instance_id,
                     SURFACE,
@@ -1133,7 +1037,6 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                     &mut panes,
                     &style,
                     &egui_dockspace::DockInputConfig::default(),
-                    &mut register_scroll_candidate,
                 )
                 .expect("actual native overflow surface paints");
                 let widget = ui
@@ -1146,24 +1049,21 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                 if !enabled {
                     assert_ne!(ui.memory(|memory| memory.focused()), control_id);
                 }
-                assert!(
-                    paint
-                        .confirm_into(&mut frame)
-                        .expect("actual native overflow paint confirms")
-                );
-                assert!(paint.take_local_actions().is_empty());
-                frame
-                    .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-                    .expect("overflow control paint frame settles");
-                painted_output = frame
-                    .commit()
-                    .expect("overflow control paint frame commits")
-                    .take_painted_outputs()
-                    .pop();
-                painted = Some(paint);
+                paint
             },
         );
-        full_output.textures_delta.clear();
+        assert!(
+            paint
+                .confirm_into(&mut frame)
+                .expect("actual native overflow paint confirms")
+        );
+        assert!(paint.take_local_actions().is_empty());
+        let output = frame
+            .commit()
+            .expect("overflow control paint frame commits")
+            .take_painted_outputs()
+            .pop()
+            .expect("confirmed paint emits one output");
 
         let (offset, maximum) = strip_offsets.expect("one overflowing strip is painted");
         assert!(maximum > 0.0);
@@ -1207,10 +1107,7 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
             .expect("the overlay control must cover a tab body at the query point");
         assert_eq!(underlying_item, if step == 1 { second } else { first });
 
-        let paint = painted.expect("actual native paint metadata is retained");
-        let output = painted_output.expect("confirmed paint emits one output");
         assert!(output.matches_semantic_output(paint.semantic_output().unwrap()));
-        let artifact = output.presentation_artifact();
         let hit_authority = context
             .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
             .expect("the completed paint publishes immutable hit authority");
@@ -1267,31 +1164,15 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                 "a disabled control is a geometric blocker without a core receiver"
             );
         }
-        session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
-            .expect("actual native overflow presentation records");
-        let mut presented = session
-            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-            .expect("native overflow presentation frame begins");
-        presented
-            .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-            .expect("native overflow presentation frame settles");
-        presented
-            .commit()
-            .expect("native overflow presentation commits");
         let mut store = NativeReceiverStore::default();
-        store.presented.insert(
-            SURFACE,
-            vec![PresentedReceiverSet {
-                binding,
-                viewport: egui::ViewportId::ROOT,
-                hit_authority: Arc::new(hit_authority),
-                pixels_per_point: f64::from(context.pixels_per_point()),
-                artifact,
-                receivers,
-                scroll_receivers: Vec::new(),
-                focus_bindings: Vec::new(),
-            }],
+        present_completed_output(
+            &mut store,
+            &mut session,
+            &context,
+            full_output,
+            binding,
+            output,
+            &paint,
         );
 
         let mut click_resolved = false;
@@ -1372,12 +1253,6 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
 
 #[test]
 fn committed_host_frame_promotes_receivers_without_follow_up_input() {
-    use std::sync::Arc;
-
-    use crate::host_frame::NativeHostFrame;
-    use crate::mailbox::NativeHostBridge;
-    use crate::viewport_map::NativeViewportMap;
-
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
         DockspaceRootLayout::new(
@@ -1419,26 +1294,20 @@ fn committed_host_frame_promotes_receivers_without_follow_up_input() {
     let binding = binding(31);
     let mut receivers = NativeReceiverStore::default();
     let focused = (ItemId::new(1), egui::Id::unique("presented-focus-scope"));
-    let mut pending = pending_receiver(binding, egui::ViewportId::ROOT, artifact);
-    pending.focus_bindings.push(focused);
-    receivers.finish_renderer_presented(Some(pending), egui::ViewportId::ROOT, binding);
+    let mut candidate = receiver_set(binding, egui::ViewportId::ROOT, artifact);
+    candidate.focus_bindings.push(focused);
     session
         .report_surface_presentation(output, SurfacePresentationResult::Presented)
         .expect("the output owner reports presentation");
-
-    let bridge = Arc::new(NativeHostBridge::new(NativeViewportMap::default()));
-    let mut frame = NativeHostFrame::new(
-        session.begin_host_frame().expect("settlement begins"),
-        bridge,
-        &mut receivers,
-        None,
-    );
-    frame
+    receivers.renderer_presented(StagedReceivers(vec![candidate]));
+    let mut settled = session.begin_host_frame().expect("settlement begins");
+    settled
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
         .expect("settlement does not repaint");
-    frame
+    let report = settled
         .commit()
         .expect("the presentation observation commits");
+    receivers.commit_presentations(report.surface_presentation_commits());
 
     assert!(
         !receivers.has_pending_commit(),
@@ -1474,15 +1343,11 @@ fn renderer_terminal_waits_for_matching_core_commit_before_atomic_promotion() {
     let (first_artifact, first_commit, second_artifact, second_commit) = artifact_commit_sequence();
     let mut store = NativeReceiverStore::default();
 
-    store.finish_renderer_presented(
-        Some(pending_receiver(
-            binding,
-            egui::ViewportId::ROOT,
-            first_artifact,
-        )),
-        egui::ViewportId::ROOT,
+    store.renderer_presented(StagedReceivers(vec![receiver_set(
         binding,
-    );
+        egui::ViewportId::ROOT,
+        first_artifact,
+    )]));
     assert!(store.presented.is_empty());
     assert_eq!(store.awaiting_core.len(), 1);
 
@@ -1494,20 +1359,16 @@ fn renderer_terminal_waits_for_matching_core_commit_before_atomic_promotion() {
     }));
     assert!(store.awaiting_core.is_empty());
 
-    store.finish_renderer_presented(
-        Some(pending_receiver(
-            binding,
-            egui::ViewportId::ROOT,
-            second_artifact,
-        )),
-        egui::ViewportId::ROOT,
+    store.renderer_presented(StagedReceivers(vec![receiver_set(
         binding,
-    );
+        egui::ViewportId::ROOT,
+        second_artifact,
+    )]));
     assert!(
         store.presented.get(&SURFACE).is_some_and(|entries| entries
             .iter()
             .any(|entry| { entry.artifact == first_artifact && entry.binding == binding })),
-        "physical presentation alone must preserve the previous core-committed artifact"
+        "a pending draw leaves the previous core-committed artifact available"
     );
 
     store.commit_presentations(&[second_commit]);
@@ -1520,58 +1381,13 @@ fn renderer_terminal_waits_for_matching_core_commit_before_atomic_promotion() {
 }
 
 #[test]
-fn receiver_collection_rejects_duplicate_and_foreign_members_without_partial_promotion() {
-    let exact = binding(31);
-    let foreign = binding(32);
-    let authority = empty_hit_authority();
-    let artifact = presentation_artifact();
-    let receiver = |binding| {
-        let mut entry = pending_receiver(binding, egui::ViewportId::ROOT, artifact);
-        entry.hit_authority = Arc::clone(&authority);
-        entry
-    };
-    let mut store = NativeReceiverStore::default();
-    for entries in [
-        vec![receiver(exact), receiver(exact)],
-        vec![receiver(exact), receiver(foreign)],
-    ] {
-        assert!(
-            entries
-                .iter()
-                .all(|entry| Arc::ptr_eq(&entry.hit_authority, &authority))
-        );
-        store.finish_renderer_presented_outputs(
-            Some(entries),
-            egui::ViewportId::ROOT,
-            exact.window(),
-        );
-        assert!(store.awaiting_core.is_empty());
-        assert!(store.presented.is_empty());
-    }
-    store.finish_renderer_presented_outputs(
-        Some(vec![receiver(exact)]),
-        egui::ViewportId::ROOT,
-        exact.window(),
-    );
-    assert_eq!(store.awaiting_core.len(), 1);
-    assert!(Arc::ptr_eq(
-        &store.awaiting_core[0].hit_authority,
-        &authority
-    ));
-    assert!(
-        store.presented.is_empty(),
-        "renderer terminal still requires core commit"
-    );
-}
-
-#[test]
 fn retiring_an_old_binding_preserves_the_same_surface_successor() {
     let predecessor = binding(11);
     let successor = binding(12);
     let mut store = NativeReceiverStore::default();
     store.presented.insert(
         SURFACE,
-        vec![PresentedReceiverSet {
+        vec![ReceiverSet {
             binding: successor,
             viewport: egui::ViewportId::ROOT,
             hit_authority: empty_hit_authority(),
@@ -1593,68 +1409,6 @@ fn retiring_an_old_binding_preserves_the_same_surface_successor() {
             .map(|entry| entry.binding),
         Some(successor)
     );
-}
-
-#[test]
-fn late_terminal_without_pending_token_preserves_the_successor() {
-    let predecessor = binding(21);
-    let successor = binding(22);
-    let mut store = NativeReceiverStore::default();
-    store.presented.insert(
-        SURFACE,
-        vec![PresentedReceiverSet {
-            binding: successor,
-            viewport: egui::ViewportId::ROOT,
-            hit_authority: empty_hit_authority(),
-            pixels_per_point: 1.0,
-            artifact: presentation_artifact(),
-            receivers: Vec::new(),
-            scroll_receivers: Vec::new(),
-            focus_bindings: Vec::new(),
-        }],
-    );
-
-    store.finish_renderer_presented(None, egui::ViewportId::ROOT, predecessor);
-
-    assert_eq!(
-        store
-            .presented
-            .get(&SURFACE)
-            .and_then(|entries| entries.first())
-            .map(|entry| entry.binding),
-        Some(successor),
-        "an A1 terminal without its retired pending token cannot clear A2 authority"
-    );
-}
-
-#[test]
-fn mismatched_presented_candidate_preserves_the_presented_predecessor() {
-    let binding = binding(41);
-    let mut store = NativeReceiverStore::default();
-    store.presented.insert(
-        SURFACE,
-        vec![PresentedReceiverSet {
-            binding,
-            viewport: egui::ViewportId::ROOT,
-            hit_authority: empty_hit_authority(),
-            pixels_per_point: 1.0,
-            artifact: presentation_artifact(),
-            receivers: Vec::new(),
-            scroll_receivers: Vec::new(),
-            focus_bindings: Vec::new(),
-        }],
-    );
-
-    store.finish_renderer_presented(
-        Some(empty_pending_receiver(
-            binding,
-            egui::ViewportId::from_hash_of("mismatched-candidate"),
-        )),
-        egui::ViewportId::ROOT,
-        binding,
-    );
-
-    assert!(store.references_binding(binding));
 }
 
 #[test]
@@ -1797,9 +1551,7 @@ fn assert_native_hover_receiver_contract(
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .expect("managed native host enrolls");
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .expect("managed native capabilities configure");
     session
         .register_native_root(SURFACE, HostWindowToken::new(102))
@@ -1916,11 +1668,7 @@ fn assert_native_hover_receiver_contract(
                 )
                 .ok()
             });
-            let mut register_scroll_candidate = |ui: &Ui, rect: Rect, id: Id| {
-                let identity = ui.register_scroll_hit_candidate(rect, id);
-                (identity.id(), identity.layer_id())
-            };
-            let mut painted = native_support::paint_surface(
+            let mut painted = paint_surface(
                 &mut frame,
                 Id::unique("native-unclaimed-hover-receiver"),
                 SURFACE,
@@ -1928,7 +1676,6 @@ fn assert_native_hover_receiver_contract(
                 panes,
                 &DockStyle::default(),
                 &egui_dockspace::DockInputConfig::default(),
-                &mut register_scroll_candidate,
             )
             .expect("native surface paints");
             painted_semantic_output = painted.semantic_output();
@@ -2049,7 +1796,7 @@ fn assert_native_hover_receiver_contract(
         let mut store = NativeReceiverStore::default();
         store.presented.insert(
             SURFACE,
-            vec![PresentedReceiverSet {
+            vec![ReceiverSet {
                 binding,
                 viewport: egui::ViewportId::ROOT,
                 hit_authority: Arc::new(hit_authority.clone()),
@@ -2285,9 +2032,7 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .expect("managed native host enrolls");
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .expect("managed native capabilities configure");
     session
         .register_native_root(SURFACE, HostWindowToken::new(101))
@@ -2347,13 +2092,12 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
 
     let context = egui::Context::default();
     let mut panes = TestPanes;
-    let mut semantic_output = None;
     let mut receiver_point = None;
-    let mut receivers = Vec::new();
-    let mut scroll_receivers = Vec::new();
-    let mut scroll_identities = Vec::new();
-    let mut painted_output = None;
-    let mut full_output = context.run_ui(
+    let mut frame = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .expect("native paint frame begins");
+    let (full_output, mut paint) = run_pass(
+        &context,
         RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2362,9 +2106,6 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
             ..RawInput::default()
         },
         |ui| {
-            let mut frame = session
-                .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                .expect("native paint frame begins");
             let plan = frame
                 .paint_plan(SURFACE)
                 .expect("native paint plan resolves")
@@ -2385,12 +2126,7 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
                 plan.receiver_for_tab_strip_scroll(bar)
                     .map(|receiver| receiver.center())
             });
-            let mut register_scroll_candidate = |ui: &Ui, rect: Rect, id: Id| {
-                let identity = ui.register_scroll_hit_candidate(rect, id);
-                scroll_identities.push(identity);
-                (identity.id(), identity.layer_id())
-            };
-            let mut painted = native_support::paint_surface(
+            paint_surface(
                 &mut frame,
                 Id::unique("native-scroll-receiver"),
                 SURFACE,
@@ -2398,78 +2134,41 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
                 &mut panes,
                 &DockStyle::default(),
                 &egui_dockspace::DockInputConfig::default(),
-                &mut register_scroll_candidate,
             )
-            .expect("native surface paints");
-            semantic_output = painted.semantic_output();
-            receivers = painted.receivers().collect();
-            scroll_receivers = painted.scroll_receivers().collect();
-            assert!(
-                painted
-                    .confirm_into(&mut frame)
-                    .expect("native surface paint confirms"),
-                "the production renderer completes the native scroll program"
-            );
-            frame
-                .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-                .expect("native paint frame settles");
-            let mut report = frame.commit().expect("native paint frame commits");
-            painted_output = report.take_painted_outputs().pop();
+            .expect("native surface paints")
         },
     );
-    full_output.textures_delta.clear();
-    let semantic_output = semantic_output.expect("ready paint has one semantic output");
-    let output = painted_output.expect("confirmed native paint emits one output");
-    assert!(output.matches_semantic_output(semantic_output));
-    let presentation_artifact = output.presentation_artifact();
-    session
-        .report_surface_presentation(output, SurfacePresentationResult::Presented)
-        .expect("native presentation records");
-    let mut presented = session
-        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-        .expect("native presentation frame begins");
-    presented
-        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-        .expect("native presentation frame settles");
-    presented.commit().expect("native presentation commits");
-
-    assert_eq!(scroll_receivers.len(), scroll_identities.len());
-    let scroll_receivers = scroll_receivers
-        .into_iter()
-        .zip(scroll_identities)
-        .map(|(receiver, identity)| PresentedScrollReceiver { receiver, identity })
-        .collect::<Vec<_>>();
-    let expected = scroll_receivers
+    assert!(
+        paint
+            .confirm_into(&mut frame)
+            .expect("the scroll program confirms")
+    );
+    let output = frame
+        .commit()
+        .unwrap()
+        .take_painted_outputs()
+        .pop()
+        .unwrap();
+    let mut store = NativeReceiverStore::default();
+    present_completed_output(
+        &mut store,
+        &mut session,
+        &context,
+        full_output,
+        binding,
+        output,
+        &paint,
+    );
+    let presented = &store.presented[&SURFACE][0];
+    let expected = presented
+        .scroll_receivers
         .iter()
         .copied()
-        .find(|candidate| {
-            candidate.receiver.role()
-                == dockspace::runtime::paint::DockspaceReceiverRole::TabStripScroll
-        })
+        .find(|candidate| candidate.receiver.role() == DockspaceReceiverRole::TabStripScroll)
         .expect("the overflowing tab strip paints one scroll receiver");
-    let hit_authority = context
-        .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
-        .expect("the presented pass publishes immutable hit authority");
-    assert_eq!(
-        hit_authority.cumulative_pass_nr(),
-        expected.receiver.cumulative_pass_nr()
-    );
-    let presented_pass_nr = hit_authority.cumulative_pass_nr();
+    let presented_pass_nr = presented.hit_authority.cumulative_pass_nr();
+    assert_eq!(presented_pass_nr, expected.receiver.cumulative_pass_nr());
     let expected_identity = expected.identity;
-    let mut store = NativeReceiverStore::default();
-    store.presented.insert(
-        SURFACE,
-        vec![PresentedReceiverSet {
-            binding,
-            viewport: egui::ViewportId::ROOT,
-            hit_authority: Arc::new(hit_authority),
-            pixels_per_point: f64::from(context.pixels_per_point()),
-            artifact: presentation_artifact,
-            receivers,
-            scroll_receivers,
-            focus_bindings: Vec::new(),
-        }],
-    );
 
     let point = receiver_point.expect("the overflowing tab strip has receiver geometry");
     let mut later_output = context.run_ui(

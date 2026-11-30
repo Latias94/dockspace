@@ -1,12 +1,10 @@
-//! One-shot X11/Glow smoke for the real native coordinator.
+//! Real-window smoke for native close policies and programmatic redocking.
 
-use egui_dockspace_native::NativeCommand;
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use dockspace::geometry::{LogicalRect, PhysicalRect};
@@ -21,12 +19,15 @@ use dockspace::runtime::{
     DockspaceSession,
     native::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit},
 };
-use eframe::egui::{self, ViewportCommand, ViewportId};
+use egui::{ViewportCommand, ViewportId};
 use egui_dockspace::{DockStyle, DockspaceActionStatus, PaneView};
 use egui_dockspace_native::{
-    NativeActionStatus, NativeCloseProgress, NativeCommandRequestError, NativeDockspaceApp,
-    NativeStorageLimit, NativeWindowClosePolicy,
+    NativeActionStatus, NativeCommand, NativeCommandRequestError, NativeDockspaceApp, NativeFrame,
+    NativeMultiviewApp, NativeRunOptions, NativeStorageLimit, NativeWindowClosePolicy,
+    run_native_multiview,
 };
+use winit::dpi::LogicalSize;
+use winit::window::Window;
 
 const ROOT_SURFACE: SurfaceId = SurfaceId::new(1);
 const MAIN_ROOT: RootId = RootId::new(1);
@@ -56,43 +57,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         style.presentation_config()?,
     )?;
     let dockspace = new_dockspace(scenario, storage_profile, session, style)?;
-    let native_host = dockspace.native_host_handler();
-    let outcome = Arc::new(Mutex::new(None));
-    let reported_outcome = Arc::clone(&outcome);
-    let smoke = SmokeApp {
+    let mut smoke = SmokeApp {
         dockspace,
         receipt: None,
         scenario,
         storage_profile,
-        phase: SmokePhase::AwaitRootPresentation,
-        deadline: Instant::now() + Duration::from_secs(30),
-        outcome: reported_outcome,
         input_capacity_high_water: 0,
         input_reserved_high_water: 0,
+        phase: SmokePhase::AwaitRootPresentation,
+        deadline: Instant::now() + Duration::from_secs(30),
+        outcome: None,
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 520.0]),
-        native_host: Some(native_host),
+    let options = NativeRunOptions {
+        window: Window::default_attributes()
+            .with_title("egui_dockspace native smoke")
+            .with_inner_size(LogicalSize::new(720.0, 520.0)),
         ..Default::default()
     };
-
-    eframe::run_native(
-        "egui_dockspace native smoke",
-        options,
-        Box::new(move |_| Ok(Box::new(smoke))),
-    )?;
-
-    match outcome
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
-        Some(Ok(())) => Ok(()),
-        Some(Err(message)) => Err(io::Error::other(message).into()),
-        None => {
-            Err(io::Error::other("native smoke exited before reaching a terminal phase").into())
-        }
+    run_native_multiview(options, egui::Context::default(), &mut smoke)?;
+    smoke
+        .outcome
+        .unwrap_or_else(|| Err("native smoke exited before reaching a terminal phase".into()))
+        .map_err(io::Error::other)?;
+    if !smoke.dockspace.is_shutdown_drained() {
+        return Err(
+            io::Error::other("native smoke exited before window retirement drained").into(),
+        );
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,7 +263,7 @@ enum SmokePhase {
     AwaitCloseSettlement {
         target_surface: SurfaceId,
         child_viewport: ViewportId,
-        close_baseline: NativeCloseProgress,
+        close_baseline: u64,
     },
     AwaitRedock {
         target_surface: SurfaceId,
@@ -286,22 +278,30 @@ struct SmokeApp {
     dockspace: NativeDockspaceApp<SmokePanes>,
     receipt: Option<egui_dockspace_native::NativeActionReceipt>,
     scenario: SmokeScenario,
-    storage_profile: SmokeStorageProfile,
     phase: SmokePhase,
     deadline: Instant,
-    outcome: Arc<Mutex<Option<Result<(), String>>>>,
+    outcome: Option<Result<(), String>>,
+    storage_profile: SmokeStorageProfile,
     input_capacity_high_water: usize,
     input_reserved_high_water: usize,
 }
 
-impl eframe::App for SmokeApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        <NativeDockspaceApp<SmokePanes> as eframe::App>::ui(&mut self.dockspace, ui, frame);
-        // Native callbacks drive progress; this delayed repaint only bounds a missing wake.
+impl NativeMultiviewApp for SmokeApp {
+    type Panes = SmokePanes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
+        frame.show(ui);
         self.drive(ui.ctx());
         if !matches!(self.phase, SmokePhase::Done) {
-            ui.ctx()
-                .request_repaint_after(self.deadline.saturating_duration_since(Instant::now()));
+            ui.ctx().request_repaint_after(
+                self.deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(16)),
+            );
         }
     }
 }
@@ -317,23 +317,22 @@ impl SmokeApp {
                 match self.storage_profile {
                     SmokeStorageProfile::Bounded => {
                         let Some(reserved) = self.dockspace.input_storage_reserved_bytes() else {
-                            self.finish(
-                                context,
-                                Err("bounded storage profile has no native reservation".to_owned()),
-                            );
+                            self.finish(Err(
+                                "bounded storage profile has no native reservation".to_owned()
+                            ));
                             return;
                         };
                         self.input_reserved_high_water =
                             self.input_reserved_high_water.max(reserved);
                         if bytes > reserved || reserved > STORAGE_BYTE_LIMIT {
-                            self.finish(context, Err(format!(
+                            self.finish(Err(format!(
                                 "bounded storage at a root boundary violated resident <= reserved <= {STORAGE_BYTE_LIMIT}: resident={bytes}, reserved={reserved} bytes"
                             )));
                             return;
                         }
                     }
                     SmokeStorageProfile::Unlimited if bytes > STORAGE_BYTE_LIMIT => {
-                        self.finish(context, Err(format!(
+                        self.finish(Err(format!(
                             "unlimited storage root-boundary sample exceeded the 4 MiB sampling threshold: resident={bytes} bytes; no storage limit is selected"
                         )));
                         return;
@@ -342,18 +341,12 @@ impl SmokeApp {
                 }
             }
             Err(error) => {
-                self.finish(
-                    context,
-                    Err(format!("native input capacity query failed: {error}")),
-                );
+                self.finish(Err(format!("native input capacity query failed: {error}")));
                 return;
             }
         }
         if let Some(kind) = self.dockspace.error_kind() {
-            self.finish(
-                context,
-                Err(format!("native runtime entered fatal state: {kind:?}")),
-            );
+            self.finish(Err(format!("native runtime entered fatal state: {kind:?}")));
             return;
         }
         if Instant::now() >= self.deadline {
@@ -365,24 +358,20 @@ impl SmokeApp {
                 child_surface
                     .map(|surface| (surface, self.dockspace.is_surface_presented(surface))),
             );
-            self.finish(
-                context,
-                Err(format!(
-                    "native smoke timed out in phase {:?}; root/child presentation={presented:?}; output backlog={:?}",
-                    self.phase,
-                    self.dockspace.output_backlog(),
-                )),
-            );
+            self.finish(Err(format!(
+                "native smoke timed out in phase {:?}; root/child presentation={presented:?}",
+                self.phase,
+            )));
             return;
         }
 
         match self.phase {
             SmokePhase::AwaitRootPresentation => {
                 if self.dockspace.is_surface_presented(ROOT_SURFACE) {
-                    self.queue_tear_off(context);
+                    self.queue_tear_off();
                 }
             }
-            SmokePhase::AwaitTearOff => self.await_tear_off(context),
+            SmokePhase::AwaitTearOff => self.await_tear_off(),
             SmokePhase::AwaitFirstLive { target_surface } => {
                 self.await_first_live(context, target_surface)
             }
@@ -396,20 +385,13 @@ impl SmokeApp {
             } => {
                 self.await_close_settlement(context, target_surface, child_viewport, close_baseline)
             }
-            SmokePhase::AwaitRedock { target_surface } => {
-                self.await_redock(context, target_surface)
-            }
-            SmokePhase::AwaitRetirement { target_surface } => {
-                self.await_retirement(context, target_surface)
-            }
+            SmokePhase::AwaitRedock { target_surface } => self.await_redock(target_surface),
+            SmokePhase::AwaitRetirement { target_surface } => self.await_retirement(target_surface),
             SmokePhase::Done => {}
-        }
-        if matches!(self.phase, SmokePhase::Done) {
-            context.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
         }
     }
 
-    fn queue_tear_off(&mut self, context: &egui::Context) {
+    fn queue_tear_off(&mut self) {
         let placement = NativeWindowPlacement::new(
             PhysicalRect::new(760.0, 100.0, 420.0, 320.0)
                 .expect("the smoke child placement is valid"),
@@ -424,11 +406,11 @@ impl SmokeApp {
                 self.receipt = Some(receipt);
                 self.transition(SmokePhase::AwaitTearOff);
             }
-            Err(error) => self.finish(context, Err(action_request_message(error))),
+            Err(error) => self.finish(Err(action_request_message(error))),
         }
     }
 
-    fn await_tear_off(&mut self, context: &egui::Context) {
+    fn await_tear_off(&mut self) {
         let Some(status) = egui_native_smoke::poll_action_receipt(&mut self.receipt) else {
             return;
         };
@@ -449,9 +431,9 @@ impl SmokeApp {
                 self.transition(SmokePhase::AwaitFirstLive { target_surface });
             }
             Ok(NativeActionStatus::Dock(DockspaceActionStatus::Stale { .. })) => {
-                self.queue_tear_off(context);
+                self.queue_tear_off();
             }
-            status => self.fail_without_context(format!(
+            status => self.fail(format!(
                 "tear-off returned an unexpected terminal status: {status:?}"
             )),
         }
@@ -481,7 +463,7 @@ impl SmokeApp {
         });
         if transferred {
             match self.scenario {
-                SmokeScenario::Redock => self.queue_redock(context, target_surface),
+                SmokeScenario::Redock => self.queue_redock(target_surface),
                 SmokeScenario::RecoverClose
                 | SmokeScenario::RetainClose
                 | SmokeScenario::CancelClose => {
@@ -493,19 +475,19 @@ impl SmokeApp {
     }
 
     fn queue_child_close(&mut self, context: &egui::Context, target_surface: SurfaceId) {
-        let child = context.input(|input| unique_deferred_child(&input.raw.viewports));
+        let child = context.input(|input| unique_child_viewport(&input.raw.viewports));
         let child_viewport = match child {
             Ok(Some(child_viewport)) => child_viewport,
             Ok(None) => {
-                context.request_repaint_once_of(ViewportId::ROOT);
+                context.request_repaint_of(ViewportId::ROOT);
                 return;
             }
             Err(message) => {
-                self.finish(context, Err(message));
+                self.finish(Err(message));
                 return;
             }
         };
-        let close_baseline = self.dockspace.close_progress();
+        let close_baseline = self.dockspace.close_progress().cancellations_committed();
         // The X11 smoke driver waits for this exact title before sending a real
         // WM close request. `ViewportCommand::Close` would bypass Winit's
         // `CloseRequested` event and therefore could not prove close policy.
@@ -513,7 +495,7 @@ impl SmokeApp {
             child_viewport,
             ViewportCommand::Title(CLOSE_READY_TITLE.to_owned()),
         );
-        context.request_repaint_once_of(ViewportId::ROOT);
+        context.request_repaint_of(ViewportId::ROOT);
         self.transition(SmokePhase::AwaitCloseSettlement {
             target_surface,
             child_viewport,
@@ -526,7 +508,7 @@ impl SmokeApp {
         context: &egui::Context,
         target_surface: SurfaceId,
         child_viewport: ViewportId,
-        close_baseline: NativeCloseProgress,
+        close_baseline: u64,
     ) {
         if self.scenario == SmokeScenario::CancelClose {
             let child_window_exists =
@@ -546,7 +528,7 @@ impl SmokeApp {
                     })
             });
             if cancel_close_settled(
-                close_baseline.cancellations_committed(),
+                close_baseline,
                 self.dockspace.close_progress().cancellations_committed(),
                 child_window_exists,
                 self.dockspace.is_surface_presented(ROOT_SURFACE),
@@ -554,7 +536,7 @@ impl SmokeApp {
                 layout_matches,
                 self.dockspace.is_quiescent(),
             ) {
-                self.finish(context, Ok(()));
+                self.finish(Ok(()));
             }
             return;
         }
@@ -598,7 +580,7 @@ impl SmokeApp {
             }
         });
         if layout_matches {
-            self.finish(context, Ok(()));
+            self.finish(Ok(()));
         } else {
             let layout = self.dockspace.with_view(|view| {
                 let root = view
@@ -622,17 +604,14 @@ impl SmokeApp {
                 });
                 format!("root={root:?}, target={target:?}, items={items:?}")
             });
-            self.finish(
-                context,
-                Err(format!(
-                    "{:?} reached retired and quiescent state with an unexpected layout: {}",
-                    self.scenario, layout
-                )),
-            );
+            self.finish(Err(format!(
+                "{:?} reached retired and quiescent state with an unexpected layout: {}",
+                self.scenario, layout
+            )));
         }
     }
 
-    fn queue_redock(&mut self, context: &egui::Context, target_surface: SurfaceId) {
+    fn queue_redock(&mut self, target_surface: SurfaceId) {
         match self.dockspace.request_command(NativeCommand::Move {
             source: DockMoveSource::Root(CHILD_ROOT),
             target: DockMoveTarget::Dock {
@@ -644,11 +623,11 @@ impl SmokeApp {
                 self.receipt = Some(receipt);
                 self.transition(SmokePhase::AwaitRedock { target_surface });
             }
-            Err(error) => self.finish(context, Err(action_request_message(error))),
+            Err(error) => self.finish(Err(action_request_message(error))),
         }
     }
 
-    fn await_redock(&mut self, context: &egui::Context, target_surface: SurfaceId) {
+    fn await_redock(&mut self, target_surface: SurfaceId) {
         let Some(status) = egui_native_smoke::poll_action_receipt(&mut self.receipt) else {
             return;
         };
@@ -675,21 +654,21 @@ impl SmokeApp {
                 if left_child {
                     self.transition(SmokePhase::AwaitRetirement { target_surface });
                 } else {
-                    self.fail_without_context(
+                    self.fail(
                         "redock outcome did not match the published item ownership".to_owned(),
                     );
                 }
             }
             Ok(NativeActionStatus::Dock(DockspaceActionStatus::Stale { .. })) => {
-                self.queue_redock(context, target_surface);
+                self.queue_redock(target_surface);
             }
-            status => self.fail_without_context(format!(
+            status => self.fail(format!(
                 "redock returned an unexpected terminal status: {status:?}"
             )),
         }
     }
 
-    fn await_retirement(&mut self, context: &egui::Context, target_surface: SurfaceId) {
+    fn await_retirement(&mut self, target_surface: SurfaceId) {
         if self.dockspace.is_surface_presented(target_surface) || !self.dockspace.is_quiescent() {
             return;
         }
@@ -702,7 +681,7 @@ impl SmokeApp {
                 })
         });
         if restored {
-            self.finish(context, Ok(()));
+            self.finish(Ok(()));
         }
     }
 
@@ -711,10 +690,8 @@ impl SmokeApp {
         self.phase = phase;
     }
 
-    fn fail_without_context(&mut self, message: String) {
-        self.report_storage_peaks();
-        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(message));
-        self.phase = SmokePhase::Done;
+    fn fail(&mut self, message: String) {
+        self.finish(Err(message));
     }
 
     fn report_storage_peaks(&self) {
@@ -730,15 +707,15 @@ impl SmokeApp {
         }
     }
 
-    fn finish(&mut self, context: &egui::Context, outcome: Result<(), String>) {
+    fn finish(&mut self, outcome: Result<(), String>) {
         self.report_storage_peaks();
         match &outcome {
             Ok(()) => eprintln!("native-smoke: complete"),
             Err(message) => eprintln!("native-smoke: failed: {message}"),
         }
-        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        self.outcome = Some(outcome);
         self.phase = SmokePhase::Done;
-        context.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        self.dockspace.request_shutdown();
     }
 }
 
@@ -761,10 +738,8 @@ fn cancel_close_settled(
 
 /// Selects the one non-root viewport owned by this bounded smoke.
 ///
-/// `RawInput` does not expose the viewport class and does not guarantee that a
-/// deferred callback reports its logical parent. The one-child layout makes
-/// uniqueness sufficient without inspecting adapter bindings.
-fn unique_deferred_child(
+/// The one-child layout makes uniqueness sufficient for routing the title change.
+fn unique_child_viewport(
     viewports: &egui::ViewportIdMap<egui::ViewportInfo>,
 ) -> Result<Option<ViewportId>, String> {
     let mut children = viewports
@@ -775,7 +750,7 @@ fn unique_deferred_child(
     };
     if children.next().is_some() {
         return Err(format!(
-            "expected at most one deferred child viewport, found multiple: {:?}",
+            "expected at most one native Child viewport, found multiple: {:?}",
             viewports.keys().collect::<Vec<_>>()
         ));
     }
@@ -962,11 +937,11 @@ mod tests {
     }
 
     #[test]
-    fn raw_input_child_selection_requires_one_unique_deferred_child() {
+    fn raw_input_child_selection_requires_one_unique_child_viewport() {
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(ViewportId::ROOT, egui::ViewportInfo::default());
         assert_eq!(
-            unique_deferred_child(&viewports).expect("root-only input is valid"),
+            unique_child_viewport(&viewports).expect("root-only input is valid"),
             None
         );
 
@@ -979,7 +954,7 @@ mod tests {
             },
         );
         assert_eq!(
-            unique_deferred_child(&viewports).expect("one child is unambiguous"),
+            unique_child_viewport(&viewports).expect("one child is unambiguous"),
             Some(child)
         );
 
@@ -988,8 +963,7 @@ mod tests {
             .expect("the unique child remains present")
             .parent = None;
         assert_eq!(
-            unique_deferred_child(&viewports)
-                .expect("a deferred callback need not repeat logical parentage"),
+            unique_child_viewport(&viewports).expect("the initial child geometry may be absent"),
             Some(child)
         );
 
@@ -1000,6 +974,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(unique_deferred_child(&viewports).is_err());
+        assert!(unique_child_viewport(&viewports).is_err());
     }
 }

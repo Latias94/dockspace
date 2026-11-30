@@ -1,13 +1,10 @@
-//! Real eframe output identities under deliberately delayed terminal delivery.
-//!
-//! The bounded test proxy owns its own result buffer, outside runtime storage.
-//! This does not model 256 simultaneously queued GPU frames.
+//! Repeated egui passes, native first-live settlement, and window retirement.
 
-use egui_dockspace_native::NativeCommand;
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,704 +20,677 @@ use dockspace::runtime::{
     DockspaceSession,
     native::{NativeInputStorageLimit, NativeProducerStorageLimit, NativeReportStorageLimit},
 };
-use eframe::egui::{self, ViewportCommand, ViewportId};
-use egui_dockspace::{DockStyle, DockspaceActionStatus, PaneView};
+use egui::{Context, ViewportCommand, ViewportId};
+use egui_dockspace::{DockStyle, DockspaceActionStatus, PaneView, SurfacePresentationResult};
 use egui_dockspace_native::{
-    NativeActionStatus, NativeDockspaceApp, NativeRuntimeErrorKind, NativeStorageLimit,
-    NativeWindowClosePolicy,
+    NativeActionReceipt, NativeActionStatus, NativeCommand, NativeDockspaceApp, NativeFrame,
+    NativeFrameReport, NativeMultiviewApp, NativeOutputKey, NativeRunOptions, NativeStorageLimit,
+    current_native_output, run_native_multiview,
 };
-
-#[path = "output_pressure/combined.rs"]
-mod combined;
-#[path = "output_pressure/host.rs"]
-mod host;
-#[path = "output_pressure/service.rs"]
-mod service;
+use winit::{dpi::LogicalSize, window::Window};
 
 const ROOT_SURFACE: SurfaceId = SurfaceId::new(1);
 const MAIN_ROOT: RootId = RootId::new(1);
-const CHILD_ROOT: RootId = RootId::new(2);
-const MAIN_ITEM: ItemId = ItemId::new(1);
-const CHILD_ITEM: ItemId = ItemId::new(2);
-const ORDINARY_OUTPUTS: usize = 256;
-const BUFFERED_TERMINALS: usize = ORDINARY_OUTPUTS + 2;
+const MAIN: ItemId = ItemId::new(1);
+const PAYLOAD: ItemId = ItemId::new(2);
+const ROOT_OUTPUTS: usize = 256;
+const PASSES: usize = 3;
 const BYTE_LIMIT: usize = 4 * 1024 * 1024;
-
-type Runtime = Arc<Mutex<NativeDockspaceApp<Panes>>>;
-type Shared = Arc<Mutex<PressureState>>;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     Ordered,
-    Duplicate,
-    Reordered,
-    LateStaging,
-    LateFirstLive,
     Combined,
+    DropFirstLive,
 }
 
 impl Scenario {
-    fn from_args() -> Result<Self, io::Error> {
+    fn configured() -> Result<Self, io::Error> {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        match args.as_slice() {
-            [] => Ok(Self::Ordered),
-            [value] if value == "ordered" => Ok(Self::Ordered),
-            [value] if value == "duplicate" => Ok(Self::Duplicate),
-            [value] if value == "reordered" => Ok(Self::Reordered),
-            [value] if value == "late-staging" => Ok(Self::LateStaging),
-            [value] if value == "late-first-live" => Ok(Self::LateFirstLive),
-            [value] if value == "combined" => Ok(Self::Combined),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected one output-pressure scenario: ordered, duplicate, reordered, late-staging, late-first-live, combined",
-            )),
-        }
-    }
-
-    fn expects_success(self) -> bool {
-        matches!(self, Self::Ordered | Self::Combined)
+        let scenario = match args.as_slice() {
+            [] => Self::Ordered,
+            [value] if value == "ordered" => Self::Ordered,
+            [value] if value == "combined" => Self::Combined,
+            [value] if matches!(value.as_str(), "drop-first-live" | "late-first-live") => {
+                Self::DropFirstLive
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected ordered, combined, or drop-first-live; asynchronous terminal replay is retired",
+                ));
+            }
+        };
+        Ok(scenario)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservedRun {
+    key: NativeOutputKey,
+    passes: usize,
+    items: BTreeSet<ItemId>,
+    invalidated: bool,
+}
+
+#[derive(Default)]
+struct OutputProbe {
+    run: Option<ObservedRun>,
+    drop_first_live: bool,
+}
+
+type Probe = Arc<Mutex<OutputProbe>>;
+
+fn lock(probe: &Probe) -> MutexGuard<'_, OutputProbe> {
+    probe.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ObserveOutput(Probe);
+
+impl egui::Plugin for ObserveOutput {
+    fn debug_name(&self) -> &'static str {
+        "native-output-pressure"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        let Some(key) = current_native_output(ui.ctx()) else {
+            return;
+        };
+        let mut probe = lock(&self.0);
+        if probe.run.as_ref().is_none_or(|run| run.key != key) {
+            probe.run = Some(ObservedRun {
+                key,
+                passes: 0,
+                items: BTreeSet::new(),
+                invalidated: false,
+            });
+        }
+        let run = probe.run.as_mut().unwrap();
+        run.items.clear();
+        run.passes += 1;
+    }
+
+    fn output_hook(&mut self, context: &Context, output: &mut egui::FullOutput) {
+        let mut probe = lock(&self.0);
+        if probe.drop_first_live
+            && let Some(run) = &mut probe.run
+            && Some(run.key) == current_native_output(context)
+            && run.key.viewport_id() != ViewportId::ROOT
+            && run.items.contains(&PAYLOAD)
+            && (run.passes == PASSES || output.platform_output.request_discard_reasons.is_empty())
+        {
+            // Remove real pane paint before the synchronous runner validates its spans.
+            run.invalidated = true;
+            output.shapes.clear();
+            probe.drop_first_live = false;
+        }
+    }
+}
+
+struct Panes(Probe);
+
+impl PaneView for Panes {
+    fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
+        Some(format!("Pressure pane {item}").into())
+    }
+
+    fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> egui_dockspace::PaneResponse {
+        ui.label(format!("Real native output for pane {item}"));
+        if ui.is_enabled()
+            && let Some(run) = &mut lock(&self.0).run
+            && Some(run.key) == current_native_output(ui.ctx())
+        {
+            run.items.insert(item);
+        }
+        egui_dockspace::PaneResponse::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Child {
+    item: ItemId,
+    surface: Option<SurfaceId>,
+    output: Option<NativeOutputKey>,
+}
+
+impl Child {
+    fn root(self) -> RootId {
+        RootId::new(self.item.get())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Phase {
-    Bootstrap,
-    AwaitChild,
-    AwaitStaging,
-    AwaitFirstLive,
-    Filling,
-    Draining,
-    AwaitRedock,
-    AwaitRetirement,
-    RetireSatellites,
-    AwaitFinalBoundary,
+    Root,
+    Create(usize),
+    Present(usize),
+    Pressure,
+    Redock(usize),
+    Retire(usize),
+    Reset,
+    RetireBatch,
     Done,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SourceOwnership {
-    surface: SurfaceId,
-    root: RootId,
-    floating: FloatingPresentationId,
-    rect: LogicalRect,
-}
-
-impl SourceOwnership {
-    fn read(runtime: &NativeDockspaceApp<Panes>) -> Option<Self> {
-        runtime.with_view(|view| {
-            let item = view.item(CHILD_ITEM)?;
-            let floating = item.contained()?;
-            let contained = view.contained(floating)?;
-            (contained.root()?.id() == item.root()).then_some(Self {
-                surface: item.surface(),
-                root: item.root(),
-                floating,
-                rect: contained.rect(),
-            })
-        })
-    }
-}
-
-struct PressureState {
-    receipt: Option<egui_dockspace_native::NativeActionReceipt>,
-    scenario: Scenario,
-    phase: Phase,
-    buffered: VecDeque<eframe::NativeOutputResult>,
-    child_viewport: Option<ViewportId>,
-    child_surface: Option<SurfaceId>,
-    source_ownership: Option<SourceOwnership>,
-    child_content_output: Option<eframe::NativeOutputToken>,
-    withheld_first_live: Option<eframe::NativeOutputResult>,
-    settled_first_live: Option<eframe::NativeOutputResult>,
-    child_paused: bool,
-    root_roster_has_child: bool,
-    root_control_seen: bool,
-    protected_child_seen: bool,
-    root_control: Option<eframe::NativeOutputToken>,
-    protected_child: Option<eframe::NativeOutputToken>,
-    root_terminal_seen: bool,
-    protected_terminal_seen: bool,
-    full_root_defer_seen: bool,
-    peak_ordinary: usize,
-    peak_control: usize,
-    peak_resident: usize,
-    peak_reserved: usize,
-    forwarded: usize,
-    final_terminal_checked: bool,
-    late_terminal_after_fatal: bool,
-    previous_terminal: Option<eframe::NativeOutputResult>,
-    outcome: Option<Result<(), String>>,
-    combined: Option<combined::CombinedPressure>,
-    service: service::ServiceMeasurements,
-    service_repeat_requested: bool,
-}
-
-impl PressureState {
-    fn new(scenario: Scenario) -> Self {
-        Self {
-            receipt: None,
-            scenario,
-            phase: Phase::Bootstrap,
-            buffered: VecDeque::with_capacity(BUFFERED_TERMINALS),
-            child_viewport: None,
-            child_surface: None,
-            source_ownership: None,
-            child_content_output: None,
-            withheld_first_live: None,
-            settled_first_live: None,
-            child_paused: false,
-            root_roster_has_child: false,
-            root_control_seen: false,
-            protected_child_seen: false,
-            root_control: None,
-            protected_child: None,
-            root_terminal_seen: false,
-            protected_terminal_seen: false,
-            full_root_defer_seen: false,
-            peak_ordinary: 0,
-            peak_control: 0,
-            peak_resident: 0,
-            peak_reserved: 0,
-            forwarded: 0,
-            final_terminal_checked: false,
-            late_terminal_after_fatal: false,
-            previous_terminal: None,
-            outcome: None,
-            combined: (scenario == Scenario::Combined).then(combined::CombinedPressure::new),
-            service: service::ServiceMeasurements::new(),
-            service_repeat_requested: false,
-        }
-    }
-
-    fn finish(&mut self, context: &egui::Context, result: Result<(), String>) {
-        if self.outcome.is_none() {
-            eprintln!(
-                "output-pressure: {:?}: {:?}; ordinary_peak={}, control_peak={}, \
-                 resident_peak={}, reserved_peak={}, limit={BYTE_LIMIT}, forwarded={}, \
-                 proxy_backing={} bytes, combined_fixture={} bytes",
-                self.scenario,
-                result,
-                self.peak_ordinary,
-                self.peak_control,
-                self.peak_resident,
-                self.peak_reserved,
-                self.forwarded,
-                self.buffered.capacity() * size_of::<eframe::NativeOutputResult>(),
-                if self.combined.is_some() {
-                    size_of::<combined::CombinedPressure>()
-                } else {
-                    0
-                },
-            );
-            self.outcome = Some(result);
-        }
-        self.phase = Phase::Done;
-        context.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
-    }
-
-    fn requests_external_repaint(&self) -> bool {
-        !(matches!(
-            self.scenario,
-            Scenario::LateStaging | Scenario::LateFirstLive
-        ) && self.late_terminal_after_fatal)
-    }
-
-    fn check_source_ownership(&self, runtime: &NativeDockspaceApp<Panes>) -> Result<(), String> {
-        let source = self
-            .source_ownership
-            .ok_or("the source ownership boundary was not captured")?;
-        if SourceOwnership::read(runtime) != Some(source) {
-            return Err(
-                "pending child changed the source surface, root or contained bounds".into(),
-            );
-        }
-        if let Some(child) = self.child_surface
-            && (runtime.with_view(|view| view.surface(child).is_some())
-                || runtime.is_surface_presented(child))
-        {
-            return Err("the withheld child output published ownership or presentation".into());
-        }
-        Ok(())
-    }
-}
-
-fn storage_limit(
-    scenario: Scenario,
-) -> Result<NativeStorageLimit, egui_dockspace_native::NativeRuntimeError> {
-    let slots = |count| NonZeroUsize::new(count).unwrap();
-    let combined = scenario == Scenario::Combined;
-    let input = NativeInputStorageLimit::new(slots(64), 256 * 1024)
-        .with_producer_storage_limit(NativeProducerStorageLimit::new(
-            slots(if combined { 16 } else { 2 }),
-            slots(if combined { 8 } else { 1 }),
-            if combined { 128 * 1024 } else { 16 * 1024 },
-        ))
-        .with_report_storage_limit(NativeReportStorageLimit::new(
-            slots(258),
-            slots(if combined { 16 } else { 2 }),
-            1024 * 1024,
-        ));
-    if combined {
-        NativeStorageLimit::new(input, BYTE_LIMIT, 48, 16)
-    } else {
-        NativeStorageLimit::new(input, BYTE_LIMIT, 4, 2)
-    }
-}
-
-fn main() -> Result<(), Box<dyn Error>> {
-    let scenario = Scenario::from_args()?;
-    let mut surface = DockspaceSurfaceLayout::new(
-        ROOT_SURFACE,
-        DockspaceRootLayout::new(MAIN_ROOT, DockspaceNode::central_tabs([MAIN_ITEM])),
-    )
-    .with_contained(DockspaceContainedLayout::new(
-        FloatingPresentationId::new(1),
-        DockspaceRootLayout::new(CHILD_ROOT, DockspaceNode::central_tabs([CHILD_ITEM])),
-        LogicalRect::new(60.0, 70.0, 360.0, 240.0)?,
-    ));
-    if scenario == Scenario::Combined {
-        surface = combined::with_satellites(surface)?;
-    }
-    let layout = DockspaceLayout::new([surface])?;
-    let mut policy = DockPolicy::default();
-    policy.set_allow_native_surfaces(true);
-    let style = DockStyle::default();
-    let session = DockspaceSession::from_layout_with_presentation_config(
-        layout,
-        policy,
-        style.presentation_config()?,
-    )?;
-    let selected = storage_limit(scenario)?;
-    eprintln!(
-        "output-pressure: {scenario:?}; selected={BYTE_LIMIT}, initial_reserved={}",
-        selected.initial_reserved_bytes()
-    );
-    let shared = Arc::new(Mutex::new(PressureState::new(scenario)));
-    let runtime = Arc::new(Mutex::new(NativeDockspaceApp::new_with_storage_limit(
-        egui::Id::unique("native-output-pressure"),
-        session,
-        ROOT_SURFACE,
-        Panes(Arc::clone(&shared)),
-        style,
-        NativeWindowClosePolicy::default(),
-        selected,
-    )?));
-    let inner = lock(&runtime).native_host_handler();
-    let native_host = Arc::new(host::PressureHost {
-        inner,
-        runtime: Arc::clone(&runtime),
-        shared: Arc::clone(&shared),
-    });
-    let app = PressureApp {
-        runtime: Arc::clone(&runtime),
-        shared: Arc::clone(&shared),
-        deadline: Instant::now() + Duration::from_secs(120),
-    };
-    let demand_shared = Arc::clone(&shared);
-    let demand_runtime = Arc::clone(&runtime);
-    let pass_shared = Arc::clone(&shared);
-    eframe::run_native(
-        "Dockspace real output pressure",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([640.0, 480.0]),
-            native_host: Some(native_host),
-            ..Default::default()
-        },
-        Box::new(move |creation| {
-            let context = creation.egui_ctx.clone();
-            if scenario == Scenario::Combined {
-                context.options_mut(|options| options.max_passes = 4.try_into().unwrap());
-            }
-            if scenario == Scenario::LateFirstLive {
-                context.on_begin_pass(
-                    "output-pressure child content",
-                    Arc::new(move |ui| {
-                        if ui.ctx().viewport_id() != ViewportId::ROOT {
-                            // A discarded pass cannot prove content in its replacement pass.
-                            lock(&pass_shared).child_content_output = None;
-                        }
-                    }),
-                );
-            }
-            std::thread::Builder::new()
-                .name("native-output-pressure-demand".to_owned())
-                .spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(120);
-                    loop {
-                        let request_repaint = {
-                            let state = lock(&demand_shared);
-                            if state.phase == Phase::Done {
-                                break;
-                            }
-                            if Instant::now() >= deadline {
-                                eprintln!(
-                                    "output-pressure: deadline in {:?}, buffered={}, backlog={:?}",
-                                    state.phase,
-                                    state.buffered.len(),
-                                    demand_runtime
-                                        .try_lock()
-                                        .ok()
-                                        .map(|runtime| runtime.output_backlog())
-                                );
-                                std::process::exit(1);
-                            }
-                            state.requests_external_repaint()
-                        };
-                        // Repaint demand is the test workload. A separate clock
-                        // also bounds cases where Defer prevents another UI pass.
-                        if request_repaint {
-                            context.request_repaint_of(ViewportId::ROOT);
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                })?;
-            Ok(Box::new(app))
-        }),
-    )?;
-    let mut shared = lock(&shared);
-    shared
-        .outcome
-        .take()
-        .unwrap_or_else(|| Err(format!("window exited in {:?}", shared.phase)))
-        .map_err(io::Error::other)?;
-    assert!(shared.buffered.is_empty());
-    if scenario != Scenario::LateFirstLive {
-        assert_eq!(shared.peak_ordinary, ORDINARY_OUTPUTS);
-        assert_eq!(shared.peak_control, 2);
-        assert!(shared.full_root_defer_seen && shared.protected_child_seen);
-    }
-    assert!(shared.final_terminal_checked);
-    shared.service.report();
-    if scenario == Scenario::Combined {
-        assert!(
-            shared.service.has_repeated_output(),
-            "combined service measurement must cover a real repeated output pass"
-        );
-    }
-    if scenario == Scenario::LateStaging {
-        assert!(shared.late_terminal_after_fatal);
-        assert_eq!(shared.forwarded, BUFFERED_TERMINALS);
-    }
-    if scenario == Scenario::LateFirstLive {
-        assert!(shared.late_terminal_after_fatal);
-        assert_eq!(shared.forwarded, 1);
-        assert!(shared.withheld_first_live.is_some());
-        assert_eq!(shared.settled_first_live, shared.withheld_first_live);
-    }
-    let backlog = lock(&runtime).output_backlog();
-    let runtime = lock(&runtime);
-    assert_eq!(backlog.ordinary(), 0, "window exit retains ordinary owners");
-    assert_eq!(backlog.control(), 0, "window exit retains control owners");
-    if matches!(scenario, Scenario::LateStaging | Scenario::LateFirstLive) {
-        shared
-            .check_source_ownership(&runtime)
-            .map_err(io::Error::other)?;
-        assert_eq!(backlog.protected_staging(), 0);
-        assert_eq!(backlog.awaiting_staging(), 0);
-        // The final root terminal checks shutdown quiescence before event-loop
-        // exit. Destroying the external root can then enqueue a new OS fact,
-        // after the last core boundary and without retaining an output owner.
-    }
-    if let Some(combined) = &shared.combined {
-        combined
-            .verify_finished(&runtime)
-            .map_err(io::Error::other)?;
-    }
-    if scenario.expects_success() {
-        assert_eq!(
-            runtime.error_kind(),
-            None,
-            "the finalizer failed after success"
-        );
-        runtime.with_errors(|primary, cleanup| {
-            assert!(primary.is_none() && cleanup.is_empty());
-        });
-    } else {
-        runtime.with_errors(|primary, cleanup| {
-            assert!(primary.is_some_and(|error| error.is_output_order_violation()));
-            assert!(
-                cleanup.is_empty(),
-                "quarantine reported extra failures: {cleanup:?}"
-            );
-        });
-    }
-    Ok(())
-}
-
 struct PressureApp {
-    runtime: Runtime,
-    shared: Shared,
+    dockspace: NativeDockspaceApp<Panes>,
+    probe: Probe,
+    children: Vec<Child>,
+    phase: Phase,
+    receipt: Option<NativeActionReceipt>,
+    outcome: Option<Result<(), String>>,
     deadline: Instant,
+    last_sequence: u64,
+    root_outputs: usize,
+    dropped_first_live: Option<NativeOutputKey>,
+    require_drop: bool,
+    bulk_retirement: bool,
+    peak_resident: usize,
 }
 
-impl eframe::App for PressureApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let mut runtime = lock(&self.runtime);
+impl NativeMultiviewApp for PressureApp {
+    type Panes = Panes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
+        frame.show(ui);
+        let context = ui.ctx();
+        if self.outcome.is_none()
+            && let Err(error) = self.advance(context)
         {
-            let mut state = lock(&self.shared);
-            if state.scenario == Scenario::Combined && !state.service_repeat_requested {
-                state.service_repeat_requested = true;
-                ui.ctx()
-                    .request_discard("native service measurement repeats one real output");
+            self.outcome = Some(Err(error));
+        }
+        if self.outcome.is_some() {
+            self.phase = Phase::Done;
+            context.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            if self.sampling_root_outputs() && context.current_pass_index() < PASSES - 1 {
+                context.request_discard("output pressure repeats a real Root pass");
             }
+            context.request_repaint_after(Duration::from_millis(10));
         }
-        <NativeDockspaceApp<Panes> as eframe::App>::ui(&mut runtime, ui, frame);
-        let mut state = lock(&self.shared);
-        if state.phase == Phase::Done {
-            return;
-        }
-        if Instant::now() >= self.deadline {
-            let message = format!(
-                "timed out in {:?}, buffered={}, backlog={:?}",
-                state.phase,
-                state.buffered.len(),
-                runtime.output_backlog(),
-            );
-            state.finish(ui.ctx(), Err(message));
-            return;
-        }
-        if let Err(error) = self.drive(&runtime, &mut state, ui.ctx()) {
-            state.finish(ui.ctx(), Err(error));
-        }
-        // Test demand produces actual native outputs; it does not mint identities.
-        if state.phase != Phase::Done && state.requests_external_repaint() {
-            ui.ctx().request_repaint_after(Duration::from_millis(1));
+    }
+
+    fn frame_finished(&mut self, report: NativeFrameReport) {
+        let run = lock(&self.probe).run.take();
+        if self.outcome.is_none()
+            && let Err(error) = self.observe_frame(report, run)
+        {
+            self.outcome = Some(Err(error));
         }
     }
 }
 
 impl PressureApp {
-    fn drive(
-        &self,
-        runtime: &NativeDockspaceApp<Panes>,
-        state: &mut PressureState,
-        context: &egui::Context,
+    fn sampling_root_outputs(&self) -> bool {
+        matches!(self.phase, Phase::Pressure) && self.root_outputs < ROOT_OUTPUTS
+    }
+
+    fn observe_frame(
+        &mut self,
+        report: NativeFrameReport,
+        run: Option<ObservedRun>,
     ) -> Result<(), String> {
-        let resident = runtime
-            .input_storage_capacity_bytes()
-            .map_err(|error| error.to_string())?;
-        let reserved = runtime
-            .input_storage_reserved_bytes()
-            .ok_or("the bounded runtime lost its reservation")?;
-        state.peak_resident = state.peak_resident.max(resident);
-        state.peak_reserved = state.peak_reserved.max(reserved);
-        if resident > reserved || reserved > BYTE_LIMIT {
+        let key = report.output;
+        let run = run
+            .filter(|run| run.key == key)
+            .ok_or("terminal lacks its exact egui run")?;
+        if key.sequence() <= self.last_sequence {
             return Err(format!(
-                "resident={resident}, reserved={reserved}, limit={BYTE_LIMIT}"
+                "native output settled twice or out of order: {key:?}"
             ));
         }
-        if matches!(
-            state.scenario,
-            Scenario::LateStaging | Scenario::LateFirstLive
-        ) && state.source_ownership.is_some()
-        {
-            state.check_source_ownership(runtime)?;
-        }
-        if let Some(error) = runtime.error_kind() {
-            let (order_error, cleanup_empty) = runtime.with_errors(|primary, cleanup| {
-                (
-                    primary.is_some_and(|error| error.is_output_order_violation()),
-                    cleanup.is_empty(),
-                )
+        self.last_sequence = key.sequence();
+        if run.invalidated {
+            let child_surface = self.children[0].surface;
+            let source_unchanged = self.dockspace.with_view(|view| {
+                view.item(PAYLOAD).is_some_and(|item| {
+                    item.surface() == ROOT_SURFACE
+                        && item.root() == RootId::new(PAYLOAD.get())
+                        && item.contained() == Some(FloatingPresentationId::new(1))
+                }) && view
+                    .contained(FloatingPresentationId::new(1))
+                    .is_some_and(|source| source.rect() == source_rect())
+                    && child_surface.is_none_or(|surface| view.surface(surface).is_none())
             });
-            if state.scenario.expects_success()
-                || state.phase != Phase::Draining
-                || error != NativeRuntimeErrorKind::HostProtocol
-                || !order_error
-                || !cleanup_empty
+            if report.presentation != SurfacePresentationResult::Dropped
+                || !source_unchanged
+                || child_surface.is_some_and(|surface| self.dockspace.is_surface_presented(surface))
             {
-                return Err(runtime.with_errors(|primary, cleanup| {
-                    format!("unexpected runtime error {error:?}: primary={primary:?}, cleanup={cleanup:?}")
-                }));
+                return Err(format!(
+                    "invalid first-live output changed source ownership: {report:?}"
+                ));
             }
-            if runtime.output_backlog().ordinary() == 0 && runtime.is_shutdown_drained() {
-                if matches!(
-                    state.scenario,
-                    Scenario::LateStaging | Scenario::LateFirstLive
-                ) {
-                    if !state.late_terminal_after_fatal {
-                        return Err("shutdown drained before the withheld terminal".into());
-                    }
-                    state.check_source_ownership(runtime)?;
+            self.dropped_first_live = Some(key);
+            eprintln!("output-pressure: {key:?} dropped; source ownership remained contained");
+        }
+        if report.presentation != SurfacePresentationResult::Presented {
+            return Ok(());
+        }
+        if key.viewport_id() == ViewportId::ROOT {
+            if self.sampling_root_outputs() {
+                if run.passes != PASSES || !run.items.contains(&MAIN) {
+                    return Err(format!(
+                        "{key:?} settled from {} passes without the expected Root content",
+                        run.passes
+                    ));
                 }
-                state.finish(context, Ok(()));
+                self.root_outputs += 1;
             }
             return Ok(());
         }
-        if !state.scenario.expects_success() && state.phase == Phase::Draining {
-            return Ok(());
-        }
-        let result = egui_native_smoke::poll_action_receipt(&mut state.receipt).or_else(|| {
-            state
-                .combined
-                .as_mut()
-                .and_then(|combined| egui_native_smoke::poll_action_receipt(&mut combined.receipt))
-        });
-        if let Some(status) = result {
-            match status {
-                Ok(NativeActionStatus::Dock(
-                    DockspaceActionStatus::Applied(ref outcome)
-                    | DockspaceActionStatus::Requested { ref outcome, .. },
-                )) if state
-                    .combined
-                    .as_mut()
-                    .is_some_and(|combined| combined.on_action(outcome)) => {}
-                Ok(NativeActionStatus::Dock(DockspaceActionStatus::Requested {
-                    outcome:
-                        DockspaceActionOutcome::NativeRootTearOffRequested {
-                            root,
-                            target_surface,
-                            ..
-                        },
-                    transition: _,
-                })) if root == CHILD_ROOT => state.child_surface = Some(target_surface),
-                Ok(NativeActionStatus::Dock(DockspaceActionStatus::Applied(
-                    DockspaceActionOutcome::RootDocked {
-                        root,
-                        changed: true,
-                        ..
-                    },
-                ))) if root == CHILD_ROOT && state.phase == Phase::AwaitRedock => {
-                    state.phase = Phase::AwaitRetirement;
+        for child in self
+            .children
+            .iter_mut()
+            .filter(|child| run.items.contains(&child.item))
+        {
+            if let Some(previous) = child.output {
+                if key.window_id() != previous.window_id()
+                    || key.viewport_id() != previous.viewport_id()
+                {
+                    return Err(format!(
+                        "pane {} acquired a different native window",
+                        child.item
+                    ));
                 }
-                status => return Err(format!("unexpected application result {status:?}")),
+            } else {
+                child.output = Some(key);
             }
         }
-        match state.phase {
-            Phase::Bootstrap if runtime.is_surface_presented(ROOT_SURFACE) => {
-                if let Some(combined) = &mut state.combined
-                    && !combined.bootstrap(runtime)?
-                {
-                    return Ok(());
-                }
-                let source = SourceOwnership::read(runtime)
-                    .ok_or("the child source is not a contained root")?;
-                if source.surface != ROOT_SURFACE || source.root != CHILD_ROOT {
-                    return Err("the child source has unexpected surface or root ownership".into());
-                }
-                state.source_ownership = Some(source);
-                state.receipt = Some(
-                    runtime
-                        .request_command(NativeCommand::Move {
-                            source: DockMoveSource::Root(CHILD_ROOT),
-                            target: DockMoveTarget::Native {
-                                placement: Some(NativeWindowPlacement::new(
-                                    PhysicalRect::new(720.0, 100.0, 380.0, 280.0).unwrap(),
-                                )),
-                            },
-                        })
-                        .map_err(|error| format!("tear-off request: {error}"))?,
-                );
-                state.phase = Phase::AwaitChild;
-            }
-            Phase::Filling if state.root_control_seen => {
-                if let Some(child) = state.child_viewport {
-                    context.request_repaint_of(child);
-                }
-            }
-            Phase::Draining => {
-                let backlog = runtime.output_backlog();
-                if let Some(child) = state.child_surface
-                    && runtime.is_surface_presented(child)
-                    && runtime.is_quiescent()
-                    && backlog.ordinary() > 0
-                    && backlog.control() == 0
-                {
-                    state.receipt = Some(
-                        runtime
-                            .request_command(NativeCommand::Move {
-                                source: DockMoveSource::Root(CHILD_ROOT),
-                                target: DockMoveTarget::Dock {
-                                    placement: DockPlacement::Center(DockAnchor::Item(MAIN_ITEM)),
-                                    mode: TabGroupDockMode::MergeTabs,
+        Ok(())
+    }
+
+    fn advance(&mut self, context: &Context) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            return Err(format!(
+                "timed out in {:?}; outputs={}, pending={:?}",
+                self.phase,
+                self.root_outputs,
+                self.dockspace.pending_work()
+            ));
+        }
+        let resident = self
+            .dockspace
+            .input_storage_capacity_bytes()
+            .map_err(|error| error.to_string())?;
+        let reserved = self
+            .dockspace
+            .input_storage_reserved_bytes()
+            .ok_or("missing input reservation")?;
+        if resident > reserved || reserved > BYTE_LIMIT {
+            return Err(format!(
+                "input storage exceeded its bound: resident={resident}, reserved={reserved}"
+            ));
+        }
+        self.peak_resident = self.peak_resident.max(resident);
+        match self.phase {
+            Phase::Root if self.dockspace.is_surface_presented(ROOT_SURFACE) => self.create(0)?,
+            Phase::Create(index) => {
+                if let Some(status) = egui_native_smoke::poll_action_receipt(&mut self.receipt) {
+                    let child = &mut self.children[index];
+                    match status? {
+                        NativeActionStatus::Dock(DockspaceActionStatus::Requested {
+                            outcome:
+                                DockspaceActionOutcome::NativeRootTearOffRequested {
+                                    root,
+                                    source_surface: ROOT_SURFACE,
+                                    target_surface,
+                                    items,
+                                    ..
                                 },
-                            })
-                            .map_err(|error| format!("redock after output pressure: {error}"))?,
-                    );
-                    state.phase = Phase::AwaitRedock;
-                    eprintln!("output-pressure: ordinary output owners drained; redocking");
-                }
-            }
-            Phase::AwaitRetirement if runtime.is_quiescent() => {
-                let redocked = runtime.with_view(|view| {
-                    view.item(CHILD_ITEM)
-                        .is_some_and(|item| item.surface() == ROOT_SURFACE)
-                });
-                if redocked
-                    && state
-                        .child_surface
-                        .is_some_and(|surface| !runtime.is_surface_presented(surface))
-                {
-                    if let Some(combined) = &state.combined {
-                        if !combined.child_destroyed {
-                            return Ok(());
+                            ..
+                        }) if root == child.root() && items == [child.item] => {
+                            child.surface = Some(target_surface);
+                            self.phase = Phase::Present(index);
                         }
-                        state.phase = Phase::RetireSatellites;
-                        return Ok(());
+                        NativeActionStatus::Dock(DockspaceActionStatus::Stale { .. }) => {
+                            self.create(index)?
+                        }
+                        status => return Err(format!("tear-off returned {status:?}")),
                     }
-                    // Let the current semantic terminal enter one last root
-                    // settlement pass before closing the native event loop.
-                    state.phase = Phase::AwaitFinalBoundary;
-                    context.request_repaint_of(ViewportId::ROOT);
                 }
             }
-            Phase::RetireSatellites => {
-                if state.combined.as_mut().unwrap().redock(runtime)? {
-                    state.phase = Phase::AwaitFinalBoundary;
-                    context.request_repaint_of(ViewportId::ROOT);
-                }
-            }
-            Phase::AwaitFinalBoundary
-                if runtime.is_quiescent()
-                    && runtime.current_output_is_retained()
-                    && runtime.output_backlog().ordinary() == 1
-                    && runtime.output_backlog().control() == 0 =>
-            {
-                if state
-                    .combined
-                    .as_ref()
-                    .is_none_or(|combined| combined.final_roster_checked)
+            Phase::Present(index) if self.dockspace.is_quiescent() => {
+                let child = self.children[index];
+                let surface = child.surface.expect("accepted create receipt");
+                if let Some(output) = child.output
+                    && self.dockspace.is_surface_presented(surface)
                 {
-                    state.finish(context, Ok(()));
+                    let hosted = self.dockspace.with_view(|view| {
+                        view.item(child.item).is_some_and(|item| {
+                            item.surface() == surface
+                                && item.root() == child.root()
+                                && item.contained().is_none()
+                        })
+                    });
+                    if !hosted {
+                        return Err(format!(
+                            "presented Child {surface:?} lacked its committed ownership"
+                        ));
+                    }
+                    if index == 0
+                        && self.require_drop
+                        && !self.dropped_first_live.is_some_and(|dropped| {
+                            dropped.window_id() == output.window_id()
+                                && dropped.viewport_id() == output.viewport_id()
+                                && dropped.sequence() < output.sequence()
+                        })
+                    {
+                        return Err(
+                            "the same Child must recover from a real dropped first-live output"
+                                .into(),
+                        );
+                    }
+                    if index + 1 < self.children.len() {
+                        self.create(index + 1)?;
+                    } else {
+                        self.verify_roster(context)?;
+                        self.phase = Phase::Pressure;
+                    }
                 }
+            }
+            Phase::Pressure
+                if self.root_outputs == ROOT_OUTPUTS && self.dockspace.is_quiescent() =>
+            {
+                self.verify_roster(context)?;
+                if self.bulk_retirement {
+                    let layout = DockspaceLayout::single(DockspaceNode::central_tabs(self.items()))
+                        .map_err(|error| error.to_string())?;
+                    self.receipt = Some(
+                        self.dockspace
+                            .request_layout_reset(layout)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    self.phase = Phase::Reset;
+                } else {
+                    self.redock(0)?;
+                }
+            }
+            Phase::Redock(index) => {
+                if let Some(status) = egui_native_smoke::poll_action_receipt(&mut self.receipt) {
+                    let child = self.children[index];
+                    match status? {
+                        NativeActionStatus::Dock(DockspaceActionStatus::Applied(
+                            DockspaceActionOutcome::RootDocked {
+                                root,
+                                target_root: MAIN_ROOT,
+                                changed: true,
+                                items,
+                            },
+                        )) if root == child.root() && items == [child.item] => {
+                            self.phase = Phase::Retire(index)
+                        }
+                        NativeActionStatus::Dock(DockspaceActionStatus::Stale { .. }) => {
+                            self.redock(index)?
+                        }
+                        status => return Err(format!("redock returned {status:?}")),
+                    }
+                }
+            }
+            Phase::Retire(index) if self.dockspace.is_quiescent() => {
+                let child = self.children[index];
+                let surface = child.surface.expect("previously presented Child");
+                let viewport = child
+                    .output
+                    .expect("previously settled output")
+                    .viewport_id();
+                let window_gone =
+                    context.input(|input| !input.raw.viewports.contains_key(&viewport));
+                if window_gone && !self.dockspace.is_surface_presented(surface) {
+                    if index + 1 < self.children.len() {
+                        self.redock(index + 1)?;
+                    } else {
+                        self.verify_final_layout(context)?;
+                        self.outcome = Some(Ok(()));
+                    }
+                }
+            }
+            Phase::Reset => {
+                if let Some(status) = egui_native_smoke::poll_action_receipt(&mut self.receipt) {
+                    match status? {
+                        NativeActionStatus::LayoutReset { .. } => self.phase = Phase::RetireBatch,
+                        other => return Err(format!("bulk retirement reset returned {other:?}")),
+                    }
+                }
+            }
+            Phase::RetireBatch if self.dockspace.is_quiescent() => {
+                self.verify_final_layout(context)?;
+                self.outcome = Some(Ok(()));
             }
             _ => {}
         }
         Ok(())
     }
-}
 
-struct Panes(Shared);
-
-impl PaneView for Panes {
-    fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
-        Some(if item == MAIN_ITEM { "Main" } else { "Child" }.into())
+    fn create(&mut self, index: usize) -> Result<(), String> {
+        let slot = u32::try_from(index).expect("the fixture contains at most fifteen children");
+        let placement = NativeWindowPlacement::new(
+            PhysicalRect::new(
+                710.0 + f64::from(slot % 4) * 85.0,
+                60.0 + f64::from(slot / 4) * 90.0,
+                280.0,
+                200.0,
+            )
+            .unwrap(),
+        );
+        self.move_child(
+            index,
+            DockMoveTarget::Native {
+                placement: Some(placement),
+            },
+        )?;
+        self.phase = Phase::Create(index);
+        Ok(())
     }
 
-    fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> egui_dockspace::PaneResponse {
-        ui.label(format!("Real output pressure pane {}", item.get()));
-        if let Some(token) = eframe::current_native_output_token()
-            && token.viewport_id() != ViewportId::ROOT
-            && let Some(combined) = &mut lock(&self.0).combined
-        {
-            combined.observe_pane(item, token);
-        }
-        if item == CHILD_ITEM
-            && let Some(token) = eframe::current_native_output_token()
-            && token.viewport_id() != ViewportId::ROOT
-        {
-            let mut state = lock(&self.0);
-            if state.scenario == Scenario::LateFirstLive && state.phase == Phase::AwaitFirstLive {
-                assert_eq!(Some(token.viewport_id()), state.child_viewport);
-                assert_eq!(token.viewport_id(), ui.ctx().viewport_id());
-                assert!(ui.is_enabled(), "first-live child content must be enabled");
-                state.child_content_output = Some(token);
+    fn redock(&mut self, index: usize) -> Result<(), String> {
+        let previous = ItemId::new(self.children[index].item.get() - 1);
+        self.move_child(
+            index,
+            DockMoveTarget::Dock {
+                placement: DockPlacement::Center(DockAnchor::Item(previous)),
+                mode: TabGroupDockMode::MergeTabs,
+            },
+        )?;
+        self.phase = Phase::Redock(index);
+        Ok(())
+    }
+
+    fn move_child(&mut self, index: usize, target: DockMoveTarget) -> Result<(), String> {
+        self.receipt = Some(
+            self.dockspace
+                .request_command(NativeCommand::Move {
+                    source: DockMoveSource::Root(self.children[index].root()),
+                    target,
+                })
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    fn verify_roster(&self, context: &Context) -> Result<(), String> {
+        let root = current_native_output(context)
+            .filter(|output| output.viewport_id() == ViewportId::ROOT)
+            .ok_or("native roster check has no Root output identity")?;
+        let mut windows = BTreeSet::from([u64::from(root.window_id())]);
+        let mut viewports = BTreeSet::from([ViewportId::ROOT]);
+        for child in &self.children {
+            let output = child
+                .output
+                .ok_or("Child missing its real presented output")?;
+            if !windows.insert(u64::from(output.window_id()))
+                || !viewports.insert(output.viewport_id())
+            {
+                return Err("multiple children shared an output identity".into());
             }
         }
-        egui_dockspace::PaneResponse::default()
+        let roster =
+            context.input(|input| input.raw.viewports.keys().copied().collect::<BTreeSet<_>>());
+        if roster != viewports {
+            return Err(format!(
+                "expected native roster {viewports:?}, observed {roster:?}"
+            ));
+        }
+        Ok(())
     }
+
+    fn verify_final_layout(&self, context: &Context) -> Result<(), String> {
+        let exact = self.dockspace.with_view(|view| {
+            view.surfaces().count() == 1
+                && view
+                    .surface(ROOT_SURFACE)
+                    .is_some_and(|surface| surface.contained_count() == 0)
+                && view.item(MAIN).is_some_and(|item| {
+                    item.root() == MAIN_ROOT
+                        && item
+                            .tabs()
+                            .is_some_and(|tabs| tabs.items().eq(self.items()))
+                })
+        });
+        if !exact || !context.input(|input| input.raw.viewports.len() == 1) {
+            return Err(
+                "final Root did not retain every pane in order after native retirement".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn items(&self) -> impl Iterator<Item = ItemId> + '_ {
+        std::iter::once(MAIN).chain(self.children.iter().map(|child| child.item))
+    }
+}
+
+fn source_rect() -> LogicalRect {
+    LogicalRect::new(60.0, 70.0, 360.0, 240.0).expect("valid contained source rectangle")
+}
+
+fn exercise() -> Result<(), Box<dyn Error>> {
+    let scenario = Scenario::configured()?;
+    let last = if scenario == Scenario::Combined {
+        16
+    } else {
+        2
+    };
+    let children: Vec<_> = (2..=last)
+        .map(|id| Child {
+            item: ItemId::new(id),
+            surface: None,
+            output: None,
+        })
+        .collect();
+    let mut surface = DockspaceSurfaceLayout::new(
+        ROOT_SURFACE,
+        DockspaceRootLayout::new(MAIN_ROOT, DockspaceNode::central_tabs([MAIN])),
+    );
+    for child in &children {
+        surface = surface.with_contained(DockspaceContainedLayout::new(
+            FloatingPresentationId::new(child.item.get() - 1),
+            DockspaceRootLayout::new(child.root(), DockspaceNode::central_tabs([child.item])),
+            source_rect(),
+        ));
+    }
+    let mut policy = DockPolicy::default();
+    policy.set_allow_native_surfaces(true);
+    let style = DockStyle::default();
+    let session = DockspaceSession::from_layout_with_presentation_config(
+        DockspaceLayout::new([surface])?,
+        policy,
+        style.presentation_config()?,
+    )?;
+    let slots = |count| NonZeroUsize::new(count).unwrap();
+    let bulk_retirement = scenario == Scenario::Combined;
+    let input =
+        NativeInputStorageLimit::new(slots(if bulk_retirement { 2 } else { 512 }), 768 * 1024)
+            .with_producer_storage_limit(NativeProducerStorageLimit::new(
+                slots(32),
+                slots(8),
+                128 * 1024,
+            ))
+            .with_report_storage_limit(NativeReportStorageLimit::new(
+                slots(64),
+                slots(16),
+                256 * 1024,
+            ));
+    let storage = NativeStorageLimit::new(input, BYTE_LIMIT, 48, 16)?;
+    let require_drop = scenario == Scenario::DropFirstLive;
+    let probe = Arc::new(Mutex::new(OutputProbe {
+        drop_first_live: require_drop,
+        ..Default::default()
+    }));
+    let context = Context::default();
+    context.options_mut(|options| options.max_passes = NonZeroUsize::new(PASSES).unwrap());
+    context.add_plugin(ObserveOutput(Arc::clone(&probe)));
+    let dockspace = NativeDockspaceApp::new_with_storage_limit(
+        egui::Id::unique("native-output-pressure"),
+        session,
+        ROOT_SURFACE,
+        Panes(Arc::clone(&probe)),
+        style,
+        Default::default(),
+        storage,
+    )?;
+    let mut app = PressureApp {
+        dockspace,
+        probe,
+        children,
+        phase: Phase::Root,
+        receipt: None,
+        outcome: None,
+        deadline: Instant::now() + Duration::from_secs(120),
+        last_sequence: 0,
+        root_outputs: 0,
+        dropped_first_live: None,
+        require_drop,
+        bulk_retirement,
+        peak_resident: 0,
+    };
+    run_native_multiview(
+        NativeRunOptions {
+            window: Window::default_attributes()
+                .with_title("Dockspace real output pressure")
+                .with_inner_size(LogicalSize::new(640.0, 480.0)),
+            ..Default::default()
+        },
+        context,
+        &mut app,
+    )
+    .map_err(|error| {
+        io::Error::other(format!(
+            "output-pressure: {scenario:?} in {:?} after {} sampled outputs: {error:?}",
+            app.phase, app.root_outputs,
+        ))
+    })?;
+    app.outcome
+        .take()
+        .unwrap_or_else(|| Err(format!("window exited in {:?}", app.phase)))
+        .map_err(io::Error::other)?;
+    if !app.dockspace.is_shutdown_drained() || app.root_outputs != ROOT_OUTPUTS {
+        return Err("native output pressure did not finish settlement and cleanup".into());
+    }
+    println!(
+        "output-pressure: {scenario:?} PASS; {} repeated Root outputs, {} retired children, input peak={} bytes",
+        app.root_outputs,
+        app.children.len(),
+        app.peak_resident
+    );
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let (finished, completion) = mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        if matches!(
+            completion.recv_timeout(Duration::from_secs(130)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            eprintln!("output-pressure: process watchdog expired");
+            std::process::exit(1);
+        }
+    });
+    let result = exercise();
+    let _ = finished.send(());
+    watchdog.join().expect("the process watchdog must join");
+    result
 }

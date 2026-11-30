@@ -13,30 +13,38 @@ use dockspace::runtime::{
     },
     paint::{PaintedSurfaceOutput, SurfacePresentationArtifact, SurfacePresentationCommit},
 };
-use eframe::{NativeOutputToken, egui};
 use egui_dockspace::native_support::{NativePaintReceiver, NativeScrollPaintReceiver};
+use egui_winit::egui;
 
 use crate::host_frame::NativeSurfacePaint;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum NativeReceiverStageError {
+    #[error("the surface was painted in a different egui viewport")]
     ViewportMismatch,
+    #[error("the emitted surface has no unique exact binding in the rendered window")]
     BindingMismatch,
+    #[error("the painted surfaces do not match the emitted semantic outputs")]
     SemanticOutputMismatch,
+    #[error("the completed egui hit authority does not match the surface paint")]
     HitAuthorityMismatch,
+    #[error("the completed egui output has an invalid pixel scale")]
     InvalidPixelsPerPoint,
-    PassRegressed,
+    #[error("receiver staging storage could not be reserved")]
     StorageUnavailable,
 }
 
 /// Hit authority and pixel scale from the same completed output pass.
 pub(crate) struct NativeReceiverPass {
+    context: egui::Context,
     viewport: egui::ViewportId,
     hit_authority: Arc<egui::CompletedPassHitAuthority>,
     pixels_per_point: f64,
 }
 
 impl NativeReceiverPass {
+    /// Captures hit authority after `end_pass`, before another pass changes the context.
+    /// Use the ended viewport and the pixel scale from that exact `FullOutput`.
     pub(crate) fn capture(
         context: &egui::Context,
         viewport: egui::ViewportId,
@@ -49,6 +57,7 @@ impl NativeReceiverPass {
             .capture_completed_pass_hit_authority(viewport)
             .ok_or(NativeReceiverStageError::HitAuthorityMismatch)?;
         Ok(Self {
+            context: context.clone(),
             viewport,
             hit_authority: Arc::new(hit_authority),
             pixels_per_point: f64::from(pixels_per_point),
@@ -56,9 +65,14 @@ impl NativeReceiverPass {
     }
 }
 
+/// Receiver contributions owned by one synchronous draw.
+/// Dropping this value leaves the receiver store untouched.
 #[derive(Debug)]
-struct PendingReceiverSet {
-    surface: SurfaceId,
+#[must_use = "pass to renderer_presented after successful presentation or drop the staging"]
+pub(crate) struct StagedReceivers(Vec<ReceiverSet>);
+
+#[derive(Debug)]
+struct ReceiverSet {
     binding: NativeSurfaceBinding,
     viewport: egui::ViewportId,
     hit_authority: Arc<egui::CompletedPassHitAuthority>,
@@ -69,7 +83,7 @@ struct PendingReceiverSet {
     focus_bindings: Vec<(ItemId, egui::Id)>,
 }
 
-impl PendingReceiverSet {
+impl ReceiverSet {
     fn from_paint(
         pass: &NativeReceiverPass,
         binding: NativeSurfaceBinding,
@@ -79,52 +93,33 @@ impl PendingReceiverSet {
         if pass.viewport != paint.viewport_id() {
             return Err(NativeReceiverStageError::ViewportMismatch);
         }
-        if binding.surface() != paint.surface() {
-            return Err(NativeReceiverStageError::BindingMismatch);
+        if paint.context() != &pass.context
+            || paint.cumulative_pass_nr() != pass.hit_authority.cumulative_pass_nr()
+        {
+            return Err(NativeReceiverStageError::HitAuthorityMismatch);
         }
-        let Some(semantic_output) = paint.semantic_output() else {
-            return Err(NativeReceiverStageError::SemanticOutputMismatch);
-        };
-        if !output.matches_native_binding(binding)
-            || !output.matches_semantic_output(semantic_output)
+        if !paint
+            .semantic_output()
+            .is_some_and(|semantic| output.matches_semantic_output(semantic))
         {
             return Err(NativeReceiverStageError::SemanticOutputMismatch);
         }
-        let viewport = paint.viewport_id();
-        let cumulative_pass_nr = paint.cumulative_pass_nr();
-        if pass.hit_authority.cumulative_pass_nr() != cumulative_pass_nr {
-            return Err(NativeReceiverStageError::HitAuthorityMismatch);
-        }
-        let receivers = paint.receivers().collect::<Vec<_>>();
         let scroll_receivers = paint
             .scroll_receivers()
             .zip(paint.scroll_identities().iter().copied())
             .map(|(receiver, identity)| PresentedScrollReceiver { receiver, identity })
-            .collect::<Vec<_>>();
+            .collect();
         Ok(Self {
-            surface: paint.surface(),
             binding,
-            viewport,
+            viewport: pass.viewport,
             hit_authority: Arc::clone(&pass.hit_authority),
             pixels_per_point: pass.pixels_per_point,
             artifact: output.presentation_artifact(),
-            receivers,
+            receivers: paint.receivers().collect(),
             scroll_receivers,
             focus_bindings: paint.pane_focus_bindings().to_vec(),
         })
     }
-}
-
-#[derive(Debug)]
-struct PresentedReceiverSet {
-    binding: NativeSurfaceBinding,
-    viewport: egui::ViewportId,
-    hit_authority: Arc<egui::CompletedPassHitAuthority>,
-    pixels_per_point: f64,
-    artifact: SurfacePresentationArtifact,
-    receivers: Vec<NativePaintReceiver>,
-    scroll_receivers: Vec<PresentedScrollReceiver>,
-    focus_bindings: Vec<(ItemId, egui::Id)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,9 +130,8 @@ struct PresentedScrollReceiver {
 
 #[derive(Debug, Default)]
 pub(crate) struct NativeReceiverStore {
-    pending: BTreeMap<NativeOutputToken, Vec<PendingReceiverSet>>,
-    awaiting_core: Vec<PendingReceiverSet>,
-    presented: BTreeMap<SurfaceId, Vec<PresentedReceiverSet>>,
+    awaiting_core: Vec<ReceiverSet>,
+    presented: BTreeMap<SurfaceId, Vec<ReceiverSet>>,
 }
 
 impl NativeReceiverStore {
@@ -169,131 +163,64 @@ impl NativeReceiverStore {
         !self.awaiting_core.is_empty()
     }
 
+    /// Validates the complete draw against its ended pass and exact window placements.
+    /// The staged receivers stay with the draw until the GPU returns its result.
     pub(crate) fn stage_outputs(
-        &mut self,
         pass: &NativeReceiverPass,
-        token: NativeOutputToken,
         window: NativeWindowBinding,
         bindings: &[NativeSurfaceBinding],
         outputs: &[PaintedSurfaceOutput],
         paints: &[NativeSurfacePaint],
-    ) -> Result<(), NativeReceiverStageError> {
+    ) -> Result<StagedReceivers, NativeReceiverStageError> {
         if outputs.is_empty() || outputs.len() != paints.len() {
             return Err(NativeReceiverStageError::SemanticOutputMismatch);
         }
-        if pass.viewport != token.viewport_id() {
-            return Err(NativeReceiverStageError::ViewportMismatch);
-        }
-        let mut next = Vec::new();
-        next.try_reserve_exact(outputs.len())
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(outputs.len())
             .map_err(|_| NativeReceiverStageError::StorageUnavailable)?;
-        for output in outputs {
-            if next
+        for (index, output) in outputs.iter().enumerate() {
+            let surface = output.surface();
+            if outputs[..index]
                 .iter()
-                .any(|entry: &PendingReceiverSet| entry.surface == output.surface())
+                .any(|previous| previous.surface() == surface)
             {
                 return Err(NativeReceiverStageError::SemanticOutputMismatch);
             }
-            let mut matching = paints
-                .iter()
-                .filter(|paint| paint.surface() == output.surface());
-            let paint = matching
+            let mut surface_paints = paints.iter().filter(|paint| paint.surface() == surface);
+            let paint = surface_paints
                 .next()
+                .filter(|_| surface_paints.next().is_none())
                 .ok_or(NativeReceiverStageError::SemanticOutputMismatch)?;
-            if matching.next().is_some() {
-                return Err(NativeReceiverStageError::SemanticOutputMismatch);
-            }
-            let binding = bindings
+            let mut placements = bindings
                 .iter()
                 .copied()
-                .find(|binding| binding.surface() == output.surface() && binding.window() == window)
-                .ok_or(NativeReceiverStageError::BindingMismatch)?;
-            next.push(PendingReceiverSet::from_paint(
-                pass, binding, output, paint,
-            )?);
-        }
-        if let Some(current) = self.pending.get(&token) {
-            if current.len() != next.len()
-                || current.iter().zip(&next).any(|(current, next)| {
-                    current.surface != next.surface
-                        || current.binding != next.binding
-                        || current.viewport != next.viewport
-                        || current.artifact != next.artifact
-                        || next.hit_authority.cumulative_pass_nr()
-                            < current.hit_authority.cumulative_pass_nr()
+                .filter(|binding| binding.surface() == surface && binding.window() == window);
+            let binding = placements
+                .next()
+                .filter(|&binding| {
+                    placements.next().is_none() && output.matches_native_binding(binding)
                 })
-            {
-                return Err(NativeReceiverStageError::PassRegressed);
-            }
+                .ok_or(NativeReceiverStageError::BindingMismatch)?;
+            staged.push(ReceiverSet::from_paint(pass, binding, output, paint)?);
         }
-        self.pending.insert(token, next);
-        Ok(())
+        Ok(StagedReceivers(staged))
     }
 
-    pub(crate) fn renderer_presented(
-        &mut self,
-        token: NativeOutputToken,
-        binding: NativeWindowBinding,
-    ) {
-        let pending = self.pending.remove(&token);
-        self.finish_renderer_presented_outputs(pending, token.viewport_id(), binding);
-    }
-
-    fn finish_renderer_presented_outputs(
-        &mut self,
-        pending: Option<Vec<PendingReceiverSet>>,
-        viewport: egui::ViewportId,
-        binding: NativeWindowBinding,
-    ) {
-        let Some(pending) = pending else {
-            return;
-        };
-        // Validate the whole token before promoting any receiver contribution.
-        if pending.is_empty()
-            || pending.iter().enumerate().any(|(index, entry)| {
-                entry.binding.window() != binding
-                    || entry.surface != entry.binding.surface()
-                    || entry.viewport != viewport
-                    || !Arc::ptr_eq(&pending[0].hit_authority, &entry.hit_authority)
-                    || pending[..index]
-                        .iter()
-                        .any(|previous| previous.surface == entry.surface)
-                    || self
-                        .awaiting_core
-                        .iter()
-                        .any(|candidate| candidate.artifact == entry.artifact)
-            })
-        {
+    /// After exact GPU presentation and successful reporting to the session,
+    /// retain the draw's receivers until the matching core presentation commits.
+    pub(crate) fn renderer_presented(&mut self, staged: StagedReceivers) {
+        if staged.0.iter().any(|entry| {
+            self.awaiting_core
+                .iter()
+                .any(|pending| pending.artifact == entry.artifact)
+        }) {
             return;
         }
-        self.awaiting_core.extend(pending);
-    }
-
-    #[cfg(test)]
-    fn finish_renderer_presented(
-        &mut self,
-        pending: Option<PendingReceiverSet>,
-        viewport: egui::ViewportId,
-        binding: NativeSurfaceBinding,
-    ) {
-        self.finish_renderer_presented_outputs(
-            pending.map(|pending| vec![pending]),
-            viewport,
-            binding.window(),
-        );
-    }
-
-    pub(crate) fn dropped(&mut self, token: NativeOutputToken) {
-        self.pending.remove(&token);
-    }
-
-    pub(crate) fn abandon(&mut self, token: NativeOutputToken) {
-        self.pending.remove(&token);
+        self.awaiting_core.extend(staged.0);
     }
 
     pub(crate) fn retire_binding(&mut self, binding: NativeSurfaceBinding) {
-        self.pending
-            .retain(|_, pending| pending.iter().all(|entry| entry.binding != binding));
         self.awaiting_core
             .retain(|pending| pending.binding != binding);
         self.presented.retain(|_, presented| {
@@ -303,8 +230,6 @@ impl NativeReceiverStore {
     }
 
     pub(crate) fn retire_window(&mut self, window: NativeWindowBinding) {
-        self.pending
-            .retain(|_, pending| pending.iter().all(|entry| entry.binding.window() != window));
         self.awaiting_core
             .retain(|pending| pending.binding.window() != window);
         self.presented.retain(|_, presented| {
@@ -314,14 +239,9 @@ impl NativeReceiverStore {
     }
 
     pub(crate) fn references_binding(&self, binding: NativeSurfaceBinding) -> bool {
-        self.pending
-            .values()
-            .flatten()
+        self.awaiting_core
+            .iter()
             .any(|pending| pending.binding == binding)
-            || self
-                .awaiting_core
-                .iter()
-                .any(|pending| pending.binding == binding)
             || self
                 .presented
                 .get(&binding.surface())
@@ -346,16 +266,6 @@ impl NativeReceiverStore {
                 if !commit.presents(candidate.artifact) {
                     continue;
                 }
-                let candidate = PresentedReceiverSet {
-                    binding: candidate.binding,
-                    viewport: candidate.viewport,
-                    hit_authority: candidate.hit_authority,
-                    pixels_per_point: candidate.pixels_per_point,
-                    artifact: candidate.artifact,
-                    receivers: candidate.receivers,
-                    scroll_receivers: candidate.scroll_receivers,
-                    focus_bindings: candidate.focus_bindings,
-                };
                 let presented = self
                     .presented
                     .entry(candidate.binding.surface())
@@ -402,7 +312,7 @@ impl NativeReceiverStore {
         let Some(identity) = hit.contains_pointer() else {
             return NativeWindowHit::WindowBackground;
         };
-        let matching = |entry: &&PresentedReceiverSet| {
+        let matching = |entry: &&ReceiverSet| {
             Arc::ptr_eq(&entry.hit_authority, &latest.hit_authority)
                 && entry.has_hit_identity(identity)
         };
@@ -519,7 +429,7 @@ impl NativeReceiverStore {
     }
 }
 
-impl PresentedReceiverSet {
+impl ReceiverSet {
     fn has_hit_identity(&self, identity: egui::WidgetHitIdentity) -> bool {
         self.receivers.iter().any(|receiver| {
             receiver.widget_id() == identity.id()
@@ -551,7 +461,7 @@ fn resolve_matching_receiver(
 
 fn resolve_scroll(
     query: NativeSurfaceReceiverQuery,
-    presented: &PresentedReceiverSet,
+    presented: &ReceiverSet,
     point: egui::Pos2,
     challenge: NativeScrollReceiverChallenge,
 ) -> NativeReceiverAnswer {

@@ -187,8 +187,6 @@ fn scripted_layout_reset_keeps_its_existing_presentation_barrier() {
 )]
 fn failed_native_creation_releases_the_example_presentation_wait() {
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use dockspace::runtime::native::{
@@ -208,14 +206,20 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
         example: NativeExampleApp,
         requested: bool,
         accepted: Option<SurfaceId>,
-        completed: Arc<AtomicBool>,
-        started: Instant,
+        completed: bool,
+        started: Option<Instant>,
     }
 
-    impl eframe::App for CreationRecoveryApp {
-        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    impl NativeMultiviewApp for CreationRecoveryApp {
+        type Panes = ExamplePanes;
+
+        fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+            &self.example.dockspace
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
             assert!(
-                self.started.elapsed() < Duration::from_secs(15),
+                self.started.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(15),
                 "the real native creation refusal must finish its recovery"
             );
             self.example.collect_action_status();
@@ -259,7 +263,7 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
                     self.example.controls_available(),
                     "recovery must restore normal toolbar and inventory commands"
                 );
-                self.completed.store(true, Ordering::SeqCst);
+                self.completed = true;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if !self.requested
@@ -273,8 +277,9 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
                 ));
                 self.requested = true;
             }
-            eframe::App::ui(&mut self.example.dockspace, ui, frame);
-            ui.ctx().request_repaint_after(Duration::from_millis(5));
+            frame.show(ui);
+            ui.ctx()
+                .request_repaint_after_for(Duration::from_millis(5), egui::ViewportId::ROOT);
         }
     }
 
@@ -290,8 +295,8 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
             slots(16),
             256 * 1024,
         ));
-    // Core can accept the child binding; the root occupies the sole physical
-    // resource slot, so normal effect dispatch must refuse the child creation.
+    // The root occupies the single winit resource slot. The host must refuse
+    // creation after core reserves the child binding.
     let storage = NativeStorageLimit::new(input, 4 * 1024 * 1024, 1, 16).unwrap();
     let layout = example_layout();
     let mut policy = DockPolicy::default();
@@ -323,32 +328,24 @@ fn failed_native_creation_releases_the_example_presentation_wait() {
             .text
             .push_str("~CREATE_FAILURE_RETAINED~")
     });
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]),
-        native_host: Some(example.dockspace.native_host_handler()),
-        renderer: eframe::Renderer::Glow,
-        event_loop_builder: Some(Box::new(|builder| {
+    let options = NativeRunOptions {
+        window: Window::default_attributes()
+            .with_title("Native example creation recovery")
+            .with_inner_size(LogicalSize::new(1280.0, 820.0)),
+        configure_event_loop: Some(Box::new(|builder| {
             builder.with_x11().with_any_thread(true);
         })),
         ..Default::default()
     };
-    let completed = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&completed);
-    eframe::run_native(
-        "Native example creation recovery",
-        options,
-        Box::new(move |_| {
-            Ok(Box::new(CreationRecoveryApp {
-                example,
-                requested: false,
-                accepted: None,
-                completed,
-                started: Instant::now(),
-            }))
-        }),
-    )
-    .unwrap();
-    assert!(observed.load(Ordering::SeqCst));
+    let mut app = CreationRecoveryApp {
+        example,
+        requested: false,
+        accepted: None,
+        completed: false,
+        started: None,
+    };
+    run_native_multiview(options, egui::Context::default(), &mut app).unwrap();
+    assert!(app.completed);
 }
 
 #[test]

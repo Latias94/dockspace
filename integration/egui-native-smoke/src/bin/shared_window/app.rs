@@ -13,10 +13,15 @@ use dockspace::model::{
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{DockspaceSession, native::NativeSurfacePlacement};
-use eframe::egui;
-use egui_dockspace::{DockStyle, PaneResponse, PaneView};
-use egui_dockspace_native::NativeDockspaceApp;
+use egui_dockspace::{DockStyle, PaneResponse, PaneView, SurfacePresentationResult};
+use egui_dockspace_native::{
+    NativeDockspaceApp, NativeFrame, NativeFrameReport, NativeMultiviewApp, NativeOutputKey,
+    NativeRunOptions, current_native_output, run_native_multiview,
+};
+use egui_native_smoke::accessibility::AccessibilityTree;
+use winit::dpi::LogicalPosition;
 use winit::platform::x11::EventLoopBuilderExtX11 as _;
+use winit::window::Window;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
@@ -30,7 +35,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug)]
 struct PaneGeometry {
     viewport: egui::ViewportId,
-    token: eframe::NativeOutputToken,
+    token: NativeOutputKey,
     transform: egui::emath::TSTransform,
     pixels_per_point: f32,
     tab: [i32; 2],
@@ -92,15 +97,14 @@ impl PaneView for Panes {
     }
 
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
-        let viewport = ui.ctx().viewport_id();
-        let Some(token) = eframe::current_native_output_token() else {
+        let Some(token) = current_native_output(ui.ctx()) else {
             lock(&self.shared).error = Some("pane callback has no real output token".into());
             return PaneResponse::default();
         };
+        let viewport = token.viewport_id();
         if self.observed_viewports.len() < 4 && self.observed_viewports.insert(viewport) {
             eprintln!(
-                "shared-window pane callback: item={item:?} context={viewport:?} token={:?}",
-                eframe::current_native_output_token(),
+                "shared-window pane callback: item={item:?} viewport={viewport:?} output={token:?}",
             );
         }
         let rect = ui.max_rect();
@@ -183,70 +187,12 @@ struct App {
     shared: State,
     started: Instant,
     discard: bool,
-    placement_run: Option<(eframe::NativeOutputToken, bool)>,
-}
-
-#[derive(Default)]
-struct AccessibilityTree {
-    root: Option<egui::accesskit::NodeId>,
-    nodes: BTreeMap<egui::accesskit::NodeId, egui::accesskit::Node>,
-}
-
-impl AccessibilityTree {
-    fn apply(&mut self, update: &egui::accesskit::TreeUpdate) -> Result<(), String> {
-        const MAX_NODES: usize = 4096;
-        if self.nodes.len() + update.nodes.len() > MAX_NODES {
-            return Err("shared-window accessibility tree exceeds the smoke's node budget".into());
-        }
-        if let Some(tree) = &update.tree {
-            self.root = Some(tree.root);
-        }
-        for (id, node) in &update.nodes {
-            self.nodes.insert(*id, node.clone());
-        }
-        let root = self
-            .root
-            .ok_or("shared-window accessibility update omitted its initial root")?;
-        let mut reachable = BTreeSet::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id) {
-                return Err("shared-window accessibility tree repeats a child".into());
-            }
-            let node = self
-                .nodes
-                .get(&id)
-                .ok_or_else(|| format!("shared-window accessibility tree lacks {id:?}"))?;
-            pending.extend_from_slice(node.children());
-        }
-        self.nodes.retain(|id, _| reachable.contains(id));
-        Ok(())
-    }
-
-    fn bounds(&self, id: egui::accesskit::NodeId) -> Option<egui::accesskit::Rect> {
-        let node = self.nodes.get(&id)?;
-        let bounds = node.bounds()?;
-        let mut transform = node.transform().copied().unwrap_or_default();
-        let mut current = id;
-        for _ in 0..self.nodes.len() {
-            if Some(current) == self.root {
-                return Some(transform.transform_rect_bbox(bounds));
-            }
-            let (parent_id, parent) = self
-                .nodes
-                .iter()
-                .find(|(_, parent)| parent.children().contains(&current))?;
-            transform = parent.transform().copied().unwrap_or_default() * transform;
-            current = *parent_id;
-        }
-        None
-    }
+    placement_run: Option<(NativeOutputKey, bool)>,
 }
 
 struct OutputGeometry {
     shared: State,
     trees: BTreeMap<egui::ViewportId, AccessibilityTree>,
-    observed_hooks: BTreeSet<(egui::ViewportId, Option<egui::ViewportId>)>,
 }
 
 impl egui::plugin::Plugin for OutputGeometry {
@@ -254,28 +200,18 @@ impl egui::plugin::Plugin for OutputGeometry {
         "shared-window-output-geometry"
     }
 
+    fn input_hook(&mut self, context: &egui::Context, _input: &mut egui::RawInput) {
+        context.enable_accesskit();
+    }
+
+    fn on_begin_pass(&mut self, _ui: &mut egui::Ui) {
+        lock(&self.shared).pending_geometry.clear();
+    }
+
     fn output_hook(&mut self, context: &egui::Context, output: &mut egui::FullOutput) {
         let mut shared = lock(&self.shared);
         let context_viewport = context.viewport_id();
-        let token = eframe::current_native_output_token();
-        let native_viewport = token.map(|token| token.viewport_id());
-        if self.observed_hooks.len() < 8
-            && self
-                .observed_hooks
-                .insert((context_viewport, native_viewport))
-        {
-            eprintln!(
-                "shared-window output hook: context={context_viewport:?} token={token:?} accesskit={:?} viewport_outputs={:?} pending={:?}",
-                output
-                    .platform_output
-                    .accesskit_update
-                    .as_ref()
-                    .map(|update| (update.nodes.len(), update.tree.is_some())),
-                output.viewport_output.keys().collect::<Vec<_>>(),
-                shared.pending_geometry,
-            );
-        }
-        let Some(token) = token else {
+        let Some(token) = current_native_output(context) else {
             shared.error = Some("shared-window output hook has no real output token".into());
             return;
         };
@@ -293,7 +229,6 @@ impl egui::plugin::Plugin for OutputGeometry {
         let Some(tree) = self.trees.get(&viewport) else {
             return;
         };
-        let authority = context.capture_completed_pass_hit_authority(viewport);
         // The context may already have restored Root after a Child pass. Only
         // read ambient input when it belongs to this exact native output.
         let pointer = (context_viewport == viewport)
@@ -314,13 +249,8 @@ impl egui::plugin::Plugin for OutputGeometry {
             })
             .flatten();
         if let Some((point, down, pressed, released)) = pointer {
-            let hit = point.and_then(|point| {
-                authority
-                    .as_ref()
-                    .and_then(|authority| authority.hit_test(point))
-            });
             let diagnostic = format!(
-                "stage={} viewport={:?} pass={} pointer={point:?} down={down} pressed={pressed} released={released} hit={hit:?}",
+                "stage={} viewport={:?} pass={} pointer={point:?} down={down} pressed={pressed} released={released}",
                 shared.stage,
                 viewport,
                 context.cumulative_pass_nr_for(viewport),
@@ -332,7 +262,7 @@ impl egui::plugin::Plugin for OutputGeometry {
         }
         // TreeUpdate is a delta. Retain unchanged placement ancestors while
         // pruning detached subtrees, then resolve every Tab in the current tree.
-        for (id, node) in &tree.nodes {
+        for (id, node) in tree.nodes() {
             if node.role() != egui::accesskit::Role::Tab {
                 continue;
             }
@@ -348,7 +278,8 @@ impl egui::plugin::Plugin for OutputGeometry {
                 continue;
             };
             if let Some(geometry) = shared.pending_geometry.get_mut(&item)
-                && geometry.viewport == viewport
+                && geometry.token == token
+                && geometry.pixels_per_point.to_bits() == output.pixels_per_point.to_bits()
             {
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -357,64 +288,19 @@ impl egui::plugin::Plugin for OutputGeometry {
                         ((bounds.y0 + bounds.y1) * 0.5).round() as i32,
                     ];
                 }
-                let point = egui::pos2(
-                    geometry.tab[0] as f32 / output.pixels_per_point,
-                    geometry.tab[1] as f32 / output.pixels_per_point,
-                );
-                let hit = authority
-                    .as_ref()
-                    .and_then(|authority| authority.hit_test(point));
-                if shared.stage == "A -> B" {
-                    let label = node.label().unwrap_or_default();
-                    if shared.input_diagnostics.is_empty() {
-                        eprintln!(
-                            "shared-window initial {label}: accesskit={id:?} client_pixels={bounds:?} point={point:?} hit={hit:?}"
-                        );
-                    }
-                }
             }
-        }
-        // This smoke requests repeats only before its third pass. Its own
-        // output carries that request even when the context has restored Root.
-        if output.platform_output.request_discard_reasons.is_empty() {
-            if let Some(item) = shared.pending_geometry.iter().find_map(|(item, geometry)| {
-                (geometry.viewport == viewport
-                    && (geometry.tab == [0, 0]
-                        || geometry.token != token
-                        || geometry.pixels_per_point.to_bits()
-                            != output.pixels_per_point.to_bits()))
-                .then_some(*item)
-            }) {
-                shared.error = Some(format!(
-                    "stage={}: pane {item:?} lacks exact geometry for the completed output",
-                    shared.stage,
-                ));
-                return;
-            }
-            // The driver sees only complete viewport snapshots. A pane callback
-            // must not erase its last completed Tab while this pass is building.
-            let Shared {
-                pending_geometry,
-                geometry,
-                ..
-            } = &mut *shared;
-            pending_geometry.retain(|item, pending| {
-                if pending.viewport != viewport {
-                    return true;
-                }
-                geometry.insert(*item, *pending);
-                false
-            });
-        } else {
-            shared
-                .pending_geometry
-                .retain(|_, pending| pending.viewport != viewport);
         }
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl NativeMultiviewApp for App {
+    type Panes = Panes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
         if self.started.elapsed() > Duration::from_secs(90) {
             lock(&self.shared).error = Some("shared-window journey timed out".into());
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -422,7 +308,7 @@ impl eframe::App for App {
         }
         // The physical driver may request a change between repeated passes.
         // Adopt it at the next output, keeping this run's declaration stable.
-        let shifted = match (eframe::current_native_output_token(), self.placement_run) {
+        let shifted = match (current_native_output(ui.ctx()), self.placement_run) {
             (Some(token), Some((admitted, shifted))) if token == admitted => shifted,
             (Some(token), _) => {
                 let shifted = lock(&self.shared).shifted;
@@ -431,7 +317,7 @@ impl eframe::App for App {
             }
             (None, _) => lock(&self.shared).shifted,
         };
-        self.dockspace.show_root_surfaces(ui, &placements(shifted));
+        frame.show_root_surfaces(ui, &placements(shifted));
         if lock(&self.shared).error.is_some() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -472,6 +358,24 @@ impl eframe::App for App {
                 }
             }
         }
+        ui.ctx().request_repaint_after(Duration::from_millis(10));
+    }
+
+    fn frame_finished(&mut self, report: NativeFrameReport) {
+        let mut shared = lock(&self.shared);
+        let pending = std::mem::take(&mut shared.pending_geometry);
+        if report.presentation != SurfacePresentationResult::Presented {
+            return;
+        }
+        if let Some(item) = pending.iter().find_map(|(item, geometry)| {
+            (geometry.token != report.output || geometry.tab == [0, 0]).then_some(item)
+        }) {
+            shared.error = Some(format!(
+                "stage={}: pane {item:?} lacks exact geometry for presented output {:?}",
+                shared.stage, report.output,
+            ));
+            return;
+        }
         let items = self.dockspace.with_view(|view| {
             [FIRST, DETACH, ItemId::new(21), ItemId::new(22)]
                 .into_iter()
@@ -483,29 +387,27 @@ impl eframe::App for App {
         let child_presented = items.get(&DETACH).is_some_and(|surface| {
             *surface != A && *surface != B && self.dockspace.is_surface_presented(*surface)
         });
-        let mut shared = lock(&self.shared);
         shared.items = items;
         shared.presented = presented;
         shared.child_presented = child_presented;
-        if shifted
-            && presented
+        let viewport = report.output.viewport_id();
+        shared.geometry.retain(|_, geometry| {
+            geometry.viewport != viewport
+                && (geometry.viewport == egui::ViewportId::ROOT || child_presented)
+        });
+        shared.geometry.extend(pending);
+        if presented
             && !shared.shifted_ready
-            && let Some(current) = eframe::current_native_output_token()
-                .filter(|token| token.viewport_id() == egui::ViewportId::ROOT)
+            && self.placement_run == Some((report.output, true))
             && let Some((item, geometry)) = shared.geometry.iter().find(|(item, geometry)| {
                 shared.items.get(*item) == Some(&B)
-                    && geometry.viewport == egui::ViewportId::ROOT
-                    && geometry.token != current
+                    && geometry.token == report.output
                     && geometry.matches_placement(placements(true)[1])
             })
         {
-            eprintln!(
-                "shared-window changed B placement: item={item:?} completed={geometry:?} presented_in={current:?}"
-            );
+            eprintln!("shared-window changed B placement: item={item:?} presented={geometry:?}");
             shared.shifted_ready = true;
         }
-        drop(shared);
-        ui.ctx().request_repaint_after(Duration::from_millis(10));
     }
 }
 
@@ -534,7 +436,6 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         panes,
         style,
     )?;
-    let native_host = dockspace.native_host_handler();
     let driver_shared = Arc::clone(&shared);
     let result_shared = Arc::clone(&shared);
     let driver = thread::spawn(move || {
@@ -549,39 +450,37 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let discard = std::env::args().any(|arg| arg == "--late-discard");
-    let result = eframe::run_native(
-        TITLE,
-        eframe::NativeOptions {
-            native_host: Some(native_host),
-            renderer: eframe::Renderer::Glow,
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([960.0, 600.0])
-                .with_position([40.0, 40.0]),
-            event_loop_builder: Some(Box::new(|builder| {
+    let context = egui::Context::default();
+    context.add_plugin(OutputGeometry {
+        shared: Arc::clone(&shared),
+        trees: BTreeMap::new(),
+    });
+    context.options_mut(|options| options.max_passes = 3.try_into().unwrap());
+    let mut app = App {
+        dockspace,
+        receipt: None,
+        shared,
+        started: Instant::now(),
+        discard,
+        placement_run: None,
+    };
+    let result = run_native_multiview(
+        NativeRunOptions {
+            window: Window::default_attributes()
+                .with_title(TITLE)
+                .with_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
+                .with_position(LogicalPosition::new(40.0, 40.0)),
+            configure_event_loop: Some(Box::new(|builder| {
                 builder.with_x11().with_any_thread(true);
             })),
             ..Default::default()
         },
-        Box::new(move |context| {
-            context.egui_ctx.enable_accesskit();
-            context.egui_ctx.add_plugin(OutputGeometry {
-                shared: Arc::clone(&shared),
-                trees: BTreeMap::new(),
-                observed_hooks: BTreeSet::new(),
-            });
-            context.egui_ctx.options_mut(|options| {
-                options.max_passes = std::num::NonZeroUsize::new(3).unwrap()
-            });
-            Ok(Box::new(App {
-                dockspace,
-                receipt: None,
-                shared: Arc::clone(&shared),
-                started: Instant::now(),
-                discard,
-                placement_run: None,
-            }))
-        }),
+        context,
+        &mut app,
     );
+    if let Err(error) = &result {
+        lock(&result_shared).error = Some(error.to_string());
+    }
     driver
         .join()
         .map_err(|_| "shared-window physical driver panicked")?;
@@ -659,21 +558,29 @@ fn window(title: &str) -> Result<String, String> {
     }
 }
 
-fn wait_window(state: &State, title: &str) -> Result<String, String> {
+fn wait_window(state: &State, item: ItemId) -> Result<String, String> {
     let started = Instant::now();
     loop {
         if let Some(error) = &lock(state).error {
             return Err(error.clone());
         }
-        match window(title) {
-            Ok(window) => return Ok(window),
-            Err(error) if started.elapsed() >= TIMEOUT => {
-                return Err(format!(
-                    "timeout waiting for the visible window titled {title:?}: {error}"
-                ));
+        let child = lock(state)
+            .geometry
+            .get(&item)
+            .copied()
+            .filter(|geometry| geometry.viewport != egui::ViewportId::ROOT);
+        if let Some(geometry) = child {
+            let xid = u64::from(geometry.token.window_id()).to_string();
+            if xdo(&["getwindowgeometry".into(), xid.clone()]).is_ok() {
+                return Ok(xid);
             }
-            Err(_) => thread::sleep(Duration::from_millis(15)),
         }
+        if started.elapsed() >= TIMEOUT {
+            return Err(format!(
+                "timeout waiting for the native window displaying {item}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -785,6 +692,11 @@ fn point(state: &State, item: ItemId, window: &str, tab: bool) -> Result<[i32; 2
         (geometry, shared.stage)
     };
     let local = if tab { geometry.tab } else { geometry.center };
+    if u64::from(geometry.token.window_id()).to_string() != window {
+        return Err(format!(
+            "stage={stage}: pane {item:?} was presented by a different X11 window"
+        ));
+    }
     if local == [0, 0] {
         return Err(format!(
             "stage={stage}: pane {item:?} has no final-output tab geometry"
@@ -824,7 +736,7 @@ fn drive(state: &State) -> Result<(), String> {
                 .get(&DETACH)
                 .is_some_and(|geometry| geometry.viewport != egui::ViewportId::ROOT)
     })?;
-    let child = wait_window(state, "Pane 12 — Dockspace")?;
+    let child = wait_window(state, DETACH)?;
     lock(state).stage = "Child -> B";
     drag(
         point(state, DETACH, &child, true)?,

@@ -3,6 +3,7 @@
 mod docking_enabled;
 mod duplicate_release;
 
+use super::device::NativePhysicalDeviceKey;
 use super::mouse::{MouseTransition, mouse_press_transition};
 use super::scroll::NativeScrollState;
 use super::*;
@@ -46,8 +47,6 @@ fn assert_read_only_mouse_device_lookup(
             translator.next_device_identity,
             translator.next_scroll_sequence,
             translator.devices.len(),
-            translator.owned_data_capacity_bytes(),
-            translator.reserved_translation_capacity_bytes(),
         )
     };
     let before = storage_and_watermarks();
@@ -130,10 +129,8 @@ fn keyboard_cancellation_suppresses_only_the_exact_pointer_release_and_preserves
         sequence: ScrollSequenceId::new(7),
         delivery: None,
     };
-    let before = translator.owned_data_capacity_bytes();
     let next_identity = translator.next_device_identity;
     translator.finish_pointer_cancellation(pointers[0]);
-    assert_eq!(translator.owned_data_capacity_bytes(), before);
     assert_eq!(translator.next_device_identity, next_identity);
     assert_eq!(
         translator.device_mut(keys[0]).unwrap().mouse.observe(
@@ -205,7 +202,7 @@ fn mouse_device_lookup_does_not_borrow_touch_scroll_or_test_devices() {
 }
 
 #[test]
-fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
+fn mouse_device_lookup_invalidates_retired_and_removed_mouse() {
     use dockspace::model::{
         DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
         RootId, SurfaceId,
@@ -280,34 +277,14 @@ fn mouse_device_lookup_invalidates_retired_removed_and_overloaded_mouse() {
         NativePointerRoutes::from_binding(None),
         None,
     );
-    let overloaded_pointer = mouse.pointer;
-    assert_ne!(overloaded_pointer, retired_pointer);
-    assert_read_only_mouse_device_lookup(&translator, retired_pointer, None);
-    assert_read_only_mouse_device_lookup(&translator, overloaded_pointer, Some(device));
-
-    translator.finish_overload_cancellation();
-    assert!(!translator.devices.contains_key(&key));
-    assert_read_only_mouse_device_lookup(&translator, overloaded_pointer, None);
-    let mouse = translator
-        .device_mut(key)
-        .expect("post-overload mouse enrolls");
-    mouse.mouse.press(
-        PointerButton::Primary,
-        NativePointerRoutes::from_binding(None),
-        None,
-    );
     let fresh_pointer = mouse.pointer;
-    assert_ne!(fresh_pointer, overloaded_pointer);
-    assert_read_only_mouse_device_lookup(&translator, overloaded_pointer, None);
+    assert_ne!(fresh_pointer, retired_pointer);
+    assert_read_only_mouse_device_lookup(&translator, retired_pointer, None);
     assert_read_only_mouse_device_lookup(&translator, fresh_pointer, Some(device));
-
-    *translator.devices.get_mut(&key).unwrap() = NativePointerDeviceEntry::ScrollTail;
-    assert_read_only_mouse_device_lookup(&translator, fresh_pointer, None);
 }
 
 #[test]
 fn desktop_location_uses_only_same_record_desktop_facts_and_frozen_hover() {
-    use crate::viewport_map::NativeViewportMap;
     use winit::dpi::PhysicalPosition;
     use winit::event::{PointerEventFacts, PointerWindowRoute};
 
@@ -350,10 +327,7 @@ fn desktop_location_uses_only_same_record_desktop_facts_and_frozen_hover() {
             0,
         ),
     ] {
-        let record = NativeWindowEventRecord::for_test_snapshot(
-            1,
-            winit::window::WindowId::from(1),
-            None,
+        let record = NativeWindowEventRecord::for_test(
             WindowEvent::CursorMoved {
                 device_id: DeviceId::dummy(),
                 position: PhysicalPosition::new(900.0, 800.0),
@@ -363,134 +337,26 @@ fn desktop_location_uses_only_same_record_desktop_facts_and_frozen_hover() {
                     ..PointerEventFacts::default()
                 },
             },
-            &NativeViewportMap::default(),
+            None,
         );
         let mut calls = 0;
-        let location =
-            native_desktop_location(&record, record.pointer_routes().unwrap(), &mut |observed| {
+        let NativePointerTranslation::Input(input) =
+            NativePointerTranslator::default().translate(&record, |observed| {
                 calls += 1;
                 assert_eq!(observed, point);
                 None
-            });
+            })
+        else {
+            panic!("motion must produce input")
+        };
+        let dockspace::runtime::native::NativePointerLocation::Desktop(location) = input.location()
+        else {
+            panic!("the motion has only desktop facts");
+        };
         assert_eq!(
             location,
             NativeDesktopPointerLocation::new(expected_position, expected_hover, None)
         );
         assert_eq!(calls, expected_calls);
     }
-}
-
-#[test]
-fn owned_capacity_keeps_device_slots_charged_when_they_become_tombstones() {
-    let mut translator = NativePointerTranslator::default();
-    let empty = translator.owned_data_capacity_bytes();
-    let mouse = NativeInputDeviceKey::Mouse(NativePhysicalDeviceKey::Test(1));
-    translator.device_mut(mouse).expect("mouse enrolls");
-    let idle = translator.owned_data_capacity_bytes();
-    let routes = NativePointerRoutes::from_binding(None);
-    assert_eq!(
-        translator
-            .device_mut(mouse)
-            .expect("mouse remains enrolled")
-            .mouse
-            .observe(
-                NativePointerEvent::ButtonPressed(PointerButton::Primary),
-                routes,
-            ),
-        MouseTransition::Forward
-    );
-    let pressed = translator.owned_data_capacity_bytes();
-    assert!(pressed > idle);
-    assert_eq!(
-        translator
-            .device_mut(mouse)
-            .expect("mouse remains enrolled")
-            .mouse
-            .observe(
-                NativePointerEvent::ButtonReleased(PointerButton::Primary),
-                routes,
-            ),
-        MouseTransition::Forward
-    );
-    // Released buttons retain a charged tail gate until device retirement.
-    assert_eq!(translator.owned_data_capacity_bytes(), pressed);
-
-    translator.forget_removed_devices();
-    assert_eq!(translator.devices.len(), 1);
-    assert!(matches!(
-        translator.devices.get(&mouse),
-        Some(NativePointerDeviceEntry::Removed)
-    ));
-    let removed = translator.owned_data_capacity_bytes();
-    assert!(removed > empty);
-    assert_eq!(removed, idle);
-
-    let scroll = NativeInputDeviceKey::Scroll(NativePhysicalDeviceKey::Test(2));
-    translator
-        .device_mut(scroll)
-        .expect("scroll device enrolls")
-        .scroll = NativeScrollState::Live {
-        sequence: ScrollSequenceId::new(1),
-        delivery: None,
-    };
-    translator.finish_overload_cancellation();
-    assert_eq!(translator.devices.len(), 2);
-    assert!(matches!(
-        translator.devices.get(&mouse),
-        Some(NativePointerDeviceEntry::Removed)
-    ));
-    assert!(matches!(
-        translator.devices.get(&scroll),
-        Some(NativePointerDeviceEntry::ScrollTail)
-    ));
-    let both_tombstones = translator.owned_data_capacity_bytes();
-    assert!(both_tombstones > removed);
-    assert_eq!(both_tombstones - removed, removed - empty);
-
-    translator.forget_removed_devices();
-    translator.finish_overload_cancellation();
-    assert_eq!(translator.owned_data_capacity_bytes(), both_tombstones);
-}
-
-#[test]
-fn idle_cursor_coalescing_stops_for_buttons_and_scroll() {
-    let routes = NativePointerRoutes::from_binding(None);
-    let mut translator = NativePointerTranslator::default();
-    assert!(translator.can_coalesce_idle_cursor_moves());
-
-    let device = NativeInputDeviceKey::Mouse(NativePhysicalDeviceKey::Test(1));
-    assert_eq!(
-        translator
-            .device_mut(device)
-            .expect("test device enrolls")
-            .mouse
-            .observe(
-                NativePointerEvent::ButtonPressed(PointerButton::Primary),
-                routes,
-            ),
-        MouseTransition::Forward
-    );
-    assert!(!translator.can_coalesce_idle_cursor_moves());
-
-    assert_eq!(
-        translator
-            .device_mut(device)
-            .expect("test device remains enrolled")
-            .mouse
-            .observe(
-                NativePointerEvent::ButtonReleased(PointerButton::Primary),
-                routes,
-            ),
-        MouseTransition::Forward
-    );
-    assert!(translator.can_coalesce_idle_cursor_moves());
-
-    translator
-        .device_mut(device)
-        .expect("test device remains enrolled")
-        .scroll = NativeScrollState::Live {
-        sequence: ScrollSequenceId::new(1),
-        delivery: None,
-    };
-    assert!(!translator.can_coalesce_idle_cursor_moves());
 }

@@ -93,10 +93,6 @@ impl StationaryInputBlocker {
         }
         Ok(blocker)
     }
-
-    pub(in super::super) const fn window(&self) -> Window {
-        self.window
-    }
 }
 
 impl Drop for StationaryInputBlocker {
@@ -231,12 +227,6 @@ impl X11Desktop {
             MAX_CLIENT_WINDOWS,
             "_NET_CLIENT_LIST_STACKING",
         )?;
-        if windows.is_empty() {
-            return Err(
-                "_NET_CLIENT_LIST_STACKING is empty; run the smoke under an EWMH window manager"
-                    .to_owned(),
-            );
-        }
         let current_pid = std::process::id();
         let mut records = Vec::new();
         for window in windows {
@@ -266,26 +256,61 @@ impl X11Desktop {
                 bounds: self.window_bounds(window)?,
             });
         }
-        if records.is_empty() {
-            return Err(format!(
-                "the EWMH client list contains no windows for smoke process {current_pid}"
-            ));
-        }
         Ok(records)
     }
 
-    pub(super) fn window_for_title(&self, title: &str) -> Result<WindowRecord, String> {
-        let mut matches = self
-            .process_windows()?
-            .into_iter()
-            .filter(|record| record.title == title)
-            .collect::<Vec<_>>();
-        match matches.len() {
-            1 => Ok(matches.remove(0)),
-            count => Err(format!(
-                "expected one X11 client window titled {title:?} for this process, found {count}"
-            )),
+    pub(super) fn work_area(&self) -> Result<PhysicalBounds, String> {
+        let desktop = self.required_u32_property(
+            self.root,
+            intern_atom(&self.connection, b"_NET_CURRENT_DESKTOP")?,
+            AtomEnum::CARDINAL.into(),
+            1,
+            "_NET_CURRENT_DESKTOP",
+        )?;
+        let [desktop] = desktop.as_slice() else {
+            return Err("_NET_CURRENT_DESKTOP must identify exactly one desktop".into());
+        };
+        let areas = self.required_u32_property(
+            self.root,
+            intern_atom(&self.connection, b"_NET_WORKAREA")?,
+            AtomEnum::CARDINAL.into(),
+            4 * 1_024,
+            "_NET_WORKAREA",
+        )?;
+        let mut areas = areas.chunks_exact(4);
+        let Some([x, y, width, height]) = areas.nth(*desktop as usize) else {
+            return Err("_NET_WORKAREA omits the current desktop".into());
+        };
+        if !areas.remainder().is_empty() {
+            return Err("_NET_WORKAREA contains an incomplete rectangle".into());
         }
+        let min_x = i32::from_ne_bytes(x.to_ne_bytes());
+        let min_y = i32::from_ne_bytes(y.to_ne_bytes());
+        let max_x = i32::try_from(*width)
+            .ok()
+            .and_then(|width| min_x.checked_add(width));
+        let max_y = i32::try_from(*height)
+            .ok()
+            .and_then(|height| min_y.checked_add(height));
+        let (Some(max_x), Some(max_y)) = (max_x, max_y) else {
+            return Err("_NET_WORKAREA exceeds the physical coordinate range".into());
+        };
+        let screen = self.window_bounds(self.root)?;
+        if min_x < screen.min_x
+            || min_y < screen.min_y
+            || max_x > screen.max_x
+            || max_y > screen.max_y
+            || max_x <= min_x
+            || max_y <= min_y
+        {
+            return Err("the current _NET_WORKAREA is outside the X11 screen".into());
+        }
+        Ok(PhysicalBounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        })
     }
 
     pub(super) fn watch_destroy(&self, window: Window) -> Result<DestroyWatcher, String> {

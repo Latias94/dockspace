@@ -1,4 +1,4 @@
-//! A physical NoFrame terminal revokes every placement in its framebuffer.
+//! Synchronous presentation and replacement of a shared window framebuffer.
 
 use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::model::{
@@ -15,16 +15,12 @@ use dockspace::runtime::{
     paint::{SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics},
     pointer::{PointerButton, PointerId},
 };
-use egui_dockspace::{DockStyle, native_support};
-use winit::window::WindowId;
+use egui_dockspace::{DockInputConfig, DockStyle, native_support};
 
+use super::test_support::{commit_receiver_presentations, run_pass};
 use super::tests::TestPanes;
 use super::*;
-use crate::coordinator::{
-    NoFrameTerminal, PendingNoFrameInvalidation, defer_no_frame_invalidations,
-};
-use crate::mailbox::NativeHostBridge;
-use crate::viewport_map::NativeViewportMap;
+use crate::host_frame::paint_surface;
 
 const A: SurfaceId = SurfaceId::new(1);
 const B: SurfaceId = SurfaceId::new(2);
@@ -42,9 +38,9 @@ fn idle(session: &mut DockspaceSession) {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "the regression paints a real two-surface hit graph, replaces it with application UI and commits one physical terminal"
+    reason = "the regression paints a real two-surface hit graph, replaces it with application UI and commits one physical window output"
 )]
-fn application_only_no_frame_retires_both_presented_placements_after_the_window_terminal() {
+fn synchronous_shared_window_outputs_settle_and_retire_receivers_together() {
     let layout = DockspaceLayout::new([A, B].map(|surface| {
         DockspaceSurfaceLayout::new(
             surface,
@@ -67,9 +63,7 @@ fn application_only_no_frame_retires_both_presented_placements_after_the_window_
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .unwrap();
     session
         .register_native_root(A, HostWindowToken::new(1))
@@ -125,11 +119,24 @@ fn application_only_no_frame_retires_both_presented_placements_after_the_window_
         .collect::<Vec<_>>();
     assert_eq!(bindings.len(), 2);
     assert!(!session.is_current_native_binding(original));
-    let native_window = WindowId::from(1);
-    let bridge = NativeHostBridge::new(NativeViewportMap::default());
-    bridge
-        .bind_viewport_route(egui::ViewportId::ROOT, native_window, original)
+    let mut measured = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .unwrap();
+    for (surface, x) in [(A, 0.0), (B, 320.0)] {
+        measured
+            .measure_surface(
+                surface,
+                UniformSurfaceMetrics::new(
+                    LogicalRect::new(x, 0.0, 320.0, 480.0).unwrap(),
+                    LogicalSize::new(32.0, 24.0).unwrap(),
+                    80.0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    measured.commit().unwrap();
+
     let context = egui::Context::default();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -140,150 +147,149 @@ fn application_only_no_frame_retires_both_presented_placements_after_the_window_
     };
     let mut panes = TestPanes;
     let style = DockStyle::default();
-    let mut painted = Vec::new();
-    let mut outputs = Vec::new();
+    let mut receivers = NativeReceiverStore::default();
+    let mut committed = None;
     let mut old_b = None;
-    context
-        .run_ui(input.clone(), |ui| {
-            painted.clear();
-            let mut frame = session
-                .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                .unwrap();
-            for surface in [A, B] {
+    for result in [
+        SurfacePresentationResult::Presented,
+        SurfacePresentationResult::Dropped,
+    ] {
+        let mut frame = session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+            .unwrap();
+        let (mut full_output, mut paints) = run_pass(&context, input.clone(), |ui| {
+            [A, B].map(|surface| {
                 let x = if surface == A { 0.0_f32 } else { 320.0_f32 };
-                let bounds = LogicalRect::new(f64::from(x), 0.0, 320.0, 480.0).unwrap();
-                frame
-                    .measure_surface(
-                        surface,
-                        UniformSurfaceMetrics::new(
-                            bounds,
-                            LogicalSize::new(32.0, 24.0).unwrap(),
-                            80.0,
-                        )
-                        .unwrap(),
-                    )
-                    .unwrap();
                 if surface == B {
-                    old_b = Some(
-                        frame
-                            .paint_plan(B)
-                            .unwrap()
-                            .unwrap()
-                            .tab_receiver(ItemId::new(2))
-                            .unwrap(),
-                    );
+                    old_b = frame
+                        .paint_plan(B)
+                        .unwrap()
+                        .unwrap()
+                        .tab_receiver(ItemId::new(2));
                 }
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt(surface).max_rect(
                     egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(320.0, 480.0)),
                 ));
-                let mut register_scroll = |ui: &egui::Ui, rect: egui::Rect, id: egui::Id| {
-                    let identity = ui.register_scroll_hit_candidate(rect, id);
-                    (identity.id(), identity.layer_id())
-                };
-                let mut paint = native_support::paint_surface(
+                paint_surface(
                     &mut frame,
                     egui::Id::unique(surface),
                     surface,
                     &mut child,
                     &mut panes,
                     &style,
-                    &egui_dockspace::DockInputConfig::default(),
-                    &mut register_scroll,
+                    &DockInputConfig::default(),
                 )
+                .unwrap()
+            })
+        });
+        assert!(native_support::validate_final_outputs(
+            paints.iter().map(|paint| &**paint),
+            &mut full_output
+        ));
+        for paint in &mut paints {
+            assert!(paint.confirm_into(&mut frame).unwrap());
+        }
+        let outputs = frame.commit().unwrap().take_painted_outputs();
+        assert_eq!(outputs.len(), 2);
+        let pass = NativeReceiverPass::capture(
+            &context,
+            egui::ViewportId::ROOT,
+            full_output.pixels_per_point,
+        )
+        .unwrap();
+        full_output.drop_without_applying_deltas();
+        let stage = |window, bindings: &[NativeSurfaceBinding]| {
+            NativeReceiverStore::stage_outputs(&pass, window, bindings, &outputs, &paints)
+        };
+        if result == SurfacePresentationResult::Presented {
+            let a = *bindings
+                .iter()
+                .find(|binding| binding.surface() == A)
                 .unwrap();
-                assert!(paint.confirm_into(&mut frame).unwrap());
-                painted.push((surface, paint));
+            let b = *bindings
+                .iter()
+                .find(|binding| binding.surface() == B)
+                .unwrap();
+            for wrong_bindings in [&[a, b, b][..], &[original, b][..]] {
+                assert_eq!(
+                    stage(window, wrong_bindings).unwrap_err(),
+                    NativeReceiverStageError::BindingMismatch
+                );
             }
-            outputs = frame.commit().unwrap().take_painted_outputs();
-        })
-        .drop_without_applying_deltas();
-    let authority = Arc::new(
-        context
-            .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
-            .unwrap(),
-    );
-    let mut receivers = NativeReceiverStore::default();
-    for output in &outputs {
-        let binding = *bindings
-            .iter()
-            .find(|binding| binding.surface() == output.surface())
+            let foreign = super::tests::binding(2).window();
+            assert_eq!(
+                stage(foreign, &bindings).unwrap_err(),
+                NativeReceiverStageError::BindingMismatch
+            );
+        }
+        let staged = stage(window, &bindings).unwrap();
+        assert!(!receivers.has_pending_commit());
+        session
+            .report_surface_presentations(outputs, result)
             .unwrap();
-        let (_, paint) = painted
-            .iter()
-            .find(|(surface, _)| *surface == output.surface())
-            .unwrap();
-        assert!(output.matches_native_binding(binding));
-        assert!(output.matches_semantic_output(paint.semantic_output().unwrap()));
-        receivers.presented.insert(
-            binding.surface(),
-            vec![PresentedReceiverSet {
-                binding,
-                viewport: egui::ViewportId::ROOT,
-                hit_authority: Arc::clone(&authority),
-                pixels_per_point: f64::from(context.pixels_per_point()),
-                artifact: output.presentation_artifact(),
-                receivers: paint.receivers().collect(),
-                scroll_receivers: Vec::new(),
-                focus_bindings: paint.pane_focus_bindings().to_vec(),
-            }],
-        );
+        match result {
+            SurfacePresentationResult::Presented => {
+                receivers.renderer_presented(staged);
+                assert!(receivers.has_pending_commit());
+                assert!(receivers.presented.is_empty());
+            }
+            SurfacePresentationResult::Dropped => drop(staged),
+        }
+        commit_receiver_presentations(&mut session, &mut receivers);
+        assert!(!receivers.has_pending_commit());
+        let artifacts = [A, B].map(|surface| {
+            let entry = &receivers.presented[&surface][0];
+            assert!(receivers.references_binding(entry.binding));
+            assert!(
+                session
+                    .presented_surface(surface)
+                    .unwrap()
+                    .matches_presentation_artifact(entry.artifact)
+            );
+            entry.artifact
+        });
+        if let Some(committed) = committed {
+            assert_eq!(
+                artifacts, committed,
+                "dropping a draw retains the prior presentation"
+            );
+        } else {
+            committed = Some(artifacts);
+        }
     }
-    session
-        .report_surface_presentations(outputs, SurfacePresentationResult::Presented)
-        .unwrap();
-    idle(&mut session);
-    assert!(
-        [A, B]
-            .into_iter()
-            .all(|surface| session.presented_surface(surface).is_some())
-    );
-    assert!(
-        bindings
-            .iter()
-            .all(|binding| receivers.references_binding(*binding))
-    );
 
-    context
-        .run_ui(input, |ui| {
-            let _ = ui.button("Application UI replaced the complete native framebuffer");
-        })
-        .drop_without_applying_deltas();
-    // The terminal belongs to the physical route, whose old placement tag
-    // deliberately predates this window's current two-placement roster.
-    let invalidation = PendingNoFrameInvalidation {
-        terminal: NoFrameTerminal::Observed,
-        viewport: egui::ViewportId::ROOT,
-        window: native_window,
-        create_attempt: None,
-        binding: original,
-    };
-    bridge
-        .retain_no_frame(egui::ViewportId::ROOT, original, invalidation)
-        .unwrap();
+    run_pass(&context, input, |ui| {
+        let _ = ui.button("Application UI replaced the complete native framebuffer");
+    })
+    .0
+    .drop_without_applying_deltas();
     receivers.retire_window(window);
     assert!(
         bindings
             .iter()
             .all(|binding| !receivers.references_binding(*binding))
     );
-    let mut prepared = bridge.prepare_no_frame_invalidations(&session).unwrap();
     let mut frame = session
         .begin_native_host_frame(|query| receivers.resolve(query))
         .unwrap();
-    prepared.select_for_frame(&frame, true);
-    assert_eq!(prepared.ready, [invalidation]);
-    defer_no_frame_invalidations(&mut frame, &prepared.ready).unwrap();
+    for binding in &bindings {
+        frame
+            .defer_surface(
+                binding.surface(),
+                SurfaceUnavailableReason::SurfaceUnavailable,
+            )
+            .unwrap();
+    }
     frame
         .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
         .unwrap();
-    frame.commit().unwrap();
-    bridge.finish_no_frame_invalidations(&prepared.ready);
+    let report = frame.commit().unwrap();
+    receivers.commit_presentations(report.surface_presentation_commits());
     assert!(
         [A, B]
             .into_iter()
             .all(|surface| session.presented_surface(surface).is_none())
     );
-    assert_eq!(bridge.pending_no_frame_count(), 0);
 
     let point = old_b.unwrap().center();
     let coordinates = session.native_local_coordinates(window).unwrap();

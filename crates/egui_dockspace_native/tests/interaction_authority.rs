@@ -13,14 +13,12 @@ use dockspace::runtime::{
         SurfacePaintProgramStep, UniformSurfaceMetrics,
     },
 };
-use eframe::egui::emath::GuiRounding;
-use eframe::egui::{
+use egui::emath::GuiRounding;
+use egui::{
     Area, Button, Color32, Context, CursorIcon, Event, Id, InputState, Modifiers, Order,
     PointerButton, Pos2, RawInput, Rect, Response, Sense, TextEdit, Ui, vec2,
 };
-use eframe::egui::{
-    WidgetHitIdentity, WidgetScrollDelta, WidgetScrollHit, WidgetScrollHitChallenge,
-};
+use egui::{WidgetHitIdentity, WidgetScrollDelta, WidgetScrollHit, WidgetScrollHitChallenge};
 use egui_dockspace::{DockStyle, PaneResponse, PaneView, native_support};
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
@@ -31,7 +29,7 @@ const SECOND: ItemId = ItemId::new(2);
 struct Panes;
 
 impl PaneView for Panes {
-    fn title(&self, item: ItemId) -> Option<eframe::egui::WidgetText> {
+    fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
         match item {
             FIRST => Some("First".into()),
             SECOND => Some("Second".into()),
@@ -71,7 +69,7 @@ impl ContentPanes {
 }
 
 impl PaneView for ContentPanes {
-    fn title(&self, item: ItemId) -> Option<eframe::egui::WidgetText> {
+    fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
         self.panes
             .contains_key(&item)
             .then(|| format!("Content {}", item.get()).into())
@@ -116,7 +114,7 @@ struct SurfaceFrameResult {
     receivers: Vec<native_support::NativePaintReceiver>,
     scroll_receivers: Vec<native_support::NativeScrollPaintReceiver>,
     scroll_identities: Vec<WidgetHitIdentity>,
-    receiver_generation: Option<(eframe::egui::ViewportId, u64)>,
+    receiver_generation: Option<(egui::ViewportId, u64)>,
     cursor_icon: CursorIcon,
 }
 
@@ -391,7 +389,7 @@ fn native_paint_delivers_a_focus_handoff_packet_to_only_the_new_editor() {
     struct Editors([String; 2]);
 
     impl PaneView for Editors {
-        fn title(&self, item: ItemId) -> Option<eframe::egui::WidgetText> {
+        fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
             Some(format!("Document {}", item.get()).into())
         }
 
@@ -478,7 +476,7 @@ fn native_paint_delivers_a_focus_handoff_packet_to_only_the_new_editor() {
         frame.commit().unwrap();
         paint(&mut session, &mut editors, events);
         assert_eq!(
-            context.memory(eframe::egui::Memory::focused),
+            context.memory(egui::Memory::focused),
             editors.focus_target(item)
         );
     }

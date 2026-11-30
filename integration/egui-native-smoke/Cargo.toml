@@ -9,13 +9,12 @@ workspace = "../egui-fork-workspace"
 
 [dependencies]
 dockspace = { path = "../../crates/dockspace", default-features = false }
-eframe = { version = "=0.37.0", default-features = false, features = ["glow", "native-host-seam", "x11"] }
+egui = { version = "=0.37.0", default-features = false, features = ["default_fonts"] }
 egui_dockspace = { path = "../../crates/egui_dockspace", default-features = false, features = ["native-render-support"] }
 egui_dockspace_native = { path = "../../crates/egui_dockspace_native" }
 winit = { version = "=0.30.13", default-features = false, features = ["x11"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-egui_inspection = { git = "https://github.com/Latias94/egui", tag = "v0.37.0-dockspace.1", default-features = false, features = ["plugin"] }
 x11rb = { version = "0.14.0", features = ["xtest"] }
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

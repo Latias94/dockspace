@@ -163,7 +163,7 @@ jobs:
           cargo check --package dockspace_winit --all-features --all-targets --locked
 
   fork-native:
-    name: Fork-backed native coordinator (Rust 1.100)
+    name: Fork-backed native runner (Rust 1.100)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -220,10 +220,20 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           LP_NUM_THREADS: "1"
-        run: >-
-          xvfb-run -a --server-args="-screen 0 1280x1024x24"
-          python3 integration/egui-native-smoke/with_openbox.py --
-          cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml
-          --package egui_dockspace_native --lib --all-features --locked
-          --test-threads=1
-          -E 'test(real_eframe_actual_passes_publish_) | test(real_eframe_style_publishes_) | test(real_eframe_first_root_output_attaches_) | test(real_eframe_output_capacity_retains_) | test(stable_unfocused_observations_idle_)'
+        run: |
+          cargo build --manifest-path integration/egui-fork-workspace/Cargo.toml \
+            --package egui-native-smoke --bin egui-native-output-pressure --locked
+          xvfb-run -a --server-args="-screen 0 1280x1024x24" \
+            python3 integration/egui-native-smoke/with_openbox.py --timeout 120 -- \
+            integration/egui-fork-workspace/target/debug/egui-native-output-pressure drop-first-live
+      - name: Exercise native product layout and transfer
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          LP_NUM_THREADS: "1"
+        run: |
+          cargo build --manifest-path integration/egui-fork-workspace/Cargo.toml \
+            --package egui-dockspace-fork-product-harness --example native_product \
+            --features native-product --locked
+          xvfb-run -a --server-args="-screen 0 1280x1024x24" \
+            python3 integration/egui-native-smoke/with_openbox.py -- \
+            integration/egui-fork-workspace/target/debug/examples/native_product

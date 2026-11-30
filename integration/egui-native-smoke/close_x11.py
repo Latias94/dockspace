@@ -26,12 +26,9 @@ def run_case(binary: Path, scenario: str) -> None:
             if len(windows) > 1:
                 raise RuntimeError(f"{scenario}: expected one close-ready child, got {windows}")
             if windows:
+                # EWMH asks the manager to send WM_DELETE_WINDOW to this exact client.
                 subprocess.run(
-                    ["xdotool", "windowactivate", "--sync", windows[0]], check=True, timeout=3,
-                )
-                # Alt-F4 requests WM_DELETE_WINDOW; windowclose would destroy the resource.
-                subprocess.run(
-                    ["xdotool", "key", "--clearmodifiers", "alt+F4"], check=True, timeout=3,
+                    ["wmctrl", "-ic", hex(int(windows[0]))], check=True, timeout=3,
                 )
                 if process.wait(timeout=35):
                     raise RuntimeError(f"{scenario}: native close smoke failed")

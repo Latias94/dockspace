@@ -48,7 +48,7 @@ jobs:
           -o Acquire::https::Timeout=20 update &&
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20
           -o Acquire::https::Timeout=20 install --no-install-recommends -y
-          libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers openbox x11-utils xauth xdotool xvfb
+          libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers openbox wmctrl x11-utils xauth xdotool xvfb
       - name: Record source and toolchain
         run: |
           rm -rf "$QUALIFICATION_LOG_DIR"
@@ -86,7 +86,7 @@ jobs:
             target/debug/examples/workbench --exercise "$QUALIFICATION_LOG_DIR/official-winit.csv" \
             2>&1 | tee "$QUALIFICATION_LOG_DIR/official-winit.log"
           grep -Fq 'egui-host-exercise: complete;' "$QUALIFICATION_LOG_DIR/official-winit.log"
-      - name: Exercise actual output, input, capture and lifecycle boundaries
+      - name: Exercise receiver and final output validation
         run: |
           xvfb-run -a --server-args="-screen 0 1280x1024x24 +extension RANDR +extension XTEST" \
             python3 integration/egui-native-smoke/with_openbox.py --timeout 600 -- \
@@ -95,6 +95,13 @@ jobs:
             --test-threads=1 --run-ignored all \
             -E 'test(real_) | test(failed_native_creation_releases_the_example_presentation_wait)' \
             2>&1 | tee "$QUALIFICATION_LOG_DIR/native-tests.log"
+      - name: Exercise repeated output with fifteen real child windows
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x1024x24" \
+            python3 integration/egui-native-smoke/with_openbox.py --timeout 130 -- \
+            integration/egui-fork-workspace/target/debug/egui-native-output-pressure combined \
+            2>&1 | tee "$QUALIFICATION_LOG_DIR/output-pressure.log"
+          grep -Fq 'output-pressure: Combined PASS;' "$QUALIFICATION_LOG_DIR/output-pressure.log"
       - name: Exercise public native pane commands
         run: |
           xvfb-run -a --server-args="-screen 0 1280x1024x24" \
@@ -137,8 +144,6 @@ jobs:
             2>&1 | tee "$QUALIFICATION_LOG_DIR/recovery.log"
           grep -Fq 'recovery-smoke: PASS;' "$QUALIFICATION_LOG_DIR/recovery.log"
       - name: Exercise physical drag-out and redock
-        env:
-          EGUI_INSPECTION: "127.0.0.1:5719"
         run: |
           xvfb-run -a --server-args="-screen 0 1280x800x24 +extension RANDR +extension XTEST" \
             python3 integration/egui-native-smoke/with_openbox.py -- \

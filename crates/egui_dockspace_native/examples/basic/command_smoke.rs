@@ -80,7 +80,10 @@ impl CommandSmoke {
             return;
         }
         match self.advance_inner(app, context) {
-            Ok(false) => context.request_repaint_after(Duration::from_millis(16)),
+            Ok(false) => {
+                context
+                    .request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
+            }
             result => {
                 self.done = true;
                 match result {
@@ -105,7 +108,7 @@ impl CommandSmoke {
     ) -> Result<bool, String> {
         if self.started.elapsed() > Duration::from_secs(60) {
             return Err(format!(
-                "timed out at command {} (waiting={}, style={}, content_top={:?}, pending={:?}, outputs={:?})",
+                "timed out at command {} (waiting={}, style={}, content_top={:?}, pending={:?}, output={:?})",
                 self.step,
                 self.waiting,
                 self.style_step,
@@ -113,7 +116,7 @@ impl CommandSmoke {
                     .content
                     .map(|(bounds, _)| bounds.top())),
                 app.pending_work(),
-                app.output_backlog()
+                current_native_output(context)
             ));
         }
         if let Some(kind) = app.error_kind() {

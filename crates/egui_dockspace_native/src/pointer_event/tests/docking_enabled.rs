@@ -2,15 +2,14 @@ use super::*;
 use winit::dpi::PhysicalPosition;
 use winit::event::{PointerEventFacts, Touch};
 use winit::keyboard::ModifiersState;
-use winit::window::WindowId;
 
-fn record(ordinal: u64, event: WindowEvent) -> NativeWindowEventRecord {
-    NativeWindowEventRecord::for_test(ordinal, WindowId::from(11), None, None, event)
+fn record(_ordinal: u64, event: WindowEvent) -> NativeWindowEventRecord<'static> {
+    NativeWindowEventRecord::for_test(event, None)
 }
 
 #[test]
 fn configured_activation_uses_native_event_modifiers_and_platform_command_mapping() {
-    use eframe::egui::Modifiers;
+    use egui::Modifiers;
     use egui_dockspace::DockingActivation;
 
     let command = if cfg!(target_os = "macos") {
@@ -156,7 +155,7 @@ fn mouse_press_move_and_release_keep_only_their_own_modifier_directive() {
 #[test]
 fn configured_group_mode_uses_event_time_modifiers_for_mouse_and_touch() {
     use dockspace::model::TabGroupDockMode::{MergeTabs, PreserveLayout};
-    use eframe::egui::Modifiers;
+    use egui::Modifiers;
 
     for (binding, modifiers, mode) in [
         (Some(Modifiers::ALT), ModifiersState::ALT, PreserveLayout),
@@ -235,7 +234,7 @@ fn configured_group_mode_uses_event_time_modifiers_for_mouse_and_touch() {
 #[test]
 fn unknown_mouse_and_touch_start_use_the_configured_baseline() {
     let config = DockInputConfig {
-        docking: egui_dockspace::DockingActivation::HoldToEnable(eframe::egui::Modifiers::ALT),
+        docking: egui_dockspace::DockingActivation::HoldToEnable(egui::Modifiers::ALT),
         ..Default::default()
     };
     for (event, device) in [
@@ -288,7 +287,7 @@ fn unknown_mouse_and_touch_start_use_the_configured_baseline() {
 #[test]
 fn a_new_mouse_press_reseeds_activation_after_a_missing_release() {
     let config = DockInputConfig {
-        docking: egui_dockspace::DockingActivation::HoldToEnable(eframe::egui::Modifiers::ALT),
+        docking: egui_dockspace::DockingActivation::HoldToEnable(egui::Modifiers::ALT),
         ..Default::default()
     };
     let mut translator = NativePointerTranslator::default();
@@ -385,7 +384,7 @@ fn replacement_mouse_press_uses_current_configuration_instead_of_the_old_gesture
         NativePointerTranslation::Input(_)
     ));
     let config = DockInputConfig {
-        docking: egui_dockspace::DockingActivation::HoldToEnable(eframe::egui::Modifiers::ALT),
+        docking: egui_dockspace::DockingActivation::HoldToEnable(egui::Modifiers::ALT),
         ..Default::default()
     };
     let NativePointerTranslation::Restart {
@@ -462,7 +461,6 @@ fn replacement_mouse_press_suppresses_held_secondary_button_release_tails() {
         }),
         NativePointerTranslation::Input(_)
     ));
-    assert!(translator.can_coalesce_idle_cursor_moves());
 }
 
 #[test]

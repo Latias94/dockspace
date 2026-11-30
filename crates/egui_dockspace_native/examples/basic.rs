@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use egui_dockspace_native::NativeCommand;
 use std::collections::BTreeMap;
 
 use dockspace::geometry::{LogicalRect, PhysicalRect};
@@ -14,11 +13,15 @@ use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::DockspaceSession;
 #[cfg(feature = "serde")]
 use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
-use eframe::egui;
 use egui_dockspace::{
     DockDensity, DockStyle, DockspaceActionStatus, PaneResponse, PaneSizing, PaneView,
 };
-use egui_dockspace_native::{NativeActionReceipt, NativeActionStatus, NativeDockspaceApp};
+use egui_dockspace_native::{
+    NativeActionReceipt, NativeActionStatus, NativeCommand, NativeDockspaceApp, NativeFrame,
+    NativeMultiviewApp, NativeRunOptions, current_native_output, run_native_multiview,
+};
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::window::Window;
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const MAIN_ROOT: RootId = RootId::new(1);
@@ -47,8 +50,7 @@ mod operation_log;
 mod smoke;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let operation_log = operation_log::OperationLog::from_args()
-        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let operation_log = operation_log::OperationLog::from_args()?;
     let mut policy = DockPolicy::default();
     policy.set_allow_native_surfaces(true);
     policy.set_close_capability(CloseCapability::DeferredAllowed);
@@ -134,8 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         });
     }
-    let native_host = dockspace.native_host_handler();
-    let app = NativeExampleApp {
+    let mut app = NativeExampleApp {
         dockspace,
         default_layout,
         #[cfg(feature = "serde")]
@@ -155,47 +156,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|completed| command_smoke::CommandSmoke::new(std::sync::Arc::clone(completed))),
         operation_log,
     };
-    let options = eframe::NativeOptions {
-        viewport: {
-            if showcase {
-                egui::ViewportBuilder::default()
-                    .with_inner_size([800.0, 560.0])
-                    .with_position([30.0, 90.0])
-            } else {
-                let viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]);
-                if docking_smoke
-                    && std::env::var("EGUI_DOCKSPACE_DOCKING_CASE")
-                        .is_ok_and(|case| case.starts_with("native-"))
-                {
-                    viewport.with_position([40.0, 80.0])
-                } else {
-                    viewport
-                }
-            }
-        },
-        native_host: Some(native_host),
-        ..Default::default()
+    let window = Window::default_attributes().with_title("Dockspace native editor");
+    let window = if showcase {
+        window
+            .with_inner_size(LogicalSize::new(800.0, 560.0))
+            .with_position(LogicalPosition::new(30.0, 90.0))
+    } else {
+        let window = window.with_inner_size(LogicalSize::new(1280.0, 820.0));
+        if cfg!(target_os = "macos") && smoke {
+            window.with_position(LogicalPosition::new(40.0, 65.0))
+        } else if docking_smoke
+            && std::env::var("EGUI_DOCKSPACE_DOCKING_CASE")
+                .is_ok_and(|case| case.starts_with("native-"))
+        {
+            window.with_position(LogicalPosition::new(40.0, 80.0))
+        } else {
+            window
+        }
     };
-    eframe::run_native(
-        "Dockspace native editor",
-        options,
-        Box::new(move |creation| {
-            creation.egui_ctx.set_theme(if showcase {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            });
-            if let Some(log) = &app.operation_log {
-                log.install(&creation.egui_ctx);
-            }
-            if let Some(smoke) = &app.docking_smoke {
-                smoke.install(&creation.egui_ctx);
-                app.dockspace
-                    .with_panes_mut(|panes| panes.probe = Some(smoke.probe()));
-            }
-            Ok(Box::new(app))
-        }),
-    )?;
+    let context = egui::Context::default();
+    context.set_theme(if showcase {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    if let Some(log) = &app.operation_log {
+        log.install(&context);
+    }
+    if let Some(smoke) = &app.docking_smoke {
+        smoke.install(&context);
+        app.dockspace
+            .with_panes_mut(|panes| panes.probe = Some(smoke.probe()));
+    }
+    let result = run_native_multiview(
+        NativeRunOptions {
+            window,
+            ..Default::default()
+        },
+        context,
+        &mut app,
+    );
+    if let Some(log) = &app.operation_log {
+        log.observe(&app.dockspace);
+    }
+    result?;
     if command_smoke_completed
         .is_some_and(|completed| !completed.load(std::sync::atomic::Ordering::Relaxed))
     {
@@ -245,8 +249,14 @@ impl ExampleActionState {
     }
 }
 
-impl eframe::App for NativeExampleApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+impl NativeMultiviewApp for NativeExampleApp {
+    type Panes = ExamplePanes;
+
+    fn dockspace(&self) -> &NativeDockspaceApp<Self::Panes> {
+        &self.dockspace
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut NativeFrame<'_>) {
         if matches!(
             self.action,
             ExampleActionState::AwaitingTearOffOutcome
@@ -258,12 +268,12 @@ impl eframe::App for NativeExampleApp {
         egui::Panel::top("native-example-controls").show(ui, |ui| {
             self.show_controls(ui);
         });
-        <NativeDockspaceApp<ExamplePanes> as eframe::App>::ui(&mut self.dockspace, ui, frame);
+        frame.show(ui);
         if let Some(log) = &self.operation_log {
             log.observe(&self.dockspace);
         }
         if let Some(mut smoke) = self.smoke.take() {
-            smoke.advance(self, ui.ctx());
+            smoke.advance(self, ui.ctx(), frame.window());
             self.smoke = Some(smoke);
         }
         if let Some(mut smoke) = self.docking_smoke.take() {
@@ -1001,7 +1011,7 @@ impl PaneView for ExamplePanes {
                 if let Some(target) = self.focus_target(item) {
                     ui.memory_mut(|memory| memory.request_focus(target));
                 }
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_of(ui.ctx().viewport_id());
             }
             return content
                 .with_content(&placeholder)
@@ -1087,7 +1097,7 @@ impl PaneView for ExamplePanes {
                 ui.ctx().pixels_per_point(),
             ));
             pane.window_id =
-                eframe::current_native_output_token().map(|token| u64::from(token.window_id()));
+                current_native_output(ui.ctx()).map(|output| u64::from(output.window_id()));
         }
         content
     }

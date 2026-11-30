@@ -4,10 +4,10 @@ use dockspace::motion::{MotionPreference, MotionSettings};
 use egui_dockspace::PaneView;
 
 use super::NativeDockspaceApp;
-use crate::surface_driver::NativeMotionConfiguration;
+use super::NativeMotionConfiguration;
 use crate::{NativeActionReceipt, NativeActionRequestError};
 
-impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
+impl<P: PaneView> NativeDockspaceApp<P> {
     /// Configures shared pane motion before the native host receives input.
     ///
     /// Motion is enabled by default. The default system preference is Unknown:
@@ -24,25 +24,25 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
         settings: MotionSettings,
         preference: MotionPreference,
     ) -> Result<Self, NativeActionRequestError> {
-        crate::notification::lock_state(&self.state).set_initial_motion(
-            NativeMotionConfiguration {
+        self.state
+            .borrow_mut()
+            .set_initial_motion(NativeMotionConfiguration {
                 settings,
                 preference,
-            },
-        )?;
+            })?;
         Ok(self)
     }
 
     /// Returns the currently committed motion settings.
     #[must_use]
     pub fn motion_settings(&self) -> MotionSettings {
-        crate::notification::lock_state(&self.state).motion_settings()
+        self.state.borrow().motion.settings
     }
 
     /// Returns the supplied preference before egui's zero-time override.
     #[must_use]
     pub fn motion_preference(&self) -> MotionPreference {
-        crate::notification::lock_state(&self.state).motion_preference()
+        self.state.borrow().motion.preference
     }
 
     /// Queues settings and an observed preference at the next eligible native boundary.
@@ -61,9 +61,11 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
         settings: MotionSettings,
         preference: MotionPreference,
     ) -> Result<NativeActionReceipt, NativeActionRequestError> {
-        crate::notification::lock_state(&self.state).request_motion(NativeMotionConfiguration {
-            settings,
-            preference,
-        })
+        self.state
+            .borrow_mut()
+            .request_motion(NativeMotionConfiguration {
+                settings,
+                preference,
+            })
     }
 }

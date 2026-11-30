@@ -47,23 +47,6 @@ pub(super) fn mouse_press_transition<T: Eq>(
 }
 
 impl NativeMouseState {
-    pub(super) const fn button_slot_capacity_bytes() -> usize {
-        size_of::<PointerButton>() + size_of::<ButtonState>()
-    }
-
-    pub(super) fn owned_button_capacity_bytes(&self) -> usize {
-        self.buttons
-            .len()
-            .saturating_mul(Self::button_slot_capacity_bytes())
-    }
-
-    pub(super) fn is_idle(&self) -> bool {
-        self.buttons
-            .values()
-            .all(|state| matches!(state, ButtonState::Ended))
-            && self.capture.is_none()
-    }
-
     pub(super) fn is_pressed(&self, button: PointerButton) -> bool {
         self.active_press(button).is_some()
     }

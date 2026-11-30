@@ -1,26 +1,13 @@
 //! Application-owned appearance for managed child OS windows.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dockspace::runtime::native::NativeWindowBinding;
-use eframe::egui::{IconData, ViewportBuilder, ViewportId, WindowLevel};
-
-/// Last declared icons and creation-only taskbar state for managed viewports.
-///
-/// egui's builder patch cannot clear an icon or remember an explicit clear.
-pub(crate) type DeclaredWindowIcons = BTreeMap<ViewportId, DeclaredWindowIcon>;
-
-pub(crate) struct DeclaredWindowIcon {
-    pub(crate) window: NativeWindowBinding,
-    pub(crate) icon: Option<Arc<IconData>>,
-    // Creation-only state remains fixed for this viewport's native lifetime.
-    pub(crate) taskbar: bool,
-}
+use egui::{IconData, WindowLevel};
+use winit::window::{Icon, Window, WindowAttributes};
 
 /// Appearance defaults or per-surface overrides for managed child OS windows.
 ///
-/// The external Root window keeps its application's `eframe::NativeOptions`.
+/// The external root uses the application's native window attributes.
 /// In a surface override, `None` inherits the corresponding global option. A
 /// field left unset after inheritance uses Dockspace's defaults: decorations and
 /// Windows taskbar presence are enabled, the window level is normal, and there
@@ -52,7 +39,7 @@ pub struct NativeChildWindowOptions {
     /// Application icon for the configured managed child windows.
     ///
     /// In an override, `None` inherits the global icon. A final `None` clears a
-    /// previously configured icon and suppresses eframe's parent-icon fallback.
+    /// previously configured icon.
     pub icon: Option<Arc<IconData>>,
 }
 
@@ -66,13 +53,42 @@ impl NativeChildWindowOptions {
         }
     }
 
-    pub(crate) fn viewport_builder(&self) -> ViewportBuilder {
-        ViewportBuilder {
-            decorations: Some(self.decorations.unwrap_or(true)),
-            taskbar: Some(self.taskbar.unwrap_or(true)),
-            window_level: Some(self.window_level.unwrap_or(WindowLevel::Normal)),
-            icon: self.icon.clone(),
-            ..Default::default()
+    pub(crate) fn attributes(&self, title: String) -> WindowAttributes {
+        let attributes = Window::default_attributes()
+            .with_title(title)
+            .with_decorations(self.decorations.unwrap_or(true))
+            .with_window_level(self.level())
+            .with_window_icon(self.window_icon());
+        #[cfg(target_os = "windows")]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            attributes.with_skip_taskbar(!self.taskbar.unwrap_or(true))
+        };
+        attributes
+    }
+
+    pub(crate) fn apply_changes(&self, window: &Window, previous: &Self) {
+        if self.decorations != previous.decorations {
+            window.set_decorations(self.decorations.unwrap_or(true));
         }
+        if self.window_level != previous.window_level {
+            window.set_window_level(self.level());
+        }
+        if self.icon != previous.icon {
+            window.set_window_icon(self.window_icon());
+        }
+    }
+
+    fn level(&self) -> winit::window::WindowLevel {
+        match self.window_level.unwrap_or(WindowLevel::Normal) {
+            WindowLevel::AlwaysOnBottom => winit::window::WindowLevel::AlwaysOnBottom,
+            WindowLevel::Normal => winit::window::WindowLevel::Normal,
+            WindowLevel::AlwaysOnTop => winit::window::WindowLevel::AlwaysOnTop,
+        }
+    }
+
+    fn window_icon(&self) -> Option<Icon> {
+        let icon = self.icon.as_ref()?;
+        Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height).ok()
     }
 }

@@ -1,101 +1,81 @@
-//! Thin eframe application over one shared native runtime state.
+//! Application commands and committed state for the synchronous native host.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use dockspace::model::{
     DockAnchor, DockspaceActionRejection, DockspaceLayout, DockspaceView, ItemId, PreparedTab,
     PreparedTabsGroup, SurfaceId, TabKey,
 };
-use dockspace::runtime::close::DockspaceClosePlan;
-use dockspace::runtime::{DockspaceSession, native::NativeSurfacePlacement};
-use eframe::egui::{self, Id, ViewportClass, ViewportId};
-use eframe::{
-    NativeHostHandler, NativeHostWake, NativeOutputPassFinalization, NativeOutputPassFinalizer,
-    NativeOutputToken,
+use dockspace::runtime::{
+    DockspaceSession, HostFrameReport, close::DockspaceClosePlan, native::NativePointerRoster,
 };
-use egui_dockspace::{DockInputConfig, DockStyle, PaneView};
+use egui_dockspace::{DockInputConfig, DockStyle, PaneView, native_support};
 
-use crate::close_control::NativeWindowClosePolicy;
-use crate::deferred_viewport::{
-    DeferredViewportSpec, declare_deferred_viewports, paint_placeholder,
-};
-use crate::error::{NativeHostProtocolError, NativeRuntimeError, NativeRuntimeErrorKind};
-use crate::lifecycle_progress::{NativeCloseProgress, NativeOutputBacklog};
-use crate::mailbox::DeferredViewportPaint;
-use crate::notification::{lock_state, with_state};
-use crate::surface_driver::{NativeErrorPresentation, NativeRuntimeState, NativeSurfaceUpdate};
-use crate::window_options::DeclaredWindowIcons;
+use crate::application_action::{NativeApplicationActions, NativeSubmittedApplicationAction};
+use crate::error::NativeHostProtocolError;
+use crate::notification::{NativeNotificationContext, NotificationHandler};
 use crate::{
-    NativeActionReceipt, NativeActionRequestError, NativeChildWindowOptions,
-    NativeLayoutRequestError,
+    DockspaceNotification, NativeActionReceipt, NativeActionRequestError, NativeChildWindowOptions,
+    NativeCloseProgress, NativeCommand, NativeCommandRequestError, NativeLayoutRequestError,
+    NativePendingWork, NativeRuntimeError, NativeRuntimeErrorKind, NativeStorageLimit,
+    NativeStyleRequestError, NativeWaitReason, NativeWindowClosePolicy,
 };
 
+mod application;
 #[cfg(feature = "motion")]
 mod motion;
-#[cfg(all(test, target_os = "linux"))]
-mod native_boundary_x11;
+#[cfg(feature = "motion")]
+mod motion_config;
+#[cfg(feature = "motion")]
+pub(crate) use motion_config::NativeMotionConfiguration;
 
-/// Fork-backed eframe application whose [`DockspaceSession`] is the sole graph authority.
+/// Application-owned panes, styling and commands for one native docking session.
 ///
-/// Root and child callbacks borrow the same locked runtime state. The lock is
-/// released before eframe declares deferred viewports, so embedded fallback
-/// callbacks cannot re-enter a held state lock. Native product panes must be
-/// [`Send`] because eframe may invoke deferred viewport callbacks independently
-/// of the root callback.
-///
-/// Both concrete providers and `Box<dyn PaneView + Send>` are supported. Keep
-/// background work in the application, then apply completed pane data through
-/// [`Self::with_panes_mut`] and wake its egui viewports. Registry callbacks run
-/// under the runtime lock; submit docking commands only after they return.
-/// Deferred saves use [`crate::NativeCommand::DecideClose`] with
-/// [`dockspace::close::CloseDecision::Deferred`], followed by
-/// [`crate::NativeCommand::ContinueClose`] with the returned core-issued token.
-/// Keep each returned [`NativeActionReceipt`] to inspect its exact completion.
-/// Admission queues a command; its later committed result determines whether it
-/// applied. Only an executing request owns the bounded application slot.
+/// The event-loop thread drives this value through [`crate::run_native_multiview`].
+/// [`DockspaceSession`] remains the authority for all layout and interaction decisions.
+/// Each accepted command keeps its exact completion receipt until core settles it.
 pub struct NativeDockspaceApp<P> {
-    state: Arc<Mutex<NativeRuntimeState<P>>>,
-    native_host: Arc<dyn NativeHostHandler>,
-    child_window_options: NativeChildWindowOptions,
-    child_window_overrides: BTreeMap<SurfaceId, NativeChildWindowOptions>,
-    declared_child_icons: DeclaredWindowIcons,
+    pub(crate) state: RefCell<AppState<P>>,
 }
 
-impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
-    /// Creates one native application around an existing product session.
+pub(crate) struct AppState<P> {
+    pub(crate) session: DockspaceSession,
+    pub(crate) instance: egui::Id,
+    pub(crate) root_surface: SurfaceId,
+    pub(crate) panes: P,
+    pub(crate) style: DockStyle,
+    pub(crate) input: DockInputConfig,
+    #[cfg(feature = "motion")]
+    pub(crate) motion: NativeMotionConfiguration,
+    pub(crate) close_policy: NativeWindowClosePolicy,
+    pub(crate) close_progress: NativeCloseProgress,
+    pub(crate) application_actions: NativeApplicationActions,
+    pub(crate) root_context: Option<egui::Context>,
+    pub(crate) error: Option<NativeRuntimeError>,
+    pub(crate) cleanup_errors: Vec<NativeRuntimeError>,
+    pub(crate) stopping: bool,
+    pub(crate) drained: bool,
+    pub(crate) host_work: NativePendingWork,
+    pub(crate) storage: Option<NativeStorageLimit>,
+    handler: Option<NotificationHandler<P>>,
+    child_options: NativeChildWindowOptions,
+    child_overrides: BTreeMap<SurfaceId, NativeChildWindowOptions>,
+}
+
+impl<P: PaneView> NativeDockspaceApp<P> {
+    /// Enrolls one session with the default native close policy.
     ///
-    /// The managed pointer provider starts with Unknown global button/capture
-    /// authority. Exact event-time edges can still advance their own streams,
-    /// while unavailable facts remain fail-closed rather than being inferred
-    /// from application startup.
-    ///
-    /// The default close policy restores managed child presentations through
-    /// their core-owned recovery anchors. Closing the external application
-    /// root is accepted and retains the logical layout so the application can
-    /// complete its normal shutdown.
-    ///
-    /// The session owns presentation geometry and interaction timing. Every
-    /// setting represented by `style` must match it exactly; construction rejects
-    /// mismatches instead of replacing either configuration. For custom style
-    /// geometry, create the session with [`DockStyle::presentation_config`].
-    /// Core-only settings may differ from that conversion's defaults. Visual
-    /// overrides and the drag-ghost offset remain adapter-local.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the requested root surface is absent, the style is
-    /// invalid or differs from the session's represented settings, native
-    /// enrollment fails, or the root registration cannot be queued.
+    /// Geometry represented by `style` must agree with the session's presentation configuration.
+    /// Construct a custom session with [`DockStyle::presentation_config`].
     pub fn new(
-        instance_id: Id,
+        instance: egui::Id,
         session: DockspaceSession,
         root_surface: SurfaceId,
         panes: P,
         style: DockStyle,
     ) -> Result<Self, NativeRuntimeError> {
         Self::new_with_close_policy(
-            instance_id,
+            instance,
             session,
             root_surface,
             panes,
@@ -104,708 +84,384 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
         )
     }
 
-    /// Creates one native application with an explicit window-close policy.
-    ///
-    /// The original OS request remains held while ordered input or its close
-    /// decision yields to the next native dispatch budget.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same initialization failures as [`Self::new`].
+    /// Enrolls one session with an explicit policy for OS close requests.
     pub fn new_with_close_policy(
-        instance_id: Id,
+        instance: egui::Id,
         session: DockspaceSession,
         root_surface: SurfaceId,
         panes: P,
         style: DockStyle,
         close_policy: NativeWindowClosePolicy,
     ) -> Result<Self, NativeRuntimeError> {
-        Self::new_configured(
-            instance_id,
+        Self::configured(
             session,
             root_surface,
             panes,
-            style,
-            close_policy,
-            None,
+            AppConfiguration {
+                instance,
+                style,
+                close_policy,
+                storage: None,
+            },
         )
     }
 
-    /// Creates a native application with complete finite input/lifecycle storage.
-    ///
-    /// Ordinary ingress freezes before it can exceed the selected byte, record
-    /// or age allowance. Previously accepted input and terminal obligations
-    /// retain their original ordered recovery path.
-    ///
-    /// # Errors
-    ///
-    /// Returns configuration or enrollment failure before returning a host
-    /// handler, including invalid core subprofile storage allowances or a profile
-    /// without a resource and close-request slot for the application root. Style
-    /// validation and configuration matching follow [`Self::new`].
+    /// Enrolls one session with bounded native input and resource ownership.
     pub fn new_with_storage_limit(
-        instance_id: Id,
+        instance: egui::Id,
         session: DockspaceSession,
         root_surface: SurfaceId,
         panes: P,
         style: DockStyle,
         close_policy: NativeWindowClosePolicy,
-        storage: crate::NativeStorageLimit,
+        storage: NativeStorageLimit,
     ) -> Result<Self, NativeRuntimeError> {
-        Self::new_configured(
-            instance_id,
+        Self::configured(
             session,
             root_surface,
             panes,
-            style,
-            close_policy,
-            Some(storage),
+            AppConfiguration {
+                instance,
+                style,
+                close_policy,
+                storage: Some(storage),
+            },
         )
     }
 
-    fn new_configured(
-        instance_id: Id,
-        session: DockspaceSession,
+    fn configured(
+        mut session: DockspaceSession,
         root_surface: SurfaceId,
         panes: P,
-        style: DockStyle,
-        close_policy: NativeWindowClosePolicy,
-        storage: Option<crate::NativeStorageLimit>,
+        config: AppConfiguration,
     ) -> Result<Self, NativeRuntimeError> {
-        let state = NativeRuntimeState::new_with_storage_limit(
-            instance_id,
-            session,
-            root_surface,
-            panes,
-            style,
-            close_policy,
-            storage,
-        )?;
-        let native_host = state.native_host_handler();
-        let state = Arc::new(Mutex::new(state));
-        let finalizer: Arc<dyn NativeOutputPassFinalizer> = Arc::new(NativePassFinalizer {
-            state: Arc::downgrade(&state),
-        });
-        assert!(
-            native_host.install_output_pass_finalizer(finalizer),
-            "the Dockspace native host accepts exactly one output-pass finalizer"
-        );
+        if session.view().surface(root_surface).is_none() {
+            return Err(NativeHostProtocolError::RootSurfaceUnavailable(root_surface).into());
+        }
+        if let Some(field) = native_support::style_presentation_mismatch(
+            &config.style,
+            session.presentation_config(),
+        )? {
+            return Err(NativeHostProtocolError::StylePresentationMismatch { field }.into());
+        }
+        session.retain_host_surface(root_surface)?;
+        if let Some(storage) = config.storage {
+            storage.validate_root()?;
+            session.enable_managed_native_host_with_input_storage_limit(
+                NativePointerRoster::Unknown,
+                storage.input,
+            )?;
+        } else {
+            session.enable_managed_native_host(NativePointerRoster::Unknown)?;
+        }
         Ok(Self {
-            state,
-            native_host,
-            child_window_options: NativeChildWindowOptions::default(),
-            child_window_overrides: BTreeMap::new(),
-            declared_child_icons: DeclaredWindowIcons::new(),
+            state: RefCell::new(AppState {
+                session,
+                instance: config.instance,
+                root_surface,
+                panes,
+                style: config.style,
+                input: DockInputConfig::default(),
+                #[cfg(feature = "motion")]
+                motion: NativeMotionConfiguration::default(),
+                close_policy: config.close_policy,
+                close_progress: NativeCloseProgress::default(),
+                application_actions: NativeApplicationActions::default(),
+                root_context: None,
+                error: None,
+                cleanup_errors: Vec::new(),
+                stopping: false,
+                drained: false,
+                host_work: NativePendingWork::default(),
+                storage: config.storage,
+                handler: None,
+                child_options: NativeChildWindowOptions::default(),
+                child_overrides: BTreeMap::new(),
+            }),
         })
     }
 
-    /// Configures the appearance of managed child OS windows.
-    ///
-    /// New windows and replacements use these defaults. Per-surface overrides
-    /// inherit fields they leave unset. Configure the external Root separately
-    /// through `eframe::NativeOptions::viewport`.
+    /// Configures the default appearance of managed child windows.
     #[must_use]
-    pub fn with_child_window_options(mut self, options: NativeChildWindowOptions) -> Self {
+    pub fn with_child_window_options(self, options: NativeChildWindowOptions) -> Self {
         self.set_child_window_options(options);
         self
     }
 
-    /// Updates child-window appearance on the next Root UI update.
-    ///
-    /// Request a Root repaint when calling this outside an egui update. Fields
-    /// left unset use the deterministic defaults in [`NativeChildWindowOptions`].
-    /// Creation-only taskbar presence changes apply to the next window lifetime.
-    pub fn set_child_window_options(&mut self, options: NativeChildWindowOptions) {
-        self.child_window_options = options;
+    /// Updates the default appearance of managed child windows.
+    pub fn set_child_window_options(&self, options: NativeChildWindowOptions) {
+        let mut state = self.state.borrow_mut();
+        state.child_options = options;
+        state.request_root_repaint();
     }
 
-    /// Returns the application's current child-window appearance options.
-    #[must_use]
-    pub fn child_window_options(&self) -> &NativeChildWindowOptions {
-        &self.child_window_options
+    /// Returns the defaults used when creating managed child windows.
+    pub fn child_window_options(&self) -> NativeChildWindowOptions {
+        self.state.borrow().child_options.clone()
     }
 
-    /// Configures appearance overrides for one stable managed surface.
-    ///
-    /// Unset fields inherit the global child-window options. Configuration may
-    /// precede window creation and survives replacement or restoration of the
-    /// same surface. It remains stored until explicitly cleared. The external
-    /// Root continues to use its application's `eframe::NativeOptions`.
+    /// Configures overrides for a logical child surface.
     #[must_use]
     pub fn with_child_window_options_for(
-        mut self,
+        self,
         surface: SurfaceId,
         options: NativeChildWindowOptions,
     ) -> Self {
-        let _ = self.set_child_window_options_for(surface, options);
+        self.set_child_window_options_for(surface, options);
         self
     }
 
-    /// Replaces one surface's overrides, returning its previous overrides.
-    ///
-    /// Live appearance changes apply on the next Root UI update. Creation-only
-    /// options such as taskbar presence apply to the next native window lifetime.
-    /// Request a Root repaint when calling this outside an egui update. Unset
-    /// fields inherit the current global options, then the defaults in
-    /// [`NativeChildWindowOptions`].
+    /// Sets overrides for a logical child surface and schedules their application.
     pub fn set_child_window_options_for(
-        &mut self,
+        &self,
         surface: SurfaceId,
         options: NativeChildWindowOptions,
     ) -> Option<NativeChildWindowOptions> {
-        self.child_window_overrides.insert(surface, options)
+        let mut state = self.state.borrow_mut();
+        let previous = state.child_overrides.insert(surface, options);
+        state.request_root_repaint();
+        previous
     }
 
-    /// Returns the resolved global defaults and overrides for one surface.
-    ///
-    /// Remaining `None` fields use the defaults documented on
-    /// [`NativeChildWindowOptions`] when declaring the viewport; they do not
-    /// preserve historical window properties.
-    /// This does not query the OS or imply that the surface has a live window.
-    #[must_use]
+    /// Returns the resolved options for a logical child surface.
     pub fn child_window_options_for(&self, surface: SurfaceId) -> NativeChildWindowOptions {
-        self.child_window_overrides.get(&surface).map_or_else(
-            || self.child_window_options.clone(),
-            |overrides| self.child_window_options.with_overrides(overrides),
-        )
+        self.state.borrow().options_for(surface)
     }
 
-    /// Removes a surface's overrides, returning them if present.
-    ///
-    /// The next Root UI update restores the current global options, including
-    /// Dockspace's defaults for global fields still set to `None`.
-    /// Request a Root repaint when calling this outside an egui update.
+    /// Removes the override and reapplies the default child appearance.
     pub fn clear_child_window_options_for(
-        &mut self,
+        &self,
         surface: SurfaceId,
     ) -> Option<NativeChildWindowOptions> {
-        self.child_window_overrides.remove(&surface)
+        let mut state = self.state.borrow_mut();
+        let previous = state.child_overrides.remove(&surface);
+        if previous.is_some() {
+            state.request_root_repaint();
+        }
+        previous
     }
 
-    /// Handles future committed layout changes and detailed lifecycle events.
-    ///
-    /// The callback runs once for each nonempty core publication, including
-    /// final UI passes, native service work and shutdown. Repeated encoding
-    /// passes and pending native transfers do not emit completion events.
-    /// [`crate::DockspaceNotification::presentation_transitions`] includes
-    /// successful and failed accepted transfers, even without a layout change.
-    /// Installing or replacing a handler never replays earlier publications.
-    ///
-    /// Notifications arrive in commit order after internal settlement releases
-    /// the runtime lock. The callback may query shared runtime state and queue
-    /// commands for a later update. It can run outside an egui UI pass; keep it
-    /// short and move file I/O or background work to application-owned workers.
-    /// Use `notification.document_changed()` for debounced persistence. It covers
-    /// split resizing and confirmed native-window placement even without a
-    /// detailed event. The adapter retains no notification history.
-    /// The second argument provides scoped view, persistence and command access
-    /// without capturing the application itself. Queries see the current state,
-    /// which can include later commits from the same native service operation.
-    ///
-    /// ```
-    /// use egui_dockspace::PaneView;
-    /// use egui_dockspace_native::NativeDockspaceApp;
-    ///
-    /// fn observe<P: PaneView + Send + 'static>(app: NativeDockspaceApp<P>) -> NativeDockspaceApp<P> {
-    ///     app.with_notification_handler(|notification, runtime| {
-    ///         if notification.layout_change().is_some() {
-    ///             let surfaces = runtime.with_view(|view| view.surfaces().count());
-    ///             println!("Layout changed across {surfaces} surfaces");
-    ///         }
-    ///     })
-    /// }
-    /// ```
+    /// Delivers committed notifications with scoped access to the application.
     #[must_use]
     pub fn with_notification_handler(
         self,
-        mut handler: impl FnMut(&crate::DockspaceNotification, crate::NativeNotificationContext<'_, P>)
-        + Send
-        + 'static,
+        handler: impl FnMut(&DockspaceNotification, NativeNotificationContext<'_, P>) + 'static,
     ) -> Self {
-        let shared = Arc::downgrade(&self.state);
-        lock_state(&self.state)
-            .notifications()
-            .set_handler(move |notification| {
-                if let Some(state) = shared.upgrade() {
-                    handler(
-                        notification,
-                        crate::NativeNotificationContext { state: &state },
-                    );
-                }
-            });
+        self.state.borrow_mut().handler = Some(Box::new(handler));
         self
     }
 
-    /// Configures input bindings before installing the native host handler.
-    ///
-    /// Use [`Self::request_input`] after the host begins receiving input.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NativeActionRequestError::Busy`] after input or an application
-    /// command has been captured, so queued input cannot be reinterpreted.
-    #[must_use]
+    pub(crate) fn notify(&self, notification: &DockspaceNotification) {
+        if notification.is_empty() {
+            return;
+        }
+        let handler = self.state.borrow_mut().handler.take();
+        if let Some(mut handler) = handler {
+            handler(notification, NativeNotificationContext { app: self });
+            self.state.borrow_mut().handler = Some(handler);
+        }
+    }
+
+    /// Configures docking input bindings before the runner attaches.
     pub fn with_input(self, input: DockInputConfig) -> Result<Self, NativeActionRequestError> {
-        lock_state(&self.state).set_initial_input(input)?;
+        self.state.borrow_mut().set_initial_input(input)?;
         Ok(self)
     }
 
-    /// Returns the currently committed docking input bindings.
-    #[must_use]
+    /// Returns the committed input bindings.
     pub fn input(&self) -> DockInputConfig {
-        lock_state(&self.state).input()
+        self.state.borrow().input()
     }
 
-    /// Queues input bindings at the next eligible native boundary.
-    ///
-    /// Earlier captured input keeps its original bindings. A changed configuration
-    /// cancels the previous docking gesture through the existing semantic action;
-    /// new bindings apply to subsequent runs after the frame commits. The returned
-    /// receipt reports [`crate::NativeActionStatus::InputChanged`] independently.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NativeActionRequestError::Busy`] while the command slot is occupied,
-    /// or [`NativeActionRequestError::Stopped`] after terminal shutdown.
+    /// Queues input changes for the next eligible core frame.
     pub fn request_input(
         &self,
         input: DockInputConfig,
     ) -> Result<NativeActionReceipt, NativeActionRequestError> {
-        lock_state(&self.state).request_input(input)
+        self.state.borrow_mut().request_input(input)
     }
 
-    /// Returns the one-shot host callback to install in [`eframe::NativeOptions::native_host`].
-    ///
-    /// The returned `Arc` may be cloned for ownership plumbing, but the native
-    /// runtime accepts exactly one eframe context attachment. Construct a new
-    /// application and session instead of reusing this handler for another
-    /// event loop.
-    #[must_use]
-    pub fn native_host_handler(&self) -> Arc<dyn NativeHostHandler> {
-        Arc::clone(&self.native_host)
-    }
-
-    /// Inspects the current item/surface-centric product view while holding the runtime lock.
-    ///
-    /// A fatal native-cycle error freezes further host ingress but preserves
-    /// the last committed read-only view while owned host state is quarantined.
-    /// The callback always runs, including before native attachment and after
-    /// shutdown. It must not call this application's other runtime methods:
-    /// the same lock remains held until the callback returns.
+    /// Inspects the committed layout. Return from `inspect` before modifying the runtime.
     pub fn with_view<R>(&self, inspect: impl FnOnce(DockspaceView<'_>) -> R) -> R {
-        let state = lock_state(&self.state);
-        inspect(state.view())
+        inspect(self.state.borrow().session.view())
     }
 
-    /// Returns the currently observed focused pane across the workspace.
-    ///
-    /// Selection, pending focus requests, and restoration history do not establish
-    /// this value. Workspace, external, none, and unknown focus return `None`.
-    #[must_use]
+    /// Returns the currently observed focused pane.
     pub fn focused_pane(&self) -> Option<ItemId> {
-        lock_state(&self.state).focused_pane()
+        self.state.borrow().session.focused_pane()
     }
 
     /// Returns the currently observed focused pane on one logical surface.
-    ///
-    /// Selection, pending focus requests, and restoration history do not establish
-    /// this value. Workspace, external, unknown, and other-surface focus return
-    /// `None`.
-    #[must_use]
     pub fn focused_pane_on(&self, surface: SurfaceId) -> Option<ItemId> {
-        lock_state(&self.state).focused_pane_on(surface)
+        self.state.borrow().session.focused_pane_on(surface)
     }
 
-    /// Captures one direct tab from the published session under the runtime lock.
-    ///
-    /// A layout tab includes its complete subtree, including hidden and inactive
-    /// descendants. Store this opaque capability in [`dockspace::model::DockMoveSource::Tab`]
-    /// for [`crate::NativeCommand::Move`], or in [`crate::NativeCommand::CloseTab`].
-    /// Its session, membership and
-    /// version remain bound to the capture; admission never refreshes them.
-    /// This read-only query does not occupy the application command slot.
-    ///
-    /// Returns `None` for an absent key or a standalone Pane without a direct tab.
-    #[must_use]
+    /// Captures an exact tab and its current membership for a later command.
     pub fn capture_tab(&self, key: TabKey) -> Option<PreparedTab> {
-        lock_state(&self.state).capture_tab(key)
+        self.state.borrow().capture_tab(key)
     }
 
-    /// Captures one complete tabs group from the published session under the runtime lock.
-    ///
-    /// Store the opaque result in [`dockspace::model::DockMoveSource::Tabs`] for
-    /// [`crate::NativeCommand::Move`]. Membership, order,
-    /// selection, session and version remain bound to this capture. Later
-    /// admission never looks up `anchor` again or refreshes a stale group.
-    /// This read-only query does not occupy the application command slot.
-    ///
-    /// # Errors
-    ///
-    /// Returns the core rejection when the anchor is absent or its group is empty.
+    /// Captures an exact group with its current order, selection and version.
     pub fn capture_tabs_group(
         &self,
         anchor: DockAnchor,
     ) -> Result<PreparedTabsGroup, DockspaceActionRejection> {
-        lock_state(&self.state).capture_tabs_group(anchor)
+        self.state.borrow().capture_tabs_group(anchor)
     }
 
-    /// Inspects the application pane registry while holding the runtime lock.
-    ///
-    /// Keep the callback short and do not call this application's other runtime
-    /// methods: the same lock remains held until it returns. Run background I/O
-    /// outside the callback and transfer only completed data into the registry.
+    /// Inspects application pane data.
     pub fn with_panes<R>(&self, inspect: impl FnOnce(&P) -> R) -> R {
-        inspect(lock_state(&self.state).panes())
+        inspect(&self.state.borrow().panes)
     }
 
-    /// Mutates the application pane registry while holding the runtime lock.
-    ///
-    /// Keep the callback short, perform I/O outside it, and do not re-enter this
-    /// application's runtime methods. Collect any docking command, return from
-    /// the callback, then submit it through [`Self::request_command`]. Updating
-    /// pane data alone does not request a repaint; wake the affected egui
-    /// viewport after applying background results.
+    /// Mutates application pane data. Request a repaint after background updates.
     pub fn with_panes_mut<R>(&self, mutate: impl FnOnce(&mut P) -> R) -> R {
-        mutate(lock_state(&self.state).panes_mut())
+        mutate(&mut self.state.borrow_mut().panes)
     }
 
-    /// Returns the stable category of the first fatal native-cycle error.
-    #[must_use]
+    /// Returns the stable category of a fatal runner error.
     pub fn error_kind(&self) -> Option<NativeRuntimeErrorKind> {
-        lock_state(&self.state)
-            .error()
+        self.state
+            .borrow()
+            .error
+            .as_ref()
             .map(NativeRuntimeError::kind)
     }
 
-    /// Inspects the first fatal error and subsequent cleanup errors under the runtime lock.
-    ///
-    /// Borrows existing error storage without cloning or allocating. Before a
-    /// fatal error, the callback receives `None` and an empty slice. Cleanup
-    /// errors retain their observation order. The callback must not re-enter
-    /// this application's runtime methods because the lock remains held.
+    /// Inspects the recorded fatal failure while the runtime is borrowed.
     pub fn with_errors<R>(
         &self,
         inspect: impl FnOnce(Option<&NativeRuntimeError>, &[NativeRuntimeError]) -> R,
     ) -> R {
-        lock_state(&self.state).with_errors(inspect)
+        let state = self.state.borrow();
+        inspect(state.error.as_ref(), &state.cleanup_errors)
     }
 
-    /// Returns whether one logical surface has an exact currently presented output.
-    ///
-    /// This is a product readiness query, not a renderer token or historical
-    /// acknowledgement. It becomes false again when the current presentation
-    /// authority is retired or invalidated.
-    #[must_use]
+    /// Returns whether the session has confirmed an exact currently presented output.
     pub fn is_surface_presented(&self, surface: SurfaceId) -> bool {
-        lock_state(&self.state).is_surface_presented(surface)
+        self.state
+            .borrow()
+            .session
+            .presented_surface(surface)
+            .is_some()
     }
 
-    /// Returns whether native lifecycle work is settled at the current committed boundary.
-    ///
-    /// Stable live viewports and their ordinary repaint outputs do not make the
-    /// runtime busy. Pending application actions, create/show barriers, close or
-    /// focus effects, callback records, and binding retirement do.
-    #[must_use]
+    /// Returns whether ordinary native lifecycle work is settled.
     pub fn is_quiescent(&self) -> bool {
-        lock_state(&self.state).is_quiescent()
+        self.pending_work().is_empty()
     }
 
-    /// Returns all work currently preventing ordinary runtime quiescence.
-    ///
-    /// The allocation-free snapshot explains [`Self::is_quiescent`] without
-    /// consuming input or retaining history. Its debug output lists active
-    /// reasons. Completed receipts are caller-owned and do not count as pending
-    /// work. This is diagnostic state, not authority to skip a barrier.
-    #[must_use]
-    pub fn pending_work(&self) -> crate::NativePendingWork {
-        lock_state(&self.state).pending_work()
+    /// Returns the current work that prevents native lifecycle quiescence.
+    pub fn pending_work(&self) -> NativePendingWork {
+        self.state.borrow().pending_work()
     }
 
-    /// Returns whether fatal shutdown has drained application and lifecycle work.
-    ///
-    /// Requires an existing fatal error, no pending application or retained
-    /// local actions, and a quiescent coordinator. This does not require a
-    /// presented root surface and does not change [`Self::is_quiescent`].
-    /// Diagnostic outputs may still be in flight, including the current pass;
-    /// verify [`Self::output_backlog`] after their terminal callbacks when
-    /// complete output-owner retirement is required. Inspect [`Self::with_errors`]
-    /// separately for the primary failure and any cleanup failures.
-    #[must_use]
+    /// Returns whether all resources have drained after shutdown.
     pub fn is_shutdown_drained(&self) -> bool {
-        lock_state(&self.state).is_shutdown_drained()
+        self.state.borrow().drained
     }
 
-    /// Returns bounded retained-request and committed-cancellation close counters.
-    #[must_use]
+    /// Shuts down the native host and retains the committed layouts.
+    ///
+    /// The runner drains window retirement before returning. This application
+    /// action is independent of the policy for operating-system close requests.
+    pub fn request_shutdown(&self) {
+        let mut state = self.state.borrow_mut();
+        state.begin_shutdown(NativeRuntimeErrorKind::OperationConflict);
+        state.request_root_repaint();
+    }
+
+    /// Returns the progress of OS close ingress and cancellation settlement.
     pub fn close_progress(&self) -> NativeCloseProgress {
-        lock_state(&self.state).close_progress()
+        self.state.borrow().close_progress
     }
 
-    /// Returns current output-owner occupancy at one locked host boundary.
-    ///
-    /// Control owners include root diagnostics, child diagnostics and protected
-    /// child staging. The snapshot carries no output identity or admission authority.
-    #[must_use]
-    pub fn output_backlog(&self) -> NativeOutputBacklog {
-        lock_state(&self.state).output_backlog()
-    }
-
-    /// Returns whether the current pass has staged retention of the previous framebuffer.
-    ///
-    /// This read-only status is available after the app UI runs and before its
-    /// finalizer. Multipass or queued actions may still change the final result;
-    /// only the real terminal callback settles output ownership. Outside a
-    /// native output callback this returns `false`.
-    #[must_use]
-    pub fn current_output_is_retained(&self) -> bool {
-        lock_state(&self.state).current_output_is_retained()
-    }
-
-    /// Returns the current owned data capacity of native input and lifecycle transport.
-    ///
-    /// Includes preallocated raw/roster backing, recorder/replay transport,
-    /// pending report queues, exact window/output/close/retirement owners,
-    /// callback controls, pointer translation state and snapshot/work-area
-    /// sidecars. Shared roster and abandoned-result data are counted once
-    /// through their existing owners. Spare vector capacity remains charged.
-    ///
-    /// Excludes allocator/BTree node metadata, Arc control blocks, opaque host
-    /// callbacks/clock closures, core workspace/authority, renderer/receiver
-    /// data, application action/transition/notification queues, diagnostic errors and
-    /// caller-owned buffers. This
-    /// measures current data at a locked host boundary; it does not reserve
-    /// future terminal data or certify the complete 4 MiB admission limit.
-    ///
-    /// # Errors
-    ///
-    /// Returns an invariant error if an internal producer bypasses the finite
-    /// native payload contract of the recorder.
+    /// Measures owned input backing of the core recorder and report transport.
     pub fn input_storage_capacity_bytes(&self) -> Result<usize, NativeRuntimeError> {
-        lock_state(&self.state).owned_input_capacity_bytes()
+        Ok(self
+            .state
+            .borrow()
+            .session
+            .native_input_owned_capacity_bytes()?)
     }
 
-    /// Returns current retained data plus prepaid native construction promises.
-    ///
-    /// Returns `None` for the unlimited constructor. This query uses the same
-    /// combined allowance as ingress admission; it is distinct from resident
-    /// capacity and does not certify physical-input timing or renderer memory.
-    #[must_use]
+    /// Reports the selected native input backing reservation when bounded.
     pub fn input_storage_reserved_bytes(&self) -> Option<usize> {
-        lock_state(&self.state).input_storage_reserved_bytes()
+        self.state
+            .borrow()
+            .storage
+            .map(NativeStorageLimit::initial_reserved_bytes)
     }
 
-    /// Queues one application command for the next eligible service or paint boundary.
-    ///
-    /// Preparation freezes the current published revision under the runtime lock.
-    /// Earlier ordered input may make that preparation stale before execution.
-    /// Acceptance means queued, not applied: poll the returned [`NativeActionReceipt`]
-    /// for the exact committed result. Native service advances ready commands even
-    /// when Root is not painting. The single execution slot remains Busy through
-    /// any required presentation transition, then releases immediately. Keeping an
-    /// unread receipt does not block another command; dropping it does not cancel
-    /// accepted work.
-    /// Native tear-off returns [`dockspace::runtime::DockspaceActionStatus::Requested`] immediately.
-    /// Its transition identity matches the later semantic terminal delivered by
-    /// [`Self::with_notification_handler`]; physical compensation can continue
-    /// after a failed terminal. Other presentation-gated moves retain their
-    /// command receipt until their exact transfer finishes.
-    ///
-    /// Ordinary semantic completion does not prove a fresh framebuffer. Use
-    /// [`Self::is_surface_presented`] when the next operation requires presented
-    /// geometry, and [`Self::is_quiescent`] for outstanding lifecycle work.
-    /// Do not re-enter this method from a `with_view` or pane-registry callback:
-    /// those callbacks already hold the same runtime lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::NativeCommandRequestError`] with
-    /// [`NativeActionRequestError::Busy`] while the previous command is executing
-    /// or awaiting presentation, `Stopped` after fatal shutdown, or
-    /// `HostSurfaceRequired` when the operation would remove the fixed host.
-    /// The error retains the unchanged command for storage or retry; inspect
-    /// [`crate::NativeCommandRequestError::reason`] to distinguish failures.
-    /// Policy and target rejections are committed action results. Close decisions
-    /// remain explicit application choices, including for chrome-created plans.
+    /// Queues a command, retaining its exact completion through core settlement.
     pub fn request_command(
         &self,
-        command: crate::NativeCommand,
-    ) -> Result<NativeActionReceipt, crate::NativeCommandRequestError> {
-        lock_state(&self.state).request_command(command)
+        command: NativeCommand,
+    ) -> Result<NativeActionReceipt, NativeCommandRequestError> {
+        self.state.borrow_mut().request_command(command)
     }
 
-    /// Queues renderer styling for the next eligible service or paint boundary.
-    ///
-    /// Use [`DockStyle::from_egui`] after changing egui fonts or density, then
-    /// reapply application overrides. Core-only geometry and interaction settings
-    /// remain unchanged. Font resources themselves belong to egui's context.
-    ///
-    /// Acceptance does not change the style immediately: core geometry and adapter
-    /// style publish together when the frame commits. Geometry changes cancel
-    /// gestures through core; visual-only changes preserve them. All live windows
-    /// repaint. The returned receipt reports [`crate::NativeActionStatus::StyleChanged`]
-    /// without retaining runtime execution capacity after completion.
-    ///
-    /// # Errors
-    ///
-    /// Returns a queue error while busy or stopped, or the original configuration
-    /// error for invalid style. Rejected requests leave both authorities unchanged.
+    /// Queues a style change and publishes it with its core presentation configuration.
     pub fn request_style(
         &self,
         style: DockStyle,
-    ) -> Result<NativeActionReceipt, crate::NativeStyleRequestError> {
-        lock_state(&self.state).request_style(style)
+    ) -> Result<NativeActionReceipt, NativeStyleRequestError> {
+        self.state.borrow_mut().request_style(style)
     }
 
-    /// Returns current unresolved content-close plans from the core owner.
-    ///
-    /// Includes tab, group and contained chrome requests and programmatic
-    /// requests. OS surface-close plans retain their native close-policy owner.
-    /// This query retains no second plan history and grants no new authority.
-    #[must_use]
+    /// Returns active content-close plans owned by the application.
     pub fn pending_content_close_plans(&self) -> Vec<DockspaceClosePlan> {
-        lock_state(&self.state).pending_content_close_plans()
+        self.state.borrow().pending_content_close_plans()
     }
 
-    /// Returns the currently committed arrangement lock state.
-    #[must_use]
+    /// Returns the committed topology lock policy.
     pub fn arrangement_locked(&self) -> bool {
-        lock_state(&self.state).arrangement_locked()
+        self.state.borrow().arrangement_locked()
     }
 
-    /// Queues an application-owned default or preset layout in the existing slot.
-    ///
-    /// The layout must preserve this application's representative host surface.
-    /// Other surfaces already placed in that same Root window may also survive.
-    /// Native input and final-pass local actions precede the terminal replacement.
-    /// Root bindings rejoin their existing physical windows with fresh authority;
-    /// retired child windows finish their existing cleanup. New logical surfaces
-    /// do not implicitly create OS windows. Consume `LayoutReset`, then wait for
-    /// fresh presentation with [`Self::is_surface_presented`] before interacting.
-    ///
-    /// # Errors
-    ///
-    /// Returns the original queue or core preparation error, a missing host
-    /// error, or `Unsupported` for surfaces outside the current Root roster. A layout made
-    /// stale before execution reports `Stale` as its queued terminal result
-    /// without stopping the native runtime.
+    /// Queues a replacement that retains the application's existing root surface.
     pub fn request_layout_reset(
         &self,
         layout: DockspaceLayout,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
-        lock_state(&self.state).request_layout_reset(layout)
+        self.state.borrow_mut().request_layout_reset(layout)
     }
 
-    /// Queues a layout reset that continues the external Root on an incoming surface.
-    ///
-    /// The layout must contain `incoming_root` and may preserve the current
-    /// shared siblings. Its old representative surface may disappear; the same
-    /// OS window continues under fresh bindings. The logical host field and
-    /// complete native roster change with the core commit. Wait for fresh
-    /// presentation before interacting with the replacement layout.
-    ///
-    /// # Errors
-    ///
-    /// Returns queue/preparation errors, a missing incoming surface, an
-    /// unavailable external Root or a conflicting window target.
+    /// Queues a replacement that continues the root OS window on a new logical surface.
     pub fn request_layout_reset_rebinding_root(
         &self,
         layout: DockspaceLayout,
         incoming_root: SurfaceId,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
-        lock_state(&self.state).request_layout_reset_rebinding_root(layout, incoming_root)
+        self.state
+            .borrow_mut()
+            .request_layout_reset_rebinding_root(layout, incoming_root)
     }
 
-    /// Returns the representative logical surface of the application's Root window.
-    ///
-    /// A shared Root may host additional placements. A committed explicit
-    /// continuation updates this representative together with the native route.
-    #[must_use]
+    /// Returns the root window's representative logical surface.
     pub fn root_surface(&self) -> SurfaceId {
-        lock_state(&self.state).root_surface()
+        self.state.borrow().root_surface
     }
 
-    /// Composes independent logical surfaces inside the real Root viewport.
-    ///
-    /// Call once from the Root application's UI callback instead of invoking
-    /// this application's `eframe::App::ui`. The complete borrowed roster owns
-    /// this pass's layout; each surface's logical size is independent of its
-    /// physical clip. Native DPI is already represented by each placement's
-    /// physical-pixels-per-logical-unit scale and is not multiplied again.
-    /// The roster must be nonempty, contain [`Self::root_surface`], and name
-    /// existing logical surfaces. Runtime-owned Child windows keep their
-    /// ordinary whole-client placement.
-    ///
-    /// Every contribution uses the current output token, one candidate and one
-    /// final publication. Deferred native children keep using that same host.
-    /// Dockspace-owned menus retain their source placement scale and use the
-    /// viewport's full bounds. A pane's independent framework popup keeps egui's
-    /// ordinary viewport-point overlay semantics.
-    /// Repeated passes must supply the same roster. Errors enter the existing
-    /// native shutdown path and preserve the last committed workspace.
-    ///
-    /// When this run already owns raw input, it paints the complete roster
-    /// admitted before that input was taken. A different roster announced here
-    /// is eligible on the next run, whose complete output allowance is checked
-    /// before taking more input. Text and IME events are never replayed.
-    pub fn show_root_surfaces(&mut self, ui: &mut egui::Ui, placements: &[NativeSurfacePlacement]) {
-        self.update_root_with_placements(ui, Some(placements));
-    }
-
-    /// Captures JSON for the current committed document without taking pane data.
-    ///
-    /// The application owns storage and preset names. Accepted but unpublished
-    /// native input is not part of this snapshot. Capture is refused while an
-    /// application command is executing, so saving
-    /// cannot invalidate a queued document restore's sidecar preparation.
-    ///
-    /// # Errors
-    ///
-    /// Returns a queue/shutdown or original persistence capture error. The session
-    /// must have been constructed with a document bootstrap or validated document.
+    /// Captures a committed document for storage by the application.
     #[cfg(feature = "serde")]
     pub fn save_document_json(&self) -> Result<Vec<u8>, NativeLayoutRequestError> {
-        lock_state(&self.state).save_document_json()
+        self.state.borrow_mut().save_document_json()
     }
 
-    /// Queues one complete document restore after its ordered native prefix.
-    ///
-    /// Identity recognition includes closed and temporarily unloaded panes. A
-    /// recognized missing pane may render an application-owned placeholder. The
-    /// document must preserve the representative host surface and current lineage.
-    /// Shared siblings already placed in its Root window are continued in the
-    /// same atomic roster. Other surfaces require explicit Child hosting declarations
-    /// and saved placement. They resume through budgeted creation after predecessor
-    /// quiescence; undeclared surfaces do not implicitly create OS windows.
-    /// Keys and declared identities remain core-owned; current presentation and
-    /// focus require fresh native binding and output observations after restore.
-    ///
-    /// # Errors
-    ///
-    /// Returns the original queue, decoding, identity or preparation failure, or
-    /// a missing host or invalid native hosting declaration before accepting the
-    /// command. A queued stale workspace reports `Stale` without replacing newer
-    /// committed state.
+    /// Queues restoration of a validated document on the current root window.
     #[cfg(feature = "serde")]
     pub fn request_document_restore_json(
         &self,
         bytes: &[u8],
         recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
-        lock_state(&self.state).request_document_restore_json(bytes, recognize)
+        self.state
+            .borrow_mut()
+            .request_document_restore_json(bytes, recognize)
     }
 
-    /// Restores a document and continues the external Root on its declared incoming surface.
-    ///
-    /// Core preserves declared Root/Child identities and placement together.
-    /// Shared siblings present in the document continue with the representative
-    /// in one atomic roster. Explicit Child declarations resume through normal
-    /// budgeted creation after predecessor quiescence. The physical Root window
-    /// survives the logical replacement.
-    ///
-    /// # Errors
-    ///
-    /// Returns ordinary restore errors, invalid native hosting declarations or
-    /// an unavailable exact external Root window.
+    /// Queues restoration and continues the root OS window on the incoming surface.
     #[cfg(feature = "serde")]
     pub fn request_document_restore_json_rebinding_root(
         &self,
@@ -813,561 +469,98 @@ impl<P: PaneView + Send + 'static> NativeDockspaceApp<P> {
         incoming_root: SurfaceId,
         recognize: impl Fn(dockspace::runtime::persistence::DockspaceDocumentId, &str) -> bool,
     ) -> Result<NativeActionReceipt, NativeLayoutRequestError> {
-        lock_state(&self.state).request_document_restore_json_rebinding_root(
-            bytes,
-            incoming_root,
-            recognize,
+        self.state
+            .borrow_mut()
+            .request_document_restore_json_rebinding_root(bytes, incoming_root, recognize)
+    }
+}
+
+struct AppConfiguration {
+    instance: egui::Id,
+    style: DockStyle,
+    close_policy: NativeWindowClosePolicy,
+    storage: Option<NativeStorageLimit>,
+}
+
+impl<P> AppState<P> {
+    pub(crate) fn begin_shutdown(&mut self, kind: NativeRuntimeErrorKind) {
+        self.stopping = true;
+        self.application_actions.begin_shutdown(kind);
+    }
+
+    pub(crate) fn request_root_repaint(&self) {
+        if let Some(context) = &self.root_context {
+            context.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    pub(crate) fn options_for(&self, surface: SurfaceId) -> NativeChildWindowOptions {
+        self.child_overrides.get(&surface).map_or_else(
+            || self.child_options.clone(),
+            |options| self.child_options.with_overrides(options),
         )
     }
 
-    fn update_root(&mut self, ui: &mut egui::Ui) {
-        self.update_root_with_placements(ui, None);
+    fn pending_work(&self) -> NativePendingWork {
+        let mut pending = self.host_work;
+        pending.include(NativeWaitReason::Stopped, self.error.is_some());
+        pending.include(
+            NativeWaitReason::RootPresentation,
+            self.session.presented_surface(self.root_surface).is_none(),
+        );
+        pending.include(
+            NativeWaitReason::ApplicationAction,
+            self.application_actions.is_occupied(),
+        );
+        pending.include(
+            NativeWaitReason::WindowCreation,
+            self.session.has_pending_native_create(),
+        );
+        pending.include(
+            NativeWaitReason::Presentation,
+            self.session.has_pending_presentation(),
+        );
+        pending.include(
+            NativeWaitReason::HostEvents,
+            self.session.has_pending_native_input(),
+        );
+        pending
     }
 
-    fn update_root_with_placements(
+    pub(crate) fn settle_action(
         &mut self,
-        ui: &mut egui::Ui,
-        placements: Option<&[NativeSurfacePlacement]>,
-    ) {
-        let context = ui.ctx().clone();
-        let token = eframe::current_native_output_token();
-        let (specs, request_repaint) = with_state(&self.state, |state| {
-            let mut request_repaint = if state.error().is_some() {
-                let (progress, cleanup_errors) = state.advance_shutdown(ui);
-                for error in cleanup_errors {
-                    state.record_cleanup_error(error);
-                }
-                render_native_error(state, token, ui);
-                progress
-            } else {
-                let root_surface = state.root_surface();
-                let update = match placements {
-                    Some(placements) => state.update_root_surfaces(ui, placements),
-                    None => state.update_surface(ui, root_surface),
-                };
-                match update {
-                    Ok(NativeSurfaceUpdate::Semantic) => false,
-                    Ok(NativeSurfaceUpdate::RetainPrevious) => {
-                        paint_root_waiting(ui);
-                        false
-                    }
-                    Err(error) => {
-                        state.stop_current_output(error);
-                        render_native_error(state, token, ui);
-                        true
-                    }
-                }
-            };
-            let specs = match state.prepare_deferred_viewport_specs() {
-                Ok(specs) => specs,
-                Err(error) => {
-                    state.stop_current_output(error);
-                    render_native_error(state, token, ui);
-                    request_repaint = true;
-                    Vec::new()
-                }
-            };
-            (specs, request_repaint)
-        });
-        if request_repaint {
-            context.request_repaint_once_of(ViewportId::ROOT);
-        }
-
-        self.declare_child_viewports(&context, &specs);
-    }
-
-    fn declare_child_viewports(&mut self, context: &egui::Context, specs: &[DeferredViewportSpec]) {
-        let state = Arc::downgrade(&self.state);
-        let defaults = &self.child_window_options;
-        let overrides = &self.child_window_overrides;
-        declare_deferred_viewports(
-            context,
-            specs,
-            &mut self.declared_child_icons,
-            |surface| {
-                overrides.get(&surface).map_or_else(
-                    || defaults.clone(),
-                    |options| defaults.with_overrides(options),
-                )
-            },
-            |spec| {
-                let state = lock_state(&self.state);
-                crate::window_title::window_title(
-                    state.view(),
-                    state.panes(),
-                    spec.binding().surface(),
-                )
-            },
-            move |spec, ui, class| render_deferred_viewport(&state, spec, ui, class),
-        );
-    }
-}
-
-impl<P: PaneView + Send + 'static> eframe::App for NativeDockspaceApp<P> {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.update_root(ui);
-    }
-}
-
-fn render_deferred_viewport<P: PaneView + Send + 'static>(
-    shared: &Weak<Mutex<NativeRuntimeState<P>>>,
-    spec: DeferredViewportSpec,
-    ui: &mut egui::Ui,
-    class: ViewportClass,
-) {
-    let Some(shared) = shared.upgrade() else {
-        return;
-    };
-    with_state(&shared, |state| {
-        render_deferred_viewport_locked(state, spec, ui, class)
-    });
-}
-
-fn render_deferred_viewport_locked<P: PaneView + Send + 'static>(
-    state: &mut NativeRuntimeState<P>,
-    spec: DeferredViewportSpec,
-    ui: &mut egui::Ui,
-    class: ViewportClass,
-) {
-    let token = eframe::current_native_output_token();
-    if state.error().is_some() {
-        let (progress, cleanup_errors) = state.advance_shutdown(ui);
-        for error in cleanup_errors {
-            state.record_cleanup_error(error);
-        }
-        if progress {
-            ui.ctx().request_repaint_once_of(ViewportId::ROOT);
-        }
-        render_native_error(state, token, ui);
-        return;
-    }
-    if class != ViewportClass::Deferred {
-        paint_placeholder(ui, class, None);
-        return;
-    }
-    let Some(token) = token else {
-        paint_placeholder(ui, class, None);
-        return;
-    };
-
-    let disposition = state.deferred_viewport_paint(token);
-    match disposition {
-        DeferredViewportPaint::Semantic(binding) if binding == spec.binding() => {
-            match state.update_surface(ui, binding.surface()) {
-                Ok(NativeSurfaceUpdate::Semantic) => {
-                    let title = crate::window_title::window_title(
-                        state.view(),
-                        state.panes(),
-                        binding.surface(),
-                    );
-                    if !ui
-                        .ctx()
-                        .viewport(|viewport| viewport.builder.title.as_deref() == Some(&title))
-                    {
-                        // The existing declaration builder diffs captions, so
-                        // unchanged titles emit no OS command. Explicit host
-                        // title commands remain effective until pane titles change.
-                        ui.ctx().request_repaint_once_of(ViewportId::ROOT);
-                    }
-                }
-                Ok(NativeSurfaceUpdate::RetainPrevious) => {
-                    paint_placeholder(ui, class, Some(DeferredViewportPaint::Waiting));
-                }
-                Err(error) => {
-                    state.stop_current_output(error);
-                    ui.ctx().request_repaint_once_of(ViewportId::ROOT);
-                    render_native_error(state, Some(token), ui);
-                }
+        mut submitted: Option<NativeSubmittedApplicationAction>,
+        report: &HostFrameReport,
+    ) -> Result<bool, NativeRuntimeError> {
+        let mut changed = false;
+        if let Some(submitted) = submitted.as_mut() {
+            if let Some(style) = submitted
+                .commit_style(report)
+                .map_err(|()| NativeHostProtocolError::ApplicationActionOutcomeMissing)?
+            {
+                self.style = *style;
+                changed = true;
+            }
+            if let Some(input) = submitted.commit_input() {
+                self.input = input;
+                changed = true;
+            }
+            #[cfg(feature = "motion")]
+            if let Some(motion) = submitted.commit_motion() {
+                self.motion = motion;
+                changed = true;
             }
         }
-        DeferredViewportPaint::Semantic(_binding) => {
-            state.stop_current_output(NativeHostProtocolError::OutputRouteAttachmentFailed.into());
-            ui.ctx().request_repaint_once_of(ViewportId::ROOT);
-            render_native_error(state, Some(token), ui);
+        let settled = self
+            .application_actions
+            .settle_submission(submitted, report)
+            .map_err(|()| NativeHostProtocolError::ApplicationActionOutcomeMissing)?;
+        if settled {
+            self.request_root_repaint();
         }
-        DeferredViewportPaint::Created | DeferredViewportPaint::Staging(_) => {
-            paint_placeholder(ui, class, Some(disposition));
-        }
-        DeferredViewportPaint::Retain(binding) => {
-            if let Err(error) = state.stage_retain_previous(ui.ctx(), token, binding.surface()) {
-                state.stop_current_output(error);
-                ui.ctx().request_repaint_once_of(ViewportId::ROOT);
-                state.render_error(ui, NativeErrorPresentation::NoFrame);
-            } else {
-                paint_placeholder(ui, class, Some(DeferredViewportPaint::Waiting));
-            }
-        }
-        DeferredViewportPaint::Waiting => {
-            paint_placeholder(ui, class, Some(disposition));
-        }
+        Ok(changed)
     }
-}
-
-fn render_native_error<P: PaneView>(
-    state: &mut NativeRuntimeState<P>,
-    token: Option<eframe::NativeOutputToken>,
-    ui: &mut egui::Ui,
-) {
-    let retained_overlay = token.is_some_and(|token| {
-        if let Err(error) = state.stage_retained_overlay(token) {
-            state.record_cleanup_error(error);
-            return false;
-        }
-        request_retained_error_overlay()
-    });
-    let presentation = if retained_overlay {
-        NativeErrorPresentation::RetainedOverlay
-    } else {
-        NativeErrorPresentation::NoFrame
-    };
-    state.render_error(ui, presentation);
-}
-
-fn request_retained_error_overlay() -> bool {
-    eframe::retain_current_native_output_with_overlay()
-}
-
-struct NativePassFinalizer<P> {
-    state: Weak<Mutex<NativeRuntimeState<P>>>,
-}
-
-impl<P: PaneView + Send + 'static> NativeOutputPassFinalizer for NativePassFinalizer<P> {
-    fn on_service(&self, context: &egui::Context) -> NativeHostWake {
-        let Some(state) = self.state.upgrade() else {
-            return NativeHostWake::Wait;
-        };
-        with_state(&state, |state| match state.service_native_events(context) {
-            Ok(wake) => wake,
-            Err(error) => {
-                state.stop_current_output(error);
-                NativeHostWake::RepaintRootAfterCurrent
-            }
-        })
-    }
-
-    fn before_output_input(
-        &self,
-        context: &egui::Context,
-        token: NativeOutputToken,
-        has_input: bool,
-    ) -> eframe::NativeOutputInputAdmission {
-        let Some(state) = self.state.upgrade() else {
-            return eframe::NativeOutputInputAdmission::Defer(NativeHostWake::Wait);
-        };
-        with_state(&state, |state| {
-            match state.prepare_output_input(context, token, has_input) {
-                Ok(admission) => admission,
-                Err(error) => {
-                    state.stop_current_output(error);
-                    eframe::NativeOutputInputAdmission::Proceed
-                }
-            }
-        })
-    }
-
-    fn finalize(&self, finalization: NativeOutputPassFinalization<'_>) -> NativeHostWake {
-        let Some(state) = self.state.upgrade() else {
-            return NativeHostWake::Wait;
-        };
-        let (context, token, ended_viewport, disposition, output) = finalization.into_parts();
-        with_state(&state, |state| {
-            let result = if token.viewport_id() == ended_viewport {
-                state.settle_egui_pass(
-                    context,
-                    output,
-                    token,
-                    disposition == egui::OutputPassDisposition::Repeat,
-                )
-            } else {
-                Err(NativeHostProtocolError::MultipassOutputChanged.into())
-            };
-            if let Err(error) = result {
-                if state.error().is_some() {
-                    state.record_cleanup_error(error);
-                } else {
-                    state.stop_current_output(error);
-                    return NativeHostWake::RepaintRoot;
-                }
-            }
-            NativeHostWake::Wait
-        })
-    }
-}
-
-fn paint_root_waiting(ui: &mut egui::Ui) {
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_gray(24));
-    ui.centered_and_justified(|ui| {
-        ui.label("Waiting for dockspace authority…");
-    });
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
-#[path = "retained_focus_tests.rs"]
-mod retained_focus_tests;
-
-#[cfg(test)]
-#[path = "app/notification_tests.rs"]
-mod notification_tests;
-
-#[cfg(test)]
-mod recovery_tests;
-
-#[cfg(test)]
-mod viewport_lifetime_tests;
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use dockspace::model::{
-        DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
-        RootId, SurfaceId,
-    };
-    use eframe::egui;
-    use egui_dockspace::{DockInputConfig, DockStyle, DockingActivation, PaneView};
-
-    pub(super) struct Pane;
-
-    impl PaneView for Pane {
-        fn title(&self, _: ItemId) -> Option<egui::WidgetText> {
-            Some("Document".into())
-        }
-
-        fn ui(&mut self, _: ItemId, _: &mut egui::Ui) -> egui_dockspace::PaneResponse {
-            Default::default()
-        }
-    }
-
-    pub(super) fn app() -> super::NativeDockspaceApp<Pane> {
-        let surface = SurfaceId::new(1);
-        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-            surface,
-            DockspaceRootLayout::new(
-                RootId::new(1),
-                DockspaceNode::central_tabs([ItemId::new(1)]),
-            ),
-        )])
-        .unwrap();
-        let session = dockspace::runtime::DockspaceSession::from_layout_with_presentation_config(
-            layout,
-            Default::default(),
-            egui_dockspace::DockStyle::default()
-                .presentation_config()
-                .unwrap(),
-        )
-        .unwrap();
-        super::NativeDockspaceApp::new(
-            egui::Id::unique("initial-native-options"),
-            session,
-            surface,
-            Pane,
-            DockStyle::default(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn input_can_be_configured_before_the_bootstrap_registration_commits() {
-        let config = DockInputConfig {
-            docking: DockingActivation::HoldToEnable(egui::Modifiers::ALT),
-            cancel_drag: None,
-            ..Default::default()
-        };
-        let app = app().with_input(config).unwrap();
-        assert_eq!(app.input(), config);
-        assert!(
-            !app.pending_work()
-                .contains(crate::NativeWaitReason::ApplicationAction)
-        );
-    }
-
-    #[test]
-    fn pending_work_explains_queued_commands_and_keeps_snapshots_read_only() {
-        use crate::{NativeCommand, NativeWaitReason};
-
-        let app = app();
-        let before = app.pending_work();
-        assert!(before.contains(NativeWaitReason::RootPresentation));
-        assert!(!before.contains(NativeWaitReason::ApplicationAction));
-        let receipt = app
-            .request_command(NativeCommand::SelectItem {
-                item: ItemId::new(1),
-            })
-            .unwrap();
-        let pending = app.pending_work();
-        assert!(
-            pending
-                .iter()
-                .any(|reason| reason == NativeWaitReason::ApplicationAction)
-        );
-        assert_eq!(pending.is_empty(), app.is_quiescent());
-        assert!(!before.contains(NativeWaitReason::ApplicationAction));
-        assert!(format!("{pending:?}").contains("ApplicationAction"));
-        assert!(
-            matches!(
-                receipt.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "reading diagnostics never executes a command"
-        );
-    }
-
-    #[test]
-    fn surface_window_options_inherit_defaults_and_can_be_replaced_and_cleared() {
-        use crate::NativeChildWindowOptions;
-
-        let document = SurfaceId::new(2);
-        let tools = SurfaceId::new(3);
-        let defaults = NativeChildWindowOptions {
-            decorations: Some(true),
-            taskbar: Some(true),
-            window_level: Some(egui::WindowLevel::Normal),
-            icon: Some(Arc::new(egui::IconData {
-                rgba: vec![255; 4],
-                width: 1,
-                height: 1,
-            })),
-        };
-        let tool_overrides = NativeChildWindowOptions {
-            taskbar: Some(false),
-            window_level: Some(egui::WindowLevel::AlwaysOnTop),
-            ..Default::default()
-        };
-        let mut app = app().with_child_window_options_for(tools, tool_overrides.clone());
-        assert_eq!(
-            app.child_window_options(),
-            &NativeChildWindowOptions::default()
-        );
-        assert_eq!(app.child_window_options_for(document).decorations, None);
-        assert_eq!(
-            app.child_window_options_for(document)
-                .viewport_builder()
-                .decorations,
-            Some(true)
-        );
-        app = app.with_child_window_options(defaults.clone());
-        assert_eq!(app.child_window_options(), &defaults);
-        assert_eq!(app.child_window_options_for(document), defaults);
-        let resolved = app.child_window_options_for(tools);
-        assert_eq!(resolved.decorations, Some(true));
-        assert_eq!(resolved.taskbar, Some(false));
-        assert_eq!(resolved.window_level, Some(egui::WindowLevel::AlwaysOnTop));
-        assert_eq!(resolved.icon, defaults.icon);
-
-        let new_defaults = NativeChildWindowOptions {
-            decorations: Some(false),
-            ..defaults
-        };
-        app.set_child_window_options(new_defaults.clone());
-        assert_eq!(app.child_window_options_for(document), new_defaults);
-        assert_eq!(app.child_window_options_for(tools).decorations, Some(false));
-        assert_eq!(app.child_window_options_for(tools).taskbar, Some(false));
-
-        let replacement = NativeChildWindowOptions {
-            decorations: Some(true),
-            ..Default::default()
-        };
-        assert_eq!(
-            app.set_child_window_options_for(tools, replacement.clone()),
-            Some(tool_overrides)
-        );
-        assert_eq!(app.child_window_options_for(tools).taskbar, Some(true));
-        assert_eq!(app.clear_child_window_options_for(tools), Some(replacement));
-        assert_eq!(app.child_window_options_for(tools), new_defaults);
-        assert!(app.clear_child_window_options_for(tools).is_none());
-    }
-
-    #[derive(Default)]
-    struct LateDiscardProbe {
-        remaining: usize,
-    }
-
-    impl egui::plugin::Plugin for LateDiscardProbe {
-        fn debug_name(&self) -> &'static str {
-            "egui_dockspace_native::late_discard_request"
-        }
-
-        fn output_hook(&mut self, _context: &egui::Context, output: &mut egui::FullOutput) {
-            if self.remaining == 0 {
-                return;
-            }
-            self.remaining -= 1;
-            output
-                .platform_output
-                .request_discard_reasons
-                .push(egui::RepaintCause::new_reason(
-                    "outer application requested a later pass",
-                ));
-        }
-    }
-
-    #[test]
-    fn post_output_settlement_observes_a_late_discard() {
-        let context = egui::Context::default();
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        context
-            .plugin_or_default::<LateDiscardProbe>()
-            .lock()
-            .remaining = 1;
-
-        let finalizer_observations = Arc::clone(&observations);
-        let mut output = context.run_ui_with_pass_finalizer(
-            egui::RawInput::default(),
-            |ui| {
-                ui.label("native dockspace ui has returned");
-            },
-            move |_context, _ended_viewport, disposition, _output| {
-                finalizer_observations
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(disposition);
-            },
-        );
-        output.textures_delta.clear();
-
-        assert_eq!(
-            *observations.lock().unwrap_or_else(PoisonError::into_inner),
-            [
-                egui::OutputPassDisposition::Repeat,
-                egui::OutputPassDisposition::Terminal,
-            ],
-            "only the pass followed by another egui pass is discarded"
-        );
-    }
-
-    #[test]
-    fn denied_discard_is_the_terminal_pass() {
-        let context = egui::Context::default();
-        context.options_mut(|options| {
-            options.max_passes = std::num::NonZeroUsize::MIN;
-        });
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        context
-            .plugin_or_default::<LateDiscardProbe>()
-            .lock()
-            .remaining = 1;
-
-        let finalizer_observations = Arc::clone(&observations);
-        let mut output = context.run_ui_with_pass_finalizer(
-            egui::RawInput::default(),
-            |ui| {
-                ui.label("the configured pass limit denies the late request");
-            },
-            move |_context, _ended_viewport, disposition, _output| {
-                finalizer_observations
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(disposition);
-            },
-        );
-        output.textures_delta.clear();
-
-        assert_eq!(
-            *observations.lock().unwrap_or_else(PoisonError::into_inner),
-            [egui::OutputPassDisposition::Terminal],
-            "a denied discard must still settle the current output"
-        );
-    }
-}
+mod tests;

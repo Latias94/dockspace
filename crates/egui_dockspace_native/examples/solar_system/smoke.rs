@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-
 use super::{
     DockspaceActionOutcome, DockspaceActionStatus, LivePlanet, NativeActionStatus, NativeCommand,
     PLANETS, ROOT_SURFACE, RootId, SUN, SmokeResult, SolarApp, poll_receipt,

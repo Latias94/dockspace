@@ -1,9 +1,45 @@
 //! Honest capability mapping for the attached native windowing backend.
 
 use dockspace::runtime::native::{NativeHostCapabilities, NativeHostCapability};
-use eframe::NativeWindowingBackend;
+use winit::event_loop::ActiveEventLoop;
 
-pub(crate) fn capabilities_for_backend(backend: NativeWindowingBackend) -> NativeHostCapabilities {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeWindowingBackend {
+    Windows,
+    MacOs,
+    #[cfg(any(target_os = "linux", test))]
+    X11,
+    #[cfg(any(target_os = "linux", test))]
+    Wayland,
+    #[cfg(any(not(target_os = "linux"), test))]
+    Other,
+}
+
+pub(crate) fn capabilities_for_event_loop(event_loop: &ActiveEventLoop) -> NativeHostCapabilities {
+    capabilities_for_backend(backend(event_loop))
+}
+
+fn backend(_event_loop: &ActiveEventLoop) -> NativeWindowingBackend {
+    if cfg!(target_os = "macos") {
+        return NativeWindowingBackend::MacOs;
+    }
+    if cfg!(target_os = "windows") {
+        return NativeWindowingBackend::Windows;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::ActiveEventLoopExtX11 as _;
+        if _event_loop.is_x11() {
+            NativeWindowingBackend::X11
+        } else {
+            NativeWindowingBackend::Wayland
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    NativeWindowingBackend::Other
+}
+
+fn capabilities_for_backend(backend: NativeWindowingBackend) -> NativeHostCapabilities {
     let common = NativeHostCapabilities::none_supported()
         .with(NativeHostCapability::AuthoritativeInventory)
         .with(NativeHostCapability::PointerHitTestObservation)
@@ -25,6 +61,7 @@ pub(crate) fn capabilities_for_backend(backend: NativeWindowingBackend) -> Nativ
             .with(NativeHostCapability::GlobalWindowPlacement)
             .with(NativeHostCapability::WorkArea)
             .with(NativeHostCapability::WindowActivationControl),
+        #[cfg(any(target_os = "linux", test))]
         NativeWindowingBackend::X11 => controlled_hit_test
             .with(NativeHostCapability::NativeWindowLifecycle)
             .with(NativeHostCapability::HoveredWindow)
@@ -33,9 +70,10 @@ pub(crate) fn capabilities_for_backend(backend: NativeWindowingBackend) -> Nativ
             .with(NativeHostCapability::GlobalWindowPlacement)
             .with(NativeHostCapability::WorkArea)
             .with(NativeHostCapability::WindowActivationControl),
+        #[cfg(any(target_os = "linux", test))]
         NativeWindowingBackend::Wayland => controlled_hit_test,
+        #[cfg(any(not(target_os = "linux"), test))]
         NativeWindowingBackend::Other => common,
-        _ => common,
     }
 }
 

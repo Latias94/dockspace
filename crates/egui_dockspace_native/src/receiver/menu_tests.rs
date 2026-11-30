@@ -16,7 +16,7 @@ use dockspace::runtime::{
     },
     paint::{
         DockspaceReceiverRole, SurfacePaintProgramOperation, SurfacePaintProgramStep,
-        SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlKind,
+        SurfaceUnavailableReason, TabStripControlKind,
     },
     pointer::{
         PointerButton, PointerId, ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers,
@@ -26,8 +26,10 @@ use dockspace::runtime::{
 use egui::{Id, Pos2, RawInput, Rect, Vec2};
 use egui_dockspace::{DockStyle, native_support};
 
+use super::test_support::{present_completed_output, run_pass};
 use super::tests::TestPanes;
 use super::*;
+use crate::host_frame::paint_surface;
 
 const SURFACE: SurfaceId = SurfaceId::new(1);
 const FIRST: ItemId = ItemId::new(1);
@@ -80,111 +82,75 @@ fn tab_list_menu_rows_route_native_click_and_drag_after_ui_zoom() {
                 .drop_without_applying_deltas();
 
             let mut open = None;
-            let mut painted = None;
-            let mut output = None;
-            let mut scroll_identities = Vec::new();
-            context
-                .run_ui(input.clone(), |ui| {
-                    let mut frame = session
-                        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                        .unwrap();
-                    let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
-                    let mut saw_menu = false;
-                    plan.visit_surface_program(|step| {
-                        match step {
-                            SurfacePaintProgramStep::Operation {
-                                operation: SurfacePaintProgramOperation::TabStripControl(control),
-                                ..
-                            } if control.kind() == TabStripControlKind::TabListMenu
-                                && !menu_open =>
-                            {
-                                open = plan.prepare_tab_strip_control_activation(control);
-                            }
-                            SurfacePaintProgramStep::PopupMenu { menu, .. } => {
-                                saw_menu = true;
-                                let bounds = menu.bounds();
-                                frame_point = Some(
-                                    LogicalPoint::new(bounds.x() + 1.0, bounds.y() + 1.0).unwrap(),
-                                );
-                                let row =
-                                    menu.rows().find(|row| row.item() == Some(SECOND)).unwrap();
-                                assert!(!row.selected());
-                                let bounds = row.interaction_bounds().unwrap();
-                                row_point = Some(
-                                    LogicalPoint::new(
-                                        bounds.x() + bounds.width() * 0.5,
-                                        bounds.y() + bounds.height() * 0.5,
-                                    )
-                                    .unwrap(),
-                                );
-                            }
-                            SurfacePaintProgramStep::PopupBackdrop(backdrop) => {
-                                let bounds = backdrop.bounds();
-                                backdrop_point = Some(
-                                    LogicalPoint::new(bounds.x() + 1.0, bounds.y() + 1.0).unwrap(),
-                                );
-                            }
-                            _ => {}
-                        }
-                        Ok::<(), ()>(())
-                    })
-                    .unwrap();
-                    assert_eq!(saw_menu, menu_open);
-                    let mut register_scroll = |ui: &egui::Ui, rect: Rect, id: Id| {
-                        let identity = ui.register_scroll_hit_candidate(rect, id);
-                        scroll_identities.push(identity);
-                        (identity.id(), identity.layer_id())
-                    };
-                    let mut paint = native_support::paint_surface(
-                        &mut frame,
-                        Id::unique("native-menu-click"),
-                        SURFACE,
-                        ui,
-                        &mut panes,
-                        &style,
-                        &egui_dockspace::DockInputConfig::default(),
-                        &mut register_scroll,
-                    )
-                    .unwrap();
-                    assert!(paint.confirm_into(&mut frame).unwrap());
-                    output = frame.commit().unwrap().take_painted_outputs().pop();
-                    painted = Some(paint);
-                })
-                .drop_without_applying_deltas();
-            let paint = painted.unwrap();
-            let output = output.unwrap();
-            let artifact = output.presentation_artifact();
-            let hit_authority = context
-                .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
-                .unwrap();
-            let receivers = paint.receivers().collect();
-            let scroll_receivers = paint
-                .scroll_receivers()
-                .zip(scroll_identities)
-                .map(|(receiver, identity)| PresentedScrollReceiver { receiver, identity })
-                .collect();
-            session
-                .report_surface_presentation(output, SurfacePresentationResult::Presented)
-                .unwrap();
-            let mut settled = session
+            let mut frame = session
                 .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
                 .unwrap();
-            settled
-                .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+            let (full_output, mut paint) = run_pass(&context, input.clone(), |ui| {
+                let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+                let mut saw_menu = false;
+                plan.visit_surface_program(|step| {
+                    match step {
+                        SurfacePaintProgramStep::Operation {
+                            operation: SurfacePaintProgramOperation::TabStripControl(control),
+                            ..
+                        } if control.kind() == TabStripControlKind::TabListMenu && !menu_open => {
+                            open = plan.prepare_tab_strip_control_activation(control);
+                        }
+                        SurfacePaintProgramStep::PopupMenu { menu, .. } => {
+                            saw_menu = true;
+                            let bounds = menu.bounds();
+                            frame_point = Some(
+                                LogicalPoint::new(bounds.x() + 1.0, bounds.y() + 1.0).unwrap(),
+                            );
+                            let row = menu.rows().find(|row| row.item() == Some(SECOND)).unwrap();
+                            assert!(!row.selected());
+                            let bounds = row.interaction_bounds().unwrap();
+                            row_point = Some(
+                                LogicalPoint::new(
+                                    bounds.x() + bounds.width() * 0.5,
+                                    bounds.y() + bounds.height() * 0.5,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        SurfacePaintProgramStep::PopupBackdrop(backdrop) => {
+                            let bounds = backdrop.bounds();
+                            backdrop_point = Some(
+                                LogicalPoint::new(bounds.x() + 1.0, bounds.y() + 1.0).unwrap(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    Ok::<(), ()>(())
+                })
                 .unwrap();
-            settled.commit().unwrap();
-            store.presented.insert(
-                SURFACE,
-                vec![PresentedReceiverSet {
-                    binding,
-                    viewport: egui::ViewportId::ROOT,
-                    pixels_per_point: f64::from(context.pixels_per_point()),
-                    hit_authority: Arc::new(hit_authority),
-                    artifact,
-                    receivers,
-                    scroll_receivers,
-                    focus_bindings: paint.pane_focus_bindings().to_vec(),
-                }],
+                assert_eq!(saw_menu, menu_open);
+                paint_surface(
+                    &mut frame,
+                    Id::unique("native-menu-click"),
+                    SURFACE,
+                    ui,
+                    &mut panes,
+                    &style,
+                    &egui_dockspace::DockInputConfig::default(),
+                )
+                .unwrap()
+            });
+            assert!(paint.confirm_into(&mut frame).unwrap());
+            let output = frame
+                .commit()
+                .unwrap()
+                .take_painted_outputs()
+                .pop()
+                .unwrap();
+            present_completed_output(
+                &mut store,
+                &mut session,
+                &context,
+                full_output,
+                binding,
+                output,
+                &paint,
             );
             if !menu_open {
                 let mut frame = session
@@ -370,96 +336,92 @@ fn an_application_modal_blocks_native_menu_scroll_without_rejecting_input() {
     let projected_delta = egui::WidgetScrollDelta::new(0.0, -3.0).unwrap();
     for pass in 0..4 {
         let mut open = None;
-        let mut painted = None;
-        let mut output = None;
-        let mut scroll_identities = Vec::new();
-        context
-            .run_ui(input.clone(), |ui| {
-                if pass >= 2 {
-                    let modal = egui::Modal::new(Id::unique("native-menu-scroll-modal"))
-                        .show(ui.ctx(), |ui| {
-                            ui.label("Application modal without a ScrollArea")
-                        });
-                    if pass == 3 {
-                        assert!(modal.is_top_modal);
-                        assert!(!ui.memory(|memory| memory.allows_interaction(ui.layer_id())));
-                    }
+        context.begin_pass(input.clone());
+        context.root_ui(|ui| {
+            if pass >= 2 {
+                let modal = egui::Modal::new(Id::unique("native-menu-scroll-modal"))
+                    .show(ui.ctx(), |ui| {
+                        ui.label("Application modal without a ScrollArea")
+                    });
+                if pass == 3 {
+                    assert!(modal.is_top_modal);
+                    assert!(!ui.memory(|memory| memory.allows_interaction(ui.layer_id())));
                 }
-                let mut measured = session
-                    .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                    .unwrap();
-                native_support::measure_surface(
-                    &mut measured,
-                    SURFACE,
-                    ui,
-                    ui.max_rect(),
-                    ui.max_rect(),
-                    &panes,
-                    &style,
-                )
+            }
+            let mut measured = session
+                .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
                 .unwrap();
-                measured.commit().unwrap();
-
-                let mut frame = session
-                    .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-                    .unwrap();
-                let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
-                let mut saw_menu = false;
-                plan.visit_surface_program(|step| {
-                    match step {
-                        SurfacePaintProgramStep::Operation {
-                            operation: SurfacePaintProgramOperation::TabStripControl(control),
-                            ..
-                        } if pass == 0 && control.kind() == TabStripControlKind::TabListMenu => {
-                            open = plan.prepare_tab_strip_control_activation(control);
-                        }
-                        SurfacePaintProgramStep::PopupMenu { menu, .. } => {
-                            saw_menu = true;
-                            assert!(menu.maximum_scroll_offset() > 0.0);
-                            assert_eq!(menu.scroll_offset(), 0.0);
-                            point = plan
-                                .receiver_for_tab_list_menu_scroll(menu)
-                                .map(|receiver| receiver.center());
-                        }
-                        _ => {}
-                    }
-                    Ok::<(), ()>(())
-                })
-                .unwrap();
-                assert_eq!(saw_menu, pass > 0);
-                let mut register_scroll = |ui: &egui::Ui, rect: Rect, id: Id| {
-                    let identity = ui.register_scroll_hit_candidate(rect, id);
-                    scroll_identities.push(identity);
-                    (identity.id(), identity.layer_id())
-                };
-                let mut paint = native_support::paint_surface(
-                    &mut frame,
-                    Id::unique("native-menu-modal-scroll"),
-                    SURFACE,
-                    ui,
-                    &mut panes,
-                    &style,
-                    &egui_dockspace::DockInputConfig::default(),
-                    &mut register_scroll,
-                )
-                .unwrap();
-                assert!(paint.confirm_into(&mut frame).unwrap());
-                output = frame.commit().unwrap().take_painted_outputs().pop();
-                painted = Some(paint);
-            })
-            .drop_without_applying_deltas();
-        let paint = painted.unwrap();
-        let output = output.unwrap();
-        let artifact = output.presentation_artifact();
-        let hit_authority = context
-            .capture_completed_pass_hit_authority(egui::ViewportId::ROOT)
+            native_support::measure_surface(
+                &mut measured,
+                SURFACE,
+                ui,
+                ui.max_rect(),
+                ui.max_rect(),
+                &panes,
+                &style,
+            )
             .unwrap();
-        let scroll_receivers = paint
-            .scroll_receivers()
-            .zip(scroll_identities)
-            .map(|(receiver, identity)| PresentedScrollReceiver { receiver, identity })
-            .collect::<Vec<_>>();
+            measured.commit().unwrap();
+        });
+        let mut frame = session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+            .unwrap();
+        let mut paint = context.root_ui(|ui| {
+            let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+            let mut saw_menu = false;
+            plan.visit_surface_program(|step| {
+                match step {
+                    SurfacePaintProgramStep::Operation {
+                        operation: SurfacePaintProgramOperation::TabStripControl(control),
+                        ..
+                    } if pass == 0 && control.kind() == TabStripControlKind::TabListMenu => {
+                        open = plan.prepare_tab_strip_control_activation(control);
+                    }
+                    SurfacePaintProgramStep::PopupMenu { menu, .. } => {
+                        saw_menu = true;
+                        assert!(menu.maximum_scroll_offset() > 0.0);
+                        assert_eq!(menu.scroll_offset(), 0.0);
+                        point = plan
+                            .receiver_for_tab_list_menu_scroll(menu)
+                            .map(|receiver| receiver.center());
+                    }
+                    _ => {}
+                }
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            assert_eq!(saw_menu, pass > 0);
+            paint_surface(
+                &mut frame,
+                Id::unique("native-menu-modal-scroll"),
+                SURFACE,
+                ui,
+                &mut panes,
+                &style,
+                &egui_dockspace::DockInputConfig::default(),
+            )
+            .unwrap()
+        });
+        let full_output = context.end_pass();
+        assert!(paint.confirm_into(&mut frame).unwrap());
+        let output = frame
+            .commit()
+            .unwrap()
+            .take_painted_outputs()
+            .pop()
+            .unwrap();
+        present_completed_output(
+            &mut store,
+            &mut session,
+            &context,
+            full_output,
+            binding,
+            output,
+            &paint,
+        );
         if pass == 1 {
+            let presented = &store.presented[&SURFACE][0];
+            let scroll_receivers = &presented.scroll_receivers;
             let candidate = scroll_receivers
                 .iter()
                 .find(|candidate| {
@@ -467,7 +429,8 @@ fn an_application_modal_blocks_native_menu_scroll_without_rejecting_input() {
                 })
                 .expect("the unobstructed menu must publish a real scroll receiver");
             assert_eq!(
-                hit_authority
+                presented
+                    .hit_authority
                     .scroll_hit_test(
                         logical_pos(point.unwrap()).unwrap(),
                         &scroll_receivers
@@ -483,29 +446,6 @@ fn an_application_modal_blocks_native_menu_scroll_without_rejecting_input() {
                 egui::WidgetScrollHit::Candidate(candidate.identity)
             );
         }
-        session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
-            .unwrap();
-        let mut settled = session
-            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
-            .unwrap();
-        settled
-            .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
-            .unwrap();
-        settled.commit().unwrap();
-        store.presented.insert(
-            SURFACE,
-            vec![PresentedReceiverSet {
-                binding,
-                viewport: egui::ViewportId::ROOT,
-                pixels_per_point: f64::from(context.pixels_per_point()),
-                hit_authority: Arc::new(hit_authority),
-                artifact,
-                receivers: paint.receivers().collect(),
-                scroll_receivers,
-                focus_bindings: paint.pane_focus_bindings().to_vec(),
-            }],
-        );
         if let Some(open) = open {
             let mut frame = session
                 .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
@@ -645,9 +585,7 @@ fn managed_session_with_item_count(
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
         .unwrap();
     session
-        .configure_managed_native_capabilities(crate::capabilities::capabilities_for_backend(
-            eframe::NativeWindowingBackend::Windows,
-        ))
+        .configure_managed_native_capabilities(super::test_support::managed_capabilities())
         .unwrap();
     session
         .register_native_root(SURFACE, HostWindowToken::new(104))

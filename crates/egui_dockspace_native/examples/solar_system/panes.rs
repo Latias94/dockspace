@@ -1,7 +1,7 @@
 //! Pane content and observations from the real viewport currently painting it.
 
-use eframe::egui;
 use egui_dockspace::{PaneResponse, PaneSizing, PaneView};
+use egui_dockspace_native::current_native_output;
 
 use super::{ItemId, PLANETS, ROOT_SURFACE, SUN, SurfaceId, orbit::Orbit, orbit::WindowGeometry};
 
@@ -75,10 +75,12 @@ impl Panes {
         ) else {
             return;
         };
-        let Some(token) = eframe::current_native_output_token() else {
+        let Some(output) =
+            current_native_output(context).filter(|output| output.viewport_id() == viewport)
+        else {
             return;
         };
-        let window = u64::from(token.window_id());
+        let window = u64::from(output.window_id());
         let previous = self.observations[planet]
             .filter(|previous| previous.viewport == viewport && previous.window == window);
         let movements = previous.map_or(0, |previous| {

@@ -1,16 +1,13 @@
 //! Semantic and geometry assertions for the physical X11 smoke.
 
-use eframe::egui;
-use eframe::egui::accesskit::{Role, TreeUpdate};
-
-#[path = "motion_receipt.rs"]
-pub(super) mod motion_receipt;
+use egui::accesskit::{Action, Node, Role, TreeUpdate};
 
 pub(super) const POINTER_DIAGNOSTIC_LABEL: &str = "Physical smoke pointer input";
 pub(super) const NATIVE_DRAG_PREVIEW_DIAGNOSTIC_LABEL: &str =
     "Dockspace native drag preview painted";
 pub(super) const ROOT_PANE_CONTENT_LABEL: &str = "Root pane content";
 pub(super) const DOCK_PREVIEW_EMITTED_LABEL: &str = "Dockspace dock preview emitted";
+#[cfg(target_os = "linux")]
 pub(super) const PHYSICAL_TARGET_ENV: &str = "EGUI_DOCKSPACE_PHYSICAL_TARGET";
 const ACTUAL_GUIDE_LABELS: [&str; 5] = [
     "Dockspace center drop guide",
@@ -36,6 +33,7 @@ pub(super) enum NestedPaneCase {
     West,
 }
 
+#[cfg(target_os = "linux")]
 impl NestedPaneCase {
     pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
@@ -61,6 +59,7 @@ pub(super) enum PaneCenterCase {
 }
 
 impl PaneCenterCase {
+    #[cfg(target_os = "linux")]
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::A => "pane-center-a",
@@ -87,6 +86,7 @@ pub(super) enum PaneEdgeCase {
 }
 
 impl PaneEdgeCase {
+    #[cfg(target_os = "linux")]
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::North => "pane-edge-north",
@@ -112,6 +112,7 @@ pub(super) enum TabHalfCase {
     After,
 }
 
+#[cfg(target_os = "linux")]
 impl TabHalfCase {
     pub(super) const fn name(self) -> &'static str {
         match self {
@@ -183,10 +184,8 @@ pub(super) enum PaneCenterError {
         label: &'static str,
     },
     Coordinates(CoordinateError),
-    TargetMoved,
     InvalidNestedLeaf,
     PreviewBoundsMismatch,
-    FinalLayoutMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -428,7 +427,7 @@ pub(super) enum SemanticLookupError {
 pub(super) fn semantic_node<'a>(
     tree: &'a TreeUpdate,
     selector: SemanticSelector<'_>,
-) -> Result<&'a eframe::egui::accesskit::Node, SemanticLookupError> {
+) -> Result<&'a Node, SemanticLookupError> {
     let mut matches = tree.nodes.iter().filter(|(_, node)| {
         !node.is_hidden()
             && node.role() == selector.role
@@ -457,9 +456,7 @@ pub(super) fn semantic_bounds(
     checked_node_bounds(node)
 }
 
-fn checked_node_bounds(
-    node: &eframe::egui::accesskit::Node,
-) -> Result<LogicalBounds, SemanticLookupError> {
+fn checked_node_bounds(node: &Node) -> Result<LogicalBounds, SemanticLookupError> {
     let bounds = node.bounds().ok_or(SemanticLookupError::MissingBounds)?;
     let bounds = LogicalBounds {
         min_x: bounds.x0,
@@ -800,7 +797,7 @@ pub(super) fn overflow_tab_point(
     client: PhysicalBounds,
     pixels_per_point: f32,
     guides: &[ActualGuideHit],
-) -> Result<(PhysicalPoint, egui::Pos2), PaneCenterError> {
+) -> Result<(PhysicalPoint, LogicalPoint), PaneCenterError> {
     if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
         return Err(PaneCenterError::Coordinates(CoordinateError::InvalidScale));
     }
@@ -856,9 +853,7 @@ pub(super) fn overflow_tab_point(
             return Err(PaneCenterError::GuideCovered { label: guide.label });
         }
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let logical = egui::pos2(point.x as f32, point.y as f32);
-    Ok((physical, logical))
+    Ok((physical, point))
 }
 
 pub(super) fn stationary_overflow_edge_point(
@@ -960,13 +955,8 @@ pub(super) fn verify_overflow_tab_preview(
     verify_preview_bounds(expected, preview, pixels_per_point)
 }
 
-fn require_passive(
-    node: &eframe::egui::accesskit::Node,
-    label: &'static str,
-) -> Result<(), PaneCenterError> {
-    if node.supports_action(eframe::egui::accesskit::Action::Click)
-        || node.supports_action(eframe::egui::accesskit::Action::Focus)
-    {
+fn require_passive(node: &Node, label: &'static str) -> Result<(), PaneCenterError> {
+    if node.supports_action(Action::Click) || node.supports_action(Action::Focus) {
         return Err(PaneCenterError::InteractiveDiagnostic { label });
     }
     Ok(())
@@ -1221,31 +1211,6 @@ fn verify_preview_bounds(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SemanticStabilitySample {
-    pub(super) step: u64,
-    pub(super) roster_changes: u64,
-    pub(super) bounds: LogicalBounds,
-}
-
-pub(super) fn semantic_snapshot_is_stable(
-    previous: Option<SemanticStabilitySample>,
-    current: SemanticStabilitySample,
-) -> bool {
-    previous.is_some_and(|previous| {
-        current.step > previous.step
-            && current.roster_changes == previous.roster_changes
-            && current.bounds == previous.bounds
-    })
-}
-
-pub(super) fn semantic_baseline_after_missing(
-    previous: Option<SemanticStabilitySample>,
-    roster_changes: u64,
-) -> Option<SemanticStabilitySample> {
-    previous.filter(|previous| previous.roster_changes == roster_changes)
-}
-
 #[cfg(target_os = "linux")]
 pub(super) fn semantic_tree_summary(tree: &TreeUpdate) -> String {
     const MAX_NODES: usize = 24;
@@ -1350,9 +1315,7 @@ pub(super) fn native_drag_preview_observation(tree: &TreeUpdate) -> Result<bool,
             node.value()
         ));
     }
-    if node.supports_action(eframe::egui::accesskit::Action::Click)
-        || node.supports_action(eframe::egui::accesskit::Action::Focus)
-    {
+    if node.supports_action(Action::Click) || node.supports_action(Action::Focus) {
         return Err("native drag-preview diagnostic must remain non-interactive".to_owned());
     }
     Ok(true)
@@ -1374,7 +1337,8 @@ pub(super) fn pointer_observation_matches(
         && observed.primary_down == expected_primary_down
 }
 
-pub(super) fn pointer_barrier_is_satisfied(
+#[cfg(test)]
+fn pointer_barrier_is_satisfied(
     step: u64,
     previous_step: u64,
     observed: PointerObservation,
@@ -1441,7 +1405,7 @@ pub(super) fn tab_drag_point(
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::accesskit::{Node, NodeId, Rect, TreeId, TreeInfo};
+    use egui::accesskit::{NodeId, Rect, TreeId, TreeInfo};
 
     use super::*;
 
@@ -1872,7 +1836,13 @@ mod tests {
         };
         assert_eq!(
             overflow_tab_point(geometry, client, 1.5, &[]),
-            Ok((PhysicalPoint { x: 287, y: 339 }, egui::pos2(524.6667, 26.0)))
+            Ok((
+                PhysicalPoint { x: 287, y: 339 },
+                LogicalPoint {
+                    x: 787.0 / 1.5,
+                    y: 26.0,
+                },
+            ))
         );
         let preview = DockPreviewEmission {
             bounds: LogicalBounds {
@@ -2529,7 +2499,7 @@ mod tests {
             Some("painted"),
             Rect::new(4.0, 4.0, 716.0, 516.0),
         );
-        actionable.add_action(eframe::egui::accesskit::Action::Click);
+        actionable.add_action(Action::Click);
         let actionable = tree([(NodeId::from(1_u64), actionable)]);
         assert!(native_drag_preview_observation(&actionable).is_err());
     }
@@ -2596,51 +2566,6 @@ mod tests {
                 max_y: 260.0,
             })
         );
-    }
-
-    #[test]
-    fn semantic_snapshot_requires_same_bounds_and_roster_generation() {
-        let bounds = LogicalBounds {
-            min_x: 10.0,
-            min_y: 20.0,
-            max_x: 110.0,
-            max_y: 60.0,
-        };
-        let sample = SemanticStabilitySample {
-            step: 9,
-            roster_changes: 4,
-            bounds,
-        };
-
-        assert!(!semantic_snapshot_is_stable(None, sample));
-        assert!(semantic_snapshot_is_stable(
-            Some(sample),
-            SemanticStabilitySample { step: 10, ..sample }
-        ));
-        assert!(!semantic_snapshot_is_stable(Some(sample), sample));
-        assert!(!semantic_snapshot_is_stable(
-            Some(sample),
-            SemanticStabilitySample {
-                roster_changes: 5,
-                ..sample
-            }
-        ));
-        assert!(!semantic_snapshot_is_stable(
-            Some(sample),
-            SemanticStabilitySample {
-                bounds: LogicalBounds {
-                    max_x: 111.0,
-                    ..bounds
-                },
-                ..sample
-            }
-        ));
-
-        assert_eq!(
-            semantic_baseline_after_missing(Some(sample), 4),
-            Some(sample)
-        );
-        assert_eq!(semantic_baseline_after_missing(Some(sample), 5), None);
     }
 
     #[test]
