@@ -10,6 +10,21 @@ use crate::input::receiver::{NativeWindowHitReceipt, NativeWindowPointerProbe};
 use crate::interaction::targeting::targets::DropSourceSuppression;
 use crate::platform::viewport::WindowBinding;
 
+/// Projects a captured gesture through the current origin after its scene has
+/// been validated. A translated window can retain its surface-local scene.
+pub(super) fn current_desktop_gesture_point(
+    engine: &DockEngine,
+    surface: SurfaceId,
+    position: Authority<crate::geometry::PhysicalPoint>,
+) -> Option<crate::geometry::LogicalPoint> {
+    let position = position.known().copied()?;
+    let viewport = engine.viewport.viewport(surface)?;
+    if !viewport.has_local_coordinate_authority() {
+        return None;
+    }
+    viewport.coordinates()?.desktop_to_surface(position).ok()
+}
+
 fn native_edge_is_routeable(
     record: crate::platform::registry::ViewportRecord<'_>,
     edge: &PointerEdge,

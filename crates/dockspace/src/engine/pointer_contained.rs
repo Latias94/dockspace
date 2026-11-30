@@ -363,27 +363,16 @@ impl DockEngine {
                     )
             }
             (PointerProviderScope::NativeJoined(_), PointerEdgeLocation::Desktop { route }) => {
-                let Authority::Known(position) = route.position() else {
-                    return Err(
-                        InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
-                            surface: transform.surface,
-                        },
-                    );
-                };
-                let coordinates = self
-                    .viewport
-                    .viewport(transform.surface)
-                    .and_then(crate::platform::registry::ViewportRecord::coordinates)
-                    .ok_or(
-                        InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
-                            surface: transform.surface,
-                        },
-                    )?;
-                coordinates.desktop_to_surface(position).map_err(|_| {
+                super::pointer_proof::current_desktop_gesture_point(
+                    self,
+                    transform.surface,
+                    route.position(),
+                )
+                .ok_or(
                     InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
                         surface: transform.surface,
-                    }
-                })
+                    },
+                )
             }
             _ => Err(
                 InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
