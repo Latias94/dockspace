@@ -1,5 +1,6 @@
 use super::*;
 use crate::ids::EngineAuthorityDomainId;
+use crate::presentation::observation::HostPresentationCaptureGeneration;
 
 fn emissions() -> [HostFrameKey; 3] {
     let mut ledger = PresentationLedger::new(EngineAuthorityDomainId::new_for_test(0xface));
@@ -73,4 +74,29 @@ fn an_unpainted_mutation_waits_for_new_output_instead_of_failing_on_unrelated_re
     assert!(progress.awaiting_presentation());
     progress.observe_presented(second);
     assert!(progress.is_presented());
+}
+
+#[test]
+fn superseded_presentation_reopens_paint_but_a_dropped_replacement_is_terminal() {
+    let [first, second, _] = emissions();
+    let retirement = |settled_through: HostFrameKey, presented: Option<HostFrameKey>| {
+        HostPresentationObservationOutcome::Retired {
+            stream: settled_through.stream(),
+            generation: HostPresentationCaptureGeneration::default(),
+            settled_through,
+            presented: Authority::Known(presented),
+            retired_output_count: if settled_through == first { 1 } else { 2 },
+            promotion_eligible: presented.is_some(),
+        }
+    };
+    let mut progress = PresentationProgress::waiting([first]);
+    progress.retire_prefixes(&[retirement(first, Some(first))], Some(first));
+    assert!(progress.needs_paint());
+    progress.record_output(second);
+    progress.retire_prefixes(&[retirement(second, None)], None);
+    assert!(progress.is_failed());
+
+    let mut progress = PresentationProgress::waiting([first, second]);
+    progress.retire_prefixes(&[retirement(second, Some(first))], Some(first));
+    assert!(progress.is_failed());
 }

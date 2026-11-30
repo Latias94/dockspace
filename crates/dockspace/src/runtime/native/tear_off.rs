@@ -54,7 +54,7 @@ pub struct DraggedPayloadSummary<'session> {
     pub subtree: Option<DockspaceNodeView<'session>>,
 }
 
-/// The current committed desktop drag and its optional native placement.
+/// The current committed desktop drag or pending native release and its placement.
 #[derive(Debug, Clone)]
 pub struct NativeDragTearOffPreview<'session> {
     /// Correlates the drag with a host-owned provisional resource.
@@ -108,15 +108,24 @@ impl DockspaceSession {
             .map(|(drag, _)| drag.tear_off_key())
     }
 
-    /// Projects the current committed desktop drag without building a paint plan.
+    /// Projects the committed desktop drag or its pending native release.
     ///
     /// Pending native input leaves the last committed projection readable. Apply
     /// those inputs through a host frame before displaying their result. A drag
     /// that returns over a docking surface can keep its key while its native
-    /// placement clears. This read grants no input or presentation authority.
+    /// placement clears. While a native release awaits presentation, the query
+    /// returns the placement frozen by the release edge. This read grants no
+    /// input or presentation authority.
     #[must_use]
     pub fn native_drag_tear_off_preview(&self) -> Option<NativeDragTearOffPreview<'_>> {
-        let (drag, binding) = self.committed_desktop_drag()?;
+        let (drag, binding, source_input) =
+            if let Some((drag, binding)) = self.committed_desktop_drag() {
+                (drag, binding, self.engine.native_drag_source_input(drag))
+            } else {
+                let (drag, binding, source_input) = self.engine.pending_native_drag_release()?;
+                let binding = self.committed_native_pointer_binding(drag.owner, binding)?;
+                (drag, binding, source_input)
+            };
         let reservation = drag.journal_presentation_reservation?;
         let published = drag.preview();
         let native_placement = published.and_then(|preview| preview.native_placement());
@@ -129,7 +138,7 @@ impl DockspaceSession {
                 }) => (
                     NativeDragPreviewKind::Native,
                     target_surface,
-                    Some(native_placement.map_or(placement, |proof| proof.physical_rect())),
+                    Some(placement),
                 ),
                 Some(&PreviewVisual::Dock { surface, .. }) => {
                     (NativeDragPreviewKind::Dock, surface, None)
@@ -139,7 +148,7 @@ impl DockspaceSession {
                 }
                 None => (NativeDragPreviewKind::None, reservation.surface, None),
             };
-        let mode = match self.engine.native_drag_source_input(drag) {
+        let mode = match source_input {
             NativeDragSourceInput::PassThrough => TearOffMode::MoveExistingWindow {
                 binding: binding.window(),
             },

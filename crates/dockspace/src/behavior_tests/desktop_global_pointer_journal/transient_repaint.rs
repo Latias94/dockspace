@@ -281,3 +281,86 @@ fn an_unchanged_live_drag_does_not_repaint_from_presentation_provenance_alone() 
         "re-presenting unchanged drag visuals must not create a repaint loop"
     );
 }
+
+#[test]
+fn live_native_placement_updates_the_outcome_without_changing_the_presented_cue() {
+    let mut fixture = active_native_drag();
+    let move_outside = |fixture: &mut ActiveNativeDragFixture, previous, x| {
+        let point = PhysicalPoint::new(x, 700.0).unwrap();
+        let mut frame = fixture.host.begin(&fixture.engine);
+        frame
+            .submit_pointer_journal(
+                fixture.provider,
+                pointer_edge_journal(
+                    previous,
+                    PointerEdgeKind::Moved,
+                    PointerEdgeLocation::Desktop {
+                        route: outside_all_route(&fixture.engine, point),
+                    },
+                    Authority::Known(PointerCaptureOwner::Native(fixture.source_binding.window())),
+                ),
+            )
+            .unwrap();
+        frame
+            .submit_pointer_receiver_receipts(unknown_receipts(&frame))
+            .unwrap();
+        frame
+    };
+    let first = move_outside(&mut fixture, ACTIVE_DRAG_POINTER_THROUGH, 1_000.0);
+    let first = complete_host_frame_with_current_outputs(&fixture.engine, first);
+    fixture.host.finish_presentation(first, &mut fixture.engine);
+    settle_pointer_frame(&mut fixture, ACTIVE_DRAG_POINTER_THROUGH + 1, None);
+    let original = fixture.engine.presentation_preview().unwrap().clone();
+    let token = original.token();
+    let drag = fixture
+        .engine
+        .interaction()
+        .active_drag(token.session())
+        .unwrap();
+    assert!(drag.preview().unwrap().painted());
+    let authority = fixture
+        .engine
+        .interaction_authority(SOURCE_SURFACE)
+        .unwrap();
+
+    let mut second = move_outside(&mut fixture, ACTIVE_DRAG_POINTER_THROUGH + 1, 1_001.0);
+    complete(&fixture.engine, &mut second);
+    let transition = fixture.host.finish(second, &mut fixture.engine);
+    let [
+        InteractionOutcome::PreviewUpdated {
+            preview: Some(updated),
+            ..
+        },
+    ] = transition.reduced_pointer_edges()[0].interaction_outcomes()
+    else {
+        panic!("one native move must update the preview");
+    };
+    let PreviewVisual::Native {
+        host_surface,
+        target_surface,
+        placement,
+    } = *original.visual()
+    else {
+        panic!("outside-all motion must publish a native cue");
+    };
+    assert_eq!(updated.token(), token);
+    assert_eq!(fixture.engine.presentation_preview(), Some(updated));
+    assert_eq!(
+        updated.visual(),
+        &PreviewVisual::Native {
+            host_surface,
+            target_surface,
+            placement: physical_rect(
+                placement.x() + 1.0,
+                placement.y(),
+                placement.width(),
+                placement.height()
+            ),
+        }
+    );
+    assert_eq!(
+        fixture.engine.interaction_authority(SOURCE_SURFACE),
+        Some(authority)
+    );
+    assert!(repaint_surfaces(&transition).is_empty());
+}

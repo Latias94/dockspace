@@ -64,18 +64,43 @@ impl<'engine> TransientVisuals<'engine> {
             != after.source.filter(|source| source.is_on(surface))
             || self.guides.filter(|guides| guides.surface() == surface)
                 != after.guides.filter(|guides| guides.surface() == surface)
-            || self
-                .preview
-                .filter(|preview| preview.visual().surface() == surface)
-                != after
+            || Self::preview_changed(
+                self.preview
+                    .filter(|preview| preview.visual().surface() == surface),
+                after
                     .preview
-                    .filter(|preview| preview.visual().surface() == surface)
+                    .filter(|preview| preview.visual().surface() == surface),
+            )
             || self
                 .contained
                 .filter(|preview| preview.surface() == surface)
                 != after
                     .contained
                     .filter(|preview| preview.surface() == surface)
+    }
+
+    fn preview_changed(
+        before: Option<&crate::interaction::InteractionPreview>,
+        after: Option<&crate::interaction::InteractionPreview>,
+    ) -> bool {
+        if let (Some(before), Some(after)) = (before, after)
+            && let (
+                PreviewVisual::Native {
+                    host_surface: before_host,
+                    target_surface: before_target,
+                    ..
+                },
+                PreviewVisual::Native {
+                    host_surface: after_host,
+                    target_surface: after_target,
+                    ..
+                },
+            ) = (before.visual(), after.visual())
+        {
+            return (before.token(), before_host, before_target)
+                != (after.token(), after_host, after_target);
+        }
+        before != after
     }
 }
 

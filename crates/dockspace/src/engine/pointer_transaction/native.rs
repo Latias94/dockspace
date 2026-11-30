@@ -1,6 +1,7 @@
 //! Pointer-driven native placement and delivery through the shared create saga.
 
 use super::*;
+use crate::platform::coordinates::TearOffGrabOffset;
 
 impl DockEngine {
     #[allow(clippy::too_many_arguments)]
@@ -146,17 +147,19 @@ impl DockEngine {
         let Some((source_geometry, initial_pointer)) = drag.tear_off_source_geometry() else {
             return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Unavailable));
         };
-        let cursor_offset = match LogicalSize::new(
-            source_geometry
-                .tab_grab_offset_x
-                .unwrap_or_else(|| initial_pointer.x() - source_geometry.source_rect.x()),
-            initial_pointer.y() - source_geometry.source_rect.y(),
-        ) {
-            Ok(offset) => offset,
-            Err(_) => return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Rejected)),
+        let grab_offset = if let Some(offset) = source_geometry.tab_grab_offset {
+            TearOffGrabOffset::Tab(offset)
+        } else {
+            let Ok(offset) = LogicalSize::new(
+                initial_pointer.x() - source_geometry.source_rect.x(),
+                initial_pointer.y() - source_geometry.source_rect.y(),
+            ) else {
+                return Ok(PreviewDecision::Clear(PreviewResolutionStatus::Rejected));
+            };
+            TearOffGrabOffset::Source(offset)
         };
         let request = TearOffPlacementRequest::new(
-            cursor_offset,
+            grab_offset,
             source_geometry.source_rect.size(),
             source_geometry.minimum_size,
             work_area_route.token(),

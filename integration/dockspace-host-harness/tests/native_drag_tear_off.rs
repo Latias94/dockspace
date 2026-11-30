@@ -7,9 +7,9 @@ use dockspace::geometry::{
 };
 use dockspace::host::OwnedDragPreview;
 use dockspace::model::{
-    DockMoveSource, DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, NativeWindowPlacement, RootId, SurfaceId, TabLabel,
-    WorkspaceVersion,
+    DockMoveSource, DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceNode,
+    DockspaceRootLayout, DockspaceSurfaceLayout, FloatingPresentationId, ItemId,
+    NativeWindowPlacement, RootId, SurfaceId, TabLabel, WorkspaceVersion,
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
@@ -28,9 +28,9 @@ use dockspace::runtime::{
         NativeWorkAreaRoster, TearOffMode,
     },
     paint::{
-        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfacePaintProgramOperation,
-        SurfacePaintProgramStep, SurfacePresentationArtifact, SurfacePresentationResult,
-        SurfaceUnavailableReason, UniformSurfaceMetrics,
+        DockspacePreviewVisual, DockspaceReceiverDescriptor, PaintedSurfaceOutput,
+        SurfacePaintProgramOperation, SurfacePaintProgramStep, SurfacePresentationArtifact,
+        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
     },
     pointer::{
         PointerButton, PointerCancelReason, PointerDeviceKind, PointerEventMetadata, PointerId,
@@ -77,6 +77,10 @@ impl Fixture {
             DockspaceRootLayout::new(ROOT, content),
         )])
         .unwrap();
+        Self::with_layout(layout, tab)
+    }
+
+    fn with_layout(layout: DockspaceLayout, tab: TabLabel<'static>) -> Self {
         let mut policy = DockPolicy::default();
         policy.set_allow_native_surfaces(true);
         let mut session = DockspaceSession::from_layout(layout, policy).unwrap();
@@ -256,6 +260,25 @@ impl Fixture {
         );
         self.session.record_native_pointer(moved).unwrap();
         assert!(self.settle().take_native_effects().is_empty());
+    }
+
+    fn paint_waiting_native_cue(&mut self) -> PaintedSurfaceOutput {
+        self.move_over_foreign_blocker();
+        let moved = self.outside(
+            NativePointerEvent::Moved,
+            NativePointerHover::OutsideAll,
+            NativePointerOwner::Unknown,
+        );
+        self.session.record_native_pointer(moved).unwrap();
+        assert!(self.settle().repaint_surfaces().contains(&HOST));
+        let (scene, output) = paint_tab(
+            frame(&mut self.session, Some(self.scene)),
+            self.root,
+            root_bounds(),
+            self.tab,
+        );
+        self.scene = scene;
+        output
     }
 
     fn release_request(&mut self, release: NativePointerInput) -> NativeEffectRequest {
@@ -512,6 +535,7 @@ fn paint_tab(
                 operation: SurfacePaintProgramOperation::TabBar(bar),
                 ..
             } = step
+            && bar.members().any(|member| member.label() == label)
         {
             group_grip_width = bar.group_grip_bounds().map_or(0.0, LogicalRect::width);
             group = bar
@@ -719,7 +743,16 @@ fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint()
             NativePointerOwner::Unknown,
         );
         fixture.session.record_native_pointer(moved).unwrap();
-        let mut report = fixture.settle();
+        let mut motion = frame(&mut fixture.session, Some(fixture.scene));
+        let borrowed = motion
+            .paint_plan(HOST)
+            .unwrap()
+            .unwrap()
+            .drag_preview()
+            .unwrap();
+        let visual = borrowed.visual();
+        let owned = OwnedDragPreview::from(borrowed);
+        let mut report = finish(motion);
         assert!(report.take_native_effects().is_empty());
         assert!(
             !report.repaint_surfaces().contains(&HOST),
@@ -727,7 +760,17 @@ fn presented_native_cue_allows_pixel_motion_and_release_without_source_repaint()
         );
         let preview = fixture.session.native_drag_tear_off_preview().unwrap();
         assert_eq!(preview.key, drag);
-        assert_eq!(preview.placement.unwrap().x(), original.x() + delta);
+        let placement = preview.placement.unwrap();
+        assert_eq!(placement.x(), original.x() + delta);
+        assert_eq!(
+            visual,
+            DockspacePreviewVisual::Native {
+                host_surface: HOST,
+                target_surface: preview.target_surface,
+                placement,
+            }
+        );
+        assert_eq!(owned.native_placement(), Some(placement));
     }
 
     let point = PhysicalPoint::new(outside_point().x() + 3.0, outside_point().y()).unwrap();
@@ -752,21 +795,8 @@ fn a_late_source_presentation_still_proves_the_same_native_cue() {
     let mut fixture = Fixture::new();
     let before = fixture.session.version();
     let drag = fixture.start_drag();
-    fixture.move_over_foreign_blocker();
-    let moved = fixture.outside(
-        NativePointerEvent::Moved,
-        NativePointerHover::OutsideAll,
-        NativePointerOwner::Unknown,
-    );
-    fixture.session.record_native_pointer(moved).unwrap();
-    assert!(fixture.settle().repaint_surfaces().contains(&HOST));
-    let (scene, output) = paint(
-        &mut fixture.session,
-        Some(fixture.scene),
-        fixture.root,
-        root_bounds(),
-    );
-    fixture.scene = scene;
+    let output = fixture.paint_waiting_native_cue();
+    let original = fixture.scene.native_placement.unwrap();
 
     let moved = fixture.input(
         NativePointerEvent::Moved,
@@ -795,10 +825,149 @@ fn a_late_source_presentation_still_proves_the_same_native_cue() {
     let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
     let effect: NativeEffectRequest = effect;
     assert_eq!(requested_drag(effect.operation()), Some(drag));
-    assert_eq!(
-        requested_window(&effect).1.x(),
-        scene.native_placement.unwrap().x() + 2.0
+    assert_eq!(requested_window(&effect).1.x(), original.x() + 2.0);
+    fixture.assert_source(before);
+    accept(effect);
+}
+
+#[test]
+fn pending_native_release_projects_the_final_placement() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    let output = fixture.paint_waiting_native_cue();
+    let original = fixture.scene.native_placement.unwrap();
+    let release = fixture.input(
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
+        NativeDesktopPosition::Exact(
+            PhysicalPoint::new(outside_point().x() + 1.0, outside_point().y()).unwrap(),
+        ),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
     );
+    fixture.session.record_native_pointer(release).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::PendingRelease
+    );
+    assert!(fixture.session.native_drag_tear_off().is_none());
+    let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+    assert_eq!(preview.key, drag);
+    assert_eq!(preview.host_surface, HOST);
+    assert_eq!(preview.preview_kind, NativeDragPreviewKind::Native);
+    assert_eq!(preview.mode, TearOffMode::CreateNewWindow);
+    assert_eq!(preview.payload.items, [MOVED]);
+    let target_surface = preview.target_surface;
+    let placement = preview.placement.unwrap();
+    assert_eq!(placement.x(), original.x() + 1.0);
+    assert_eq!(preview.content_placement, Some(placement));
+    let mut inspection = frame(&mut fixture.session, Some(fixture.scene));
+    assert_eq!(
+        inspection
+            .paint_plan(HOST)
+            .unwrap()
+            .unwrap()
+            .drag_preview()
+            .unwrap()
+            .visual(),
+        DockspacePreviewVisual::Native {
+            host_surface: HOST,
+            target_surface,
+            placement
+        }
+    );
+    assert!(finish(inspection).take_native_effects().is_empty());
+
+    fixture
+        .session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+    let [effect] = fixture.settle().take_native_effects().try_into().unwrap();
+    let effect: NativeEffectRequest = effect;
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
+    assert_eq!(requested_window(&effect).1, placement);
+    assert!(fixture.session.native_drag_tear_off_preview().is_none());
+    fixture.assert_source(before);
+    accept(effect);
+}
+
+#[test]
+fn pending_native_release_retries_after_its_output_is_superseded() {
+    let mut fixture = Fixture::new();
+    let before = fixture.session.version();
+    let drag = fixture.start_drag();
+    let old = fixture.paint_waiting_native_cue();
+    let old_artifact = old.presentation_artifact();
+    let placement = fixture.scene.native_placement.unwrap();
+    let release = fixture.outside(
+        NativePointerEvent::ButtonReleased(PointerButton::Primary),
+        NativePointerHover::OutsideAll,
+        NativePointerOwner::Unknown,
+    );
+    fixture.session.record_native_pointer(release).unwrap();
+    assert!(fixture.settle().take_native_effects().is_empty());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::PendingRelease
+    );
+
+    let mut measured = frame(&mut fixture.session, Some(fixture.scene));
+    measured
+        .measure_surface(
+            HOST,
+            UniformSurfaceMetrics::new(
+                LogicalRect::new(0.0, 0.0, root_bounds().width(), root_bounds().height()).unwrap(),
+                LogicalSize::new(32.0, 24.0).unwrap(),
+                103.0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(finish(measured).take_native_effects().is_empty());
+    fixture
+        .session
+        .report_surface_presentation(old, SurfacePresentationResult::Presented)
+        .unwrap();
+    let mut report = fixture.settle();
+    assert!(report.take_native_effects().is_empty());
+    assert!(
+        report
+            .surface_presentation_commits()
+            .iter()
+            .any(|commit| commit.settles(old_artifact))
+    );
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::PendingRelease
+    );
+    assert!(report.repaint_surfaces().contains(&HOST));
+    fixture.assert_source(before);
+
+    let mut replacement = frame(&mut fixture.session, Some(fixture.scene));
+    let plan = replacement.paint_plan(HOST).unwrap().unwrap();
+    assert!(!plan.is_presented());
+    let receipt = plan.execute_surface_program(|_| Ok::<(), ()>(())).unwrap();
+    replacement.confirm_surface_painted(receipt).unwrap();
+    let mut painted = finish(replacement);
+    assert!(painted.take_native_effects().is_empty());
+    let [output] = painted.take_painted_outputs().try_into().unwrap();
+    let replacement_artifact = output.presentation_artifact();
+    fixture
+        .session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+    let mut report = fixture.settle();
+    assert!(
+        report
+            .surface_presentation_commits()
+            .iter()
+            .any(|commit| commit.presents(replacement_artifact))
+    );
+    let [effect] = report.take_native_effects().try_into().unwrap();
+    let effect: NativeEffectRequest = effect;
+    assert_eq!(requested_drag(effect.operation()), Some(drag));
+    assert_eq!(requested_window(&effect).1, placement);
     fixture.assert_source(before);
     accept(effect);
 }
@@ -862,6 +1031,7 @@ fn an_old_source_output_cannot_settle_release_while_its_successor_drops() {
         fixture.session.native_drag_tear_off_status(drag),
         NativeDragTearOffStatus::Retired
     );
+    assert!(fixture.session.native_drag_tear_off_preview().is_none());
     fixture.assert_source(before);
 }
 
@@ -932,6 +1102,46 @@ fn native_placement_keeps_the_tab_grab_and_allows_the_body_off_screen() {
     assert!((1750.0..=1872.0).contains(&placement.x()));
     assert!((1020.0..=1056.0).contains(&placement.y()));
     assert!(placement.max().x() > 1920.0 && placement.max().y() > 1080.0);
+}
+
+#[test]
+fn native_placement_uses_the_tab_row_for_a_contained_single_tab_grab() {
+    let contained = LogicalRect::new(80.0, 100.0, 340.0, 240.0).unwrap();
+    for grab_group in [false, true] {
+        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+            HOST,
+            DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([RETAINED])),
+        )
+        .with_contained(DockspaceContainedLayout::new(
+            FloatingPresentationId::new(1),
+            DockspaceRootLayout::new(RootId::new(2), DockspaceNode::tabs([MOVED])),
+            contained,
+        ))])
+        .unwrap();
+        let mut fixture = Fixture::with_layout(layout, TabLabel::Item(MOVED));
+        let tab = fixture.scene.tab;
+        let grab = if grab_group {
+            fixture.scene.group.unwrap().center()
+        } else {
+            tab.center()
+        };
+        let press = fixture.press_at(grab);
+        fixture.start_drag_with_press(press);
+        let preview = fixture.session.native_drag_tear_off_preview().unwrap();
+        let placement = preview.content_placement.unwrap();
+        let expected_y_offset = if grab_group {
+            grab.y() - contained.y()
+        } else {
+            grab.y() - tab.bounds().y()
+        };
+        assert_eq!(outside_point().y() - placement.y(), expected_y_offset);
+        if grab_group {
+            assert_eq!(
+                outside_point().x() - placement.x(),
+                grab.x() - contained.x()
+            );
+        }
+    }
 }
 
 #[test]

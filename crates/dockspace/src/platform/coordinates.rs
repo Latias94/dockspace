@@ -59,23 +59,31 @@ impl WindowFrameInsets {
 
 /// Explicit geometry inputs for one native tear-off placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TearOffPlacementRequest {
-    cursor_offset: LogicalSize,
+pub(crate) struct TearOffPlacementRequest {
+    grab_offset: TearOffGrabOffset,
     preferred_size: LogicalSize,
     minimum_size: LogicalSize,
     work_area: WorkAreaToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TearOffGrabOffset {
+    /// Offset measured from the complete source rectangle.
+    Source(LogicalSize),
+    /// Offset measured in the tab row, including the leading group grip.
+    Tab(LogicalSize),
+}
+
 impl TearOffPlacementRequest {
     #[must_use]
-    pub const fn new(
-        cursor_offset: LogicalSize,
+    pub(crate) const fn new(
+        grab_offset: TearOffGrabOffset,
         preferred_size: LogicalSize,
         minimum_size: LogicalSize,
         work_area: WorkAreaToken,
     ) -> Self {
         Self {
-            cursor_offset,
+            grab_offset,
             preferred_size,
             minimum_size,
             work_area,
@@ -83,7 +91,7 @@ impl TearOffPlacementRequest {
     }
 
     #[must_use]
-    pub const fn work_area(self) -> WorkAreaToken {
+    pub(crate) const fn work_area(self) -> WorkAreaToken {
         self.work_area
     }
 }
@@ -213,11 +221,21 @@ fn solve_tear_off_geometry(
             LogicalSize::new(width, height).map_err(|_| TearOffPlacementUnavailable::Geometry)?,
         )
         .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
+    let (logical_offset, tab_grab) = match request.grab_offset {
+        TearOffGrabOffset::Source(offset) => (offset, false),
+        TearOffGrabOffset::Tab(offset) => (offset, true),
+    };
     let physical_offset = scale
-        .logical_size_to_physical(request.cursor_offset)
+        .logical_size_to_physical(logical_offset)
         .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
+    let offset_x = if tab_grab && physical_offset.width() >= physical_size.width() {
+        // The right edge is exclusive. Keep an overflowing grab one physical pixel inside.
+        (physical_size.width() - 1.0).max(0.0)
+    } else {
+        physical_offset.width()
+    };
     let requested_min = PhysicalPoint::new(
-        pointer.x() - physical_offset.width(),
+        pointer.x() - offset_x,
         pointer.y() - physical_offset.height(),
     )
     .map_err(|_| TearOffPlacementUnavailable::Geometry)?;
@@ -864,7 +882,7 @@ mod tests {
                 .with_tear_off_frame_insets(Some(insets))
         };
         let request = TearOffPlacementRequest::new(
-            LogicalSize::new(8.0, 8.0).unwrap(),
+            TearOffGrabOffset::Source(LogicalSize::new(8.0, 8.0).unwrap()),
             LogicalSize::new(160.0, 120.0).unwrap(),
             LogicalSize::new(80.0, 80.0).unwrap(),
             WorkAreaToken::new(1),
@@ -877,6 +895,29 @@ mod tests {
             solve_tear_off_geometry(pointer, bounds(32.0), request),
             Err(TearOffPlacementUnavailable::Geometry)
         );
+    }
+
+    #[test]
+    fn a_clipped_tab_grab_including_the_grip_fits_the_final_client_width() {
+        let pointer = PhysicalPoint::new(460.0, 160.0).unwrap();
+        let area = work_area(1, rect(0.0, 0.0, 800.0, 600.0), 1.5);
+        let preferred = LogicalSize::new(80.0, 100.0).unwrap();
+        let minimum = LogicalSize::new(120.0, 90.0).unwrap();
+        let grip = 28.0;
+        for (tab_x, expected_physical_offset) in [(80.0, 162.0), (91.5, 179.25), (100.0, 179.0)] {
+            let offset = LogicalSize::new(grip + tab_x, 14.0).unwrap();
+            let request = TearOffPlacementRequest::new(
+                TearOffGrabOffset::Tab(offset),
+                preferred,
+                minimum,
+                area.token(),
+            );
+            let (client, _) = solve_tear_off_geometry(pointer, area, request).unwrap();
+            assert_eq!(client.width(), 180.0);
+            assert_eq!(pointer.x() - client.x(), expected_physical_offset);
+            assert_eq!(pointer.y() - client.y(), 21.0);
+            assert!(client.contains(pointer));
+        }
     }
 
     fn snapshot_with_scales(

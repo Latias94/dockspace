@@ -3,6 +3,22 @@
 use super::*;
 
 impl DockEngine {
+    pub(crate) fn pending_native_drag_release(
+        &self,
+    ) -> Option<(
+        &crate::interaction::ActiveDrag,
+        crate::platform::viewport::ViewportBinding,
+        crate::platform::NativeDragSourceInput,
+    )> {
+        let pending = self.pending_mutation.as_ref()?.drag_release()?;
+        let (binding, input) = pending.physical_route?;
+        let placement = pending.drag.preview()?.native_placement()?;
+        (pending.drag.owner.is_desktop()
+            && pending.presentation.awaiting_presentation()
+            && self.viewport.native_placement_is_current(&placement.into()))
+        .then_some((&pending.drag, binding, input))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn defer_drag_release(
         &mut self,

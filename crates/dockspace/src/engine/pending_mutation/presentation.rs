@@ -61,7 +61,16 @@ impl PresentationProgress {
     pub(in crate::engine) fn retire_prefixes(
         &mut self,
         outcomes: &[HostPresentationObservationOutcome],
+        superseded_presentation: Option<HostFrameKey>,
     ) {
+        if let Self::Waiting { outputs } = self
+            && let Some(superseded) = superseded_presentation
+            && outputs.contains(&superseded)
+        {
+            // Repaint once this superseded presentation retires the last
+            // output. Any later output in the prefix still settles normally.
+            outputs.retain(|output| output.stream() != superseded.stream() || *output > superseded);
+        }
         self.retire_where(|output| {
             outcomes.iter().any(|outcome| {
                 matches!(outcome, HostPresentationObservationOutcome::Retired {

@@ -49,7 +49,7 @@ pub(crate) enum JournalDragThresholdOrigin {
 pub(crate) struct JournalDragSourceGeometry {
     pub(crate) source_rect: LogicalRect,
     pub(crate) minimum_size: LogicalSize,
-    pub(crate) tab_grab_offset_x: Option<f64>,
+    pub(crate) tab_grab_offset: Option<LogicalSize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,9 +138,9 @@ impl ActiveDrag {
                 JournalDragSourceGeometry {
                     source_rect: origin.source_rect,
                     minimum_size: origin.minimum_size,
-                    tab_grab_offset_x: self
+                    tab_grab_offset: self
                         .journal_source_geometry
-                        .and_then(|geometry| geometry.tab_grab_offset_x),
+                        .and_then(|geometry| geometry.tab_grab_offset),
                 },
                 origin.initial_pointer,
             )),
@@ -480,6 +480,14 @@ impl InteractionState {
             .target
             .preview_mut()
             .ok_or(InteractionRejection::PreviewMissing)?;
+        let PreviewVisual::Native {
+            placement: visual_placement,
+            ..
+        } = &mut preview.public.visual
+        else {
+            return Err(InteractionRejection::TargetChanged);
+        };
+        *visual_placement = placement.physical_rect();
         preview.live_native_placement = Some(placement);
         Ok(preview.public.clone())
     }

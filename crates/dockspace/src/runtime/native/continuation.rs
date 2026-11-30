@@ -10,6 +10,7 @@ use crate::geometry::LogicalPoint;
 use crate::ids::SurfaceId;
 use crate::input::journal::PointerProviderScope;
 use crate::interaction::{DragSessionId, GestureLane, GestureOwner, PointerContinuationRequest};
+use crate::platform::viewport::ViewportBinding;
 use crate::runtime::pointer::PointerContinuationToken;
 
 /// Read-only capture requirement for the current native desktop mouse drag.
@@ -256,30 +257,14 @@ impl DockspaceSession {
         NativeSurfaceBinding,
         Option<NativeLocalCoordinates>,
     )> {
-        let native = self.native.as_ref()?;
-        let backend = native.recorder.lease();
-        if native.profile != NativeHostProfile::ManagedDesktop
-            || self.engine.backend_ingress_provider() != Some(backend)
-        {
-            return None;
-        }
         let interaction = self.engine.interaction();
         let owner = interaction.active_owner()?;
-        if owner.lease() != backend.pointer_provider()
-            || self.engine.pointer_provider() != Some(owner.lease())
-            || owner.lease().scope()
-                != PointerProviderScope::NativeJoined(backend.presentation_host())
-        {
-            return None;
-        }
         let presentation = interaction.active_presentation_authority()?;
         let binding = presentation.presented.binding()?;
-        let source_binding = NativeSurfaceBinding::from_binding(native.provider(), binding);
-        if interaction.active_surface() != Some(binding.surface())
-            || !self.is_current_native_binding(source_binding)
-        {
+        if interaction.active_surface() != Some(binding.surface()) {
             return None;
         }
+        let source_binding = self.committed_native_pointer_binding(owner, binding)?;
         let local_coordinates = match owner.lane() {
             GestureLane::NativeLocal {
                 binding: local_binding,
@@ -298,5 +283,26 @@ impl DockspaceSession {
             GestureLane::HostLocal => return None,
         };
         Some((owner, source_binding, local_coordinates))
+    }
+
+    pub(super) fn committed_native_pointer_binding(
+        &self,
+        owner: GestureOwner,
+        binding: ViewportBinding,
+    ) -> Option<NativeSurfaceBinding> {
+        let native = self.native.as_ref()?;
+        let backend = native.recorder.lease();
+        if native.profile != NativeHostProfile::ManagedDesktop
+            || self.engine.backend_ingress_provider() != Some(backend)
+            || owner.lease() != backend.pointer_provider()
+            || self.engine.pointer_provider() != Some(owner.lease())
+            || owner.lease().scope()
+                != PointerProviderScope::NativeJoined(backend.presentation_host())
+        {
+            return None;
+        }
+        let source_binding = NativeSurfaceBinding::from_binding(native.provider(), binding);
+        self.is_current_native_binding(source_binding)
+            .then_some(source_binding)
     }
 }

@@ -208,19 +208,27 @@ impl ScrollEvent {
         }
     }
 
-    pub(crate) const fn device(self) -> ScrollDeviceId {
+    /// Returns the provider-owned scroll device identity.
+    #[must_use]
+    pub const fn device(self) -> ScrollDeviceId {
         self.device
     }
 
-    pub(crate) const fn phase(self) -> ScrollPhase {
+    /// Returns the sample phase and its associated delta or cancellation.
+    #[must_use]
+    pub const fn phase(self) -> ScrollPhase {
         self.phase
     }
 
-    pub(crate) const fn momentum(self) -> ScrollMomentum {
+    /// Returns the event-time momentum provenance.
+    #[must_use]
+    pub const fn momentum(self) -> ScrollMomentum {
         self.momentum
     }
 
-    pub(crate) const fn modifiers(self) -> ScrollModifiers {
+    /// Returns the event-time keyboard modifiers.
+    #[must_use]
+    pub const fn modifiers(self) -> ScrollModifiers {
         self.modifiers
     }
 }

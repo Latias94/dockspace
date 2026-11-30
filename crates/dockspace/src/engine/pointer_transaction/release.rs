@@ -293,33 +293,42 @@ impl DockEngine {
         let native_release = matches!(&evaluation.decision,
             PreviewDecision::Publish { proof, .. } if matches!(proof.as_ref(), PreviewProof::Native { .. })
         );
-        let (awaits_preview, reuse_waiting_native_cue) = match &evaluation.decision {
-            PreviewDecision::Publish { visual, proof, .. } if native_release => {
-                let same_cue = self
+        let (awaits_preview, waiting_native_placement) = match &evaluation.decision {
+            PreviewDecision::Publish { proof, .. } if native_release => {
+                let cue_placement = self
                     .native_placement_for_current_cue(drag, &evaluation.decision)
-                    .is_some()
-                    && (!self.drag_empties_native_child_source(drag)
-                        || drag.preview().is_some_and(|preview| {
-                            preview.public().visual() == visual && preview.proof() == proof.as_ref()
-                        }));
+                    .filter(|_| {
+                        !self.drag_empties_native_child_source(drag)
+                            || drag
+                                .preview()
+                                .is_some_and(|preview| preview.proof() == proof.as_ref())
+                    });
                 let cue_presented = drag.preview().is_some_and(|preview| preview.painted());
                 (
-                    !same_cue || !cue_presented || !self.native_drag_source_is_presented(drag),
-                    same_cue && !cue_presented,
+                    cue_placement.is_none()
+                        || !cue_presented
+                        || !self.native_drag_source_is_presented(drag),
+                    cue_placement.filter(|_| !cue_presented),
                 )
             }
             PreviewDecision::Publish { visual, .. } if visual.surface() != drag.source_surface => (
                 !existing.is_some_and(|preview| preview.painted())
                     && self.drag_empties_native_child_source(drag),
-                false,
+                None,
             ),
-            _ => (false, false),
+            _ => (false, None),
         };
         let prepared_mutation = evaluation.prepared_mutation.take();
         let release_decision = if awaits_preview {
-            let decision = if reuse_waiting_native_cue {
-                // Its outstanding source output can still prove the cue. The
-                // release's fresh placement is frozen separately in the decision.
+            let decision = if let Some(placement) = waiting_native_placement {
+                // Keep the same cue token while the pending presentation
+                // shows the final placement frozen by the release edge.
+                self.interaction
+                    .set_live_native_placement(session, placement)
+                    .map_err(|source| EngineError::PointerInteractionInvariant {
+                        cause,
+                        detail: format!("{source:?}"),
+                    })?;
                 evaluation.decision
             } else {
                 let newly_published = native_release || existing.is_none();

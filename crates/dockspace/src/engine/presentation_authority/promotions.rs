@@ -88,6 +88,7 @@ impl DockEngine {
         interaction_events: &mut Vec<InteractionEvent>,
     ) -> Result<BTreeSet<SurfaceId>, EngineError> {
         let mut changed_surfaces = BTreeSet::new();
+        let mut superseded_pending_output = None;
         let invalidated_streams = outcomes
             .iter()
             .filter_map(|outcome| match outcome {
@@ -319,12 +320,9 @@ impl DockEngine {
             let current_presentation = self
                 .interaction_authority(ticket.surface())
                 .is_some_and(|authority| authority.emission() == promotion.key());
-            let settles_pending = self.pending_mutation.as_ref().is_some_and(|pending| {
-                if pending.surface() != ticket.surface()
-                    || !pending.matches_interaction(interaction)
-                {
-                    return false;
-                }
+            if let Some(pending) = self.pending_mutation.as_mut().filter(|pending| {
+                pending.surface() == ticket.surface() && pending.matches_interaction(interaction)
+            }) {
                 // A native release awaiting source authority must see the cue
                 // on the current candidate, even if an older output had its token.
                 let native_release = pending.drag_release().is_some_and(|release| {
@@ -336,17 +334,24 @@ impl DockEngine {
                         }
                     )
                 });
-                !native_release
+                let candidate = self
+                    .presentation_authority
+                    .scene
+                    .ready_candidate(ticket.surface());
+                if !native_release
                     || (current_presentation
-                        && self
-                            .scene()
-                            .ready_candidate(ticket.surface())
-                            .is_some_and(|candidate| candidate.output_ticket() == ticket))
-            });
-            if settles_pending && let Some(pending) = self.pending_mutation.as_mut() {
-                pending
-                    .presentation_mut()
-                    .observe_presented(promotion.key());
+                        && candidate.is_some_and(|candidate| candidate.output_ticket() == ticket))
+                {
+                    pending
+                        .presentation_mut()
+                        .observe_presented(promotion.key());
+                } else if current_presentation
+                    && candidate.is_some_and(|candidate| {
+                        candidate.stamp().revision() > ticket.scene_stamp().revision()
+                    })
+                {
+                    superseded_pending_output = Some(promotion.key());
+                }
             }
             if let Some(token) = interaction.drag_preview()
                 && current_presentation
@@ -359,17 +364,12 @@ impl DockEngine {
                     .observe_presented_contained_transform_preview(ticket.surface(), token);
             }
         }
-        self.observe_pending_mutation_retirements(outcomes);
-        Ok(changed_surfaces)
-    }
-
-    fn observe_pending_mutation_retirements(
-        &mut self,
-        outcomes: &[HostPresentationObservationOutcome],
-    ) {
         if let Some(pending) = self.pending_mutation.as_mut() {
-            pending.presentation_mut().retire_prefixes(outcomes);
+            pending
+                .presentation_mut()
+                .retire_prefixes(outcomes, superseded_pending_output);
         }
+        Ok(changed_surfaces)
     }
 
     #[cfg(test)]

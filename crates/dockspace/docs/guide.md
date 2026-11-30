@@ -1199,18 +1199,23 @@ reports capture after the button transition.
 
 Read `session.native_drag_tear_off_preview()` after committing the host frame.
 It gives the current drag key, desktop placement, and dragged content without a
-surface paint plan. Item labels use the application's item registry. Group and
-layout payloads also expose their read-only subtree layout and selection. A
-cleared or in-surface preview has no native placement, so a provisional window
-can hide while the same drag continues.
+surface paint plan. A native release waiting for presentation reports the
+placement from its release edge under the same drag key. Item labels use the
+application's item registry. Group and layout payloads also expose their
+read-only subtree layout and selection. A cleared or in-surface preview has no
+native placement, so a provisional window can hide while the same drag continues.
 
 Desktop placement can follow the pointer without requesting another source
-repaint for each move. Read the live placement from the session query. The paint
-plan describes the cue owned by its source output, so a pending presentation
-can still prove that cue after the pointer moves. Release resolves placement
-from its own input and can publish `CreateWindow` in that commit when the
-current source cue has reached `Presented`. A new or stale cue and a changed
-release that empties a managed Child still require current source presentation.
+repaint for each move. Newly prepared paint plans also carry the latest
+placement. A pending output can still prove the same source cue after the
+pointer moves. Release resolves placement from its own input and can publish
+`CreateWindow` in that commit when the current source cue has reached `Presented`.
+A new or stale cue and a changed release that empties a managed Child still
+require current source presentation.
+If a newer measurement supersedes an output carrying a pending release's cue,
+the older `Presented` settles that output and the release waits for the current
+one. If the outstanding outputs are exhausted by `Dropped` results, the release
+can fail.
 Content transfers after the child reports its first live `Presented` output.
 
 The pointer keeps its grab offset within the dragged tab. Native tear-off keeps
