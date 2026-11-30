@@ -1,11 +1,115 @@
 //! Deferred native close acceptance must yield to cancellation before delivery.
 
 use super::*;
-use crate::close::plan::{CloseDecision, ClosePlanPhase};
-use crate::platform::effect::{EffectPhase, NativeCloseResolution};
+use crate::close::plan::{CloseDecision, ClosePlanLookup, ClosePlanPhase};
+use crate::platform::effect::{EffectPhase, EffectRecordLookup, NativeCloseResolution};
 use crate::platform::focus::ViewportActivationRequest;
 use crate::platform::frame::PanelFocus;
 use crate::runtime::{HostInputOutcome, native::NativeCloseDisposition};
+
+#[test]
+fn layout_reset_reclaims_close_effect_after_root_rebound_quiescence() {
+    let (mut session, binding) =
+        native_root_session_with_profile(NativeHostProfile::ManagedDesktop);
+    session
+        .report_managed_native_snapshot(
+            [(
+                binding,
+                NativeWindowFacts::live().with_close(NativeCloseState::Requested, None),
+            )],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    let observed = commit_managed_frame_report(&mut session);
+    let [HostInputOutcome::NativePlatformSnapshotApplied { close_requests }] = observed.inputs()
+    else {
+        panic!("expected the root close edge");
+    };
+    session
+        .request_native_surface_close(close_requests[0], NativeSurfaceCloseAction::RetainLayout)
+        .unwrap();
+    let requested = commit_managed_frame_report(&mut session);
+    let [HostInputOutcome::NativeSurfaceCloseRequested { plan, .. }] = requested.inputs() else {
+        panic!("expected the ordinary native close plan");
+    };
+    let request = plan.request();
+    let mut frame = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    frame
+        .resolve_close(request, plan.items()[0].token(), CloseDecision::Veto)
+        .unwrap();
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    let cancel = take_only_native_effect(&mut frame.commit().unwrap());
+    assert!(matches!(
+        cancel.operation(),
+        NativeEffectOperation::ResolveNativeClose {
+            resolution: NativeCloseDisposition::Cancel,
+            ..
+        }
+    ));
+    let Some(NativeEffectAcknowledgement::Close(ack)) = cancel.accepted() else {
+        panic!("the cancellation must provide a close acknowledgement");
+    };
+    // The host proves the window is live and clear, but has lost the effect correlation.
+    session
+        .publish_native_close(binding, NativeCloseState::Clear, None)
+        .unwrap();
+    commit_managed_frame_report(&mut session);
+    assert_eq!(
+        session.engine.close_plan(request).unwrap().phase(),
+        ClosePlanPhase::Indeterminate
+    );
+    assert_eq!(
+        session
+            .engine
+            .runtime_retention_manifest()
+            .effects()
+            .unsettled_records(),
+        1
+    );
+
+    let reset = session
+        .prepare_layout_reset(session.view().to_layout())
+        .unwrap();
+    let mut frame = session
+        .begin_native_layout_reset_frame(&reset, |_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    let mut replaced = frame.commit().unwrap();
+    let [rebound] = replaced.native_root_continuations() else {
+        panic!("the cleared root must be renewed by the ordinary reset");
+    };
+    assert_eq!(rebound.predecessor(), binding);
+    assert!(replaced.take_native_effects().is_empty());
+    assert_eq!(
+        session.engine.close_plan(request).unwrap().phase(),
+        ClosePlanPhase::Stale
+    );
+    let retained = session.engine.runtime_retention_manifest();
+    assert_eq!(retained.effects().unsettled_records(), 1);
+    assert_eq!(retained.bindings().terminal_binding_guards(), 1);
+
+    session.report_native_binding_quiescence(binding).unwrap();
+    commit_managed_frame_report(&mut session);
+    commit_managed_frame_report(&mut session);
+    assert_eq!(
+        session.engine.lookup_close_plan(request),
+        ClosePlanLookup::RetiredTerminal
+    );
+    assert_eq!(session.engine.active_close_plans().count(), 0);
+    assert_eq!(
+        session.engine.viewport().effects().lookup(ack.effect),
+        EffectRecordLookup::RetiredTerminal
+    );
+    let retained = session.engine.runtime_retention_manifest();
+    assert_eq!(retained.effects().retained_structure_count(), 0);
+    assert_eq!(retained.bindings().terminal_binding_guards(), 0);
+}
 
 #[test]
 fn emitted_close_accept_revokes_the_ready_scene_before_a_later_paint_can_use_old_coordinates() {

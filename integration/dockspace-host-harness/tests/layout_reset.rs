@@ -13,8 +13,9 @@ use dockspace::runtime::{
     close::{DockspaceCloseInertReason, DockspaceClosePlan, DockspaceCloseResolution},
     native::{
         HostWindowToken, NativeCloseDisposition, NativeCloseState, NativeEffectAcknowledgement,
-        NativeEffectOperation, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
-        NativeReceiverAnswer, NativeSurfaceBinding, NativeSurfaceCloseAction, NativeWindowFacts,
+        NativeEffectOperation, NativeHostCapabilities, NativeHostCapability,
+        NativeIndeterminateReason, NativePointerRoster, NativeReceiverAnswer, NativeSurfaceBinding,
+        NativeSurfaceCloseAction, NativeSurfaceCloseRequest, NativeWindowFacts,
         NativeWorkAreaRoster,
     },
     paint::{
@@ -754,7 +755,11 @@ fn native_frame(session: &mut DockspaceSession) -> DockspaceHostFrame<'_> {
         .unwrap()
 }
 
-fn native_close_before_reset() -> (DockspaceSession, NativeSurfaceBinding, DockspaceClosePlan) {
+fn native_close_before_reset() -> (
+    DockspaceSession,
+    NativeSurfaceCloseRequest,
+    DockspaceClosePlan,
+) {
     let mut session = DockspaceSession::from_layout(single_pane_layout(FIRST), policy()).unwrap();
     session
         .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
@@ -805,7 +810,7 @@ fn native_close_before_reset() -> (DockspaceSession, NativeSurfaceBinding, Docks
     };
     assert_eq!(plan.items().len(), 1);
     assert_eq!(plan.items()[0].item(), FIRST);
-    (session, binding, plan.clone())
+    (session, *close, plan.clone())
 }
 
 fn reset_detaches_closing_binding(session: &mut DockspaceSession, binding: NativeSurfaceBinding) {
@@ -836,7 +841,7 @@ fn assert_retired_close_replay(report: &HostFrameReport, session: &DockspaceSess
                 changed: false,
             }]
         ),
-        "the detached close plan must be compacted before replay: {:?}",
+        "the superseded close plan must be compacted before replay: {:?}",
         report.inputs()
     );
     assert!(!report.workspace_changed());
@@ -845,7 +850,7 @@ fn assert_retired_close_replay(report: &HostFrameReport, session: &DockspaceSess
 
 #[test]
 fn layout_reset_retires_deferred_native_close_plan() {
-    let (mut session, binding, plan) = native_close_before_reset();
+    let (mut session, close, plan) = native_close_before_reset();
     let request = plan.request();
     let mut frame = native_frame(&mut session);
     frame
@@ -862,7 +867,7 @@ fn layout_reset_retires_deferred_native_close_plan() {
         panic!("the native close must own a deferred continuation");
     };
 
-    reset_detaches_closing_binding(&mut session, binding);
+    reset_detaches_closing_binding(&mut session, close.binding());
 
     let mut frame = native_frame(&mut session);
     frame
@@ -874,7 +879,8 @@ fn layout_reset_retires_deferred_native_close_plan() {
 
 #[test]
 fn layout_reset_retires_native_close_plan_awaiting_destroyed() {
-    let (mut session, binding, plan) = native_close_before_reset();
+    let (mut session, close, plan) = native_close_before_reset();
+    let binding = close.binding();
     let token = plan.items()[0].token();
     let mut frame = native_frame(&mut session);
     frame
@@ -916,6 +922,93 @@ fn layout_reset_retires_native_close_plan_awaiting_destroyed() {
     session.report_native_binding_quiescence(binding).unwrap();
     commit_deferred(native_frame(&mut session));
     assert!(!session.recognizes_native_binding(binding));
+}
+
+#[test]
+fn layout_reset_retires_indeterminate_close_on_rebound_root() {
+    let (mut session, close, plan) = native_close_before_reset();
+    let binding = close.binding();
+    let request = plan.request();
+    let token = plan.items()[0].token();
+    let mut frame = native_frame(&mut session);
+    frame
+        .resolve_close(request, token, CloseDecision::Deferred)
+        .unwrap();
+    let deferred = commit_deferred(frame);
+    let [
+        HostInputOutcome::CloseDecisionProcessed {
+            resolution: DockspaceCloseResolution::Deferred { continuation, .. },
+            ..
+        },
+    ] = deferred.inputs()
+    else {
+        panic!("the native close must own a deferred continuation");
+    };
+
+    session.cancel_native_surface_close(close).unwrap();
+    let mut cancellation = commit_deferred(native_frame(&mut session));
+    let [cancel] = cancellation.take_native_effects().try_into().unwrap();
+    assert!(matches!(
+        cancel.operation(),
+        NativeEffectOperation::ResolveNativeClose {
+            close: edge,
+            resolution: NativeCloseDisposition::Cancel,
+        } if *edge == close
+    ));
+    session
+        .report_native_effect_result(
+            cancel
+                .begin_dispatch()
+                .indeterminate(NativeIndeterminateReason::AcknowledgementLost),
+        )
+        .unwrap();
+    session
+        .report_managed_native_snapshot(
+            [(
+                binding,
+                NativeWindowFacts::live().with_close(NativeCloseState::Clear, None),
+            )],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    assert!(!commit_deferred(native_frame(&mut session)).workspace_changed());
+
+    let reset = session
+        .prepare_layout_reset(single_pane_layout(FIRST))
+        .unwrap();
+    let mut frame = native_frame(&mut session);
+    frame
+        .submit_native_layout_reset(&reset, binding, SURFACE)
+        .unwrap();
+    let mut replaced = commit_deferred(frame);
+    let [rebound] = replaced.native_root_continuations() else {
+        panic!("the cleared physical root must continue in the next epoch");
+    };
+    let successor = rebound.successor();
+    assert_eq!(rebound.predecessor(), binding);
+    assert_ne!(successor.window(), binding.window());
+    assert_eq!(successor.window_token(), binding.window_token());
+    assert!(replaced.workspace_changed());
+    assert!(replaced.take_native_effects().is_empty());
+    assert!(session.recognizes_native_binding(binding));
+    assert!(!session.is_current_native_binding(binding));
+
+    session.report_native_binding_quiescence(binding).unwrap();
+    commit_deferred(native_frame(&mut session));
+    assert!(!session.recognizes_native_binding(binding));
+    assert!(session.is_current_native_binding(successor));
+
+    let mut frame = native_frame(&mut session);
+    frame
+        .continue_deferred_close(request, *continuation, DeferredCloseDecision::Allow)
+        .unwrap();
+    assert_retired_close_replay(&commit_deferred(frame), &session);
+
+    let mut frame = native_frame(&mut session);
+    frame
+        .resolve_close(request, token, CloseDecision::Allow)
+        .unwrap();
+    assert_retired_close_replay(&commit_deferred(frame), &session);
 }
 
 #[test]

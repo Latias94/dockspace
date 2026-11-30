@@ -450,7 +450,15 @@ impl ViewportCoordinator {
     ) -> Result<(), ViewportCoordinatorError> {
         self.binding_cleanup
             .compact_terminal_binding_guard(binding, provider)
-            .map_err(binding_cleanup_error)
+            .map_err(binding_cleanup_error)?;
+        let window = binding.window();
+        if binding.epoch() < self.workspace_epoch && !self.recognizes_retired_native_window(window)
+        {
+            // Rebound windows lack a destruction observation for their predecessor.
+            // The last quiesced placement closes that incarnation's effect lane.
+            self.effects.retire_quiesced_native_close_effects(window);
+        }
+        Ok(())
     }
 
     /// Input terminal facts may name a current or still-retained exact incarnation.

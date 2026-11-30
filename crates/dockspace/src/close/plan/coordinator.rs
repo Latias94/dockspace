@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::platform::viewport::WindowBinding;
+use crate::ids::WorkspaceEpoch;
 
 use super::*;
 
@@ -1536,22 +1536,16 @@ impl<P> CloseCoordinator<P> {
         }
     }
 
-    /// Invalidates native close plans whose windows were detached by workspace replacement.
+    /// Invalidates native close plans in epochs superseded by workspace replacement.
     ///
-    /// The viewport coordinator now owns any remaining platform settlement.
-    /// Normal terminal-plan compaction releases both token indexes after publication.
-    pub(crate) fn invalidate_plans_for_detached_windows(
-        &mut self,
-        detached_windows: &BTreeSet<WindowBinding>,
-    ) {
-        if detached_windows.is_empty() {
-            return;
-        }
+    /// Even a continued window has a new binding. The viewport coordinator owns any
+    /// remaining platform settlement, and terminal plans release tokens after publication.
+    pub(crate) fn invalidate_native_plans_before_epoch(&mut self, epoch: WorkspaceEpoch) {
         for record in self.requests.values_mut() {
             if !record.plan.is_terminal()
                 && record
                     .native
-                    .is_some_and(|native| detached_windows.contains(&native.binding.window()))
+                    .is_some_and(|native| native.binding.epoch() < epoch)
             {
                 record.prepared_revoked = true;
                 record.plan.destruction = CloseDestructionState::None;

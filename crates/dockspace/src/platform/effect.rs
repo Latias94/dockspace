@@ -17,7 +17,7 @@ use crate::ids::WorkspaceEpoch;
 use crate::input::ingress::BackendIngressDrainReceipt;
 use crate::platform::provider::PlatformObservationLease;
 use crate::platform::viewport::{
-    CloseObservationGeneration, InventoryGeneration, ViewportBinding, ViewportRole,
+    CloseObservationGeneration, InventoryGeneration, ViewportBinding, ViewportRole, WindowBinding,
 };
 
 /// Monotonic identity of one exact platform side effect.
@@ -419,7 +419,7 @@ pub enum EffectIndeterminateReason {
     ProviderRestarted,
 }
 
-/// Why a request was invalidated before it reached the adapter.
+/// Why a request can no longer dispatch or settle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EffectInvalidation {
     /// A newer workspace epoch superseded the request.
@@ -432,6 +432,8 @@ pub enum EffectInvalidation {
     PreAdmissionCloseCleared,
     /// A close plan withdrew a resolution before it reached the adapter.
     NativeClosePlanChanged { request: CloseRequestId },
+    /// A replaced native close binding has no remaining producer or cleanup owner.
+    NativeCloseBindingQuiesced,
     /// The provider which owns this request's causal predecessor was replaced before dispatch.
     PlatformProviderReplaced { provider: PlatformObservationLease },
 }
@@ -883,6 +885,22 @@ impl EffectLedger {
             {
                 record.phase = EffectPhase::Invalidated {
                     cause: EffectInvalidation::WorkspaceReplaced { replacement_epoch },
+                };
+            }
+        }
+    }
+
+    /// Retires close effects after the replaced window binding has fully quiesced.
+    pub(super) fn retire_quiesced_native_close_effects(&mut self, window: WindowBinding) {
+        for record in self.records.values_mut() {
+            if !effect_phase_is_compactable(record.phase)
+                && record
+                    .request
+                    .native_close_edge()
+                    .is_some_and(|edge| edge.binding().window() == window)
+            {
+                record.phase = EffectPhase::Invalidated {
+                    cause: EffectInvalidation::NativeCloseBindingQuiesced,
                 };
             }
         }
