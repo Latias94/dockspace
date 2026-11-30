@@ -308,8 +308,9 @@ impl RectMotion {
     ///
     /// Springs inherit the sampled position and all four velocities; tweens
     /// inherit position and restart their fixed timeline. Repeating an unchanged
-    /// target and transition leaves that timeline intact. Changing settings uses
-    /// this same retarget rule. An immediate transition discards velocity.
+    /// target and transition preserves a running timeline and settles a finished
+    /// one. Changing settings uses this same retarget rule. An immediate
+    /// transition discards velocity.
     /// A saturated timestamp or a time before the trajectory start settles
     /// immediately at the new target.
     /// Numeric overflow explicitly settles to target and reports a constraint.
@@ -319,10 +320,10 @@ impl RectMotion {
             self.settle(target);
             return;
         }
-        if self.target == target && self.state.transition() == transition {
+        let current = self.sample(now);
+        if self.target == target && self.state.transition() == transition && current.is_active() {
             return;
         }
-        let current = self.sample(now);
         if current.rect == target && current.velocity == RectVelocity::ZERO {
             self.settle(target);
             return;
@@ -594,6 +595,24 @@ mod clock_tests {
                 rewound.retarget(new_target, transition, rewind);
                 assert_settled(&rewound, started, new_target);
             }
+        }
+    }
+
+    #[test]
+    fn unchanged_retarget_commits_naturally_completed_trajectory() {
+        let start = rect(0.0);
+        let target = rect(100.0);
+        let started = Duration::from_secs(1);
+        let midflight = started + Duration::from_millis(80);
+        let finished = Duration::from_secs(6);
+        for transition in TRANSITIONS {
+            let mut motion = RectMotion::new(start);
+            motion.retarget(target, transition, started);
+            assert!(motion.sample(midflight).is_active());
+            assert_settled(&motion, finished, target);
+
+            motion.retarget(target, transition, finished);
+            assert_settled(&motion, midflight, target);
         }
     }
 }

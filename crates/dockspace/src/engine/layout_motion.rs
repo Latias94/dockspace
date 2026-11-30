@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::*;
+use crate::ids::WorkspaceEpoch;
 use crate::motion::{MotionFrame, RectMotion, Transition};
 use crate::presentation::layout::TrackWeightOverride;
 use crate::presentation::scene::{ContainedLayoutProjection, SurfacePlanScene, TabBarSceneId};
@@ -11,6 +13,7 @@ use crate::presentation::scene::{ContainedLayoutProjection, SurfacePlanScene, Ta
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct LayoutMotionState {
     pub(super) frame: Option<MotionFrame>,
+    clock_is_discontinuous: bool,
     pub(super) surfaces: BTreeMap<SurfaceId, Arc<SurfaceMotionState>>,
     immediate_resizes: BTreeMap<SurfaceId, SurfaceMeasurementTicket>,
 }
@@ -22,6 +25,18 @@ pub(super) struct SurfaceMotionState {
     frame: MotionFrame,
     tracks: BTreeMap<ItemId, PaneMotion>,
     active: bool,
+}
+
+impl SurfaceMotionState {
+    fn belongs_to_epoch(&self, epoch: WorkspaceEpoch) -> bool {
+        self.target
+            .measurement_ticket()
+            .is_some_and(|ticket| ticket.workspace_epoch() == epoch)
+    }
+
+    fn sampled_clock_rewound(&self, now: Duration) -> bool {
+        self.active && now < self.frame.now
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,27 +60,58 @@ impl DockEngine {
     }
 
     pub(crate) fn set_motion_frame(&mut self, frame: MotionFrame) {
-        self.presentation_authority.motion.frame = Some(frame);
+        let motion = &mut self.presentation_authority.motion;
+        motion.clock_is_discontinuous = frame.now == Duration::MAX
+            || motion
+                .frame
+                .is_some_and(|previous| previous.now != Duration::MAX && frame.now < previous.now);
+        motion.frame = Some(frame);
+        self.prune_workspace_layout_motion();
+    }
+
+    pub(in crate::engine) fn prune_workspace_layout_motion(&mut self) {
         let requirements = &self.presentation_authority.presentation_requirements;
-        self.presentation_authority
-            .motion
-            .immediate_resizes
-            .retain(|surface, ticket| {
-                requirements
-                    .surface(*surface)
-                    .is_some_and(|current| current.ticket() == *ticket)
-            });
+        let motion = &mut self.presentation_authority.motion;
+        motion.immediate_resizes.retain(|surface, ticket| {
+            requirements
+                .surface(*surface)
+                .is_some_and(|current| current.ticket() == *ticket)
+        });
+        let scene = &self.presentation_authority.scene;
         let epoch = self.version.epoch();
         let workspace = &self.workspace;
+        let frame = motion.frame;
+        let instant = motion.clock_is_discontinuous
+            || frame.is_some_and(|frame| {
+                frame.settings.layout_transition(frame.preference) == Transition::Instant
+            });
+        motion.surfaces.retain(|&surface, state| {
+            let settles =
+                instant || frame.is_some_and(|frame| state.sampled_clock_rewound(frame.now));
+            workspace.surface(surface).is_some()
+                && state.belongs_to_epoch(epoch)
+                // Ready scenes still need their cached target for the next refresh.
+                && (!settles || scene.ready_candidate(surface).is_some())
+        });
+    }
+
+    pub(in crate::engine) fn discard_surface_layout_motion(&mut self, surface: SurfaceId) {
+        self.presentation_authority.motion.surfaces.remove(&surface);
+    }
+
+    pub(in crate::engine) fn prune_stale_layout_motion_coordinates(&mut self) {
+        let scene = &self.presentation_authority.scene;
+        let viewport = &self.viewport;
         self.presentation_authority
             .motion
             .surfaces
-            .retain(|surface, state| {
-                workspace.surface(*surface).is_some()
-                    && state
-                        .target
-                        .measurement_ticket()
-                        .is_some_and(|ticket| ticket.workspace_epoch() == epoch)
+            .retain(|&surface, state| {
+                scene.ready_candidate(surface).is_some()
+                    || Self::coordinate_capture_matches_current(
+                        state.coordinates,
+                        viewport.viewport(surface),
+                        viewport.surface_coordinate_authority(surface),
+                    )
             });
     }
 
@@ -74,7 +120,11 @@ impl DockEngine {
             .motion
             .surfaces
             .get(&surface)
-            .is_some_and(|state| state.active)
+            .is_some_and(|state| {
+                state.active
+                    && state.belongs_to_epoch(self.version.epoch())
+                    && self.workspace.surface(surface).is_some()
+            })
     }
 
     pub(super) fn motion_needs_refresh(&self, surface: SurfaceId) -> bool {
@@ -84,7 +134,7 @@ impl DockEngine {
         };
         frame.settings != state.frame.settings
             || frame.preference != state.frame.preference
-            || (state.active && frame.now != state.frame.now)
+            || (state.active && (motion.clock_is_discontinuous || frame.now != state.frame.now))
     }
 
     pub(super) fn cached_motion_target(
@@ -159,12 +209,10 @@ impl DockEngine {
                     .any(|root| root.projection().nodes.topology_has_composition())
             })
         };
-        let transition = if self
-            .presentation_authority
-            .motion
-            .immediate_resizes
-            .get(&surface)
-            == Some(&contribution.token.ticket())
+        let motion = &self.presentation_authority.motion;
+        let transition = if motion.clock_is_discontinuous
+            || old.is_some_and(|state| state.sampled_clock_rewound(frame.now))
+            || motion.immediate_resizes.get(&surface) == Some(&contribution.token.ticket())
             || self.interaction.active_surface() == Some(surface)
             || target.popup().visual_for_surface(surface).is_some()
             || target.contained_projection().is_some()
@@ -199,13 +247,6 @@ impl DockEngine {
             contribution.next_motion = Some(Arc::clone(old));
             return Ok(contribution);
         }
-        // A rewound frame may still be after the trajectory's start. Settle
-        // its tracks through the normal contribution path.
-        let transition = if old.is_some_and(|state| state.active && frame.now < state.frame.now) {
-            Transition::Instant
-        } else {
-            transition
-        };
         let prior_snapshot =
             std::cell::LazyCell::new(|| prior.map(presented_snapshot).unwrap_or_default());
         let target_main_root = self
@@ -223,10 +264,7 @@ impl DockEngine {
         let continuing = old.filter(|state| {
             state.coordinates == coordinates
                 && state.target.bounds() == target.bounds()
-                && state
-                    .target
-                    .measurement_ticket()
-                    .is_some_and(|ticket| ticket.workspace_epoch() == self.version.epoch())
+                && state.belongs_to_epoch(self.version.epoch())
         });
         let mut tracks = BTreeMap::new();
         let mut rectangles = BTreeMap::new();

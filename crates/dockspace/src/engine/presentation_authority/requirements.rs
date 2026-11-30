@@ -570,6 +570,8 @@ impl DockEngine {
                         .map(|projection| projection.stamp()),
                 );
         }
+        #[cfg(feature = "motion")]
+        self.prune_workspace_layout_motion();
         Ok(())
     }
 

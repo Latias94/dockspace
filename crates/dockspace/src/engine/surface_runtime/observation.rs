@@ -908,6 +908,8 @@ impl DockEngine {
             self.invalidate_surface_coordinate_scene(*surface)
                 .map_err(|source| Self::scene_revision_error(input, source))?;
         }
+        #[cfg(feature = "motion")]
+        self.prune_stale_layout_motion_coordinates();
         Ok(())
     }
 
@@ -921,7 +923,7 @@ impl DockEngine {
             Some(SurfaceScene::Bootstrap(_)) => false,
             None => return Err(SceneBuildError::SurfaceOutsideRoster { surface }),
         };
-        if has_paint_fallback {
+        let stamp = if has_paint_fallback {
             self.presentation_authority
                 .scene
                 .demote_to_stale(surface, StaleSurfaceSceneReason::CoordinateAuthorityChanged)
@@ -930,6 +932,9 @@ impl DockEngine {
                 surface,
                 BootstrapSurfaceSceneReason::CoordinateAuthorityChanged,
             )
-        }
+        }?;
+        #[cfg(feature = "motion")]
+        self.discard_surface_layout_motion(surface);
+        Ok(stamp)
     }
 }

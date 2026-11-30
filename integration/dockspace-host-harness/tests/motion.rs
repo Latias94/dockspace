@@ -3,20 +3,29 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
+use dockspace::close::CloseDecision;
+use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, ScaleFactor};
 use dockspace::model::{
     DockAnchor, DockEdge, DockFraction, DockPlacement, DockspaceAxis, DockspaceContainedLayout,
     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
     FloatingPresentationId, ItemId, RootId, SurfaceId,
 };
-use dockspace::motion::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
+use dockspace::motion::{MotionFrame, MotionMode, MotionPreference, MotionSettings, Transition};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
-    DockspaceSession, HostFrameReport, HostSurfaceCommitStatus,
+    DockspaceHostFrame, DockspaceRuntimeError, DockspaceSession, HostFrameReport, HostInputOutcome,
+    HostSurfaceCommitStatus,
+    native::{
+        HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativePointerRoster,
+        NativeReceiverAnswer, NativeSurfaceBinding, NativeWindowFacts, NativeWindowInputState,
+        NativeWindowPresentationState, NativeWorkAreaRoster,
+    },
     paint::{
-        DockspaceReceiverDescriptor, PaintedSurfaceOutput,
-        SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-        SurfacePresentationResult, SurfaceUnavailableReason, UniformSurfaceMetrics,
+        DockspaceReceiverDescriptor, PaintedSurfaceOutput, SurfaceMeasurementAnswer as Answer,
+        SurfaceMeasurementRequest as Question, SurfacePaintProgramOperation as Operation,
+        SurfacePaintProgramStep as Step, SurfacePresentationResult, SurfaceUnavailableReason,
+        TabListMenuMetrics, TabStripControlKind, TabStripControlMetric, TabStripControlMetrics,
+        TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
     },
     pointer::{
         DockspaceManipulationStatus, HostPointerCapture, HostPointerEvent, HostPointerInput,
@@ -61,6 +70,10 @@ fn paint(session: &mut DockspaceSession, motion: MotionFrame) -> (Sample, Painte
     let mut frame = session.begin_host_frame().unwrap();
     frame.set_motion(motion).unwrap();
     frame.measure_surface(SURFACE, metrics()).unwrap();
+    paint_measured(frame)
+}
+
+fn paint_measured(mut frame: DockspaceHostFrame<'_>) -> (Sample, PaintedSurfaceOutput) {
     let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
     let mut sample = Sample {
         panes: BTreeMap::new(),
@@ -128,18 +141,21 @@ fn present(session: &mut DockspaceSession, output: PaintedSurfaceOutput) {
     settle(session);
 }
 
-fn fixture() -> (DockspaceSession, Sample) {
+fn split_layout() -> DockspaceLayout {
     let content = DockspaceNode::equal_split(
         DockspaceAxis::Horizontal,
         [A, B, C].map(|item| DockspaceNode::tabs([item])),
     )
     .unwrap();
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+    DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
         DockspaceRootLayout::new(ROOT, content),
     )])
-    .unwrap();
-    let mut session = DockspaceSession::from_layout(layout, DockPolicy::default()).unwrap();
+    .unwrap()
+}
+
+fn fixture() -> (DockspaceSession, Sample) {
+    let mut session = DockspaceSession::from_layout(split_layout(), DockPolicy::default()).unwrap();
     let (before, output) = paint(&mut session, motion(0));
     present(&mut session, output);
     (session, before)
@@ -203,28 +219,183 @@ fn set_visibility(session: &mut DockspaceSession, item: ItemId, visible: bool) {
 
 fn active_visibility_reflow() -> (DockspaceSession, Sample) {
     let (mut session, _) = fixture();
-    set_visibility(&mut session, C, false);
-    let (_, output) = paint(&mut session, motion(1000));
-    present(&mut session, output);
-    let (moving, output) = paint(&mut session, motion(1080));
-    present(&mut session, output);
+    let moving = start_visibility_reflow(&mut session);
+    (session, moving)
+}
+
+fn start_visibility_reflow(session: &mut DockspaceSession) -> Sample {
+    set_visibility(session, C, false);
+    let (_, output) = paint(session, motion(1000));
+    present(session, output);
+    let (moving, output) = paint(session, motion(1080));
+    present(session, output);
     assert!(session.surface_motion_is_active(SURFACE));
     assert!(!moving.partition);
-    (session, moving)
+    moving
 }
 
 #[test]
 fn backward_frame_settles_layout_motion_before_presentation() {
+    for replace_clock in [false, true] {
+        let (mut session, _) = active_visibility_reflow();
+        let mut frame = session.begin_host_frame().unwrap();
+        frame.set_motion(motion(1040)).unwrap();
+        if replace_clock {
+            // Time moves forward again before paint, but is still behind the 1080 ms sample.
+            frame.set_motion(motion(1050)).unwrap();
+        }
+        frame.measure_surface(SURFACE, metrics()).unwrap();
+        let (settled, output) = paint_measured(frame);
+        assert!(!session.surface_motion_is_active(SURFACE));
+        assert!(settled.partition);
+        assert_eq!(settled.splitters, 1);
+        let splitter = &settled.splitter_receivers[0].0;
+        assert!(session.bind_presented_receiver(splitter).is_none());
+        present(&mut session, output);
+        assert!(session.bind_presented_receiver(splitter).is_some());
+    }
+}
+
+#[test]
+fn completed_reflow_survives_clock_rewind_and_settings_change() {
     let (mut session, _) = active_visibility_reflow();
-    // This sample is earlier than the preceding frame but later than the track start.
-    let (settled, output) = paint(&mut session, motion(1040));
-    assert!(!session.surface_motion_is_active(SURFACE));
-    assert!(settled.partition);
-    assert_eq!(settled.splitters, 1);
-    let splitter = &settled.splitter_receivers[0].0;
-    assert!(session.bind_presented_receiver(splitter).is_none());
+    let (finished, output) = paint(&mut session, motion(2000));
     present(&mut session, output);
-    assert!(session.bind_presented_receiver(splitter).is_some());
+    assert!(!session.surface_motion_is_active(SURFACE));
+    assert!(finished.partition);
+
+    let mut rewound = motion(1040);
+    rewound.settings.drop_preview = Transition::Instant;
+    let (sample, output) = paint(&mut session, rewound);
+    assert_eq!(sample.panes, finished.panes);
+    assert!(sample.partition);
+    assert_eq!(sample.splitters, finished.splitters);
+    assert!(!session.surface_motion_is_active(SURFACE));
+    present(&mut session, output);
+}
+
+#[test]
+fn session_recovers_from_saturated_layout_clock() {
+    let (mut session, moving) = active_visibility_reflow();
+    let saturated = MotionFrame {
+        now: Duration::MAX,
+        ..motion(1080)
+    };
+    let (finished, output) = paint(&mut session, saturated);
+    present(&mut session, output);
+    assert_ne!(finished.panes, moving.panes);
+    assert!(finished.partition);
+    assert!(!session.surface_motion_is_active(SURFACE));
+
+    let (recovered, output) = paint(&mut session, motion(1120));
+    present(&mut session, output);
+    assert_eq!(recovered.panes, finished.panes);
+    assert!(recovered.partition);
+    assert!(!session.surface_motion_is_active(SURFACE));
+
+    set_visibility(&mut session, C, true);
+    let (restarted, output) = paint(&mut session, motion(1160));
+    present(&mut session, output);
+    assert!(restarted.panes.contains_key(&C));
+    assert!(!restarted.partition);
+    assert!(session.surface_motion_is_active(SURFACE));
+}
+
+fn defer_motion(session: &mut DockspaceSession, motion: MotionFrame) {
+    let mut frame = session.begin_host_frame().unwrap();
+    frame.set_motion(motion).unwrap();
+    frame
+        .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
+        .unwrap();
+    assert!(frame.commit().unwrap().surface_commits().is_empty());
+}
+
+#[test]
+fn stale_reflow_survives_deferred_paint_until_layout_motion_is_disabled() {
+    let mut off = motion(1120);
+    off.settings.mode = MotionMode::Off;
+    for disable_before_visibility_change in [false, true] {
+        let (mut session, _) = active_visibility_reflow();
+        if disable_before_visibility_change {
+            let mut frame = session.begin_host_frame().unwrap();
+            frame.set_motion(off).unwrap();
+            frame.set_item_visibility_current(C, true).unwrap();
+            assert!(frame.commit().unwrap().workspace_changed());
+        } else {
+            set_visibility(&mut session, C, true);
+            defer_motion(&mut session, motion(1100));
+            assert!(session.surface_motion_is_active(SURFACE));
+            defer_motion(&mut session, off);
+        }
+        assert!(!session.surface_motion_is_active(SURFACE));
+
+        let (after, output) = paint(&mut session, off);
+        assert!(after.partition);
+        assert_eq!(after.splitters, 2);
+        present(&mut session, output);
+    }
+}
+
+#[test]
+fn invalid_deferred_clock_discards_stale_layout_motion() {
+    for now in [Duration::from_millis(1040), Duration::MAX] {
+        let (mut session, _) = active_visibility_reflow();
+        set_visibility(&mut session, C, true);
+        assert!(session.surface_motion_is_active(SURFACE));
+
+        defer_motion(
+            &mut session,
+            MotionFrame {
+                now,
+                ..motion(1080)
+            },
+        );
+        assert!(!session.surface_motion_is_active(SURFACE), "{now:?}");
+    }
+}
+
+#[test]
+fn resetting_the_layout_discards_motion_even_when_the_surface_id_is_reused() {
+    let (mut session, moving) = active_visibility_reflow();
+    let before = session.version();
+    let reset = session.prepare_layout_reset(split_layout()).unwrap();
+    let report = session
+        .begin_layout_reset_frame(&reset)
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert!(report.workspace_changed());
+    assert!(!session.version().is_same_epoch(before));
+    assert!(session.view().surface(SURFACE).is_some());
+    assert!(
+        session
+            .bind_presented_receiver(&moving.receivers[&A])
+            .is_none()
+    );
+    assert!(!session.surface_motion_is_active(SURFACE));
+}
+
+#[test]
+fn removing_a_surface_discards_motion_without_changing_the_workspace_epoch() {
+    let (mut session, _) = active_visibility_reflow();
+    let before = session.version();
+    let mut frame = session.begin_host_frame().unwrap();
+    frame.request_close_root_current(ROOT).unwrap();
+    let requested = frame.commit().unwrap();
+    let [HostInputOutcome::CloseRequested { plan, .. }] = requested.inputs() else {
+        panic!("the root close must publish its approval roster");
+    };
+
+    let mut frame = session.begin_host_frame().unwrap();
+    for item in plan.items() {
+        frame
+            .resolve_close(plan.request(), item.token(), CloseDecision::Allow)
+            .unwrap();
+    }
+    assert!(frame.commit().unwrap().workspace_changed());
+    assert!(session.version().is_same_epoch(before));
+    assert!(session.view().surface(SURFACE).is_none());
+    assert!(!session.surface_motion_is_active(SURFACE));
 }
 
 fn assert_unavailable_motion_stopped(session: &DockspaceSession, report: &HostFrameReport) {
@@ -283,6 +454,163 @@ fn unavailable_measurements_discard_layout_motion() {
     let (restored, output) = paint(&mut session, motion(1120));
     assert_eq!(restored.panes, moving.panes);
     present(&mut session, output);
+}
+
+fn native_motion_frame(session: &mut DockspaceSession) -> DockspaceHostFrame<'_> {
+    session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap()
+}
+
+fn native_visibility_reflow() -> (DockspaceSession, NativeSurfaceBinding) {
+    let mut policy = DockPolicy::default();
+    policy.set_allow_native_surfaces(true);
+    let mut session = DockspaceSession::from_layout(split_layout(), policy).unwrap();
+    session
+        .enable_managed_native_host(NativePointerRoster::Exact(Vec::new()))
+        .unwrap();
+    session
+        .configure_managed_native_capabilities(
+            NativeHostCapabilities::none_supported()
+                .with(NativeHostCapability::AuthoritativeInventory),
+        )
+        .unwrap();
+    session
+        .register_native_root(SURFACE, HostWindowToken::new(1))
+        .unwrap();
+    let registered = native_motion_frame(&mut session).commit().unwrap();
+    let [binding] = registered.native_bindings() else {
+        panic!("the external root must have one native binding");
+    };
+    let facts = NativeWindowFacts::live()
+        .with_content_size(PhysicalSize::new(960.0, 600.0).unwrap())
+        .with_native_scale_factor(ScaleFactor::new(1.0).unwrap())
+        .with_presentation_scale_factor(ScaleFactor::new(1.0).unwrap())
+        .with_input(NativeWindowInputState::ReceivesInput, None)
+        .with_presentation(NativeWindowPresentationState::Visible);
+    session
+        .report_managed_native_snapshot([(*binding, facts)], NativeWorkAreaRoster::Unknown)
+        .unwrap();
+    native_motion_frame(&mut session).commit().unwrap();
+    let (_, output) = paint(&mut session, motion(0));
+    present(&mut session, output);
+    start_visibility_reflow(&mut session);
+    (session, *binding)
+}
+
+fn minimize_window(session: &mut DockspaceSession, binding: NativeSurfaceBinding) {
+    session
+        .report_managed_native_snapshot(
+            [(
+                binding,
+                NativeWindowFacts::live()
+                    .with_presentation(NativeWindowPresentationState::Minimized),
+            )],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+}
+
+#[test]
+fn native_coordinate_invalidation_discards_layout_motion_without_measurement() {
+    let (mut session, binding) = native_visibility_reflow();
+    assert!(session.presented_surface(SURFACE).is_some());
+    minimize_window(&mut session, binding);
+    let report = native_motion_frame(&mut session).commit().unwrap();
+    assert!(report.surface_commits().is_empty());
+    assert!(session.presented_surface(SURFACE).is_none());
+    assert!(!session.surface_motion_is_active(SURFACE));
+}
+
+#[test]
+fn coordinate_authority_unavailable_discards_stale_layout_motion_on_measurement() {
+    let (mut session, binding) = native_visibility_reflow();
+    set_visibility(&mut session, C, true);
+    assert!(session.surface_motion_is_active(SURFACE));
+    minimize_window(&mut session, binding);
+    let report = native_motion_frame(&mut session).commit().unwrap();
+    assert!(report.surface_commits().is_empty());
+    assert!(!session.surface_motion_is_active(SURFACE));
+
+    let mut frame = native_motion_frame(&mut session);
+    frame.measure_surface(SURFACE, metrics()).unwrap();
+    let report = frame.commit().unwrap();
+    assert_unavailable_motion_stopped(&session, &report);
+}
+
+fn measure_popup(frame: &mut DockspaceHostFrame<'_>, popup_bounds: LogicalRect) {
+    let dock_bounds = LogicalRect::new(0.0, 0.0, 960.0, 600.0).unwrap();
+    let controls = TabStripControlMetrics::new(0.0)
+        .unwrap()
+        .with_tab_list_menu(
+            TabStripControlMetric::new(20.0, TabStripControlPlacement::ReservedTrailing).unwrap(),
+        );
+    let strip = TabStripMetrics::new(0.0, 0.0)
+        .unwrap()
+        .with_after_tabs_width(512.0)
+        .unwrap()
+        .with_controls(controls)
+        .with_tab_list_menu(TabListMenuMetrics::new(24.0, 8.0, 8.0, 2.0, 92.0, 10.0).unwrap());
+    frame
+        .measure_surface_with(SURFACE, |question| {
+            Ok::<_, DockspaceRuntimeError>(match question {
+                Question::DockBounds { .. } => Answer::Bounds(dock_bounds),
+                Question::PopupPlaneBounds { .. } => Answer::Bounds(popup_bounds),
+                Question::PaneSizing { .. } => {
+                    Answer::PaneSizing(LogicalSize::new(40.0, 30.0).unwrap().into())
+                }
+                Question::TabIntrinsic { .. } => Answer::TabIntrinsic(80.0),
+                Question::TabStrip { .. } => Answer::TabStrip(strip),
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn unavailable_popup_geometry_discards_layout_motion() {
+    let (mut session, _) = fixture();
+    set_visibility(&mut session, C, false);
+    for now in [1000, 1080] {
+        let mut frame = session.begin_host_frame().unwrap();
+        frame.set_motion(motion(now)).unwrap();
+        measure_popup(
+            &mut frame,
+            LogicalRect::new(0.0, 0.0, 960.0, 600.0).unwrap(),
+        );
+        let (_, output) = paint_measured(frame);
+        present(&mut session, output);
+    }
+    assert!(session.surface_motion_is_active(SURFACE));
+
+    let mut frame = session.begin_host_frame().unwrap();
+    let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+    let mut open = None;
+    plan.visit_surface_program(|step| {
+        if let Step::Operation {
+            operation: Operation::TabStripControl(control),
+            ..
+        } = step
+            && control.kind() == TabStripControlKind::TabListMenu
+            && open.is_none()
+        {
+            open = plan.prepare_tab_strip_control_activation(control);
+        }
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    frame.commit().unwrap();
+
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .submit_surface_action(open.expect("the moving tab bar has a menu control"))
+        .unwrap();
+    // The popup plane excludes the menu's anchor, while dock layout bounds stay valid.
+    measure_popup(
+        &mut frame,
+        LogicalRect::new(0.0, 100.0, 260.0, 80.0).unwrap(),
+    );
+    let report = frame.commit().unwrap();
+    assert_unavailable_motion_stopped(&session, &report);
 }
 
 #[test]
