@@ -516,33 +516,44 @@ impl Driver<'_> {
                 .ok_or_else(|| format!("no two unobstructed outside points in {work_area:?}"))?;
         self.desktop.move_pointer(source)?;
         let hovered = self.pointer(root, source, false)?;
-        self.while_pressed(|| {
+        let provisional_retirement = self.while_pressed(|| {
             let pressed = self.pointer(&hovered, source, true)?;
             let threshold = threshold(&pressed, tab, source, outside);
             self.desktop.move_pointer(threshold)?;
             let started = self.pointer(&pressed, threshold, true)?;
             self.desktop.move_pointer(outside)?;
             let ingress = self.pointer(&started, outside, true)?;
-            self.desktop.move_pointer(routed)?;
-            let routed_output = self.pointer(&ingress, routed, true)?;
-            let preview = if native_drag_preview_observation(&routed_output.output.tree)? {
-                routed_output
+            let preview = if native_drag_preview_observation(&ingress.output.tree)? {
+                ingress
             } else {
                 self.scene(
                     ViewportId::ROOT,
-                    routed_output.sequence(),
+                    ingress.sequence(),
                     "presented native drag preview",
                     native_drag_preview_observation,
                 )?
             };
+            let provisional = self.wait("visible X11 provisional window", || {
+                self.desktop.provisional_window()
+            })?;
+            // Placement-only motion is consumed without another source egui pass.
+            self.desktop.move_pointer(routed)?;
+            let followed = self.wait("provisional window follows the held pointer", || {
+                Ok(self.desktop.provisional_window()?.filter(|window| {
+                    window.window == provisional.window
+                        && (window.bounds.min_x != provisional.bounds.min_x
+                            || window.bounds.min_y != provisional.bounds.min_y)
+                }))
+            })?;
             self.desktop.assert_pointer(routed, Some(true))?;
             eprintln!(
-                "physical-smoke: held drag-out preview at {:?}",
-                preview.output.key
+                "physical-smoke: held drag-out preview at {:?}; provisional XID {} moved from {:?} to {:?}",
+                preview.output.key, provisional.window, provisional.bounds, followed.bounds
             );
-            Ok(())
+            self.desktop.watch_destroy(provisional.window)
         })?;
-        self.desktop.assert_pointer(routed, Some(false))
+        self.desktop.assert_pointer(routed, Some(false))?;
+        provisional_retirement.wait(self.deadline)
     }
 
     fn drag_back(&self, child: &Scene, mode: Mode) -> Result<(), String> {

@@ -319,7 +319,7 @@ the applications once in the native workspace's target directory and runs:
 - Both editor input drivers with persistence and Root continuity enabled.
 - Programmatic native redock and all three native close policies.
 - Fatal multiwindow teardown followed by a new host and fresh docking commands.
-- Physical X11/XTest drag-out and redock.
+- Physical X11/XTest drag-out and redock. The driver checks the source presentation when the drag leaves the Root, then observes the same provisional XID following the held pointer and its `DestroyNotify` after release. It finishes by redocking and verifying retirement of the managed child.
 - A separate isolated Sway job runs official-host physical docking, content
   input and a real output scale change, plus the fork-backed native editor's
   seven local/contained docking journeys. It retains logs and screenshots.

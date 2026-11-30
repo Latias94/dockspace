@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::Event;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeWindowAttributesAux,
     ConnectionExt as _, EventMask, GetPropertyReply, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    KeyButMask, MOTION_NOTIFY_EVENT, Window,
+    KeyButMask, MOTION_NOTIFY_EVENT, MapState, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 
 use super::super::assertions::{PhysicalBounds, PhysicalPoint};
@@ -36,7 +37,7 @@ impl std::fmt::Debug for StationaryInputBlocker {
 
 impl StationaryInputBlocker {
     pub(in super::super) fn new(point: PhysicalPoint) -> Result<Self, String> {
-        use x11rb::protocol::xproto::{CreateWindowAux, MapState, WindowClass};
+        use x11rb::protocol::xproto::CreateWindowAux;
 
         let (connection, screen) = x11rb::connect(None).map_err(|error| error.to_string())?;
         let root = connection.setup().roots[screen].root;
@@ -230,24 +231,7 @@ impl X11Desktop {
         let current_pid = std::process::id();
         let mut records = Vec::new();
         for window in windows {
-            let pid = match self.optional_u32_property(
-                window,
-                self.atoms.net_wm_pid,
-                AtomEnum::CARDINAL.into(),
-                1,
-                "_NET_WM_PID",
-            )? {
-                None => None,
-                Some(values) => match values.as_slice() {
-                    [pid] => Some(*pid),
-                    _ => {
-                        return Err(format!(
-                            "_NET_WM_PID on X11 window {window} must contain exactly one CARDINAL"
-                        ));
-                    }
-                },
-            };
-            if pid != Some(current_pid) {
+            if self.window_pid(window)? != Some(current_pid) {
                 continue;
             }
             records.push(WindowRecord {
@@ -257,6 +241,62 @@ impl X11Desktop {
             });
         }
         Ok(records)
+    }
+
+    pub(super) fn provisional_window(&self) -> Result<Option<WindowRecord>, String> {
+        let tree = self
+            .connection
+            .query_tree(self.root)
+            .map_err(|error| format!("query X11 root children: {error}"))?
+            .reply()
+            .map_err(|error| format!("read X11 root children: {error}"))?;
+        let mut provisional = None;
+        for window in tree.children {
+            let attributes = self
+                .connection
+                .get_window_attributes(window)
+                .map_err(|error| format!("query X11 window {window}: {error}"))?;
+            let attributes = match attributes.reply() {
+                Ok(attributes) => attributes,
+                Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => {
+                    continue;
+                }
+                Err(error) => return Err(format!("read X11 window {window}: {error}")),
+            };
+            if !attributes.override_redirect
+                || attributes.map_state != MapState::VIEWABLE
+                || attributes.class != WindowClass::INPUT_OUTPUT
+                || self.window_pid(window)? != Some(std::process::id())
+            {
+                continue;
+            }
+            if provisional.is_some() {
+                return Err("more than one visible provisional X11 window".into());
+            }
+            provisional = Some(WindowRecord {
+                window,
+                title: self.window_title(window)?,
+                bounds: self.window_bounds(window)?,
+            });
+        }
+        Ok(provisional)
+    }
+
+    fn window_pid(&self, window: Window) -> Result<Option<u32>, String> {
+        let property = self.optional_u32_property(
+            window,
+            self.atoms.net_wm_pid,
+            AtomEnum::CARDINAL.into(),
+            1,
+            "_NET_WM_PID",
+        )?;
+        match property.as_deref() {
+            None => Ok(None),
+            Some([pid]) => Ok(Some(*pid)),
+            Some(_) => Err(format!(
+                "_NET_WM_PID on X11 window {window} must contain exactly one CARDINAL"
+            )),
+        }
     }
 
     pub(super) fn work_area(&self) -> Result<PhysicalBounds, String> {
