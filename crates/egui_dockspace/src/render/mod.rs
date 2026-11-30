@@ -19,6 +19,8 @@ mod menu_input;
 #[cfg(feature = "motion")]
 mod motion;
 mod presentation_menu;
+#[cfg(feature = "native-render-support")]
+pub(crate) mod provisional;
 mod splitters;
 mod tab_chrome;
 mod tab_close;
@@ -459,19 +461,48 @@ pub(crate) struct ProductPaintOutput {
     pub(crate) transient_visuals_complete: bool,
 }
 
+pub(crate) struct SurfaceInput<'a> {
+    pub(crate) config: &'a DockInputConfig,
+    pub(crate) authority: PointerActionAuthority,
+    #[cfg(feature = "native-render-support")]
+    pub(crate) drag_visual: super::native_support::NativeDragVisual,
+    #[cfg(feature = "native-render-support")]
+    pub(crate) scroll_registrar: Option<&'a mut super::native_support::NativeScrollRegistrar<'a>>,
+}
+
+impl<'a> SurfaceInput<'a> {
+    pub(crate) const fn new(
+        config: &'a DockInputConfig,
+        authority: PointerActionAuthority,
+    ) -> Self {
+        Self {
+            config,
+            authority,
+            #[cfg(feature = "native-render-support")]
+            drag_visual: super::native_support::NativeDragVisual::Surface,
+            #[cfg(feature = "native-render-support")]
+            scroll_registrar: None,
+        }
+    }
+}
+
 pub(crate) fn paint_surface(
     ui: &mut Ui,
     instance_id: Id,
     plan: SurfacePaintPlan<'_>,
     panes: &mut dyn PaneView,
     style: &DockStyle,
-    input: &DockInputConfig,
     mut resources: PaintResources,
-    pointer_authority: PointerActionAuthority,
-    #[cfg(feature = "native-render-support")] scroll_registrar: Option<
-        &mut dyn FnMut(&Ui, egui::Rect, Id) -> (Id, egui::LayerId),
-    >,
+    input: SurfaceInput<'_>,
 ) -> Result<ProductPaintOutput, DockspaceRuntimeError> {
+    let pointer_authority = input.authority;
+    #[cfg(feature = "native-render-support")]
+    let (external_preview, keep_source) = (
+        input.drag_visual != super::native_support::NativeDragVisual::Surface,
+        input.drag_visual == super::native_support::NativeDragVisual::ExistingWindow,
+    );
+    #[cfg(not(feature = "native-render-support"))]
+    let (external_preview, keep_source) = (false, false);
     actions::observe_pointer_focus(ui);
     presentation_menu::invalidate_stale(ui, instance_id, plan);
     prepare_menu_layer(ui, instance_id, plan.surface());
@@ -515,7 +546,7 @@ pub(crate) fn paint_surface(
             plan,
             panes,
             style,
-            input,
+            input: input.config,
             visuals,
             resources: &resources,
             pane_focus_request,
@@ -531,7 +562,7 @@ pub(crate) fn paint_surface(
             #[cfg(test)]
             drop_target_observations: &mut drop_target_observations,
             #[cfg(feature = "native-render-support")]
-            scroll_registrar,
+            scroll_registrar: input.scroll_registrar,
             #[cfg(feature = "native-render-support")]
             scroll_receivers: &mut scroll_receivers,
             #[cfg(not(feature = "native-render-support"))]
@@ -606,6 +637,12 @@ pub(crate) fn paint_surface(
                         operation,
                         paint,
                     } => {
+                        // The moving Child is itself the visual for this payload.
+                        let paint = if keep_source {
+                            SurfacePaintDisposition::Visible
+                        } else {
+                            paint
+                        };
                         let visual_context = match root.kind() {
                             SurfacePaintProgramRootKind::Main => tabs::RootVisualContext::Main,
                             SurfacePaintProgramRootKind::Contained(record) => {
@@ -634,7 +671,8 @@ pub(crate) fn paint_surface(
                         tab_chrome::paint_menu(&mut context, menu, paint);
                     }
                     SurfacePaintProgramStep::DragPreview(preview) => {
-                        let drag_preview_painted = paint_preview(&mut context, preview);
+                        let drag_preview_painted =
+                            paint_preview(&mut context, preview, external_preview);
                         transient_visuals_complete &= drag_preview_painted;
                         if context.pointer_authority.supports_preview_gestures()
                             && drag_preview_painted
@@ -663,7 +701,9 @@ pub(crate) fn paint_surface(
                         }
                     }
                     SurfacePaintProgramStep::DragDecoration(decoration) => {
-                        drag_feedback::paint(&mut context, decoration);
+                        if !keep_source {
+                            drag_feedback::paint(&mut context, decoration);
+                        }
                     }
                     SurfacePaintProgramStep::InteractionFeedback => {
                         // Native controls have already consumed their ordered
@@ -678,7 +718,7 @@ pub(crate) fn paint_surface(
                                 let index = state.events.iter().position(|event| {
                                     matches!(event,
                                         egui::Event::Key { key, modifiers, pressed: true, .. }
-                                            if input.cancel_matches(*key, *modifiers)
+                                            if input.config.cancel_matches(*key, *modifiers)
                                     )
                                 })?;
                                 match state.events.remove(index) {
@@ -896,6 +936,7 @@ fn paint_surface_program_operation(
 fn paint_preview(
     context: &mut RenderContext<'_, '_, '_>,
     preview: DockspaceDragPreview<'_>,
+    native_preview_visible: bool,
 ) -> bool {
     let ui = &*context.ui;
     let plan = context.plan;
@@ -910,7 +951,10 @@ fn paint_preview(
     if !painter.is_visible() {
         return false;
     }
-    if !drop_feedback::paint(context, preview, rect) && !preview.is_layout_projected() {
+    let external =
+        native_preview_visible && matches!(visual, DockspacePreviewVisual::Native { .. });
+    if !external && !drop_feedback::paint(context, preview, rect) && !preview.is_layout_projected()
+    {
         painter.extend([
             Shape::rect_filled(rect, 2.0, context.visuals.drop_fill),
             Shape::rect_stroke(

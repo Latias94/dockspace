@@ -294,8 +294,11 @@ fn run_surface_frame_with_overlay<P: PaneView>(
             ui,
             panes,
             &DockStyle::default(),
-            &egui_dockspace::DockInputConfig::default(),
-            &mut register_scroll_candidate,
+            native_support::NativePaintOptions {
+                input: &egui_dockspace::DockInputConfig::default(),
+                drag_visual: native_support::NativeDragVisual::Surface,
+                scroll_registrar: &mut register_scroll_candidate,
+            },
         )
         .expect("native surface paints");
         receivers = painted.receivers().collect();
@@ -461,8 +464,11 @@ fn native_paint_delivers_a_focus_handoff_packet_to_only_the_new_editor() {
                 ui,
                 editors,
                 &style,
-                &egui_dockspace::DockInputConfig::default(),
-                &mut register,
+                native_support::NativePaintOptions {
+                    input: &egui_dockspace::DockInputConfig::default(),
+                    drag_visual: native_support::NativeDragVisual::Surface,
+                    scroll_registrar: &mut register,
+                },
             )
             .unwrap();
             assert!(paint.had_ready_plan());

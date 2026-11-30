@@ -694,6 +694,22 @@ impl<'a> DockspaceGridView<'a> {
         self.children.len()
     }
 
+    /// Resolves the grid dimensions using the core's usual sizing rule.
+    ///
+    /// `gap` is the logical splitter thickness. Negative or nonfinite gaps
+    /// are treated as zero. Fixed dimensions are independent of the offer.
+    #[must_use]
+    pub fn dimensions_for(self, offered: crate::geometry::LogicalSize, gap: f64) -> (usize, usize) {
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        let shape = crate::presentation::layout::resolve_grid_shape(
+            self.shape,
+            self.child_count(),
+            offered,
+            gap,
+        );
+        (shape.rows, shape.columns)
+    }
+
     /// Visits every real child in durable row-major order, including hidden children.
     pub fn children(
         self,

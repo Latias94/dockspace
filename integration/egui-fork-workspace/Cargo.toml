@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "../../crates/egui_dockspace_native",
+    "dockspace-native-platform",
     "../egui-native-smoke",
     "../egui-fork-product-harness",
 ]

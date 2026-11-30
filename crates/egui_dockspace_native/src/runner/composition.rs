@@ -445,8 +445,11 @@ mod tests {
                             &mut child,
                             &mut panes,
                             &DockStyle::default(),
-                            &egui_dockspace::DockInputConfig::default(),
-                            &mut scroll,
+                            native_support::NativePaintOptions {
+                                input: &egui_dockspace::DockInputConfig::default(),
+                                drag_visual: native_support::NativeDragVisual::Surface,
+                                scroll_registrar: &mut scroll,
+                            },
                         )
                         .unwrap(),
                     );
@@ -727,8 +730,11 @@ mod tests {
                             &mut child,
                             &mut Panes,
                             &style,
-                            &egui_dockspace::DockInputConfig::default(),
-                            &mut scroll,
+                            native_support::NativePaintOptions {
+                                input: &egui_dockspace::DockInputConfig::default(),
+                                drag_visual: native_support::NativeDragVisual::Surface,
+                                scroll_registrar: &mut scroll,
+                            },
                         )
                         .unwrap(),
                     );

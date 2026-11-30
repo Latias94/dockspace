@@ -38,16 +38,31 @@ impl NativeSurfacePaint {
     }
 }
 
+pub(crate) struct NativePaintInput<'a> {
+    pub(crate) config: &'a DockInputConfig,
+    pub(crate) drag_visual: native_support::NativeDragVisual,
+}
+
+impl<'a> From<&'a DockInputConfig> for NativePaintInput<'a> {
+    fn from(config: &'a DockInputConfig) -> Self {
+        Self {
+            config,
+            drag_visual: native_support::NativeDragVisual::Surface,
+        }
+    }
+}
+
 /// Paints one surface with the shared renderer and retains its exact scroll identities.
-pub(crate) fn paint_surface(
+pub(crate) fn paint_surface<'a>(
     frame: &mut DockspaceHostFrame<'_>,
     instance: egui::Id,
     surface: SurfaceId,
     ui: &mut egui::Ui,
     panes: &mut dyn PaneView,
     style: &DockStyle,
-    input: &DockInputConfig,
+    input: impl Into<NativePaintInput<'a>>,
 ) -> Result<NativeSurfacePaint, NativeRuntimeError> {
+    let input = input.into();
     let mut scroll_identities = Vec::new();
     let mut register_scroll_candidate = |ui: &egui::Ui, rect: egui::Rect, id: egui::Id| {
         let identity = ui.register_scroll_hit_candidate(rect, id);
@@ -61,8 +76,11 @@ pub(crate) fn paint_surface(
         ui,
         panes,
         style,
-        input,
-        &mut register_scroll_candidate,
+        native_support::NativePaintOptions {
+            input: input.config,
+            drag_visual: input.drag_visual,
+            scroll_registrar: &mut register_scroll_candidate,
+        },
     )?;
     if inner.scroll_receivers().len() != scroll_identities.len()
         || !inner

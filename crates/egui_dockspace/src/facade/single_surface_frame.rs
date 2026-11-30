@@ -282,11 +282,8 @@ impl SingleSurfaceFrameContext<'_> {
                 plan,
                 panes,
                 self.style,
-                &self.pointer.input(),
                 resources,
-                self.pointer_authority,
-                #[cfg(feature = "native-render-support")]
-                None,
+                render::SurfaceInput::new(&self.pointer.input(), self.pointer_authority),
             )?),
             SurfaceWork::Deferred(_) => {
                 render::release_host_keys(ui, self.instance, self.surface, Vec::new());

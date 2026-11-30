@@ -15,6 +15,7 @@ fn area(top: f64) -> DisplayArea {
         display: PhysicalRect::new(-100.0, -100.0, 100.0, 100.0).unwrap(),
         work_area: PhysicalRect::new(-100.0, top, 100.0, -top).unwrap(),
         scale: ScaleFactor::new(1.5).unwrap(),
+        frame_insets: None,
     }
 }
 

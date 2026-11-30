@@ -396,6 +396,45 @@ impl NativeSurfacePaint {
     }
 }
 
+/// Draws the current payload into a passive native drag preview.
+///
+/// A subtree retains its selected tabs, splits and grid tracks. An item pulled
+/// from a tab group gets its own tab strip. No surface receipts are produced.
+pub fn paint_dragged_content(
+    ui: &mut Ui,
+    style: &DockStyle,
+    panes: &mut dyn PaneView,
+    item: Option<ItemId>,
+    subtree: Option<dockspace::model::DockspaceNodeView<'_>>,
+) {
+    render::provisional::paint(ui, style, panes, item, subtree);
+}
+
+/// Registers the framework hit identity for a scroll receiver.
+pub type NativeScrollRegistrar<'a> = dyn FnMut(&Ui, egui::Rect, Id) -> (Id, egui::LayerId) + 'a;
+
+/// Where the host is displaying this surface's committed native drag.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDragVisual {
+    /// Use the ordinary in-surface drag feedback.
+    #[default]
+    Surface,
+    /// A separate passive OS window is showing the drag.
+    Provisional,
+    /// This already-managed child is moving with the drag and showing its content.
+    ExistingWindow,
+}
+
+/// Native input and visual information for a surface paint pass.
+pub struct NativePaintOptions<'a> {
+    /// Docking input preferences for this surface.
+    pub input: &'a crate::DockInputConfig,
+    /// The native window displaying this surface's tear-off preview, if any.
+    pub drag_visual: NativeDragVisual,
+    /// Registers the scroll hit identity used by the native host.
+    pub scroll_registrar: &'a mut NativeScrollRegistrar<'a>,
+}
+
 /// Paints one ready surface using the same renderer as the ordinary product
 /// facade. Semantic actions retain their event origins across egui discarded
 /// passes. Paint completion, receiver declarations, and pane-focus observations
@@ -407,8 +446,7 @@ pub fn paint_surface(
     ui: &mut Ui,
     panes: &mut dyn PaneView,
     style: &DockStyle,
-    input: &crate::DockInputConfig,
-    scroll_registrar: &mut dyn FnMut(&Ui, egui::Rect, Id) -> (Id, egui::LayerId),
+    options: NativePaintOptions<'_>,
 ) -> Result<NativeSurfacePaint, DockspaceError> {
     let viewport_id = ui.ctx().viewport_id();
     let cumulative_pass_nr = ui
@@ -457,10 +495,13 @@ pub fn paint_surface(
         plan,
         panes,
         style,
-        input,
         render::PaintResources::default(),
-        render::PointerActionAuthority::ExternalJournal,
-        Some(scroll_registrar),
+        render::SurfaceInput {
+            config: options.input,
+            authority: render::PointerActionAuthority::ExternalJournal,
+            drag_visual: options.drag_visual,
+            scroll_registrar: Some(options.scroll_registrar),
+        },
     )
     .map_err(DockspaceError::from_detail)?;
     Ok(NativeSurfacePaint {

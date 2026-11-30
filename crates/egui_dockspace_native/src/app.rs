@@ -501,6 +501,10 @@ impl<P> AppState<P> {
         )
     }
 
+    pub(crate) fn child_decorations(&self) -> bool {
+        self.child_options.decorations.unwrap_or(true)
+    }
+
     fn pending_work(&self) -> NativePendingWork {
         let mut pending = self.host_work;
         pending.include(NativeWaitReason::Stopped, self.error.is_some());

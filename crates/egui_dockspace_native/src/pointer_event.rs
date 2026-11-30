@@ -116,6 +116,13 @@ pub(crate) struct NativePointerState {
 }
 
 impl NativePointerState {
+    pub(crate) fn pointer_for_event(&self, event: &WindowEvent) -> Option<PointerId> {
+        match self.translator.devices.get(&pointer_device(event)?)? {
+            NativePointerDeviceEntry::Live(device) => Some(device.pointer),
+            NativePointerDeviceEntry::Removed => None,
+        }
+    }
+
     /// Records ordered input for a window still owned by this exact binding.
     /// Returns whether the session accepted new input.
     /// Commit earlier input before delivering an ordered keyboard shortcut.

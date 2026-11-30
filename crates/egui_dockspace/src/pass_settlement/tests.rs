@@ -142,11 +142,11 @@ fn stage_surface(
         plan,
         &mut SettlementPane,
         &DockStyle::default(),
-        &crate::DockInputConfig::default(),
         render::PaintResources::default(),
-        PointerActionAuthority::HostJournal,
-        #[cfg(feature = "native-render-support")]
-        None,
+        render::SurfaceInput::new(
+            &crate::DockInputConfig::default(),
+            PointerActionAuthority::HostJournal,
+        ),
     )
     .expect("the ordinary product renderer executes the surface");
     assert!(painted.local_actions.is_empty());

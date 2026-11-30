@@ -12,7 +12,7 @@ use dockspace_winit::{MultiWindowRepaintScheduler, native::NativeWindowHost};
 use egui::{Context, Id, Ui, ViewportId};
 use egui_dockspace::{
     PaneView,
-    winit::{AccessKitEvent, RepaintRequest, WgpuRenderer, WinitError},
+    winit::{AccessKitEvent, AccessKitWindowEvent, RepaintRequest, WgpuRenderer, WinitError},
 };
 use winit::{
     application::ApplicationHandler,
@@ -24,6 +24,7 @@ use winit::{
 mod composition;
 mod lifecycle;
 mod paint;
+mod provisional;
 
 use lifecycle::ManagedWindow;
 
@@ -277,6 +278,8 @@ impl<'a, A: NativeMultiviewApp> NativeDockspaceRunner<'a, A> {
             effect_results: VecDeque::new(),
             pointer: Default::default(),
             work_areas: Default::default(),
+            provisional: None,
+            moving_child: None,
         })
     }
 
@@ -290,6 +293,8 @@ struct NativeDockspaceRunner<'a, A> {
     // Drop WGPU surfaces before the last physical window owners.
     renderer: Option<WgpuRenderer>,
     windows: NativeWindowHost<ManagedWindow>,
+    provisional: Option<provisional::ProvisionalWindow>,
+    moving_child: Option<provisional::MovingChild>,
     app: &'a mut A,
     options: NativeRunOptions,
     context: Context,
@@ -343,6 +348,18 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             })
     }
 
+    fn window_for_viewport(&self, viewport: ViewportId) -> Option<WindowId> {
+        if let Some(window) = self
+            .provisional
+            .as_ref()
+            .filter(|window| window.wants_visible && window.integration.viewport_id() == viewport)
+        {
+            return Some(window.window.id());
+        }
+        let binding = self.binding_for_viewport(viewport)?;
+        Some(self.windows.windows().get(binding)?.window.id())
+    }
+
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: NativeRuntimeError) {
         let mut state = self.app.dockspace().state.borrow_mut();
         let kind = error.kind();
@@ -373,6 +390,20 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
         let due: Vec<_> = self.repaint.take_due(Instant::now()).collect();
         for id in due {
+            if let Some(window) = self
+                .provisional
+                .as_ref()
+                .filter(|window| window.window.id() == id)
+            {
+                if window.wants_visible {
+                    if window.visible {
+                        window.window.request_redraw();
+                    } else {
+                        self.draw_provisional();
+                    }
+                }
+                continue;
+            }
             let Some(window) = self
                 .windows
                 .windows()
@@ -433,20 +464,25 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeEvent) {
         match event.0 {
             UserEvent::Repaint(request) if request.is_current(&self.context) => {
-                if let Some(id) =
-                    self.binding_for_viewport(request.viewport_id())
-                        .and_then(|binding| {
-                            self.windows
-                                .windows()
-                                .get(binding)
-                                .map(|record| record.window.id())
-                        })
-                {
+                if let Some(id) = self.window_for_viewport(request.viewport_id()) {
                     self.repaint.for_window(id).request(request.deadline());
                 }
             }
             UserEvent::AccessKit(event) => {
-                if let Some(binding) = self.windows.windows().binding(event.window_id)
+                if self
+                    .provisional
+                    .as_ref()
+                    .is_some_and(|window| window.window.id() == event.window_id)
+                {
+                    // The adapter for an adoptable window already exists, but semantic
+                    // accessibility actions begin only once the window is managed.
+                    if matches!(
+                        event.window_event,
+                        AccessKitWindowEvent::InitialTreeRequested
+                    ) {
+                        self.context.enable_accesskit();
+                    }
+                } else if let Some(binding) = self.windows.windows().binding(event.window_id)
                     && let Some(state) = self.windows.window_mut(binding)
                     && state
                         .integration

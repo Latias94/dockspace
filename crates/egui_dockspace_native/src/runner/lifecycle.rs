@@ -20,7 +20,7 @@ use dockspace::{
 };
 use dockspace_winit::{
     MouseInput,
-    native::{observe_window, window_attributes},
+    native::{observe_window, request_outer_bounds, window_attributes},
 };
 use egui::ViewportInfo;
 use egui_dockspace::winit::{WgpuRendererOptions, WinitIntegration};
@@ -48,9 +48,36 @@ pub(super) struct ManagedWindow {
     close_ack: Option<NativeCloseEffectAcknowledgement>,
     options: NativeChildWindowOptions,
     title: String,
+    adopted: bool,
 }
 
 impl ManagedWindow {
+    fn new(
+        window: Arc<Window>,
+        integration: WinitIntegration,
+        role: NativeSurfaceRole,
+        prepared: bool,
+    ) -> Self {
+        Self {
+            window,
+            integration,
+            last_viewport: ViewportInfo::default(),
+            commands: Vec::new(),
+            mouse: MouseInput::default(),
+            role,
+            prepared,
+            create: None,
+            input: NativeWindowInputState::ReceivesInput,
+            input_ack: None,
+            close: NativeCloseState::Clear,
+            close_pending: false,
+            close_ack: None,
+            options: NativeChildWindowOptions::default(),
+            title: String::new(),
+            adopted: false,
+        }
+    }
+
     fn facts(&self, placement_pending: bool) -> Result<NativeWindowFacts, NativeRuntimeError> {
         let scale =
             self.window.scale_factor() * f64::from(self.integration.context().zoom_factor());
@@ -198,29 +225,26 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         role: NativeSurfaceRole,
         prepared: bool,
     ) -> ManagedWindow {
+        let integration = self.window_integration(event_loop, &window, viewport, true);
+        ManagedWindow::new(window, integration, role, prepared)
+    }
+
+    pub(super) fn window_integration(
+        &self,
+        event_loop: &ActiveEventLoop,
+        window: &Window,
+        viewport: ViewportId,
+        accessible: bool,
+    ) -> WinitIntegration {
         let mut integration =
-            WinitIntegration::new_for_viewport(self.context.clone(), viewport, &window, event_loop);
-        integration.init_accesskit(event_loop, &window, self.proxy.clone());
+            WinitIntegration::new_for_viewport(self.context.clone(), viewport, window, event_loop);
+        if accessible {
+            integration.init_accesskit(event_loop, window, self.proxy.clone());
+        }
         if let Some(renderer) = &self.renderer {
             integration.set_max_texture_side(renderer.max_texture_side());
         }
-        ManagedWindow {
-            window,
-            integration,
-            last_viewport: ViewportInfo::default(),
-            commands: Vec::new(),
-            mouse: MouseInput::default(),
-            role,
-            prepared,
-            create: None,
-            input: NativeWindowInputState::ReceivesInput,
-            input_ack: None,
-            close: NativeCloseState::Clear,
-            close_pending: false,
-            close_ack: None,
-            options: NativeChildWindowOptions::default(),
-            title: String::new(),
-        }
+        integration
     }
 
     pub(super) fn process_window_event(
@@ -229,6 +253,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         id: WindowId,
         event: WindowEvent,
     ) -> Result<(), NativeRuntimeError> {
+        if self.process_provisional_event(id, &event) {
+            return Ok(());
+        }
         if matches!(event, WindowEvent::Destroyed) {
             if let Some(binding) = self.windows.windows().binding(id) {
                 self.retire_window(binding, None);
@@ -277,13 +304,17 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             self.request_redraw(id);
             self.advance(event_loop)?;
         }
+        let external_motion = self.external_drag_motion(binding, &event);
         let Some(record) = self.windows.window_mut(binding) else {
             return Ok(());
         };
-        let repaint = record
-            .integration
-            .on_window_event(&record.window, &event)
-            .repaint;
+        // Core consumes every edge. Outside motion that only moves a live native
+        // preview has no source egui input or repaint work.
+        let repaint = !external_motion
+            && record
+                .integration
+                .on_window_event(&record.window, &event)
+                .repaint;
         if matches!(
             event,
             WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(false)
@@ -308,7 +339,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     session: &mut state.session,
                     config: &config,
                     work_areas: &self.work_areas,
-                    provisional: None,
+                    provisional: self.provisional_key(),
                     now: self.started_at.elapsed(),
                 },
             )?
@@ -335,7 +366,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 session: &mut state.session,
                 config: &config,
                 work_areas: &self.work_areas,
-                provisional: None,
+                provisional: self.provisional_key(),
                 now: self.started_at.elapsed(),
             },
         )?;
@@ -378,6 +409,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 break;
             }
         }
+        self.sync_drag_visual(event_loop);
         self.refresh_child_options();
         self.refresh_pending_work();
         if self.app.dockspace().state.borrow().stopping
@@ -426,7 +458,14 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 close_count += 1;
             }
         }
-        let areas = self.work_areas.refresh(event_loop);
+        let decorated = self
+            .root
+            .filter(|_| state.child_decorations())
+            .and_then(|id| self.windows.windows().binding(id))
+            .and_then(|binding| self.windows.windows().get(binding));
+        let areas = self
+            .work_areas
+            .refresh(event_loop, decorated.map(|record| record.window.as_ref()));
         if self
             .windows
             .observe(&mut state.session, areas, |_, record, pending| {
@@ -586,6 +625,13 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let (digest, retired) = self.windows.accept_report(report).map_err(|error| {
             NativeRuntimeError::native("apply native binding continuation", error)
         })?;
+        for &binding in digest.admissions() {
+            if let Some(record) = self.windows.window_mut(binding.window())
+                && std::mem::take(&mut record.adopted)
+            {
+                record.window.set_window_level(record.options.level());
+            }
+        }
         let mut redraw_root = !digest.admissions().is_empty()
             || !retired.is_empty()
             || !report.notification().is_empty();
@@ -749,11 +795,25 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         placement: PhysicalRect,
         role: NativeSurfaceRole,
     ) -> Result<(), NativeRuntimeError> {
+        let drag = match request.operation() {
+            NativeEffectOperation::CreateWindow { drag_tear_off, .. } => *drag_tear_off,
+            _ => None,
+        };
+        let matching = self
+            .provisional
+            .as_ref()
+            .filter(|window| Some(window.drag) == drag && window.handoff.is_none());
+        let reuse = matching.is_some_and(|window| !window.override_redirect);
+        let handoff = matching
+            .filter(|window| window.override_redirect)
+            .map(|window| (window.content, window.window.inner_size()));
         let (options, title, at_capacity, stopping) = {
             let state = self.app.dockspace().state.borrow();
-            let at_capacity = state
-                .storage
-                .is_some_and(|limit| self.windows.window_owner_count() >= limit.resource_slots);
+            let at_capacity = state.storage.is_some_and(|limit| {
+                let owned =
+                    self.windows.window_owner_count() + usize::from(self.provisional.is_some());
+                !reuse && owned >= limit.resource_slots
+            });
             (
                 state.options_for(binding.surface()),
                 crate::window_title::window_title(
@@ -774,7 +834,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 }));
             return Ok(());
         }
-        let Ok(attributes) = window_attributes(
+        let Ok(mut attributes) = window_attributes(
             options
                 .attributes(title.clone())
                 .with_visible(false)
@@ -785,37 +845,103 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 .push_back(request.not_applied(NativeDispatchFailure::AdapterRejected));
             return Ok(());
         };
+        if let Some((_, client_size)) = handoff {
+            attributes = attributes.with_inner_size(client_size);
+        }
         let dispatch = request.begin_dispatch();
-        let Ok(window) = event_loop.create_window(attributes) else {
-            self.effect_results
-                .push_back(dispatch.not_applied(NativeDispatchFailure::AdapterRejected));
-            return Ok(());
+        let mut initial_outer_bounds = Some(placement);
+        let mut record = if reuse {
+            let provisional = self
+                .provisional
+                .take()
+                .expect("exact provisional window matched");
+            if provisional.window.set_cursor_hittest(true).is_err() {
+                self.provisional = Some(provisional);
+                self.effect_results
+                    .push_back(dispatch.not_applied(NativeDispatchFailure::AdapterRejected));
+                return Ok(());
+            }
+            let window = provisional.window;
+            window.set_title(&title);
+            let previous = NativeChildWindowOptions {
+                decorations: Some(window.is_decorated()),
+                window_level: Some(egui::WindowLevel::AlwaysOnTop),
+                ..NativeChildWindowOptions::default()
+            };
+            let adopted_options = NativeChildWindowOptions {
+                window_level: previous.window_level,
+                ..options.clone()
+            };
+            adopted_options.apply_changes(&window, &previous);
+            if request_outer_bounds(&window, placement).is_ok() {
+                initial_outer_bounds = None;
+            }
+            let mut record = ManagedWindow::new(window, provisional.integration, role, true);
+            record.adopted = true;
+            record
+        } else {
+            let Ok(window) = event_loop.create_window(attributes) else {
+                self.effect_results
+                    .push_back(dispatch.not_applied(NativeDispatchFailure::AdapterRejected));
+                return Ok(());
+            };
+            let window = Arc::new(window);
+            let prepared = self.renderer.as_mut().is_some_and(|renderer| {
+                renderer
+                    .attach_window(Arc::clone(&window), self.options.clear_color)
+                    .is_ok()
+            });
+            self.output_window_sequence = self
+                .output_window_sequence
+                .checked_add(1)
+                .ok_or(NativeHostProtocolError::OutputSequenceExhausted)?;
+            let viewport =
+                ViewportId::from_hash_of(("dockspace-child", self.output_window_sequence));
+            self.managed_window(event_loop, window, viewport, role, prepared)
         };
-        let window = Arc::new(window);
-        let prepared = self.renderer.as_mut().is_some_and(|renderer| {
-            renderer
-                .attach_window(Arc::clone(&window), self.options.clear_color)
-                .is_ok()
-        });
         let Some(NativeEffectAcknowledgement::Create(ack)) = dispatch.accepted() else {
             return Err(NativeHostProtocolError::EffectAcknowledgementMismatch.into());
         };
-        self.output_window_sequence = self
-            .output_window_sequence
-            .checked_add(1)
-            .ok_or(NativeHostProtocolError::OutputSequenceExhausted)?;
-        let viewport = ViewportId::from_hash_of(("dockspace-child", self.output_window_sequence));
+        let window = Arc::clone(&record.window);
         let id = window.id();
-        let mut record =
-            self.managed_window(event_loop, Arc::clone(&window), viewport, role, prepared);
+        let prepared = record.prepared;
+        if prepared
+            && let Some((content, _)) = handoff
+            && let Some(renderer) = &mut self.renderer
+        {
+            // Keep the override-redirect window on screen while the WM establishes the
+            // managed window's real geometry and core waits for its semantic first frame.
+            super::provisional::paint_drag_frame(
+                renderer,
+                &window,
+                &mut record.integration,
+                content,
+                &mut self.app.dockspace().state.borrow_mut(),
+                true,
+            );
+        }
         record.create = Some(ack);
         record.options = options;
         record.title = title;
-        self.windows
-            .insert(binding, id, record, Some(placement))
-            .map_err(|(error, _)| NativeRuntimeError::native("register native child", error))?;
+        if let Err((error, _)) = self
+            .windows
+            .insert(binding, id, record, initial_outer_bounds)
+        {
+            self.repaint.remove(id);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.detach_window(id);
+            }
+            return Err(NativeRuntimeError::native("register native child", error));
+        }
+        if handoff.is_some()
+            && let Some(provisional) = &mut self.provisional
+        {
+            provisional.handoff = Some(binding.window());
+        }
         if prepared {
-            show_without_activation(&window);
+            if window.is_visible() != Some(true) {
+                show_without_activation(&window);
+            }
             self.request_redraw(id);
         }
         self.redraw_root();
@@ -957,7 +1083,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     }
 }
 
-fn show_without_activation(window: &Window) {
+pub(super) fn show_without_activation(window: &Window) {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS as _;

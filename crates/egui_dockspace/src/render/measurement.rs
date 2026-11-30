@@ -409,7 +409,12 @@ pub(crate) fn prepare_surface<'frame>(
     ))
 }
 
-fn shape_tab(ui: &Ui, panes: &dyn PaneView, key: TabKey, label: TabLabel<'_>) -> TabPaintResource {
+pub(super) fn shape_tab(
+    ui: &Ui,
+    panes: &dyn PaneView,
+    key: TabKey,
+    label: TabLabel<'_>,
+) -> TabPaintResource {
     let (widget_text, missing) = match label {
         TabLabel::Item(item) => match panes.title(item) {
             Some(title) => (title, false),

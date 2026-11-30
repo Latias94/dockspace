@@ -1,6 +1,6 @@
 //! Synchronous desktop work-area snapshots and their committed pointer routes.
 
-use dockspace::geometry::{PhysicalPoint, PhysicalRect, ScaleFactor};
+use dockspace::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize as FrameExtent, ScaleFactor};
 use dockspace::runtime::{
     DockspaceSession,
     native::{HostWorkAreaToken, NativeWorkAreaBinding, NativeWorkAreaFacts, NativeWorkAreaRoster},
@@ -8,6 +8,7 @@ use dockspace::runtime::{
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::desktop_work_area::{ActiveEventLoopExtDesktop as _, DesktopWorkArea};
+use winit::window::Window;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DisplayArea {
@@ -15,10 +16,11 @@ struct DisplayArea {
     display: PhysicalRect,
     work_area: PhysicalRect,
     scale: ScaleFactor,
+    frame_insets: Option<(FrameExtent, FrameExtent)>,
 }
 
 impl DisplayArea {
-    fn from_winit(area: DesktopWorkArea) -> Option<Self> {
+    fn from_winit(area: DesktopWorkArea, frame: Option<ObservedFrame>) -> Option<Self> {
         let rect = |origin: PhysicalPosition<i32>, size: PhysicalSize<u32>| {
             PhysicalRect::new(
                 f64::from(origin.x),
@@ -28,12 +30,56 @@ impl DisplayArea {
             )
             .ok()
         };
+        let scale = ScaleFactor::new(area.scale_factor()).ok()?;
         Some(Self {
             id: area.id(),
             display: rect(area.display_position(), area.display_size())?,
             work_area: rect(area.work_area_position(), area.work_area_size())?,
-            scale: ScaleFactor::new(area.scale_factor()).ok()?,
+            scale,
+            frame_insets: frame.and_then(|frame| frame.at_scale(scale)),
         })
+    }
+}
+
+/// Use the visible decorated root as the WM's default frame sample.
+#[derive(Clone, Copy)]
+struct ObservedFrame {
+    scale: ScaleFactor,
+    before: FrameExtent,
+    after: FrameExtent,
+}
+
+impl ObservedFrame {
+    fn capture(window: &Window) -> Option<Self> {
+        if !window.is_decorated() || window.is_visible() != Some(true) || window.is_maximized() {
+            return None;
+        }
+        let scale = ScaleFactor::new(window.scale_factor()).ok()?;
+        let client = window.inner_position().ok()?;
+        let outer = window.outer_position().ok()?;
+        let left = f64::from(client.x) - f64::from(outer.x);
+        let top = f64::from(client.y) - f64::from(outer.y);
+        let client = window.inner_size();
+        let outer = window.outer_size();
+        if top <= 0.0 || scale.get() != window.scale_factor() {
+            return None;
+        }
+        Some(Self {
+            scale,
+            before: FrameExtent::new(left, top).ok()?,
+            after: FrameExtent::new(
+                f64::from(outer.width) - f64::from(client.width) - left,
+                f64::from(outer.height) - f64::from(client.height) - top,
+            )
+            .ok()?,
+        })
+    }
+
+    fn at_scale(self, target: ScaleFactor) -> Option<(FrameExtent, FrameExtent)> {
+        let ratio = target.get() / self.scale.get();
+        let scale =
+            |size: FrameExtent| FrameExtent::new(size.width() * ratio, size.height() * ratio).ok();
+        Some((scale(self.before)?, scale(self.after)?))
     }
 }
 
@@ -46,11 +92,16 @@ pub(crate) struct NativeWorkAreas {
 
 impl NativeWorkAreas {
     /// Samples a complete roster for the next native window snapshot.
-    pub(crate) fn refresh(&mut self, event_loop: &ActiveEventLoop) -> NativeWorkAreaRoster {
+    pub(crate) fn refresh(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        decorated: Option<&Window>,
+    ) -> NativeWorkAreaRoster {
+        let frame = decorated.and_then(ObservedFrame::capture);
         let displays = event_loop.work_areas().and_then(|areas| {
             areas
                 .into_iter()
-                .map(DisplayArea::from_winit)
+                .map(|area| DisplayArea::from_winit(area, frame))
                 .collect::<Option<Vec<_>>>()
         });
         self.update(displays)
@@ -78,7 +129,11 @@ impl NativeWorkAreas {
                 .iter()
                 .enumerate()
                 .map(|(index, area)| {
-                    NativeWorkAreaFacts::new(self.token(index), area.work_area, area.scale)
+                    let facts =
+                        NativeWorkAreaFacts::new(self.token(index), area.work_area, area.scale);
+                    area.frame_insets.map_or(facts, |(before, after)| {
+                        facts.with_tear_off_frame_insets(before, after)
+                    })
                 })
                 .collect(),
         )
@@ -118,6 +173,7 @@ impl NativeWorkAreas {
             display: bounds,
             work_area: bounds,
             scale: ScaleFactor::new(1.0).unwrap(),
+            frame_insets: None,
         }]));
         (areas, roster)
     }

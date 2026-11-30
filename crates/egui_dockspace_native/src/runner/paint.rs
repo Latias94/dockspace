@@ -20,7 +20,7 @@ use egui_dockspace::{
 use super::{composition::NativePaintMapping, *};
 use crate::{
     app::AppState,
-    host_frame::{NativeSurfacePaint, paint_surface},
+    host_frame::{NativePaintInput, NativeSurfacePaint, paint_surface},
     receiver::NativeReceiverPass,
 };
 
@@ -188,7 +188,14 @@ impl PaintRun {
                     &mut ui,
                     &mut state.panes,
                     &state.style,
-                    &state.input,
+                    NativePaintInput {
+                        config: &state.input,
+                        drag_visual: cx
+                            .external_preview
+                            .filter(|(source, _)| *source == surface)
+                            .map(|(_, visual)| visual)
+                            .unwrap_or_default(),
+                    },
                 )?;
                 for action in paint.take_local_actions() {
                     let origin = action.origin();
@@ -268,6 +275,7 @@ struct Encode<'a, P> {
     binding: NativeWindowBinding,
     receivers: &'a NativeReceiverStore,
     touch_menu: Option<(NativeSurfaceBinding, DockspaceContextMenuRequest)>,
+    external_preview: Option<(SurfaceId, native_support::NativeDragVisual)>,
     #[cfg(feature = "motion")]
     now: Duration,
 }
@@ -329,6 +337,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         context.data_mut(|data| data.insert_temp(native_output_id(), output_key));
         let mut draw = PaintRun::new();
         let mut pass_result = Ok(());
+        let external_preview = self.external_drag_visual();
         let renderer = self
             .renderer
             .as_mut()
@@ -357,6 +366,13 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                         );
                     }
                 }
+                if let Some(window) = &self.provisional {
+                    context.show_viewport_deferred(
+                        window.integration.viewport_id(),
+                        egui::ViewportBuilder::default(),
+                        |_, _| {},
+                    );
+                }
                 self.app.ui(ui, &mut native_frame);
             } else {
                 native_frame.show(ui);
@@ -368,6 +384,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     binding,
                     receivers: &self.receivers,
                     touch_menu: self.touch_menu,
+                    external_preview,
                     #[cfg(feature = "motion")]
                     now,
                 }),

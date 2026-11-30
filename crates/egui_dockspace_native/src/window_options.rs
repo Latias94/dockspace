@@ -79,7 +79,7 @@ impl NativeChildWindowOptions {
         }
     }
 
-    fn level(&self) -> winit::window::WindowLevel {
+    pub(crate) fn level(&self) -> winit::window::WindowLevel {
         match self.window_level.unwrap_or(WindowLevel::Normal) {
             WindowLevel::AlwaysOnBottom => winit::window::WindowLevel::AlwaysOnBottom,
             WindowLevel::Normal => winit::window::WindowLevel::Normal,

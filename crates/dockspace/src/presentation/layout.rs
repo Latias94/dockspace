@@ -23,6 +23,7 @@ pub use projection::{
     ChildProjection, LayoutProjection, NodeMap, NodeResult, SplitMap, SplitProjection,
 };
 mod grid;
+pub(crate) use grid::resolve_grid_shape;
 pub use grid::{GridMap, GridProjection, ResolvedGridShape};
 mod reflow;
 pub(crate) use reflow::FrozenRootLayout;

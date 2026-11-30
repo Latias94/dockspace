@@ -778,6 +778,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockspace-native-platform"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "raw-window-handle",
+]
+
+[[package]]
 name = "dockspace_winit"
 version = "0.1.0"
 dependencies = [
@@ -923,6 +932,7 @@ name = "egui_dockspace_native"
 version = "0.1.0"
 dependencies = [
  "dockspace",
+ "dockspace-native-platform",
  "dockspace_winit",
  "egui",
  "egui-winit",
