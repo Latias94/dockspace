@@ -431,15 +431,15 @@ impl DockEngine {
                         },
                     );
                 };
-                let SurfaceCoordinateCapture::NativeReady { coordinates, .. } =
-                    resize.coordinate_capture
-                else {
-                    return Err(
+                let coordinates = self
+                    .viewport
+                    .viewport(resize.surface)
+                    .and_then(crate::platform::registry::ViewportRecord::coordinates)
+                    .ok_or(
                         InteractionRejection::SplitterGestureCoordinateAuthorityUnavailable {
                             surface: resize.surface,
                         },
-                    );
-                };
+                    )?;
                 coordinates.desktop_to_surface(position).map_err(|_| {
                     InteractionRejection::SplitterGestureCoordinateAuthorityUnavailable {
                         surface: resize.surface,

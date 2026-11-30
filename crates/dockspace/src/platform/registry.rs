@@ -32,7 +32,8 @@ use crate::platform::{
     ObservedWindow, PlatformSnapshot, WindowCloseObservation, WindowCloseObservationStream,
     WindowCloseState, WindowCoordinateObservationStream, WindowCreatePreparationObservation,
     WindowCreatePreparationObservationStream, WindowInputObservation, WindowInputObservationStream,
-    WindowPresentationObservation, WindowPresentationObservationStream, WindowPresentationState,
+    WindowInputState, WindowPresentationObservation, WindowPresentationObservationStream,
+    WindowPresentationState,
 };
 
 /// Lifecycle state derived from authoritative inventory, never from callback timing.
@@ -66,6 +67,41 @@ pub enum ViewportAdmission {
     Admitted,
     /// Destruction has begun; no new routing/focus may be granted.
     Retiring,
+}
+
+/// Source of a whole-window move that can preserve a surface's local projection.
+#[derive(Clone, Copy)]
+pub(crate) enum MovingDragSource {
+    Active(ViewportBinding),
+    PendingRelease(ViewportBinding),
+}
+
+impl MovingDragSource {
+    const fn binding(self) -> ViewportBinding {
+        match self {
+            Self::Active(binding) | Self::PendingRelease(binding) => binding,
+        }
+    }
+
+    fn preserves_input_authority(self, before: &WindowRecord, after: &WindowRecord) -> bool {
+        use WindowInputState::{PassThrough, ReceivesInput};
+
+        let input = |window: &WindowRecord| {
+            window
+                .input_observations
+                .current()
+                .and_then(WindowInputObservation::known_state)
+        };
+        match (input(before), input(after)) {
+            (Some(PassThrough), Some(PassThrough)) => true,
+            // Routing has ended. The host can report input restoration together
+            // with the last move, or report another move after restoring input.
+            (Some(PassThrough | ReceivesInput), Some(ReceivesInput)) => {
+                matches!(self, Self::PendingRelease(_))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Typed relationship between one frozen native close edge and current registry facts.
@@ -1019,7 +1055,7 @@ impl ViewportRegistry {
         inventory: Option<&[ViewportBinding]>,
         retired_bindings: &BTreeSet<ViewportBinding>,
         terminal_binding_guards: &BTreeSet<ViewportBinding>,
-        moving_source: Option<ViewportBinding>,
+        moving_source: Option<MovingDragSource>,
     ) -> Result<RegistryTransition, ViewportRegistryError> {
         self.validate_snapshot_bindings(snapshot, retired_bindings, terminal_binding_guards)?;
         let generation = self
@@ -1176,12 +1212,15 @@ impl ViewportRegistry {
                 }
                 // This drag source carries the same local pixels as the OS moves it.
                 // The window generation still advances for desktop coordinate proofs.
-                let drag_translation = Some(record.binding) == moving_source
-                    && record.admission == ViewportAdmission::Admitted
-                    && before
-                        .zip(record.coordinates)
-                        .is_some_and(|(before, after)| before.is_pure_translation_to(after))
-                    && has_same_moving_source_authority(&previous, window);
+                let drag_translation = moving_source.is_some_and(|source| {
+                    source.binding() == record.binding
+                        && record.admission == ViewportAdmission::Admitted
+                        && before
+                            .zip(record.coordinates)
+                            .is_some_and(|(before, after)| before.is_pure_translation_to(after))
+                        && has_same_moving_source_authority(&previous, window)
+                        && source.preserves_input_authority(&previous, window)
+                });
                 if (changed && !drag_translation)
                     || before_authority != has_authority
                     || before_local_authority != has_local_authority
@@ -2121,12 +2160,6 @@ fn window_has_coordinate_authority(window: &WindowRecord) -> bool {
 }
 
 fn has_same_moving_source_authority(before: &WindowRecord, after: &WindowRecord) -> bool {
-    let input = |window: &WindowRecord| {
-        window
-            .input_observations
-            .current()
-            .and_then(WindowInputObservation::known_state)
-    };
     let presentation_scale = |window: &WindowRecord| {
         window
             .coordinate_observations
@@ -2139,7 +2172,6 @@ fn has_same_moving_source_authority(before: &WindowRecord, after: &WindowRecord)
         && window_has_coordinate_authority(after)
         && window_has_local_coordinate_authority(before)
         && window_has_local_coordinate_authority(after)
-        && input(before).is_some_and(|state| Some(state) == input(after))
         && presentation_scale(before) == presentation_scale(after)
 }
 

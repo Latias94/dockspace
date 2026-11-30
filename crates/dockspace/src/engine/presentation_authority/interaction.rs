@@ -113,6 +113,7 @@ impl DockEngine {
         if let Some((binding, input)) = pending.physical_route {
             dependencies.owner_bindings.insert(binding);
             dependencies.desktop_route = Some((binding, input));
+            dependencies.drag_release_pending = true;
         } else {
             self.insert_current_viewport_binding(
                 &mut dependencies.owner_bindings,
@@ -173,12 +174,8 @@ impl DockEngine {
         if let FrozenDragOrigin::Contained(origin) = &drag.origin {
             self.insert_current_viewport_binding(&mut dependencies.owner_bindings, origin.surface);
         }
-        if let Some(offer) = drag.contained_offer {
-            self.insert_current_viewport_binding(
-                &mut dependencies.target_bindings,
-                offer.anchor().surface(),
-            );
-        }
+        // The contained offer is anchored to the source. It becomes a target
+        // dependency only when selected by the live preview.
         if let Some(timed) = &drag.timed {
             self.insert_current_viewport_binding(
                 &mut dependencies.target_bindings,

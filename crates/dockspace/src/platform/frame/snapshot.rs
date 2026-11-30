@@ -1,6 +1,7 @@
 //! Platform snapshot reduction and admission of ready native bindings.
 
 use crate::platform::frame::*;
+use crate::platform::registry::MovingDragSource;
 
 impl ViewportCoordinator {
     #[cfg(test)]
@@ -15,7 +16,7 @@ impl ViewportCoordinator {
     pub(crate) fn publish_snapshot_with_moving_source(
         &mut self,
         snapshot: &PlatformSnapshot,
-        moving_source: Option<ViewportBinding>,
+        moving_source: Option<MovingDragSource>,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
         let provider = self.active_platform_provider()?;
         if let Some(current) = self
@@ -71,7 +72,7 @@ impl ViewportCoordinator {
         &mut self,
         provider: PlatformObservationLease,
         snapshot: &PlatformSnapshot,
-        moving_source: Option<ViewportBinding>,
+        moving_source: Option<MovingDragSource>,
     ) -> Result<ViewportFrameTransition, ViewportCoordinatorError> {
         self.capability_observations
             .observe(Some(snapshot.capability_observation().clone()));

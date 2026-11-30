@@ -370,15 +370,15 @@ impl DockEngine {
                         },
                     );
                 };
-                let SurfaceCoordinateCapture::NativeReady { coordinates, .. } =
-                    transform.coordinate_capture
-                else {
-                    return Err(
+                let coordinates = self
+                    .viewport
+                    .viewport(transform.surface)
+                    .and_then(crate::platform::registry::ViewportRecord::coordinates)
+                    .ok_or(
                         InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
                             surface: transform.surface,
                         },
-                    );
-                };
+                    )?;
                 coordinates.desktop_to_surface(position).map_err(|_| {
                     InteractionRejection::ContainedGestureCoordinateAuthorityUnavailable {
                         surface: transform.surface,

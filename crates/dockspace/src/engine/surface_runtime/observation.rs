@@ -53,7 +53,10 @@ impl DockEngine {
         let version_before_actions = self.version;
         let transition = self
             .viewport
-            .publish_snapshot_with_moving_source(snapshot, interaction_dependencies.moving_source())
+            .publish_snapshot_with_moving_source(
+                snapshot,
+                interaction_dependencies.moving_source(previous_confirmed_drag_source),
+            )
             .map_err(|source| EngineError::Viewport { input, source })?;
         let destroyed_bindings = transition
             .registry_events()

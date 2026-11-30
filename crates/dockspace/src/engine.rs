@@ -1393,6 +1393,7 @@ struct PlatformInteractionDependencies {
         crate::platform::viewport::ViewportBinding,
         crate::platform::NativeDragSourceInput,
     )>,
+    drag_release_pending: bool,
     native: bool,
 }
 
@@ -1401,10 +1402,24 @@ impl PlatformInteractionDependencies {
         self.desktop_route.map(|(_, input)| input)
     }
 
-    fn moving_source(&self) -> Option<crate::platform::viewport::ViewportBinding> {
-        self.desktop_route.and_then(|(binding, input)| {
-            (input == crate::platform::NativeDragSourceInput::PassThrough).then_some(binding)
-        })
+    fn moving_source(
+        &self,
+        confirmed_drag_source: Option<crate::platform::viewport::ViewportBinding>,
+    ) -> Option<crate::platform::registry::MovingDragSource> {
+        use crate::platform::NativeDragSourceInput;
+        use crate::platform::registry::MovingDragSource;
+
+        let (binding, NativeDragSourceInput::PassThrough) = self.desktop_route? else {
+            return None;
+        };
+        if self.target_bindings.contains(&binding) {
+            return None;
+        }
+        if self.drag_release_pending {
+            Some(MovingDragSource::PendingRelease(binding))
+        } else {
+            (confirmed_drag_source == Some(binding)).then_some(MovingDragSource::Active(binding))
+        }
     }
 
     fn has_revoked_coordinates(

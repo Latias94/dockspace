@@ -8,7 +8,7 @@ use dockspace::geometry::{
 use dockspace::host::OwnedDragPreview;
 use dockspace::model::{
     DockMoveSource, DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceNode,
-    DockspaceRootLayout, DockspaceSurfaceLayout, FloatingPresentationId, ItemId,
+    DockspaceRootLayout, DockspaceSurfaceLayout, DockspaceTabView, FloatingPresentationId, ItemId,
     NativeWindowPlacement, RootId, SurfaceId, TabLabel, WorkspaceVersion,
 };
 use dockspace::policy::DockPolicy;
@@ -50,6 +50,7 @@ struct Scene {
     artifact: SurfacePresentationArtifact,
     tab: DockspaceReceiverDescriptor,
     group: Option<DockspaceReceiverDescriptor>,
+    splitter: Option<DockspaceReceiverDescriptor>,
     group_grip_width: f64,
     center: Option<DockspaceReceiverDescriptor>,
     native_placement: Option<PhysicalRect>,
@@ -445,13 +446,13 @@ fn frame_with_scenes<'a>(
                         NativeReceiverAnswer::ClearHoverLane,
                     )
                 } else {
-                    let receiver = scene
-                        .group
-                        .as_ref()
-                        .filter(|group| {
+                    let receiver = [scene.group.as_ref(), scene.splitter.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .find(|receiver| {
                             query
                                 .point()
-                                .is_some_and(|point| group.bounds().contains(point))
+                                .is_some_and(|point| receiver.bounds().contains(point))
                         })
                         .unwrap_or(&scene.tab);
                     query
@@ -517,6 +518,7 @@ fn paint_tab(
     let plan = frame.paint_plan(binding.surface()).unwrap().unwrap();
     let mut tab = None;
     let mut group = None;
+    let mut splitter = None;
     let mut group_grip_width = 0.0;
     let native_placement = plan
         .drag_preview()
@@ -542,6 +544,13 @@ fn paint_tab(
                 .group_drag_regions()
                 .find_map(|region| plan.receiver_for_tab_group_drag_region(region));
         }
+        if let SurfacePaintProgramStep::Operation {
+            operation: SurfacePaintProgramOperation::Splitter(record),
+            ..
+        } = step
+        {
+            splitter = splitter.or_else(|| plan.receiver_for_splitter(record));
+        }
         Ok::<(), ()>(())
     })
     .unwrap();
@@ -564,6 +573,7 @@ fn paint_tab(
             artifact: output.presentation_artifact(),
             tab,
             group,
+            splitter,
             group_grip_width,
             center,
             native_placement,
@@ -1323,8 +1333,19 @@ fn translating_a_child_does_not_hide_other_source_authority_changes() {
     check_child_geometry_during_redock(&[
         ChildGeometryChange::TranslateAndScale,
         ChildGeometryChange::TranslateAndHide,
-        ChildGeometryChange::TranslateAndRestoreInput,
+        ChildGeometryChange::TranslateWithStaleOuterBounds,
+        ChildGeometryChange::TranslateWithUnknownInput,
     ]);
+}
+
+#[test]
+fn translating_an_unconfirmed_source_revokes_its_presented_scene() {
+    check_child_geometry_during_redock(&[ChildGeometryChange::TranslateBeforePassthrough]);
+}
+
+#[test]
+fn translating_the_target_window_revokes_pending_child_redock() {
+    check_child_geometry_during_redock(&[ChildGeometryChange::TranslateTarget]);
 }
 
 #[test]
@@ -1334,7 +1355,211 @@ fn moving_the_existing_child_keeps_native_and_root_feedback_until_redock() {
 
 #[test]
 fn moving_the_existing_child_does_not_cancel_a_pending_redock() {
-    check_child_geometry_during_redock(&[ChildGeometryChange::TranslateAfterRelease]);
+    check_child_geometry_during_redock(&[
+        ChildGeometryChange::TranslateAfterRelease,
+        ChildGeometryChange::TranslateAndRestoreInput,
+    ]);
+}
+
+#[test]
+fn splitter_after_cancelling_a_translated_child_drag_uses_the_current_origin() {
+    let child_surface = SurfaceId::new(2);
+    let child_root = RootId::new(2);
+    let title = "Nested split";
+    let layout = DockspaceLayout::new([
+        DockspaceSurfaceLayout::new(
+            HOST,
+            DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([RETAINED])),
+        ),
+        DockspaceSurfaceLayout::new(
+            child_surface,
+            DockspaceRootLayout::new(
+                child_root,
+                DockspaceNode::composed_tabs([DockspaceNode::equal_split(
+                    DockspaceAxis::Horizontal,
+                    [
+                        DockspaceNode::pane(MOVED),
+                        DockspaceNode::pane(ItemId::new(3)),
+                    ],
+                )
+                .unwrap()
+                .named(title)]),
+            ),
+        ),
+    ])
+    .unwrap();
+    let mut fixture = Fixture::with_layout(layout, TabLabel::Item(RETAINED));
+    let root = fixture.root;
+    let session = &mut fixture.session;
+    session
+        .register_owned_native_child(child_surface, HostWindowToken::new(2), HOST)
+        .unwrap();
+    let child = *finish(frame(session, None))
+        .native_bindings()
+        .iter()
+        .find(|binding| binding.surface() == child_surface)
+        .unwrap();
+    let original = PhysicalRect::new(800.0, 100.0, 640.0, 480.0).unwrap();
+    let moved = PhysicalRect::new(900.0, 150.0, 640.0, 480.0).unwrap();
+    let observe = |session: &mut DockspaceSession, facts| {
+        session
+            .report_managed_native_snapshot(
+                [(root, window_facts(root_bounds())), (child, facts)],
+                work_areas(),
+            )
+            .unwrap();
+        finish(frame(session, None));
+    };
+    observe(session, window_facts(original));
+    let (scene, output) = paint_tab(
+        frame(session, None),
+        child,
+        original,
+        TabLabel::Layout { title },
+    );
+    session
+        .report_surface_presentation(output, SurfacePresentationResult::Presented)
+        .unwrap();
+    finish(frame(session, None));
+
+    let capture = NativePointerOwner::Native(child.window());
+    let input = |event, point: PhysicalPoint, captured| {
+        NativePointerInput::new(
+            POINTER,
+            event,
+            NativeDesktopPointerLocation::new(
+                NativeDesktopPosition::Exact(point),
+                NativePointerHover::Dock(child.window()),
+                None,
+            ),
+            capture,
+            captured,
+        )
+    };
+    let position = |bounds: PhysicalRect, local: LogicalPoint, dx| {
+        PhysicalPoint::new(bounds.x() + local.x() + dx, bounds.y() + local.y()).unwrap()
+    };
+    let group = scene.group.unwrap().center();
+    let primary = PointerButton::Primary;
+    session
+        .record_native_pointer_batch([
+            input(
+                NativePointerEvent::ButtonPressed(primary),
+                position(original, group, 0.0),
+                capture,
+            ),
+            input(
+                NativePointerEvent::Moved,
+                position(original, group, 20.0),
+                capture,
+            ),
+        ])
+        .unwrap();
+    let [enable] = finish(frame(session, Some(scene)))
+        .take_native_effects()
+        .try_into()
+        .unwrap();
+    assert!(matches!(
+        enable.operation(),
+        NativeEffectOperation::SetPointerPassthrough { enabled: true, .. }
+    ));
+    let Some(NativeEffectAcknowledgement::Input(ack)) = enable.accepted() else {
+        panic!("the whole child must pass through input during its drag");
+    };
+    let passthrough =
+        |bounds, ack| window_facts(bounds).with_input(NativeWindowInputState::PassThrough, ack);
+    observe(session, passthrough(original, Some(ack)));
+    let outside = NativeDesktopPointerLocation::new(
+        NativeDesktopPosition::Exact(PhysicalPoint::new(1700.0, 920.0).unwrap()),
+        NativePointerHover::OutsideAll,
+        session.native_work_area(HostWorkAreaToken::new(1)),
+    );
+    session
+        .record_native_pointer(NativePointerInput::new(
+            POINTER,
+            NativePointerEvent::Moved,
+            outside,
+            capture,
+            capture,
+        ))
+        .unwrap();
+    finish(frame(session, Some(scene)));
+    assert_eq!(
+        session.native_drag_tear_off_preview().unwrap().mode,
+        TearOffMode::MoveExistingWindow {
+            binding: child.window()
+        },
+    );
+    observe(session, passthrough(moved, None));
+
+    let mut cancel_frame = frame(session, Some(scene));
+    let escape = cancel_frame
+        .paint_plan(child_surface)
+        .unwrap()
+        .unwrap()
+        .prepare_gesture_cancel()
+        .unwrap();
+    cancel_frame.submit_surface_action(escape).unwrap();
+    let [restore] = finish(cancel_frame)
+        .take_native_effects()
+        .try_into()
+        .unwrap();
+    assert!(matches!(
+        restore.operation(),
+        NativeEffectOperation::SetPointerPassthrough { enabled: false, .. }
+    ));
+    let Some(NativeEffectAcknowledgement::Input(ack)) = restore.accepted() else {
+        panic!("Escape must restore the child's input");
+    };
+    observe(
+        session,
+        window_facts(moved).with_input(NativeWindowInputState::ReceivesInput, Some(ack)),
+    );
+    assert!(!session.has_active_gesture());
+    assert!(session.presented_surface(child_surface).is_some());
+
+    let splitter = scene.splitter.unwrap().center();
+    session
+        .record_native_pointer_batch([
+            input(
+                NativePointerEvent::ButtonReleased(primary),
+                position(moved, group, 20.0),
+                NativePointerOwner::None,
+            ),
+            input(
+                NativePointerEvent::ButtonPressed(primary),
+                position(moved, splitter, 0.0),
+                capture,
+            ),
+            input(
+                NativePointerEvent::Moved,
+                position(moved, splitter, 1.0),
+                capture,
+            ),
+            input(
+                NativePointerEvent::ButtonReleased(primary),
+                position(moved, splitter, 1.0),
+                NativePointerOwner::None,
+            ),
+        ])
+        .unwrap();
+    assert!(finish(frame(session, Some(scene))).workspace_changed());
+    let tabs = session
+        .view()
+        .root(child_root)
+        .unwrap()
+        .content()
+        .unwrap()
+        .tabs()
+        .unwrap();
+    let Some(DockspaceTabView::Layout(split)) = tabs.children().next() else {
+        panic!("the child keeps its nested layout");
+    };
+    let left = split.split().unwrap().weights().next().unwrap();
+    assert!(
+        left > 0.5 && left < 0.51,
+        "a one-pixel move produced weight {left}"
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1343,6 +1568,10 @@ enum ChildGeometryChange {
     ResizePlacement,
     TranslateAndScale,
     TranslateAndHide,
+    TranslateWithStaleOuterBounds,
+    TranslateWithUnknownInput,
+    TranslateBeforePassthrough,
+    TranslateTarget,
     TranslateAndRestoreInput,
     TranslateDuringDrag,
     TranslateAfterRelease,
@@ -1437,8 +1666,14 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
             passthrough.operation(),
             NativeEffectOperation::SetPointerPassthrough { enabled: true, .. }
         ));
-        let Some(NativeEffectAcknowledgement::Input(input)) = passthrough.accepted() else {
-            panic!("the child must confirm passthrough before cross-window targeting");
+        let translate = |bounds: PhysicalRect, offset| {
+            PhysicalRect::new(
+                bounds.x() + offset,
+                bounds.y() + offset,
+                bounds.width(),
+                bounds.height(),
+            )
+            .unwrap()
         };
         let child_facts =
             |bounds| window_facts(bounds).with_input(NativeWindowInputState::PassThrough, None);
@@ -1450,6 +1685,15 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
                 )
                 .unwrap();
             finish(frame(session, None))
+        };
+        if change == ChildGeometryChange::TranslateBeforePassthrough {
+            observe_child(session, window_facts(translate(child_bounds, 50.0)));
+            assert!(session.presented_surface(child.surface()).is_none());
+            assert!(passthrough.accepted().is_some());
+            continue;
+        }
+        let Some(NativeEffectAcknowledgement::Input(input)) = passthrough.accepted() else {
+            panic!("the child must confirm passthrough before cross-window targeting");
         };
         session
             .report_managed_native_snapshot(
@@ -1493,17 +1737,8 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
         assert_eq!(preview.payload.items, [MOVED]);
         let native_preview_placement = preview.placement;
         assert_eq!(session.native_window_bindings().count(), 2);
-        let translate = |offset| {
-            PhysicalRect::new(
-                child_bounds.x() + offset,
-                child_bounds.y() + offset,
-                child_bounds.width(),
-                child_bounds.height(),
-            )
-            .unwrap()
-        };
         if change == ChildGeometryChange::TranslateDuringDrag {
-            observe_child(session, child_facts(translate(50.0)));
+            observe_child(session, child_facts(translate(child_bounds, 50.0)));
             let preview = session.native_drag_tear_off_preview().unwrap();
             assert_eq!(preview.preview_kind, NativeDragPreviewKind::Native);
             assert_eq!(preview.placement, native_preview_placement);
@@ -1520,7 +1755,7 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
             assert_eq!(preview.preview_kind, NativeDragPreviewKind::Dock);
             assert_eq!(preview.target_surface, HOST);
 
-            observe_child(session, child_facts(translate(75.0)));
+            observe_child(session, child_facts(translate(child_bounds, 75.0)));
             let preview = session.native_drag_tear_off_preview().unwrap();
             assert_eq!(preview.preview_kind, NativeDragPreviewKind::Dock);
             assert_eq!(preview.target_surface, HOST);
@@ -1561,6 +1796,7 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
         let [preview] = report.take_painted_outputs().try_into().unwrap();
         let artifact = preview.presentation_artifact();
 
+        let moved_child = translate(child_bounds, 100.0);
         let observed = match change {
             ChildGeometryChange::ResizePlacement => {
                 let inset = 48.0;
@@ -1598,25 +1834,75 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
             }
             ChildGeometryChange::TranslateAndScale => observe_child(
                 session,
-                child_facts(translate(100.0))
+                child_facts(moved_child)
                     .with_presentation_scale_factor(ScaleFactor::new(2.0).unwrap()),
             ),
             ChildGeometryChange::TranslateAndHide => observe_child(
                 session,
-                child_facts(translate(100.0))
-                    .with_presentation(NativeWindowPresentationState::Hidden),
+                child_facts(moved_child).with_presentation(NativeWindowPresentationState::Hidden),
             ),
+            ChildGeometryChange::TranslateWithStaleOuterBounds => observe_child(
+                session,
+                child_facts(moved_child).with_outer_bounds(child_bounds),
+            ),
+            ChildGeometryChange::TranslateWithUnknownInput => {
+                let scale = ScaleFactor::new(1.0).unwrap();
+                observe_child(
+                    session,
+                    NativeWindowFacts::live()
+                        .with_outer_bounds(moved_child)
+                        .with_content_bounds(moved_child)
+                        .with_native_scale_factor(scale)
+                        .with_presentation_scale_factor(scale)
+                        .with_presentation(NativeWindowPresentationState::Visible),
+                )
+            }
             ChildGeometryChange::TranslateAndRestoreInput => {
-                observe_child(session, window_facts(translate(100.0)))
+                let [restore] = report.take_native_effects().try_into().unwrap();
+                assert!(matches!(
+                    restore.operation(),
+                    NativeEffectOperation::SetPointerPassthrough { binding, enabled: false }
+                        if *binding == child
+                ));
+                let Some(NativeEffectAcknowledgement::Input(ack)) = restore.accepted() else {
+                    panic!("the host must acknowledge the release's input restore");
+                };
+                let observed = observe_child(
+                    session,
+                    window_facts(moved_child)
+                        .with_input(NativeWindowInputState::ReceivesInput, Some(ack)),
+                );
+                assert!(observed.manipulation_feedback().is_empty());
+                observe_child(session, window_facts(translate(child_bounds, 150.0)))
             }
             ChildGeometryChange::TranslateDuringDrag
             | ChildGeometryChange::TranslateAfterRelease => {
-                observe_child(session, child_facts(translate(100.0)))
+                observe_child(session, child_facts(moved_child))
             }
+            ChildGeometryChange::TranslateTarget => {
+                session
+                    .report_managed_native_snapshot(
+                        [
+                            (root, window_facts(translate(root_bounds(), 100.0))),
+                            (child, child_facts(child_bounds)),
+                        ],
+                        work_areas(),
+                    )
+                    .unwrap();
+                finish(frame(session, None))
+            }
+            ChildGeometryChange::TranslateBeforePassthrough => unreachable!(),
+        };
+        let changed_scene = if change == ChildGeometryChange::TranslateTarget {
+            HOST
+        } else {
+            child.surface()
         };
         let translated = matches!(
             change,
-            ChildGeometryChange::TranslateDuringDrag | ChildGeometryChange::TranslateAfterRelease
+            ChildGeometryChange::TranslateDuringDrag
+                | ChildGeometryChange::TranslateAfterRelease
+                | ChildGeometryChange::TranslateAndRestoreInput
         );
         assert_eq!(session.version(), version);
         assert_eq!(
@@ -1626,7 +1912,10 @@ fn check_child_geometry_during_redock(changes: &[ChildGeometryChange]) {
         if translated {
             assert!(observed.manipulation_feedback().is_empty(), "{observed:?}");
         } else {
-            assert!(session.presented_surface(child.surface()).is_none());
+            assert!(
+                session.presented_surface(changed_scene).is_none(),
+                "{change:?}"
+            );
         }
         session
             .report_surface_presentation(preview, SurfacePresentationResult::Presented)

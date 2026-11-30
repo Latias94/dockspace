@@ -590,15 +590,21 @@ impl CoordinateSnapshot {
     }
 
     pub(crate) fn is_pure_translation_to(self, other: Self) -> bool {
+        let Some((before, after)) = self.content_bounds().zip(other.content_bounds()) else {
+            return false;
+        };
         self.same_local_geometry(other)
-            && self
-                .content_bounds()
-                .zip(other.content_bounds())
-                .is_some_and(|(before, after)| {
-                    before.min() != after.min() && before.size() == after.size()
-                })
-            && self.outer_bounds.map(PhysicalRect::size)
-                == other.outer_bounds.map(PhysicalRect::size)
+            && before.min() != after.min()
+            && before.size() == after.size()
+            && match (self.outer_bounds, other.outer_bounds) {
+                (Some(before_outer), Some(after_outer)) => {
+                    before_outer.size() == after_outer.size()
+                        && before.x() - before_outer.x() == after.x() - after_outer.x()
+                        && before.y() - before_outer.y() == after.y() - after_outer.y()
+                }
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     pub(crate) fn same_projection_authority(self, other: Self) -> bool {
