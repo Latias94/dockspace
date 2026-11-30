@@ -1,16 +1,10 @@
 # <img src="site/icon.svg" width="48" height="48" alt=""> Dockspace
 
-**A renderer-neutral docking engine for Rust editor UIs** — with official `egui` adapters and a three-tier integration kit for any immediate-mode or retained-mode UI framework.
+Dockspace is a renderer-neutral docking engine for Rust editor UIs. It provides a host API for custom frameworks, an adapter for official `egui`, and an experimental native multiview adapter.
 
-[crates.io](https://crates.io/crates/egui_dockspace) ·
-[docs.rs](https://docs.rs/egui_dockspace) ·
-[Live Web Demo](https://frankorz.com/dockspace/demo/egui/) ·
-[Homepage](https://frankorz.com/dockspace/) ·
-[Examples](docs/EXAMPLES.md) ·
-[Documentation](docs/README.md) ·
-[Changelog](CHANGELOG.md)
+[crates.io](https://crates.io/crates/egui_dockspace) · [docs.rs](https://docs.rs/egui_dockspace) · [Live Web Demo](https://frankorz.com/dockspace/demo/egui/) · [Homepage](https://frankorz.com/dockspace/) · [Examples](docs/EXAMPLES.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly ready` · `egui 0.37` · `v0.1.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly` · `egui 0.37` · `v0.2.0`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](screenshots/workbench.gif)
 
@@ -28,13 +22,16 @@
 
 ---
 
-## Try It in 30 Seconds
+## Try the Examples
 
-Try the **[browser workbench](https://frankorz.com/dockspace/demo/egui/)** with zero setup, or run any host locally:
+Run an example from a repository checkout, or open the [browser workbench](https://frankorz.com/dockspace/demo/egui/).
 
 ```sh
 # Official egui desktop workbench (single OS window, winit + WGPU, no fork)
 cargo run -p egui_dockspace --example workbench --features wgpu --locked
+
+# Experimental native editor (macOS or X11 for live tear-off)
+cargo run --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui_dockspace_native --example basic --locked
 
 # Interactive third-party TUI workbench built exclusively on `dockspace::host` + ratatui
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml --locked
@@ -49,11 +46,13 @@ Browse [docs/EXAMPLES.md](docs/EXAMPLES.md) for all runnable examples (shared gr
 
 ## Quickstart
 
+The dependency snippets target the `0.2.0` registry release. If you are upgrading from `0.1.0`, see the [migration notes](CHANGELOG.md#migration-from-010).
+
 ### Option A — Use with `egui` (`egui_dockspace`)
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.1", features = ["wgpu"] }
+egui_dockspace = { version = "0.2.0", features = ["wgpu"] }
 egui = "0.37"
 ```
 
@@ -79,38 +78,29 @@ impl PaneView for Documents {
 }
 ```
 
-Use `egui_dockspace::winit::run_native` for full drag docking or `Dockspace::show` inside an existing `eframe::App::ui`. The adapter re-exports core types and modules through `egui_dockspace::dockspace` and exposes policies through `egui_dockspace::policy`. See [crates/egui_dockspace/README.md](crates/egui_dockspace/README.md) and [examples/winit.rs](crates/egui_dockspace/examples/winit.rs).
+Implement `egui_dockspace::winit::WinitApp` and call `run_native` for full drag docking in one OS window. For an existing `eframe::App::ui` callback, use `Dockspace::show` for rendering, selection, close requests, menus, and keyboard resizing. Core types and modules are available through `egui_dockspace::dockspace`, with policies also available at `egui_dockspace::policy`. See the [egui adapter guide](crates/egui_dockspace/README.md) and the [winit editor example](crates/egui_dockspace/examples/winit.rs).
 
 ### Option B — Integrate Any Rust UI Framework (`dockspace::host`)
 
 ```toml
 [dependencies]
-dockspace = "0.1"
+dockspace = "0.2.0"
 ```
 
 Use `LogicalHost` to compile each frame into an owned `'static` `SurfaceDisplayList` (ideal for retained UIs like `iced`, `slint`, `dioxus`, `gpui`, or deferred GPU queues) or stream directly through `SurfaceProgramVisitor` (ideal for immediate-mode engines):
 
 ```rust
-use dockspace::geometry::LogicalRect;
+use dockspace::geometry::{LogicalPoint, LogicalRect};
 use dockspace::host::{
     LogicalHost, LogicalPaintOutcome, LogicalPointerEvent, PointerClearance,
     SurfaceDisplayStep, SurfaceMetrics,
 };
-use dockspace::model::{
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-    ItemId, RootId, SurfaceId,
-};
+use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId, SurfaceId};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{paint::SurfacePresentationResult, pointer::PointerButton};
 
 let surface = SurfaceId::new(1);
-let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-    surface,
-    DockspaceRootLayout::new(
-        RootId::new(1),
-        DockspaceNode::tabs([ItemId::new(1), ItemId::new(2)]),
-    ),
-)])?;
+let layout = DockspaceLayout::single(DockspaceNode::tabs([ItemId::new(1), ItemId::new(2)]))?;
 let mut host = LogicalHost::from_layout(layout, DockPolicy::default())?;
 let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 800.0, 600.0)?);
 
@@ -128,6 +118,7 @@ if let LogicalPaintOutcome::Ready { payload, presentation, .. } =
 }
 
 // 3. Forward pointer and wheel events with explicit framework occlusion clearance.
+let pos = LogicalPoint::new(50.0, 15.0)?;
 host.submit_pointer(LogicalPointerEvent::pressed(
     surface,
     pos,
@@ -144,10 +135,10 @@ See [crates/dockspace/README.md](crates/dockspace/README.md), [examples/custom_u
 
 | Crate / Example | Role | Status | License |
 | --- | --- | --- | --- |
-| [`dockspace`](crates/dockspace) | Core engine, `dockspace::host` integration kit, optional `motion` & `serde` | Registry release (`0.1.0`) | Apache-2.0 |
-| [`dockspace_winit`](crates/dockspace_winit) | Shared `winit 0.30` mouse, coordinate, repaint & optional `native` helpers | Registry release (`0.1.0`) | MIT OR Apache-2.0 |
-| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.37` adapter (`winit` / `wgpu` / `web` / `eframe` / `accesskit`) | Registry release (`0.1.0`) | MIT OR Apache-2.0 |
-| [`egui_dockspace_native`](crates/egui_dockspace_native) | Experimental multi-OS-window egui adapter (pinned `egui`/`winit` forks) | Git / `[patch.crates-io]` | MIT OR Apache-2.0 |
+| [`dockspace`](crates/dockspace) | Core engine, `dockspace::host` integration kit, optional `motion` and `serde` | crates.io | Apache-2.0 |
+| [`dockspace_winit`](crates/dockspace_winit) | `winit 0.30` mouse, coordinate, and per-window repaint helpers, plus optional native-window lifecycle helpers | crates.io | MIT OR Apache-2.0 |
+| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.37` adapter, with `winit`, `wgpu`, `web`, and `accesskit` features and `eframe` callback examples | crates.io | MIT OR Apache-2.0 |
+| [`egui_dockspace_native`](crates/egui_dockspace_native) | Experimental multiview adapter with a synchronous winit runner and shared WGPU renderer | Git with pinned workspace patches | MIT OR Apache-2.0 |
 | [`integration/ratatui-demo`](integration/ratatui-demo/README.md) | Third-party TUI reference adapter on `dockspace::host` + `TestBackend` tests | Reference example | MIT OR Apache-2.0 |
 | [`integration/gpui-harness`](integration/gpui-harness/README.md) | Retained-view GPUI workbench & native multiview harness (`Open GPUI`) | Reference harness | MIT OR Apache-2.0 |
 
@@ -155,18 +146,20 @@ See [crates/dockspace/README.md](crates/dockspace/README.md), [examples/custom_u
 
 ## Host Capabilities & Platform Limits
 
-![Dockspace multi-OS-window docking: opening a child OS window, dragging a pane across the desktop gap, resizing child splits, and docking back](screenshots/multiview.gif)
+![The Document tab follows the pointer into a macOS window, splits with Profiler, and docks back into the root](screenshots/multiview.gif)
 
-*Multi-OS-window docking via `dockspace`'s multi-surface protocol and [`egui_dockspace_native`](crates/egui_dockspace_native): promoting a floating group into a child OS window, dragging a pane across the desktop gap into live drop guides, resizing splits inside the child window, and docking back to retire the window.*
+*The provisional window follows Document across the desktop and becomes a managed child on release. Profiler joins the child in a split. The child closes once both tabs dock back in the root. [Native adapter](crates/egui_dockspace_native)*
 
 | Host path | Drag docking & guides | Focus confirmation | Multi-OS windows | Requires forks? |
 | --- | --- | --- | --- | --- |
 | `egui_dockspace` (`wgpu` / `web` / complete-output) | Full (single window or browser canvas) | Yes | Contained floats only | No |
 | `egui_dockspace` (`eframe::App::ui` callback) | Selection, close, menus & keyboard resize | No | No | No |
 | `dockspace::host` / `dockspace_winit` (custom UI) | Full (logical or native via host) | Host-supplied | Optional (`Tier 3` / `native`) | No |
-| `egui_dockspace_native` (experimental) | Local + finite Linux X11 / macOS cross-window | Yes | Yes (X11 / macOS; Wayland local-only) | Yes (`Latias94/egui`, `Latias94/winit`) |
+| `egui_dockspace_native` (experimental) | Local and contained docking, with live tear-off and cross-window docking qualified on macOS and X11 | Yes, where the backend provides focus authority | Managed windows on macOS and X11, client-local on Wayland, Windows lifecycle compile-covered | Yes (`Latias94/egui`, `Latias94/winit`) |
 
-Physical drag-out to create a new OS window, Windows cross-window pointer input, and arbitrary mixed-monitor DPI remain under active validation. Read [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md) before adopting native multiview, and see [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) for the fork distribution policy.
+On macOS and Linux X11, dragging a tab, tab group, or contained floating group from the root window into eligible desktop space opens a provisional OS window that follows the pointer without taking focus or blocking hit tests. Returning to a dock target hides the preview and exposes the drop guides. Releasing on the desktop transfers content to a managed child once its first frame presents.
+
+The eight live tear-off scenarios were verified on a macOS desktop and on X11 under Xvfb and Openbox with software WGPU. Windows cross-window input remains a follow-up, and mixed-monitor DPI is outside these profiles. The fork workspace pins `Latias94/egui` at `v0.37.0-dockspace.3` and `Latias94/winit` at `v0.30.13-dockspace.2`. See [platform support](docs/PLATFORM_SUPPORT.md) and the [fork distribution policy](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy).
 
 ---
 

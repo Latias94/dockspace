@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `v0.1.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `v0.2.0`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
@@ -64,7 +64,7 @@ Add `egui_dockspace` and `egui` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.1", features = ["wgpu"] }
+egui_dockspace = { version = "0.2", features = ["wgpu"] }
 egui = "0.37"
 ```
 

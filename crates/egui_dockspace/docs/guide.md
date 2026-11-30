@@ -280,7 +280,7 @@ integrations is enabled:
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.1", features = ["wgpu"] }
+egui_dockspace = { version = "0.2", features = ["wgpu"] }
 egui = "0.37"
 ```
 
@@ -306,7 +306,7 @@ The default backend features support X11 and Wayland. To build only one Linux
 backend, disable defaults and select it explicitly:
 
 ```toml
-egui_dockspace = { version = "0.1", default-features = false, features = ["default_fonts", "motion", "wgpu", "x11"] }
+egui_dockspace = { version = "0.2", default-features = false, features = ["default_fonts", "motion", "wgpu", "x11"] }
 ```
 
 Replace `x11` with `wayland` for Wayland-only support. Add
@@ -928,6 +928,8 @@ presentation result.
 Rounded applies six-point corner radii and two-point background insets. The
 default painter retains the selected tab's active fill during hover, focus and
 press. Use `visuals.tab_active_fill` to override that fill.
+
+The bottom edge of a Rounded tab's selected outline follows selection. EguiTiles uses a separator along the tab bar, including when no pane has focus. The short underline under one tab appears when that pane owns focus, for example after Tab navigation enters its content or after a click focuses its text field. Use `visuals.tab_bar_stroke` for the separator, `visuals.tab_active_stroke` for the selected outline, and `visuals.pane_focus_stroke` for the pane underline. Set the relevant override to `Some(egui::Stroke::NONE)` to hide that cue.
 
 `tab_background_inset` is an `egui::Vec2` giving the horizontal and vertical inset
 on each side of the background and outlines, including keyboard focus and preview tabs.

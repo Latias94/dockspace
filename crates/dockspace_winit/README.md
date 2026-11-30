@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `winit 0.30` · `No GUI or GPU deps` · `v0.1.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `winit 0.30` · `No GUI or GPU deps` · `v0.2.0`
 
 > **When to use this crate:** Use `dockspace_winit` when building your own `winit`-based renderer or UI adapter on top of `dockspace`.
 > - Building an **`egui`** app? Enable `egui_dockspace`'s `winit` or `wgpu` feature instead ([`egui_dockspace`](https://github.com/Latias94/dockspace/tree/main/crates/egui_dockspace)) so input is not routed twice.
@@ -24,14 +24,14 @@ Add `dockspace` and `dockspace_winit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dockspace = "0.1"
-dockspace_winit = "0.1"
+dockspace = "0.2"
+dockspace_winit = "0.2"
 ```
 
 To enable multi-OS-window registries and physical placement helpers, turn on the optional `native` feature:
 
 ```toml
-dockspace_winit = { version = "0.1", features = ["native"] }
+dockspace_winit = { version = "0.2", features = ["native"] }
 ```
 
 ### Core Helpers
@@ -177,7 +177,7 @@ See the [engine host guide](https://github.com/Latias94/dockspace/blob/main/crat
 Use `default-features = false` to select a single Linux backend (macOS and Windows use their native backends and need neither `x11` nor `wayland`):
 
 ```toml
-dockspace_winit = { version = "0.1", default-features = false, features = ["x11", "native-windows"] }
+dockspace_winit = { version = "0.2", default-features = false, features = ["x11", "native-windows"] }
 ```
 
 ## License

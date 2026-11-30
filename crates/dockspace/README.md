@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `Zero GUI or async deps` · `WebAssembly ready` · `v0.1.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `Zero GUI or async deps` · `WebAssembly ready` · `v0.2.0`
 
 ![Dockspace workbench](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
@@ -34,7 +34,7 @@ Add `dockspace` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dockspace = "0.1"
+dockspace = "0.2"
 ```
 
 Use `LogicalHost` to compile each frame into an owned `'static` `SurfaceDisplayList` (ideal for retained UIs like `iced`, `slint`, `dioxus`, `gpui`, or deferred GPU queues) or stream directly through `SurfaceProgramVisitor` (ideal for immediate-mode engines):
