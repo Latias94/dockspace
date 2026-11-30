@@ -456,11 +456,11 @@ impl fmt::Debug for DockspaceVisualId {
     }
 }
 
-pub(super) fn paint_disposition(
-    decoration: Option<DockspaceDragDecoration<'_>>,
+fn paint_disposition(
+    drag_paint: Option<&drag_decoration::DragPaintFilter<'_>>,
     visual: DockspaceVisualId,
 ) -> SurfacePaintDisposition {
-    if decoration.is_some_and(|decoration| decoration.omits_visual(visual)) {
+    if drag_paint.is_some_and(|filter| filter.omits_visual(visual)) {
         SurfacePaintDisposition::SourceGap
     } else {
         SurfacePaintDisposition::Visible

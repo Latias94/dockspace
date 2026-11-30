@@ -368,6 +368,9 @@ impl<'frame> SurfacePaintPlan<'frame> {
         }
 
         let menu_open_bars = self.program_menu_open_bars();
+        let drag_paint = self
+            .drag_decoration
+            .and_then(DockspaceDragDecoration::paint_filter);
         let mut targets = self.program_link.map(|link| link.targets());
         let mut sink_error = None;
         let traversal = self.plan.visit_surface_program(|step| {
@@ -379,7 +382,12 @@ impl<'frame> SurfacePaintPlan<'frame> {
             } else {
                 None
             };
-            let resolved = match self.resolve_surface_program_step(step, &menu_open_bars, target) {
+            let resolved = match self.resolve_surface_program_step(
+                step,
+                &menu_open_bars,
+                target,
+                drag_paint.as_ref(),
+            ) {
                 Ok(Some(step)) => step,
                 Ok(None) => return Ok(()),
                 Err(()) => return Err(()),
@@ -413,6 +421,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
         step: ResolvedSurfaceProgramStep<'frame>,
         menu_open_bars: &HashSet<TabBarSceneId>,
         linked_target: Option<(usize, LogicalPoint)>,
+        drag_paint: Option<&drag_decoration::DragPaintFilter<'_>>,
     ) -> Result<Option<SurfacePaintProgramStep<'frame>>, ()> {
         Ok(match step {
             ResolvedSurfaceProgramStep::RootBegin(root) => {
@@ -420,7 +429,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
                 let paint = root
                     .contained()
                     .map_or(SurfacePaintDisposition::Visible, |record| {
-                        paint_disposition(self.drag_decoration, record.visual_id())
+                        paint_disposition(drag_paint, record.visual_id())
                     });
                 Some(SurfacePaintProgramStep::RootBegin { root, paint })
             }
@@ -429,7 +438,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
                 let operation = self
                     .resolve_surface_program_operation_record(operation, menu_open_bars)
                     .ok_or(())?;
-                let paint = paint_disposition(self.drag_decoration, operation.visual_id());
+                let paint = paint_disposition(drag_paint, operation.visual_id());
                 Some(SurfacePaintProgramStep::Operation {
                     root,
                     operation,
@@ -452,7 +461,7 @@ impl<'frame> SurfacePaintPlan<'frame> {
                     .find(|backdrop| backdrop.session() == record.session())
                     .ok_or(())?;
                 let menu = TabListMenuPaintRecord::new(self, record, backdrop);
-                let paint = paint_disposition(self.drag_decoration, menu.visual_id());
+                let paint = paint_disposition(drag_paint, menu.visual_id());
                 Some(SurfacePaintProgramStep::PopupMenu { menu, paint })
             }
             ResolvedSurfaceProgramStep::DragPreview => self

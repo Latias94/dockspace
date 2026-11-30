@@ -1,16 +1,22 @@
 //! Core-owned renderer decoration for one active drag source.
 
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::geometry::LogicalRect;
 use crate::graph::command::{FingerprintNode, MovePayload, NodeFingerprint, NodeSource};
-use crate::ids::{FloatingPresentationId, ItemId, NodeId, RootId, SurfaceId, TabKey};
+use crate::ids::{FloatingPresentationId, ItemId, NodeId, RootId, SurfaceId, TabContent, TabKey};
 use crate::interaction::{ActiveDragView, DragPhase, DragSessionId};
 use crate::presentation::scene::{
-    ContainedLayoutOwner, PaneSceneId, PresentationPlan, SurfaceSceneSet, TabBarSceneId, TabSceneId,
+    ContainedLayoutOwner, PaneSceneId, PresentationPlan, SplitterJunctionDirection,
+    SurfaceSceneSet, TabBarSceneId, TabSceneId,
 };
 
 use super::{DockspaceVisualId, VisualIdentity};
+
+#[cfg(test)]
+mod tests;
 
 /// Renderer-facing semantic class of the content currently being dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -147,6 +153,21 @@ impl<'frame> DockspaceDragDecoration<'frame> {
         self.label_key
     }
 
+    pub(super) fn paint_filter(self) -> Option<DragPaintFilter<'frame>> {
+        (!self.source_is_projected).then_some(DragPaintFilter {
+            decoration: self,
+            membership: OnceCell::new(),
+        })
+    }
+}
+
+/// Paint-only state shared by all steps in one surface-program traversal.
+pub(super) struct DragPaintFilter<'frame> {
+    decoration: DockspaceDragDecoration<'frame>,
+    membership: OnceCell<SubtreeMembership>,
+}
+
+impl DragPaintFilter<'_> {
     /// Returns whether the active source decoration omits one opaque visual.
     ///
     /// Adapters retain the dock visual's response, receiver, and adapter-owned
@@ -155,16 +176,13 @@ impl<'frame> DockspaceDragDecoration<'frame> {
     /// identity while leaving a real visual gap. Structural membership remains
     /// core-owned and no graph identity crosses this boundary.
     #[must_use]
-    pub(super) fn omits_visual(self, visual: DockspaceVisualId) -> bool {
-        if self.source_is_projected {
-            return false;
-        }
-        match self.source {
+    pub(super) fn omits_visual(&self, visual: DockspaceVisualId) -> bool {
+        let (root, source, fingerprint, complete_root) = match self.decoration.source {
             DragDecorationSource::Item(tab) => {
-                matches!(visual.0, VisualIdentity::Tab(candidate) if candidate == tab)
+                return matches!(visual.0, VisualIdentity::Tab(candidate) if candidate == tab);
             }
             DragDecorationSource::TabGroup { bar, fingerprint } => {
-                visual_belongs_to_subtree(visual, bar.root, bar.tabs, fingerprint, false)
+                (bar.root, bar.tabs, fingerprint, false)
             }
             DragDecorationSource::Subtree {
                 root,
@@ -172,10 +190,16 @@ impl<'frame> DockspaceDragDecoration<'frame> {
                 fingerprint,
                 complete_root,
             } => {
-                visual == self.source_visual()
-                    || visual_belongs_to_subtree(visual, root, node, fingerprint, complete_root)
+                if visual == self.decoration.source_visual() {
+                    return true;
+                }
+                (root, node, fingerprint, complete_root)
             }
-        }
+        };
+        visual_belongs_to_subtree(visual, root, complete_root, || {
+            self.membership
+                .get_or_init(|| SubtreeMembership::new(fingerprint, source))
+        })
     }
 }
 
@@ -359,60 +383,55 @@ fn resolve_subtree<'frame>(
     })
 }
 
-fn visual_belongs_to_subtree(
+fn visual_belongs_to_subtree<'a>(
     visual: DockspaceVisualId,
-    root: crate::ids::RootId,
-    source: NodeId,
-    fingerprint: &NodeFingerprint,
+    root: RootId,
     complete_root: bool,
+    membership: impl Fn() -> &'a SubtreeMembership,
 ) -> bool {
+    let contains_node = |candidate_root, node| {
+        candidate_root == root && (complete_root || membership().nodes.contains(&node))
+    };
     match visual.0 {
         VisualIdentity::Pane(candidate) => {
             candidate.root == root
-                && (complete_root || subtree_contains_item(fingerprint, source, candidate.item))
+                && (complete_root || membership().items.contains(&candidate.item))
         }
-        VisualIdentity::Tab(candidate) => {
-            candidate.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, candidate.tabs))
-        }
-        VisualIdentity::Tabs(candidate) | VisualIdentity::TabBar(candidate) => {
-            candidate.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, candidate.tabs))
-        }
-        VisualIdentity::TabGroupDragRegion { bar, .. } => {
-            bar.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, bar.tabs))
-        }
+        VisualIdentity::Tab(candidate) => contains_node(candidate.root, candidate.tabs),
+        VisualIdentity::Tabs(bar)
+        | VisualIdentity::TabBar(bar)
+        | VisualIdentity::TabGroupDragRegion { bar, .. } => contains_node(bar.root, bar.tabs),
         VisualIdentity::TabStripControl(control) => {
             let bar = control.bar();
-            bar.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, bar.tabs))
+            contains_node(bar.root, bar.tabs)
         }
         VisualIdentity::TabListMenu(session)
         | VisualIdentity::TabListMenuRow { session, .. }
         | VisualIdentity::TabListMenuBackdrop { session, .. } => {
             let bar = session.key().bar();
-            bar.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, bar.tabs))
+            contains_node(bar.root, bar.tabs)
         }
         VisualIdentity::PresentationMenuAnchor(candidate) => candidate == root && complete_root,
-        VisualIdentity::Splitter(splitter) => {
-            splitter.root == root
-                && (complete_root || subtree_contains_node(fingerprint, source, splitter.node()))
-        }
+        VisualIdentity::Splitter(splitter) => contains_node(splitter.root, splitter.node()),
         VisualIdentity::SplitterJunction(junction) => {
             junction.root() == root
-                && (complete_root
-                    || junction.splitters().into_iter().all(|splitter| {
-                        subtree_contains_node(fingerprint, source, splitter.node())
-                    }))
+                && (complete_root || {
+                    let nodes = &membership().nodes;
+                    [
+                        SplitterJunctionDirection::North,
+                        SplitterJunctionDirection::East,
+                        SplitterJunctionDirection::South,
+                        SplitterJunctionDirection::West,
+                    ]
+                    .into_iter()
+                    .filter_map(|direction| junction.arm(direction))
+                    .all(|splitter| nodes.contains(&splitter.node()))
+                })
         }
         VisualIdentity::DragSource {
             root: candidate,
             node,
-        } => {
-            candidate == root && (complete_root || subtree_contains_node(fingerprint, source, node))
-        }
+        } => contains_node(candidate, node),
         VisualIdentity::Contained(_)
         | VisualIdentity::DropGuide(_)
         | VisualIdentity::DropTarget(_)
@@ -420,55 +439,50 @@ fn visual_belongs_to_subtree(
     }
 }
 
-fn subtree_contains_node(fingerprint: &NodeFingerprint, source: NodeId, target: NodeId) -> bool {
-    if source == target {
-        return true;
-    }
-    let Some(record) = fingerprint
-        .0
-        .nodes
-        .iter()
-        .find(|record| record.id == source)
-    else {
-        return false;
-    };
-    match &record.node {
-        FingerprintNode::Pane { .. } => false,
-        FingerprintNode::Tabs { items, .. } => items
-            .iter()
-            .filter_map(|tab| tab.layout())
-            .any(|child| subtree_contains_node(fingerprint, child, target)),
-        FingerprintNode::Split { children, .. } | FingerprintNode::Grid { children, .. } => {
-            children
-                .iter()
-                .copied()
-                .any(|child| subtree_contains_node(fingerprint, child, target))
-        }
-    }
+#[derive(Default)]
+struct SubtreeMembership {
+    nodes: HashSet<NodeId>,
+    items: HashSet<ItemId>,
 }
 
-fn subtree_contains_item(fingerprint: &NodeFingerprint, source: NodeId, item: ItemId) -> bool {
-    let Some(record) = fingerprint
-        .0
-        .nodes
-        .iter()
-        .find(|record| record.id == source)
-    else {
-        return false;
-    };
-    match &record.node {
-        FingerprintNode::Pane { item: child, .. } => *child == item,
-        FingerprintNode::Tabs { items, .. } => items.iter().any(|tab| {
-            tab.item() == Some(item)
-                || tab
-                    .layout()
-                    .is_some_and(|child| subtree_contains_item(fingerprint, child, item))
-        }),
-        FingerprintNode::Split { children, .. } | FingerprintNode::Grid { children, .. } => {
-            children
-                .iter()
-                .any(|child| subtree_contains_item(fingerprint, *child, item))
+impl SubtreeMembership {
+    fn new(fingerprint: &NodeFingerprint, source: NodeId) -> Self {
+        let records: HashMap<_, _> = fingerprint
+            .0
+            .nodes
+            .iter()
+            .map(|record| (record.id, &record.node))
+            .collect();
+        let mut membership = Self::default();
+        let mut pending = vec![source];
+        while let Some(node) = pending.pop() {
+            if !membership.nodes.insert(node) {
+                continue;
+            }
+            let Some(record) = records.get(&node).copied() else {
+                continue;
+            };
+            match record {
+                FingerprintNode::Pane { item, .. } => {
+                    membership.items.insert(*item);
+                }
+                FingerprintNode::Tabs { items, .. } => {
+                    for tab in items.iter() {
+                        match tab.0 {
+                            TabContent::Item(item) => {
+                                membership.items.insert(item);
+                            }
+                            TabContent::Layout(child) => pending.push(child),
+                        }
+                    }
+                }
+                FingerprintNode::Split { children, .. }
+                | FingerprintNode::Grid { children, .. } => {
+                    pending.extend(children.iter().copied());
+                }
+            }
         }
+        membership
     }
 }
 

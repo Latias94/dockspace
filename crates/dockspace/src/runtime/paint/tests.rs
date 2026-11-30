@@ -39,10 +39,13 @@ fn measured_surface_session() -> (DockspaceSession, SurfaceId) {
 
 fn assert_preflight_matches_complete_resolution(plan: SurfacePaintPlan<'_>) {
     let menu_open_bars = plan.program_menu_open_bars();
+    let drag_paint = plan
+        .drag_decoration
+        .and_then(DockspaceDragDecoration::paint_filter);
     let fully_resolvable = plan
         .plan
         .visit_surface_program(|step| {
-            plan.resolve_surface_program_step(step, &menu_open_bars, None)
+            plan.resolve_surface_program_step(step, &menu_open_bars, None, drag_paint.as_ref())
                 .map(|_| ())
         })
         .is_ok();
