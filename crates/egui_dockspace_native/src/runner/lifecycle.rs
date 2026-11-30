@@ -861,6 +861,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 return Ok(());
             }
             let window = provisional.window;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.resize(window.id(), window.inner_size());
+            }
             self.repaint.for_window(window.id()).resume();
             window.set_title(&title);
             let adopted_options = NativeChildWindowOptions {
@@ -1035,7 +1038,15 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             };
             let options = state.options_for(surface);
             if options != record.options {
-                options.apply_changes(&record.window, &record.options);
+                let applied = if record.adopted {
+                    NativeChildWindowOptions {
+                        window_level: record.options.window_level,
+                        ..options.clone()
+                    }
+                } else {
+                    options.clone()
+                };
+                applied.apply_changes(&record.window, &record.options);
                 record.options = options;
             }
             let title =

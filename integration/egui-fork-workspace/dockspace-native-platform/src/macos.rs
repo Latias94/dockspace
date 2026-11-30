@@ -1,14 +1,15 @@
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::{NSView, NSWindow};
+use objc2_app_kit::{NSResponder, NSView, NSWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Gives a hidden window's existing surface access to its drawable.
 ///
 /// WGPU skips Metal drawable acquisition while the hosting window is occluded.
 /// Detaching the exact content view lets its existing layer accept the initial
-/// frame off-screen. Acquire the drawable in the callback. The view and first
-/// responder are restored before returning, so surface setup and presentation
-/// can use the normal view hierarchy. Returns `None` if detaching is unavailable.
+/// frame off-screen. Acquire the drawable in the callback. The view and prior
+/// first responder are restored before returning, so surface setup and
+/// presentation can use the normal view hierarchy. Returns `None` if detaching
+/// is unavailable.
 pub fn with_hidden_drawable<T>(
     window: &impl HasWindowHandle,
     paint: impl FnOnce() -> T,
@@ -25,7 +26,12 @@ pub fn with_hidden_drawable<T>(
     if window.isVisible() || !std::ptr::eq(view, &*content) {
         return None;
     }
-    let restore = ContentView { window, content };
+    let responder = window.firstResponder();
+    let restore = ContentView {
+        window,
+        content,
+        responder,
+    };
     restore.window.setContentView(None);
     Some(paint())
 }
@@ -33,11 +39,12 @@ pub fn with_hidden_drawable<T>(
 struct ContentView {
     window: Retained<NSWindow>,
     content: Retained<NSView>,
+    responder: Option<Retained<NSResponder>>,
 }
 
 impl Drop for ContentView {
     fn drop(&mut self) {
         self.window.setContentView(Some(&self.content));
-        self.window.makeFirstResponder(Some(&self.content));
+        self.window.makeFirstResponder(self.responder.as_deref());
     }
 }

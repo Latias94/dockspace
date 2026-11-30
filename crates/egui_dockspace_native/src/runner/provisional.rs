@@ -69,6 +69,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             return false;
         };
         use winit::event::PointerWindowRoute;
+        let state = self.app.dockspace().state.borrow();
         facts.desktop_position.is_some()
             && matches!(
                 facts.hover,
@@ -76,11 +77,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             )
             && facts.capture != PointerWindowRoute::Foreign
             && self.pointer.pointer_for_event(event) == Some(window.pointer)
-            && self
-                .app
-                .dockspace()
-                .state
-                .borrow()
+            && state.session.native_drag_tear_off_status(window.drag)
+                == NativeDragTearOffStatus::Active
+            && state
                 .session
                 .native_surface_bindings_for_window(binding)
                 .any(|binding| binding.surface() == window.source)
@@ -319,17 +318,23 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::ThemeChanged(_)
             | WindowEvent::Occluded(_) => {
+                let wants_visible = window.wants_visible;
                 let _ = window.integration.on_window_event(&window.window, event);
+                if let WindowEvent::Resized(size) = event
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.resize(id, *size);
+                }
                 let recovered = matches!(
                     event,
                     WindowEvent::Resized(_)
                         | WindowEvent::ScaleFactorChanged { .. }
                         | WindowEvent::Occluded(false)
                 );
-                if window.wants_visible && recovered {
+                if wants_visible && recovered {
                     self.repaint.for_window(id).resume();
                     self.request_redraw(id);
-                } else if window.wants_visible && matches!(event, WindowEvent::ThemeChanged(_)) {
+                } else if wants_visible && matches!(event, WindowEvent::ThemeChanged(_)) {
                     self.request_redraw(id);
                 }
             }
@@ -371,7 +376,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         );
         if terminal == SurfacePresentationResult::Presented {
             window.painted = true;
-            repaint.resume();
+            renderer.repaint_pacing(id).apply(repaint, now);
             if !window.visible {
                 self.show_provisional();
             }

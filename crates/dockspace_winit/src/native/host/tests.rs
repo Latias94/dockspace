@@ -370,3 +370,48 @@ fn retiring_window_cancels_its_pending_initial_placement_wake() {
             .unwrap()
     );
 }
+
+#[test]
+fn permanent_error_discards_only_the_failing_window_in_a_multi_window_batch() {
+    let (mut session, mut host, _) = root_window(Some(requested_bounds()));
+    let first = window_id();
+    session
+        .register_native_root(SurfaceId::new(2), HostWindowToken::new(2))
+        .unwrap();
+    let report = commit(&mut session);
+    let second_binding = report
+        .native_bindings()
+        .iter()
+        .find(|binding| binding.surface() == SurfaceId::new(2))
+        .unwrap()
+        .window();
+    let second = WindowId::from(99);
+    host.insert(second_binding, second, (), Some(requested_bounds()))
+        .unwrap();
+    let error = WindowPlacementError::DecorationsExceedBounds {
+        requested: PhysicalSize::new(420, 300),
+        client: PhysicalSize::new(420, 300),
+        outer: PhysicalSize::new(900, 640),
+    };
+    let now = Instant::now();
+    assert_eq!(
+        host.retry_initial_placements_at(now, |id, _, _| {
+            if id == first {
+                Some(Err(error))
+            } else {
+                panic!("later windows remain pending until the next call")
+            }
+        }),
+        Err(error)
+    );
+    let mut visited = Vec::new();
+    assert!(
+        host.retry_initial_placements_at(now, |id, _, _| {
+            visited.push(id);
+            Some(Ok(()))
+        })
+        .unwrap()
+    );
+    assert_eq!(visited, vec![second]);
+    assert_eq!(host.initial_placement_retry_deadline(), None);
+}

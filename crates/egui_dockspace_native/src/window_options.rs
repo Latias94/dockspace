@@ -84,7 +84,7 @@ impl NativeChildWindowOptions {
         if self.decorations.unwrap_or(true) != previous.decorations.unwrap_or(true) {
             window.set_decorations(self.decorations.unwrap_or(true));
         }
-        if self.resizable != previous.resizable {
+        if self.resizable.unwrap_or(true) != previous.resizable.unwrap_or(true) {
             window.set_resizable(self.resizable.unwrap_or(true));
         }
         if self.min_inner_size != previous.min_inner_size {
@@ -93,7 +93,7 @@ impl NativeChildWindowOptions {
         if self.max_inner_size != previous.max_inner_size {
             window.set_max_inner_size(self.max_inner_size);
         }
-        if self.window_level != previous.window_level {
+        if self.level() != previous.level() {
             window.set_window_level(self.level());
         }
         if self.icon != previous.icon {

@@ -157,3 +157,21 @@ fn event_metadata_stream_end_allows_device_reuse_without_resetting_provider_time
             .is_err()
     );
 }
+
+#[test]
+fn scroll_event_exposes_public_getters_across_the_crate_boundary() {
+    use dockspace::runtime::pointer::{
+        ScrollDelta, ScrollDeviceId, ScrollEvent, ScrollModifiers, ScrollMomentum, ScrollPhase,
+    };
+
+    let device = ScrollDeviceId::new(42);
+    let phase = ScrollPhase::Discrete {
+        delta: ScrollDelta::Lines { x: 1.5, y: -3.0 },
+    };
+    let modifiers = ScrollModifiers::new(true, false, false, true);
+    let event = ScrollEvent::new(device, phase, ScrollMomentum::Momentum, modifiers);
+    assert_eq!(event.device(), device);
+    assert_eq!(event.phase(), phase);
+    assert_eq!(event.momentum(), ScrollMomentum::Momentum);
+    assert_eq!(event.modifiers(), modifiers);
+}
