@@ -7,6 +7,9 @@ members = [
     "../egui-fork-product-harness",
 ]
 
+[workspace.package]
+version = "0.2.0"
+
 [profile.production]
 inherits = "release"
 lto = "thin"

@@ -126,8 +126,9 @@ clipping and proportional compression.
 Keep I/O and background computation in application-owned tasks. Transfer finished
 data to the UI thread, update pane state, and request a repaint. `Box<T>` and
 `&mut T` forward all pane callbacks, including custom focus observations.
-Ordinary egui hosts can use borrowed or non-`Send` providers. The native adapter requires owned `Send`
-providers because deferred viewport callbacks retain them.
+Ordinary egui hosts can use borrowed or non-`Send` providers. The synchronous
+native winit runner accepts `PaneView + 'static` and uses it on the event-loop
+thread, so pane state can be non-`Send` there too.
 
 The [background save example](../examples/background_save.rs) defers a tab close,
 saves an owned text snapshot on a worker, and submits the original continuation

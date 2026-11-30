@@ -22,11 +22,10 @@ GPUI native multiview coverage.
 ## Compose the current winit helpers
 
 For a framework that owns its platform implementation, use
-`dockspace::runtime::native::NativeWindows<K, T>` with the framework's window IDs. It has no UI or OS backend
-dependency. It manages resources and committed binding continuations; the
-framework still supplies its real observations, frame fences and callback
-retirement. It is an unbounded container and does not replace an adapter's
-prepaid storage guarantees.
+`dockspace::host::NativeWindows<K, T>` with the framework's window IDs. The
+renderer-neutral registry manages resources and committed binding continuations.
+The framework supplies observations, frame fences, callback retirement and any
+required bounded storage.
 
 For a custom winit host, keep `MouseInput` and `RepaintScheduler` per window,
 `SurfaceCoordinates` per logical placement, and one shared docking session.
@@ -35,12 +34,12 @@ and take the earliest deadline across windows for the event loop's wait. A windo
 with several logical surfaces needs a placement roster rather than one fixed
 window-to-surface assignment.
 
-With the optional `native-windows` feature (included by `native`), `NativeWindows<T>` indexes application
-resources by exact core-issued window bindings and applies committed Root
-continuations through the same shared implementation. The separate
-`native-geometry` feature supplies `observe_window` for geometry and known presentation facts;
-the physical placement helpers compensate actual decoration extents. Keep the
-logical placement roster separate from that physical resource registry.
+The `native-windows` feature exposes `dockspace_winit::native::NativeWindows<T>`
+for winit window IDs. The `native-geometry` feature exposes `observe_window`
+and physical placement helpers that account for window decorations. Enable
+`native` for `dockspace_winit::native::NativeWindowHost<R>`, which combines the
+registry and geometry helpers with ordered effects, snapshots and retirement.
+Keep the logical placement roster separate from the physical resource registry.
 
 Follow `crates/dockspace_winit/examples/multiview/main.rs` for a real-window software
 host, including failed renderer preparation and compensation, first-live
@@ -100,19 +99,21 @@ Read the adapter's window-options API for the needed stacking behavior; a manage
 Child's lifecycle ownership does not by itself imply a transient OS parent or a
 relative z-order guarantee.
 
-For provisional drag-out, keep actual Foreign hover opaque and attach the
+For provisional drag-out, keep actual `Foreign` hover opaque and attach the
 edge-local `NativePointerInput::with_native_tear_off(work_area, drag)` intent.
 Retain the key from `session.native_drag_tear_off()` and pass `Some(key)` only
-for that same gesture; use `None` when no provisional resource exists, including
-a complete gesture in one atomic batch. Release needs its own fresh intent. A matching committed
-`CreateWindow` request's `drag_tear_off()` lets the host move its original
-provisional `(window_id, resources)` into `NativeWindows` under the requested
-binding. Process effects before cleanup: pending input can temporarily hide the
-drag projection, and pending presentation can outlive the active gesture.
-Adoption still waits for exact first-live to transfer source content. Follow
-the core guide's [native placement contract](../../../crates/dockspace/docs/guide.md#native-creation-failure-and-recovery)
-and `tests/native_drag_tear_off.rs`; do not fabricate OutsideAll or rebuild the
-original pane view to get past a Foreign blocker.
+for that same gesture. Before a provisional resource exists, pass `None`,
+including for a complete gesture in one atomic batch. Release needs its own
+fresh intent.
+Match `NativeEffectRequest::operation()` on a committed request against
+`NativeEffectOperation::CreateWindow { binding, drag_tear_off: Some(key), .. }`
+and adopt the matching provisional window and resources under `binding` in
+`NativeWindows`. Process committed effects before cleanup. Keep any remaining
+provisional resources until `session.native_drag_tear_off_status(key)` returns
+`NativeDragTearOffStatus::Retired` and their callbacks drain. Source content
+transfers after exact first-live presentation. See the core guide's
+[native placement contract](../../../crates/dockspace/docs/guide.md#native-creation-failure-and-recovery)
+and the [public consumer test](../../../integration/dockspace-host-harness/tests/native_drag_tear_off.rs).
 
 Keep retryable candidates, waiting for real terminal observations and permanently
 failed ingress distinct. A rejected accepted FIFO head cannot be bypassed by
@@ -126,10 +127,10 @@ See the [failed-generation contract](../../../crates/dockspace/docs/guide.md#per
 ## Submit egui native requests
 
 Construct `NativeDockspaceApp` with a session, host surface, pane provider and a
-style that maps to the session's presentation configuration. Keep registry/view
-callbacks short: they hold the runtime lock. Call `request_command` after those
-callbacks return. Committed notification callbacks run outside that lock and
-expose scoped access through `NativeNotificationContext`.
+style that maps to the session's presentation configuration. Return from
+`with_view`, `with_panes` or `with_panes_mut` before calling `request_command`.
+Committed notifications expose scoped application access through
+`NativeNotificationContext`.
 The adapter declares its fixed host surface through `retain_host_surface`;
 pointer releases and application moves both preserve it. Custom adapters with
 the same requirement should make that session declaration during construction.
@@ -163,9 +164,9 @@ through the same execution slot and retain its own completion receipt. Supply an
 observed reduced-motion preference explicitly. Do not add a second interpolation
 layer or bypass output-terminal backpressure to drive animation frames.
 
-Use `pending_work()` to diagnose blocked progress and `output_backlog()` to
-inspect outstanding output owners. Drain obligations according to the native
-lifecycle rather than closing every window immediately during shutdown.
+Use `pending_work().iter()` to inspect active `NativeWaitReason` values. After
+requesting shutdown, use `is_shutdown_drained()` to confirm that window
+retirement and resource cleanup have finished.
 
 Use `NativeCommand::Move { source, target }`, matching `DockspaceSession::prepare_move`.
 `DockMoveSource` distinguishes Item, captured Tab, captured Tabs and complete Root.

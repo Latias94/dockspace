@@ -68,7 +68,7 @@ the separate fork workspace; do not add fork patches to the official one.
 ```sh
 cargo nextest run --manifest-path integration/egui-product-harness/Cargo.toml --all-targets --locked -j2
 cargo nextest run --manifest-path integration/egui-product-harness/Cargo.toml --features serde --all-targets --locked -j2
-cargo nextest run --manifest-path integration/egui-official-harness/Cargo.toml --features demo --all-targets --locked -j2
+cargo nextest run --manifest-path integration/egui-official-harness/Cargo.toml --all-features --all-targets --locked -j2
 cargo fmt --manifest-path crates/egui_dockspace_native/Cargo.toml -p egui_dockspace_native --check
 cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml --workspace --all-features --all-targets --locked -j2
 ```
@@ -82,30 +82,31 @@ physical checks require the isolated environments documented in
 real-window and physical-input checks on demand. Run it before a release and
 when changing native input, presentation, lifecycle or dependency pins.
 
-The workbench and native coordinator also run seeded input journeys during their
-normal tests. They combine docking, cancellation, missing releases and retries.
-The multiview journey moves panes between three windows in all six directions,
-including focus transfers, capture changes and modifier changes during a drag.
-Failures include the seed and recent actions. Replay one seed with
-`DOCKSPACE_TEST_SEED=0x5eed` and the appropriate command:
+The workbench's seeded input journey exercises docking, cancellation and recovery
+after an outside release. Failures include the seed and the full ordered input
+trace. Replay one seed through the official harness's `workbench` binary.
 
 ```sh
-cargo nextest run -p egui_dockspace --features wgpu --example workbench --locked -E 'test(seeded_pointer_journeys)' --test-threads=2
-cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui_dockspace_native --all-features --locked -E 'test(seeded_native_mouse_journeys)' --test-threads=2
-cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui_dockspace_native --all-features --locked -E 'test(seeded_native_cross_window)' --test-threads=2
+DOCKSPACE_TEST_SEED=0x5eed cargo nextest run \
+  --manifest-path integration/egui-official-harness/Cargo.toml \
+  --all-features --bin workbench --locked -E 'test(seeded_input_journeys)' -j2
 ```
 
-For a longer native pass over 128 seeds and both coordinate lanes, run the second
-command with `-E 'test(seeded_native_mouse_stress)' --run-ignored only`. These
-journeys exercise real adapter/reducer code with controlled callback facts;
-physical input and GPU presentation still require the native checks above.
-
-For the contained-window drain, remote reentry and device-removal regressions,
-run the combined callback and receiver journeys:
+The native adapter's headless tests cover splitter hit padding, replacement
+presses after missing releases, and device lookup after removal. The public core
+harness covers cross-window pointer handoff and recovery from rejected handoffs.
 
 ```sh
-cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml -p egui_dockspace_native --all-features --lib --locked -E 'test(local_pointer::drain_resize::real_hits) | test(device_removal_isolates_mouse_and_scroll_tails_before_the_next_dock)' --test-threads=2
+cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml \
+  -p egui_dockspace_native --all-features --lib --locked \
+  -E 'test(real_splitter_hit_padding) | test(reseeds_activation_after_a_missing_release) | test(mouse_device_lookup_invalidates_retired_and_removed_mouse)' -j2
+cargo nextest run --manifest-path integration/dockspace-host-harness/Cargo.toml \
+  --test native_pointer_handoff --locked -j2
 ```
+
+The [X11 editor checks](integration/egui-native-smoke/README.md#run-against-a-built-editor)
+exercise contained-window drain with held-button re-entry and nested divider
+resizing using physical input.
 
 ## Reports and changes
 

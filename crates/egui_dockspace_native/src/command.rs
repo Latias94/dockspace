@@ -49,9 +49,9 @@ impl NativeCommandRequestError {
 
 /// One application intent for [`NativeDockspaceApp::request_command`](crate::NativeDockspaceApp::request_command).
 ///
-/// Commands are ordinary values that menus and command palettes may
-/// retain. Admission prepares them against the current session under its lock;
-/// a stored command is not a prepared action or presentation authority.
+/// Menus and command palettes can retain these command values. The native
+/// runtime prepares the action against the current session at admission.
+/// Presentation authority comes from exact output settlement.
 /// A captured tab or tabs group retains its original session and version when
 /// stored or cloned; admission never resolves its former source again.
 /// Rejected admission returns this value in [`NativeCommandRequestError`].
@@ -62,7 +62,7 @@ impl NativeCommandRequestError {
 /// ```
 /// use dockspace::model::ItemId;
 /// use egui_dockspace_native::{NativeCommand, NativeCommandRequestError, NativeDockspaceApp};
-/// # fn raise<P: egui_dockspace::PaneView + Send + 'static>(app: &NativeDockspaceApp<P>) -> Result<egui_dockspace_native::NativeActionReceipt, NativeCommandRequestError> {
+/// # fn raise<P: egui_dockspace::PaneView>(app: &NativeDockspaceApp<P>) -> Result<egui_dockspace_native::NativeActionReceipt, NativeCommandRequestError> {
 /// let command = NativeCommand::RaiseContained { item: ItemId::new(1) };
 /// let receipt = app.request_command(command)?;
 /// // Poll receipt.try_recv() on a later application update.
