@@ -72,6 +72,7 @@ Use the pinned Rust 1.100 toolchain for release packaging. Cargo can verify and 
    ```
 
    Cargo prints `warning: aborting upload due to dry run` for each package because verification ends before upload. The archives and their build verification must produce zero warnings.
+5. Get the maintainer's explicit approval for the verified revision before pushing its release tag, publishing packages, publishing the GitHub Release, or deploying the release to production.
 
 The [Release workflow](../.github/workflows/release.yml) verifies the same three packages with `cargo package`, uploads the verified `.crate` archives from `target/package`, and reuses the full CI workflow. Using the package command keeps artifact collection on Cargo's documented archive path; publication dry runs use temporary archives. Dispatch it on `main` with `publish=false` for a release rehearsal. This default mode does not request a registry token or upload packages to crates.io.
 

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Native provisional windows show pane titles by default. Implement `PaneView::native_drag_preview_ui` for read-only content during tear-off. Managed panes retain their own input, widget state, and output callbacks.
+- Custom winit hosts can apply `WgpuRenderer::repaint_pacing` to defer repaint requests during surface recovery. Hosts that use `NativeWindowHost` for initial placement should service `retry_initial_placements` in `about_to_wait` and include `initial_placement_retry_deadline()` in the event loop's next wake.
+
+### Fixed
+
+- Native tear-off waits for a current source presentation when a newer measurement supersedes the outstanding frame. Preview queries continue to report the latest placement through a pending release, and tab grabs stay aligned when dragging from narrow or floating panes.
+- The browser keeps the font atlas when first-frame WebGPU failures trigger a switch to WebGL2.
+- Closing or deactivating one winit window preserves accessibility tree updates for other active windows sharing its egui context.
+- X11 windows report minimization again. Initial placement accepts Wayland's unknown visibility and backs off while geometry is unavailable.
+- Provisional native windows recover from a lost hidden surface, retain geometry and theme updates through adoption, and allow a subsequent X11 drag to show its own feedback during window handoff.
+
 ## [0.2.0] - 2026-11-30
 
 ### Migration from 0.1.0
