@@ -85,16 +85,6 @@ impl ManagedWindow {
             ScaleFactor::new(scale).map_err(|_| NativeHostProtocolError::InvalidWindowSnapshot)?;
         let mut facts = observe_window(&self.window, scale)
             .map_err(|_| NativeHostProtocolError::InvalidWindowSnapshot)?;
-        #[cfg(target_os = "linux")]
-        if let Some(minimized) = self.window.is_minimized() {
-            facts = match (self.window.is_visible(), minimized) {
-                (_, true) => facts.with_presentation(NativeWindowPresentationState::Minimized),
-                (Some(true), false) => {
-                    facts.with_presentation(NativeWindowPresentationState::Visible)
-                }
-                _ => facts,
-            };
-        }
         let drawable = self.window.inner_size();
         let usable = self.prepared && drawable.width > 0 && drawable.height > 0;
         facts = facts
@@ -422,6 +412,15 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             event_loop.set_control_flow(ControlFlow::Wait);
             event_loop.exit();
         }
+        Ok(())
+    }
+
+    pub(super) fn service_initial_placements(&mut self) -> Result<(), NativeRuntimeError> {
+        self.windows
+            .retry_initial_placements(Instant::now(), |resource| {
+                resource.prepared.then_some(resource.window.as_ref())
+            })
+            .map_err(|error| NativeRuntimeError::native("place native window", error))?;
         Ok(())
     }
 
@@ -862,6 +861,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 return Ok(());
             }
             let window = provisional.window;
+            self.repaint.for_window(window.id()).resume();
             window.set_title(&title);
             let adopted_options = NativeChildWindowOptions {
                 window_level: provisional.options.window_level,
@@ -875,6 +875,10 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             record.adopted = true;
             record
         } else {
+            let window_sequence = self
+                .output_window_sequence
+                .checked_add(1)
+                .ok_or(NativeHostProtocolError::OutputSequenceExhausted)?;
             let Ok(window) = event_loop.create_window(attributes) else {
                 self.effect_results
                     .push_back(dispatch.not_applied(NativeDispatchFailure::AdapterRejected));
@@ -886,15 +890,16 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     .attach_window(Arc::clone(&window), self.options.clear_color)
                     .is_ok()
             });
-            self.output_window_sequence = self
-                .output_window_sequence
-                .checked_add(1)
-                .ok_or(NativeHostProtocolError::OutputSequenceExhausted)?;
-            let viewport =
-                ViewportId::from_hash_of(("dockspace-child", self.output_window_sequence));
+            self.output_window_sequence = window_sequence;
+            let viewport = ViewportId::from_hash_of(("dockspace-child", window_sequence));
             self.managed_window(event_loop, window, viewport, role, prepared)
         };
         let Some(NativeEffectAcknowledgement::Create(ack)) = dispatch.accepted() else {
+            let id = record.window.id();
+            self.repaint.remove(id);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.detach_window(id);
+            }
             return Err(NativeHostProtocolError::EffectAcknowledgementMismatch.into());
         };
         let window = Arc::clone(&record.window);
@@ -911,7 +916,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 &window,
                 &mut record.integration,
                 content,
-                &mut self.app.dockspace().state.borrow_mut(),
+                &self.app.dockspace().state.borrow(),
                 true,
             );
         }

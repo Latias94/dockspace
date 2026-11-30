@@ -37,13 +37,19 @@ impl PaneView for Panes {
         Some(format!("Pane {}", item.get()).into())
     }
 
+    fn native_drag_preview_ui(&self, item: ItemId, ui: &mut egui::Ui) {
+        ui.heading(format!("Visible pane {}", item.get()));
+    }
+
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> egui_dockspace::PaneResponse {
         let context = ui.ctx();
-        self.paint = Some(PanePaint {
-            output: current_native_output(context).expect("native pane output"),
-            pass: context.cumulative_pass_nr(),
-            bounds: ui.max_rect(),
-        });
+        if let Some(output) = current_native_output(context) {
+            self.paint = Some(PanePaint {
+                output,
+                pass: context.cumulative_pass_nr(),
+                bounds: ui.max_rect(),
+            });
+        }
         ui.heading(format!("Visible pane {}", item.get()));
         egui_dockspace::PaneResponse::default()
     }

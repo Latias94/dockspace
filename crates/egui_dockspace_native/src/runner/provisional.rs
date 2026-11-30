@@ -89,13 +89,21 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     pub(super) fn external_drag_visual(
         &self,
     ) -> Option<(SurfaceId, native_support::NativeDragVisual)> {
-        if let Some(window) = self.provisional.as_ref().filter(|window| window.visible) {
+        let state = self.app.dockspace().state.borrow();
+        let is_active = |drag| {
+            state.session.native_drag_tear_off_status(drag) == NativeDragTearOffStatus::Active
+        };
+        if let Some(window) = self
+            .provisional
+            .as_ref()
+            .filter(|window| window.visible && window.handoff.is_none() && is_active(window.drag))
+        {
             return Some((window.source, native_support::NativeDragVisual::Provisional));
         }
         let child = self
             .moving_child
             .as_ref()
-            .filter(|child| child.placed.is_some())?;
+            .filter(|child| child.placed.is_some() && is_active(child.drag))?;
         Some((
             child.source,
             native_support::NativeDragVisual::ExistingWindow,
@@ -128,6 +136,8 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                     DragPlacement {
                         key: preview.key,
                         pointer: preview.pointer,
+                        active: state.session.native_drag_tear_off_status(preview.key)
+                            == NativeDragTearOffStatus::Active,
                         mode: preview.mode,
                         host_surface: preview.host_surface,
                         target_surface: preview.target_surface,
@@ -152,7 +162,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             return;
         };
         if let TearOffMode::MoveExistingWindow { binding } = placement.mode {
-            self.follow_managed_child(binding, &placement);
+            if placement.active || self.moving_child.is_some() {
+                self.follow_managed_child(binding, &placement);
+            }
             return;
         }
         let Some(outer) = placement.outer else {
@@ -161,7 +173,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             return;
         };
-        if self.provisional.is_none() {
+        if self.provisional.is_none() && placement.active {
             self.provisional = self.open_provisional(event_loop, &placement);
         }
         if let Some(window) = &mut self.provisional
@@ -292,7 +304,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     pub(super) fn process_provisional_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
         let Some(window) = self
             .provisional
-            .as_ref()
+            .as_mut()
             .filter(|window| window.window.id() == id)
         else {
             return false;
@@ -302,11 +314,22 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 self.detach_provisional(id);
                 self.provisional = None;
             }
-            WindowEvent::Resized(_)
+            WindowEvent::Moved(_)
+            | WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Occluded(false) => {
-                if window.wants_visible {
+            | WindowEvent::ThemeChanged(_)
+            | WindowEvent::Occluded(_) => {
+                let _ = window.integration.on_window_event(&window.window, event);
+                let recovered = matches!(
+                    event,
+                    WindowEvent::Resized(_)
+                        | WindowEvent::ScaleFactorChanged { .. }
+                        | WindowEvent::Occluded(false)
+                );
+                if window.wants_visible && recovered {
                     self.repaint.for_window(id).resume();
+                    self.request_redraw(id);
+                } else if window.wants_visible && matches!(event, WindowEvent::ThemeChanged(_)) {
                     self.request_redraw(id);
                 }
             }
@@ -333,13 +356,17 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let id = window.window.id();
         let repaint = self.repaint.for_window(id);
         let now = Instant::now();
+        if repaint.is_deferred(now) {
+            repaint.request(now);
+            return;
+        }
         repaint.frame_started(now);
         let terminal = paint_drag_frame(
             renderer,
             &window.window,
             &mut window.integration,
             window.content,
-            &mut self.app.dockspace().state.borrow_mut(),
+            &self.app.dockspace().state.borrow(),
             !window.visible,
         );
         if terminal == SurfacePresentationResult::Presented {
@@ -348,12 +375,14 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             if !window.visible {
                 self.show_provisional();
             }
-        } else if let Some(delay) = renderer
-            .repaint_delay(id)
-            .or_else(|| (!window.visible).then_some(Duration::from_millis(32)))
-        {
-            repaint.defer_until(now + delay);
-            repaint.request(now);
+        } else {
+            let mut pacing = renderer.repaint_pacing(id);
+            if !window.visible {
+                // A hidden window cannot wait for a compositor redraw.
+                pacing.backoff.get_or_insert(Duration::from_millis(32));
+                pacing.auto_retry = true;
+            }
+            pacing.apply(repaint, now);
         }
     }
 
@@ -407,6 +436,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
 struct DragPlacement {
     key: NativeDragTearOff,
     pointer: PointerId,
+    active: bool,
     mode: TearOffMode,
     host_surface: SurfaceId,
     target_surface: SurfaceId,
@@ -446,7 +476,7 @@ pub(super) fn paint_drag_frame(
     window: &Arc<Window>,
     integration: &mut WinitIntegration,
     content: DragContent,
-    state: &mut AppState<impl PaneView>,
+    state: &AppState<impl PaneView>,
     hidden: bool,
 ) -> SurfacePresentationResult {
     let mut input = integration.take_input(window);
@@ -460,7 +490,7 @@ pub(super) fn paint_drag_frame(
         native_support::paint_dragged_content(
             ui,
             &state.style,
-            &mut state.panes,
+            &state.panes,
             content.item,
             subtree,
         );
@@ -468,15 +498,20 @@ pub(super) fn paint_drag_frame(
     let primitives = context.tessellate(output.shapes, output.pixels_per_point);
     renderer.stage_textures(output.textures_delta);
     renderer.resize(window.id(), window.inner_size());
-    let paint = || renderer.paint(window.id(), window, output.pixels_per_point, &primitives);
     #[cfg(target_os = "macos")]
     if hidden {
-        return dockspace_native_platform::with_hidden_drawable(&**window, paint)
-            .unwrap_or(SurfacePresentationResult::Dropped);
+        return renderer.paint_with_acquisition(
+            window.id(),
+            window,
+            output.pixels_per_point,
+            &primitives,
+            |acquire| {
+                dockspace_native_platform::with_hidden_drawable(&**window, acquire);
+            },
+        );
     }
     let _ = hidden;
-    let mut paint = paint;
-    paint()
+    renderer.paint(window.id(), window, output.pixels_per_point, &primitives)
 }
 
 fn x11(_event_loop: &ActiveEventLoop) -> bool {

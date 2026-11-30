@@ -403,7 +403,7 @@ impl NativeSurfacePaint {
 pub fn paint_dragged_content(
     ui: &mut Ui,
     style: &DockStyle,
-    panes: &mut dyn PaneView,
+    panes: &dyn PaneView,
     item: Option<ItemId>,
     subtree: Option<dockspace::model::DockspaceNodeView<'_>>,
 ) {

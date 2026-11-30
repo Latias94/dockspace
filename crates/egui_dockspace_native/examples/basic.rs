@@ -908,6 +908,16 @@ fn paint_canvas(
     if let Some(probe) = probe {
         probe.observe_canvas(ui, &response, pane.pan, &controls.inner.1, pane.zoom);
     }
+    paint_canvas_preview(ui, rect, pane.pan, pane.zoom);
+    content
+        .with_content(&controls.inner.0)
+        .with_content(&controls.inner.1)
+        .with_content(&controls.response)
+        .with_content(&background)
+        .with_content(&response)
+}
+
+fn paint_canvas_preview(ui: &egui::Ui, rect: egui::Rect, pan: egui::Vec2, zoom: f32) {
     let dark = ui.visuals().dark_mode;
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let canvas_fill = if dark {
@@ -916,8 +926,8 @@ fn paint_canvas(
         egui::Color32::from_rgb(244, 246, 250)
     };
     painter.rect_filled(rect, 4.0, canvas_fill);
-    let spacing = 32.0 * pane.zoom;
-    let origin = rect.center() + pane.pan;
+    let spacing = 32.0 * zoom;
+    let origin = rect.center() + pan;
     let minor = egui::Stroke::new(
         1.0,
         if dark {
@@ -954,15 +964,15 @@ fn paint_canvas(
     let accent = egui::Color32::from_rgb(56, 152, 236);
     painter.circle_stroke(
         origin,
-        34.0 * pane.zoom,
+        34.0 * zoom,
         egui::Stroke::new(2.0, accent.gamma_multiply(0.35)),
     );
-    painter.circle_filled(origin, 28.0 * pane.zoom, accent);
+    painter.circle_filled(origin, 28.0 * zoom, accent);
     painter.text(
         origin,
         egui::Align2::CENTER_CENTER,
         "Player",
-        egui::FontId::proportional((13.0 * pane.zoom).clamp(10.0, 20.0)),
+        egui::FontId::proportional((13.0 * zoom).clamp(10.0, 20.0)),
         egui::Color32::WHITE,
     );
     painter.text(
@@ -976,17 +986,40 @@ fn paint_canvas(
             egui::Color32::from_rgb(71, 85, 105)
         },
     );
-    content
-        .with_content(&controls.inner.0)
-        .with_content(&controls.inner.1)
-        .with_content(&controls.response)
-        .with_content(&background)
-        .with_content(&response)
 }
 
 impl PaneView for ExamplePanes {
     fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
         self.panes.get(&item).map(|pane| pane.title.into())
+    }
+
+    fn native_drag_preview_ui(&self, item: ItemId, ui: &mut egui::Ui) {
+        if let Some(probe) = &self.probe {
+            probe.observe_pane(ui, item);
+        }
+        let Some(pane) = self.panes.get(&item) else {
+            ui.label("Missing pane");
+            return;
+        };
+        if !pane.loaded {
+            ui.label("Recoverable missing content — temporarily unloaded.");
+        } else if item == PREVIEW {
+            paint_canvas_preview(ui, ui.available_rect_before_wrap(), pane.pan, pane.zoom);
+        } else {
+            egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                if item == EDITOR {
+                    let job = highlight_native_rust(
+                        ui,
+                        &pane.text,
+                        ui.available_width(),
+                        ui.visuals().dark_mode,
+                    );
+                    ui.label(job);
+                } else {
+                    ui.monospace(&pane.text);
+                }
+            });
+        }
     }
 
     fn drop_preview_ui(&mut self, ui: &egui::Ui, preview: &egui_dockspace::DropPreview) {

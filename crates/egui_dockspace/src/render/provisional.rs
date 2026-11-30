@@ -13,7 +13,7 @@ use super::{geometry::inset_ui_rect, measurement::shape_tab};
 pub(crate) fn paint(
     ui: &mut Ui,
     style: &DockStyle,
-    panes: &mut dyn PaneView,
+    panes: &dyn PaneView,
     item: Option<ItemId>,
     subtree: Option<DockspaceNodeView<'_>>,
 ) {
@@ -40,7 +40,7 @@ pub(crate) fn paint(
 
 struct DraggedContent<'a> {
     style: &'a DockStyle,
-    panes: &'a mut dyn PaneView,
+    panes: &'a dyn PaneView,
     visuals: ResolvedDockVisuals,
 }
 
@@ -57,7 +57,7 @@ impl DraggedContent<'_> {
         child.set_clip_rect(ui.clip_rect().intersect(rect));
         child.disable();
         child.set_opacity(1.0);
-        let _ = self.panes.ui(item, &mut child);
+        self.panes.native_drag_preview_ui(item, &mut child);
     }
 
     fn node(&mut self, ui: &mut Ui, rect: Rect, node: DockspaceNodeView<'_>) {
@@ -232,4 +232,53 @@ fn tracks(span: egui::Rangef, gap: f32, weights: impl Iterator<Item = f64>) -> V
             track
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct EditablePane {
+        previewed: Cell<Option<ItemId>>,
+    }
+
+    impl PaneView for EditablePane {
+        fn title(&self, _item: ItemId) -> Option<egui::WidgetText> {
+            Some("Editable pane".into())
+        }
+
+        fn ui(&mut self, _item: ItemId, _ui: &mut Ui) -> crate::PaneResponse {
+            panic!("native drag preview entered the managed pane's UI");
+        }
+
+        fn native_drag_preview_ui(&self, item: ItemId, ui: &mut Ui) {
+            assert!(!ui.is_enabled());
+            self.previewed.set(Some(item));
+            ui.label("Read-only content");
+        }
+    }
+
+    #[test]
+    fn native_drag_preview_keeps_managed_pane_ui_out_of_the_pass() {
+        let context = egui::Context::default();
+        let style = DockStyle::default();
+        let panes = Box::new(EditablePane::default());
+        let item = ItemId::new(1);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 180.0))),
+            ..Default::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            paint(ui, &style, &panes, Some(item), None);
+        });
+        output.textures_delta.clear();
+        assert_eq!(panes.previewed.get(), Some(item));
+        assert!(
+            !output.shapes.is_empty(),
+            "native preview should draw its pane"
+        );
+    }
 }

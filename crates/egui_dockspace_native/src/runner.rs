@@ -426,10 +426,14 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
         }
         let repaint = self.repaint.deadline();
-        let deadline = [repaint, self.pointer_deadline()]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline = [
+            repaint,
+            self.pointer_deadline(),
+            self.windows.initial_placement_retry_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop.set_control_flow(deadline.map_or(
             winit::event_loop::ControlFlow::Wait,
             winit::event_loop::ControlFlow::WaitUntil,
@@ -453,7 +457,7 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
-        if matches!(event, DeviceEvent::Removed) {
+        if !event_loop.exiting() && matches!(event, DeviceEvent::Removed) {
             let result = self
                 .remove_pointer_device(device)
                 .and_then(|()| self.advance(event_loop));
@@ -462,6 +466,9 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeEvent) {
+        if event_loop.exiting() {
+            return;
+        }
         match event.0 {
             UserEvent::Repaint(request) if request.is_current(&self.context) => {
                 if let Some(id) = self.window_for_viewport(request.viewport_id()) {
@@ -469,18 +476,17 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
                 }
             }
             UserEvent::AccessKit(event) => {
-                if self
+                if let Some(window) = self
                     .provisional
-                    .as_ref()
-                    .is_some_and(|window| window.window.id() == event.window_id)
+                    .as_mut()
+                    .filter(|window| window.window.id() == event.window_id)
                 {
                     // The adapter for an adoptable window already exists, but semantic
                     // accessibility actions begin only once the window is managed.
-                    if matches!(
-                        event.window_event,
-                        AccessKitWindowEvent::InitialTreeRequested
-                    ) {
-                        self.context.enable_accesskit();
+                    if !matches!(event.window_event, AccessKitWindowEvent::ActionRequested(_)) {
+                        let _ = window
+                            .integration
+                            .on_accesskit_event(&window.window, &event);
                     }
                 } else if let Some(binding) = self.windows.windows().binding(event.window_id)
                     && let Some(state) = self.windows.window_mut(binding)
@@ -500,7 +506,8 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !event_loop.exiting() {
             let result = self
-                .advance(event_loop)
+                .service_initial_placements()
+                .and_then(|()| self.advance(event_loop))
                 .and_then(|()| self.sample_pointer(event_loop))
                 .and_then(|()| self.advance(event_loop));
             self.finish(event_loop, result);

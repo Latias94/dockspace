@@ -164,38 +164,46 @@ impl PaneView for Panes {
             self.observe(planet, ui);
         }
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-        let (name, color) = planet
-            .map_or(("Sun", egui::Color32::from_rgb(244, 174, 57)), |index| {
-                (PLANETS[index].name, PLANETS[index].color)
-            });
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, color.gamma_multiply(0.08));
-        let radius = (rect.height().min(rect.width()) * 0.23).clamp(10.0, 50.0);
-        let center = rect.center() - egui::vec2(0.0, 12.0);
-        painter.circle_stroke(center, radius + 8.0, egui::Stroke::new(1.0, color));
-        painter.circle_filled(center, radius, color);
-        painter.circle_filled(
-            center - egui::vec2(radius * 0.28, radius * 0.28),
-            radius * 0.24,
-            egui::Color32::WHITE.gamma_multiply(0.25),
-        );
-        painter.text(
-            center + egui::vec2(0.0, radius + 21.0),
-            egui::Align2::CENTER_CENTER,
-            name,
-            egui::FontId::proportional(17.0),
-            ui.visuals().text_color(),
-        );
-        if item == SUN && rect.height() > 190.0 {
-            painter.text(
-                rect.center_bottom() - egui::vec2(0.0, 18.0),
-                egui::Align2::CENTER_BOTTOM,
-                "Pause the orbit to arrange windows by hand.",
-                egui::FontId::proportional(12.0),
-                ui.visuals().weak_text_color(),
-            );
-        }
+        paint_planet(ui, rect, item == SUN, planet);
         PaneResponse::default().with_content(&response)
+    }
+
+    fn native_drag_preview_ui(&self, item: ItemId, ui: &mut egui::Ui) {
+        let planet = PLANETS.iter().position(|planet| planet.item == item);
+        paint_planet(ui, ui.available_rect_before_wrap(), item == SUN, planet);
+    }
+}
+
+fn paint_planet(ui: &egui::Ui, rect: egui::Rect, sun: bool, planet: Option<usize>) {
+    let (name, color) = planet.map_or(("Sun", egui::Color32::from_rgb(244, 174, 57)), |index| {
+        (PLANETS[index].name, PLANETS[index].color)
+    });
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, color.gamma_multiply(0.08));
+    let radius = (rect.height().min(rect.width()) * 0.23).clamp(10.0, 50.0);
+    let center = rect.center() - egui::vec2(0.0, 12.0);
+    painter.circle_stroke(center, radius + 8.0, egui::Stroke::new(1.0, color));
+    painter.circle_filled(center, radius, color);
+    painter.circle_filled(
+        center - egui::vec2(radius * 0.28, radius * 0.28),
+        radius * 0.24,
+        egui::Color32::WHITE.gamma_multiply(0.25),
+    );
+    painter.text(
+        center + egui::vec2(0.0, radius + 21.0),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::proportional(17.0),
+        ui.visuals().text_color(),
+    );
+    if sun && rect.height() > 190.0 {
+        painter.text(
+            rect.center_bottom() - egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_BOTTOM,
+            "Pause the orbit to arrange windows by hand.",
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
     }
 }
 

@@ -86,9 +86,7 @@ physical-input qualification.
 ## Run docking input on macOS
 
 On a dedicated macOS desktop,
-[`editor_docking_macos.py`](editor_docking_macos.py) provides sixteen
-application-observed journeys: the same seven local docking and divider cases,
-seven real Root/Child docking journeys and two ordinary-content journeys.
+[`editor_docking_macos.py`](editor_docking_macos.py) provides seven local docking and divider cases, seven real Root/Child docking journeys, two ordinary-content journeys, and eight live tear-off cases.
 
 ```text
 python3 integration/egui-native-smoke/editor_docking_macos.py integration/egui-fork-workspace/target/debug/examples/basic
@@ -165,16 +163,7 @@ through the native callback. Two subsequent observed pointer movements must
 leave the value unchanged, and a fresh physical drag must change it again.
 Layout and all eight application texts remain unchanged.
 
-This covers local tab merges,
-contained-root retirement, divider hit padding, held-button client re-entry,
-Escape/application-deactivation cancellation with late input tails, changing
-geometry, closing/recreating the target, ordinary content input and the specified
-moving-pointer cross-window paths.
-It does not emulate a remote desktop disconnect, suppress a release callback,
-or qualify arbitrary tear-off, stationary dwell/autoscroll, mixed-monitor DPI or
-the separate X11 lifecycle driver. Stationary macOS samples do not establish
-capture or delivery continuity; see the
-[platform capability matrix](../../docs/PLATFORM_SUPPORT.md#macos-and-windows).
+The eight `live-*` cases exercise moving-pointer tear-off and in-place adoption on macOS. They use three exposed desktop positions, or an independent AppKit window for `live-foreign`. Run them individually with `--case` to qualify a Retina desktop, since the separate Root/Child profile requires native scale 1. The [platform capability matrix](../../docs/PLATFORM_SUPPORT.md#macos-and-windows) defines the scope of stationary samples, output scaling and other native profiles.
 
 ## Run physical input on Wayland
 

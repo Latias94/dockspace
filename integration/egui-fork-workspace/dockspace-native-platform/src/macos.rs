@@ -2,13 +2,13 @@ use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{NSView, NSWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// Paints one buffer to a new hidden window's layer before ordering it on screen.
+/// Gives a hidden window's existing surface access to its drawable.
 ///
 /// WGPU skips Metal drawable acquisition while the hosting window is occluded.
 /// Detaching the exact content view lets its existing layer accept the initial
-/// frame off-screen. The view and first responder are restored before returning.
-/// The callback must only render and must not present another AppKit window or
-/// run the event loop. Returns `None` if the view cannot be detached safely.
+/// frame off-screen. Acquire the drawable in the callback. The view and first
+/// responder are restored before returning, so surface setup and presentation
+/// can use the normal view hierarchy. Returns `None` if detaching is unavailable.
 pub fn with_hidden_drawable<T>(
     window: &impl HasWindowHandle,
     paint: impl FnOnce() -> T,

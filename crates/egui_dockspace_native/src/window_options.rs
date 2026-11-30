@@ -81,7 +81,7 @@ impl NativeChildWindowOptions {
     }
 
     pub(crate) fn apply_changes(&self, window: &Window, previous: &Self) {
-        if self.decorations != previous.decorations {
+        if self.decorations.unwrap_or(true) != previous.decorations.unwrap_or(true) {
             window.set_decorations(self.decorations.unwrap_or(true));
         }
         if self.resizable != previous.resizable {

@@ -559,6 +559,8 @@ class MacOSDesktop:
         return any(item["kCGWindowNumber"] == window for item in self.mouse.windows(pid, all_layers=True))
 
     def focused(self, pid: int, window: int) -> bool:
+        # Service AppKit's application activation observations before checking focus.
+        self.mouse.cf.CFRunLoopRunInMode(self.mouse.default_run_loop_mode, 0.01, False)
         focus = self.mouse.focused_bounds(pid)
         observed = self.windows(pid).get(window)
         return focus is not None and observed is not None and same_bounds(focus, observed.bounds)

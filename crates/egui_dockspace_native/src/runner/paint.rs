@@ -476,7 +476,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         } else {
             SurfacePresentationResult::Dropped
         };
-        let retry = renderer.repaint_delay(id);
+        let pacing = eligible.then(|| renderer.repaint_pacing(id));
         let mut requested = !eligible && (!draw.paints.is_empty() || proven);
         if !outputs.is_empty() {
             let mut state = self.app.dockspace().state.borrow_mut();
@@ -566,14 +566,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 return Err(WinitError::ScreenshotUnsupported.into());
             }
         }
-        if requested || retry.is_some() {
+        if requested {
             self.request_redraw(id);
         }
-        let repaint = self.repaint.for_window(id);
-        if let Some(deadline) = retry.and_then(|delay| Instant::now().checked_add(delay)) {
-            repaint.defer_until(deadline);
-        } else {
-            repaint.resume();
+        if let Some(pacing) = pacing {
+            pacing.apply(self.repaint.for_window(id), Instant::now());
         }
         Ok(terminal)
     }

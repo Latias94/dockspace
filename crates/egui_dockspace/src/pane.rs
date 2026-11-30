@@ -291,6 +291,20 @@ pub trait PaneView {
         preview.paint(ui);
     }
 
+    /// Paints this pane's content in a passive native tear-off preview.
+    ///
+    /// The default shows the pane title. An override can render a read-only view of
+    /// the application data. The supplied UI is disabled and scoped to this pane in
+    /// the preview. Use IDs derived from that UI and reserve managed pane IDs for
+    /// [`Self::ui`]. The preview runs outside the managed surface's output hooks.
+    fn native_drag_preview_ui(&self, item: ItemId, ui: &mut Ui) {
+        if let Some(title) = self.title(item) {
+            ui.label(title);
+        } else {
+            ui.label("Missing pane");
+        }
+    }
+
     /// Paints one directional docking-guide button without registering input.
     ///
     /// Use [`DropGuide::paint`] for defaults, customize its appearance, or draw
@@ -504,6 +518,10 @@ macro_rules! forward_pane_view {
 
             fn drag_preview_ui(&mut self, ui: &Ui, preview: &DragPreview) {
                 (**self).drag_preview_ui(ui, preview);
+            }
+
+            fn native_drag_preview_ui(&self, item: ItemId, ui: &mut Ui) {
+                (**self).native_drag_preview_ui(item, ui);
             }
 
             fn drop_guide_ui(&mut self, ui: &Ui, guide: &DropGuide) {
