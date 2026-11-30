@@ -322,8 +322,11 @@ fn native_measurement_error_stops_callbacks_and_preserves_ready_scene_for_retry(
                         ui,
                         &mut panes,
                         &style,
-                        &DockInputConfig::default(),
-                        &mut register_scroll,
+                        super::NativePaintOptions {
+                            input: &DockInputConfig::default(),
+                            drag_visual: super::NativeDragVisual::Surface,
+                            scroll_registrar: &mut register_scroll,
+                        },
                     )
                     .unwrap();
                     assert!(paint.had_ready_plan());
@@ -440,8 +443,11 @@ fn repeated_pending_focus_observations_remain_available_without_requesting_anoth
                     ui,
                     &mut editors,
                     &DockStyle::default(),
-                    &DockInputConfig::default(),
-                    &mut register_scroll,
+                    super::NativePaintOptions {
+                        input: &DockInputConfig::default(),
+                        drag_visual: super::NativeDragVisual::Surface,
+                        scroll_registrar: &mut register_scroll,
+                    },
                 )
                 .unwrap();
                 assert!(paint.had_ready_plan());
