@@ -4,7 +4,7 @@ use dockspace::{
     geometry::LogicalSize,
     model::{DockspaceAxis, DockspaceNodeView, DockspaceTabView, ItemId, TabKey, TabLabel},
 };
-use egui::{Rect, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use egui::{Rect, Stroke, Ui, UiBuilder, pos2, vec2};
 
 use crate::{DockStyle, PaneView, style::ResolvedDockVisuals, tab};
 
@@ -166,34 +166,48 @@ impl DraggedContent<'_> {
             let selected = Some(key) == selection;
             let width = (resource.content_width + padding * 2.0 + self.style.tab_close_extent)
                 .clamp(self.style.tab_min_width, self.style.tab_max_width);
-            let tab = Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()));
+            let bounds = Rect::from_min_size(pos2(left, bar.top()), vec2(width, bar.height()));
             left += width;
-            let inner = tab::background_rect(tab, self.style.tab_background_inset);
-            let (fill, stroke, color) = if selected {
+            let (fill, stroke, color, text_override) = if selected {
                 (
                     self.visuals.tab_active_fill,
                     self.visuals.tab_active_stroke,
                     self.visuals.tab_active_text_color,
+                    self.style.visuals.tab_active_text_color,
                 )
             } else {
                 (
                     self.visuals.tab_fill,
                     self.visuals.tab_stroke,
                     self.visuals.tab_text_color,
+                    self.style.visuals.tab_text_color,
                 )
             };
-            painter.rect(
-                inner,
-                self.style.tab_corner_radius,
+            tab::TabBackground {
                 fill,
                 stroke,
-                StrokeKind::Inside,
-            );
+                corner_radius: self.style.tab_corner_radius,
+                inset: self.style.tab_background_inset,
+                overline_stroke: if selected {
+                    self.visuals.tab_selected_overline
+                } else {
+                    Stroke::NONE
+                },
+                connect_to_pane: selected && self.style.tab_connect_to_pane,
+            }
+            .paint(&painter, bounds, bounds.intersect(bar));
             let title = Rect::from_min_max(
-                pos2(tab.left() + padding, tab.top()),
-                pos2(tab.right() - padding, tab.bottom()),
+                pos2(bounds.left() + padding, bounds.top()),
+                pos2(bounds.right() - padding, bounds.bottom()),
             );
-            tab::paint_title(ui, &resource.galley, title, bar, color, None);
+            tab::paint_title(
+                ui,
+                &resource.galley,
+                title,
+                bar,
+                color,
+                text_override.or(ui.visuals().override_text_color),
+            );
             if left >= bar.right() {
                 break;
             }

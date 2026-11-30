@@ -794,6 +794,30 @@ fn rounded_tab_background_can_open_into_the_pane_with_vertical_insets() {
     )));
 }
 
+#[cfg(feature = "native-render-support")]
+#[test]
+fn provisional_selected_tab_opens_into_the_pane() {
+    let mut style = DockStyle::default();
+    style.apply_tab_preset(TabStylePreset::EguiTiles);
+    let stroke = egui::Stroke::new(2.0, CUSTOM_FILL);
+    style.visuals.tab_active_stroke = Some(stroke);
+    let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+        egui_dockspace::native_support::paint_dragged_content(
+            ui,
+            &style,
+            &mut Panes::default(),
+            Some(FIRST),
+            None,
+        );
+    });
+    output.textures_delta.clear();
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Rect(background)
+            if background.stroke == stroke
+                && background.rect.bottom() == shape.clip_rect.bottom() + stroke.width
+    )));
+}
+
 #[test]
 fn returned_tab_visuals_coordinate_close_icons_and_rounded_keyboard_focus() {
     let mut harness = Harness::new(DockPolicy::default());
