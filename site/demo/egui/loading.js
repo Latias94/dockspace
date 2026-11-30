@@ -39,6 +39,35 @@ if (document.fullscreenEnabled) {
 }
 
 let slowTimer;
+let suspendedStatus;
+
+stage.addEventListener('webglcontextlost', event => {
+  if (event.target.id !== 'dockspace-canvas' || suspendedStatus || status.dataset.state === 'error') return;
+  suspendedStatus = {
+    state: status.dataset.state,
+    message: status.textContent,
+    detail: detail.textContent,
+  };
+  clearTimeout(slowTimer);
+  status.textContent = 'Graphics context lost — waiting for browser to restore…';
+  status.dataset.state = 'recovering';
+  if (!loading.hidden) detail.textContent = status.textContent;
+  hint.hidden = true;
+  retry.hidden = true;
+  webgl.hidden = true;
+  stage.setAttribute('aria-busy', 'true');
+}, true);
+
+stage.addEventListener('webglcontextrestored', event => {
+  if (event.target.id !== 'dockspace-canvas' || !suspendedStatus) return;
+  const previous = suspendedStatus;
+  suspendedStatus = undefined;
+  if (status.dataset.state !== 'recovering') return;
+  status.textContent = previous.message;
+  status.dataset.state = previous.state;
+  detail.textContent = previous.detail;
+  if (previous.state === 'loading') scheduleSlowHint(loading.dataset.phase);
+}, true);
 
 function isSettled() {
   return status.dataset.state === 'ready' || status.dataset.state === 'error';
@@ -61,7 +90,7 @@ function scheduleSlowHint(phase) {
 }
 
 function onVisibilityChange() {
-  if (isSettled()) return;
+  if (isSettled() || suspendedStatus) return;
   if (document.hidden) {
     clearTimeout(slowTimer);
   } else if (hint.hidden) {

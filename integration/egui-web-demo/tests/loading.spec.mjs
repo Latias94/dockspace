@@ -555,21 +555,67 @@ test('a WebGPU device loss before first frame replaces the canvas and falls back
   expect(errors).toEqual([]);
 });
 
-test('a WebGL2 context loss triggers a readable recovery error instead of a frozen canvas', async ({ page }) => {
-  await page.goto('demo/egui/?renderer=webgl', { waitUntil: 'domcontentloaded' });
+test('WebGL2 context restoration replays textures and keeps the workbench interactive', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.fontAtlasUploads = 0;
+    const texSubImage2D = WebGL2RenderingContext.prototype.texSubImage2D;
+    WebGL2RenderingContext.prototype.texSubImage2D = function (...args) {
+      const [, , x, y, width, height] = args;
+      if (this.canvas.id === 'dockspace-canvas' && args.length >= 9
+          && x === 0 && y === 0 && width >= 1024 && height >= 32) {
+        window.fontAtlasUploads += 1;
+      }
+      return texSubImage2D.apply(this, args);
+    };
+  });
+  await page.goto('demo/egui/?renderer=webgl&test=1');
+  const canvas = page.locator('#dockspace-canvas');
+  const snapshot = () => canvas.evaluate(element => JSON.parse(element.dataset.dockspaceState));
+  const typeIntoEditor = async text => {
+    const point = await canvas.evaluate(element => {
+      const { editorRect: [left, top, right, bottom], pixelsPerPoint } = JSON.parse(element.dataset.dockspaceState);
+      const box = element.getBoundingClientRect();
+      return {
+        x: box.x + (left + right) / 2 * pixelsPerPoint * box.width / element.width,
+        y: box.y + (top + bottom) / 2 * pixelsPerPoint * box.height / element.height,
+      };
+    });
+    await page.mouse.click(point.x, point.y);
+    await expect.poll(async () => (await snapshot()).editorFocused).toBe(true);
+    await page.keyboard.press('ControlOrMeta+End');
+    await page.keyboard.type(text);
+    await expect.poll(async () => (await snapshot()).editorText).toContain(text);
+  };
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
-  const prevented = await page.evaluate(() => {
-    const canvas = document.getElementById('dockspace-canvas');
-    const event = new Event('webglcontextlost', { cancelable: true });
-    canvas.dispatchEvent(event);
-    return event.defaultPrevented;
+  await typeIntoEditor('// before graphics recovery');
+  const before = await snapshot();
+  const uploadsBefore = await page.evaluate(() => window.fontAtlasUploads);
+  expect(uploadsBefore).toBeGreaterThan(0);
+
+  await canvas.evaluate(element => {
+    const gl = element.getContext('webgl2');
+    const extension = gl.getExtension('WEBGL_lose_context');
+    window.demoContextLoss = { element, gl, extension };
+    extension.loseContext();
   });
-  expect(prevented).toBe(true);
-  await expect(status(page)).toHaveAttribute('data-state', 'error');
-  await expect(loading(page)).toHaveAttribute('data-phase', 'error');
-  await expect(page.locator('#demo-loading-detail')).toContainText('WebGL2 context was lost');
-  await expect(page.getByRole('button', { name: 'Retry loading' })).toBeVisible();
+  await expect(status(page)).toHaveAttribute('data-state', 'recovering');
+  await expect(status(page)).toContainText('waiting for browser to restore');
+  expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(true);
+  await expect(page.getByRole('button', { name: 'Retry loading' })).toBeHidden();
+
+  await page.evaluate(() => window.demoContextLoss.extension.restoreContext());
+  await expect(status(page)).toHaveAttribute('data-state', 'ready');
+  await expect(loading(page)).toBeHidden();
+  await expect.poll(async () => (await snapshot()).frames).toBeGreaterThan(before.frames);
+  expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
+  expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(false);
+  expect(await page.evaluate(() => window.fontAtlasUploads)).toBeGreaterThan(uploadsBefore);
+  expect((await snapshot()).editorText).toBe(before.editorText);
+  await typeIntoEditor('// after graphics recovery');
+  expect(errors).toEqual([]);
 });
 
 test('explicit WebGL2 startup bypasses WebGPU requests', async ({ page }) => {
