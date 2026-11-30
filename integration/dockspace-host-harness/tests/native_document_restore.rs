@@ -325,6 +325,13 @@ enum SavedHosting {
 }
 
 fn saved_document(hosting: SavedHosting) -> Vec<u8> {
+    saved_document_with_child_placements(hosting, [placement(0), placement(1)])
+}
+
+fn saved_document_with_child_placements(
+    hosting: SavedHosting,
+    child_placements: [PhysicalRect; 2],
+) -> Vec<u8> {
     let mut source =
         DockspaceSession::from_persistent_layout(document_layout(), policy(), bootstrap(true))
             .unwrap();
@@ -373,7 +380,7 @@ fn saved_document(hosting: SavedHosting) -> Vec<u8> {
                 .iter()
                 .find(|binding| binding.surface() == CHILDREN[index])
                 .expect("public registration must publish the declared native role");
-            bindings.push((binding, window_facts(placement(index))));
+            bindings.push((binding, window_facts(child_placements[index])));
         }
         if !matches!(hosting, SavedHosting::MissingPlacement) {
             source
@@ -655,7 +662,7 @@ impl NativeDocumentHost {
         let mut storage = NativeInputStorageLimit::new(NonZeroUsize::new(32).unwrap(), 1 << 20)
             .with_producer_storage_limit(NativeProducerStorageLimit::new(
                 NonZeroUsize::new(binding_slots).unwrap(),
-                NonZeroUsize::MIN,
+                NonZeroUsize::new(2).unwrap(),
                 1 << 20,
             ));
         if let Some(reports) = reports {
@@ -743,8 +750,12 @@ impl NativeDocumentHost {
     }
 
     fn ready_root(&mut self) {
+        self.ready_root_with_work_areas(work_areas());
+    }
+
+    fn ready_root_with_work_areas(&mut self, roster: NativeWorkAreaRoster) {
         self.session
-            .report_managed_native_snapshot([(self.root, root_facts())], work_areas())
+            .report_managed_native_snapshot([(self.root, root_facts())], roster)
             .unwrap();
         idle(&mut self.session);
         let (output, _) = paint(&mut self.session, self.root);
@@ -1336,6 +1347,69 @@ fn shared_root_cannot_claim_a_child_with_waiting_native_establishment() {
     let mut report = finish(frame);
     let (child_binding, _) = take_create(&mut report, child, 0);
     assert_ne!(child_binding.window(), root.window());
+}
+
+fn restored_child_create_placement(document: &[u8], roster: NativeWorkAreaRoster) -> PhysicalRect {
+    let mut host = NativeDocumentHost::new(8, true);
+    let predecessor = host.root;
+    let (ids, _) = host.restore(document);
+    host.quiesce(predecessor);
+    host.ready_root_with_work_areas(roster);
+
+    let mut frame = native_frame(&mut host.session);
+    assert!(frame.advance_next_native_surface_create().unwrap());
+    let mut report = finish(frame);
+    let [create] = report.take_native_effects().try_into().unwrap();
+    let NativeEffectOperation::CreateWindow {
+        binding,
+        placement,
+        role: NativeSurfaceRole::Child,
+        ..
+    } = *create.operation()
+    else {
+        panic!("expected a restored child creation request");
+    };
+    assert_eq!(binding.surface(), ids.children()[0]);
+    let _ = create.accepted();
+    placement
+}
+
+#[test]
+fn restore_clamps_partially_visible_child_to_most_overlapping_work_area() {
+    let document = saved_document(SavedHosting::Children);
+    let scale = ScaleFactor::new(1.0).unwrap();
+    let roster = NativeWorkAreaRoster::Exact(vec![
+        NativeWorkAreaFacts::new(
+            HostWorkAreaToken::new(1),
+            PhysicalRect::new(-1920.0, 0.0, 1280.0, 1080.0).unwrap(),
+            scale,
+        ),
+        NativeWorkAreaFacts::new(
+            HostWorkAreaToken::new(2),
+            PhysicalRect::new(-640.0, 0.0, 1920.0, 1080.0).unwrap(),
+            scale,
+        ),
+    ]);
+
+    assert_eq!(
+        restored_child_create_placement(&document, roster),
+        PhysicalRect::new(-640.0, 120.0, 640.0, 480.0).unwrap(),
+    );
+}
+
+#[test]
+fn restore_shrinks_oversized_child_to_fit_work_area() {
+    let saved = PhysicalRect::new(-120.0, 80.0, 1600.0, 960.0).unwrap();
+    let document =
+        saved_document_with_child_placements(SavedHosting::Children, [saved, placement(1)]);
+    let bounds = PhysicalRect::new(0.0, 0.0, 1280.0, 720.0).unwrap();
+    let roster = NativeWorkAreaRoster::Exact(vec![NativeWorkAreaFacts::new(
+        HostWorkAreaToken::new(1),
+        bounds,
+        ScaleFactor::new(1.0).unwrap(),
+    )]);
+
+    assert_eq!(restored_child_create_placement(&document, roster), bounds);
 }
 
 #[test]

@@ -191,7 +191,7 @@ fn first_save_after_minimizing_a_torn_off_child_remains_restorable() {
 }
 
 #[test]
-fn restore_relocates_only_children_detached_from_every_known_work_area() {
+fn restore_fits_child_to_known_work_areas_and_keeps_saved_bounds_when_unknown() {
     let bytes = saved_document(SavedHosting::Children);
     let scale = ScaleFactor::new(1.0).unwrap();
     let primary = NativeWorkAreaFacts::new(
@@ -205,37 +205,15 @@ fn restore_relocates_only_children_detached_from_every_known_work_area() {
         ScaleFactor::new(2.0).unwrap(),
     );
     let relocated = PhysicalRect::new(0.0, 120.0, 640.0, 480.0).unwrap();
+    let fitted_to_overlap = PhysicalRect::new(-300.0, 120.0, 300.0, 480.0).unwrap();
     for (roster, expected) in [
         (NativeWorkAreaRoster::Exact(vec![primary]), relocated),
-        (NativeWorkAreaRoster::Exact(vec![overlap]), placement(0)),
+        (
+            NativeWorkAreaRoster::Exact(vec![overlap]),
+            fitted_to_overlap,
+        ),
         (NativeWorkAreaRoster::Unknown, placement(0)),
     ] {
-        let mut host = NativeDocumentHost::new(8, true);
-        let predecessor = host.root;
-        let (ids, _) = host.restore(&bytes);
-        host.quiesce(predecessor);
-        host.session
-            .report_managed_native_snapshot([(host.root, root_facts())], roster)
-            .unwrap();
-        idle(&mut host.session);
-        let (output, _) = paint(&mut host.session, host.root);
-        host.session
-            .report_surface_presentation(output, SurfacePresentationResult::Presented)
-            .unwrap();
-        idle(&mut host.session);
-
-        let mut frame = native_frame(&mut host.session);
-        assert!(frame.advance_next_native_surface_create().unwrap());
-        let mut report = finish(frame);
-        let [create] = report.take_native_effects().try_into().unwrap();
-        let NativeEffectOperation::CreateWindow {
-            binding, placement, ..
-        } = *create.operation()
-        else {
-            panic!("expected a restored child request");
-        };
-        assert_eq!(binding.surface(), ids.children()[0]);
-        assert_eq!(placement, expected);
-        let _ = create.accepted();
+        assert_eq!(restored_child_create_placement(&bytes, roster), expected);
     }
 }

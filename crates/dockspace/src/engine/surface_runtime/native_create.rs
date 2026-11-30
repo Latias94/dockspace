@@ -28,7 +28,6 @@ impl DockEngine {
             saved_placement,
             self.viewport.work_areas().map(|(_, area)| area),
         )
-        .filter(|(_, intersects)| !intersects)
         .and_then(|(area, _)| {
             crate::platform::coordinates::clamp_physical_rect(saved_placement, area.bounds()).ok()
         })

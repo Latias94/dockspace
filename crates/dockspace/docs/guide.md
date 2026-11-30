@@ -1376,12 +1376,13 @@ geometry for contained recovery. Reading saved hosting preferences remains inert
 For managed native document restoration, use
 `frame.submit_native_document_restore(&restore, root_surface)` as the frame's
 terminal input. It commits the document and explicit Child creation intents
-together while preserving declared surface/recovery-host identities. The retained external Root may
-omit its saved role declaration. Every additional surface must declare Child
-hosting to that Root and a positive saved outer placement. When issuing a Child
-creation request, core checks the current work-area roster. A saved window that
-is entirely off-screen is fitted into the nearest known work area. Saved bounds
-are kept when the window overlaps a work area or the roster is unknown.
+together while preserving declared surface/recovery-host identities. The
+retained external Root may omit its saved role declaration. Every additional
+surface must declare Child hosting to that Root and a positive saved outer
+placement. When issuing a Child creation request, core selects the work area
+with the greatest overlap, or the nearest work area by edge distance when there
+is no overlap. It moves or shrinks the saved outer bounds as needed to fit that
+area. When no usable work area is known, it requests the saved bounds.
 Ordinary `submit_document_restore` keeps native declarations inert.
 
 To replace the logical host itself while retaining an external Root window, use
