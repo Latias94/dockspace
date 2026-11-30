@@ -17,6 +17,8 @@ publish = false
 default = []
 demo = ["egui_dockspace/wgpu", "egui_dockspace/x11", "egui_dockspace/wayland"]
 motion = ["egui_dockspace/motion"]
+native-render-support = ["egui_dockspace/native-render-support"]
+serde = ["egui_dockspace/serde"]
 
 [dependencies]
 dockspace = { path = "../../crates/dockspace", default-features = false }

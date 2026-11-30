@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "serde",
@@ -125,11 +125,12 @@ dependencies = [
  "dhat",
  "dockspace",
  "dockspace_host_conformance",
+ "serde_json",
 ]
 
 [[package]]
 name = "dockspace_host_conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dockspace",
 ]
