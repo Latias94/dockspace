@@ -80,7 +80,7 @@ impl Dockspace {
         let mut frame = session.begin_host_frame()?;
         #[cfg(feature = "motion")]
         frame.set_motion(motion)?;
-        let mut input = surface_frame.begin_encoding(&mut frame, ui, bounds.dock, panes)?;
+        let mut input = surface_frame.begin_encoding(&mut frame, ui, bounds.dock, panes, false)?;
         let (mut pass, capture) = surface_frame.encode(
             &mut frame,
             ui,

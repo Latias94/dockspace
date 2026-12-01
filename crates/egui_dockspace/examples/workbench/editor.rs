@@ -21,6 +21,7 @@ pub(super) const SURFACE: SurfaceId = SurfaceId::new(1);
 pub(super) const MAIN_ROOT: RootId = RootId::new(1);
 const FLOATING_ROOT: RootId = RootId::new(2);
 const FLOATING: FloatingPresentationId = FloatingPresentationId::new(1);
+const MOBILE_VIEWPORT_WIDTH: f32 = 768.0;
 
 pub(super) const EDITOR: ItemId = ItemId::new(1);
 pub(super) const PREVIEW: ItemId = ItemId::new(2);
@@ -56,6 +57,7 @@ fn toolbar(
     tab_preset: &mut TabStylePreset,
     sizing_demo: &mut bool,
 ) {
+    let compact = ui.available_width() < MOBILE_VIEWPORT_WIDTH;
     egui::Panel::top("workbench-toolbar").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Dockspace");
@@ -87,7 +89,7 @@ fn toolbar(
                 })
                 .response
                 .labelled_by(ui.label("Tab style").id);
-            if !showcase {
+            if !showcase && !compact {
                 ui.separator();
                 ui.weak("Shift + drag to float").on_hover_text(
                     "Hold Shift to disable docking while dragging, then release inside this window to float the tab.",
@@ -121,6 +123,17 @@ pub(super) fn run_editor(
     panes: &mut DemoPanes,
     restore_layout: &mut bool,
 ) -> Result<(DockspaceOutput, Option<DockspaceResponse>), DockspaceError> {
+    if panes.initial_layout_pending
+        && let Some(viewport) = input
+            .screen_rect
+            .map(|rect| rect - input.safe_area_insets.unwrap_or_default())
+            .filter(|rect| rect.is_finite() && rect.is_positive())
+    {
+        if viewport != default_viewport() && dockspace.view().surfaces().next().is_some() {
+            dockspace.reset_layout(demo_layout_in(viewport))?;
+        }
+        panes.initial_layout_pending = false;
+    }
     // Apply the tab preset between settled runs.
     if panes.tab_preset != dockspace.style().tab_preset {
         let mut style = dockspace.style().clone();
@@ -155,8 +168,14 @@ pub(super) fn run_editor(
         sizing::apply_mode(context, panes, sizing_demo);
         return Ok((output, None));
     }
-    let (output, response) =
-        dockspace.run_single_surface_with_ui(context, input, SURFACE, panes, |ui| {
+    let previous_bounds = panes.dock_bounds;
+    let mut first_bounds = None;
+    let (output, response) = dockspace.run_single_surface_with_ui_and_fit_contained(
+        context,
+        input,
+        SURFACE,
+        panes,
+        |ui| {
             toolbar(
                 ui,
                 showcase,
@@ -167,9 +186,22 @@ pub(super) fn run_editor(
             );
             #[cfg(feature = "motion")]
             if !showcase {
-                motion::controls(ui, &mut motion_settings, &mut motion_preference);
+                motion::toolbar(
+                    ui,
+                    ui.available_width() < MOBILE_VIEWPORT_WIDTH,
+                    &mut motion_settings,
+                    &mut motion_preference,
+                );
             }
-        })?;
+            let bounds = ui.available_rect_before_wrap();
+            first_bounds.get_or_insert(bounds);
+            previous_bounds.is_some_and(|previous| !bounds.contains_rect(previous))
+        },
+    )?;
+    // A rejected output leaves the resize pending for the next owned run.
+    if let Some(bounds) = first_bounds.filter(|bounds| bounds.is_finite() && bounds.is_positive()) {
+        panes.dock_bounds = Some(bounds);
+    }
     panes.custom_tabs = custom_tabs;
     update_tab_preset(context, panes, tab_preset);
     sizing::apply_mode(context, panes, sizing_demo);
@@ -197,10 +229,12 @@ pub(super) fn apply_editor_commands(
     dockspace: &mut Dockspace,
     response: Option<&DockspaceResponse>,
     restore_layout: bool,
+    context: &Context,
 ) -> Result<bool, DockspaceError> {
     if restore_layout {
+        let viewport = context.input(egui::InputState::content_rect);
         return dockspace
-            .reset_layout(demo_layout())
+            .reset_layout(demo_layout_in(viewport))
             .map(|mutation| mutation.workspace_changed());
     }
     let mut changed = false;
@@ -224,12 +258,63 @@ pub(super) fn apply_editor_commands(
 }
 
 pub(super) fn demo_layout() -> DockspaceLayout {
+    demo_layout_in(default_viewport())
+}
+
+fn default_viewport() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0))
+}
+
+fn demo_layout_in(viewport: egui::Rect) -> DockspaceLayout {
+    let float_inspector = viewport.width() >= 960.0 && viewport.height() >= 300.0;
+    let main = if viewport.width() < MOBILE_VIEWPORT_WIDTH {
+        DockspaceNode::split(
+            DockspaceAxis::Vertical,
+            [
+                (DockspaceNode::tabs([EDITOR, PREVIEW]), 0.50),
+                (DockspaceNode::tabs([OUTLINE, INSPECTOR]), 0.26),
+                (
+                    DockspaceNode::tabs([CONSOLE, HISTORY, PROFILER, ASSETS]),
+                    0.24,
+                ),
+            ],
+        )
+        .expect("the compact editor rows are valid")
+    } else {
+        let editor = if float_inspector {
+            DockspaceNode::tabs([EDITOR, PREVIEW])
+        } else {
+            DockspaceNode::tabs([EDITOR, PREVIEW, INSPECTOR])
+        };
+        desktop_layout(editor)
+    };
+    let mut surface =
+        DockspaceSurfaceLayout::new(SURFACE, DockspaceRootLayout::new(MAIN_ROOT, main));
+    if float_inspector {
+        let height = (viewport.height() - 110.0).min(340.0);
+        let bounds = LogicalRect::new(
+            f64::from(viewport.right()) - 320.0,
+            f64::from(viewport.top()) + 90.0,
+            300.0,
+            f64::from(height),
+        )
+        .expect("the Inspector bounds are valid");
+        surface = surface.with_contained(DockspaceContainedLayout::new(
+            FLOATING,
+            DockspaceRootLayout::new(
+                FLOATING_ROOT,
+                DockspaceNode::tabs([INSPECTOR]).named("Inspector"),
+            ),
+            bounds,
+        ));
+    }
+    DockspaceLayout::new([surface]).expect("the workbench layout is valid")
+}
+
+fn desktop_layout(editor: DockspaceNode) -> DockspaceNode {
     let top = DockspaceNode::split(
         DockspaceAxis::Horizontal,
-        [
-            (DockspaceNode::tabs([OUTLINE]), 0.24),
-            (DockspaceNode::tabs([EDITOR, PREVIEW]), 0.76),
-        ],
+        [(DockspaceNode::tabs([OUTLINE]), 0.24), (editor, 0.76)],
     )
     .expect("the static top split is valid");
     let bottom = DockspaceNode::split(
@@ -240,21 +325,8 @@ pub(super) fn demo_layout() -> DockspaceLayout {
         ],
     )
     .expect("the static bottom split is valid");
-    let main = DockspaceNode::split(DockspaceAxis::Vertical, [(top, 0.7), (bottom, 0.3)])
-        .expect("the editor rows are valid");
-    DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        SURFACE,
-        DockspaceRootLayout::new(MAIN_ROOT, main),
-    )
-    .with_contained(DockspaceContainedLayout::new(
-        FLOATING,
-        DockspaceRootLayout::new(
-            FLOATING_ROOT,
-            DockspaceNode::tabs([INSPECTOR]).named("Inspector"),
-        ),
-        LogicalRect::new(940.0, 90.0, 300.0, 340.0).expect("the static Inspector bounds are valid"),
-    ))])
-    .expect("the workbench layout is valid")
+    DockspaceNode::split(DockspaceAxis::Vertical, [(top, 0.7), (bottom, 0.3)])
+        .expect("the editor rows are valid")
 }
 
 pub(super) struct DemoPane {
@@ -272,6 +344,9 @@ pub(super) struct DemoPanes {
     pub(super) custom_tabs: bool,
     pub(super) tab_preset: TabStylePreset,
     sizing_demo: bool,
+    initial_layout_pending: bool,
+    dock_bounds: Option<egui::Rect>,
+    runtime_status: String,
     pub(super) tab_accent: usize,
     pub(super) panes: BTreeMap<ItemId, DemoPane>,
     selection: usize,
@@ -346,6 +421,9 @@ impl DemoPanes {
             custom_tabs: false,
             tab_preset: TabStylePreset::Rounded,
             sizing_demo: false,
+            initial_layout_pending: true,
+            dock_bounds: None,
+            runtime_status: "Renderer not initialized".into(),
             tab_accent: 0,
             panes: [
                 (EDITOR, "Editor", INITIAL_EDITOR_CODE),
@@ -380,6 +458,15 @@ impl DemoPanes {
             #[cfg(test)]
             tab_widgets: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn set_runtime_backend(&mut self, backend: &'static str) {
+        let runtime = if cfg!(target_arch = "wasm32") {
+            "Browser"
+        } else {
+            "Native"
+        };
+        self.runtime_status = format!("Pipeline ready · {runtime} · {backend}");
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -523,8 +610,9 @@ impl PaneView for DemoPanes {
                                 }
                                 (clicked, resp)
                             });
-                            if row.inner.0 {
+                            if row.inner.0 && self.selection != index {
                                 self.selection = index;
+                                ui.ctx().request_repaint();
                             }
                             content = content
                                 .with_content_ids(row.inner.1.content_widgets())
@@ -548,7 +636,9 @@ impl PaneView for DemoPanes {
                         let dark = ui.visuals().dark_mode;
                         let (rect, response) =
                             ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                        content = content.with_content(&response);
+                        let clip = rect.intersect(ui.clip_rect());
+                        let painter = ui.painter().with_clip_rect(clip);
                         let canvas_fill = if dark {
                             Color32::from_rgb(18, 21, 28)
                         } else {
@@ -613,17 +703,46 @@ impl PaneView for DemoPanes {
                                 stroke,
                             );
                         }
+                        let card_size = egui::vec2(108.0, 62.0);
+                        let offset_scale = ((rect.size() - card_size - egui::Vec2::splat(16.0))
+                            / egui::vec2(280.0, 120.0))
+                        .min_elem()
+                        .clamp(0.0, 1.0);
                         for (index, object) in self
                             .objects
                             .iter()
                             .enumerate()
                             .filter(|(_, object)| object.visible)
                         {
+                            let center = center_origin
+                                + egui::vec2(object.position[0], -object.position[1])
+                                    * offset_scale;
+                            let bounds = egui::Rect::from_center_size(center, card_size);
+                            let hit_rect = bounds.intersect(clip);
+                            if !hit_rect.is_positive() {
+                                continue;
+                            }
+                            let card = ui
+                                .interact(
+                                    hit_rect,
+                                    ui.make_persistent_id(("scene-object", index)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if card.clicked() && self.selection != index {
+                                self.selection = index;
+                                ui.ctx().request_repaint();
+                            }
                             let selected = index == self.selection;
-                            let center =
-                                center_origin + egui::vec2(object.position[0], -object.position[1]);
-                            let bounds =
-                                egui::Rect::from_center_size(center, egui::vec2(108.0, 62.0));
+                            card.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::accesskit::Role::Button,
+                                    card.enabled(),
+                                    selected,
+                                    object.name,
+                                )
+                            });
+                            content = content.with_content(&card);
                             let shadow = bounds.translate(egui::vec2(0.0, 4.0));
                             painter.rect_filled(
                                 shadow,
@@ -694,7 +813,7 @@ impl PaneView for DemoPanes {
                         }
                         let hud_rect = egui::Rect::from_min_size(
                             rect.left_top() + egui::vec2(10.0, 10.0),
-                            egui::vec2(174.0, 24.0),
+                            egui::vec2(127.0, 24.0),
                         );
                         painter.rect_filled(
                             hud_rect,
@@ -708,7 +827,7 @@ impl PaneView for DemoPanes {
                         painter.text(
                             hud_rect.left_center() + egui::vec2(10.0, 0.0),
                             egui::Align2::LEFT_CENTER,
-                            "Viewport · 2D Ortho · 60 FPS",
+                            "Viewport · 2D Ortho",
                             FontId::proportional(11.5),
                             if dark {
                                 Color32::from_rgb(148, 163, 184)
@@ -722,7 +841,6 @@ impl PaneView for DemoPanes {
                             ui.visuals().widgets.noninteractive.bg_stroke,
                             egui::StrokeKind::Inside,
                         );
-                        content = content.with_content(&response);
                     }
                     INSPECTOR => {
                         let object = &mut self.objects[self.selection];
@@ -794,7 +912,7 @@ impl PaneView for DemoPanes {
                                 } else {
                                     Color32::from_rgb(21, 128, 61)
                                 },
-                                "Pipeline ready · WGPU Metal · 60 FPS",
+                                &self.runtime_status,
                             ),
                             (
                                 "DOCK ",

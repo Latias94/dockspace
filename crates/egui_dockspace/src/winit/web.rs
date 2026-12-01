@@ -518,7 +518,9 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 let Some(WebWindow::Initializing(state)) = self.window.take() else {
                     return;
                 };
+                let backend = renderer.backend_name();
                 self.window = Some(WebWindow::Ready(state.canvas.into_ready(renderer)));
+                self.app.renderer_backend_ready(backend);
                 self.initial_present_failures = 0;
                 self.repaint.resume();
                 self.repaint.request(Instant::now());

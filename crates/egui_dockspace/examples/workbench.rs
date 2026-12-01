@@ -80,6 +80,10 @@ struct Workbench {
 }
 
 impl WinitApp for Workbench {
+    fn renderer_backend_ready(&mut self, backend: &'static str) {
+        self.panes.set_runtime_backend(backend);
+    }
+
     fn prepare_input(&mut self, input: &mut RawInput) -> AppResult<()> {
         if let Some(exercise) = &mut self.exercise {
             exercise.prepare(input, &self.panes)?;
@@ -108,6 +112,7 @@ impl WinitApp for Workbench {
             &mut self.dockspace,
             self.response.as_ref(),
             self.restore_layout,
+            frame.context,
         )?;
         if let Some(smoke) = &mut self.physical_smoke {
             if smoke.finish_frame(&self.panes, &self.dockspace, &frame)? {

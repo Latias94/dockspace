@@ -294,6 +294,28 @@ impl Dockspace {
         panes: &mut dyn PaneView,
         mut before_docking: impl FnMut(&mut Ui),
     ) -> Result<(DockspaceOutput, DockspaceResponse), DockspaceError> {
+        self.run_single_surface_with_ui_and_fit_contained(context, input, surface, panes, |ui| {
+            before_docking(ui);
+            false
+        })
+    }
+
+    /// Owns a composed egui run with an optional fit to the remaining docking area.
+    ///
+    /// Compose panels as in [`Self::run_single_surface_with_ui`]. Return `true`
+    /// from `before_docking` on the first pass to fit existing contained windows
+    /// to the remaining positive-area rectangle, for example after a viewport
+    /// shrink. Fits enter the same unpublished candidate as this run's input
+    /// and are subject to the docking policy. Repeated passes reuse that candidate.
+    /// Output proof and renderer settlement follow [`Self::run_single_surface`].
+    pub fn run_single_surface_with_ui_and_fit_contained(
+        &mut self,
+        context: &Context,
+        input: RawInput,
+        surface: SurfaceId,
+        panes: &mut dyn PaneView,
+        mut before_docking: impl FnMut(&mut Ui) -> bool,
+    ) -> Result<(DockspaceOutput, DockspaceResponse), DockspaceError> {
         self.validate_single_surface(surface)?;
         let viewport = input.viewport_id;
         let run = ProductPassSettlementRun::begin(context, &input);
@@ -338,7 +360,7 @@ impl Dockspace {
             if error.is_some() {
                 return;
             }
-            before_docking(ui);
+            let fit_contained = before_docking(ui);
             let result = ui
                 .scope_builder(
                     UiBuilder::new()
@@ -374,6 +396,7 @@ impl Dockspace {
                                 ui,
                                 ui.available_rect_before_wrap(),
                                 panes,
+                                fit_contained,
                             )?;
                         } else {
                             frame.restart_encoding_pass()?;

@@ -6,6 +6,8 @@ use egui_dockspace::{DockspaceActionOutcome, DockspaceActionStatus};
 
 #[path = "tests/randomized.rs"]
 mod randomized;
+#[path = "tests/responsive.rs"]
+mod responsive;
 #[path = "tests/sizing.rs"]
 mod sizing;
 #[path = "tests/tab_presets.rs"]
@@ -33,20 +35,28 @@ fn workbench_frame_at(
     time: f64,
     events: Vec<Event>,
 ) -> egui::FullOutput {
-    let mut restore = false;
-    let (output, response) = run_editor(
-        dock,
+    workbench_frame_with_input(
         context,
+        dock,
+        panes,
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 820.0))),
             time: Some(time),
             events,
             ..Default::default()
         },
-        panes,
-        &mut restore,
     )
-    .unwrap();
+}
+
+fn workbench_frame_with_input(
+    context: &egui::Context,
+    dock: &mut Dockspace,
+    panes: &mut DemoPanes,
+    input: RawInput,
+) -> egui::FullOutput {
+    let time = input.time.unwrap_or_default();
+    let mut restore = false;
+    let (output, response) = run_editor(dock, context, input, panes, &mut restore).unwrap();
     if let Some(response) = &response {
         for feedback in response.manipulation_feedback() {
             if matches!(
@@ -60,7 +70,7 @@ fn workbench_frame_at(
     let (mut output, receipt) = output.into_parts();
     output.textures_delta.clear();
     receipt.report(SurfacePresentationResult::Presented);
-    apply_editor_commands(dock, response.as_ref(), restore).unwrap();
+    apply_editor_commands(dock, response.as_ref(), restore, context).unwrap();
     output
 }
 
@@ -472,7 +482,7 @@ fn complete_egui_input_journey_preserves_content_and_commits_layout() {
         // This is a CPU test owner, not GPU/OS presentation evidence.
         output.drop_without_applying_deltas();
         receipt.report(SurfacePresentationResult::Presented);
-        apply_editor_commands(&mut dock, response.as_ref(), false).unwrap();
+        apply_editor_commands(&mut dock, response.as_ref(), false, &context).unwrap();
         if exercise
             .finish_frame(
                 &panes,
@@ -555,13 +565,13 @@ fn editor_close_and_restore_keep_application_document_edits() {
         saw_request |= response
             .as_ref()
             .is_some_and(|response| !response.close_request_events().is_empty());
-        apply_editor_commands(&mut dock, response.as_ref(), false).unwrap();
+        apply_editor_commands(&mut dock, response.as_ref(), false, &context).unwrap();
         if frame >= 3 {
             assert!(dock.view().item(EDITOR).is_none());
             assert!(dock.view().item(PREVIEW).is_some());
         }
         if frame == 7 {
-            assert!(apply_editor_commands(&mut dock, response.as_ref(), true).unwrap());
+            assert!(apply_editor_commands(&mut dock, response.as_ref(), true, &context).unwrap());
         }
     }
     assert!(
@@ -667,7 +677,7 @@ fn closing_all_groups_keeps_the_empty_editor_and_restore_button_usable() {
         }
         output.drop_without_applying_deltas();
         receipt.report(SurfacePresentationResult::Presented);
-        apply_editor_commands(&mut dock, response.as_ref(), restore).unwrap();
+        apply_editor_commands(&mut dock, response.as_ref(), restore, &context).unwrap();
         if restore {
             assert!(saw_empty);
             restored = true;

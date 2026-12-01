@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use dockspace::geometry::{LogicalPoint, LogicalRect};
 use dockspace::model::{ItemId, SurfaceId};
 use dockspace::runtime::{
     DockspaceHostFrame, DockspacePaneFocusRequest, DockspaceSession,
@@ -185,6 +186,7 @@ impl SingleSurfaceFrameContext<'_> {
         ui: &Ui,
         dock_rect: Rect,
         panes: &dyn PaneView,
+        fit_contained: bool,
     ) -> Result<SingleSurfaceInput, DockspaceError> {
         let actual_focus = frame.view().surface(self.surface).map(|view| {
             crate::focus::sample_host_focus(
@@ -213,12 +215,45 @@ impl SingleSurfaceFrameContext<'_> {
             } else {
                 (None, PointerUpdate::default())
             };
+        if fit_contained && dock_rect.is_positive() && dock_rect.is_finite() {
+            self.fit_contained_to_dock_bounds(frame, dock_rect)?;
+        }
         frame.begin_encoding_pass()?;
         Ok(SingleSurfaceInput {
             pointer,
             focus_before_pointer,
             accepted_focus,
         })
+    }
+
+    fn fit_contained_to_dock_bounds(
+        &self,
+        frame: &mut DockspaceHostFrame<'_>,
+        dock_rect: Rect,
+    ) -> Result<(), DockspaceError> {
+        let point = |point: egui::Pos2| LogicalPoint::new(f64::from(point.x), f64::from(point.y));
+        let bounds = point(dock_rect.min)
+            .and_then(|min| LogicalRect::from_min_max(min, point(dock_rect.max)?))
+            .map_err(|_| DockspaceErrorSource::InvalidMeasurement {
+                what: "dock bounds",
+            })?;
+        let roots: Vec<_> = frame
+            .view()
+            .surface(self.surface)
+            .into_iter()
+            .flat_map(|surface| surface.contained())
+            .filter(|floating| {
+                let rect = floating.rect();
+                !bounds.contains(rect.min())
+                    || rect.max().x() > bounds.max().x()
+                    || rect.max().y() > bounds.max().y()
+            })
+            .filter_map(|floating| floating.root().map(|root| root.id()))
+            .collect();
+        for root in roots {
+            let _ = frame.fit_contained_to_surface_current(root, self.surface, bounds)?;
+        }
+        Ok(())
     }
 
     /// Measures and paints one pass, leaving receipt admission to the driver.

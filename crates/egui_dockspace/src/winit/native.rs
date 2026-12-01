@@ -165,6 +165,7 @@ impl<A: WinitApp + ?Sized> Runner<'_, A> {
                 let _ = proxy.send_event(WinitEvent(UserEvent::Repaint(request)));
             }
         });
+        self.app.renderer_backend_ready(renderer.backend_name());
         window.set_visible(self.options.window.visible);
         if self.options.window.visible && self.options.window.active {
             window.focus_window();

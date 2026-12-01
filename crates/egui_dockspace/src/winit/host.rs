@@ -102,6 +102,12 @@ pub struct FrameReport<'frame> {
 /// The desktop runner may borrow the application; the browser runner owns it
 /// because browser event dispatch continues after startup returns.
 pub trait WinitApp {
+    /// Observes the ready renderer's backend before its first application update.
+    ///
+    /// Browser fallback and recovery can call this again for a replacement
+    /// renderer. The label is suitable for display and may repeat after recovery.
+    fn renderer_backend_ready(&mut self, _backend: &'static str) {}
+
     /// Optionally adjusts input before application timing begins.
     fn prepare_input(&mut self, _input: &mut RawInput) -> AppResult<()> {
         Ok(())

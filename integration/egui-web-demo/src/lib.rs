@@ -291,6 +291,10 @@ impl Workbench {
 }
 
 impl WinitApp for Workbench {
+    fn renderer_backend_ready(&mut self, backend: &'static str) {
+        self.panes.set_runtime_backend(backend);
+    }
+
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {
         #[cfg(feature = "motion")]
         if let Some(preference) = self
@@ -341,6 +345,7 @@ impl WinitApp for Workbench {
             &mut self.dockspace,
             self.response.as_ref(),
             self.restore_layout,
+            frame.context,
         )?;
         if !self.ready && frame.presentation == SurfacePresentationResult::Presented {
             self.ready = true;
