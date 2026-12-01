@@ -264,10 +264,8 @@ pub(crate) fn paint_pane(
     let mut child = Some(child);
     let mut paint_contents = || {
         let child_ui = child.as_mut().expect("the pane child is still open");
-        if context.resources.is_missing(item) {
-            child_ui.centered_and_justified(|ui| {
-                ui.label(format!("Missing pane {}", item.get()));
-            });
+        let pane_response = if context.resources.is_missing(item) {
+            context.panes.missing_pane_ui(item, child_ui)
         } else {
             let focus_request = context
                 .pane_focus_request
@@ -381,15 +379,16 @@ pub(crate) fn paint_pane(
             if !paint_omitted {
                 super::pane_group::observe_pane(context, child_ui, pane, &body);
             }
-            register_content_widgets(
-                context,
-                child_ui,
-                pane_receiver,
-                pane_rect,
-                child_layer,
-                &pane_response,
-            );
-        }
+            pane_response
+        };
+        register_content_widgets(
+            context,
+            child_ui,
+            pane_receiver,
+            pane_rect,
+            child_layer,
+            &pane_response,
+        );
         drop(child.take());
     };
     if let Some(audit) = paint_audit.as_mut() {

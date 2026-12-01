@@ -2,7 +2,7 @@
 
 use dockspace::model::{ItemId, RootId};
 use egui::scroll_area::ScrollAreaOutput;
-use egui::{Context, Id, Response, Ui, WidgetText};
+use egui::{Context, Id, IdSet, InnerResponse, Response, Ui, WidgetText};
 
 use crate::tab::{Tab, TabBar, TabBarId, TabBarLayout, TabBarSlot, TabClose, TabVisuals};
 use crate::{
@@ -31,6 +31,103 @@ pub struct PaneResponse {
 }
 
 impl PaneResponse {
+    /// Combines the content and internal container registrations from two responses.
+    ///
+    /// Each widget ID is kept once. An ordinary content declaration takes
+    /// precedence if the same ID also belongs to an internal container.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        self.merge_registrations(
+            other.first.into_iter().chain(other.additional),
+            other.internal_containers,
+        )
+    }
+
+    /// Combines a nested Ui's registrations and declares its outer response.
+    ///
+    /// Use this with ordinary pane content such as [`Ui::horizontal`] or
+    /// [`egui::Frame::show`]. The registrations follow the same requirements
+    /// as [`Self::with_content`].
+    #[must_use]
+    pub fn with_inner(self, inner: &InnerResponse<Self>) -> Self {
+        self.merge_registrations(
+            inner
+                .inner
+                .content_widgets()
+                .chain(std::iter::once(inner.response.id)),
+            inner.inner.internal_container_widgets(),
+        )
+    }
+
+    fn merge_registrations(
+        mut self,
+        content: impl IntoIterator<Item = Id>,
+        containers: impl IntoIterator<Item = Id>,
+    ) -> Self {
+        let mut seen = IdSet::default();
+        seen.extend(self.first);
+        self.additional.retain(|id| seen.insert(*id));
+        let mut merged = self.with_content_ids(content.into_iter().filter(|id| seen.insert(*id)));
+        merged.internal_containers.retain(|id| seen.insert(*id));
+        merged
+            .internal_containers
+            .extend(containers.into_iter().filter(|id| seen.insert(*id)));
+        merged
+    }
+
+    /// Draws ordinary pane content and captures the widgets created by the callback.
+    ///
+    /// ```
+    /// # use egui_dockspace::PaneResponse;
+    /// # fn document(ui: &mut egui::Ui, text: &mut String) -> PaneResponse {
+    /// PaneResponse::capture(ui, |ui| {
+    ///     egui::ScrollArea::vertical().show(ui, |ui| {
+    ///         ui.text_edit_multiline(text);
+    ///     });
+    /// })
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn capture(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) -> Self {
+        Self::capture_with(ui, add_contents).1
+    }
+
+    /// Like [`Self::capture`], also returns the callback's result.
+    ///
+    /// Captures new, enabled widgets in this Ui's same-layer subtree during
+    /// the current pass. Their actual interaction rectangles must be finite,
+    /// positive and within the supplied Ui's original clip. Nested layout and
+    /// scroll widgets retain their original egui senses. Render according to
+    /// the [`PaneView::ui`] painting contract.
+    pub fn capture_with<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> (R, Self) {
+        let context = ui.ctx().clone();
+        let layer = ui.layer_id();
+        let parent = ui.unique_id();
+        let clip = ui.clip_rect();
+        let existing = context.viewport(|viewport| {
+            viewport
+                .this_pass
+                .widgets
+                .get_layer(layer)
+                .map(|widget| widget.id)
+                .collect::<IdSet>()
+        });
+        let inner = add_contents(ui);
+        let captured = context.viewport(|viewport| {
+            let widgets = &viewport.this_pass.widgets;
+            Self::default().with_content_ids(widgets.get_layer(layer).filter_map(|widget| {
+                (widget.enabled
+                    && !existing.contains(&widget.id)
+                    && widget.interact_rect.is_finite()
+                    && widget.interact_rect.is_positive()
+                    && clip.contains_rect(widget.interact_rect)
+                    && crate::focus::widget_belongs_to_pane(widgets, widget.id, parent))
+                .then_some(widget.id)
+            }))
+        });
+        (inner, captured)
+    }
+
     /// Declares an ordinary content response created during this callback.
     ///
     /// Do not declare popup, modal, or foreign-overlay controls. The adapter
@@ -403,6 +500,20 @@ pub trait PaneView {
     /// arbitrary widget tree or native receiver.
     fn ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse;
 
+    /// Renders the fallback content for a selected pane whose [`Self::title`] returns `None`.
+    ///
+    /// The default shows a centered `Missing pane` label with the item ID.
+    /// The supplied Ui follows the same clipping, enablement and synchronous
+    /// painting rules as [`Self::ui`]. Return a [`PaneResponse`] to declare
+    /// ordinary content, and apply any requested workspace changes after the
+    /// docking update returns.
+    fn missing_pane_ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
+        ui.centered_and_justified(|ui| {
+            ui.label(format!("Missing pane {}", item.get()));
+        });
+        PaneResponse::default()
+    }
+
     /// Renders optional placeholder content inside a root's empty central area.
     ///
     /// Called when `root`'s designated central container is empty (for example,
@@ -500,6 +611,10 @@ macro_rules! forward_pane_view {
                 (**self).ui(item, ui)
             }
 
+            fn missing_pane_ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
+                (**self).missing_pane_ui(item, ui)
+            }
+
             fn empty_central_ui(&mut self, root: RootId, ui: &mut Ui) -> PaneResponse {
                 (**self).empty_central_ui(root, ui)
             }
@@ -589,6 +704,9 @@ macro_rules! forward_pane_view {
 
 forward_pane_view!(Box<T>);
 forward_pane_view!(&mut T);
+
+#[cfg(test)]
+mod content_tests;
 
 #[cfg(test)]
 mod tests {
