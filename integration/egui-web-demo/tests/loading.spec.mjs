@@ -266,13 +266,20 @@ test('a software fallback WebGPU adapter falls back to WebGL2 without claiming t
   expect(errors).toEqual([]);
 });
 
-test('a WebGPU first-frame surface failure replaces the canvas and falls back to WebGL2', async ({ page }) => {
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
-  await page.addInitScript(() => {
+async function mockWebGpuFirstFrameFailure(page, afterUpload) {
+  await page.addInitScript(({ afterUpload }) => {
     window.graphicsContexts = [];
     window.webgpuConfigureAttempts = 0;
+    window.webgpuTextureUploads = [];
+    window.webgpuPostUploadFailure = false;
     window.webglTextureUploads = [];
+    const getParameter = WebGL2RenderingContext.prototype.getParameter;
+    WebGL2RenderingContext.prototype.getParameter = function (parameter) {
+      if (afterUpload && this.canvas.id === 'dockspace-canvas' && parameter === this.MAX_TEXTURE_SIZE) {
+        return 4096;
+      }
+      return getParameter.call(this, parameter);
+    };
     const texSubImage2D = WebGL2RenderingContext.prototype.texSubImage2D;
     WebGL2RenderingContext.prototype.texSubImage2D = function (...args) {
       const [, , x, y, width, height] = args;
@@ -320,8 +327,15 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
     };
     const fakeQueue = {
       writeBuffer() {},
-      writeTexture() {},
-      submit() {},
+      writeTexture(_target, _data, _layout, extent) {
+        window.webgpuTextureUploads.push(extent.width);
+      },
+      submit() {
+        if (afterUpload && window.webgpuTextureUploads.length && !window.webgpuPostUploadFailure) {
+          window.webgpuPostUploadFailure = true;
+          fakeDevice.onuncapturederror({ error: new GPUValidationError('Simulated failure after atlas upload') });
+        }
+      },
       onSubmittedWorkDone: async () => {},
     };
     const fakeDevice = {
@@ -342,12 +356,15 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
       createBuffer: desc => {
         const buf = new ArrayBuffer(Math.max(256, Number(desc?.size ?? 256)));
         return {
+          size: buf.byteLength,
+          usage: desc.usage,
           getMappedRange: () => buf,
           unmap() {},
           destroy() {},
         };
       },
-      createCommandEncoder: () => ({
+      createCommandEncoder: descriptor => ({
+        label: descriptor?.label ?? '',
         beginRenderPass: () => ({
           setPipeline() {},
           setBindGroup() {},
@@ -380,11 +397,11 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
         return {
           configure() {
             window.webgpuConfigureAttempts += 1;
-            throw new DOMException('Simulated WebGPU canvas configure failure');
+            if (!afterUpload) throw new DOMException('Simulated WebGPU canvas configure failure');
           },
           unconfigure() {},
           getCurrentTexture() {
-            throw new DOMException('Simulated WebGPU getCurrentTexture failure');
+            return { createView: () => ({}), destroy() {} };
           },
         };
       }
@@ -394,7 +411,13 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
       }
       return getContext.call(this, type, ...args);
     };
-  });
+  }, { afterUpload });
+}
+
+test('a WebGPU first-frame surface failure replaces the canvas and falls back to WebGL2', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await mockWebGpuFirstFrameFailure(page, false);
   await page.goto('demo/egui/?test=1', { waitUntil: 'domcontentloaded' });
   await expect(status(page)).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
   await expect(loading(page)).toBeHidden();
@@ -413,6 +436,29 @@ test('a WebGPU first-frame surface failure replaces the canvas and falls back to
   expect(result.textureUploads.some(({ x, y, width, height }) =>
     x === 0 && y === 0 && width >= 1024 && height >= 32)).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test('WebGL2 replays the resized font atlas after a late WebGPU first-frame failure', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().includes('Simulated failure after atlas upload')) {
+      errors.push(message.text());
+    }
+  });
+  await mockWebGpuFirstFrameFailure(page, true);
+  await page.goto('demo/egui/?test=1', { waitUntil: 'domcontentloaded' });
+  await expect(status(page)).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
+  const result = await page.evaluate(() => ({
+    failedAfterUpload: window.webgpuPostUploadFailure,
+    oldWidths: window.webgpuTextureUploads,
+    newUploads: window.webglTextureUploads,
+  }));
+  expect(result.failedAfterUpload).toBe(true);
+  expect(result.oldWidths).toContain(8192);
+  expect(result.newUploads.some(({ x, y, width, height }) =>
+    x === 0 && y === 0 && width === 4096 && height >= 32)).toBe(true);
+  expect(errors, 'renderer-ready resource access must never upload the old WebGPU atlas to WebGL2').toEqual([]);
 });
 
 test('an unhandled async rejection during graphics startup shows a readable error', async ({ page }) => {

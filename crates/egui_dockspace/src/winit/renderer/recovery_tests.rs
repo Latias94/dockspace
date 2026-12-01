@@ -17,8 +17,9 @@ use winit::{
 
 use super::*;
 use crate::winit::{
-    RepaintRequest,
-    frame::{settle_presentation, stage_output},
+    AppResult, FrameControl, FrameReport, RepaintRequest, WgpuContext, WinitApp,
+    frame::{HostWindow, settle_presentation, stage_output},
+    host::notify_renderer_ready,
 };
 use crate::{
     Dockspace, DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
@@ -109,7 +110,7 @@ impl Journey {
 
     fn egui_renderer(&self) -> &egui_wgpu::Renderer {
         let format = self.renderer.surfaces[&self.window.id()].config.format;
-        &self.renderer.egui_renderers[&format]
+        &self.renderer.egui_renderers[&format].renderer
     }
 
     fn texture(&self, name: &str, color: Color32) -> TextureHandle {
@@ -345,18 +346,14 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     // A second format joins after the delta stream became partial and after a free.
     let new_format = if test.renderer.surfaces[&id].config.format == wgpu::TextureFormat::Rgba8Unorm
     {
-        wgpu::TextureFormat::Rgba8UnormSrgb
+        wgpu::TextureFormat::Bgra8Unorm
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
     test.renderer.with_egui_renderer_mut(new_format, |_| {});
-    let other = &test.renderer.egui_renderers[&new_format];
-    assert!(other.texture(&egui::TextureId::Managed(0)).is_some());
-    assert!(other.texture(&obsolete_id).is_none());
-    let uploaded = other.texture(&retained.id()).unwrap();
-    let texture = uploaded.texture.as_ref().unwrap();
-    assert_eq!((texture.width(), texture.height()), (4, 4));
-    assert_eq!(uploaded.options, Some(egui::TextureOptions::LINEAR));
+    let other = &test.renderer.egui_renderers[&new_format].renderer;
+    assert!(other.texture(&egui::TextureId::Managed(0)).is_none());
+    assert!(other.texture(&retained.id()).is_none());
 
     retained.set_partial(
         [0, 0],
@@ -364,10 +361,37 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
         egui::TextureOptions::NEAREST,
     );
     test.step(None, Vec::new());
-    for renderer in test.renderer.egui_renderers.values() {
+    assert!(
+        test.renderer.egui_renderers[&new_format]
+            .renderer
+            .texture(&retained.id())
+            .is_none(),
+        "a format without a drawable has not synchronized its textures"
+    );
+
+    let state = test.renderer.surfaces.get_mut(&id).unwrap();
+    state.config.format = new_format;
+    state.config.view_formats = vec![new_format];
+    state.needs_reconfigure = true;
+    test.step(None, Vec::new());
+    let other = test.egui_renderer();
+    assert!(other.texture(&egui::TextureId::Managed(0)).is_some());
+    assert!(other.texture(&obsolete_id).is_none());
+    let uploaded = other.texture(&retained.id()).unwrap();
+    let texture = uploaded.texture.as_ref().unwrap();
+    assert_eq!((texture.width(), texture.height()), (4, 4));
+    assert_eq!(uploaded.options, Some(egui::TextureOptions::NEAREST));
+
+    retained.set_partial(
+        [0, 0],
+        egui::ColorImage::filled([1, 1], Color32::WHITE),
+        egui::TextureOptions::LINEAR,
+    );
+    test.step(None, Vec::new());
+    for entry in test.renderer.egui_renderers.values() {
         assert_eq!(
-            renderer.texture(&retained.id()).unwrap().options,
-            Some(egui::TextureOptions::NEAREST),
+            entry.renderer.texture(&retained.id()).unwrap().options,
+            Some(egui::TextureOptions::LINEAR),
         );
     }
     test.click(test.tabs["Document 1"].center());
@@ -390,18 +414,22 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     drop(retained);
     test.step(None, Vec::new());
     assert!(test.renderer.textures.pending_textures.is_empty());
-    for renderer in test.renderer.egui_renderers.values() {
-        assert!(renderer.texture(&retained_id).is_none());
+    for entry in test.renderer.egui_renderers.values() {
+        assert!(entry.renderer.texture(&retained_id).is_none());
     }
 }
 
 #[test]
 #[ignore = "requires X11, a window manager and a software-capable WGPU backend"]
 fn real_wgpu_surface_recovery_retains_textures_and_restores_presented_input() {
-    #[derive(Default)]
+    run_in_x11_window(journey);
+}
+
+fn run_in_x11_window(journey: fn(Arc<Window>, &ActiveEventLoop)) {
     struct App {
         window: Option<Arc<Window>>,
         completed: bool,
+        journey: fn(Arc<Window>, &ActiveEventLoop),
     }
 
     impl ApplicationHandler for App {
@@ -421,7 +449,7 @@ fn real_wgpu_surface_recovery_retains_textures_and_restores_presented_input() {
 
         fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
             if matches!(event, WindowEvent::RedrawRequested) && !self.completed {
-                journey(Arc::clone(self.window.as_ref().unwrap()), event_loop);
+                (self.journey)(Arc::clone(self.window.as_ref().unwrap()), event_loop);
                 self.completed = true;
                 event_loop.exit();
             }
@@ -433,9 +461,144 @@ fn real_wgpu_surface_recovery_retains_textures_and_restores_presented_input() {
         .with_any_thread(true)
         .build()
         .unwrap();
-    let mut app = App::default();
+    let mut app = App {
+        window: None,
+        completed: false,
+        journey,
+    };
     event_loop.run_app(&mut app).unwrap();
     assert!(app.completed);
+}
+
+#[test]
+#[ignore = "requires X11, a window manager and a software-capable WGPU backend"]
+fn real_wgpu_surface_recovery_reinstalls_application_resources_before_update() {
+    struct App {
+        dock: Dockspace,
+        panes: Panes,
+        expected_format: wgpu::TextureFormat,
+        installed_formats: Vec<wgpu::TextureFormat>,
+        backend_notifications: usize,
+        presented: usize,
+    }
+
+    impl WinitApp for App {
+        fn renderer_backend_ready(&mut self, _: &'static str) {
+            self.backend_notifications += 1;
+        }
+
+        fn on_renderer_ready(&mut self, gpu: &mut WgpuContext<'_>) -> AppResult<()> {
+            let format = gpu.surface_format();
+            self.installed_formats.push(format);
+            gpu.callback_resources().insert(format);
+            let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("application image"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.panes.image = Some(gpu.register_native_texture(&view, wgpu::FilterMode::Nearest));
+            Ok(())
+        }
+
+        fn update(
+            &mut self,
+            context: &Context,
+            input: RawInput,
+        ) -> AppResult<crate::DockspaceOutput> {
+            assert_eq!(
+                self.installed_formats.last(),
+                Some(&self.expected_format),
+                "update must see resources for the recreated surface format"
+            );
+            let (output, _) =
+                self.dock
+                    .run_single_surface(context, input, SURFACE, &mut self.panes)?;
+            Ok(output)
+        }
+
+        fn frame_finished(&mut self, frame: FrameReport<'_>) -> AppResult<FrameControl> {
+            assert_eq!(frame.presentation, SurfacePresentationResult::Presented);
+            self.presented += 1;
+            Ok(FrameControl::Continue)
+        }
+    }
+
+    run_in_x11_window(|window, event_loop| {
+        let context = Context::default();
+        let mut renderer = pollster::block_on(WgpuRenderer::new(
+            Arc::clone(&window),
+            gl_options(event_loop.owned_display_handle()),
+        ))
+        .unwrap();
+        let id = window.id();
+        let format = renderer.surface_format(id).unwrap();
+        // Simulate a lost surface whose old renderable format is unavailable
+        // from the replacement's real GLES surface capabilities.
+        let previous_format = wgpu::TextureFormat::Rgb10a2Unorm;
+        let state = renderer.surfaces.get_mut(&id).unwrap();
+        assert!(
+            !state
+                .surface
+                .take()
+                .unwrap()
+                .get_capabilities(&renderer.adapter)
+                .formats
+                .contains(&previous_format)
+        );
+        state.config.format = previous_format;
+
+        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+            SURFACE,
+            DockspaceRootLayout::new(RootId::new(1), DockspaceNode::pane(A)),
+        )])
+        .unwrap();
+        let mut app = App {
+            dock: Dockspace::builder("wgpu-format-recovery", layout)
+                .build()
+                .unwrap(),
+            panes: Panes {
+                image: None,
+                label: "Format recovery",
+            },
+            expected_format: format,
+            installed_formats: Vec::new(),
+            backend_notifications: 0,
+            presented: 0,
+        };
+        notify_renderer_ready(&mut app, &mut renderer, id).unwrap();
+        let mut integration = WinitIntegration::new(context.clone(), &window, event_loop);
+        integration.set_max_texture_side(renderer.max_texture_side());
+        let mut host = HostWindow {
+            renderer,
+            integration,
+            window,
+        };
+        let mut repaint = RepaintScheduler::default();
+        for _ in 0..2 {
+            host.render(event_loop, &context, &mut app, &mut repaint)
+                .unwrap();
+        }
+        assert_eq!(app.installed_formats, [previous_format, format]);
+        assert_eq!(app.backend_notifications, 1);
+        assert_eq!(app.presented, 2);
+        host.renderer.with_egui_renderer_mut(format, |renderer| {
+            assert_eq!(
+                renderer.callback_resources.get::<wgpu::TextureFormat>(),
+                Some(&format)
+            );
+            assert!(renderer.texture(&app.panes.image.unwrap()).is_some());
+        });
+    });
 }
 
 #[test]

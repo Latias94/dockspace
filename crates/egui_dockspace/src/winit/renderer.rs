@@ -18,6 +18,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Window, WindowId};
 
 use self::surface::{AcquiredFrame, SurfaceState};
+use self::textures::FormatRenderer;
 pub(super) use self::textures::Textures;
 use super::WinitError;
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
@@ -280,7 +281,7 @@ pub struct WgpuRenderer {
     // Rust drops fields in declaration order. Release every surface and its
     // retained window before the renderers, device, and instance.
     surfaces: HashMap<WindowId, SurfaceState>,
-    egui_renderers: HashMap<wgpu::TextureFormat, egui_wgpu::Renderer>,
+    egui_renderers: HashMap<wgpu::TextureFormat, FormatRenderer>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     adapter: wgpu::Adapter,
@@ -816,6 +817,7 @@ impl WgpuRenderer {
     /// The renderer is ready for callback resources and native textures before the
     /// first frame. The format and attachment options must be supported by the device.
     /// Each color format has its own callback resources and native texture IDs.
+    /// The host uploads staged egui-managed textures when painting the format.
     pub fn with_egui_renderer_mut<R>(
         &mut self,
         format: wgpu::TextureFormat,
@@ -925,14 +927,13 @@ impl WgpuRenderer {
         &mut self,
         format: wgpu::TextureFormat,
     ) -> (&wgpu::Device, &mut egui_wgpu::Renderer) {
-        let renderer = self.textures.ensure_renderer(
-            &self.device,
-            &self.queue,
+        let entry = FormatRenderer::get_or_create(
             &mut self.egui_renderers,
+            &self.device,
             format,
             self.renderer_options,
         );
-        (&self.device, renderer)
+        (&self.device, &mut entry.renderer)
     }
 
     fn release_unused_format(&mut self, format: wgpu::TextureFormat) {
@@ -945,6 +946,28 @@ impl WgpuRenderer {
         }
     }
 
+    /// Prepares a drawable surface and returns its format if recovery changed it.
+    pub(super) fn prepare_surface(
+        &mut self,
+        window: &Arc<Window>,
+    ) -> Result<Option<wgpu::TextureFormat>, DropReason> {
+        let state = self
+            .surfaces
+            .get_mut(&window.id())
+            .ok_or(DropReason::RecreationFailed)?;
+        if self.health.is_lost() {
+            return Err(DropReason::DeviceLost);
+        }
+        let prior_format = state.config.format;
+        state.ensure_surface(&self.instance, &self.adapter, &self.device, window)?;
+        let format = state.config.format;
+        if format == prior_format {
+            return Ok(None);
+        }
+        self.release_unused_format(prior_format);
+        Ok(Some(format))
+    }
+
     fn paint_with_acquire(
         &mut self,
         id: WindowId,
@@ -953,26 +976,35 @@ impl WgpuRenderer {
         clipped_primitives: &[egui::ClippedPrimitive],
         acquire: impl FnOnce(&wgpu::Surface<'_>) -> wgpu::CurrentSurfaceTexture,
     ) -> SurfacePresentationResult {
-        let Some(state) = self.surfaces.get_mut(&id).filter(|_| id == window.id()) else {
+        if id != window.id() {
+            return SurfacePresentationResult::Dropped;
+        }
+        let preparation = self.prepare_surface(window);
+        self.paint_prepared(
+            window,
+            pixels_per_point,
+            clipped_primitives,
+            preparation,
+            acquire,
+        )
+    }
+
+    pub(super) fn paint_prepared(
+        &mut self,
+        window: &Window,
+        pixels_per_point: f32,
+        clipped_primitives: &[egui::ClippedPrimitive],
+        preparation: Result<Option<wgpu::TextureFormat>, DropReason>,
+        acquire: impl FnOnce(&wgpu::Surface<'_>) -> wgpu::CurrentSurfaceTexture,
+    ) -> SurfacePresentationResult {
+        let id = window.id();
+        let Some(state) = self.surfaces.get_mut(&id) else {
             return SurfacePresentationResult::Dropped;
         };
-        let old_format = state.config.format;
         let errors_before = self.health.uncaptured_errors.load(Ordering::Acquire);
-        let frame = if self.health.is_lost() {
-            Err(DropReason::DeviceLost)
-        } else {
-            state.acquire(
-                &self.instance,
-                &self.adapter,
-                &self.device,
-                window,
-                pixels_per_point,
-                acquire,
-            )
-        };
-        if state.config.format != old_format {
-            self.release_unused_format(old_format);
-        }
+        let frame = preparation
+            .and_then(|_| self.health.frame_health(errors_before))
+            .and_then(|()| state.acquire(&self.device, window, pixels_per_point, acquire));
         let outcome = frame
             .and_then(|frame| self.present_frame(window, frame, clipped_primitives, errors_before));
         self.surfaces
@@ -1005,14 +1037,7 @@ impl WgpuRenderer {
             submitted: false,
         };
 
-        self.textures.upload_pending(|id, update| {
-            for renderer in self.egui_renderers.values_mut() {
-                renderer.update_texture(&self.device, &self.queue, id, update);
-            }
-        });
-        // New renderers start with the current full images. The new device's
-        // texture limit can cause egui to replace its font atlas in this output.
-        let renderer = self.textures.ensure_renderer(
+        let renderer = self.textures.prepare_renderer(
             &self.device,
             &self.queue,
             &mut self.egui_renderers,

@@ -13,7 +13,7 @@ use winit::{
 
 use super::{
     ActionRequested, FrameControl, FrameReport, RepaintRequest, WinitApp, WinitError,
-    WinitIntegration, renderer::WgpuRenderer,
+    WinitIntegration, host::install_renderer_resources, renderer::WgpuRenderer,
 };
 
 // The renderer releases its surface before the retained window is dropped.
@@ -32,6 +32,11 @@ impl HostWindow {
         repaint: &mut RepaintScheduler,
     ) -> Result<FrameControl, WinitError> {
         repaint.frame_started(Instant::now());
+        let id = self.window.id();
+        let preparation = self.renderer.prepare_surface(&self.window);
+        if let Ok(Some(format)) = preparation {
+            install_renderer_resources(app, &mut self.renderer, id, format)?;
+        }
         let mut input = self.integration.take_input(&self.window);
         app.prepare_input(&mut input)
             .map_err(WinitError::Application)?;
@@ -41,7 +46,6 @@ impl HostWindow {
             .map_err(WinitError::Application)?;
         let update_duration = started.elapsed();
         let (output, receipt) = output.into_parts();
-        let id = self.window.id();
         let FullOutput {
             platform_output,
             textures_delta: _,
@@ -75,9 +79,13 @@ impl HostWindow {
         let primitives = context.tessellate(shapes, pixels_per_point);
         let tessellation_duration = tessellation_started.elapsed();
         let paint_started = Instant::now();
-        let presentation = self
-            .renderer
-            .paint(id, &self.window, pixels_per_point, &primitives);
+        let presentation = self.renderer.paint_prepared(
+            &self.window,
+            pixels_per_point,
+            &primitives,
+            preparation,
+            |surface| surface.get_current_texture(),
+        );
         let paint_duration = paint_started.elapsed();
         let now = Instant::now();
         settle_presentation(&self.renderer, id, receipt, presentation, repaint, now);

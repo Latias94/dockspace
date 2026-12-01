@@ -183,6 +183,15 @@ pub(super) fn notify_renderer_ready(
         .surface_format(window)
         .ok_or(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable)?;
     app.renderer_backend_ready(renderer.backend_name());
+    install_renderer_resources(app, renderer, window, format)
+}
+
+pub(super) fn install_renderer_resources(
+    app: &mut (impl WinitApp + ?Sized),
+    renderer: &mut WgpuRenderer,
+    window: WindowId,
+    format: wgpu::TextureFormat,
+) -> Result<(), WinitError> {
     app.on_renderer_ready(&mut WgpuContext {
         renderer,
         window,
@@ -204,11 +213,12 @@ pub trait WinitApp {
     /// renderer. The label is suitable for display and may repeat after recovery.
     fn renderer_backend_ready(&mut self, _backend: &'static str) {}
 
-    /// Installs application GPU resources before the renderer's first update.
+    /// Installs application GPU resources before the first update for a device and color format.
     ///
     /// The browser runner calls this again for a replacement device after WebGL2
-    /// fallback or restoration. Rebuild any device-specific pipelines and texture
-    /// registrations each time. An error stops startup or recovery.
+    /// fallback or restoration. Surface recovery also calls it again if the
+    /// color format changes. Rebuild device- and format-specific pipelines and
+    /// texture registrations each time. An error stops startup or recovery.
     fn on_renderer_ready(&mut self, _gpu: &mut WgpuContext<'_>) -> AppResult<()> {
         Ok(())
     }

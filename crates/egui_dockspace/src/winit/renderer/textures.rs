@@ -5,6 +5,25 @@ use egui_wgpu::{Renderer, wgpu};
 
 use super::log_gpu_diagnostic;
 
+pub(super) struct FormatRenderer {
+    pub(super) renderer: Renderer,
+    live_synced: bool,
+}
+
+impl FormatRenderer {
+    pub(super) fn get_or_create<'a>(
+        renderers: &'a mut HashMap<wgpu::TextureFormat, Self>,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        options: egui_wgpu::RendererOptions,
+    ) -> &'a mut Self {
+        renderers.entry(format).or_insert_with(|| Self {
+            renderer: Renderer::new(device, format, options),
+            live_synced: false,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(in crate::winit) struct Textures {
     pub(super) pending_textures: TexturesDelta,
@@ -44,21 +63,29 @@ impl Textures {
         pending.free.extend(delta.free.drain());
     }
 
-    pub(super) fn ensure_renderer<'a>(
-        &self,
+    pub(super) fn prepare_renderer<'a>(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        renderers: &'a mut HashMap<wgpu::TextureFormat, Renderer>,
+        renderers: &'a mut HashMap<wgpu::TextureFormat, FormatRenderer>,
         format: wgpu::TextureFormat,
         options: egui_wgpu::RendererOptions,
     ) -> &'a mut Renderer {
-        renderers.entry(format).or_insert_with(|| {
-            let mut renderer = Renderer::new(device, format, options);
-            for (&id, image) in &self.live {
-                renderer.update_texture(device, queue, id, image);
+        self.upload_pending(|id, update| {
+            for entry in renderers.values_mut().filter(|entry| entry.live_synced) {
+                entry.renderer.update_texture(device, queue, id, update);
             }
-            renderer
-        })
+        });
+        // Resource hooks may have created this renderer before egui could emit
+        // a replacement atlas sized for the current device.
+        let entry = FormatRenderer::get_or_create(renderers, device, format, options);
+        if !entry.live_synced {
+            for (&id, image) in &self.live {
+                entry.renderer.update_texture(device, queue, id, image);
+            }
+            entry.live_synced = true;
+        }
+        &mut entry.renderer
     }
 
     pub(super) fn upload_pending(&mut self, mut upload: impl FnMut(TextureId, &ImageDelta)) {
@@ -84,11 +111,14 @@ impl Textures {
         }
     }
 
-    pub(super) fn free_pending(&mut self, renderers: &mut HashMap<wgpu::TextureFormat, Renderer>) {
+    pub(super) fn free_pending(
+        &mut self,
+        renderers: &mut HashMap<wgpu::TextureFormat, FormatRenderer>,
+    ) {
         for id in self.pending_textures.free.drain() {
             self.live.remove(&id);
-            for renderer in renderers.values_mut() {
-                renderer.free_texture(&id);
+            for entry in renderers.values_mut() {
+                entry.renderer.free_texture(&id);
             }
         }
     }

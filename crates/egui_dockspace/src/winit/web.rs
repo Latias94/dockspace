@@ -747,7 +747,11 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                     FrameControl::Exit => event_loop.exit(),
                 }
             }
-            Err(error) => self.fail(event_loop, error),
+            Err(error) => {
+                if !self.sync_webgl_context(event_loop) {
+                    self.fail(event_loop, error);
+                }
+            }
         }
     }
 

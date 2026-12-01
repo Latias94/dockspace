@@ -74,12 +74,52 @@ impl SurfaceState {
         self.needs_reconfigure |= size.width == 0 || size.height == 0;
     }
 
-    pub(super) fn acquire(
+    pub(super) fn ensure_surface(
         &mut self,
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         window: &Arc<Window>,
+    ) -> Result<(), DropReason> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        let size = self.size.unwrap_or_else(|| window.inner_size());
+        if size.width == 0 || size.height == 0 {
+            return Err(DropReason::ZeroSized);
+        }
+        // Recreate while the window still has its normal native view. A host
+        // can temporarily detach that view when acquiring the drawable.
+        let replacement = instance
+            .create_surface(Arc::clone(window))
+            .map_err(WgpuError::from)
+            .and_then(|surface| {
+                let config = surface_config(
+                    &surface,
+                    adapter,
+                    self.requested_present_mode,
+                    Some(self.config.format),
+                )?;
+                FrameAttachments::validate(adapter, device, config.format, self.renderer_options)?;
+                Ok((config, surface))
+            });
+        let (config, surface) = replacement.map_err(|error| {
+            log_gpu_diagnostic(
+                true,
+                &format!("Failed to recreate the dockspace surface: {error}"),
+            );
+            DropReason::RecreationFailed
+        })?;
+        self.config = config;
+        self.surface = Some(surface);
+        self.needs_reconfigure = true;
+        Ok(())
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        window: &Window,
         pixels_per_point: f32,
         acquire: impl FnOnce(&wgpu::Surface<'_>) -> wgpu::CurrentSurfaceTexture,
     ) -> Result<AcquiredFrame, DropReason> {
@@ -91,42 +131,7 @@ impl SurfaceState {
         )
         .ok_or(DropReason::ZeroSized)?;
         let [width, height] = screen_descriptor.size_in_pixels;
-        // A host may temporarily detach the window's view inside `acquire`.
-        // Set up the surface while the native handle still has its normal view hierarchy.
-        if self.surface.is_none() {
-            let replacement = instance
-                .create_surface(Arc::clone(window))
-                .map_err(WgpuError::from)
-                .and_then(|surface| {
-                    let config = surface_config(
-                        &surface,
-                        adapter,
-                        self.requested_present_mode,
-                        Some(self.config.format),
-                    )?;
-                    FrameAttachments::validate(
-                        adapter,
-                        device,
-                        config.format,
-                        self.renderer_options,
-                    )?;
-                    Ok((config, surface))
-                });
-            let (config, surface) = replacement.map_err(|error| {
-                log_gpu_diagnostic(
-                    true,
-                    &format!("Failed to recreate the dockspace surface: {error}"),
-                );
-                DropReason::RecreationFailed
-            })?;
-            self.config = config;
-            self.surface = Some(surface);
-            self.needs_reconfigure = true;
-        }
-        let surface = self
-            .surface
-            .as_ref()
-            .expect("the surface was created above");
+        let surface = self.surface.as_ref().ok_or(DropReason::RecreationFailed)?;
         if self.needs_reconfigure || self.config.width != width || self.config.height != height {
             self.config.width = width;
             self.config.height = height;
