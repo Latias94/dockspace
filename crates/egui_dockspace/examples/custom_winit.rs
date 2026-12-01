@@ -20,15 +20,16 @@
 
 use std::{sync::Arc, time::Duration};
 
-use dockspace_winit::RepaintScheduler;
 use egui::{Context, RawInput, ViewportCommand, ViewportId};
 use egui_dockspace::{
     Dockspace, DockspaceAxis, DockspaceError, DockspaceErrorKind, DockspaceLayout, DockspaceNode,
     DockspaceOutput, DockspaceOutputReceipt, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
     PaneResponse, PaneView, RootId, SurfaceId, SurfacePresentationResult,
-    winit::{RepaintRequest, WgpuRenderer, WgpuRendererOptions, WinitIntegration},
+    winit::{
+        RepaintRequest, RepaintScheduler, WgpuRenderer, WgpuRendererOptions, WinitIntegration,
+        web_time::Instant,
+    },
 };
-use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,

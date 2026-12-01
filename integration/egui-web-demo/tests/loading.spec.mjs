@@ -745,6 +745,7 @@ test('WebGL2 context restoration replays textures and keeps the workbench intera
   await expect(loading(page)).toBeHidden();
   await typeIntoEditor('// before graphics recovery');
   const before = await snapshot();
+  expect(before.rendererReady).toBe(1);
   const uploadsBefore = await page.evaluate(() => window.fontAtlasUploads);
   expect(uploadsBefore).toBeGreaterThan(0);
 
@@ -772,12 +773,14 @@ test('WebGL2 context restoration replays textures and keeps the workbench intera
   await expect(status(page)).toHaveAttribute('data-state', 'recovering');
   await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'true');
   expect((await snapshot()).frames).toBe(lostFrames);
+  expect((await snapshot()).rendererReady).toBe(1);
   expect(await page.evaluate(() => window.fontAtlasUploads)).toBe(lostUploads);
   await page.evaluate(() => window.demoFrames.resume());
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
   await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'false');
   await expect.poll(async () => (await snapshot()).frames).toBeGreaterThan(lostFrames);
+  expect((await snapshot()).rendererReady).toBe(2);
   expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
   expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(false);
   expect(await page.evaluate(() => window.fontAtlasUploads)).toBeGreaterThan(lostUploads);

@@ -29,6 +29,7 @@ use super::{
         HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
         schedule_repaint,
     },
+    host::notify_renderer_ready,
     renderer::{DropReason, RendererInitError, Textures, WgpuRenderer},
 };
 
@@ -587,9 +588,16 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 let Some(WebWindow::Initializing(state)) = self.window.take() else {
                     return;
                 };
-                let backend = renderer.backend_name();
-                self.window = Some(WebWindow::Ready(state.canvas.into_ready(renderer)));
-                self.app.renderer_backend_ready(backend);
+                let mut ready = state.canvas.into_ready(renderer);
+                let result =
+                    notify_renderer_ready(&mut self.app, &mut ready.renderer, ready.window.id());
+                self.window = Some(WebWindow::Ready(ready));
+                if let Err(error) = result {
+                    if !self.sync_webgl_context(event_loop) {
+                        self.fail(event_loop, error);
+                    }
+                    return;
+                }
                 self.initial_present_failures = 0;
                 self.repaint.resume();
                 self.repaint.request(Instant::now());

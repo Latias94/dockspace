@@ -15,6 +15,7 @@ exclude = ["tests/", "docs/"]
 
 [package.metadata.docs.rs]
 features = ["wgpu", "accesskit", "serde", "motion"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["default_fonts", "motion", "x11", "wayland", "wayland-csd-adwaita"]
@@ -75,6 +76,11 @@ test = false
 
 [[example]]
 name = "custom_winit"
+required-features = ["wgpu"]
+test = true
+
+[[example]]
+name = "wgpu_viewport"
 required-features = ["wgpu"]
 test = true
 

@@ -11,7 +11,10 @@ use egui_dockspace::motion::MotionPreference;
 use egui_dockspace::{
     DockDensity, DockInputConfig, DockStyle, Dockspace, DockspaceOutput, DockspaceResponse,
     DockspaceTouchEvent, PaneOverflowPolicy, PaneView, SurfacePresentationResult,
-    winit::{AppResult, FrameControl, FrameReport, WebOptions, WebRenderer, WinitApp, run_web},
+    winit::{
+        AppResult, FrameControl, FrameReport, WebOptions, WebRenderer, WgpuContext, WinitApp,
+        run_web,
+    },
 };
 use wasm_bindgen::{JsCast, prelude::*};
 
@@ -100,6 +103,7 @@ fn launch() -> Result<(), JsValue> {
         test_state: test_mode.then_some(TestState {
             canvas,
             presented_frames: 0,
+            renderer_ready: 0,
             touch_starts: 0,
             touch_arms: 0,
         }),
@@ -156,6 +160,7 @@ struct Workbench {
 struct TestState {
     canvas: web_sys::HtmlCanvasElement,
     presented_frames: u64,
+    renderer_ready: u64,
     touch_starts: usize,
     touch_arms: usize,
 }
@@ -288,6 +293,7 @@ impl Workbench {
         let state = serde_json::json!({
             "version": format!("{:?}", self.dockspace.version()),
             "frames": test.presented_frames,
+            "rendererReady": test.renderer_ready,
             "activeGesture": self.dockspace.has_active_gesture(),
             "dropTargetItem": drop_target_item,
             "touchStarts": test.touch_starts,
@@ -335,6 +341,15 @@ impl WinitApp for Workbench {
     fn renderer_backend_ready(&mut self, backend: &'static str) {
         self.panes.set_runtime_backend(backend);
         self.ready = false;
+    }
+
+    fn on_renderer_ready(&mut self, gpu: &mut WgpuContext<'_>) -> AppResult<()> {
+        if let Some(test) = &mut self.test_state {
+            test.renderer_ready += 1;
+            // Exercise eager renderer creation with the selected surface format.
+            gpu.callback_resources();
+        }
+        Ok(())
     }
 
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {

@@ -3,7 +3,10 @@
 use std::{error::Error, time::Duration};
 
 use egui::{Context, RawInput};
+use egui_wgpu::wgpu;
+use winit::window::WindowId;
 
+use super::WgpuRenderer;
 use crate::{DockspaceOutput, SurfacePresentationResult};
 
 /// Application failures returned from a complete-output frame callback.
@@ -95,6 +98,99 @@ pub struct FrameReport<'frame> {
     pub frame_duration: Duration,
 }
 
+/// GPU resources for the primary surface of a complete-output winit host.
+///
+/// Build pipelines and register textures here before returning their egui
+/// callbacks or texture IDs from [`WinitApp::update`]. The egui renderer's
+/// resources belong to this device and surface color format.
+pub struct WgpuContext<'a> {
+    renderer: &'a mut WgpuRenderer,
+    window: WindowId,
+    format: wgpu::TextureFormat,
+}
+
+impl WgpuContext<'_> {
+    /// Identifies the primary winit window or browser canvas window.
+    #[must_use]
+    pub const fn window_id(&self) -> WindowId {
+        self.window
+    }
+
+    /// Returns the adapter used to initialize this device.
+    #[must_use]
+    pub const fn adapter(&self) -> &wgpu::Adapter {
+        self.renderer.adapter()
+    }
+
+    /// Returns the device used for egui and its paint callbacks.
+    #[must_use]
+    pub const fn device(&self) -> &wgpu::Device {
+        self.renderer.device()
+    }
+
+    /// Returns the shared rendering queue.
+    #[must_use]
+    pub const fn queue(&self) -> &wgpu::Queue {
+        self.renderer.queue()
+    }
+
+    /// Returns the color attachment format for this surface.
+    #[must_use]
+    pub const fn surface_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Returns the sample count to use in paint callback pipelines.
+    #[must_use]
+    pub const fn sample_count(&self) -> u32 {
+        self.renderer.sample_count()
+    }
+
+    /// Returns the depth/stencil attachment format for this surface, if configured.
+    #[must_use]
+    pub const fn depth_stencil_format(&self) -> Option<wgpu::TextureFormat> {
+        self.renderer.depth_stencil_format()
+    }
+
+    /// Returns the resource map passed to egui's WGPU paint callbacks.
+    pub fn callback_resources(&mut self) -> &mut egui_wgpu::CallbackResources {
+        &mut self.renderer_mut().callback_resources
+    }
+
+    /// Returns the egui renderer initialized for the primary surface's color format.
+    pub fn renderer_mut(&mut self) -> &mut egui_wgpu::Renderer {
+        self.renderer.egui_renderer(self.format).1
+    }
+
+    /// Registers an `Rgba8Unorm` texture view for egui images in this surface.
+    #[must_use]
+    pub fn register_native_texture(
+        &mut self,
+        view: &wgpu::TextureView,
+        filter: wgpu::FilterMode,
+    ) -> egui::TextureId {
+        self.renderer
+            .register_native_texture(self.format, view, filter)
+    }
+}
+
+pub(super) fn notify_renderer_ready(
+    app: &mut (impl WinitApp + ?Sized),
+    renderer: &mut WgpuRenderer,
+    window: WindowId,
+) -> Result<(), WinitError> {
+    let format = renderer
+        .surface_format(window)
+        .ok_or(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable)?;
+    app.renderer_backend_ready(renderer.backend_name());
+    app.on_renderer_ready(&mut WgpuContext {
+        renderer,
+        window,
+        format,
+    })
+    .map_err(WinitError::Application)
+}
+
 /// Application code inside a complete-output winit runner.
 ///
 /// The application owns its Dockspace and panes. `update` must return the exact
@@ -107,6 +203,15 @@ pub trait WinitApp {
     /// Browser fallback and recovery can call this again for a replacement
     /// renderer. The label is suitable for display and may repeat after recovery.
     fn renderer_backend_ready(&mut self, _backend: &'static str) {}
+
+    /// Installs application GPU resources before the renderer's first update.
+    ///
+    /// The browser runner calls this again for a replacement device after WebGL2
+    /// fallback or restoration. Rebuild any device-specific pipelines and texture
+    /// registrations each time. An error stops startup or recovery.
+    fn on_renderer_ready(&mut self, _gpu: &mut WgpuContext<'_>) -> AppResult<()> {
+        Ok(())
+    }
 
     /// Optionally adjusts input before application timing begins.
     fn prepare_input(&mut self, _input: &mut RawInput) -> AppResult<()> {

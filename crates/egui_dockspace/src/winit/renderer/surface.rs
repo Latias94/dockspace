@@ -4,8 +4,8 @@ use egui_wgpu::{WgpuError, wgpu};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use super::{
-    DropReason, effective_screen_descriptor, log_gpu_diagnostic, preferred_frame_latency,
-    select_opaque_alpha_mode,
+    DropReason, attachments::FrameAttachments, effective_screen_descriptor, log_gpu_diagnostic,
+    preferred_frame_latency, select_opaque_alpha_mode, unsupported_configuration,
 };
 
 pub(super) struct SurfaceState {
@@ -15,6 +15,9 @@ pub(super) struct SurfaceState {
     pub(super) drop_reason: Option<DropReason>,
     size: Option<PhysicalSize<u32>>,
     clear_color: wgpu::Color,
+    requested_present_mode: wgpu::PresentMode,
+    renderer_options: egui_wgpu::RendererOptions,
+    attachments: Option<FrameAttachments>,
 }
 
 pub(super) struct AcquiredFrame {
@@ -28,9 +31,13 @@ impl SurfaceState {
     pub(super) fn new(
         surface: wgpu::Surface<'static>,
         adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
         clear_color: egui::Color32,
+        present_mode: wgpu::PresentMode,
+        renderer_options: egui_wgpu::RendererOptions,
     ) -> Result<Self, WgpuError> {
-        let config = surface_config(&surface, adapter)?;
+        let config = surface_config(&surface, adapter, present_mode, None)?;
+        FrameAttachments::validate(adapter, device, config.format, renderer_options)?;
         let [r, g, b, a] = egui::Rgba::from(clear_color).to_array().map(f64::from);
         Ok(Self {
             surface: Some(surface),
@@ -39,7 +46,26 @@ impl SurfaceState {
             drop_reason: None,
             size: None,
             clear_color: wgpu::Color { r, g, b, a },
+            requested_present_mode: present_mode,
+            renderer_options,
+            attachments: None,
         })
+    }
+
+    pub(super) fn attachments(&mut self, device: &wgpu::Device) -> &FrameAttachments {
+        let Self {
+            config,
+            renderer_options,
+            attachments,
+            ..
+        } = self;
+        if attachments
+            .as_ref()
+            .is_some_and(|views| !views.matches(config))
+        {
+            *attachments = None;
+        }
+        attachments.get_or_insert_with(|| FrameAttachments::new(device, config, *renderer_options))
     }
 
     pub(super) fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -71,7 +97,21 @@ impl SurfaceState {
             let replacement = instance
                 .create_surface(Arc::clone(window))
                 .map_err(WgpuError::from)
-                .and_then(|surface| Ok((surface_config(&surface, adapter)?, surface)));
+                .and_then(|surface| {
+                    let config = surface_config(
+                        &surface,
+                        adapter,
+                        self.requested_present_mode,
+                        Some(self.config.format),
+                    )?;
+                    FrameAttachments::validate(
+                        adapter,
+                        device,
+                        config.format,
+                        self.renderer_options,
+                    )?;
+                    Ok((config, surface))
+                });
             let (config, surface) = replacement.map_err(|error| {
                 log_gpu_diagnostic(
                     true,
@@ -125,19 +165,34 @@ impl SurfaceState {
 fn surface_config(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
+    present_mode: wgpu::PresentMode,
+    prior_format: Option<wgpu::TextureFormat>,
 ) -> Result<wgpu::SurfaceConfiguration, WgpuError> {
     if !adapter.is_surface_supported(surface) {
         return Err(WgpuError::NoSurfaceFormatsAvailable);
     }
     let capabilities = surface.get_capabilities(adapter);
-    let format = egui_wgpu::preferred_framebuffer_format(&capabilities.formats)?;
+    // Keep per-format callback resources available across surface recreation.
+    let format = match prior_format.filter(|format| capabilities.formats.contains(format)) {
+        Some(format) => format,
+        None => egui_wgpu::preferred_framebuffer_format(&capabilities.formats)?,
+    };
+    if !matches!(
+        present_mode,
+        wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
+    ) && !capabilities.present_modes.contains(&present_mode)
+    {
+        return Err(unsupported_configuration(format_args!(
+            "surface does not support {present_mode:?} presentation"
+        )));
+    }
     Ok(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         color_space: wgpu::SurfaceColorSpace::Auto,
         width: 1,
         height: 1,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode,
         desired_maximum_frame_latency: preferred_frame_latency(cfg!(target_os = "ios")),
         alpha_mode: select_opaque_alpha_mode(&capabilities.alpha_modes),
         view_formats: vec![format],

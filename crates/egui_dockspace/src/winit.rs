@@ -1,9 +1,13 @@
-//! Renderer-independent egui input and platform output for one winit window.
+//! Complete-output hosts and integration tools for winit.
 //!
-//! Feed window events into [`WinitIntegration::on_window_event`], take one input
-//! before each egui run, then handle that run's platform output and viewport
-//! commands. The application owns rendering and reports the exact disposition of
-//! its [`crate::DockspaceOutputReceipt`] after rendering finishes.
+//! Enable `wgpu` for `run_native` on desktop, or enable `web` for `run_web` on
+//! WebAssembly. Both runners own presentation and let [`crate::Dockspace`]
+//! produce one complete egui output per update.
+//!
+//! To own the event loop yourself, feed events into [`WinitIntegration`], take
+//! egui input, then handle that run's platform output and viewport commands.
+//! Use `WgpuRenderer` or your own renderer, and report the exact disposition of
+//! each [`crate::DockspaceOutputReceipt`] after rendering finishes.
 
 use ::winit::{
     event::WindowEvent,
@@ -15,12 +19,17 @@ use egui::{Context, PlatformOutput, RawInput, ViewportCommand, ViewportId, Viewp
 #[cfg(feature = "accesskit")]
 mod accesskit;
 
-pub use dockspace_winit::backend;
+pub use dockspace_winit::{RepaintScheduler, backend};
+#[cfg(feature = "wgpu")]
+#[cfg_attr(docsrs, doc(cfg(feature = "wgpu")))]
+pub use egui_wgpu::{self, wgpu};
 #[cfg(feature = "accesskit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "accesskit")))]
 pub use egui_winit::accesskit_winit::{
     Event as AccessKitEvent, WindowEvent as AccessKitWindowEvent,
 };
 pub use egui_winit::{ActionRequested, EventResponse};
+pub use web_time;
 
 /// Platform decisions and renderer work left to the application after one output.
 #[derive(Debug)]
@@ -136,6 +145,7 @@ impl WinitIntegration {
     ///
     /// The platform adapter panics if the window is already visible.
     #[cfg(feature = "accesskit")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "accesskit")))]
     pub fn init_accesskit<T: From<AccessKitEvent> + Send>(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -155,6 +165,7 @@ impl WinitIntegration {
     /// repaint. Tree generation stays enabled until the last active integration
     /// sharing the context deactivates or is dropped.
     #[cfg(feature = "accesskit")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "accesskit")))]
     pub fn on_accesskit_event(&mut self, window: &Window, event: &AccessKitEvent) -> EventResponse {
         self.on_accesskit_event_for_window(window.id(), event)
     }
@@ -453,13 +464,20 @@ mod native;
 mod renderer;
 mod repaint;
 #[cfg(feature = "wgpu")]
-pub use host::{AppResult, FrameControl, FrameReport, WinitApp, WinitError};
+#[cfg_attr(docsrs, doc(cfg(feature = "wgpu")))]
+pub use host::{AppResult, FrameControl, FrameReport, WgpuContext, WinitApp, WinitError};
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-pub use native::{EventLoopBuilderHook, NativeOptions, WinitEvent, run_native};
+#[cfg_attr(docsrs, doc(cfg(all(feature = "wgpu", not(target_arch = "wasm32")))))]
+pub use native::{
+    EventLoopBuilderHook, NativeOptions, NativeRunnerOptions, WinitEvent, run_native,
+    run_native_with_renderer,
+};
 #[cfg(feature = "wgpu")]
+#[cfg_attr(docsrs, doc(cfg(feature = "wgpu")))]
 pub use renderer::{RepaintPacing, WgpuRenderer, WgpuRendererOptions};
 pub use repaint::RepaintRequest;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "web", target_arch = "wasm32"))))]
 pub use web::{WebOptions, WebRenderer, run_web};

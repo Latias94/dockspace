@@ -44,20 +44,21 @@ impl Textures {
         pending.free.extend(delta.free.drain());
     }
 
-    pub(super) fn ensure_renderer(
+    pub(super) fn ensure_renderer<'a>(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        renderers: &mut HashMap<wgpu::TextureFormat, Renderer>,
+        renderers: &'a mut HashMap<wgpu::TextureFormat, Renderer>,
         format: wgpu::TextureFormat,
-    ) {
+        options: egui_wgpu::RendererOptions,
+    ) -> &'a mut Renderer {
         renderers.entry(format).or_insert_with(|| {
-            let mut renderer = Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+            let mut renderer = Renderer::new(device, format, options);
             for (&id, image) in &self.live {
                 renderer.update_texture(device, queue, id, image);
             }
             renderer
-        });
+        })
     }
 
     pub(super) fn upload_pending(&mut self, mut upload: impl FnMut(TextureId, &ImageDelta)) {

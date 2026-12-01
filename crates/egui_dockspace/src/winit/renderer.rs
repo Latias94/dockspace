@@ -23,6 +23,7 @@ use super::WinitError;
 #[cfg(all(test, target_os = "linux", feature = "x11"))]
 use super::WinitIntegration;
 
+mod attachments;
 mod surface;
 mod textures;
 
@@ -171,6 +172,25 @@ impl From<RendererInitError> for WinitError {
 
 type DeviceLostCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Clone)]
+pub(super) struct RendererSettings {
+    pub(super) required_features: wgpu::Features,
+    pub(super) required_limits: Option<wgpu::Limits>,
+    pub(super) present_mode: wgpu::PresentMode,
+    pub(super) renderer_options: egui_wgpu::RendererOptions,
+}
+
+impl Default for RendererSettings {
+    fn default() -> Self {
+        Self {
+            required_features: wgpu::Features::empty(),
+            required_limits: None,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            renderer_options: egui_wgpu::RendererOptions::default(),
+        }
+    }
+}
+
 /// Configuration for a [`WgpuRenderer`] and its first window.
 #[derive(Clone)]
 pub struct WgpuRendererOptions {
@@ -180,6 +200,7 @@ pub struct WgpuRendererOptions {
     pub backends: wgpu::Backends,
     display: OwnedDisplayHandle,
     on_device_lost: Option<DeviceLostCallback>,
+    pub(super) settings: RendererSettings,
 }
 
 impl WgpuRendererOptions {
@@ -200,7 +221,40 @@ impl WgpuRendererOptions {
                 wgpu::Backends::PRIMARY | wgpu::Backends::GL
             }),
             on_device_lost: None,
+            settings: RendererSettings::default(),
         }
+    }
+
+    /// Requests these features from the shared device.
+    /// Initialization fails if the selected adapter cannot provide them.
+    #[must_use]
+    pub fn with_required_features(mut self, features: wgpu::Features) -> Self {
+        self.settings.required_features = features;
+        self
+    }
+
+    /// Requests these limits from the shared device instead of choosing defaults.
+    /// Initialization fails if the selected adapter cannot provide them.
+    #[must_use]
+    pub fn with_required_limits(mut self, limits: wgpu::Limits) -> Self {
+        self.settings.required_limits = Some(limits);
+        self
+    }
+
+    /// Chooses the presentation mode for each attached surface.
+    /// Automatic modes let WGPU pick a supported fallback.
+    #[must_use]
+    pub fn with_present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.settings.present_mode = mode;
+        self
+    }
+
+    /// Configures egui rendering, including the sample count and depth/stencil format.
+    /// Paint callback pipelines must use the same attachment formats and sample count.
+    #[must_use]
+    pub fn with_renderer_options(mut self, options: egui_wgpu::RendererOptions) -> Self {
+        self.settings.renderer_options = options;
+        self
     }
 
     /// Installs a notification callback for unrecoverable GPU failures.
@@ -233,6 +287,8 @@ pub struct WgpuRenderer {
     instance: wgpu::Instance,
     backend: wgpu::Backend,
     health: Arc<DeviceHealth>,
+    present_mode: wgpu::PresentMode,
+    renderer_options: egui_wgpu::RendererOptions,
     pub(super) textures: Textures,
 }
 
@@ -255,6 +311,10 @@ fn required_limits_candidates(
         .using_resolution(adapter_limits.clone())
         .using_alignment(adapter_limits.clone());
     vec![primary, downlevel]
+}
+
+fn unsupported_configuration(message: std::fmt::Arguments<'_>) -> egui_wgpu::WgpuError {
+    egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(message.to_string())
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -466,6 +526,7 @@ impl WgpuRenderer {
             backends,
             display,
             on_device_lost,
+            settings,
         } = options;
         let descriptor = wgpu::InstanceDescriptor {
             backends,
@@ -500,13 +561,33 @@ impl WgpuRenderer {
         if reject_software_webgpu && is_software_fallback_webgpu_adapter(&adapter_info) {
             return Err(RendererInitError::SoftwareFallbackWebGpu);
         }
+        let unsupported_features = settings.required_features - adapter.features();
+        if !unsupported_features.is_empty() {
+            return Err(unsupported_configuration(format_args!(
+                "missing required GPU features: {unsupported_features:?}"
+            ))
+            .into());
+        }
         let adapter_limits = adapter.limits();
+        if let Some(limits) = &settings.required_limits
+            && !limits.check_limits(&adapter_limits)
+        {
+            return Err(unsupported_configuration(format_args!(
+                "requested device limits exceed the selected adapter's capabilities"
+            ))
+            .into());
+        }
         let memory_hints = if cfg!(target_arch = "wasm32") {
             wgpu::MemoryHints::MemoryUsage
         } else {
             wgpu::MemoryHints::Performance
         };
-        let mut candidates = required_limits_candidates(adapter_info.backend, &adapter_limits)
+        let mut candidates = settings
+            .required_limits
+            .map_or_else(
+                || required_limits_candidates(adapter_info.backend, &adapter_limits),
+                |limits| vec![limits],
+            )
             .into_iter()
             .peekable();
         let (device, queue) = loop {
@@ -516,7 +597,7 @@ impl WgpuRenderer {
             match adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("dockspace device"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: settings.required_features,
                     required_limits,
                     memory_hints: memory_hints.clone(),
                     ..Default::default()
@@ -538,7 +619,14 @@ impl WgpuRenderer {
                     .map_err(egui_wgpu::WgpuError::from)?
             }
         };
-        let surface = SurfaceState::new(surface, &adapter, clear_color)?;
+        let surface = SurfaceState::new(
+            surface,
+            &adapter,
+            &device,
+            clear_color,
+            settings.present_mode,
+            settings.renderer_options,
+        )?;
         log_gpu_diagnostic(
             false,
             &format!(
@@ -557,6 +645,8 @@ impl WgpuRenderer {
             instance,
             backend: adapter_info.backend,
             health,
+            present_mode: settings.present_mode,
+            renderer_options: settings.renderer_options,
             textures: Textures::default(),
         })
     }
@@ -583,7 +673,14 @@ impl WgpuRenderer {
                 .instance
                 .create_surface(window)
                 .map_err(egui_wgpu::WgpuError::from)?;
-            entry.insert(SurfaceState::new(surface, &self.adapter, clear_color)?);
+            entry.insert(SurfaceState::new(
+                surface,
+                &self.adapter,
+                &self.device,
+                clear_color,
+                self.present_mode,
+                self.renderer_options,
+            )?);
         }
         Ok(())
     }
@@ -672,6 +769,89 @@ impl WgpuRenderer {
         self.device.limits().max_texture_dimension_2d as usize
     }
 
+    /// Returns the shared instance used to create attached surfaces.
+    #[must_use]
+    pub const fn instance(&self) -> &wgpu::Instance {
+        &self.instance
+    }
+
+    /// Returns the adapter selected for the shared device.
+    #[must_use]
+    pub const fn adapter(&self) -> &wgpu::Adapter {
+        &self.adapter
+    }
+
+    /// Returns the device used by egui renderers and their paint callbacks.
+    #[must_use]
+    pub const fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Returns the shared rendering queue.
+    #[must_use]
+    pub const fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Returns the color format already selected for an attached window.
+    #[must_use]
+    pub fn surface_format(&self, id: WindowId) -> Option<wgpu::TextureFormat> {
+        self.surfaces.get(&id).map(|state| state.config.format)
+    }
+
+    /// Returns the sample count used by the egui render pass.
+    #[must_use]
+    pub const fn sample_count(&self) -> u32 {
+        attachments::sample_count(self.renderer_options)
+    }
+
+    /// Returns the depth/stencil attachment format used by the egui render pass.
+    #[must_use]
+    pub const fn depth_stencil_format(&self) -> Option<wgpu::TextureFormat> {
+        self.renderer_options.depth_stencil_format
+    }
+
+    /// Accesses the egui renderer for an attached surface's color format.
+    ///
+    /// The renderer is ready for callback resources and native textures before the
+    /// first frame. The format and attachment options must be supported by the device.
+    /// Each color format has its own callback resources and native texture IDs.
+    pub fn with_egui_renderer_mut<R>(
+        &mut self,
+        format: wgpu::TextureFormat,
+        f: impl FnOnce(&mut egui_wgpu::Renderer) -> R,
+    ) -> R {
+        f(self.egui_renderer(format).1)
+    }
+
+    /// Registers an `Rgba8Unorm` texture view with the egui renderer for `format`.
+    ///
+    /// Re-register application textures when the device or format is replaced.
+    #[must_use]
+    pub fn register_native_texture(
+        &mut self,
+        format: wgpu::TextureFormat,
+        view: &wgpu::TextureView,
+        filter: wgpu::FilterMode,
+    ) -> egui::TextureId {
+        let (device, renderer) = self.egui_renderer(format);
+        renderer.register_native_texture(device, view, filter)
+    }
+
+    /// Replaces an existing native texture's view on the egui renderer for `format`.
+    ///
+    /// `id` identifies a texture registered on the same device and format.
+    pub fn update_egui_texture_from_wgpu_texture(
+        &mut self,
+        format: wgpu::TextureFormat,
+        view: &wgpu::TextureView,
+        filter: wgpu::FilterMode,
+        id: egui::TextureId,
+    ) {
+        let (device, renderer) = self.egui_renderer(format);
+        renderer.update_egui_texture_from_wgpu_texture(device, view, filter, id);
+    }
+
     /// Current pacing for the attached window.
     ///
     /// Use [`RepaintPacing::apply`] with the host's repaint scheduler. A drop
@@ -739,6 +919,20 @@ impl WgpuRenderer {
                 .lost_reason()
                 .unwrap_or_else(|| "unknown graphics device loss".to_owned())
         })
+    }
+
+    pub(super) fn egui_renderer(
+        &mut self,
+        format: wgpu::TextureFormat,
+    ) -> (&wgpu::Device, &mut egui_wgpu::Renderer) {
+        let renderer = self.textures.ensure_renderer(
+            &self.device,
+            &self.queue,
+            &mut self.egui_renderers,
+            format,
+            self.renderer_options,
+        );
+        (&self.device, renderer)
     }
 
     fn release_unused_format(&mut self, format: wgpu::TextureFormat) {
@@ -818,12 +1012,13 @@ impl WgpuRenderer {
         });
         // New renderers start with the current full images. The new device's
         // texture limit can cause egui to replace its font atlas in this output.
-        self.textures
-            .ensure_renderer(&self.device, &self.queue, &mut self.egui_renderers, format);
-        let renderer = self
-            .egui_renderers
-            .get_mut(&format)
-            .expect("the required texture format was initialized above");
+        let renderer = self.textures.ensure_renderer(
+            &self.device,
+            &self.queue,
+            &mut self.egui_renderers,
+            format,
+            self.renderer_options,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -839,18 +1034,16 @@ impl WgpuRenderer {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let attachments = self
+            .surfaces
+            .get_mut(&window.id())
+            .expect("the painted surface is still attached")
+            .attachments(&self.device);
         {
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dockspace egui pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[Some(attachments.color(&view, clear_color))],
+                depth_stencil_attachment: attachments.depth_stencil(),
                 ..Default::default()
             });
             renderer.render(

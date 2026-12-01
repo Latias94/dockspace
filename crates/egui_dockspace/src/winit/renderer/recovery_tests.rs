@@ -349,12 +349,7 @@ fn journey(window: Arc<Window>, event_loop: &ActiveEventLoop) {
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    test.renderer.textures.ensure_renderer(
-        &test.renderer.device,
-        &test.renderer.queue,
-        &mut test.renderer.egui_renderers,
-        new_format,
-    );
+    test.renderer.with_egui_renderer_mut(new_format, |_| {});
     let other = &test.renderer.egui_renderers[&new_format];
     assert!(other.texture(&egui::TextureId::Managed(0)).is_some());
     assert!(other.texture(&obsolete_id).is_none());

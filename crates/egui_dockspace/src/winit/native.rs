@@ -6,6 +6,7 @@ use web_time::Instant;
 
 use dockspace_winit::RepaintScheduler;
 use egui::Context;
+use egui_wgpu::wgpu;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -20,6 +21,8 @@ use super::{
         HostWindow, WindowUpdate, process_window_event, request_current_root_repaint,
         schedule_repaint, set_repaint_wait,
     },
+    host::notify_renderer_ready,
+    renderer::RendererSettings,
 };
 
 const HIDDEN_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
@@ -56,6 +59,96 @@ impl Default for NativeOptions {
     }
 }
 
+impl NativeOptions {
+    /// Sets the window title.
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.window = self.window.with_title(title);
+        self
+    }
+
+    /// Sets the initial client width and height in logical points.
+    #[must_use]
+    pub fn with_inner_size(mut self, width: f32, height: f32) -> Self {
+        self.window = self
+            .window
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height));
+        self
+    }
+
+    /// Configures required device features for [`run_native_with_renderer`].
+    #[must_use]
+    pub fn with_required_features(self, features: wgpu::Features) -> NativeRunnerOptions {
+        NativeRunnerOptions::from(self).with_required_features(features)
+    }
+
+    /// Configures required device limits for [`run_native_with_renderer`].
+    #[must_use]
+    pub fn with_required_limits(self, limits: wgpu::Limits) -> NativeRunnerOptions {
+        NativeRunnerOptions::from(self).with_required_limits(limits)
+    }
+
+    /// Configures the present mode for [`run_native_with_renderer`].
+    #[must_use]
+    pub fn with_present_mode(self, mode: wgpu::PresentMode) -> NativeRunnerOptions {
+        NativeRunnerOptions::from(self).with_present_mode(mode)
+    }
+
+    /// Configures the egui render pass for [`run_native_with_renderer`].
+    #[must_use]
+    pub fn with_renderer_options(self, options: egui_wgpu::RendererOptions) -> NativeRunnerOptions {
+        NativeRunnerOptions::from(self).with_renderer_options(options)
+    }
+}
+
+/// Desktop window options with custom GPU configuration.
+///
+/// Set the window attributes with [`NativeOptions`] before adding GPU options,
+/// then launch with [`run_native_with_renderer`].
+pub struct NativeRunnerOptions {
+    native: NativeOptions,
+    settings: RendererSettings,
+}
+
+impl From<NativeOptions> for NativeRunnerOptions {
+    fn from(native: NativeOptions) -> Self {
+        Self {
+            native,
+            settings: RendererSettings::default(),
+        }
+    }
+}
+
+impl NativeRunnerOptions {
+    /// Requests these GPU device features on startup.
+    #[must_use]
+    pub fn with_required_features(mut self, features: wgpu::Features) -> Self {
+        self.settings.required_features = features;
+        self
+    }
+
+    /// Requests these GPU device limits instead of choosing defaults.
+    #[must_use]
+    pub fn with_required_limits(mut self, limits: wgpu::Limits) -> Self {
+        self.settings.required_limits = Some(limits);
+        self
+    }
+
+    /// Chooses the presentation mode for the desktop window.
+    #[must_use]
+    pub fn with_present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.settings.present_mode = mode;
+        self
+    }
+
+    /// Sets the egui renderer options, including multisampling and depth/stencil.
+    #[must_use]
+    pub fn with_renderer_options(mut self, options: egui_wgpu::RendererOptions) -> Self {
+        self.settings.renderer_options = options;
+        self
+    }
+}
+
 /// Runs a desktop application in one OS window using official winit and WGPU.
 ///
 /// Configure fonts and theme on `context` before calling. Panes may float inside
@@ -88,10 +181,31 @@ impl Default for NativeOptions {
 /// Returns startup failures, application callback failures, unsupported output,
 /// or an event-loop failure. Call this on the platform's event-loop thread.
 pub fn run_native(
-    mut options: NativeOptions,
+    options: NativeOptions,
     context: Context,
     app: &mut (impl WinitApp + ?Sized),
 ) -> Result<(), WinitError> {
+    run_native_with_renderer(options.into(), context, app)
+}
+
+/// Runs the desktop host with explicit GPU requirements and render pass options.
+///
+/// The [`WinitApp::on_renderer_ready`] hook receives the initialized resources
+/// before the first application update. See [`run_native`] for runner behavior.
+///
+/// # Errors
+///
+/// Returns the same errors as [`run_native`], including renderer initialization
+/// errors when the adapter or surface cannot honor the GPU options.
+pub fn run_native_with_renderer(
+    options: NativeRunnerOptions,
+    context: Context,
+    app: &mut (impl WinitApp + ?Sized),
+) -> Result<(), WinitError> {
+    let NativeRunnerOptions {
+        native: mut options,
+        settings,
+    } = options;
     let mut builder = EventLoop::<WinitEvent>::with_user_event();
     if let Some(configure) = options.configure_event_loop.take() {
         configure(&mut builder);
@@ -101,6 +215,7 @@ pub fn run_native(
         proxy: event_loop.create_proxy(),
         context,
         options,
+        renderer_settings: settings,
         app,
         window: None,
         repaint: RepaintScheduler::default(),
@@ -131,6 +246,7 @@ struct Runner<'app, A: ?Sized> {
     proxy: EventLoopProxy<WinitEvent>,
     context: Context,
     options: NativeOptions,
+    renderer_settings: RendererSettings,
     app: &'app mut A,
     window: Option<HostWindow>,
     repaint: RepaintScheduler,
@@ -150,10 +266,11 @@ impl<A: WinitApp + ?Sized> Runner<'_, A> {
         let lost_proxy = self.proxy.clone();
         let mut options = WgpuRendererOptions::new(event_loop.owned_display_handle());
         options.clear_color = self.options.clear_color;
+        options.settings = self.renderer_settings.clone();
         let options = options.with_device_lost_callback(move |reason| {
             let _ = lost_proxy.send_event(WinitEvent(UserEvent::DeviceLost(reason)));
         });
-        let renderer = pollster::block_on(WgpuRenderer::new(Arc::clone(&window), options))?;
+        let mut renderer = pollster::block_on(WgpuRenderer::new(Arc::clone(&window), options))?;
         let mut integration = WinitIntegration::new(self.context.clone(), &window, event_loop);
         #[cfg(feature = "accesskit")]
         integration.init_accesskit(event_loop, &window, self.proxy.clone());
@@ -165,7 +282,7 @@ impl<A: WinitApp + ?Sized> Runner<'_, A> {
                 let _ = proxy.send_event(WinitEvent(UserEvent::Repaint(request)));
             }
         });
-        self.app.renderer_backend_ready(renderer.backend_name());
+        notify_renderer_ready(self.app, &mut renderer, window.id())?;
         window.set_visible(self.options.window.visible);
         if self.options.window.visible && self.options.window.active {
             window.focus_window();
