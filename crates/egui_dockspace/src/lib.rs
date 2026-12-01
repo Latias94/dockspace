@@ -7,10 +7,7 @@
 //! # Define your panes
 //!
 //! ```
-//! use egui_dockspace::{
-//!     Dockspace, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
-//!     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
-//! };
+//! use egui_dockspace::{Dockspace, DockspaceLayout, DockspaceNode, ItemId, PaneResponse, PaneView, egui};
 //!
 //! struct Documents {
 //!     text: String,
@@ -28,10 +25,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let item = ItemId::new(1);
-//!     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-//!         SurfaceId::new(1),
-//!         DockspaceRootLayout::new(RootId::new(1), DockspaceNode::central_tabs([item])),
-//!     )])?;
+//!     let layout = DockspaceLayout::single(DockspaceNode::central_tabs([item]))?;
 //!     let dockspace = Dockspace::builder("editor", layout).build()?;
 //!     let _panes = Documents {
 //!         text: "Hello, Dockspace".into(),
@@ -45,12 +39,12 @@
 //!
 //! For drag docking, the host must own the complete egui run and final output.
 //! Enable `wgpu` to use the optional single-window winit runner, or integrate
-//! [`Dockspace::run_single_surface`] with your own renderer. Split the returned
+//! [`Dockspace::run`] with your own renderer. Split the returned
 //! [`DockspaceOutput`] at the renderer boundary and report its actual presentation
 //! result through the receipt. The [small winit editor] shows a complete app.
 //!
 //! An ordinary `eframe::App::ui` callback can use
-//! [`Dockspace::show_single_surface`] for rendering, selection, close, menus and
+//! [`Dockspace::show`] for rendering, selection, close, menus and
 //! keyboard resizing. Drag docking and pane-focus confirmation require the
 //! complete-output host. Multiple native OS windows use a separate experimental
 //! adapter; see [host choices].
@@ -77,16 +71,19 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod drag_preview;
 pub mod drop_guide;
 pub mod drop_preview;
 pub mod menu;
 pub mod pane;
+pub mod prelude;
 pub mod splitter;
 pub mod style;
 pub mod tab;
 #[cfg(feature = "winit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "winit")))]
 pub mod winit;
 
 mod builder;
@@ -127,6 +124,7 @@ pub use dockspace::model::{
     TabGroupDockMode, TabKey, TabLabel, WorkspaceVersion,
 };
 #[cfg(feature = "motion")]
+#[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
 pub use dockspace::motion;
 pub use dockspace::policy;
 pub use dockspace::runtime::paint::{
@@ -134,6 +132,7 @@ pub use dockspace::runtime::paint::{
     SurfacePresentationResult,
 };
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub use dockspace::runtime::persistence::{
     DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceError,
     DockspacePersistenceErrorKind,
@@ -162,6 +161,7 @@ pub use drop_preview::{
     DockspaceDropAction, DockspaceDropTargetFeedback, DockspaceDropTargetScope, DropPreview,
     DropPreviewTab,
 };
+pub use egui;
 pub use error::{DockspaceError, DockspaceErrorKind};
 pub use facade::Dockspace;
 pub use input::{DockInputConfig, DockingActivation, SplitterDoubleClick};

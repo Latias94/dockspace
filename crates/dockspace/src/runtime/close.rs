@@ -648,6 +648,20 @@ pub enum DockspaceCloseOutcome {
     },
 }
 
+impl DockspaceCloseOutcome {
+    /// Returns all removed items in the close plan's original order.
+    #[must_use]
+    pub fn items(&self) -> &[crate::ids::ItemId] {
+        match self {
+            Self::ItemClosed { item, .. } => std::slice::from_ref(item),
+            Self::RootClosed { items, .. }
+            | Self::TabsClosed { items, .. }
+            | Self::TabClosed { items, .. }
+            | Self::SurfaceClosed { items, .. } => items,
+        }
+    }
+}
+
 /// Stable rejection category for an approved close whose topology commit failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DockspaceCloseRejection {

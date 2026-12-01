@@ -34,6 +34,7 @@ use crate::pane::PaneView;
 use crate::pass_settlement::{ProductPassSettlement, ReadyProductPassSettlementBatch};
 use crate::{DockspaceActionOutcome, DockspaceActionStatus, DockspaceErrorKind};
 
+mod application_chrome;
 mod geometry_change;
 mod modal_docking;
 mod pane_focus;

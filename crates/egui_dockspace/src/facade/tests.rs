@@ -32,6 +32,83 @@ mod tabs_actions;
 mod touch;
 mod touch_targets;
 
+#[test]
+fn application_config_updates_publish_only_valid_copies() {
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([FIRST])).unwrap();
+    let mut dockspace = Dockspace::builder("application-config-updates", layout)
+        .build()
+        .unwrap();
+    let mut expected = dockspace.policy().clone();
+    assert!(expected.allows_tab_merge());
+    expected.set_allow_tab_merge(false);
+    expected.set_allow_edge_split(false);
+    let edit = |policy: &mut dockspace::policy::DockPolicy| {
+        policy.set_allow_tab_merge(false);
+        policy.set_allow_edge_split(false);
+    };
+    dockspace.update_policy(edit).unwrap();
+    assert_eq!(dockspace.policy(), &expected);
+
+    let tab_min_width = dockspace.style().tab_min_width + 1.0;
+    dockspace
+        .update_style(|style| style.tab_min_width = tab_min_width)
+        .unwrap();
+    assert_eq!(dockspace.style().tab_min_width, tab_min_width);
+    let style = dockspace.style().clone();
+    let version = dockspace.version();
+    let invalid = dockspace
+        .update_style(|style| style.tab_min_width = f32::NAN)
+        .unwrap_err();
+    assert_eq!(
+        invalid.kind(),
+        crate::DockspaceErrorKind::InvalidConfiguration
+    );
+    assert_eq!(dockspace.style(), &style);
+    assert_eq!(dockspace.version(), version);
+}
+
+#[test]
+fn application_item_queries_distinguish_hidden_unselected_and_closed_items() {
+    use crate::{CloseDecision, DockspaceCloseDecisionOutcome, DockspaceCloseRequestStatus};
+
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([FIRST, SECOND, THIRD]))
+        .unwrap()
+        .with_hidden_items([SECOND])
+        .unwrap();
+    let mut dockspace = Dockspace::builder("application-item-queries", layout)
+        .build()
+        .unwrap();
+    assert!(dockspace.view().is_item_open(SECOND));
+    assert!(!dockspace.is_item_visible(SECOND));
+    assert!(!dockspace.view().item(THIRD).unwrap().is_active());
+    assert!(dockspace.is_item_visible(THIRD));
+    assert!(!dockspace.view().is_item_open(FOURTH));
+    assert!(!dockspace.is_item_visible(FOURTH));
+
+    let requested = dockspace.request_close_item(THIRD).unwrap();
+    let DockspaceCloseRequestStatus::Requested(request) = requested.status() else {
+        panic!("the item must allow a close request: {requested:?}");
+    };
+    let plan = request.plan();
+    let closed = dockspace
+        .resolve_close(
+            plan.request(),
+            plan.items()[0].token(),
+            CloseDecision::Allow,
+        )
+        .unwrap();
+    let DockspaceCloseDecisionOutcome::Processed {
+        application: Some(Ok(applied)),
+        ..
+    } = closed.outcome()
+    else {
+        panic!("the approved close must remove the item: {closed:?}");
+    };
+    assert_eq!(applied.items(), &[THIRD]);
+    assert!(!dockspace.view().is_item_open(THIRD));
+    assert!(!dockspace.is_item_visible(THIRD));
+}
+
 struct MagneticPanes {
     target_rect: Cell<Option<Rect>>,
 }

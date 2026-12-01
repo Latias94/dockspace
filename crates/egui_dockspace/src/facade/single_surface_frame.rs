@@ -204,10 +204,8 @@ impl SingleSurfaceFrameContext<'_> {
         if let Some(actual_focus) = actual_focus {
             frame.report_host_focus(self.surface, actual_focus)?;
         }
-        let focused = ui.memory(egui::Memory::focused);
-        for action in self.ui_actions.before(self.sequence, focused) {
-            frame.submit_deferred_surface_action(action)?;
-        }
+        self.ui_actions
+            .submit_before(frame, self.sequence, ui.memory(egui::Memory::focused))?;
         let (focus_before_pointer, pointer) =
             if self.pointer_authority == PointerActionAuthority::HostJournal {
                 let before = frame.pane_focus_request(self.surface);

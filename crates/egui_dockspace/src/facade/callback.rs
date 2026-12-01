@@ -164,7 +164,7 @@ impl Dockspace {
         }
         let mut response = product_response(
             &report,
-            surface,
+            Some(surface),
             pass.missing,
             pass.had_plan,
             presentation_settlement_capability,

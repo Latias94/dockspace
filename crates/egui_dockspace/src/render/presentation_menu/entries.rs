@@ -12,7 +12,7 @@ use dockspace::runtime::{
         TabBarPaintRecord,
     },
 };
-use egui::accesskit::{Action, HasPopup, Role};
+use egui::accesskit::{Action, HasPopup, Role, Toggled};
 use egui::{Button, Id, Response, Ui, UiBuilder};
 
 use crate::{DockMenu, DockMenuContext, DockMenuItem, DockMenuItemKind, TabBarId, TabKey};
@@ -231,12 +231,12 @@ impl PreparedMenu {
         description: Option<&str>,
         action: Option<MenuAction>,
     ) {
-        self.menu.items.push(DockMenuItem {
+        self.menu.items.push(DockMenuItem::new(
             kind,
-            label: label.into(),
-            description: description.map(str::to_owned),
-            enabled: action.is_some(),
-        });
+            label.into(),
+            description.map(str::to_owned),
+            action.is_some(),
+        ));
         self.actions.insert(kind, action);
     }
 
@@ -313,9 +313,17 @@ fn paint_item(
     );
     let response = ui
         .scope_builder(UiBuilder::new().scope_id(id), |ui| {
-            let mut button = Button::new(item.label.as_str()).wrap();
+            let label = item.label.as_str();
+            let mut button = match item.checked {
+                Some(checked) => Button::new((if checked { "✓" } else { "\u{2002}" }, label)),
+                None => Button::new(label),
+            }
+            .wrap();
             if touch {
                 button = button.min_size(egui::Vec2::splat(44.0));
+            }
+            if let Some(shortcut) = &item.shortcut_text {
+                button = button.shortcut_text(shortcut.as_str());
             }
             if submenu {
                 button = button.right_text("›");
@@ -324,8 +332,20 @@ fn paint_item(
         })
         .inner;
     ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_role(Role::MenuItem);
+        if let Some(checked) = item.checked {
+            node.set_role(Role::MenuItemCheckBox);
+            node.set_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        } else {
+            node.set_role(Role::MenuItem);
+        }
         node.set_label(item.label.as_str());
+        if let Some(shortcut) = &item.shortcut_text {
+            node.set_keyboard_shortcut(shortcut.as_str());
+        }
         if let Some(description) = &item.description {
             node.set_description(description.as_str());
         }

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::{fmt::Debug, hash::Hash};
 
-use dockspace::model::{DockspaceLayout, DockspaceView, ItemId, SurfaceId};
+use dockspace::model::{DockspaceItemView, DockspaceLayout, DockspaceView, ItemId, SurfaceId};
 use dockspace::policy::DockPolicy;
 use dockspace::{
     model::WorkspaceVersion,
@@ -109,6 +109,17 @@ impl Dockspace {
         self.session.view()
     }
 
+    /// Returns whether the workspace owns this item and its visibility is enabled.
+    ///
+    /// Unselected tabs remain visible according to this query. Use
+    /// [`DockspaceItemView::is_active`] to check the current tab selection path.
+    #[must_use]
+    pub fn is_item_visible(&self, item: ItemId) -> bool {
+        self.view()
+            .item(item)
+            .is_some_and(DockspaceItemView::is_visible)
+    }
+
     /// Returns the currently observed focused pane across the workspace.
     ///
     /// Selection, pending focus requests, and restoration history do not establish
@@ -184,6 +195,20 @@ impl Dockspace {
             .map_err(DockspaceError::from_detail)?;
         let report = frame.commit().map_err(DockspaceError::from_detail)?;
         Ok(DockspaceMutation::from_runtime_report(&report))
+    }
+
+    /// Edits a copy of the current docking policy and publishes it atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_policy`].
+    pub fn update_policy(
+        &mut self,
+        edit: impl FnOnce(&mut DockPolicy),
+    ) -> Result<DockspaceMutation, DockspaceError> {
+        let mut policy = self.policy().clone();
+        edit(&mut policy);
+        self.set_policy(policy)
     }
 
     /// Atomically applies an application-owned default or preset layout.
@@ -280,6 +305,20 @@ impl Dockspace {
         Ok(mutation)
     }
 
+    /// Edits a copy of the current renderer style and publishes it atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_style`].
+    pub fn update_style(
+        &mut self,
+        edit: impl FnOnce(&mut DockStyle),
+    ) -> Result<DockspaceMutation, DockspaceError> {
+        let mut style = self.style().clone();
+        edit(&mut style);
+        self.set_style(style)
+    }
+
     #[cfg(test)]
     fn registered_drop_target_observations(&self) -> &[render::RegisteredDropTargetObservation] {
         &self.drop_target_observations
@@ -291,7 +330,7 @@ mod tests;
 
 fn product_response(
     report: &HostFrameReport,
-    surface: SurfaceId,
+    surface: Option<SurfaceId>,
     missing: BTreeSet<ItemId>,
     had_plan: bool,
     presentation_settlement_capability: DockspaceCapability,

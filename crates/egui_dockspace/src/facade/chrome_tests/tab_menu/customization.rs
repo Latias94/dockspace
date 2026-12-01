@@ -30,6 +30,47 @@ fn custom_tab_menu(menu: &mut DockMenu) {
 }
 
 #[test]
+fn menu_shortcut_and_checked_builders_paint_and_describe_the_rows() {
+    use egui::accesskit::Toggled;
+
+    let mut harness = Harness::tabs(1);
+    let bookmark = egui::Id::unique("toggle-bookmark");
+    harness.panes.customize_menu = Some(|menu| {
+        menu.items = vec![
+            DockMenuItem::custom(egui::Id::unique("toggle-bookmark"), "Bookmark")
+                .with_shortcut_text("Ctrl+B")
+                .with_checked(true),
+            DockMenuItem::custom(egui::Id::unique("toggle-read-only"), "Read only")
+                .with_checked(false),
+        ];
+    });
+    let (output, _) = open(&mut harness, "Document 2", Open::Accessible);
+    let find_row = |label| {
+        nodes(&output)
+            .iter()
+            .find(|(_, node)| node.role() == Role::MenuItemCheckBox && node.label() == Some(label))
+            .unwrap()
+    };
+    let (id, checked) = find_row("Bookmark");
+    assert_eq!(checked.toggled(), Some(Toggled::True));
+    assert_eq!(checked.keyboard_shortcut(), Some("Ctrl+B"));
+    let (_, unchecked) = find_row("Read only");
+    assert_eq!(unchecked.toggled(), Some(Toggled::False));
+    assert!(unchecked.keyboard_shortcut().is_none());
+    for expected in ["✓", "Ctrl+B"] {
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(text) if text.galley.text() == expected
+        )));
+    }
+
+    harness.run(WIDTH, vec![action(*id, Action::Click)]);
+    settle(&mut harness);
+    assert_eq!(harness.panes.menu_actions.len(), 1);
+    assert_eq!(harness.panes.menu_actions[0].id, bookmark);
+}
+
+#[test]
 #[allow(clippy::cast_possible_truncation)]
 fn customized_tab_menu_uses_the_same_pointer_keyboard_and_accesskit_routes() {
     for callback in [false, true] {

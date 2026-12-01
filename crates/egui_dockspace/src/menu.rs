@@ -133,6 +133,8 @@ pub struct DockMenuItem {
     pub description: Option<String>,
     /// Whether the application allows activation. Core availability also applies.
     pub enabled: bool,
+    pub(crate) shortcut_text: Option<String>,
+    pub(crate) checked: Option<bool>,
 }
 
 impl DockMenuItem {
@@ -141,23 +143,46 @@ impl DockMenuItem {
     /// Use an ID independent of the label and its position in the menu. If a
     /// page contains the same ID more than once, only the first row is shown.
     pub fn custom(id: Id, label: impl Into<String>) -> Self {
-        Self {
-            kind: DockMenuItemKind::Custom(id),
-            label: label.into(),
-            description: None,
-            enabled: true,
-        }
+        Self::new(DockMenuItemKind::Custom(id), label.into(), None, true)
     }
 
     /// Creates a separator which is displayed between visible rows.
     #[must_use]
     pub const fn separator() -> Self {
+        Self::new(DockMenuItemKind::Separator, String::new(), None, false)
+    }
+
+    pub(crate) const fn new(
+        kind: DockMenuItemKind,
+        label: String,
+        description: Option<String>,
+        enabled: bool,
+    ) -> Self {
         Self {
-            kind: DockMenuItemKind::Separator,
-            label: String::new(),
-            description: None,
-            enabled: false,
+            kind,
+            label,
+            description,
+            enabled,
+            shortcut_text: None,
+            checked: None,
         }
+    }
+
+    /// Shows a hint for an application-owned keyboard shortcut.
+    #[must_use]
+    pub fn with_shortcut_text(mut self, text: impl Into<String>) -> Self {
+        self.shortcut_text = Some(text.into());
+        self
+    }
+
+    /// Presents this row as a checkable menu item with the supplied state.
+    ///
+    /// Supply the current state when building the menu and update your state
+    /// through the row's normal activation handler.
+    #[must_use]
+    pub const fn with_checked(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
     }
 
     /// Returns the row's identity, independent of its current label.

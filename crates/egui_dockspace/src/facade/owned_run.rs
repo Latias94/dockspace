@@ -9,12 +9,15 @@ use crate::pass_settlement::{
     pointer_packet,
 };
 use crate::render::{self, PointerActionAuthority};
-use crate::{DockMenuAction, DockspaceCapability, DockspaceError, DockspaceResponse, PaneView};
+use crate::{
+    DockMenuAction, DockspaceCapability, DockspaceError, DockspaceResponse,
+    DockspaceUnavailableReason, PaneView,
+};
 use dockspace::model::SurfaceId;
 use dockspace::{
     model::WorkspaceVersion,
     runtime::{
-        DockspaceUpdate, HostFrameReport,
+        DockspaceHostFrame, DockspaceUpdate, HostFrameReport,
         paint::{DeferredSurfaceAction, SurfaceUnavailableReason},
         pointer::DockspaceContextMenuRequest,
     },
@@ -95,7 +98,7 @@ impl UiActionQueue {
         Ok(self.sequence)
     }
 
-    pub(super) fn before(
+    fn before(
         &self,
         run: u64,
         focused: Option<Id>,
@@ -103,12 +106,20 @@ impl UiActionQueue {
         self.batches
             .iter()
             .filter(move |batch| batch.run < run)
-            .flat_map(move |batch| {
-                batch
-                    .actions
-                    .iter()
-                    .map(move |intent| intent.action.resolve(focused))
-            })
+            .flat_map(|batch| &batch.actions)
+            .map(move |intent| intent.action.resolve(focused))
+    }
+
+    pub(super) fn submit_before(
+        &self,
+        frame: &mut DockspaceHostFrame<'_>,
+        run: u64,
+        focused: Option<Id>,
+    ) -> Result<(), DockspaceError> {
+        for action in self.before(run, focused) {
+            frame.submit_deferred_surface_action(action)?;
+        }
+        Ok(())
     }
 
     /// Preserve the first witnessed batch across repeated passes. Different
@@ -314,9 +325,21 @@ impl Dockspace {
         input: RawInput,
         surface: SurfaceId,
         panes: &mut dyn PaneView,
-        mut before_docking: impl FnMut(&mut Ui) -> bool,
+        before_docking: impl FnMut(&mut Ui) -> bool,
     ) -> Result<(DockspaceOutput, DockspaceResponse), DockspaceError> {
         self.validate_single_surface(surface)?;
+        self.run_owned_surface(context, input, Some(surface), panes, before_docking, |_| {})
+    }
+
+    pub(super) fn run_owned_surface(
+        &mut self,
+        context: &Context,
+        input: RawInput,
+        surface: Option<SurfaceId>,
+        panes: &mut dyn PaneView,
+        mut before_docking: impl FnMut(&mut Ui) -> bool,
+        mut after_docking: impl FnMut(&mut Ui),
+    ) -> Result<(DockspaceOutput, DockspaceResponse), DockspaceError> {
         let viewport = input.viewport_id;
         let run = ProductPassSettlementRun::begin(context, &input);
         let mut run_sequence = None;
@@ -330,17 +353,18 @@ impl Dockspace {
             .take_ready_before_run(context, input.viewport_id)
             .ok_or(DockspaceErrorSource::PassSettlementConflict)?;
         // Retire the old input before reserving output, which can defer this run.
-        let retirement = self.admit_surface_presentations(ready)?;
-        self.session
-            .enable_host_pointer()
-            .map_err(DockspaceError::from_detail)?;
+        let mut retirement = self.admit_surface_presentations(ready)?;
+        if surface.is_some() {
+            self.session.enable_host_pointer()?;
+        } else {
+            retirement.include(self.retire_viewport_input()?);
+        }
         let mut frame = self
             .session
             .begin_host_frame()
             .map_err(DockspaceError::from_detail)?;
-        if !frame
-            .reserve_surface_output(surface)
-            .map_err(DockspaceError::from_detail)?
+        if let Some(surface) = surface
+            && !frame.reserve_surface_output(surface)?
         {
             self.pass_settlement.wait_for_output(context, viewport);
             return Err(DockspaceErrorSource::OutputBackpressure {
@@ -366,7 +390,7 @@ impl Dockspace {
                     UiBuilder::new()
                         .id_salt(RUN_SCOPE_TAG)
                         .ui_stack_info(UiStackInfo::default().with_tag_value(RUN_SCOPE_TAG, scope)),
-                    |ui| -> Result<(ProductPassClaim, EncodedSurfacePass), DockspaceError> {
+                    |ui| -> Result<(ProductPassClaim, Option<EncodedSurfacePass>), DockspaceError> {
                         let ProductPassEnrollment::Acquired(claim) =
                             self.pass_settlement.enroll(ui)
                         else {
@@ -376,6 +400,22 @@ impl Dockspace {
                         pass_count += 1;
                         let sequence = self.ui_actions.enter_run(ui)?;
                         run_sequence = Some(sequence);
+                        let Some(surface) = surface else {
+                            if first {
+                                let mut frame = self.session.resume_update(
+                                    update
+                                        .take()
+                                        .ok_or(DockspaceErrorSource::PassSettlementConflict)?,
+                                )?;
+                                self.ui_actions.submit_before(
+                                    &mut frame,
+                                    sequence,
+                                    ui.memory(egui::Memory::focused),
+                                )?;
+                                update = Some(frame.suspend());
+                            }
+                            return Ok((claim, None));
+                        };
                         #[cfg(feature = "motion")]
                         let motion = self.motion_frame(ui);
                         let (session, mut surface_frame) = self.single_surface_frame_context(
@@ -414,12 +454,15 @@ impl Dockspace {
                         menu_action = menu_action.or(pass.menu_action);
                         frame_input.pointer.focus.apply(ui.ctx());
                         update = Some(frame.suspend());
-                        Ok((claim, pass))
+                        Ok((claim, Some(pass)))
                     },
                 )
                 .inner;
             match result {
-                Ok(pass) => terminal = Some(pass),
+                Ok(pass) => {
+                    after_docking(ui);
+                    terminal = Some(pass);
+                }
                 Err(failure) => error = Some(failure),
             }
         }));
@@ -435,8 +478,11 @@ impl Dockspace {
             return Err(DockspaceErrorSource::PassSettlementConflict.into());
         };
         if !run.owns_only(&self.pass_settlement)
-            || (pass.had_plan && pass.receipt.is_none())
-            || (pass.had_plan && !output.check(pass.settlement.proof.as_ref(), &layer_order))
+            || pass.as_ref().is_some_and(|pass| {
+                pass.had_plan
+                    && (pass.receipt.is_none()
+                        || !output.check(pass.settlement.proof.as_ref(), &layer_order))
+            })
         {
             return Err(DockspaceErrorSource::PassSettlementConflict.into());
         }
@@ -444,7 +490,7 @@ impl Dockspace {
             .session
             .resume_update(update.take().unwrap())
             .map_err(DockspaceError::from_detail)?;
-        if let Some(receipt) = pass.receipt.take() {
+        if let Some(receipt) = pass.as_mut().and_then(|pass| pass.receipt.take()) {
             frame
                 .confirm_surface_painted(receipt)
                 .map_err(DockspaceError::from_detail)?;
@@ -453,59 +499,75 @@ impl Dockspace {
             .complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)
             .map_err(DockspaceError::from_detail)?;
         let mut report = frame.commit().map_err(DockspaceError::from_detail)?;
-        self.pointer.commit_input(&mut frame_input.pointer);
-        frame_input.pointer.focus.handoff_after_commit(
-            context,
-            self.id,
-            viewport,
-            frame_input.focus_before_pointer,
-            self.session.pane_focus_request(surface),
-        );
-        self.ui_actions
-            .publish(pending_actions, run_sequence.unwrap(), &report);
-        let motion_active = pass.motion_is_active(&self.session, surface);
-        let painted = self.pointer.settle_report(&mut report, pass.presentation);
-        self.pending_focus
-            .settle(&frame_input.accepted_focus, &report);
-        crate::pointer::schedule_pointer_continuation(
-            &self.session,
-            context,
-            viewport,
-            frame_input.pointer.observed_at,
-        );
-        let needs_repaint = pass.settlement.needs_repaint
-            || motion_active
-            || self
-                .session
-                .pointer_continuation_awaits_presentation(surface);
-        if report.repaint_surfaces().contains(&surface)
+        let sequence = run_sequence.ok_or(DockspaceErrorSource::PassSettlementConflict)?;
+        self.ui_actions.publish(pending_actions, sequence, &report);
+        let (mut response, batch) = if let Some((surface, pass)) = surface.zip(pass) {
+            self.pointer.commit_input(&mut frame_input.pointer);
+            frame_input.pointer.focus.handoff_after_commit(
+                context,
+                self.id,
+                viewport,
+                frame_input.focus_before_pointer,
+                self.session.pane_focus_request(surface),
+            );
+            let motion_active = pass.motion_is_active(&self.session, surface);
+            let painted = self.pointer.settle_report(&mut report, pass.presentation);
+            self.pending_focus
+                .settle(&frame_input.accepted_focus, &report);
+            crate::pointer::schedule_pointer_continuation(
+                &self.session,
+                context,
+                viewport,
+                frame_input.pointer.observed_at,
+            );
+            let needs_repaint = pass.settlement.needs_repaint
+                || motion_active
+                || self
+                    .session
+                    .pointer_continuation_awaits_presentation(surface);
+            (
+                product_response(
+                    &report,
+                    Some(surface),
+                    pass.missing,
+                    pass.had_plan,
+                    DockspaceCapability::Supported,
+                    pass.focus_capability,
+                )?,
+                ProductPassSettlementBatch {
+                    emission_incomplete: pass.had_plan && painted.is_none(),
+                    output: painted,
+                    needs_repaint,
+                    ..pass.settlement
+                },
+            )
+        } else {
+            (
+                product_response(
+                    &report,
+                    None,
+                    Default::default(),
+                    false,
+                    DockspaceCapability::Supported,
+                    DockspaceCapability::Unavailable(
+                        DockspaceUnavailableReason::SurfaceBoundsUnavailable,
+                    ),
+                )?,
+                ProductPassSettlementBatch::default(),
+            )
+        };
+        if surface.is_some_and(|surface| report.repaint_surfaces().contains(&surface))
             || !self.ui_actions.is_empty()
             || retirement.repaint_required
         {
             context.request_repaint_of(viewport);
         }
-        let staged = claim.stage(ProductPassSettlementBatch {
-            emission_incomplete: pass.had_plan && painted.is_none(),
-            output: painted,
-            needs_repaint,
-            ..pass.settlement
-        });
+        let staged = claim.stage(batch);
         debug_assert!(staged, "the preflighted terminal enrollment remains exact");
-        let mut response = product_response(
-            &report,
-            surface,
-            pass.missing,
-            pass.had_plan,
-            DockspaceCapability::Supported,
-            pass.focus_capability,
-        )?;
         response.include_preceding_feedback(retirement.feedback);
         output.restore_textures(texture_guard);
         let (output, receipt) = run.complete_owned(output);
-        if let Some(action) = self
-            .ui_actions
-            .take_menu_action(run_sequence.unwrap(), menu_action)
-        {
+        if let Some(action) = self.ui_actions.take_menu_action(sequence, menu_action) {
             panes.on_menu_action(action);
             context.request_repaint_of(viewport);
         }

@@ -64,6 +64,12 @@ impl<'a> DockspaceView<'a> {
         self.workspace.hidden_items()
     }
 
+    /// Returns whether the workspace owns this item, including hidden items.
+    #[must_use]
+    pub fn is_item_open(&self, item: ItemId) -> bool {
+        self.workspace.locate_item_by_id(item).is_some()
+    }
+
     /// Returns a logical surface by stable identity.
     #[must_use]
     pub fn surface(self, id: SurfaceId) -> Option<DockspaceSurfaceView<'a>> {

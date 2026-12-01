@@ -444,7 +444,7 @@ impl DockspaceResponse {
     }
     pub(crate) fn from_product_report(
         report: &HostFrameReport,
-        surface: SurfaceId,
+        surface: Option<SurfaceId>,
         missing_panes: Vec<ItemId>,
         local_actions_current: bool,
         surface_status: DockspaceSurfaceStatus,
@@ -455,7 +455,7 @@ impl DockspaceResponse {
             .surface_commits()
             .iter()
             .copied()
-            .filter(|commit| commit.surface() == surface);
+            .filter(|commit| Some(commit.surface()) == surface);
         let status = match surface_commits.next().map(|commit| commit.status()) {
             Some(HostSurfaceCommitStatus::Ready) => DockspaceSurfaceCommitStatus::Ready,
             Some(HostSurfaceCommitStatus::Retained) => DockspaceSurfaceCommitStatus::Retained,
