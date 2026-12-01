@@ -28,6 +28,7 @@ mod textures;
 
 /// Repaint scheduling after a renderer attempt for one window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepaintPacing {
     /// Minimum delay for pending repaint requests, even without an automatic retry.
     pub backoff: Option<Duration>,
