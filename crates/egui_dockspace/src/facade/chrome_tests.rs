@@ -24,6 +24,7 @@ mod scroll;
 mod splitters;
 mod tab_menu;
 mod tab_shortcuts;
+mod tab_visuals;
 mod visibility;
 
 struct Panes {

@@ -218,6 +218,8 @@ struct RenderContext<'ui, 'plan, 'scroll> {
     pointer_authority: PointerActionAuthority,
     gesture_cursor: Option<CursorIcon>,
     #[cfg(feature = "motion")]
+    tab_strip_focus: Option<tabs::TabStripFocus>,
+    #[cfg(feature = "motion")]
     decoration_seen: [bool; 3],
     #[cfg(feature = "motion")]
     motion_needs_repaint: &'ui mut bool,
@@ -566,6 +568,8 @@ pub(crate) fn paint_surface(
             pointer_authority,
             gesture_cursor: None,
             #[cfg(feature = "motion")]
+            tab_strip_focus: None,
+            #[cfg(feature = "motion")]
             decoration_seen: [false; 3],
             #[cfg(feature = "motion")]
             motion_needs_repaint: &mut motion_needs_repaint,
@@ -658,7 +662,10 @@ pub(crate) fn paint_surface(
                             paint,
                         )?;
                     }
-                    SurfacePaintProgramStep::RootEnd(_) => {}
+                    SurfacePaintProgramStep::RootEnd(_) => {
+                        #[cfg(feature = "motion")]
+                        tabs::finish_tab_strip_focus(&mut context);
+                    }
                     // The paired menu resolves earlier keyboard input before
                     // registering its backdrop and rows in their paint order.
                     SurfacePaintProgramStep::PopupBackdrop(_) => {}

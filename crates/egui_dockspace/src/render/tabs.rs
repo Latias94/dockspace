@@ -1,16 +1,18 @@
 //! Pane and tab rendering over opaque product paint records.
 
+#[cfg(feature = "motion")]
+use dockspace::runtime::paint::{DockspaceVisualId, TabStripMemberVisibility};
 use dockspace::runtime::{
     DockspaceRuntimeError,
     paint::{
-        DockspaceControlId, PanePaintRecord, SurfacePaintDisposition, TabGroupDragRegionKind,
-        TabPaintRecord, TabsPaintRecord,
+        DockspaceControlId, PanePaintRecord, SurfacePaintDisposition, TabBarPaintRecord,
+        TabGroupDragRegionKind, TabPaintRecord, TabsPaintRecord,
     },
 };
 use egui::accesskit::{Action, Role};
 use egui::{
-    Align, CursorIcon, EventFilter, Id, Layout, PointerButton, Sense, StrokeKind, Ui, UiBuilder,
-    pos2,
+    Align, Color32, CursorIcon, EventFilter, Id, Layout, PointerButton, Rect, Sense, StrokeKind,
+    Ui, UiBuilder, pos2,
 };
 
 use crate::DockInputConfig;
@@ -412,10 +414,19 @@ pub(crate) fn paint_pane(
 
 pub(crate) fn paint_tab_bar(
     context: &mut RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
+    bar: TabBarPaintRecord<'_>,
     paint: SurfacePaintDisposition,
 ) {
     let paint_omitted = paint.is_source_gap();
+    #[cfg(feature = "motion")]
+    if !paint_omitted
+        && bar
+            .selected()
+            .and_then(|tab| tab.item())
+            .is_some_and(|item| context.plan.focused_pane() == Some(item))
+    {
+        context.tab_strip_focus = TabStripFocus::for_bar(bar);
+    }
     if !paint_omitted && let Some(bounds) = egui_rect(bar.bounds()) {
         context
             .ui
@@ -447,7 +458,7 @@ pub(crate) fn paint_tab_bar(
 #[cfg(feature = "native-render-support")]
 fn publish_native_tab_strip_diagnostics(
     context: &RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
+    bar: TabBarPaintRecord<'_>,
 ) {
     use dockspace::runtime::paint::TabStripMemberVisibility;
 
@@ -505,7 +516,7 @@ fn publish_native_tab_strip_diagnostics(
 
 fn paint_group_drag_regions(
     context: &mut RenderContext<'_, '_, '_>,
-    bar: dockspace::runtime::paint::TabBarPaintRecord<'_>,
+    bar: TabBarPaintRecord<'_>,
     paint: SurfacePaintDisposition,
 ) {
     let bar_hovered =
@@ -599,10 +610,18 @@ pub(crate) fn paint_tab_record(
     paint: SurfacePaintDisposition,
 ) -> Result<(), DockspaceRuntimeError> {
     let resources = context.resources;
-    let Some(resource) = resources.tab(tab.key()) else {
-        return Ok(());
-    };
-    paint_tab(context, tab, resource, paint)
+    if let Some(resource) = resources.tab(tab.key()) {
+        paint_tab(context, tab, resource, paint)?;
+    }
+    #[cfg(feature = "motion")]
+    if context
+        .tab_strip_focus
+        .as_ref()
+        .is_some_and(|strip| strip.last_tab == tab.visual_id())
+    {
+        finish_tab_strip_focus(context);
+    }
+    Ok(())
 }
 
 pub(crate) fn paint_tab(
@@ -654,11 +673,23 @@ pub(crate) fn paint_tab(
     }
     let selected = tab.selected();
     let focused = response.has_focus();
-    let pane_focused = selected
-        && operable
-        && tab
-            .item()
-            .is_some_and(|item| pane_owns_focus(context, item));
+    let focus_item = tab.item().filter(|_| selected && operable);
+    let pane_focused = focus_item.is_some_and(|item| pane_owns_focus(context, item));
+    #[cfg(feature = "motion")]
+    if !source_gap
+        && !pane_focused
+        && let Some(item) = focus_item
+        && super::actions::keyboard_focus_available(context.ui)
+        && (context
+            .pane_focus_request
+            .is_some_and(|request| request.item() == Some(item))
+            || (response.is_pointer_button_down_on()
+                && context.ui.input(|input| input.pointer.primary_pressed())))
+    {
+        // The selection can change on press before its focus request is
+        // published. Keep the pose through both parts of the handoff.
+        super::motion::retain_pointer_focus(context, tab.tab_bar_visual_id());
+    }
     let visuals = (!source_gap).then(|| {
         super::tab_customization::paint_tab(context, tab, resource, &response, pane_focused)
     });
@@ -683,16 +714,18 @@ pub(crate) fn paint_tab(
                 pos2(right, bottom),
             );
             if underline.is_positive() {
-                let clip = visible.intersect(underline);
+                let color = visuals.pane_focus_stroke.color;
                 #[cfg(feature = "motion")]
-                let underline =
-                    super::motion::sample(context, super::motion::Effect::PointerFocus, underline);
-                let underline = underline.intersect(clip);
-                if underline.is_positive() {
-                    context.ui.painter_at(clip).rect_filled(
+                let moving =
+                    defer_focus_underline(context, tab.tab_bar_visual_id(), underline, color);
+                #[cfg(not(feature = "motion"))]
+                let moving = false;
+                if !moving {
+                    paint_focus_underline(
+                        context.ui,
                         underline,
-                        0.0,
-                        visuals.pane_focus_stroke.color,
+                        visible.intersect(underline),
+                        color,
                     );
                 }
             }
@@ -728,6 +761,76 @@ pub(crate) fn paint_tab(
     super::presentation_menu::paint_tab(context, tab, &response, paint)
 }
 
+fn paint_focus_underline(ui: &Ui, underline: Rect, clip: Rect, color: Color32) {
+    let painter = ui.painter_at(clip);
+    let underline = underline.intersect(painter.clip_rect());
+    if underline.is_positive() {
+        painter.rect_filled(underline, 0.0, color);
+    }
+}
+
+#[cfg(feature = "motion")]
+pub(super) struct TabStripFocus {
+    group: DockspaceVisualId,
+    last_tab: DockspaceVisualId,
+    clip: Rect,
+    moving: Option<(Rect, Color32)>,
+}
+
+#[cfg(feature = "motion")]
+impl TabStripFocus {
+    fn for_bar(bar: TabBarPaintRecord<'_>) -> Option<Self> {
+        let mut clip = egui_rect(bar.viewport())?;
+        if let Some(after_tabs) = bar.after_tabs_bounds().and_then(egui_rect) {
+            clip.max.x = clip.max.x.min(after_tabs.min.x);
+        }
+        // The core can interleave operations for other groups in the same root.
+        let last_tab = bar
+            .members()
+            .filter(|tab| tab.visibility() != TabStripMemberVisibility::Hidden)
+            .last()?
+            .visual_id();
+        clip.is_positive().then_some(Self {
+            group: bar.visual_id(),
+            last_tab,
+            clip,
+            moving: None,
+        })
+    }
+}
+
+#[cfg(feature = "motion")]
+fn defer_focus_underline(
+    context: &mut RenderContext<'_, '_, '_>,
+    group: DockspaceVisualId,
+    target: Rect,
+    color: Color32,
+) -> bool {
+    let sampled =
+        super::motion::sample(context, super::motion::Effect::PointerFocus(group), target);
+    if sampled != target
+        && let Some(strip) = context
+            .tab_strip_focus
+            .as_mut()
+            .filter(|strip| strip.group == group)
+    {
+        strip.moving = Some((sampled, color));
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(feature = "motion")]
+pub(super) fn finish_tab_strip_focus(context: &mut RenderContext<'_, '_, '_>) {
+    if let Some(strip) = context.tab_strip_focus.take()
+        && let Some((underline, color)) = strip.moving
+    {
+        // Paint over the strip's tab fills while still inside this root's order.
+        paint_focus_underline(context.ui, underline, strip.clip, color);
+    }
+}
+
 fn pane_owns_focus(context: &RenderContext<'_, '_, '_>, item: dockspace::model::ItemId) -> bool {
     context.plan.focused_pane() == Some(item)
         && super::actions::keyboard_focus_available(context.ui)
@@ -740,16 +843,17 @@ fn paint_tab_tooltip(
     resource: &TabPaintResource,
     response: &egui::Response,
 ) {
-    if !egui::Tooltip::should_show_tooltip(response, true) {
+    let truncated =
+        resource.galley.elided || f64::from(resource.galley.size().x) > tab.text_bounds().width();
+    let custom = !resource.missing && context.panes.has_tab_tooltip(tab.key());
+    if !(truncated || custom) || !egui::Tooltip::should_show_tooltip(response, true) {
         return;
     }
-    let truncated =
-        resource.galley.elided || resource.galley.size().x > tab.text_bounds().width() as f32;
     let mut tooltip = egui::Tooltip::for_widget(response);
     tooltip.popup = tooltip.popup.frame(egui::Frame::NONE);
     tooltip.show(|ui| {
         let mut frame = egui::Frame::popup(ui.style()).begin(ui);
-        let show_custom = !resource.missing
+        let show_custom = custom
             && context
                 .panes
                 .tab_tooltip_ui(tab.key(), &mut frame.content_ui);
@@ -814,7 +918,7 @@ fn capture_tab_actions(
             context.push_local_action(id.with("accesskit-focus"), action);
         }
     }
-    if focused {
+    if focused && super::actions::keyboard_focus_available(context.ui) {
         context.ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 id,

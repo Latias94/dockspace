@@ -240,8 +240,20 @@ pub trait PaneView {
         tab.paint(ui)
     }
 
-    /// Draws a tooltip for the tab that owns hover.
+    /// Reports whether this tab may supply custom tooltip contents.
     ///
+    /// The default is `false`. Override this alongside [`Self::tab_tooltip_ui`]
+    /// and return `true` for the pane or layout tabs with custom contents.
+    /// The adapter queries this during painting before starting egui's hover
+    /// delay. A truncated title can still show the built-in tooltip.
+    fn has_tab_tooltip(&self, _key: TabKey) -> bool {
+        false
+    }
+
+    /// Draws a custom tooltip for the tab that owns hover.
+    ///
+    /// Called when [`Self::has_tab_tooltip`] returns `true` and egui is ready to
+    /// show the tooltip. Missing panes use only the built-in title tooltip.
     /// Return `true` after adding custom contents. Return `false` to use the
     /// built-in title tooltip when the title is truncated.
     fn tab_tooltip_ui(&self, _key: TabKey, _ui: &mut Ui) -> bool {
@@ -502,6 +514,10 @@ macro_rules! forward_pane_view {
 
             fn tab_ui(&mut self, ui: &mut Ui, tab: &Tab<'_>) -> TabVisuals {
                 (**self).tab_ui(ui, tab)
+            }
+
+            fn has_tab_tooltip(&self, key: TabKey) -> bool {
+                (**self).has_tab_tooltip(key)
             }
 
             fn tab_tooltip_ui(&self, key: TabKey, ui: &mut Ui) -> bool {
