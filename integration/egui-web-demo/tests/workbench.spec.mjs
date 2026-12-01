@@ -399,8 +399,10 @@ test('a touch long press offers Float for the pressed tab only', async ({ page }
 
   const row = (await state(page)).controls.find(node => node.role === 'MenuItem' && node.label === 'Float');
   const target = await point(page, row.rect);
-  await dispatch('touchStart', { ...target, id: 2 });
-  await dispatch('touchEnd');
+  await Promise.all([
+    dispatch('touchStart', { ...target, id: 2 }),
+    dispatch('touchEnd'),
+  ]);
   await expect.poll(async () => pane(await state(page), 2).root).not.toBe(pane(initial, 2).root);
   const floated = await state(page);
   expect(pane(floated, 2).group).toEqual([2]);

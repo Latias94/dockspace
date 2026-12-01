@@ -79,6 +79,10 @@ fn launch() -> Result<(), JsValue> {
         .is_some_and(web_sys::MediaQueryList::matches);
     if test_mode {
         context.enable_accesskit();
+        // Software WebGL2 frames in headless CI can exceed egui's 0.8s click window.
+        context.options_mut(|options| {
+            options.input_options.max_click_duration = 5.0;
+        });
     }
     #[cfg(feature = "motion")]
     let system_motion = SystemMotion::observe(&context)?;
