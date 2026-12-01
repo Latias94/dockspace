@@ -1,11 +1,12 @@
 //! Interactive terminal entrypoint (plus `--smoke` headless verification mode).
 
 use std::io::{self, Write as _};
+use std::time::{Duration, Instant};
 
 use dockspace::runtime::paint::SurfacePresentationResult;
 use dockspace_ratatui_demo::{RatatuiDockApp, split_status_bar};
 use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
@@ -14,6 +15,8 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+
+const DEFERRED_PAINT_RETRY: Duration = Duration::from_millis(16);
 
 struct TerminalCleanupGuard;
 
@@ -64,6 +67,7 @@ fn run_headless_smoke() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_interactive_terminal() -> Result<(), Box<dyn std::error::Error>> {
+    let app = RatatuiDockApp::demo()?;
     enable_raw_mode()?;
     let _cleanup = TerminalCleanupGuard;
     let mut stdout = io::stdout();
@@ -71,23 +75,30 @@ fn run_interactive_terminal() -> Result<(), Box<dyn std::error::Error>> {
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_loop(&mut terminal);
+    let result = run_loop(&mut terminal, app, event::poll, event::read);
     let _ = terminal.show_cursor();
     result
 }
 
-fn run_loop(
-    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = RatatuiDockApp::demo()?;
+fn run_loop<B: Backend>(
+    terminal: &mut Terminal<B>,
+    mut app: RatatuiDockApp,
+    mut poll_event: impl FnMut(Duration) -> io::Result<bool>,
+    mut read_event: impl FnMut() -> io::Result<Event>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
     let mut resized = false;
+    let mut retry_at = None;
     loop {
-        if resized || app.needs_redraw() {
+        if (resized || app.needs_redraw()) && retry_at.is_none_or(|retry| Instant::now() >= retry) {
             resized = false;
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
             let (dock_area, _) = split_status_bar(area);
             if let Some((display_list, token)) = app.prepare_frame(dock_area)? {
+                retry_at = None;
                 match terminal.draw(|frame| app.draw(frame, &display_list)) {
                     Ok(_) => app.finish_frame(token, SurfacePresentationResult::Presented)?,
                     Err(error) => {
@@ -98,14 +109,24 @@ fn run_loop(
                 if app.needs_redraw() {
                     continue;
                 }
+            } else {
+                retry_at = Some(Instant::now() + DEFERRED_PAINT_RETRY);
             }
         }
 
-        match event::read()? {
+        if let Some(retry) = retry_at
+            && !poll_event(retry.saturating_duration_since(Instant::now()))?
+        {
+            continue;
+        }
+        match read_event()? {
             Event::Key(key) if should_quit(key) => return Ok(()),
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Char('m' | 'M') => app.toggle_modal(),
-                KeyCode::Char('r' | 'R') => app = RatatuiDockApp::demo()?,
+                KeyCode::Char('r' | 'R') => {
+                    app = RatatuiDockApp::demo()?;
+                    retry_at = None;
+                }
                 KeyCode::Esc if app.is_modal_open() => app.toggle_modal(),
                 KeyCode::Esc => app.cancel_interaction()?,
                 _ => {}
@@ -131,6 +152,45 @@ fn buffer_to_text(buffer: &ratatui::buffer::Buffer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn deferred_paint_retries_when_the_terminal_has_no_input() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let (dock_area, _) = split_status_bar(terminal.get_frame().area());
+        let mut app = RatatuiDockApp::demo().unwrap();
+        app.host_mut()
+            .session_mut()
+            .configure_output_capacity(NonZeroUsize::MIN)
+            .unwrap();
+        let (_, token) = app.prepare_frame(dock_area).unwrap().unwrap();
+        let mut pending = Some(token);
+        app.toggle_modal();
+
+        run_loop(
+            &mut terminal,
+            app,
+            |timeout| {
+                // Retire the outstanding output independently of terminal input.
+                drop(pending.take().expect("one deferred wait before repainting"));
+                std::thread::sleep(timeout);
+                Ok(false)
+            },
+            || {
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                )))
+            },
+        )
+        .unwrap();
+
+        assert!(
+            pending.is_none(),
+            "a deferred draw must poll before reading input"
+        );
+        assert!(buffer_to_text(terminal.backend().buffer()).contains("Framework Modal Overlay"));
+    }
 
     #[test]
     fn quit_shortcuts_accept_q_and_ctrl_c() {

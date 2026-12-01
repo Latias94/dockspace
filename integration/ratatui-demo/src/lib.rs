@@ -34,6 +34,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 /// Logical width allocated per terminal column.
@@ -98,19 +99,20 @@ pub fn rect_to_logical(rect: Rect) -> LogicalRect {
     .expect("non-empty logical rect")
 }
 
-/// Converts a `dockspace` logical rectangle into a clamped terminal cell `Rect`.
+/// Returns the clipped terminal cells whose centers lie inside the half-open logical rectangle.
 #[must_use]
 pub fn logical_to_rect(logical: LogicalRect, clip: Rect) -> Option<Rect> {
-    let x0 = (logical.x() / CELL_WIDTH).round().max(f64::from(clip.x));
-    let y0 = (logical.y() / CELL_HEIGHT).round().max(f64::from(clip.y));
-    let x1 = ((logical.x() + logical.width()) / CELL_WIDTH)
-        .round()
-        .min(f64::from(clip.x.saturating_add(clip.width)));
-    let y1 = ((logical.y() + logical.height()) / CELL_HEIGHT)
-        .round()
-        .min(f64::from(clip.y.saturating_add(clip.height)));
-    let width = (x1 - x0).floor();
-    let height = (y1 - y0).floor();
+    let first_center_at_or_after = |edge: f64, cell_extent: f64| {
+        let cell = (edge / cell_extent).floor();
+        let center = (cell + 0.5) * cell_extent;
+        if edge <= center { cell } else { cell + 1.0 }
+    };
+    let x0 = first_center_at_or_after(logical.x(), CELL_WIDTH).max(f64::from(clip.left()));
+    let y0 = first_center_at_or_after(logical.y(), CELL_HEIGHT).max(f64::from(clip.top()));
+    let x1 = first_center_at_or_after(logical.max().x(), CELL_WIDTH).min(f64::from(clip.right()));
+    let y1 = first_center_at_or_after(logical.max().y(), CELL_HEIGHT).min(f64::from(clip.bottom()));
+    let width = x1 - x0;
+    let height = y1 - y0;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
@@ -303,7 +305,8 @@ impl RatatuiDockApp {
     /// Measures and compiles the next owned [`SurfaceDisplayList`] for `dock_area`.
     ///
     /// Pass the returned [`LogicalPresentationToken`] to [`Self::finish_frame`]
-    /// immediately after `terminal.draw(...)` presents (or drops) the frame.
+    /// immediately after `terminal.draw(...)` presents (or drops) the frame. A
+    /// deferred draw returns `None` and keeps the redraw requested for retry.
     ///
     /// # Errors
     ///
@@ -350,7 +353,7 @@ impl RatatuiDockApp {
             MAIN_SURFACE,
             metrics.with_tab_width(|label| {
                 let text = resolve_borrowed_label(titles, label);
-                (text.chars().count().max(3) as f64) * CELL_WIDTH
+                (Line::from(text.as_str()).width().max(3) as f64) * CELL_WIDTH
             }),
         )?;
         self.record_repaint(outcome.report());
@@ -363,7 +366,10 @@ impl RatatuiDockApp {
                 self.last_display_list = Some(payload.clone());
                 Ok(Some((payload, presentation)))
             }
-            LogicalPaintOutcome::Deferred { .. } => Ok(None),
+            LogicalPaintOutcome::Deferred { .. } => {
+                self.redraw_requested = true;
+                Ok(None)
+            }
         }
     }
 
@@ -572,13 +578,7 @@ impl RatatuiDockApp {
                         };
                         fill_rect(frame, rect, ' ', style);
                         if let Some(title) = logical_to_rect(tab.text_bounds, rect) {
-                            frame.buffer_mut().set_stringn(
-                                title.x,
-                                title.y,
-                                label,
-                                usize::from(title.width),
-                                style,
-                            );
+                            write_clipped(frame, title, &label, style);
                         }
                         if let Some(close) = tab
                             .close_visual_bounds
@@ -820,13 +820,7 @@ fn write_clipped(frame: &mut Frame<'_>, rect: Rect, text: &str, style: Style) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    let buf = frame.buffer_mut();
-    let y = rect.y;
-    for (offset, ch) in text.chars().take(usize::from(rect.width)).enumerate() {
-        let x = rect.x + offset as u16;
-        let mut utf8 = [0u8; 4];
-        buf[(x, y)]
-            .set_symbol(ch.encode_utf8(&mut utf8))
-            .set_style(style);
-    }
+    frame
+        .buffer_mut()
+        .set_stringn(rect.x, rect.y, text, usize::from(rect.width), style);
 }

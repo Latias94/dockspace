@@ -2,18 +2,21 @@
 //! running on `ratatui::backend::TestBackend`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
+use dockspace::close::ClosePlanTarget;
 use dockspace::geometry::{LogicalPoint, LogicalRect};
 use dockspace::host::{DEFAULT_MOUSE_POINTER, SurfaceDisplayList};
 use dockspace::model::{
-    DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId,
 };
 use dockspace::runtime::paint::{
     DockspaceDropDirection, SurfacePresentationResult, TabStripControlKind,
 };
 use dockspace_ratatui_demo::{
-    DemoPane, MAIN_SURFACE, RatatuiDockApp, logical_point_to_cell, split_status_bar,
+    CELL_WIDTH, DemoPane, MAIN_SURFACE, RatatuiDockApp, cell_to_logical_point,
+    logical_point_to_cell, split_status_bar,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -171,6 +174,149 @@ fn ratatui_paints_tab_close_at_the_core_visible_close_cell() {
             .filter(|&column| buffer[(column, cell.1)].symbol() == "×")
             .count(),
         1,
+    );
+}
+
+#[test]
+fn ratatui_clicks_the_painted_close_on_a_half_cell_boundary() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let item = ItemId::new(2);
+    let split = DockspaceNode::split(
+        DockspaceAxis::Horizontal,
+        [
+            (DockspaceNode::pane(ItemId::new(1)), 1.0),
+            (DockspaceNode::tabs([item, ItemId::new(3)]), 1.0),
+        ],
+    )
+    .unwrap();
+    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+        MAIN_SURFACE,
+        DockspaceRootLayout::new(RootId::new(1), split),
+    )])
+    .unwrap();
+    let panes = BTreeMap::from([(
+        item,
+        DemoPane {
+            title: "A".into(),
+            body: String::new(),
+            accent: Color::Cyan,
+        },
+    )]);
+    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
+    let (display, _) = render_and_settle(&mut terminal, &mut app);
+    let tab = display.tabs().find(|tab| tab.item == Some(item)).unwrap();
+    let bar = display
+        .tab_bars()
+        .find(|bar| bar.visual_id == tab.tab_bar_visual_id)
+        .unwrap();
+    assert_eq!(
+        bar.bounds.x(),
+        810.0,
+        "the right node starts at column 40.5"
+    );
+    let hit = tab.close_bounds.expect("the close button is operable");
+    assert_eq!(tab.close_visual_bounds, Some(hit));
+    assert_eq!(hit.x(), cell_to_logical_point(45, 0).x());
+    assert!(hit.contains(cell_to_logical_point(45, 0)));
+    assert_eq!(hit.max().x(), cell_to_logical_point(46, 0).x());
+    assert!(!hit.contains(cell_to_logical_point(46, 0)));
+
+    let buffer = terminal.backend().buffer();
+    let column = (0..buffer.area.width)
+        .filter(|&column| {
+            tab.visible_bounds
+                .contains(cell_to_logical_point(column, 0))
+        })
+        .find(|&column| buffer[(column, 0)].symbol() == "×")
+        .expect("the tab paints a close glyph");
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+    }
+    let mut plans = app.host().session().pending_content_close_plans();
+    assert_eq!(
+        plans.next().map(|plan| plan.target()),
+        Some(ClosePlanTarget::Item { item }),
+        "clicking the painted × at column {column} must request this tab's close",
+    );
+    assert!(plans.next().is_none());
+    assert_eq!(column, 45);
+}
+
+#[test]
+fn ratatui_measures_wide_tab_labels_in_terminal_columns() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let item = ItemId::new(1);
+    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+        MAIN_SURFACE,
+        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::tabs([item])),
+    )])
+    .unwrap();
+    let panes = BTreeMap::from([(
+        item,
+        DemoPane {
+            title: "終端編輯器".into(),
+            body: String::new(),
+            accent: Color::Cyan,
+        },
+    )]);
+    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
+    let (display, _) = render_and_settle(&mut terminal, &mut app);
+    let tab = display.tabs().find(|tab| tab.item == Some(item)).unwrap();
+    assert_eq!(tab.text_bounds.width(), 10.0 * CELL_WIDTH);
+    let (x, y) = logical_point_to_cell(tab.text_bounds.min());
+    let buffer = terminal.backend().buffer();
+    for (offset, glyph) in [(0, "終"), (2, "端"), (4, "編"), (6, "輯"), (8, "器")] {
+        assert_eq!(buffer[(x + offset, y)].symbol(), glyph);
+    }
+    let close = tab.close_visual_bounds.unwrap();
+    assert_eq!(
+        buffer[logical_point_to_cell(rect_center(close))].symbol(),
+        "×"
+    );
+}
+
+#[test]
+fn ratatui_retries_deferred_frames_after_output_settlement() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let (dock_area, _) = split_status_bar(terminal.get_frame().area());
+    let mut app = RatatuiDockApp::demo().unwrap();
+    app.host_mut()
+        .session_mut()
+        .configure_output_capacity(NonZeroUsize::MIN)
+        .unwrap();
+    render_and_settle(&mut terminal, &mut app);
+    let presented = app
+        .host()
+        .session()
+        .presented_surface(MAIN_SURFACE)
+        .unwrap();
+    let (_, pending) = app.prepare_frame(dock_area).unwrap().unwrap();
+
+    app.toggle_modal();
+    assert!(app.prepare_frame(dock_area).unwrap().is_none());
+    assert_eq!(
+        app.host().session().presented_surface(MAIN_SURFACE),
+        Some(presented)
+    );
+    assert!(app.needs_redraw(), "a deferred draw must remain requested");
+
+    app.finish_frame(pending, SurfacePresentationResult::Dropped)
+        .unwrap();
+    assert!(app.needs_redraw());
+    let (_, screen) = render_and_settle(&mut terminal, &mut app);
+    assert!(screen.contains("Framework Modal Overlay"));
+    assert!(
+        !app.needs_redraw(),
+        "a successful retry settles back to idle"
     );
 }
 
@@ -451,7 +597,10 @@ fn ratatui_contained_floating_window_renders_and_drags_with_shift() {
     )
     .with_contained(DockspaceContainedLayout::new(
         FloatingPresentationId::new(1),
-        DockspaceRootLayout::new(RootId::new(2), DockspaceNode::tabs([ItemId::new(2)])),
+        DockspaceRootLayout::new(
+            RootId::new(2),
+            DockspaceNode::tabs([ItemId::new(2)]).named("暫存區"),
+        ),
         initial_rect,
     ))])
     .unwrap();
@@ -480,6 +629,11 @@ fn ratatui_contained_floating_window_renders_and_drags_with_shift() {
     assert!(screen.contains("Floating scratchpad"));
 
     let contained = before.contained_frames().next().unwrap();
+    let (x, y) = logical_point_to_cell(contained.title_bounds.min());
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(x + 1, y)].symbol(), "暫");
+    assert_eq!(buffer[(x + 3, y)].symbol(), "存");
+    assert_eq!(buffer[(x + 5, y)].symbol(), "區");
     let start = rect_center(contained.title_drag_bounds);
     let moved = LogicalPoint::new(start.x() + 150.0, start.y() + 60.0).unwrap();
 
