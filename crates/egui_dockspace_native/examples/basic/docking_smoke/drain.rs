@@ -76,7 +76,9 @@ impl DrainSmoke {
                             [self.order[1]]
                         );
                     });
-                    self.phase = Phase::Second(MergeSmoke::new(self.order[1], OUTLINE));
+                    // The first merge selects this pane in the Outline group.
+                    // Its content stays available when the tab strip overflows.
+                    self.phase = Phase::Second(MergeSmoke::new(self.order[1], self.order[0]));
                 }
             }
             Phase::Second(smoke) => {

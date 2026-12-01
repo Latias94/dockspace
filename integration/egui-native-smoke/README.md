@@ -23,10 +23,11 @@ Root receives no `DestroyNotify`, and checks retired child X11 resources.
 Lifecycle commands inside that workflow remain programmatic where its driver
 documents them. All seven docking cases supply actual pointer input. Each drain
 journey keeps primary pressed while leaving and re-entering the editor client
-area during its first tab drag. After both tabs merge into Outline, the observer
-requires the contained shell and old root to disappear, all eight original items
-and their text to survive, and both neighboring panes to change size for each
-divider drag. Divider presses start inside the interaction padding but outside
+area during its first tab drag. After both tabs merge into the group containing
+Outline, the observer requires the contained shell and old root to disappear,
+all eight original items and their text to survive, and both neighboring panes
+to change size for each divider drag.
+Divider presses start inside the interaction padding but outside
 the visible one-point line. This checks OS window re-entry with a held button;
 it does not emulate a remote desktop disconnect or a missing release callback.
 
