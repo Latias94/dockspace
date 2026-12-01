@@ -1238,11 +1238,14 @@ impl SurfaceSceneSet {
         let ticket = plan
             .measurement_ticket()
             .ok_or(SceneBuildError::SyntheticPresentationRejected { surface })?;
-        // Re-observing identical immutable facts does not replace an in-flight
-        // candidate. Concrete paints still receive distinct emission keys.
+        // Keep an in-flight candidate when its plan and local projection are
+        // unchanged. Concrete paints still receive distinct emission keys.
         if let Some(SurfaceScene::Ready(ready)) =
             self.surfaces.get(&surface).map(SurfaceSceneRecord::scene)
-            && ready.candidate().coordinate_capture() == coordinate_capture
+            && ready
+                .candidate()
+                .coordinate_capture()
+                .same_projection_authority(coordinate_capture)
             && (Arc::ptr_eq(ready.candidate().shared_plan(), &plan)
                 || ready.candidate().plan() == plan.as_ref())
         {

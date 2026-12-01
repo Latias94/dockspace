@@ -76,6 +76,15 @@ fn paint(session: &mut DockspaceSession) -> PaintedSurfaceOutput {
         .expect("one output is owned")
 }
 
+fn metrics() -> UniformSurfaceMetrics {
+    UniformSurfaceMetrics::new(
+        LogicalRect::new(0.0, 0.0, 640.0, 480.0).expect("valid bounds"),
+        LogicalSize::new(32.0, 24.0).expect("valid minimum"),
+        80.0,
+    )
+    .expect("valid metrics")
+}
+
 fn session() -> (
     DockspaceSession,
     NativeSurfaceBinding,
@@ -132,15 +141,7 @@ fn session() -> (
         .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
         .expect("measurement frame begins");
     frame
-        .measure_surface(
-            SURFACE,
-            UniformSurfaceMetrics::new(
-                LogicalRect::new(0.0, 0.0, 640.0, 480.0).expect("valid bounds"),
-                LogicalSize::new(32.0, 24.0).expect("valid minimum"),
-                80.0,
-            )
-            .expect("valid metrics"),
-        )
+        .measure_surface(SURFACE, metrics())
         .expect("source measures");
     frame.commit().expect("measurement commits");
     let output = paint(&mut session);
@@ -150,6 +151,55 @@ fn session() -> (
         .expect("root output is presented");
     idle(&mut session);
     (session, binding, artifact)
+}
+
+#[test]
+fn remeasuring_after_an_identical_native_snapshot_keeps_the_in_flight_scene() {
+    let (mut session, binding, _) = session();
+    let first = paint(&mut session);
+    let artifact = first.presentation_artifact();
+    session
+        .report_managed_native_snapshot([(binding, facts())], area(1920.0))
+        .expect("fresh native snapshot records while the first output is in flight");
+
+    let mut frame = session
+        .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+        .unwrap();
+    frame.measure_surface(SURFACE, metrics()).unwrap();
+    let plan = frame.paint_plan(SURFACE).unwrap().unwrap();
+    assert!(
+        first.matches_semantic_output(plan.semantic_output()),
+        "unchanged native geometry and measurements must retain the in-flight scene"
+    );
+    let receipt = plan.execute_surface_program(|_| Ok::<(), ()>(())).unwrap();
+    frame.confirm_surface_painted(receipt).unwrap();
+    let [second] = frame
+        .commit()
+        .unwrap()
+        .take_painted_outputs()
+        .try_into()
+        .unwrap();
+    assert_ne!(second.presentation_artifact(), artifact);
+
+    session
+        .report_surface_presentation(first, SurfacePresentationResult::Presented)
+        .unwrap();
+    session
+        .report_surface_presentation(second, SurfacePresentationResult::Dropped)
+        .unwrap();
+    let report = idle(&mut session);
+    assert!(
+        report
+            .surface_presentation_commits()
+            .iter()
+            .any(|commit| commit.presents(artifact))
+    );
+    assert!(
+        session
+            .presented_surface(SURFACE)
+            .unwrap()
+            .matches_presentation_artifact(artifact)
+    );
 }
 
 #[test]

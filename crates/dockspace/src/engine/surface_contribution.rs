@@ -419,7 +419,9 @@ impl DockEngine {
         if let Some(rebind) = self.presentation_authority.selection_rebind.as_ref()
             && rebind.surface == surface
             && rebind.version == self.version
-            && rebind.coordinates == token.coordinates
+            && rebind
+                .coordinates
+                .same_projection_authority(token.coordinates)
             && resize_overrides.is_empty()
             && contained_projection.is_none()
             && native_projection.is_none()
