@@ -30,6 +30,8 @@ struct Panes {
     titles: Vec<String>,
     text: String,
     focused_tabs: Vec<ItemId>,
+    focused_tab_rect: Option<Rect>,
+    no_focus_target: Option<ItemId>,
     customize_menu: Option<fn(&mut DockMenu)>,
     menu_actions: Vec<DockMenuAction>,
 }
@@ -42,13 +44,15 @@ impl PaneView for Panes {
     }
 
     fn ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
-        let target = self.focus_target(item).unwrap();
+        let Some(target) = self.focus_target(item) else {
+            return PaneResponse::from(&ui.label("Read-only pane"));
+        };
         let response = ui.add(egui::TextEdit::singleline(&mut self.text).id(target));
         PaneResponse::from(&response)
     }
 
     fn focus_target(&self, item: ItemId) -> Option<egui::Id> {
-        Some(egui::Id::unique(("chrome-test-editor", item)))
+        (self.no_focus_target != Some(item)).then(|| egui::Id::unique(("chrome-test-editor", item)))
     }
 
     fn tab_ui(&mut self, ui: &mut Ui, tab: &crate::Tab<'_>) -> crate::TabVisuals {
@@ -57,6 +61,7 @@ impl PaneView for Panes {
         };
         if tab.pane_focused {
             self.focused_tabs.push(item);
+            self.focused_tab_rect = Some(tab.visible_rect);
         }
         tab.paint(ui)
     }
@@ -103,6 +108,8 @@ impl Harness {
                 titles,
                 text: String::new(),
                 focused_tabs: Vec::new(),
+                focused_tab_rect: None,
+                no_focus_target: None,
                 customize_menu: None,
                 menu_actions: Vec::new(),
             },
@@ -135,6 +142,7 @@ impl Harness {
 
     fn run_input(&mut self, raw: RawInput) -> FullOutput {
         self.panes.focused_tabs.clear();
+        self.panes.focused_tab_rect = None;
         let output = if let Some(style) = &self.local_style {
             crate::run_ui(&self.context, raw, |ui| {
                 ui.set_style(style.clone());
@@ -489,16 +497,10 @@ fn pane_focus_cue_tracks_content_across_split_and_floating_groups_without_changi
                     .iter()
                     .all(|focused| *focused == ItemId::new(item))
             );
-            let tab = nodes(&output)
-                .iter()
-                .find(|(_, node)| node.role() == Role::Tab && node.label() == Some(title))
-                .unwrap()
-                .1
-                .bounds()
-                .unwrap();
-            assert_eq!(f64::from(cues[0].bottom()), tab.y1);
-            assert!(f64::from(cues[0].left()) <= tab.x0);
-            assert!(f64::from(cues[0].right()) >= tab.x1);
+            let tab = harness.panes.focused_tab_rect.unwrap();
+            assert!(cues[0].bottom() <= tab.bottom() - 2.0);
+            assert!(cues[0].left() > tab.left());
+            assert!(cues[0].right() < tab.right());
             assert_eq!(selected(&harness), [1, 3, 4]);
             assert_eq!(harness.context.memory(egui::Memory::focused), Some(target));
         }
@@ -563,6 +565,102 @@ fn pane_focus_cue_follows_local_theme_and_clears_on_blur_or_unknown_focus() {
     let output = harness.run(640.0, Vec::new());
     assert!(pane_focus_cues(&output, color).is_empty());
     assert_eq!(harness.context.memory(egui::Memory::focused), Some(target));
+}
+
+#[test]
+fn focused_pane_with_a_hidden_tab_bar_has_an_inset_border() {
+    use dockspace::policy::{DockPolicy, TabBarInteraction, TabBarPolicy, TabBarVisibility};
+
+    let color = egui::Color32::from_rgb(22, 186, 142);
+    let mut style = DockStyle::default();
+    style.visuals.pane_focus_stroke = Some(egui::Stroke::new(2.0, color));
+    let mut harness = Harness::new(vec!["Editor".into()], ItemId::new(1), style);
+    let mut policy = DockPolicy::default();
+    policy.set_tab_bar(TabBarPolicy::new(
+        TabBarVisibility::AutoHideSingle,
+        TabBarInteraction::Enabled,
+    ));
+    harness.dockspace.set_policy(policy).unwrap();
+    for _ in 0..3 {
+        harness.run(640.0, Vec::new());
+    }
+    let target = harness.panes.focus_target(ItemId::new(1)).unwrap();
+    harness
+        .context
+        .memory_mut(|memory| memory.request_focus(target));
+    let output = harness.run(640.0, Vec::new());
+    assert!(
+        nodes(&output)
+            .iter()
+            .all(|(_, node)| node.role() != Role::Tab)
+    );
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Rect(rect) if rect.rect.height() > 200.0
+        && rect.stroke == egui::Stroke::new(2.0, color)
+        && rect.stroke_kind == egui::StrokeKind::Inside
+    )));
+}
+
+#[test]
+fn clicking_a_read_only_pane_dims_other_selected_groups_without_claiming_focus() {
+    let active = egui::Color32::from_rgb(45, 128, 159);
+    let idle = egui::Color32::from_rgb(45, 51, 64);
+    let dimmed = active.lerp_to_gamma(idle, 0.5);
+    let mut style = DockStyle::default();
+    style.visuals.tab_active_fill = Some(active);
+    style.visuals.tab_fill = Some(idle);
+    let mut harness = Harness::new(
+        vec!["Read only".into(), "Editor".into()],
+        ItemId::new(1),
+        style.clone(),
+    );
+    let layout = DockspaceLayout::single(
+        DockspaceNode::equal_split(
+            crate::DockspaceAxis::Horizontal,
+            [
+                DockspaceNode::tabs([ItemId::new(1)]),
+                DockspaceNode::tabs([ItemId::new(2)]),
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    harness.dockspace = Dockspace::builder("read-only-pane-group", layout)
+        .style(style)
+        .build()
+        .unwrap();
+    harness.panes.no_focus_target = Some(ItemId::new(1));
+    let count = |output: &FullOutput, color| {
+        output
+            .shapes
+            .iter()
+            .filter(
+                |clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == color),
+            )
+            .count()
+    };
+    for _ in 0..3 {
+        harness.run(800.0, Vec::new());
+    }
+    assert_eq!(count(&harness.run(800.0, Vec::new()), active), 2);
+    let point = Pos2::new(140.0, 120.0);
+    harness.run(800.0, vec![Event::PointerMoved(point)]);
+    for pressed in [true, false] {
+        harness.run(
+            800.0,
+            vec![Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let output = harness.run(800.0, Vec::new());
+    assert_eq!(count(&output, active), 1);
+    assert_eq!(count(&output, dimmed), 1);
+    assert!(harness.panes.focused_tabs.is_empty());
+    assert_eq!(harness.dockspace.focused_pane(), None);
 }
 
 #[test]
@@ -1869,6 +1967,8 @@ fn focused_pane_queries_track_observed_content_focus_and_clear_on_external_focus
         titles: vec!["Left".into(), "Right".into()],
         text: String::new(),
         focused_tabs: Vec::new(),
+        focused_tab_rect: None,
+        no_focus_target: None,
         customize_menu: None,
         menu_actions: Vec::new(),
     };

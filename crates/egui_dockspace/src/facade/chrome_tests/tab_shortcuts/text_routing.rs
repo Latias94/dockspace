@@ -182,7 +182,7 @@ fn cycling_does_not_write_trailing_input_into_the_old_document() {
             assert_selected(&fixture.harness, 2);
             assert_eq!(
                 fixture.editors.text,
-                ["before", ""],
+                ["before", "after"],
                 "{entry:?}, batched={batched}"
             );
         }
@@ -244,7 +244,7 @@ fn an_activation_followed_by_another_cycle_routes_the_replayed_suffix_in_order()
                 }
             }
             fixture.settle();
-            fixture.run(Vec::new());
+            fixture.settle();
             assert!(
                 fixture
                     .harness
@@ -258,7 +258,12 @@ fn an_activation_followed_by_another_cycle_routes_the_replayed_suffix_in_order()
             );
             assert_eq!(
                 fixture.editors.text,
-                ["", "first"],
+                ["after", "first"],
+                "{entry:?}, batched={batched}"
+            );
+            assert_eq!(
+                fixture.harness.context.memory(egui::Memory::focused),
+                fixture.editors.focus_target(ItemId::new(1)),
                 "{entry:?}, batched={batched}"
             );
         }

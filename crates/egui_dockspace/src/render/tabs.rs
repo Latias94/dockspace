@@ -226,7 +226,7 @@ pub(crate) fn paint_pane(
             .ui
             .make_persistent_id((context.instance_id, "pane-body", pane.visual_id()));
     let pane_receiver = context.plan.receiver_for_pane(pane);
-    let _response =
+    let body =
         context.interact_receiver(pane_rect, pane_id, Sense::click_and_drag(), pane_receiver);
     let item = pane.item();
     if !pane_rect.is_positive() {
@@ -376,6 +376,9 @@ pub(crate) fn paint_pane(
             if let Some(replay) = replay {
                 replay.finish(context, child_ui, clip);
             }
+            if !paint_omitted {
+                super::pane_group::observe_pane(context, child_ui, pane, &body);
+            }
             register_content_widgets(
                 context,
                 child_ui,
@@ -393,6 +396,17 @@ pub(crate) fn paint_pane(
         paint_contents();
     }
     register_child_container_receiver(context, pane_receiver, pane_rect, child_id, child_layer);
+    if !paint_omitted
+        && pane_owns_focus(context, item)
+        && !context.plan.pane_has_visible_tab_bar(pane)
+    {
+        context.ui.painter_at(clip).rect_stroke(
+            pane_rect,
+            2.0,
+            context.visuals.pane_focus_stroke,
+            StrokeKind::Inside,
+        );
+    }
     context.paint_audit = paint_audit;
 }
 
@@ -524,17 +538,12 @@ fn paint_group_drag_regions(
         context.ui.ctx().accesskit_node_builder(id, |node| {
             node.set_role(Role::GenericContainer);
             node.set_label("Drag tab group");
-            node.set_description(description.clone());
+            node.set_description(description);
             node.set_bounds(accesskit_bounds(bounds));
             if !enabled {
                 node.set_disabled();
             }
         });
-        let response = if enabled {
-            response.on_hover_text(description)
-        } else {
-            response
-        };
         let source_gap = paint.is_source_gap();
         if enabled && (response.hovered() || source_gap) {
             context.ui.ctx().set_cursor_icon(if source_gap {
@@ -633,66 +642,71 @@ pub(crate) fn paint_tab(
             .wheel_owned_widgets
             .push((response.id, response.interact_rect));
     }
-    let scope_hint = if tab.key().is_layout() {
-        "Actions affect this layout tab and its complete nested layout."
-    } else {
-        "Actions affect this pane tab."
-    };
-    let response = response.on_hover_ui(|ui| {
-        ui.label(&resource.title);
-        ui.weak(scope_hint);
-        if operable {
-            ui.label("Right-click or press Shift+F10 for tab actions.");
-        }
-    });
     let source_gap = paint.is_source_gap();
-    if operable && preview_gestures_available && (response.hovered() || source_gap) {
-        context.ui.ctx().set_cursor_icon(if source_gap {
-            CursorIcon::Grabbing
-        } else {
-            CursorIcon::Grab
-        });
+    if !source_gap {
+        paint_tab_tooltip(context, tab, resource, &response);
+        if response.hovered() {
+            context.ui.ctx().set_cursor_icon(CursorIcon::Default);
+        }
+        if operable {
+            super::pane_group::observe_tab(context, tab.tab_bar_visual_id(), &response);
+        }
     }
     let selected = tab.selected();
     let focused = response.has_focus();
     let pane_focused = selected
         && operable
-        && tab.item().is_some()
-        && context.plan.focused_pane() == tab.item()
-        && context.ui.input(|input| input.focused);
+        && tab
+            .item()
+            .is_some_and(|item| pane_owns_focus(context, item));
     let visuals = (!source_gap).then(|| {
         super::tab_customization::paint_tab(context, tab, resource, &response, pane_focused)
     });
     if let Some(visuals) = visuals {
+        let background = egui_rect(tab.full_bounds())
+            .map(|rect| crate::tab::background_rect(rect, visuals.background_inset))
+            .unwrap_or(visible);
         if pane_focused
             && visuals.pane_focus_stroke.width > 0.0
             && visuals.pane_focus_stroke.color.a() > 0
         {
+            let rounded = egui::epaint::RoundedRect::new(background, visuals.corner_radius);
+            let (inner, corners) = rounded.shrink(visuals.stroke.width).into_parts();
+            let left = (inner.left() + f32::from(corners.sw)).min(inner.center().x);
+            let right = (inner.right() - f32::from(corners.se)).max(inner.center().x);
+            let bottom = inner.bottom();
             let underline = egui::Rect::from_min_max(
                 pos2(
-                    visible.left(),
-                    (visible.bottom() - visuals.pane_focus_stroke.width).max(visible.top()),
+                    left,
+                    (bottom - visuals.pane_focus_stroke.width).max(inner.top()),
                 ),
-                visible.right_bottom(),
+                pos2(right, bottom),
             );
-            #[cfg(feature = "motion")]
-            let underline =
-                super::motion::sample(context, super::motion::Effect::PointerFocus, underline);
-            context
-                .ui
-                .painter()
-                .rect_filled(underline, 0.0, visuals.pane_focus_stroke.color);
+            if underline.is_positive() {
+                let clip = visible.intersect(underline);
+                #[cfg(feature = "motion")]
+                let underline =
+                    super::motion::sample(context, super::motion::Effect::PointerFocus, underline);
+                let underline = underline.intersect(clip);
+                if underline.is_positive() {
+                    context.ui.painter_at(clip).rect_filled(
+                        underline,
+                        0.0,
+                        visuals.pane_focus_stroke.color,
+                    );
+                }
+            }
         }
-        if focused {
-            context.ui.painter_at(visible).rect_stroke(
-                egui_rect(tab.full_bounds())
-                    .map(|rect| crate::tab::background_rect(rect, visuals.background_inset))
-                    .unwrap_or(visible)
-                    .shrink(visuals.focus_stroke.width),
-                visuals.corner_radius,
-                visuals.focus_stroke,
-                StrokeKind::Inside,
-            );
+        if focused && super::actions::keyboard_focus_available(context.ui) {
+            let ring = background.shrink(visuals.stroke.width);
+            if ring.is_positive() {
+                context.ui.painter_at(visible).rect_stroke(
+                    ring,
+                    visuals.corner_radius,
+                    visuals.focus_stroke,
+                    StrokeKind::Inside,
+                );
+            }
         }
     }
     configure_tab_accessibility(
@@ -712,6 +726,40 @@ pub(crate) fn paint_tab(
         super::tab_close::paint(context, tab, resource, &response, visuals);
     }
     super::presentation_menu::paint_tab(context, tab, &response, paint)
+}
+
+fn pane_owns_focus(context: &RenderContext<'_, '_, '_>, item: dockspace::model::ItemId) -> bool {
+    context.plan.focused_pane() == Some(item)
+        && super::actions::keyboard_focus_available(context.ui)
+        && effective_enabled(context.ui, true)
+}
+
+fn paint_tab_tooltip(
+    context: &RenderContext<'_, '_, '_>,
+    tab: TabPaintRecord<'_>,
+    resource: &TabPaintResource,
+    response: &egui::Response,
+) {
+    if !egui::Tooltip::should_show_tooltip(response, true) {
+        return;
+    }
+    let truncated =
+        resource.galley.elided || resource.galley.size().x > tab.text_bounds().width() as f32;
+    let mut tooltip = egui::Tooltip::for_widget(response);
+    tooltip.popup = tooltip.popup.frame(egui::Frame::NONE);
+    tooltip.show(|ui| {
+        let mut frame = egui::Frame::popup(ui.style()).begin(ui);
+        let show_custom = !resource.missing
+            && context
+                .panes
+                .tab_tooltip_ui(tab.key(), &mut frame.content_ui);
+        if truncated && !show_custom {
+            frame.content_ui.label(&resource.title);
+        }
+        if truncated || show_custom {
+            frame.end(ui);
+        }
+    });
 }
 
 #[cfg(feature = "native-render-support")]

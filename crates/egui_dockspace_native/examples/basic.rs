@@ -14,7 +14,8 @@ use dockspace::runtime::DockspaceSession;
 #[cfg(feature = "serde")]
 use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
 use egui_dockspace::{
-    DockDensity, DockStyle, DockspaceActionStatus, PaneResponse, PaneSizing, PaneView,
+    DockDensity, DockInputConfig, DockStyle, DockspaceActionStatus, PaneResponse, PaneSizing,
+    PaneView,
 };
 use egui_dockspace_native::{
     NativeActionReceipt, NativeActionStatus, NativeCommand, NativeDockspaceApp, NativeFrame,
@@ -126,7 +127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panes,
         style,
     )
-    .expect("the native coordinator initializes");
+    .expect("the native coordinator initializes")
+    .with_input(DockInputConfig::ide())
+    .expect("the IDE bindings initialize");
     if let Some(log) = &operation_log {
         log.record(
             "initial-layout",

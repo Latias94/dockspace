@@ -9,7 +9,7 @@ use egui::{Context, RawInput};
 #[cfg(feature = "motion")]
 use egui_dockspace::motion::MotionPreference;
 use egui_dockspace::{
-    Dockspace, DockspaceOutput, DockspaceResponse, DockspaceTouchEvent, PaneView,
+    DockInputConfig, Dockspace, DockspaceOutput, DockspaceResponse, DockspaceTouchEvent, PaneView,
     SurfacePresentationResult,
     winit::{AppResult, FrameControl, FrameReport, WebOptions, WebRenderer, WinitApp, run_web},
 };
@@ -70,6 +70,7 @@ fn launch() -> Result<(), JsValue> {
     let app = Workbench {
         dockspace: Dockspace::builder("web-workbench", editor::demo_layout())
             .style(editor::dock_style())
+            .input(DockInputConfig::ide())
             .build()
             .map_err(|error| JsValue::from_str(&error.to_string()))?,
         panes,

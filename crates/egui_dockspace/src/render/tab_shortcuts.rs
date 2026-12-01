@@ -12,7 +12,7 @@ use egui::{Event, FocusDirection, Id, Key, KeyboardShortcut};
 
 use crate::PaneFocusState;
 
-use super::{RenderContext, actions::effective_enabled, geometry::egui_rect};
+use super::{EguiSurfaceAction, RenderContext, actions::effective_enabled, geometry::egui_rect};
 
 pub(super) use pane_input::PaneInputDelivery;
 pub(crate) use pane_input::release_host_keys;
@@ -211,15 +211,23 @@ fn route(
             .position(|key| key.traversal.is_some())
             .unwrap_or(remaining.len());
         let (chunk, tail) = remaining.split_at(end);
-        if let Some((action, accepted)) = navigation_chunk(context, group, chunk, selection) {
+        if let Some((action, accepted, enter_pane)) =
+            navigation_chunk(context, group, chunk, selection)
+        {
             let first = &accepted[0];
             let last = &accepted[accepted.len() - 1];
+            let source_focus = focused;
             if let Some((key, input)) = action.tab_focus_target().zip(action.tab_focus_input_id()) {
                 focused = super::tabs::tab_id(context.ui, context.instance_id, input);
                 focus = Some((focused, FocusDirection::None));
                 selection = Some((group.visual, key));
-                if last.input == Some(SurfaceTabInput::Activate) {
-                    activation = Some((last.index, last.key, key, focused));
+                if enter_pane {
+                    let previous = if let FocusedControl::Pane(item) = group.control {
+                        Some((item, source_focus))
+                    } else {
+                        None
+                    };
+                    activation = Some((last.index, last.key, key, focused, previous));
                 }
             }
             consumed.extend(accepted.iter().map(|key| key.index));
@@ -230,7 +238,18 @@ fn route(
                 group.visual,
                 first.index,
             ));
-            context.push_local_action(origin, action);
+            let action = action.into_deferred();
+            let action = if enter_pane && last.selected_start {
+                action
+                    .activate_navigated_tab()
+                    .expect("a configured cycle prepares tab navigation")
+            } else {
+                action
+            };
+            context.local_actions.push(EguiSurfaceAction {
+                origin,
+                action: action.into(),
+            });
 
             if activation.is_some() {
                 break;
@@ -261,8 +280,8 @@ fn route(
         remaining = rest;
     }
 
-    if let Some((index, key, tab, header)) = activation {
-        pane_input::activate(context, index + 1, key, tab, header);
+    if let Some((index, key, tab, header, previous)) = activation {
+        pane_input::activate(context, index + 1, key, tab, header, previous);
     }
     if !consumed.is_empty() {
         context.ui.input_mut(|input| {
@@ -289,6 +308,7 @@ fn navigation_chunk<'a>(
 ) -> Option<(
     dockspace::runtime::paint::PreparedSurfaceAction,
     &'a [TabKeyInput],
+    bool,
 )> {
     let keys = if group.control.header().is_some() {
         keys
@@ -311,9 +331,46 @@ fn navigation_chunk<'a>(
         return context
             .plan
             .prepare_tab_close(tab)
-            .map(|action| (action, &keys[..1]));
+            .map(|action| (action, &keys[..1], false));
     }
-    prepare_navigation(context, group, keys, selection).map(|action| (action, keys))
+    // Consecutive cycles fold into one selection. When editing input follows a
+    // cycle, that pane gets the suffix before dockspace handles any later keys.
+    let editing_boundary = keys.windows(2).position(|pair| {
+        pair[0].selected_start
+            && (!pair[1].selected_start
+                || context.ui.input(|input| {
+                    input.events[pair[0].index + 1..pair[1].index]
+                        .iter()
+                        .any(|event| {
+                            pane_input::is_keyboard_input(event)
+                                && !matches!(event, Event::Key { pressed: false, .. })
+                        })
+                }))
+    });
+    if let Some(boundary) = editing_boundary {
+        let prefix = &keys[..=boundary];
+        if let Some(action) = prepare_navigation(context, group, prefix, selection)
+            && declares_content_focus(context, &action)
+        {
+            return Some((action, prefix, true));
+        }
+    }
+    let action = prepare_navigation(context, group, keys, selection)?;
+    let last = keys.last()?;
+    let enter_pane = last.input == Some(SurfaceTabInput::Activate)
+        || last.selected_start && declares_content_focus(context, &action);
+    Some((action, keys, enter_pane))
+}
+
+fn declares_content_focus(
+    context: &RenderContext<'_, '_, '_>,
+    action: &dockspace::runtime::paint::PreparedSurfaceAction,
+) -> bool {
+    action
+        .tab_focus_target()
+        .and_then(|tab| context.plan.tab_content_focus_target(tab))
+        .and_then(|item| context.panes.focus_target(item))
+        .is_some()
 }
 
 struct TabKeyInput {

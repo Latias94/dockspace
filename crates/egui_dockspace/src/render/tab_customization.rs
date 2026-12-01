@@ -28,8 +28,15 @@ pub(super) fn paint_tab(
     } else {
         context.style.visuals.tab_text_color
     };
+    let dimmed =
+        selected && !pane_focused && context.active_pane_group.dims(record.tab_bar_visual_id());
     let visuals = TabVisuals {
-        fill: if selected {
+        fill: if dimmed {
+            context
+                .visuals
+                .tab_active_fill
+                .lerp_to_gamma(context.visuals.tab_fill, 0.5)
+        } else if selected {
             context.visuals.tab_active_fill
         } else if emphasized {
             if preset == TabStylePreset::Dockspace {
@@ -40,12 +47,14 @@ pub(super) fn paint_tab(
         } else {
             context.visuals.tab_fill
         },
-        stroke: if selected {
+        stroke: if dimmed {
+            context.visuals.tab_stroke
+        } else if selected {
             context.visuals.tab_active_stroke
         } else {
             context.visuals.tab_stroke
         },
-        overline_stroke: if selected {
+        overline_stroke: if selected && !dimmed {
             context.visuals.tab_selected_overline
         } else {
             Stroke::NONE

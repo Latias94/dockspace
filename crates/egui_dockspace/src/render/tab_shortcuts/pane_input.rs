@@ -30,7 +30,7 @@ pub(super) use queue::return_host_keys;
 use queue::{
     defer_framework_traversal, focus_before_live_escape, foreign_pending_input, layout_retry,
     observe_surface_keyboard, rebind_packets, retire_input, settle_framework_keys,
-    stage_live_input, store, take, take_live_keyboard,
+    stage_live_input, store, take, take_live_keyboard, transfer_cycle_packets,
 };
 use replay::DeliveryPhase;
 pub(in crate::render) use replay::PaneInputDelivery;
@@ -41,6 +41,7 @@ enum Handoff {
     Activation {
         header: Id,
         awaiting_publication: bool,
+        previous_target: Option<PaneInputTarget>,
     },
     CancelledActivation,
     Continuation,

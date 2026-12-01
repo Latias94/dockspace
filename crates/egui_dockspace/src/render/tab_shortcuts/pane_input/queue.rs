@@ -565,6 +565,26 @@ pub(super) fn stage_live_input(context: &RenderContext<'_, '_, '_>, packet: &mut
     }
 }
 
+pub(super) fn transfer_cycle_packets(
+    context: &RenderContext<'_, '_, '_>,
+    previous: PaneInputTarget,
+    packet: &mut PaneInputPacket,
+) {
+    let ctx = context.ui.ctx();
+    if let Some(plugin) = ctx.plugin_opt::<PaneKeyboard>()
+        && let Some(input) = plugin.lock().viewports.get_mut(&ctx.viewport_id())
+    {
+        input.rebind_packets(previous, packet.target);
+        if packet.events.is_empty()
+            && let Some(next) = input
+                .later_packets
+                .pop_front_if(|next| next.target == packet.target)
+        {
+            packet.events = next.events;
+        }
+    }
+}
+
 pub(super) fn take_live_keyboard(context: &Context) -> Vec<Event> {
     let events = take_keyboard_suffix(context, 0);
     // egui may already have selected a focus direction. Hold that decision

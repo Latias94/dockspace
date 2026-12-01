@@ -18,6 +18,7 @@ mod measurement;
 mod menu_input;
 #[cfg(feature = "motion")]
 mod motion;
+mod pane_group;
 mod presentation_menu;
 #[cfg(feature = "native-render-support")]
 pub(crate) mod provisional;
@@ -196,6 +197,7 @@ struct RenderContext<'ui, 'plan, 'scroll> {
     pane_focus_target_requested: &'ui mut bool,
     pane_focus_target: &'ui mut Option<Id>,
     pane_focus_bindings: &'ui mut Vec<(ItemId, Id)>,
+    active_pane_group: pane_group::ActivePaneGroup,
     pane_input: Option<tab_shortcuts::PaneInputDelivery>,
     pane_shortcuts: &'ui mut Vec<egui::Event>,
     local_actions: &'ui mut Vec<EguiSurfaceAction>,
@@ -531,6 +533,7 @@ pub(crate) fn paint_surface(
         )
         .then(|| crate::output_proof::PaintAudit::new(ui.ctx()));
         let mut context = RenderContext {
+            active_pane_group: pane_group::ActivePaneGroup::new(ui, instance_id, plan),
             ui,
             instance_id,
             plan,

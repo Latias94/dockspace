@@ -8,6 +8,7 @@ pub(in crate::render::tab_shortcuts) fn activate(
     key: Key,
     tab: TabKey,
     header: Id,
+    previous: Option<(ItemId, Id)>,
 ) {
     let Some(item) = context.plan.tab_content_focus_target(tab) else {
         return;
@@ -37,6 +38,8 @@ pub(in crate::render::tab_shortcuts) fn activate(
         Handoff::Activation {
             header,
             awaiting_publication: false,
+            previous_target: previous
+                .and_then(|(item, widget)| PaneInputTarget::capture(context, item, Some(widget))),
         },
     );
 }
@@ -233,6 +236,7 @@ pub(in crate::render::tab_shortcuts) fn prepare(
         Handoff::Activation {
             header,
             awaiting_publication,
+            previous_target,
         } if focused == Some(header)
             && crate::render::tab_shortcuts::can_capture(context)
             && !crate::focus::input_may_surrender_focus(context.ui.ctx()) =>
@@ -249,6 +253,7 @@ pub(in crate::render::tab_shortcuts) fn prepare(
                     pending.handoff = Handoff::Activation {
                         header,
                         awaiting_publication: true,
+                        previous_target,
                     };
                     if !has_pointer_or_accessibility_edges(context.ui.ctx()) {
                         stage_live_input(context, &mut pending.packet);
@@ -262,6 +267,9 @@ pub(in crate::render::tab_shortcuts) fn prepare(
             if request.and_then(|request| request.item()) != Some(item) {
                 return_host_keys(context, pending.packet.events);
                 return PaneInputState::None;
+            }
+            if let Some(previous) = previous_target {
+                transfer_cycle_packets(context, previous, &mut pending.packet);
             }
             if !has_pointer_or_accessibility_edges(context.ui.ctx()) {
                 stage_live_input(context, &mut pending.packet);

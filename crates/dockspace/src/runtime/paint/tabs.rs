@@ -89,6 +89,20 @@ impl PanePaintRecord<'_> {
     }
 }
 
+impl SurfacePaintPlan<'_> {
+    /// Returns whether this pane has a tab strip rendered in the same output.
+    #[must_use]
+    pub fn pane_has_visible_tab_bar(self, pane: PanePaintRecord<'_>) -> bool {
+        pane.output == self.semantic_output()
+            && pane.record.containing_tab_bar().is_some_and(|bar| {
+                self.plan
+                    .tab_bar_records()
+                    .binary_search_by_key(&bar, |record| *record.id())
+                    .is_ok()
+            })
+    }
+}
+
 /// Independent background of one active Tabs container.
 #[derive(Debug, Clone, Copy)]
 pub struct TabsPaintRecord<'plan> {

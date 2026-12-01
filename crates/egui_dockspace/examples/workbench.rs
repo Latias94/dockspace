@@ -10,7 +10,9 @@ use egui::{Context, RawInput};
 use egui_dockspace::winit::{
     AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native,
 };
-use egui_dockspace::{Dockspace, DockspaceOutput, DockspaceResponse, SurfacePresentationResult};
+use egui_dockspace::{
+    DockInputConfig, Dockspace, DockspaceOutput, DockspaceResponse, SurfacePresentationResult,
+};
 
 #[path = "workbench/editor.rs"]
 mod editor;
@@ -53,6 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = Workbench {
         dockspace: Dockspace::builder("workbench", demo_layout())
             .style(editor::dock_style())
+            .input(DockInputConfig::ide())
             .build()?,
         panes,
         response: None,

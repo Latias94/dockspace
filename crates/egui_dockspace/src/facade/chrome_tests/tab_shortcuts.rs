@@ -7,14 +7,7 @@ use std::sync::{Arc, Mutex};
 mod text_routing;
 
 fn bindings() -> crate::DockInputConfig {
-    crate::DockInputConfig {
-        next_tab: Some(KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)),
-        previous_tab: Some(KeyboardShortcut::new(
-            Modifiers::CTRL | Modifiers::SHIFT,
-            Key::Tab,
-        )),
-        ..Default::default()
-    }
+    crate::DockInputConfig::ide()
 }
 
 fn shortcut(shortcut: KeyboardShortcut) -> Event {
@@ -78,6 +71,21 @@ fn assert_tab_focus(harness: &Harness, output: &FullOutput, expected: u64) {
     );
 }
 
+#[track_caller]
+fn assert_cycle_focus(harness: &Harness, output: &FullOutput, expected: u64) {
+    let label = format!("Document {expected}");
+    assert!(
+        nodes(output)
+            .iter()
+            .any(|(_, node)| { node.role() == Role::Tab && node.label() == Some(label.as_str()) })
+    );
+    assert_eq!(
+        harness.context.memory(egui::Memory::focused),
+        harness.panes.focus_target(ItemId::new(expected)),
+        "cycling must focus the pane for {label}"
+    );
+}
+
 fn focused_widget(harness: &Harness, output: &FullOutput) -> Option<(Role, Option<String>)> {
     let target = harness.context.memory(egui::Memory::focused)?;
     let (_, node) = nodes(output)
@@ -128,14 +136,14 @@ fn configured_cycle_wraps_and_reveals_targets_from_tab_close_and_content_focus()
             vec![shortcut(bindings().previous_tab.unwrap())],
         );
         assert_selected(&harness, 6);
-        assert_tab_focus(&harness, &output, 6);
+        assert_cycle_focus(&harness, &output, 6);
         let output = present(
             &mut harness,
             360.0,
             vec![shortcut(bindings().next_tab.unwrap())],
         );
         assert_selected(&harness, 1);
-        assert_tab_focus(&harness, &output, 1);
+        assert_cycle_focus(&harness, &output, 1);
         harness.focus(360.0, Role::Button, "Close Document 1");
         let output = present(
             &mut harness,
@@ -143,13 +151,7 @@ fn configured_cycle_wraps_and_reveals_targets_from_tab_close_and_content_focus()
             vec![shortcut(bindings().next_tab.unwrap())],
         );
         assert_selected(&harness, 2);
-        assert_tab_focus(&harness, &output, 2);
-        harness.run(360.0, vec![key(Key::Enter)]);
-        present(&mut harness, 360.0, Vec::new());
-        assert_eq!(
-            harness.context.memory(egui::Memory::focused),
-            harness.panes.focus_target(ItemId::new(2))
-        );
+        assert_cycle_focus(&harness, &output, 2);
     }
 }
 
@@ -173,7 +175,7 @@ fn cycling_is_opt_in_and_runtime_changes_match_shift_and_alt_exactly() {
         vec![shortcut(bindings().previous_tab.unwrap())],
     );
     assert_selected(&harness, 6);
-    assert_tab_focus(&harness, &output, 6);
+    assert_cycle_focus(&harness, &output, 6);
     present(
         &mut harness,
         800.0,
@@ -245,7 +247,24 @@ fn cycling_uses_the_focused_group_instead_of_the_pointer_group() {
     );
     assert_selected(&harness, 1);
     assert_selected(&harness, 4);
-    assert_tab_focus(&harness, &output, 4);
+    assert_cycle_focus(&harness, &output, 4);
+}
+
+#[test]
+fn cycling_keeps_the_destination_header_when_the_pane_has_no_focus_target() {
+    let mut harness = Harness::tabs(1);
+    harness.dockspace.set_input(bindings());
+    harness.panes.no_focus_target = Some(ItemId::new(2));
+    present(&mut harness, 800.0, Vec::new());
+    harness.focus_tab(800.0, "Document 1");
+    let output = present(
+        &mut harness,
+        800.0,
+        vec![shortcut(bindings().next_tab.unwrap())],
+    );
+    assert_selected(&harness, 2);
+    assert_tab_focus(&harness, &output, 2);
+    assert!(harness.panes.focused_tabs.is_empty());
 }
 
 #[test]
@@ -260,7 +279,7 @@ fn cycling_from_strip_controls_uses_their_group() {
         vec![shortcut(bindings().next_tab.unwrap())],
     );
     assert_selected(&harness, 2);
-    assert_tab_focus(&harness, &output, 2);
+    assert_cycle_focus(&harness, &output, 2);
 }
 
 #[test]
@@ -310,7 +329,7 @@ fn cycling_from_content_or_strip_controls_uses_the_offscreen_selection() {
             );
             let output = present(&mut harness, 360.0, vec![shortcut(binding)]);
             assert_selected(&harness, expected);
-            assert_tab_focus(&harness, &output, expected);
+            assert_cycle_focus(&harness, &output, expected);
         }
     }
 }
@@ -338,7 +357,7 @@ fn late_discarded_passes_cycle_once_with_the_same_deferred_intent() {
             let output = present(&mut harness, 800.0, Vec::new());
             let expected = 1 + count as u64;
             assert_selected(&harness, expected);
-            assert_tab_focus(&harness, &output, expected);
+            assert_cycle_focus(&harness, &output, expected);
             for _ in 0..3 {
                 harness.run(800.0, Vec::new());
                 assert_selected(&harness, expected);
@@ -346,7 +365,7 @@ fn late_discarded_passes_cycle_once_with_the_same_deferred_intent() {
             let output = present(&mut harness, 800.0, events);
             let expected = 1 + (2 * count as u64) % 6;
             assert_selected(&harness, expected);
-            assert_tab_focus(&harness, &output, expected);
+            assert_cycle_focus(&harness, &output, expected);
         }
     }
 }
@@ -368,7 +387,7 @@ fn consecutive_and_repeated_key_presses_visit_every_tab() {
             }
             let output = present(&mut harness, 360.0, vec![event]);
             assert_selected(&harness, expected);
-            assert_tab_focus(&harness, &output, expected);
+            assert_cycle_focus(&harness, &output, expected);
         }
         for _ in 0..4 {
             let mut event = shortcut(bindings().next_tab.unwrap());
@@ -379,7 +398,7 @@ fn consecutive_and_repeated_key_presses_visit_every_tab() {
         }
         let output = present(&mut harness, 360.0, Vec::new());
         assert_selected(&harness, 6);
-        assert_tab_focus(&harness, &output, 6);
+        assert_cycle_focus(&harness, &output, 6);
         let mut release = shortcut(bindings().next_tab.unwrap());
         if let Event::Key { pressed, .. } = &mut release {
             *pressed = false;
@@ -423,7 +442,7 @@ fn batched_tab_shortcuts_preserve_every_press_and_event_order() {
                 .collect();
             let output = present(&mut harness, 360.0, events);
             assert_selected(&harness, expected);
-            assert_tab_focus(&harness, &output, expected);
+            assert_cycle_focus(&harness, &output, expected);
         }
     }
 }
@@ -773,7 +792,7 @@ fn header_navigation_starts_at_focused_tab_and_configured_cycle_at_selection() {
         vec![shortcut(bindings().next_tab.unwrap())],
     );
     assert_selected(&harness, 5);
-    assert_tab_focus(&harness, &output, 5);
+    assert_cycle_focus(&harness, &output, 5);
 }
 
 #[test]
@@ -790,7 +809,7 @@ fn overlapping_bindings_choose_backward_once() {
         vec![shortcut(configured.next_tab.unwrap())],
     );
     assert_selected(&harness, 6);
-    assert_tab_focus(&harness, &output, 6);
+    assert_cycle_focus(&harness, &output, 6);
 }
 
 #[test]
@@ -1044,7 +1063,7 @@ fn backward_cycling_preserves_destination_focus_when_the_surface_resizes() {
                 vec![shortcut(bindings().previous_tab.unwrap())],
             );
             assert_selected(&harness, 6);
-            assert_tab_focus(&harness, &output, 6);
+            assert_cycle_focus(&harness, &output, 6);
         }
     }
 }

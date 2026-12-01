@@ -240,6 +240,14 @@ pub trait PaneView {
         tab.paint(ui)
     }
 
+    /// Draws a tooltip for the tab that owns hover.
+    ///
+    /// Return `true` after adding custom contents. Return `false` to use the
+    /// built-in title tooltip when the title is truncated.
+    fn tab_tooltip_ui(&self, _key: TabKey, _ui: &mut Ui) -> bool {
+        false
+    }
+
     /// Paints a visible close icon without taking ownership of its interaction.
     fn tab_close_ui(&mut self, ui: &Ui, close: &TabClose<'_>) {
         close.paint(ui);
@@ -494,6 +502,10 @@ macro_rules! forward_pane_view {
 
             fn tab_ui(&mut self, ui: &mut Ui, tab: &Tab<'_>) -> TabVisuals {
                 (**self).tab_ui(ui, tab)
+            }
+
+            fn tab_tooltip_ui(&self, key: TabKey, ui: &mut Ui) -> bool {
+                (**self).tab_tooltip_ui(key, ui)
             }
 
             fn tab_close_ui(&mut self, ui: &Ui, close: &TabClose<'_>) {

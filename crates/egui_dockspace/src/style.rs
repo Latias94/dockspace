@@ -44,6 +44,7 @@ pub struct DockVisualOverrides {
     pub tab_active_text_color: Option<Color32>,
     /// Underline of the selected tab whose pane owns observed content focus.
     ///
+    /// When the strip is hidden, the same stroke outlines the focused pane.
     /// Defaults to two points in egui's selection color; `Stroke::NONE` hides it.
     pub pane_focus_stroke: Option<Stroke>,
     /// Keyboard-focus outline, independent of drag-and-drop colors.
@@ -147,7 +148,9 @@ impl DockVisualOverrides {
             pane_focus_stroke: self
                 .pane_focus_stroke
                 .unwrap_or(Stroke::new(2.0, visuals.selection.stroke.color)),
-            tab_focus_stroke: self.tab_focus_stroke.unwrap_or(visuals.selection.stroke),
+            tab_focus_stroke: self
+                .tab_focus_stroke
+                .unwrap_or(Stroke::new(2.0, visuals.selection.stroke.color)),
             splitter_color: self.splitter_color.unwrap_or(tab_bar_fill),
             splitter_hover_color: self
                 .splitter_hover_color

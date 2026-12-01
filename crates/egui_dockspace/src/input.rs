@@ -75,9 +75,10 @@ pub struct DockInputConfig {
     ///
     /// Disabled by default so application document shortcuts keep their input.
     /// Unlike gesture modifiers, Shift and Alt must match this shortcut exactly.
-    /// Navigation wraps in visual order and keeps keyboard focus on the destination
-    /// tab. Press Enter or Space to activate its content. Pane widgets may consume
-    /// the shortcut first; popups, foreign focus, and pointer gestures prevent it.
+    /// Navigation wraps in visual order and focuses the destination pane when it
+    /// declares a focus target. Otherwise, focus stays on the destination tab.
+    /// Pane widgets may consume the shortcut first. Popups, foreign focus, and
+    /// pointer gestures prevent docking from handling it.
     pub next_tab: Option<KeyboardShortcut>,
     /// Cycles backward using the same ownership and modifier rules as [`Self::next_tab`].
     pub previous_tab: Option<KeyboardShortcut>,
@@ -98,6 +99,22 @@ impl Default for DockInputConfig {
 }
 
 impl DockInputConfig {
+    /// Enables Ctrl+Tab and Ctrl+Shift+Tab to cycle tabs within the focused group.
+    ///
+    /// Uses the physical Control key on every platform and retains the default
+    /// docking gestures and splitter controls.
+    #[must_use]
+    pub fn ide() -> Self {
+        Self {
+            next_tab: Some(KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)),
+            previous_tab: Some(KeyboardShortcut::new(
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::Tab,
+            )),
+            ..Self::default()
+        }
+    }
+
     /// Resolves observed modifiers to the core's group center-docking mode.
     #[must_use]
     pub fn tab_group_dock_mode(&self, modifiers: Modifiers) -> TabGroupDockMode {

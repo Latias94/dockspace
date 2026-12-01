@@ -105,7 +105,7 @@ fn title_occurrences(shape: &Shape, title: &str) -> usize {
     clippy::cast_possible_truncation,
     reason = "the checked accessible rectangle lies inside the 800 by 480 egui viewport"
 )]
-fn policy_disabled_tabs_keep_visible_accessibility_and_hover_without_activation() {
+fn policy_disabled_tabs_stay_accessible_without_an_untruncated_title_tooltip() {
     for terminal_owned in [false, true] {
         let context = Context::default();
         context.enable_accesskit();
@@ -130,27 +130,21 @@ fn policy_disabled_tabs_keep_visible_accessibility_and_hover_without_activation(
             vec![Event::PointerMoved(point)],
         )
         .drop_without_applying_deltas();
-        let mut tooltip_visible = false;
         for _ in 0..4 {
             // Even a same-position move restarts egui's tooltip delay.
             let output = run_frame(&context, &mut dockspace, terminal_owned, Vec::new());
-            tooltip_visible |= output
+            let title_shapes = output
                 .shapes
                 .iter()
                 .map(|clipped| title_occurrences(&clipped.shape, "Second"))
-                .sum::<usize>()
-                > 1;
+                .sum::<usize>();
+            assert_eq!(title_shapes, 1, "terminal_owned={terminal_owned}");
             output.drop_without_applying_deltas();
         }
         assert!(
             context.input(|input| input.pointer.time_since_last_movement())
                 >= context.global_style().interaction.tooltip_delay
         );
-        assert!(
-            tooltip_visible,
-            "the visible tab retains its hover tooltip, terminal_owned={terminal_owned}"
-        );
-
         for pressed in [true, false] {
             let output = run_frame(
                 &context,
