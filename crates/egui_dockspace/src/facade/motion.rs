@@ -1,35 +1,69 @@
 //! Motion policy stays independent of measurement and adapter styling.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use dockspace::motion::{MotionFrame, MotionPreference, MotionSettings};
 
 use super::Dockspace;
+use crate::pass_settlement::{ContextIdentity, context_identity};
+
+const DEFAULT_FRAME_STEP: Duration = Duration::from_nanos(16_666_667);
+const MAX_PREDICTED_STEP: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(super) struct MotionClock {
     now: Duration,
-    frame: Option<(egui::ViewportId, u64)>,
+    host_time: Option<Duration>,
+    frame: Option<(Arc<ContextIdentity>, egui::ViewportId, u64)>,
 }
 
 impl MotionClock {
     fn sample(&mut self, ui: &egui::Ui) -> Duration {
-        let (time, predicted_dt) = ui.input(|input| (input.time, input.predicted_dt));
-        let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
-        if let Ok(now) = Duration::try_from_secs_f64(time)
-            && now != Duration::MAX
-        {
-            self.now = self.now.max(now);
-        } else if self.frame != Some(frame)
-            && let Ok(step) = Duration::try_from_secs_f32(predicted_dt)
-            && let Some(now) = self.now.checked_add(step)
-            && now != Duration::MAX
-        {
-            // Keep animations moving if the host clock is temporarily invalid.
-            // A discarded layout pass shares the same clock tick.
-            self.now = now;
+        let ctx = ui.ctx();
+        let identity = context_identity(ctx);
+        let viewport = ctx.viewport_id();
+        // Manual begin/end pairs increment only the pass counter.
+        let first_pass = ctx
+            .cumulative_pass_nr()
+            .saturating_sub(ctx.current_pass_index() as u64);
+        if self.frame.as_ref().is_some_and(|(context, id, pass)| {
+            Arc::ptr_eq(context, &identity) && *id == viewport && *pass == first_pass
+        }) {
+            return self.now;
         }
-        self.frame = Some(frame);
+        let first_sample = self
+            .frame
+            .replace((identity, viewport, first_pass))
+            .is_none();
+
+        // With no host time, egui advances its synthesized clock on each pass.
+        let (time, predicted_dt) = ui.input(|input| (input.raw.time, input.predicted_dt));
+        if let Some(time) = time
+            .and_then(|time| Duration::try_from_secs_f64(time).ok())
+            .filter(|&time| time != Duration::MAX)
+        {
+            // Use host observations to detect a rewind after fallback ticks.
+            // The core settles existing tracks on an actual rewind.
+            let previous = self.host_time.replace(time);
+            if first_sample
+                || previous.is_some_and(|last| time < last)
+                || (time > self.now && previous != Some(time))
+            {
+                self.now = time;
+                return time;
+            }
+        }
+
+        let step = Duration::try_from_secs_f32(predicted_dt)
+            .ok()
+            .filter(|step| !step.is_zero())
+            .map_or(DEFAULT_FRAME_STEP, |step| step.min(MAX_PREDICTED_STEP));
+        self.now = self
+            .now
+            .checked_add(step)
+            .filter(|&now| now != Duration::MAX)
+            // Rebase if fallback ticks exhaust the duration range.
+            .unwrap_or(step);
         self.now
     }
 }
@@ -65,7 +99,8 @@ impl Dockspace {
     /// egui does not expose a portable OS preference, so the default is Unknown.
     /// Default settings permit motion when the preference is Unknown. Applications
     /// can choose its fallback in [`MotionSettings`]. An explicit Reduced
-    /// preference or a zero egui animation time always disables geometry motion.
+    /// preference or a non-positive or non-finite egui animation time disables
+    /// geometry motion.
     pub fn set_motion_preference(&mut self, preference: MotionPreference) {
         self.motion_preference = preference;
     }
@@ -90,10 +125,11 @@ pub fn motion_frame_for_ui(
     settings: MotionSettings,
     preference: MotionPreference,
 ) -> MotionFrame {
+    let animation_time = ui.style().animation_time;
     MotionFrame {
         now,
         settings,
-        preference: if ui.style().animation_time > 0.0 {
+        preference: if animation_time.is_finite() && animation_time > 0.0 {
             preference
         } else {
             MotionPreference::Reduced

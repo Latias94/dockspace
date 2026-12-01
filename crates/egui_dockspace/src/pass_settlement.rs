@@ -775,7 +775,7 @@ struct ActiveRunPortal {
 }
 
 pub(crate) struct RunIdentity;
-struct ContextIdentity;
+pub(super) struct ContextIdentity;
 struct LaneIdentity;
 
 #[derive(Default)]
@@ -926,7 +926,7 @@ pub(crate) fn terminal_viewport_focus(
     })
 }
 
-fn context_identity(context: &Context) -> Arc<ContextIdentity> {
+pub(super) fn context_identity(context: &Context) -> Arc<ContextIdentity> {
     let id = Id::unique(("egui_dockspace", "pass_settlement_context_identity"));
     context.data_mut(|data| {
         if let Some(identity) = data.get_temp::<Arc<ContextIdentity>>(id) {

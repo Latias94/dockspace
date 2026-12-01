@@ -86,36 +86,100 @@ fn reflow(dock: &mut Dockspace) {
     ));
 }
 
+fn set_third_item_visibility(dock: &mut Dockspace, visible: bool) {
+    let third = ItemId::new(3);
+    let result = dock.set_item_visibility(third, visible).unwrap();
+    assert!(matches!(
+        result.status(),
+        DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {
+            item,
+            visible: actual,
+            changed: true,
+        }) if *item == third && *actual == visible
+    ));
+}
+
 #[test]
 fn invalid_egui_times_keep_a_running_monotonic_motion_clock() {
     let (context, mut dock) = fixture();
-    let mut previous = Duration::ZERO;
-    let mut now = Duration::ZERO;
-    for time in [
-        1.0,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NAN,
-        f64::MAX,
-        -1.0,
-        1.5,
-    ] {
+    let mut sample = |time, predicted_dt| {
+        let mut now = Duration::ZERO;
         context
             .run_ui(
                 egui::RawInput {
                     time: Some(time),
+                    predicted_dt,
                     ..Default::default()
                 },
                 |ui| now = dock.motion_frame(ui).now,
             )
             .drop_without_applying_deltas();
+        now
+    };
+    let step = 1.0 / 64.0;
+    let mut previous = sample(1.0, step);
+    assert_eq!(previous, Duration::from_secs(1));
+    for (time, predicted_dt) in [
+        (1.0, step),
+        (f64::INFINITY, step),
+        (f64::NEG_INFINITY, step),
+        (f64::NAN, step),
+        (f64::MAX, step),
+        (-1.0, step),
+        (f64::NAN, 0.0),
+        (f64::NAN, -step),
+        (f64::NAN, f32::from_bits(1)),
+        (f64::NAN, f32::NAN),
+        (f64::NAN, f32::INFINITY),
+        (f64::NAN, f32::NEG_INFINITY),
+        (f64::NAN, f32::MAX),
+    ] {
+        let now = sample(time, predicted_dt);
         assert!(
             now > previous && now <= Duration::from_millis(1500),
-            "{time} yielded {now:?}"
+            "time={time}, predicted_dt={predicted_dt}: {previous:?} -> {now:?}"
         );
+        if predicted_dt == step {
+            assert_eq!(now - previous, Duration::from_secs_f32(step));
+        }
         previous = now;
     }
-    assert_eq!(now, Duration::from_millis(1500));
+    let now = sample(f64::NAN, 1024.0);
+    assert!(now > previous && now - previous <= Duration::from_millis(100));
+    assert_eq!(sample(1.5, step), Duration::from_millis(1500));
+}
+
+#[test]
+fn motion_clock_samples_once_per_egui_frame() {
+    let (context, mut dock) = fixture();
+    context.options_mut(|options| options.max_passes = NonZeroUsize::new(2).unwrap());
+    let input = || egui::RawInput {
+        predicted_dt: 1.0 / 64.0,
+        ..Default::default()
+    };
+    let step = Duration::from_micros(15_625);
+    let mut expected = Duration::from_millis(200);
+    for _ in 0..2 {
+        expected += step;
+        let mut samples = Vec::new();
+        let output = context.run_ui(input(), |ui| {
+            let sample = dock.motion_frame(ui).now;
+            assert_eq!(dock.motion_frame(ui).now, sample);
+            samples.push(sample);
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("repeat the egui layout pass");
+            }
+        });
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        output.drop_without_applying_deltas();
+        assert_eq!(samples, [expected; 2]);
+    }
+    for _ in 0..2 {
+        expected += step;
+        context.begin_pass(input());
+        context.root_ui(|ui| assert_eq!(dock.motion_frame(ui).now, expected));
+        context.end_pass().drop_without_applying_deltas();
+    }
 }
 
 fn sample(dock: &mut Dockspace) -> (LogicalRect, bool, usize) {
@@ -177,18 +241,59 @@ fn default_unknown_preference_animates_and_restores_dividers_at_two_hundred_mill
 }
 
 #[test]
+fn repeated_egui_times_do_not_keep_layout_motion_active() {
+    let (context, mut dock) = fixture();
+    let surface = SurfaceId::new(1);
+    reflow(&mut dock);
+    present_frame(&context, &mut dock, 1.0);
+    assert!(dock.session.surface_motion_is_active(surface));
+
+    for _ in 0..16 {
+        present_frame(&context, &mut dock, 1.0);
+    }
+    assert!(!dock.session.surface_motion_is_active(surface));
+    assert!(sample(&mut dock).1);
+}
+
+#[test]
+fn egui_clock_discontinuities_settle_layout_motion_and_allow_the_next_reflow() {
+    for (discontinuity, resumed) in [(0.25, 0.5), (1.0e18, 10.125)] {
+        let (context, mut dock) = fixture();
+        let surface = SurfaceId::new(1);
+        let original = sample(&mut dock).0;
+        set_third_item_visibility(&mut dock, false);
+        present_frame(&context, &mut dock, 10.0);
+        present_frame(&context, &mut dock, 10.0625);
+        assert!(dock.session.surface_motion_is_active(surface));
+
+        present_frame(&context, &mut dock, discontinuity);
+        assert!(
+            !dock.session.surface_motion_is_active(surface),
+            "layout must settle at {discontinuity}"
+        );
+        let (settled, partition, _) = sample(&mut dock);
+        assert!(partition);
+        assert_ne!(settled, original);
+
+        present_frame(&context, &mut dock, resumed);
+        set_third_item_visibility(&mut dock, true);
+        present_frame(&context, &mut dock, resumed + 0.0625);
+        assert!(dock.session.surface_motion_is_active(surface));
+        assert_eq!(sample(&mut dock).0, settled);
+        present_frame(&context, &mut dock, resumed + 0.3125);
+        assert!(
+            !dock.session.surface_motion_is_active(surface),
+            "the next reflow must settle after recovering from {discontinuity}"
+        );
+        assert_eq!(sample(&mut dock).0, original);
+    }
+}
+
+#[test]
 fn visibility_reflow_can_be_interrupted_by_showing_the_same_pane_again() {
     let (context, mut dock) = fixture();
     let before = sample(&mut dock).0;
-    let hidden = dock.set_item_visibility(ItemId::new(3), false).unwrap();
-    assert!(matches!(
-        hidden.status(),
-        DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {
-            item,
-            visible: false,
-            changed: true,
-        }) if *item == ItemId::new(3)
-    ));
+    set_third_item_visibility(&mut dock, false);
     present_frame(&context, &mut dock, 1.0);
     assert!(dock.session.surface_motion_is_active(SurfaceId::new(1)));
     assert_eq!(sample(&mut dock).0, before);
@@ -210,17 +315,19 @@ fn visibility_reflow_can_be_interrupted_by_showing_the_same_pane_again() {
     present_frame(&context, &mut dock, 1.08);
     let during_hide = sample(&mut dock).0;
     assert_ne!(during_hide, before);
-    let shown = dock.set_item_visibility(ItemId::new(3), true).unwrap();
-    assert!(matches!(
-        shown.status(),
-        DockspaceActionStatus::Applied(DockspaceActionOutcome::ItemVisibilityChanged {
-            item,
-            visible: true,
-            changed: true,
-        }) if *item == ItemId::new(3)
-    ));
+
+    // The repeated timestamp advances a tick in both trajectories.
+    let (uninterrupted_context, mut uninterrupted) = fixture();
+    set_third_item_visibility(&mut uninterrupted, false);
+    for time in [1.0, 1.08, 1.08] {
+        present_frame(&uninterrupted_context, &mut uninterrupted, time);
+    }
+    let corresponding_pose = sample(&mut uninterrupted).0;
+    assert_ne!(corresponding_pose, during_hide);
+
+    set_third_item_visibility(&mut dock, true);
     present_frame(&context, &mut dock, 1.08);
-    assert_eq!(sample(&mut dock).0, during_hide);
+    assert_eq!(sample(&mut dock).0, corresponding_pose);
     present_frame(&context, &mut dock, 2.0);
     assert!(!dock.session.surface_motion_is_active(SurfaceId::new(1)));
     let (restored, partition, splitters) = sample(&mut dock);
@@ -237,6 +344,16 @@ fn runtime_off_system_reduction_and_invalid_egui_animation_time_settle_active_mo
         (MotionMode::System, MotionPreference::Reduced, None),
         (MotionMode::System, MotionPreference::Full, Some(0.0)),
         (MotionMode::System, MotionPreference::Full, Some(f32::NAN)),
+        (
+            MotionMode::System,
+            MotionPreference::Full,
+            Some(f32::INFINITY),
+        ),
+        (
+            MotionMode::System,
+            MotionPreference::Full,
+            Some(f32::NEG_INFINITY),
+        ),
     ] {
         let (context, mut dock) = fixture();
         let theme = context.theme();

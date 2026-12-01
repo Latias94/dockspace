@@ -159,7 +159,7 @@ fn an_animated_close_over_another_tab_body_does_not_fail_the_pointer_protocol() 
     });
     let target = point + egui::vec2(120.0, 80.0);
     let version = dockspace.version();
-    let (_, closed) = frame(
+    let (after_cancel, closed) = frame(
         &context,
         &mut dockspace,
         1.55,
@@ -188,6 +188,15 @@ fn an_animated_close_over_another_tab_body_does_not_fail_the_pointer_protocol() 
         );
     }
 
+    // The animation takes another step even if the host repeats its clock sample.
+    let (_, current_close) = control(&after_cancel, Role::Button, "Close Second");
+    let (_, current_body) = control(&after_cancel, Role::Tab, "First");
+    let click_overlap = current_close.intersect(current_body);
+    assert!(
+        click_overlap.is_positive(),
+        "the next presented frame must still overlap: {current_close:?}, {current_body:?}",
+    );
+    let point = click_overlap.center();
     let (_, closed) = frame(
         &context,
         &mut dockspace,
