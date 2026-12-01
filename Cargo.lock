@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "proptest",
@@ -858,14 +858,14 @@ dependencies = [
 
 [[package]]
 name = "dockspace_host_conformance"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dockspace",
 ]
 
 [[package]]
 name = "dockspace_winit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dockspace",
  "font8x8",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "egui_dockspace"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dockspace",
  "dockspace_host_conformance",

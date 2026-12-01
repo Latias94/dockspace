@@ -22,7 +22,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -36,8 +36,8 @@ codegen-units = 1
 
 [workspace.dependencies]
 blake3 = "1.8.8"
-dockspace = { version = "0.2.0", path = "crates/dockspace", default-features = false }
-dockspace_winit = { version = "0.2.0", path = "crates/dockspace_winit", default-features = false }
+dockspace = { version = "0.2.1", path = "crates/dockspace", default-features = false }
+dockspace_winit = { version = "0.2.1", path = "crates/dockspace_winit", default-features = false }
 egui = { version = "0.37.0", default-features = false }
 eframe = { version = "0.37.0", default-features = false }
 proptest = "1.12.0"

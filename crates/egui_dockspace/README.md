@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `v0.2.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `egui 0.37` · `WebAssembly ready` · `v0.2.1`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 

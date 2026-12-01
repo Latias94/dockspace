@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `Zero GUI or async deps` · `WebAssembly ready` · `v0.2.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `Zero GUI or async deps` · `WebAssembly ready` · `v0.2.1`
 
 ![Dockspace workbench](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 

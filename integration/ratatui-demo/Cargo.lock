@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "slotmap",
  "thiserror 2.0.21",

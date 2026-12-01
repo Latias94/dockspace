@@ -6,18 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Added
+
+- Applications can build WGPU pipelines and register textures in `WinitApp::on_renderer_ready`. Custom hosts can access the renderer's instance, adapter, device, queue, and per-format egui renderer. Desktop options expose device features and limits, present mode, multisampling, and depth/stencil attachments. The new example renders an animated 3D scene inside a dockable pane. [WGPU viewport example](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/wgpu_viewport.rs)
+- `Dockspace::run_with_ui` and `run_with_chrome` let apps draw panels, overlays, and post-pane shortcuts in the same complete output, including when the workspace is empty. `PaneResponse` can capture same-layer pane widgets and combine nested responses. `PaneView` supports custom tab tooltips and missing-pane content.
+- Build pane registries with `ItemMap`, derive stable document IDs with `DockspaceDocumentId::from_name`, and use the egui prelude, item queries, and policy, style, close, and menu helpers in application code. [Migrating from eframe](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/docs/guide.md#migrating-from-eframe)
+
 ### Changed
 
+- Overflowing tab bars reserve space for arrows and scroll when a dragged tab approaches either edge. Wider minimum tab sizes leave room for more of the title. Focus cues distinguish active groups, and `DockInputConfig::ide()` enables Ctrl+Tab cycling with pane focus handoff.
+- Drag previews distinguish docking from floating, and rejection uses the no-drop cursor. The workbench keeps floating panes reachable during resize, shows the running GPU backend, and supports selecting scene objects from the preview.
+- The browser workbench adds touch long-press feedback and a Float action, follows the system theme at startup, and offers fullscreen and compact mobile controls.
 - Native provisional windows show pane titles by default. Implement `PaneView::native_drag_preview_ui` for read-only content during tear-off. Managed panes retain their own input, widget state, and output callbacks.
-- Custom winit hosts can apply `WgpuRenderer::repaint_pacing` to defer repaint requests during surface recovery. Hosts that use `NativeWindowHost` for initial placement should service `retry_initial_placements` in `about_to_wait` and include `initial_placement_retry_deadline()` in the event loop's next wake.
+- Custom winit hosts can apply `WgpuRenderer::repaint_pacing` to defer redraws when a surface is hidden, unavailable, or recovering. Hosts using `dockspace_winit::native::NativeWindowHost` should call `retry_initial_placements` in `about_to_wait` and include `initial_placement_retry_deadline()` when scheduling the next wake.
 
 ### Fixed
 
-- Native tear-off waits for a current source presentation when a newer measurement supersedes the outstanding frame. Preview queries continue to report the latest placement through a pending release, and tab grabs stay aligned when dragging from narrow or floating panes.
-- The browser keeps the font atlas when first-frame WebGPU failures trigger a switch to WebGL2.
+- Native tear-off waits for a current source presentation when newer measurements arrive. Preview queries stay current through release, tab grabs stay aligned in narrow and floating panes, and a moving child can redock or return to its original geometry on Escape.
+- The native root stays interactive while a close decision is pending, including during resize and zoom changes. Accepted shutdowns retain the committed layout. Workspace replacement retires old close plans, and child restore fits the available monitor work area.
+- The browser preserves the font atlas across WebGPU fallback. WebGL2 now recovers on the same canvas after context loss, restoring textures and reporting ready after the first presented frame. Oversized GPU surfaces scale both axes together so drawing and input stay aligned.
+- Layout motion settles when timestamps go backward or a surface becomes unavailable. Fresh native observations preserve motion and recovery measurements when the local projection still matches.
+- Wheel input reaches overflowing tab headers in callback hosts. Popup focus blocks background keyboard actions, and pending pane input preserves host shortcuts in order.
 - Closing or deactivating one winit window preserves accessibility tree updates for other active windows sharing its egui context.
 - X11 windows report minimization again. Initial placement accepts Wayland's unknown visibility and backs off while geometry is unavailable.
-- Provisional native windows recover from a lost hidden surface, retain geometry and theme updates through adoption, and allow a subsequent X11 drag to show its own feedback during window handoff.
+- Provisional native windows recover from a lost hidden surface, retain geometry and theme updates through adoption, and support a second X11 drag during an earlier window handoff. Native examples fit smaller displays and stop requesting idle frames when paused. The Ratatui example retries deferred paints and aligns close controls and wide labels with terminal cells.
 
 ## [0.2.0] - 2026-11-30
 
@@ -89,6 +103,7 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Latias94/dockspace/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Latias94/dockspace/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/dockspace/releases/tag/v0.1.0

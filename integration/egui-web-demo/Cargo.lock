@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "slotmap",
  "thiserror 2.0.21",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace_winit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dockspace",
  "web-time",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "egui_dockspace"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dockspace",
  "dockspace_winit",

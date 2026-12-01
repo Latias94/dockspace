@@ -10,7 +10,7 @@
 [Examples](https://github.com/Latias94/dockspace/blob/main/docs/EXAMPLES.md) ·
 [Changelog](https://github.com/Latias94/dockspace/blob/main/CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `winit 0.30` · `No GUI or GPU deps` · `v0.2.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `winit 0.30` · `No GUI or GPU deps` · `v0.2.1`
 
 > **When to use this crate:** Use `dockspace_winit` when building your own `winit`-based renderer or UI adapter on top of `dockspace`.
 > - Building an **`egui`** app? Enable `egui_dockspace`'s `winit` or `wgpu` feature instead ([`egui_dockspace`](https://github.com/Latias94/dockspace/tree/main/crates/egui_dockspace)) so input is not routed twice.

@@ -4,7 +4,7 @@ Dockspace is a renderer-neutral docking engine for Rust editor UIs. It provides 
 
 [crates.io](https://crates.io/crates/egui_dockspace) · [docs.rs](https://docs.rs/egui_dockspace) · [Live Web Demo](https://frankorz.com/dockspace/demo/egui/) · [Homepage](https://frankorz.com/dockspace/) · [Examples](docs/EXAMPLES.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly` · `egui 0.37` · `v0.2.0`
+`Rust 1.95+ (MSRV)` · `#![forbid(unsafe_code)]` · `WebAssembly` · `egui 0.37` · `v0.2.1`
 
 ![Dockspace workbench: edge splits, splitter resizing, docking floating groups, live pane state, custom tabs, and Shift+drag floating in official egui](screenshots/workbench.gif)
 
@@ -98,7 +98,7 @@ An `eframe::App::ui` callback supports rendering, selection, close requests, men
 
 ```toml
 [dependencies]
-dockspace = "0.2.0"
+dockspace = "0.2.1"
 ```
 
 Use `LogicalHost` to compile each frame into an owned `'static` `SurfaceDisplayList` (ideal for retained UIs like `iced`, `slint`, `dioxus`, `gpui`, or deferred GPU queues) or stream directly through `SurfaceProgramVisitor` (ideal for immediate-mode engines):
