@@ -462,7 +462,26 @@ fn native_motion_frame(session: &mut DockspaceSession) -> DockspaceHostFrame<'_>
         .unwrap()
 }
 
-fn native_visibility_reflow() -> (DockspaceSession, NativeSurfaceBinding) {
+fn native_motion_facts() -> NativeWindowFacts {
+    NativeWindowFacts::live()
+        .with_content_size(PhysicalSize::new(960.0, 600.0).unwrap())
+        .with_native_scale_factor(ScaleFactor::new(1.0).unwrap())
+        .with_presentation_scale_factor(ScaleFactor::new(1.0).unwrap())
+        .with_input(NativeWindowInputState::ReceivesInput, None)
+        .with_presentation(NativeWindowPresentationState::Visible)
+}
+
+fn refresh_native_motion_facts(session: &mut DockspaceSession, binding: NativeSurfaceBinding) {
+    session
+        .report_managed_native_snapshot(
+            [(binding, native_motion_facts())],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    native_motion_frame(session).commit().unwrap();
+}
+
+fn native_motion_fixture() -> (DockspaceSession, NativeSurfaceBinding, Sample) {
     let mut policy = DockPolicy::default();
     policy.set_allow_native_surfaces(true);
     let mut session = DockspaceSession::from_layout(split_layout(), policy).unwrap();
@@ -482,20 +501,47 @@ fn native_visibility_reflow() -> (DockspaceSession, NativeSurfaceBinding) {
     let [binding] = registered.native_bindings() else {
         panic!("the external root must have one native binding");
     };
-    let facts = NativeWindowFacts::live()
-        .with_content_size(PhysicalSize::new(960.0, 600.0).unwrap())
-        .with_native_scale_factor(ScaleFactor::new(1.0).unwrap())
-        .with_presentation_scale_factor(ScaleFactor::new(1.0).unwrap())
-        .with_input(NativeWindowInputState::ReceivesInput, None)
-        .with_presentation(NativeWindowPresentationState::Visible);
-    session
-        .report_managed_native_snapshot([(*binding, facts)], NativeWorkAreaRoster::Unknown)
-        .unwrap();
-    native_motion_frame(&mut session).commit().unwrap();
-    let (_, output) = paint(&mut session, motion(0));
+    refresh_native_motion_facts(&mut session, *binding);
+    let (initial, output) = paint(&mut session, motion(0));
     present(&mut session, output);
+    (session, *binding, initial)
+}
+
+fn native_visibility_reflow() -> (DockspaceSession, NativeSurfaceBinding) {
+    let (mut session, binding, _) = native_motion_fixture();
     start_visibility_reflow(&mut session);
-    (session, *binding)
+    (session, binding)
+}
+
+#[test]
+fn native_observation_refresh_preserves_layout_motion_at_start_and_during_retarget() {
+    let (mut session, binding, initial) = native_motion_fixture();
+    refresh_native_motion_facts(&mut session, binding);
+    set_visibility(&mut session, C, false);
+    let (start, output) = paint(&mut session, motion(1000));
+    assert_eq!(start.panes[&A], initial.panes[&A]);
+    assert!(session.surface_motion_is_active(SURFACE));
+    present(&mut session, output);
+
+    let (middle, old_output) = paint(&mut session, motion(1080));
+    assert_ne!(middle.panes[&A], initial.panes[&A]);
+    // Leave this intermediate frame unconfirmed. The in-flight trajectory owns
+    // the current sampled pose, while the previous frame was actually shown.
+    refresh_native_motion_facts(&mut session, binding);
+    set_visibility(&mut session, C, true);
+    let (redirected, new_output) = paint(&mut session, motion(1080));
+    assert_eq!(redirected.panes[&A], middle.panes[&A]);
+    assert!(session.surface_motion_is_active(SURFACE));
+    session
+        .report_surface_presentation(old_output, SurfacePresentationResult::Dropped)
+        .unwrap();
+    present(&mut session, new_output);
+
+    let (settled, output) = paint(&mut session, motion(2000));
+    assert_eq!(settled.panes, initial.panes);
+    assert!(settled.partition);
+    assert!(!session.surface_motion_is_active(SURFACE));
+    present(&mut session, output);
 }
 
 fn minimize_window(session: &mut DockspaceSession, binding: NativeSurfaceBinding) {

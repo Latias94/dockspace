@@ -174,11 +174,11 @@ impl DockEngine {
             if !matches!(
                 ready.coordinate_capture(),
                 SurfaceCoordinateCapture::NativeReady { coordinates: captured, .. }
-                    if captured == local
+                    if captured.same_projection_authority(local)
                         // Destruction revokes the placement's live generation without
                         // changing the geometry which measured its recovery minimums.
                         || destroyed
-                            && captured.with_generation(local.coordinate_generation()) == local
+                            && captured.with_generation(local.coordinate_generation()).same_projection_authority(local)
             ) {
                 return false;
             }

@@ -200,7 +200,11 @@ impl DockEngine {
             .scene()
             .surface(surface)
             .and_then(SurfaceScene::confirmed_presentation)
-            .filter(|scene| scene.coordinate_capture() == coordinates)
+            .filter(|scene| {
+                scene
+                    .coordinate_capture()
+                    .same_projection_authority(coordinates)
+            })
             .filter(|scene| scene.plan().bounds() == target.bounds());
         let has_composition = |plan: &PresentationPlan| {
             plan.layout_facts().is_some_and(|facts| {
@@ -262,7 +266,7 @@ impl DockEngine {
             })
             .collect();
         let continuing = old.filter(|state| {
-            state.coordinates == coordinates
+            state.coordinates.same_projection_authority(coordinates)
                 && state.target.bounds() == target.bounds()
                 && state.belongs_to_epoch(self.version.epoch())
         });

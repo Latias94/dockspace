@@ -3,8 +3,9 @@
 use dockspace::close::{CloseDecision, DeferredCloseDecision, DeferredCloseToken};
 use dockspace::geometry::{LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor};
 use dockspace::model::{
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId,
-    NativeWindowPlacement, RootId, SurfaceId,
+    DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
+    DockspaceSurfaceLayout, FloatingPresentationId, ItemId, NativeWindowPlacement, RootId,
+    SurfaceId,
 };
 use dockspace::policy::{CloseCapability, DockPolicy};
 use dockspace::runtime::{
@@ -123,15 +124,26 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_child_contained(None)
+    }
+
+    fn with_child_contained(mut contained: Option<DockspaceContainedLayout>) -> Self {
         let layout =
             DockspaceLayout::new([A, B, CHILD].into_iter().zip(ITEMS).map(|(surface, item)| {
-                DockspaceSurfaceLayout::new(
+                let layout = DockspaceSurfaceLayout::new(
                     surface,
                     DockspaceRootLayout::new(
                         RootId::new(surface.get()),
                         DockspaceNode::central_tabs([item]),
                     ),
-                )
+                );
+                if surface == CHILD
+                    && let Some(contained) = contained.take()
+                {
+                    layout.with_contained(contained)
+                } else {
+                    layout
+                }
             }))
             .unwrap();
         let mut policy = DockPolicy::default();
@@ -856,6 +868,49 @@ fn shared_window_child_recovery_uses_its_own_b_anchor_and_keeps_a_hosted() {
         host.session.view().item(ITEMS[0]).is_some()
             && host.session.view().item(ITEMS[1]).is_some()
     );
+}
+
+#[test]
+fn child_destruction_recovers_measured_contained_roots_after_an_unpainted_observation() {
+    let floating = FloatingPresentationId::new(4);
+    let root = RootId::new(4);
+    let item = ItemId::new(4);
+    let mut host = Harness::with_child_contained(Some(DockspaceContainedLayout::new(
+        floating,
+        DockspaceRootLayout::new(root, DockspaceNode::tabs([item])),
+        LogicalRect::new(18.0, 34.0, 160.0, 110.0).unwrap(),
+    )));
+    let child = host.create_child();
+    let presentation = host.session.presented_surface(CHILD).unwrap();
+    host.session
+        .report_managed_native_snapshot(
+            [(host.window, root_facts()), (child.window(), child_facts())],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    idle(&mut host.session);
+    assert_eq!(host.session.presented_surface(CHILD), Some(presentation));
+
+    host.session
+        .report_managed_native_snapshot(
+            [
+                (host.window, root_facts()),
+                (child.window(), NativeWindowFacts::destroyed()),
+            ],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    let recovered = idle(&mut host.session);
+    assert!(
+        recovered.workspace_changed(),
+        "child recovery must publish: {recovered:?}"
+    );
+    assert!(host.session.view().surface(CHILD).is_none());
+    let view = host.session.view();
+    let restored = view.item(item).unwrap();
+    assert_eq!(restored.surface(), B);
+    assert_eq!(restored.root(), root);
+    assert_eq!(restored.contained(), Some(floating));
 }
 
 #[test]

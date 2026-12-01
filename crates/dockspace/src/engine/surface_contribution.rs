@@ -333,7 +333,11 @@ impl DockEngine {
         let matching_candidate = self
             .scene()
             .ready_candidate(surface)
-            .filter(|candidate| candidate.coordinate_capture() == token.coordinates)
+            .filter(|candidate| {
+                candidate
+                    .coordinate_capture()
+                    .same_projection_authority(token.coordinates)
+            })
             .filter(|candidate| {
                 candidate.plan().layout_facts().is_some_and(|layout| {
                     layout.config() == &self.presentation_authority.presentation_config
