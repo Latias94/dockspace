@@ -7,6 +7,37 @@ const shimmer = page => page.locator('.demo-progress-shimmer');
 const darkMode = page => page.locator('#dockspace-canvas').evaluate(canvas =>
   JSON.parse(canvas.dataset.dockspaceState ?? 'null')?.darkMode);
 
+const installDemoFrameGate = page => page.addInitScript(() => {
+  const requestFrame = window.requestAnimationFrame.bind(window);
+  const cancelFrame = window.cancelAnimationFrame.bind(window);
+  const held = new Map();
+  let holding = false;
+  let nextId = -1;
+  window.requestAnimationFrame = callback => {
+    if (!holding) return requestFrame(callback);
+    const id = nextId--;
+    held.set(id, callback);
+    return id;
+  };
+  window.cancelAnimationFrame = id => {
+    if (!held.delete(id) && id >= 0) cancelFrame(id);
+  };
+  const flush = time => {
+    for (const [id, callback] of [...held]) {
+      if (held.delete(id)) callback(time);
+    }
+  };
+  window.demoFrames = {
+    hold: () => { holding = true; },
+    pending: () => held.size,
+    flush: () => flush(performance.now()),
+    resume: () => requestFrame(time => {
+      holding = false;
+      flush(time);
+    }),
+  };
+});
+
 test('a pending download shows its stage and offers a retry when it takes longer', async ({ page }) => {
   let resume;
   const pending = new Promise(resolve => { resume = resolve; });
@@ -574,9 +605,102 @@ test('a WebGPU device loss before first frame replaces the canvas and falls back
   expect(errors).toEqual([]);
 });
 
+test('WebGL2 loss during initialization waits for restoration on the same canvas', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    // Lose the real context during its first acquisition, and deliver the native
+    // notification to the host only after startup had a chance to see the loss itself.
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      const gl = getContext.call(this, type, ...args);
+      if (gl && type === 'webgl2' && this.id === 'dockspace-canvas' && !window.demoContextLoss) {
+        this.addEventListener('webglcontextlost', event => {
+          if (!event.isTrusted) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          window.withheldContextLoss = true;
+        }, true);
+        const extension = gl.getExtension('WEBGL_lose_context');
+        window.demoContextLoss = { element: this, gl, extension };
+        extension.loseContext();
+      }
+      return gl;
+    };
+  });
+  await page.goto('demo/egui/?renderer=webgl&test=1');
+  const canvas = page.locator('#dockspace-canvas');
+  await expect.poll(() => page.evaluate(() => window.withheldContextLoss)).toBe(true);
+  expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(true);
+  await expect(status(page)).toHaveAttribute('data-state', 'recovering');
+  await expect(loading(page)).toBeVisible();
+  await expect(canvas).not.toHaveAttribute('data-dockspace-state');
+
+  await page.evaluate(() => {
+    const { element } = window.demoContextLoss;
+    element.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true }));
+    element.dispatchEvent(new WebGLContextEvent('webglcontextrestored'));
+  });
+  await expect(status(page)).toHaveAttribute('data-state', 'recovering');
+  expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(true);
+  await page.evaluate(() => window.demoContextLoss.extension.restoreContext());
+  await expect(status(page)).toHaveAttribute('data-state', 'ready');
+  await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'false');
+  await expect(loading(page)).toBeHidden();
+  expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('WebGL2 loss before the queued first redraw does not submit a frame', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await installDemoFrameGate(page);
+  await page.addInitScript(() => {
+    // Begin holding redraws at renderer initialization, before the first redraw is requested.
+    const info = console.info.bind(console);
+    console.info = (...args) => {
+      if (args[0] === 'Dockspace renderer initialized: WebGL2' && !window.demoContextLoss) {
+        const element = document.getElementById('dockspace-canvas');
+        const gl = element.getContext('webgl2');
+        window.demoContextLoss = { element, gl, extension: gl.getExtension('WEBGL_lose_context') };
+        window.demoFrames.hold();
+      }
+      info(...args);
+    };
+  });
+  await page.goto('demo/egui/?renderer=webgl&test=1');
+  const canvas = page.locator('#dockspace-canvas');
+  await expect.poll(() => page.evaluate(() => window.demoFrames.pending())).toBeGreaterThan(0);
+  await expect(canvas).not.toHaveAttribute('data-dockspace-state');
+
+  const redraw = await page.evaluate(() => {
+    const { element, gl, extension } = window.demoContextLoss;
+    extension.loseContext();
+    const lost = gl.isContextLost();
+    // Run the queued attempt in this task, ahead of the canvas notification.
+    let error = null;
+    try { window.demoFrames.flush(); } catch (failure) { error = String(failure); }
+    return { lost, error, painted: element.hasAttribute('data-dockspace-state') };
+  });
+  expect(redraw).toEqual({ lost: true, error: null, painted: false });
+  await expect(status(page)).toHaveAttribute('data-state', 'recovering');
+  await expect(loading(page)).toBeVisible();
+  await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'true');
+
+  await page.evaluate(() => {
+    window.demoFrames.resume();
+    window.demoContextLoss.extension.restoreContext();
+  });
+  await expect(status(page)).toHaveAttribute('data-state', 'ready');
+  await expect(canvas).toHaveAttribute('data-dockspace-state', /"frames":/);
+  expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test('WebGL2 context restoration replays textures and keeps the workbench interactive', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  await installDemoFrameGate(page);
   await page.addInitScript(() => {
     window.fontAtlasUploads = 0;
     const texSubImage2D = WebGL2RenderingContext.prototype.texSubImage2D;
@@ -601,11 +725,21 @@ test('WebGL2 context restoration replays textures and keeps the workbench intera
         y: box.y + (top + bottom) / 2 * pixelsPerPoint * box.height / element.height,
       };
     });
-    await page.mouse.click(point.x, point.y);
-    await expect.poll(async () => (await snapshot()).editorFocused).toBe(true);
-    await page.keyboard.press('ControlOrMeta+End');
+    // Focus can survive recovery, so the focus bit alone cannot acknowledge this click.
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    await expect.poll(async () => (await snapshot()).input.primaryDown).toBe(true);
+    await page.mouse.up();
+    await expect.poll(async () => {
+      const { editorFocused, input } = await snapshot();
+      return editorFocused && !input.primaryDown;
+    }).toBe(true);
+    const previous = (await snapshot()).editorText;
     await page.keyboard.type(text);
-    await expect.poll(async () => (await snapshot()).editorText).toContain(text);
+    await expect.poll(async () => {
+      const actual = (await snapshot()).editorText;
+      return actual.includes(text) ? actual.replace(text, '') : null;
+    }).toBe(previous);
   };
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
@@ -626,16 +760,32 @@ test('WebGL2 context restoration replays textures and keeps the workbench intera
   expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(true);
   await expect(page.getByRole('button', { name: 'Retry loading' })).toBeHidden();
   await expect(page.getByRole('textbox', { name: 'Diagnostics' })).toBeHidden();
+  const lostFrames = (await snapshot()).frames;
+  const lostUploads = await page.evaluate(() => window.fontAtlasUploads);
 
-  await page.evaluate(() => window.demoContextLoss.extension.restoreContext());
+  await page.evaluate(() => {
+    window.demoFrames.hold();
+    window.demoContextLoss.extension.restoreContext();
+  });
+  await expect.poll(() => page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(false);
+  await expect.poll(() => page.evaluate(() => window.demoFrames.pending())).toBeGreaterThan(0);
+  await expect(status(page)).toHaveAttribute('data-state', 'recovering');
+  await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'true');
+  expect((await snapshot()).frames).toBe(lostFrames);
+  expect(await page.evaluate(() => window.fontAtlasUploads)).toBe(lostUploads);
+  await page.evaluate(() => window.demoFrames.resume());
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
   await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'false');
-  await expect.poll(async () => (await snapshot()).frames).toBeGreaterThan(before.frames);
+  await expect.poll(async () => (await snapshot()).frames).toBeGreaterThan(lostFrames);
   expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
   expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(false);
-  expect(await page.evaluate(() => window.fontAtlasUploads)).toBeGreaterThan(uploadsBefore);
+  expect(await page.evaluate(() => window.fontAtlasUploads)).toBeGreaterThan(lostUploads);
   expect((await snapshot()).editorText).toBe(before.editorText);
+  await canvas.evaluate(element => {
+    element.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true }));
+  });
+  await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await typeIntoEditor('// after graphics recovery');
   expect(errors).toEqual([]);
 });

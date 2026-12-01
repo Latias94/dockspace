@@ -334,6 +334,7 @@ impl Workbench {
 impl WinitApp for Workbench {
     fn renderer_backend_ready(&mut self, backend: &'static str) {
         self.panes.set_runtime_backend(backend);
+        self.ready = false;
     }
 
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {

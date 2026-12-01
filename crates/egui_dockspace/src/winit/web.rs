@@ -1,7 +1,7 @@
 //! Browser startup and asynchronous GPU initialization for a single canvas.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     pin::pin,
     rc::Rc,
     sync::Arc,
@@ -13,7 +13,7 @@ use egui_wgpu::wgpu;
 use futures_util::future::{AbortHandle, Abortable, Either, select};
 use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{Event, HtmlCanvasElement};
+use web_sys::{Event, HtmlCanvasElement, WebGl2RenderingContext, WebGlContextAttributes};
 use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
@@ -79,6 +79,7 @@ impl WebOptions {
 enum InitOutcome {
     Ready(WgpuRenderer),
     RetryWebGlOnFreshCanvas(WinitError),
+    AwaitWebGlRestore,
     Failed(WinitError),
 }
 
@@ -96,6 +97,7 @@ async fn initialize_renderer(
     window: Arc<Window>,
     clear_color: egui::Color32,
     renderer: WebRenderer,
+    webgl: &WebGlContext,
     generation: u64,
     proxy: EventLoopProxy<UserEvent>,
 ) -> InitOutcome {
@@ -139,6 +141,10 @@ async fn initialize_renderer(
                 &"WebGPU requires a secure context (HTTPS or localhost). Using WebGL2.".into(),
             );
         }
+    }
+    webgl.acquire();
+    if webgl.observe().lost {
+        return InitOutcome::AwaitWebGlRestore;
     }
     let canvas_claimed = Cell::new(false);
     match initialize_backend(
@@ -209,8 +215,52 @@ async fn initialize_backend(
     }
 }
 
-struct WebGlContextGuard {
+#[derive(Clone, Copy, Default)]
+struct WebGlContextStatus {
+    loss_epoch: u64,
+    lost: bool,
+}
+
+struct WebGlContext {
     canvas: HtmlCanvasElement,
+    handle: OnceCell<WebGl2RenderingContext>,
+    status: Cell<WebGlContextStatus>,
+}
+
+impl WebGlContext {
+    fn acquire(&self) {
+        if self.handle.get().is_some() {
+            return;
+        }
+        // Match the attributes used by wgpu's WebGL2 canvas surface. Adapter
+        // discovery assumes a live context, so check it before handing off.
+        let attributes = WebGlContextAttributes::new();
+        attributes.set_antialias(false);
+        if let Ok(Some(handle)) = self
+            .canvas
+            .get_context_with_context_options("webgl2", &attributes)
+            && let Ok(handle) = handle.dyn_into()
+        {
+            let _ = self.handle.set(handle);
+        }
+    }
+
+    fn observe(&self) -> WebGlContextStatus {
+        let mut status = self.status.get();
+        if let Some(handle) = self.handle.get() {
+            let lost = handle.is_context_lost();
+            if lost && !status.lost {
+                status.loss_epoch += 1;
+            }
+            status.lost = lost;
+            self.status.set(status);
+        }
+        status
+    }
+}
+
+struct WebGlContextGuard {
+    context: Rc<WebGlContext>,
     lost: Closure<dyn FnMut(Event)>,
     restored: Closure<dyn FnMut(Event)>,
 }
@@ -220,45 +270,50 @@ impl WebGlContextGuard {
         canvas: HtmlCanvasElement,
         window: WindowId,
         proxy: EventLoopProxy<UserEvent>,
-    ) -> Option<Self> {
+    ) -> Self {
+        let context = Rc::new(WebGlContext {
+            canvas,
+            handle: OnceCell::new(),
+            status: Cell::default(),
+        });
+        let lost_context = Rc::clone(&context);
         let lost_proxy = proxy.clone();
         let lost = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
             event.prevent_default();
-            let _ = lost_proxy.send_event(UserEvent::WebGlContextLost(window));
+            lost_context.observe();
+            let _ = lost_proxy.send_event(UserEvent::WebGlContextChanged(window));
         });
+        let restored_context = Rc::clone(&context);
         let restored = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
-            let _ = proxy.send_event(UserEvent::WebGlContextRestored(window));
+            restored_context.observe();
+            let _ = proxy.send_event(UserEvent::WebGlContextChanged(window));
         });
         let guard = Self {
-            canvas,
+            context,
             lost,
             restored,
         };
+        let canvas = &guard.context.canvas;
+        let _ = canvas.add_event_listener_with_callback(
+            "webglcontextlost",
+            guard.lost.as_ref().unchecked_ref(),
+        );
+        let _ = canvas.add_event_listener_with_callback(
+            "webglcontextrestored",
+            guard.restored.as_ref().unchecked_ref(),
+        );
         guard
-            .canvas
-            .add_event_listener_with_callback(
-                "webglcontextlost",
-                guard.lost.as_ref().unchecked_ref(),
-            )
-            .ok()?;
-        guard
-            .canvas
-            .add_event_listener_with_callback(
-                "webglcontextrestored",
-                guard.restored.as_ref().unchecked_ref(),
-            )
-            .ok()?;
-        Some(guard)
     }
 }
 
 impl Drop for WebGlContextGuard {
     fn drop(&mut self) {
-        let _ = self.canvas.remove_event_listener_with_callback(
+        let canvas = &self.context.canvas;
+        let _ = canvas.remove_event_listener_with_callback(
             "webglcontextlost",
             self.lost.as_ref().unchecked_ref(),
         );
-        let _ = self.canvas.remove_event_listener_with_callback(
+        let _ = canvas.remove_event_listener_with_callback(
             "webglcontextrestored",
             self.restored.as_ref().unchecked_ref(),
         );
@@ -321,6 +376,7 @@ pub fn run_web(
         on_error,
         window: None,
         webgl_context_guard: None,
+        last_webgl_loss: 0,
         generation: 0,
         repaint: RepaintScheduler::default(),
         has_presented: false,
@@ -331,10 +387,9 @@ pub fn run_web(
 
 enum UserEvent {
     Repaint(RepaintRequest),
-    GpuReady,
+    GpuReady(u64),
     DeviceLost { generation: u64, reason: String },
-    WebGlContextLost(WindowId),
-    WebGlContextRestored(WindowId),
+    WebGlContextChanged(WindowId),
 }
 
 struct CanvasWindow {
@@ -417,6 +472,7 @@ struct Runner<A, E> {
     on_error: E,
     window: Option<WebWindow>,
     webgl_context_guard: Option<WebGlContextGuard>,
+    last_webgl_loss: u64,
     generation: u64,
     repaint: RepaintScheduler,
     has_presented: bool,
@@ -432,8 +488,11 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                     .with_canvas(Some(self.options.canvas.clone())),
             )?,
         );
-        self.webgl_context_guard =
+        let guard =
             WebGlContextGuard::attach(self.options.canvas.clone(), window.id(), self.proxy.clone());
+        let webgl = Rc::clone(&guard.context);
+        self.webgl_context_guard = Some(guard);
+        self.last_webgl_loss = 0;
         let integration = WinitIntegration::new(self.context.clone(), &window, event_loop);
         self.initialize(
             event_loop,
@@ -442,11 +501,17 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 window,
                 textures,
             },
+            webgl,
         );
         Ok(())
     }
 
-    fn initialize(&mut self, event_loop: &ActiveEventLoop, canvas: CanvasWindow) {
+    fn initialize(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        canvas: CanvasWindow,
+        webgl: Rc<WebGlContext>,
+    ) {
         self.generation += 1;
         let generation = self.generation;
         let result = Rc::new(RefCell::new(None));
@@ -468,6 +533,7 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 window,
                 clear_color,
                 renderer,
+                &webgl,
                 generation,
                 proxy.clone(),
             );
@@ -475,7 +541,7 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 && let Some(completion) = completion.upgrade()
             {
                 completion.replace(Some(outcome));
-                let _ = proxy.send_event(UserEvent::GpuReady);
+                let _ = proxy.send_event(UserEvent::GpuReady(generation));
             }
         });
     }
@@ -500,7 +566,10 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
         }
     }
 
-    fn finish_initialization(&mut self, event_loop: &ActiveEventLoop) {
+    fn finish_initialization(&mut self, event_loop: &ActiveEventLoop, generation: u64) {
+        if generation != self.generation || self.sync_webgl_context(event_loop) {
+            return;
+        }
         let Some(WebWindow::Initializing(state)) = &self.window else {
             return;
         };
@@ -529,7 +598,7 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
                 self.fallback_to_webgl(event_loop, error);
             }
             Some(InitOutcome::Failed(error)) => self.fail(event_loop, error),
-            None => {}
+            Some(InitOutcome::AwaitWebGlRestore) | None => {}
         }
     }
 
@@ -547,7 +616,8 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
         reason: String,
     ) {
         if generation != self.generation
-            || matches!(self.window, None | Some(WebWindow::ContextLost(_)))
+            || self.sync_webgl_context(event_loop)
+            || self.window.is_none()
         {
             return;
         }
@@ -566,28 +636,39 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
         }
     }
 
-    fn handle_webgl_context_lost(&mut self, id: WindowId) {
-        if self
+    // A loss invalidates the renderer even if the browser already restored the
+    // context before winit drained its queued notifications.
+    fn sync_webgl_context(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(guard) = &self.webgl_context_guard else {
+            return false;
+        };
+        let status = guard.context.observe();
+        if status.loss_epoch != self.last_webgl_loss {
+            self.last_webgl_loss = status.loss_epoch;
+            if let Some(state) = self.window.take() {
+                self.window = Some(WebWindow::ContextLost(state.into_canvas()));
+                self.active_renderer = WebRenderer::WebGl;
+                self.has_presented = false;
+            }
+        }
+        if status.lost {
+            return true;
+        }
+        let Some(WebWindow::ContextLost(canvas)) = self
             .window
-            .as_ref()
-            .is_some_and(|state| state.id() == id && !matches!(state, WebWindow::ContextLost(_)))
-            && let Some(state) = self.window.take()
-        {
-            self.window = Some(WebWindow::ContextLost(state.into_canvas()));
-            self.active_renderer = WebRenderer::WebGl;
-            self.has_presented = false;
-        }
-    }
-
-    fn handle_webgl_context_restored(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
-        if matches!(&self.window, Some(WebWindow::ContextLost(state)) if state.window.id() == id)
-            && let Some(WebWindow::ContextLost(state)) = self.window.take()
-        {
-            self.initialize(event_loop, state);
-        }
+            .take_if(|state| matches!(state, WebWindow::ContextLost(_)))
+        else {
+            return false;
+        };
+        let webgl = Rc::clone(&guard.context);
+        self.initialize(event_loop, canvas, webgl);
+        true
     }
 
     fn handle_initial_present_failure(&mut self, event_loop: &ActiveEventLoop, reason: DropReason) {
+        if self.sync_webgl_context(event_loop) {
+            return;
+        }
         let backend = match self.active_renderer {
             WebRenderer::Auto => "WebGPU",
             WebRenderer::WebGl => "WebGL2",
@@ -607,6 +688,9 @@ impl<A: WinitApp, E: FnMut(WinitError)> Runner<A, E> {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if self.sync_webgl_context(event_loop) {
+            return;
+        }
         let Some(WebWindow::Ready(state)) = &mut self.window else {
             return;
         };
@@ -700,13 +784,14 @@ impl<A: WinitApp, E: FnMut(WinitError)> ApplicationHandler<UserEvent> for Runner
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::GpuReady => self.finish_initialization(event_loop),
+            UserEvent::GpuReady(generation) => self.finish_initialization(event_loop, generation),
             UserEvent::DeviceLost { generation, reason } => {
                 self.handle_device_lost(event_loop, generation, reason);
             }
-            UserEvent::WebGlContextLost(id) => self.handle_webgl_context_lost(id),
-            UserEvent::WebGlContextRestored(id) => {
-                self.handle_webgl_context_restored(event_loop, id)
+            UserEvent::WebGlContextChanged(id) => {
+                if self.window.as_ref().is_some_and(|state| state.id() == id) {
+                    self.sync_webgl_context(event_loop);
+                }
             }
             UserEvent::Repaint(request) => {
                 request_current_root_repaint(request, &self.context, &mut self.repaint);

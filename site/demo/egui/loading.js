@@ -38,15 +38,13 @@ if (document.fullscreenEnabled && typeof stage.requestFullscreen === 'function')
 }
 
 let slowTimer;
-let suspendedStatus;
+
+function isCanvasContextEvent(event) {
+  return event.isTrusted && event.target === document.getElementById('dockspace-canvas');
+}
 
 stage.addEventListener('webglcontextlost', event => {
-  if (event.target.id !== 'dockspace-canvas' || suspendedStatus || status.dataset.state === 'error') return;
-  suspendedStatus = {
-    state: status.dataset.state,
-    message: status.textContent,
-    detail: detail.textContent,
-  };
+  if (!isCanvasContextEvent(event) || status.dataset.state === 'error') return;
   clearTimeout(slowTimer);
   status.textContent = 'Graphics context lost — waiting for browser to restore…';
   status.dataset.state = 'recovering';
@@ -58,15 +56,14 @@ stage.addEventListener('webglcontextlost', event => {
 }, true);
 
 stage.addEventListener('webglcontextrestored', event => {
-  if (event.target.id !== 'dockspace-canvas' || !suspendedStatus) return;
-  const previous = suspendedStatus;
-  suspendedStatus = undefined;
-  if (status.dataset.state !== 'recovering') return;
-  status.textContent = previous.message;
-  status.dataset.state = previous.state;
-  detail.textContent = previous.detail;
-  if (previous.state === 'loading') scheduleSlowHint(loading.dataset.phase);
+  if (!isCanvasContextEvent(event) || status.dataset.state !== 'recovering') return;
+  status.textContent = 'Restoring graphics…';
+  if (!loading.hidden) detail.textContent = status.textContent;
 }, true);
+
+function isLoading() {
+  return status.dataset.state === 'loading';
+}
 
 function isSettled() {
   return status.dataset.state === 'ready' || status.dataset.state === 'error';
@@ -74,9 +71,9 @@ function isSettled() {
 
 function scheduleSlowHint(phase) {
   clearTimeout(slowTimer);
-  if (isSettled() || document.hidden) return;
+  if (!isLoading() || document.hidden) return;
   slowTimer = setTimeout(() => {
-    if (isSettled() || document.hidden) return;
+    if (!isLoading() || document.hidden) return;
     hint.textContent = phase === 'graphics'
       ? 'Graphics startup is taking longer than usual. Try WebGL2, or check graphics acceleration in your browser settings.'
       : phase === 'download' || phase === 'bootstrap'
@@ -89,7 +86,7 @@ function scheduleSlowHint(phase) {
 }
 
 function onVisibilityChange() {
-  if (isSettled() || suspendedStatus) return;
+  if (!isLoading()) return;
   if (document.hidden) {
     clearTimeout(slowTimer);
   } else if (hint.hidden) {
@@ -132,7 +129,7 @@ function cleanupStartupListeners() {
 }
 
 function setPhase(phase, label, description) {
-  if (isSettled()) return;
+  if (!isLoading()) return;
   loading.dataset.phase = phase;
   phaseLabel.textContent = label;
   status.textContent = label;
@@ -172,7 +169,7 @@ async function compileWasm() {
   const expected = Number(document.querySelector('meta[name="dockspace-wasm-bytes"]').content);
   let received = 0;
   const updateProgress = () => {
-    if (isSettled()) return;
+    if (!isLoading()) return;
     if (expected > 0) {
       const value = Math.min(downloadShare, Math.floor(received / expected * downloadShare));
       progress.value = value;
