@@ -305,8 +305,11 @@ fn tab_reorder_shows_the_insertion_gap_and_neighbor_titles() {
         DockspaceRootLayout::new(ROOT, DockspaceNode::central_tabs([FIRST, SECOND, THIRD])),
     )])
     .unwrap();
+    let marker_color = egui::Color32::from_rgb(13, 199, 137);
+    let mut style = instrumented_style();
+    style.visuals.drop_border_color = Some(marker_color);
     let mut dockspace = Dockspace::builder("product-insertion-feedback", layout)
-        .style(instrumented_style())
+        .style(style)
         .build()
         .unwrap();
     let mut panes = Box::new(FeedbackPanes::default());
@@ -329,7 +332,6 @@ fn tab_reorder_shows_the_insertion_gap_and_neighbor_titles() {
         &mut panes,
         vec![Event::PointerMoved(source + vec2(16.0, 8.0))],
     );
-    let drop_fill = dockspace.style().visuals.drop_fill.unwrap();
     let preview = settle_until(6, || {
         let frame = run_pane_frame(
             &context,
@@ -337,11 +339,10 @@ fn tab_reorder_shows_the_insertion_gap_and_neighbor_titles() {
             &mut panes,
             vec![Event::PointerMoved(target)],
         );
-        let insertion_marker = rects_with_fill(&frame.output, &[drop_fill])
+        let insertion_marker = rects_with_fill(&frame.output, &[marker_color])
             .iter()
             .any(|rect| {
-                rect.width() > 0.0
-                    && rect.width() < rect.height()
+                (2.5..=3.0).contains(&rect.width())
                     && rect.height() >= b.height() * 0.5
                     && b.union(c).expand(4.0).contains(rect.center())
             });

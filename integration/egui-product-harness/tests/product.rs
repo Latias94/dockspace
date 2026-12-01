@@ -1023,15 +1023,13 @@ fn visual_override_wins_without_detaching_unspecified_theme_tokens() {
 }
 
 #[test]
-fn default_splitter_visuals_follow_egui_response_state() {
+fn default_splitter_emphasis_waits_for_hover_and_applies_immediately_during_drag() {
     let context = Context::default();
     let idle = egui::Color32::from_rgb(19, 29, 39);
     let hovered = egui::Color32::from_rgb(61, 127, 149);
-    let active = egui::Color32::from_rgb(191, 97, 53);
     let mut visuals = egui::Visuals::dark();
     visuals.extreme_bg_color = idle;
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.0, hovered);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(3.0, active);
+    visuals.selection.stroke = egui::Stroke::new(2.0, hovered);
     context.set_visuals(visuals);
     let mut dockspace = Dockspace::builder("product-response-splitter", split_layout())
         .build()
@@ -1048,15 +1046,44 @@ fn default_splitter_visuals_follow_egui_response_state() {
         &mut panes,
         vec![Event::PointerMoved(point)],
     );
-    assert!(rect_fill_count(&hovered_output.output, hovered) > 0);
+    assert_eq!(rect_fill_count(&hovered_output.output, hovered), 0);
+    assert_eq!(
+        splitter_rect(&hovered_output.output, idle, hovered),
+        splitter
+    );
 
-    let active_output = run_frame(
+    let dragging = run_frame(
         &context,
         &mut dockspace,
         &mut panes,
-        vec![pointer_button(point, true)],
+        vec![
+            pointer_button(point, true),
+            Event::PointerMoved(point + vec2(8.0, 0.0)),
+        ],
     );
-    assert!(rect_fill_count(&active_output.output, active) > 0);
+    assert!(rect_fill_count(&dragging.output, hovered) > 0);
+    assert!(splitter_rect(&dragging.output, idle, hovered).width() > splitter.width());
+    assert!(dockspace.has_active_gesture());
+    let moved = point + vec2(8.0, 0.0);
+    run_frame(
+        &context,
+        &mut dockspace,
+        &mut panes,
+        vec![pointer_button(moved, false)],
+    );
+
+    // A complete dwell and transition uses the same hover color and widened divider.
+    for _ in 0..18 {
+        run_frame(
+            &context,
+            &mut dockspace,
+            &mut panes,
+            vec![Event::PointerMoved(moved)],
+        );
+    }
+    let hovered_output = run_frame(&context, &mut dockspace, &mut panes, Vec::new());
+    assert!(rect_fill_count(&hovered_output.output, hovered) > 0);
+    assert!(splitter_rect(&hovered_output.output, idle, hovered).width() > splitter.width());
 }
 
 #[test]
@@ -2333,7 +2360,7 @@ fn default_features_keyboard_navigation_keeps_tab_focus_with_selection() {
 }
 
 #[test]
-fn tab_drag_uses_egui_grab_cursors() {
+fn tab_uses_the_default_cursor_until_a_drag_begins() {
     let context = Context::default();
     context.enable_accesskit();
     let mut dockspace = Dockspace::builder("product-tab-drag-cursors", layout())
@@ -2353,7 +2380,7 @@ fn tab_drag_uses_egui_grab_cursors() {
     );
     assert_eq!(
         hovered.output.platform_output.cursor_icon,
-        egui::CursorIcon::Grab
+        egui::CursorIcon::Default
     );
 
     let _ = run_frame(
