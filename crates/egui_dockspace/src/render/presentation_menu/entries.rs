@@ -206,6 +206,13 @@ pub(super) fn prepare(
 }
 
 impl PreparedMenu {
+    pub(super) fn use_touch_float_label(&mut self) {
+        let kind = DockMenuItemKind::Presentation(DockspacePresentationCommandKind::Float);
+        if let Some(item) = self.menu.items.iter_mut().find(|item| item.kind() == kind) {
+            item.label = "Float".to_owned();
+        }
+    }
+
     fn command(
         &mut self,
         kind: DockMenuItemKind,
@@ -238,6 +245,7 @@ impl PreparedMenu {
         ui: &mut Ui,
         row_namespace: Id,
         ui_enabled: bool,
+        touch: bool,
         entries: &mut Vec<(Response, MenuAction)>,
     ) {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
@@ -277,6 +285,7 @@ impl PreparedMenu {
                 &item,
                 action.as_ref(),
                 ui_enabled,
+                touch,
             );
             if response.enabled()
                 && let Some(action) = action
@@ -294,6 +303,7 @@ fn paint_item(
     item: &DockMenuItem,
     action: Option<&MenuAction>,
     ui_enabled: bool,
+    touch: bool,
 ) -> Response {
     let submenu = matches!(
         item.kind(),
@@ -304,6 +314,9 @@ fn paint_item(
     let response = ui
         .scope_builder(UiBuilder::new().scope_id(id), |ui| {
             let mut button = Button::new(item.label.as_str()).wrap();
+            if touch {
+                button = button.min_size(egui::Vec2::splat(44.0));
+            }
             if submenu {
                 button = button.right_text("›");
             }

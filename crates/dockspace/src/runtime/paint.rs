@@ -59,6 +59,7 @@ mod tab_commands;
 mod tab_input;
 mod tabs;
 mod tabs_group_commands;
+mod touch_feedback;
 pub use super::local_action::{
     DeferredSurfaceAction, PreparedSurfaceAction, SurfaceContainedResizeAdjustment,
     SurfaceSplitterAdjustment, SurfaceTabInput, SurfaceTabListInput, SurfaceTabListNavigation,
@@ -103,6 +104,7 @@ pub use tabs::{
     TabPaintRecord, TabStripMemberPaintRecord, TabStripMemberVisibility, TabsPaintRecord,
 };
 pub use tabs_group_commands::DockspaceTabsGroupCommandKind;
+pub use touch_feedback::DockspaceTouchFeedback;
 
 mod commands;
 mod program;

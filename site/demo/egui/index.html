@@ -1,10 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="demo-document">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="Try Dockspace's egui docking workbench: move tabs, split panes, float groups, and configure layout motion in a browser canvas.">
-    <meta name="theme-color" content="#f7f7f2">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f7f7f2" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#181d1b" media="(prefers-color-scheme: dark)">
     <meta name="dockspace-wasm-bytes" content="">
     <meta name="dockspace-build" content="">
     <!-- dockspace-preloads -->
@@ -13,6 +15,9 @@
     <link rel="stylesheet" href="../../site.css">
   </head>
   <body class="demo-page">
+    <script>
+      document.body.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    </script>
     <header class="demo-header">
       <a class="wordmark" href="../../" aria-label="Back to Dockspace home">
         <img class="brand-mark" src="../../icon.svg" width="32" height="32" alt="">
@@ -20,52 +25,137 @@
       </a>
       <span class="demo-label">egui workbench</span>
       <p id="demo-status" class="demo-status" role="status" aria-live="polite" aria-atomic="true" data-state="loading">Preparing the workbench…</p>
-      <button id="demo-fullscreen" class="demo-fullscreen" type="button" hidden>Fullscreen</button>
+      <button id="demo-fullscreen" class="demo-shell-button" type="button" aria-controls="demo-stage" hidden>Fullscreen</button>
     </header>
-    <main class="demo-stage" aria-label="Interactive egui workbench" aria-busy="true">
-      <canvas id="dockspace-canvas" tabindex="0" aria-label="Dockspace editor with draggable tabs, resizable panes, and floating groups" aria-describedby="demo-help">This interactive demo requires a browser with WebAssembly and WebGL support.</canvas>
-      <section id="demo-loading" class="demo-loading" data-phase="bootstrap" aria-labelledby="demo-loading-title">
-        <div class="demo-loading-panel">
-          <img src="../../icon.svg" width="48" height="48" alt="">
-          <h2 id="demo-loading-title">Opening your workbench</h2>
-          <div class="demo-loading-heading">
-            <p id="demo-loading-phase">Preparing the demo…</p>
-            <span id="demo-loading-percent" aria-hidden="true"></span>
+    <main id="demo-stage" class="demo-stage" aria-label="Interactive egui workbench" aria-busy="true">
+      <div class="demo-surface">
+        <canvas id="dockspace-canvas" tabindex="0" aria-label="Dockspace editor with draggable tabs, resizable panes, and floating groups" aria-describedby="demo-help">This interactive demo requires a browser with WebAssembly and WebGL support.</canvas>
+        <section id="demo-loading" class="demo-loading" data-phase="bootstrap" aria-labelledby="demo-loading-title">
+          <div class="demo-loading-panel">
+            <img src="../../icon.svg" width="48" height="48" alt="">
+            <h2 id="demo-loading-title">Opening your workbench</h2>
+            <div class="demo-loading-heading">
+              <p id="demo-loading-phase">Preparing the demo…</p>
+              <span id="demo-loading-percent" aria-hidden="true"></span>
+            </div>
+            <div class="demo-progress">
+              <progress id="demo-loading-progress" max="100" aria-label="Workbench startup progress" aria-describedby="demo-loading-phase"></progress>
+              <span class="demo-progress-shimmer" aria-hidden="true"></span>
+            </div>
+            <p id="demo-loading-detail">The first visit downloads the demo. Nothing to install.</p>
+            <ol class="demo-loading-steps" aria-label="Startup stages">
+              <li data-step="download">Download</li>
+              <li data-step="compile">Compile</li>
+              <li data-step="graphics">Open</li>
+            </ol>
+            <p id="demo-loading-hint" class="demo-loading-hint" hidden></p>
+            <div id="demo-diagnostics" class="demo-diagnostics" hidden>
+              <label for="demo-diagnostics-text">Diagnostics</label>
+              <textarea id="demo-diagnostics-text" rows="5" readonly spellcheck="false"></textarea>
+            </div>
+            <div class="demo-loading-actions">
+              <button id="demo-retry" class="button button-primary" type="button" hidden>Retry loading</button>
+              <a id="demo-webgl" class="button" href="?renderer=webgl" hidden>Try WebGL2</a>
+              <button id="demo-copy-diagnostics" class="button" type="button" hidden>Copy diagnostics</button>
+            </div>
+            <p id="demo-copy-status" class="demo-copy-status" role="status"></p>
           </div>
-          <progress id="demo-loading-progress" max="100" aria-label="Wasm download progress"></progress>
-          <p id="demo-loading-detail">The first visit downloads the demo. Nothing to install.</p>
-          <ol class="demo-loading-steps" aria-label="Startup stages">
-            <li data-step="download">Download</li>
-            <li data-step="compile">Compile</li>
-            <li data-step="graphics">Open</li>
-          </ol>
-          <p id="demo-loading-hint" class="demo-loading-hint" hidden></p>
-          <button id="demo-retry" class="button button-primary" type="button" hidden>Retry loading</button>
-          <a id="demo-webgl" class="button" href="?renderer=webgl" hidden>Try WebGL2</a>
-        </div>
-      </section>
-      <noscript><p class="demo-noscript">Enable JavaScript to load the WebAssembly workbench. <a href="../../">Return to Dockspace.</a></p></noscript>
+        </section>
+        <noscript><p class="demo-noscript">Enable JavaScript to load the WebAssembly workbench. <a href="../../">Return to Dockspace.</a></p></noscript>
+      </div>
+      <div id="demo-fullscreen-controls" class="demo-fullscreen-controls" hidden>
+        <button id="demo-fullscreen-exit" class="demo-shell-button" type="button">Exit fullscreen</button>
+      </div>
     </main>
-    <footer class="demo-help">
-      <p id="demo-help">Drag a tab onto a pane to dock. Drag a divider to resize. Hold <kbd>Shift</kbd> while dragging to float. Use the toolbar to adjust motion.</p>
-      <a href="https://github.com/Latias94/dockspace">View source <span aria-hidden="true">↗</span></a>
+    <footer class="demo-footer">
+      <button id="demo-help-toggle" class="demo-shell-button demo-help-toggle" type="button" aria-controls="demo-help-drawer" aria-expanded="false">Help</button>
+      <div id="demo-help-drawer" class="demo-help">
+        <p id="demo-help">Drag a tab to dock or a divider to resize. Hold <kbd>Shift</kbd> while dragging to float. On touch screens, press and hold a tab. Use the toolbar to adjust motion.</p>
+        <a href="https://github.com/Latias94/dockspace">View source <span aria-hidden="true">↗</span></a>
+      </div>
     </footer>
     <script type="module">
+      const build = document.querySelector('meta[name="dockspace-build"]').content;
+      const status = document.getElementById('demo-status');
+      const loading = document.getElementById('demo-loading');
+      const retry = document.getElementById('demo-retry');
+      const webgl = document.getElementById('demo-webgl');
+      const diagnostics = document.getElementById('demo-diagnostics-text');
+      const copy = document.getElementById('demo-copy-diagnostics');
+      const copyStatus = document.getElementById('demo-copy-status');
+      const webglUrl = new URL(window.location.href);
+      const usingWebgl = webglUrl.searchParams.get('renderer') === 'webgl';
+      webglUrl.searchParams.set('renderer', 'webgl');
+      webgl.href = webglUrl.href;
+      if (usingWebgl) {
+        webgl.textContent = 'Retry WebGL2';
+        webgl.addEventListener('click', event => {
+          if (webgl.href !== window.location.href) return;
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          window.location.reload();
+        });
+      }
+      retry.addEventListener('click', () => window.location.reload());
+
+      const help = document.getElementById('demo-help-toggle');
+      const helpIsOpen = () => help.getAttribute('aria-expanded') === 'true';
+      const closeHelp = () => help.setAttribute('aria-expanded', 'false');
+      help.addEventListener('click', () => help.setAttribute('aria-expanded', String(!helpIsOpen())));
+      const footer = help.parentElement;
+      footer.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || !helpIsOpen()) return;
+        event.preventDefault();
+        closeHelp();
+        help.focus();
+      });
+      document.addEventListener('pointerdown', event => {
+        if (helpIsOpen() && !footer.contains(event.target)) closeHelp();
+      });
+
+      copy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(diagnostics.value);
+          copyStatus.textContent = 'Diagnostics copied.';
+        } catch {
+          diagnostics.focus();
+          diagnostics.select();
+          copyStatus.textContent = 'Diagnostics selected. Use your browser’s copy command.';
+        }
+      });
+
+      // Keep a recovery path available even when the versioned launcher fails to load.
+      new MutationObserver(() => {
+        if (status.dataset.state !== 'error' || loading.dataset.phase === 'error') return;
+        diagnostics.value = [
+          'Dockspace egui workbench',
+          `Build: ${build || 'unavailable'}`,
+          `Stage: ${loading.hidden ? 'running' : loading.dataset.phase}`,
+          `Renderer selection: ${usingWebgl ? 'WebGL2' : 'Automatic'}`,
+          `Browser: ${navigator.userAgent}`,
+          status.textContent,
+        ].join('\n');
+        loading.dataset.phase = 'error';
+        loading.hidden = false;
+        document.getElementById('demo-stage').setAttribute('aria-busy', 'false');
+        document.getElementById('demo-loading-title').textContent = 'Unable to open the workbench';
+        document.getElementById('demo-loading-phase').textContent = 'Loading stopped';
+        document.getElementById('demo-loading-detail').textContent = status.textContent;
+        document.getElementById('demo-loading-percent').textContent = '';
+        document.getElementById('demo-loading-hint').hidden = true;
+        document.getElementById('demo-diagnostics').hidden = false;
+        retry.hidden = false;
+        webgl.hidden = false;
+        copy.hidden = false;
+      }).observe(status, { attributes: true, attributeFilter: ['data-state'] });
+
       try {
-        const build = document.querySelector('meta[name="dockspace-build"]').content;
         await import(`./loading-${build}.js`);
       } catch (error) {
-        const status = document.getElementById('demo-status');
-        status.textContent = `The workbench could not start: ${error instanceof Error ? error.message : String(error)}`;
-        status.dataset.state = 'error';
-        document.querySelector('.demo-stage').setAttribute('aria-busy', 'false');
-        document.getElementById('demo-loading').dataset.phase = 'error';
-        document.getElementById('demo-loading-phase').textContent = 'Could not load the demo';
-        document.getElementById('demo-loading-detail').textContent = status.textContent;
-        document.getElementById('demo-loading-progress').hidden = true;
-        const retry = document.getElementById('demo-retry');
-        retry.hidden = false;
-        retry.addEventListener('click', () => window.location.reload());
+        if (status.dataset.state !== 'error') {
+          status.textContent = `The workbench could not start: ${error instanceof Error ? error.message : String(error)}`;
+          status.dataset.state = 'error';
+        }
         console.error(error);
       }
     </script>

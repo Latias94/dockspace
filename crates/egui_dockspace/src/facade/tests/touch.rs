@@ -3,6 +3,8 @@
 use super::*;
 use dockspace::runtime::pointer::DockspaceTouchEvent;
 
+mod feedback;
+
 fn frame(
     context: &Context,
     dockspace: &mut Dockspace,
@@ -34,6 +36,16 @@ fn contact(phase: egui::TouchPhase, pos: Pos2) -> Event {
 }
 
 fn setup() -> (Context, Dockspace, MagneticPanes, Pos2) {
+    setup_with(
+        crate::DockStyle::default(),
+        dockspace::policy::DockPolicy::default(),
+    )
+}
+
+fn setup_with(
+    style: crate::DockStyle,
+    policy: dockspace::policy::DockPolicy,
+) -> (Context, Dockspace, MagneticPanes, Pos2) {
     let context = Context::default();
     context.enable_accesskit();
     context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
@@ -42,7 +54,11 @@ fn setup() -> (Context, Dockspace, MagneticPanes, Pos2) {
         DockspaceRootLayout::new(ROOT, DockspaceNode::tabs([FIRST, SECOND])),
     )])
     .unwrap();
-    let mut dockspace = Dockspace::builder("touch-product", layout).build().unwrap();
+    let mut dockspace = Dockspace::builder("touch-product", layout)
+        .style(style)
+        .policy(policy)
+        .build()
+        .unwrap();
     let mut panes = MagneticPanes::new();
     let mut target = None;
     for index in 0..8 {
@@ -311,11 +327,15 @@ fn explicit_touch_long_press_opens_the_exact_tab_menu_once() {
         .nodes
         .iter()
         .find_map(|(_, node)| {
-            (node.role() == Role::MenuItem && node.label() == Some("Float Tab"))
-                .then(|| node.bounds())
-                .flatten()
+            (node.role() == Role::MenuItem && node.label() == Some("Float")).then_some(node)
         })
         .expect("the exact tab menu exposes its Float command");
+    assert!(!float.is_disabled());
+    let float = float.bounds().unwrap();
+    assert!(
+        float.y1 - float.y0 >= 44.0,
+        "Float has a touch-sized hit target"
+    );
     let point = Pos2::new(
         ((float.x0 + float.x1) * 0.5) as f32,
         ((float.y0 + float.y1) * 0.5) as f32,
@@ -325,14 +345,22 @@ fn explicit_touch_long_press_opens_the_exact_tab_menu_once() {
         &mut dockspace,
         &mut panes,
         1.6,
-        vec![Event::PointerMoved(point), pointer_button(point, true)],
+        vec![
+            contact(egui::TouchPhase::Start, point),
+            Event::PointerMoved(point),
+            pointer_button(point, true),
+        ],
     );
     frame(
         &context,
         &mut dockspace,
         &mut panes,
         1.7,
-        vec![pointer_button(point, false)],
+        vec![
+            contact(egui::TouchPhase::End, point),
+            pointer_button(point, false),
+            Event::PointerGone,
+        ],
     );
     for index in 0..8 {
         frame(
@@ -351,6 +379,75 @@ fn explicit_touch_long_press_opens_the_exact_tab_menu_once() {
         dockspace.view().item(FIRST).unwrap().root(),
         dockspace.view().item(SECOND).unwrap().root()
     );
+}
+
+#[test]
+fn touch_menu_float_uses_the_same_feasibility_as_the_tab_command() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let mut policy = dockspace::policy::DockPolicy::default();
+    policy.set_allow_contained_floating(false);
+    let (context, mut dockspace, mut panes, point) =
+        setup_with(crate::DockStyle::default(), policy);
+    let before = dockspace.version();
+    frame(
+        &context,
+        &mut dockspace,
+        &mut panes,
+        1.0,
+        vec![contact(egui::TouchPhase::Start, point)],
+    );
+    let (_, events) = frame(&context, &mut dockspace, &mut panes, 1.35, Vec::new());
+    assert!(matches!(
+        events.as_slice(),
+        [DockspaceTouchEvent::Armed { .. }]
+    ));
+    let (_, events) = frame(
+        &context,
+        &mut dockspace,
+        &mut panes,
+        1.36,
+        vec![contact(egui::TouchPhase::End, point)],
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [DockspaceTouchEvent::ContextMenuRequested(_)]
+    ));
+    let target = [1.4, 1.45, 1.5]
+        .into_iter()
+        .find_map(|time| {
+            let (output, _) = frame(&context, &mut dockspace, &mut panes, time, Vec::new());
+            output
+                .platform_output
+                .accesskit_update?
+                .nodes
+                .into_iter()
+                .find_map(|(id, node)| {
+                    if node.role() == Role::MenuItem && node.label() == Some("Float") {
+                        assert!(node.is_disabled());
+                        assert!(!node.supports_action(Action::Click));
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+        })
+        .expect("the touch menu presents the unavailable Float command as disabled");
+    frame(
+        &context,
+        &mut dockspace,
+        &mut panes,
+        1.6,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: target,
+            data: None,
+        })],
+    );
+    frame(&context, &mut dockspace, &mut panes, 1.7, Vec::new());
+    assert_eq!(dockspace.version(), before);
+    assert!(dockspace.view().item(SECOND).unwrap().contained().is_none());
 }
 
 #[test]

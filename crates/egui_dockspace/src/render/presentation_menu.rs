@@ -189,7 +189,9 @@ pub(super) fn paint_tab(
         || keyboard
         || unambiguous_pointer_click(context.ui, response, PointerButton::Secondary);
     if open_requested || Popup::is_id_open(context.ui.ctx(), popup_id) {
-        let request = if open_requested {
+        let request = if touch {
+            popup::OpenRequest::Touch
+        } else if open_requested {
             popup::OpenRequest::Open
         } else {
             popup::OpenRequest::Keep
@@ -277,7 +279,7 @@ fn paint_scoped(
     }
     if menu_open || (can_activate && (touch_requested || response.clicked())) {
         let request = if can_activate && touch_requested {
-            popup::OpenRequest::Open
+            popup::OpenRequest::Touch
         } else {
             popup::OpenRequest::ToggleOnClick
         };
@@ -382,12 +384,16 @@ fn paint_menu(
         response,
         request,
         context.style,
-        |ui, row_namespace| {
+        |ui, row_namespace, touch| {
+            if touch {
+                prepared.use_touch_float_label();
+            }
             context.panes.customize_menu(&mut prepared.menu);
             prepared.paint(
                 ui,
                 row_namespace.with(page.map(|page| page.kind)),
                 ui_enabled,
+                touch,
                 &mut entries,
             );
             if page.is_some_and(|page| page.focus_first) && !ui.is_sizing_pass() && ui.is_enabled()

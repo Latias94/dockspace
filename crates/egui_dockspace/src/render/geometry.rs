@@ -1,7 +1,7 @@
 //! Corner-preserving conversion at the egui/product geometry boundary.
 
 use dockspace::geometry::{LogicalPoint, LogicalRect};
-use egui::{Rect, emath::GuiRounding as _, pos2};
+use egui::{Pos2, Rect, emath::GuiRounding as _, pos2};
 
 pub(crate) fn logical_rect(rect: Rect) -> Result<LogicalRect, ()> {
     if !rect.is_finite() || !rect.size().is_finite() {
@@ -16,13 +16,13 @@ pub(crate) fn logical_rect(rect: Rect) -> Result<LogicalRect, ()> {
 }
 
 pub(crate) fn egui_rect(rect: LogicalRect) -> Option<Rect> {
-    let max = rect.max();
     // Round shared corners directly instead of adding a separately rounded size.
-    let rect = Rect::from_min_max(
-        pos2(finite_f32(rect.x())?, finite_f32(rect.y())?),
-        pos2(finite_f32(max.x())?, finite_f32(max.y())?),
-    );
+    let rect = Rect::from_min_max(egui_point(rect.min())?, egui_point(rect.max())?);
     (rect.is_finite() && rect.size().is_finite()).then_some(rect)
+}
+
+pub(super) fn egui_point(point: LogicalPoint) -> Option<Pos2> {
+    Some(pos2(finite_f32(point.x())?, finite_f32(point.y())?))
 }
 
 /// Fits child UI layout to egui's grid without expanding its semantic region.

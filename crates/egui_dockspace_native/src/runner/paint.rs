@@ -376,6 +376,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             return Ok(());
         };
         let mut input = record.integration.take_input(&window);
+        let now = self.started_at.elapsed();
+        // The long-press deadline and its paint sample share the runner clock.
+        input.time = Some(now.as_secs_f64());
         let mut current = input.viewport().clone();
         current.parent = (!root).then_some(ViewportId::ROOT);
         viewports.insert(viewport, current.clone());
@@ -400,8 +403,6 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             .renderer
             .as_mut()
             .ok_or(NativeHostProtocolError::PaintedOutputMismatch)?;
-        #[cfg(feature = "motion")]
-        let now = self.started_at.elapsed();
         let mut output = context.run_ui(input, |ui| {
             if pass_result.is_err() {
                 return;

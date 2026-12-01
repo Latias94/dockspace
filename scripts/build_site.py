@@ -32,11 +32,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dev", action="store_true", help="build without release optimization")
     parser.add_argument(
+        "--out", type=Path, help="new site output directory (default: target/site)",
+    )
+    parser.add_argument(
         "--no-wasm-opt",
         action="store_true",
         help="skip Binaryen wasm-opt post-processing during release builds",
     )
     args = parser.parse_args()
+    destination = args.out.resolve() if args.out is not None else ROOT / "target/site"
+    if args.out is not None and destination.exists():
+        parser.error(f"--out must be a new directory: {destination}")
     try:
         import tomllib
     except ModuleNotFoundError:
@@ -72,8 +78,7 @@ def main() -> None:
     fingerprint.update(installed.encode())
     fingerprint.update(wasm_opt_version.encode())
     build_id = fingerprint.hexdigest()[:16]
-    destination = ROOT / "target/site"
-    if destination.exists():
+    if args.out is None and destination.exists():
         shutil.rmtree(destination)
     shutil.copytree(ROOT / "site", destination)
     (destination / ".nojekyll").touch()
@@ -122,7 +127,7 @@ def main() -> None:
         preloads,
     ), encoding="utf-8")
     print(f"Site built: {destination} (wasm={wasm_bytes:,} bytes, {wasm_bytes / (1024 * 1024):.2f} MiB)")
-    print("Preview: python3 -m http.server 8080 --directory target/site")
+    print(f"Preview: python3 -m http.server 8080 --directory {destination}")
 
 
 if __name__ == "__main__":

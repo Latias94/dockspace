@@ -29,6 +29,7 @@ mod tab_customization;
 mod tab_shortcuts;
 pub(crate) use tab_shortcuts::retain_skipped_pane_keyboard;
 mod tabs;
+mod touch_feedback;
 mod wheel;
 
 use dockspace::model::ItemId;
@@ -739,6 +740,7 @@ pub(crate) fn paint_surface(
                             keyboard.capture(&mut context);
                         }
                         wheel::capture(&mut context);
+                        touch_feedback::paint(&context);
                         let cursor = if context.plan.drag_target_is_rejected() {
                             Some(CursorIcon::NoDrop)
                         } else if let Some(direction) = context.plan.active_contained_resize() {

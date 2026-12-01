@@ -5,9 +5,11 @@ const state = page => canvas(page).evaluate(element => JSON.parse(element.datase
 const pane = (snapshot, item) => snapshot.panes.find(pane => pane.item === item);
 const topology = snapshot => snapshot.panes.map(({ contentRect, ...pane }) => pane);
 
-async function open(page) {
-  await page.goto('demo/egui/?test=1');
-  await expect(page.locator('#demo-status')).toHaveAttribute('data-state', 'ready');
+async function open(page, { renderer } = {}) {
+  const params = new URLSearchParams({ test: '1' });
+  if (renderer) params.set('renderer', renderer);
+  await page.goto(`demo/egui/?${params}`);
+  await expect(page.locator('#demo-status')).toHaveAttribute('data-state', 'ready', { timeout: 20_000 });
   await expect.poll(async () => (await state(page)).tabs.length).toBe(8);
   await expect.poll(async () => (await state(page)).tabPreset).toBe('Rounded');
 }
@@ -101,9 +103,73 @@ test('homepage and demo resolve under a project path, including narrow screens',
   await page.getByRole('link', { name: 'Try the egui demo' }).click();
   await expect(page.locator('#demo-status')).toHaveAttribute('data-state', 'ready');
   await expect(canvas(page)).not.toHaveAttribute('data-dockspace-state');
+  await expect(page.getByRole('button', { name: 'Help' })).toBeVisible();
+  await expect(page.locator('.demo-help')).toBeHidden();
   await page.getByRole('link', { name: 'Back to Dockspace home' }).click();
   await expect(page).toHaveURL(/\/site\/$/);
   expect(errors).toEqual([]);
+});
+
+test('the narrow help drawer is keyboard accessible and the canvas uses comfortable tabs', async ({ page }) => {
+  await open(page);
+  const toggle = page.getByRole('button', { name: 'Help' });
+  const drawer = page.locator('.demo-help');
+  await expect(toggle).toBeHidden();
+  await expect(drawer).toBeVisible();
+  expect((await state(page)).paneOverflowPolicy).toBe('Clip');
+
+  await page.setViewportSize({ width: 767, height: 844 });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(drawer).toBeHidden();
+  await expect.poll(async () => (await state(page)).paneOverflowPolicy).toBe('Compress');
+  await expect.poll(async () => {
+    const editor = (await state(page)).tabs.find(tab => tab.label === 'Editor');
+    return editor ? editor.rect[3] - editor.rect[1] : 0;
+  }).toBeGreaterThanOrEqual(36);
+
+  const canvasBounds = await canvas(page).boundingBox();
+  await toggle.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toContainText('press and hold a tab');
+  expect(await canvas(page).boundingBox()).toEqual(canvasBounds);
+  await drawer.getByRole('link', { name: 'View source' }).press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(toggle).toBeFocused();
+
+  await expect.poll(async () => (await state(page)).controls.some(node =>
+    node.label === 'Motion settings')).toBe(true);
+  expect((await state(page)).controls.some(node => node.role === 'Slider')).toBe(false);
+  await clickControl(page, 'Motion settings');
+  await expect.poll(async () => (await state(page)).controls.some(node =>
+    node.role === 'Slider')).toBe(true);
+
+  await page.setViewportSize({ width: 768, height: 844 });
+  await expect(toggle).toBeHidden();
+  await expect(drawer).toBeVisible();
+  await expect.poll(async () => (await state(page)).paneOverflowPolicy).toBe('Clip');
+  expect((await state(page)).tabPreset).toBe('Rounded');
+});
+
+test('fullscreen targets the stage and keeps an exit control beside the canvas', async ({ page }) => {
+  await open(page);
+  const stage = page.locator('.demo-stage');
+  const enter = page.getByRole('button', { name: 'Fullscreen', exact: true });
+  const exit = stage.getByRole('button', { name: 'Exit fullscreen' });
+  await expect(exit).toBeHidden();
+  await enter.click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('demo-stage');
+  await expect(exit).toBeVisible();
+  await expect(stage.locator('#demo-status')).toHaveAttribute('data-state', 'ready');
+  await expect(canvas(page)).toBeFocused();
+  const canvasBounds = await canvas(page).boundingBox();
+  const exitBounds = await exit.boundingBox();
+  expect(exitBounds.y).toBeGreaterThanOrEqual(canvasBounds.y + canvasBounds.height);
+
+  await exit.click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
+  await expect(exit).toBeHidden();
+  await expect(enter).toBeFocused();
 });
 
 test('real input merges tabs, retires a floating group, resizes, edits and scrolls', async ({ page }) => {
@@ -318,6 +384,31 @@ test('browser touch cancellation discards a two-contact drag and allows a fresh 
   expect(errors).toEqual([]);
 });
 
+test('a touch long press offers Float for the pressed tab only', async ({ page }) => {
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+  const dispatch = (type, ...touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints });
+  await open(page);
+  const initial = await state(page);
+  const source = await point(page, initial.tabs.find(tab => tab.label === 'Preview').rect);
+  await dispatch('touchStart', { ...source, id: 1 });
+  await expect.poll(async () => (await state(page)).touchArms).toBe(initial.touchArms + 1);
+  await dispatch('touchEnd');
+  await expect.poll(async () => (await state(page)).controls.some(node =>
+    node.role === 'MenuItem' && node.label === 'Float')).toBe(true);
+
+  const row = (await state(page)).controls.find(node => node.role === 'MenuItem' && node.label === 'Float');
+  const target = await point(page, row.rect);
+  await dispatch('touchStart', { ...target, id: 2 });
+  await dispatch('touchEnd');
+  await expect.poll(async () => pane(await state(page), 2).root).not.toBe(pane(initial, 2).root);
+  const floated = await state(page);
+  expect(pane(floated, 2).group).toEqual([2]);
+  for (const item of [1, 3, 4, 5, 6, 7, 8]) {
+    expect(pane(floated, item).root).toBe(pane(initial, item).root);
+  }
+});
+
 test('a menu-floated layout moves over blank canvas and docks through an explicit guide', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -502,8 +593,12 @@ test('tab presets switch live, follow themes and retain custom tabs and docking'
     await expect.poll(async () => (await state(page)).tabPreset).toBe(preset);
     await clickControl(page, 'Dark');
     await expect.poll(async () => (await state(page)).darkMode).toBe(true);
+    await expect(page.locator('body')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('.demo-stage')).toHaveCSS('background-color', 'rgb(27, 27, 27)');
     await clickControl(page, 'Light');
     await expect.poll(async () => (await state(page)).darkMode).toBe(false);
+    await expect(page.locator('body')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('.demo-stage')).toHaveCSS('background-color', 'rgb(248, 248, 248)');
     await expect.poll(async () => (await state(page)).tabs.length).toBe(8);
     expect(topology(await state(page))).toEqual(topology(original));
   }
@@ -565,7 +660,7 @@ test('native device scale two uses the real backing size for docking', async ({ 
   try {
     // Do not override DPR through CDP: it can disagree with devicePixelContentBoxSize.
     const page = await browser.newPage({ viewport: null, baseURL });
-    await open(page);
+    await open(page, { renderer: 'webgl' });
     const backing = await canvas(page).evaluate(element => ({
       width: element.width, logicalWidth: element.clientWidth, dpr: devicePixelRatio,
     }));

@@ -23,6 +23,7 @@ struct MenuRun {
     toggled_in: Option<(ViewportId, u64)>,
     visible_pass: Option<u64>,
     row_namespace: Id,
+    touch: bool,
     press_started_while_open: bool,
     focused_entry: Option<Id>,
 }
@@ -30,6 +31,7 @@ struct MenuRun {
 pub(super) enum OpenRequest {
     Keep,
     Open,
+    Touch,
     ToggleOnClick,
 }
 
@@ -123,7 +125,7 @@ pub(super) fn show(
     anchor: &Response,
     request: OpenRequest,
     style: &crate::DockStyle,
-    content: impl FnOnce(&mut Ui, Id) -> (Vec<Id>, Vec<Id>),
+    content: impl FnOnce(&mut Ui, Id, bool) -> (Vec<Id>, Vec<Id>),
 ) -> Option<InnerResponse<Option<keyboard::Outcome>>> {
     let context = source.ctx();
     if !super::effective_enabled(source, anchor.enabled())
@@ -151,6 +153,7 @@ pub(super) fn show(
             toggled_in: None,
             visible_pass: None,
             row_namespace: popup,
+            touch: false,
             press_started_while_open: false,
             focused_entry: None,
         });
@@ -160,8 +163,10 @@ pub(super) fn show(
         return None;
     }
     let already_open = Popup::is_id_open(context, popup);
+    let touch_before = run.touch;
     match request {
-        OpenRequest::Open => {
+        OpenRequest::Open | OpenRequest::Touch => {
+            run.touch = matches!(request, OpenRequest::Touch);
             anchor.request_focus();
             Popup::open_id(context, popup);
         }
@@ -179,6 +184,9 @@ pub(super) fn show(
                 })
                 || super::unambiguous_pointer_click(source, anchor, egui::PointerButton::Primary)
             {
+                if !already_open {
+                    run.touch = false;
+                }
                 anchor.request_focus();
                 Popup::toggle_id(context, popup);
                 run.toggled_in = Some(frame);
@@ -203,8 +211,9 @@ pub(super) fn show(
     }
     let menu_layer = layer(instance, surface);
     prepare_layer(source, instance, surface);
-    let was_open =
-        already_open && run.visible_pass.and_then(|pass| pass.checked_add(1)) == Some(pass);
+    let was_open = already_open
+        && touch_before == run.touch
+        && run.visible_pass.and_then(|pass| pass.checked_add(1)) == Some(pass);
     let (pressed, clicked) =
         source.input(|input| (input.pointer.any_pressed(), input.pointer.any_click()));
     if !was_open {
@@ -260,7 +269,7 @@ pub(super) fn show(
                         .id_salt("presentation-menu-scroll")
                         .max_height(available.y)
                         .show(ui, |ui| {
-                            let (entries, submenus) = content(ui, run.row_namespace);
+                            let (entries, submenus) = content(ui, run.row_namespace, run.touch);
                             // Removed or disabled rows still own their preceding focus.
                             // Return it to the anchor without taking a newer application's focus.
                             if !ui.is_sizing_pass()

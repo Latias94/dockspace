@@ -2,7 +2,10 @@ import { test, expect } from '@playwright/test';
 
 const status = page => page.locator('#demo-status');
 const loading = page => page.locator('#demo-loading');
-const progress = page => page.getByRole('progressbar', { name: 'Wasm download progress' });
+const progress = page => page.getByRole('progressbar', { name: 'Workbench startup progress' });
+const shimmer = page => page.locator('.demo-progress-shimmer');
+const darkMode = page => page.locator('#dockspace-canvas').evaluate(canvas =>
+  JSON.parse(canvas.dataset.dockspaceState ?? 'null')?.darkMode);
 
 test('a pending download shows its stage and offers a retry when it takes longer', async ({ page }) => {
   let resume;
@@ -11,11 +14,14 @@ test('a pending download shows its stage and offers a retry when it takes longer
     await pending;
     await route.continue();
   });
+  await page.emulateMedia({ colorScheme: 'light' });
   await page.clock.install();
   try {
-    await page.goto('demo/egui/', { waitUntil: 'domcontentloaded' });
+    await page.goto('demo/egui/?test=1', { waitUntil: 'domcontentloaded' });
     await expect(loading(page)).toHaveAttribute('data-phase', 'download');
     await expect(progress(page)).toHaveAttribute('value', '0');
+    await expect(page.locator('body')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('.demo-stage')).toHaveCSS('background-color', 'rgb(248, 248, 248)');
     await expect(status(page)).toContainText('Downloading Wasm');
     await expect(page.getByRole('button', { name: 'Retry loading' })).toBeHidden();
     await page.clock.fastForward(15_000);
@@ -27,6 +33,7 @@ test('a pending download shows its stage and offers a retry when it takes longer
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
   await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'false');
+  await expect.poll(() => darkMode(page)).toBe(false);
 });
 
 test('streamed download progress uses decoded Wasm bytes rather than compressed content length', async ({ page }) => {
@@ -43,8 +50,8 @@ test('streamed download progress uses decoded Wasm bytes rather than compressed 
             const end = Math.min(bytes.length, offset + Math.ceil(bytes.length / 4));
             controller.enqueue(bytes.subarray(offset, end));
             offset = end;
-            if (offset === bytes.length) controller.close();
           };
+          window.finishWasmDownload = () => controller.close();
         },
       });
       return new Response(body, {
@@ -58,21 +65,22 @@ test('streamed download progress uses decoded Wasm bytes rather than compressed 
   });
   await page.goto('demo/egui/', { waitUntil: 'domcontentloaded' });
   await expect.poll(() => page.evaluate(() => typeof window.nextWasmChunk)).toBe('function');
-  await page.evaluate(() => window.nextWasmChunk());
-  await expect(progress(page)).toHaveAttribute('value', '25');
-  await expect(page.locator('#demo-loading-percent')).toHaveText('25%');
+  for (const expected of [18, 37, 56, 75]) {
+    await page.evaluate(() => window.nextWasmChunk());
+    await expect(progress(page)).toHaveAttribute('value', String(expected));
+    await expect(page.locator('#demo-loading-percent')).toHaveText(`${expected}%`);
+  }
   await expect(page.locator('#demo-loading-detail')).toContainText('MiB');
-  await page.evaluate(() => window.nextWasmChunk());
-  await expect(progress(page)).toHaveAttribute('value', '50');
-  await page.evaluate(() => window.nextWasmChunk());
-  await expect(progress(page)).toHaveAttribute('value', '75');
+  await expect(loading(page)).toHaveAttribute('data-phase', 'download');
+  await expect(shimmer(page)).toBeHidden();
   await expect(status(page)).toHaveAttribute('data-state', 'loading');
-  await page.evaluate(() => window.nextWasmChunk());
+  await page.evaluate(() => window.finishWasmDownload());
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
 });
 
 test('a complete download remains visibly compiling until compilation finishes', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' });
   await page.addInitScript(() => {
     const compile = WebAssembly.compileStreaming.bind(WebAssembly);
     WebAssembly.compileStreaming = async (...args) => {
@@ -81,18 +89,27 @@ test('a complete download remains visibly compiling until compilation finishes',
       return module;
     };
   });
-  await page.goto('demo/egui/', { waitUntil: 'domcontentloaded' });
+  await page.goto('demo/egui/?test=1', { waitUntil: 'domcontentloaded' });
   await expect(loading(page)).toHaveAttribute('data-phase', 'compile');
-  await expect(progress(page)).toHaveAttribute('value', '100');
+  await expect(progress(page)).not.toHaveAttribute('value');
+  await expect(page.locator('#demo-loading-percent')).toHaveText('');
+  await expect(shimmer(page)).toBeVisible();
+  await expect(shimmer(page)).toHaveCSS('animation-name', 'demo-progress-sweep');
+  await expect(page.locator('body')).toHaveAttribute('data-theme', 'dark');
+  await expect(page.locator('.demo-stage')).toHaveCSS('background-color', 'rgb(27, 27, 27)');
   await expect(status(page)).toContainText('Compiling Wasm');
   await expect(loading(page)).toBeVisible();
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await expect(shimmer(page)).toHaveCSS('animation-name', 'none');
   await expect.poll(() => page.evaluate(() => typeof window.finishWasmCompilation)).toBe('function');
   await page.evaluate(() => window.finishWasmCompilation());
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
+  await expect.poll(() => darkMode(page)).toBe(true);
 });
 
 test('graphics startup stays visible until the first frame is presented', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.clock.install();
   await page.addInitScript(() => {
     const requestFrame = window.requestAnimationFrame.bind(window);
@@ -108,7 +125,9 @@ test('graphics startup stays visible until the first frame is presented', async 
   });
   await page.goto('demo/egui/?test=1', { waitUntil: 'domcontentloaded' });
   await expect(loading(page)).toHaveAttribute('data-phase', 'graphics');
-  await expect(progress(page)).toHaveAttribute('value', '100');
+  await expect(progress(page)).not.toHaveAttribute('value');
+  await expect(shimmer(page)).toBeVisible();
+  await expect(shimmer(page)).toHaveCSS('animation-name', 'demo-progress-sweep');
   await expect(page.locator('#demo-loading-phase')).toContainText('graphics');
   await expect(loading(page)).toBeVisible();
   const webgl = page.getByRole('link', { name: 'Try WebGL2' });
@@ -603,12 +622,15 @@ test('WebGL2 context restoration replays textures and keeps the workbench intera
   });
   await expect(status(page)).toHaveAttribute('data-state', 'recovering');
   await expect(status(page)).toContainText('waiting for browser to restore');
+  await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'true');
   expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(true);
   await expect(page.getByRole('button', { name: 'Retry loading' })).toBeHidden();
+  await expect(page.getByRole('textbox', { name: 'Diagnostics' })).toBeHidden();
 
   await page.evaluate(() => window.demoContextLoss.extension.restoreContext());
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
+  await expect(page.locator('.demo-stage')).toHaveAttribute('aria-busy', 'false');
   await expect.poll(async () => (await snapshot()).frames).toBeGreaterThan(before.frames);
   expect(await canvas.evaluate(element => element === window.demoContextLoss.element)).toBe(true);
   expect(await page.evaluate(() => window.demoContextLoss.gl.isContextLost())).toBe(false);
@@ -635,22 +657,37 @@ test('explicit WebGL2 startup bypasses WebGPU requests', async ({ page }) => {
   expect(await page.evaluate(() => window.webGpuRequests)).toBe(0);
 });
 
-test('unavailable graphics backends leave an error and recovery controls', async ({ page }) => {
+test('failed automatic graphics startup can copy diagnostics and retry with WebGL2', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'gpu', {
       value: { requestAdapter: async () => null },
     });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async text => { window.copiedDiagnostics = text; } },
+    });
+    const forcingWebgl = new URLSearchParams(location.search).get('renderer') === 'webgl';
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
-      return type === 'webgl2' ? null : getContext.call(this, type, ...args);
+      return type === 'webgl2' && !forcingWebgl ? null : getContext.call(this, type, ...args);
     };
   });
-  await page.goto('demo/egui/');
+  await page.goto('demo/egui/?test=1#workbench');
   await expect(status(page)).toHaveAttribute('data-state', 'error');
   await expect(loading(page)).toHaveAttribute('data-phase', 'error');
   await expect(page.locator('#demo-loading-detail')).toContainText('The demo stopped:');
+  const diagnostics = page.getByRole('textbox', { name: 'Diagnostics' });
+  await expect(diagnostics).toHaveValue(/Stage: graphics\nRenderer selection: Automatic/);
+  await expect(diagnostics).toHaveValue(/The demo stopped:/);
+  await page.getByRole('button', { name: 'Copy diagnostics' }).click();
+  await expect(page.locator('#demo-copy-status')).toHaveText('Diagnostics copied.');
+  expect(await page.evaluate(() => window.copiedDiagnostics)).toBe(await diagnostics.inputValue());
   await expect(page.getByRole('button', { name: 'Retry loading' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Try WebGL2' })).toBeVisible();
+  const webgl = page.getByRole('link', { name: 'Try WebGL2' });
+  await expect(webgl).toHaveAttribute('href', /\?test=1&renderer=webgl#workbench$/);
+  await webgl.click();
+  await expect(page).toHaveURL(/\?test=1&renderer=webgl#workbench$/);
+  await expect(status(page)).toHaveAttribute('data-state', 'ready');
+  await expect(diagnostics).toBeHidden();
 });
 
 test('HTTP failures are readable and retrying starts a fresh successful load', async ({ page }) => {
@@ -665,6 +702,8 @@ test('HTTP failures are readable and retrying starts a fresh successful load', a
   await expect(status(page)).toHaveAttribute('data-state', 'error');
   await expect(loading(page)).toBeVisible();
   await expect(page.locator('#demo-loading-detail')).toContainText('HTTP 503');
+  await expect(page.getByRole('textbox', { name: 'Diagnostics' })).toHaveValue(/HTTP 503/);
+  await expect(page.getByRole('link', { name: 'Try WebGL2' })).toBeVisible();
   await page.getByRole('button', { name: 'Retry loading' }).click();
   await expect(status(page)).toHaveAttribute('data-state', 'ready');
   await expect(loading(page)).toBeHidden();
@@ -702,17 +741,32 @@ for (const resource of ['loading.js', 'pkg/egui_web_demo.js', 'pkg/egui_web_demo
       staleRequests += 1;
       return route.fulfill({ contentType: 'text/javascript', body: 'throw new Error("Stale runtime from a previous deployment");' });
     });
-    await page.goto('demo/egui/');
-    await expect(status(page)).toHaveAttribute('data-state', 'ready');
+    await page.goto('demo/egui/?renderer=webgl');
+    await expect(status(page)).toHaveAttribute('data-state', 'ready', { timeout: 20_000 });
     expect(staleRequests).toBe(0);
   });
 }
 
-test('launcher failures also leave a readable error and retry control', async ({ page }) => {
+test('launcher failures in WebGL2 mode offer selectable diagnostics and reload controls', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined });
+  });
   await page.route('**/loading*.js', route => route.abort('failed'));
-  await page.goto('demo/egui/');
+  await page.goto('demo/egui/?renderer=webgl#workbench');
   await expect(status(page)).toHaveAttribute('data-state', 'error');
   await expect(loading(page)).toHaveAttribute('data-phase', 'error');
   await expect(page.locator('#demo-loading-detail')).toContainText('could not start');
   await expect(page.getByRole('button', { name: 'Retry loading' })).toBeVisible();
+  const webgl = page.getByRole('link', { name: 'Retry WebGL2' });
+  await expect(webgl).toHaveAttribute('href', /\?renderer=webgl#workbench$/);
+  const diagnostics = page.getByRole('textbox', { name: 'Diagnostics' });
+  await expect(diagnostics).toHaveValue(/Stage: bootstrap\nRenderer selection: WebGL2/);
+  await page.getByRole('button', { name: 'Copy diagnostics' }).click();
+  await expect(diagnostics).toBeFocused();
+  expect(await diagnostics.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd)))
+    .toBe(await diagnostics.inputValue());
+  const reload = page.waitForRequest(request => request.isNavigationRequest());
+  await webgl.click();
+  await reload;
+  await expect(status(page)).toHaveAttribute('data-state', 'error');
 });

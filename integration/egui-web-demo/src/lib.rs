@@ -5,18 +5,20 @@
 #[cfg(feature = "motion")]
 use std::{cell::Cell, rc::Rc};
 
-use egui::{Context, RawInput};
+use egui::{Context, RawInput, Theme};
 #[cfg(feature = "motion")]
 use egui_dockspace::motion::MotionPreference;
 use egui_dockspace::{
-    DockInputConfig, Dockspace, DockspaceOutput, DockspaceResponse, DockspaceTouchEvent, PaneView,
-    SurfacePresentationResult,
+    DockDensity, DockInputConfig, DockStyle, Dockspace, DockspaceOutput, DockspaceResponse,
+    DockspaceTouchEvent, PaneOverflowPolicy, PaneView, SurfacePresentationResult,
     winit::{AppResult, FrameControl, FrameReport, WebOptions, WebRenderer, WinitApp, run_web},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 
 #[path = "../../../crates/egui_dockspace/examples/workbench/editor.rs"]
 mod editor;
+
+const NARROW_VIEWPORT: &str = "(width < 768px)";
 
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
@@ -40,24 +42,38 @@ pub fn start() -> Result<(), JsValue> {
 }
 
 fn launch() -> Result<(), JsValue> {
-    let document = web_sys::window()
-        .and_then(|window| window.document())
+    let window =
+        web_sys::window().ok_or_else(|| JsValue::from_str("The browser window is unavailable."))?;
+    let document = window
+        .document()
         .ok_or_else(|| JsValue::from_str("The browser document is unavailable."))?;
+    let body = document
+        .body()
+        .ok_or_else(|| JsValue::from_str("The demo shell is missing."))?;
     let canvas = document
         .get_element_by_id("dockspace-canvas")
         .ok_or_else(|| JsValue::from_str("The docking canvas is missing."))?
         .dyn_into::<web_sys::HtmlCanvasElement>()
         .map_err(|_| JsValue::from_str("dockspace-canvas must be a canvas element."))?;
-    let query = web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .unwrap_or_default();
+    let query = window.location().search().unwrap_or_default();
     let parameters = || query.trim_start_matches('?').split('&');
     let test_mode = parameters().any(|part| part == "test=1");
     let mut options = WebOptions::new(canvas.clone());
     if parameters().any(|part| part == "renderer=webgl") {
         options.renderer = WebRenderer::WebGl;
     }
+    // The shell resolves the initial theme before the first paint.
+    let shell_theme = match body.get_attribute("data-theme").as_deref() {
+        Some("dark") => Theme::Dark,
+        _ => Theme::Light,
+    };
     let context = editor::new_context();
+    context.set_theme(shell_theme);
+    options.clear_color = context.global_style().visuals.panel_fill;
+    let viewport_query = window.match_media(NARROW_VIEWPORT)?;
+    let narrow = viewport_query
+        .as_ref()
+        .is_some_and(web_sys::MediaQueryList::matches);
     if test_mode {
         context.enable_accesskit();
     }
@@ -69,11 +85,15 @@ fn launch() -> Result<(), JsValue> {
     }
     let app = Workbench {
         dockspace: Dockspace::builder("web-workbench", editor::demo_layout())
-            .style(editor::dock_style())
+            .style(responsive_style(&context, narrow))
             .input(DockInputConfig::ide())
             .build()
             .map_err(|error| JsValue::from_str(&error.to_string()))?,
         panes,
+        body,
+        shell_theme,
+        viewport_query,
+        narrow,
         response: None,
         restore_layout: false,
         ready: false,
@@ -92,6 +112,18 @@ fn launch() -> Result<(), JsValue> {
     .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
+fn responsive_style(context: &Context, narrow: bool) -> DockStyle {
+    if !narrow {
+        return editor::dock_style();
+    }
+    let mut style = DockStyle::from_egui_context(context, DockDensity::Comfortable);
+    style.tab_bar_height = style.tab_bar_height.max(36.0);
+    style.floating_title_height = style.floating_title_height.max(style.tab_bar_height + 4.0);
+    style.tab_group_grip_extent = style.tab_group_grip_extent.max(style.tab_bar_height - 2.0);
+    style.pane_overflow_policy = PaneOverflowPolicy::Compress;
+    style
+}
+
 fn status(state: &str, message: &str) {
     let Some(element) = web_sys::window()
         .and_then(|window| window.document())
@@ -99,6 +131,9 @@ fn status(state: &str, message: &str) {
     else {
         return;
     };
+    if element.get_attribute("data-state").as_deref() == Some("error") {
+        return;
+    }
     element.set_text_content(Some(message));
     let _ = element.set_attribute("data-state", state);
 }
@@ -106,6 +141,10 @@ fn status(state: &str, message: &str) {
 struct Workbench {
     dockspace: Dockspace,
     panes: editor::DemoPanes,
+    body: web_sys::HtmlElement,
+    shell_theme: Theme,
+    viewport_query: Option<web_sys::MediaQueryList>,
+    narrow: bool,
     response: Option<DockspaceResponse>,
     restore_layout: bool,
     ready: bool,
@@ -274,6 +313,7 @@ impl Workbench {
             "consoleRect": self.panes.panes.get(&editor::CONSOLE).and_then(|pane| pane.scroll_bounds).map(rect),
             "motion": motion,
             "tabPreset": format!("{:?}", self.dockspace.style().tab_preset),
+            "paneOverflowPolicy": format!("{:?}", self.dockspace.style().pane_overflow_policy),
             "tabAccent": self.panes.tab_accent,
             "darkMode": frame.context.global_style().visuals.dark_mode,
         });
@@ -297,6 +337,16 @@ impl WinitApp for Workbench {
     }
 
     fn update(&mut self, context: &Context, input: RawInput) -> AppResult<DockspaceOutput> {
+        let narrow = self
+            .viewport_query
+            .as_ref()
+            .is_some_and(web_sys::MediaQueryList::matches);
+        if self.narrow != narrow {
+            let mut style = responsive_style(context, narrow);
+            style.apply_tab_preset(self.dockspace.style().tab_preset);
+            self.dockspace.set_style(style)?;
+            self.narrow = narrow;
+        }
         #[cfg(feature = "motion")]
         if let Some(preference) = self
             .system_motion
@@ -342,18 +392,32 @@ impl WinitApp for Workbench {
     fn frame_finished(&mut self, frame: FrameReport<'_>) -> AppResult<FrameControl> {
         // Observe the rendered state before any post-frame close or restore command.
         self.publish_test_state(&frame);
-        let changed = editor::apply_editor_commands(
+        let mut changed = editor::apply_editor_commands(
             &mut self.dockspace,
             self.response.as_ref(),
             self.restore_layout,
             frame.context,
         )?;
-        if !self.ready && frame.presentation == SurfacePresentationResult::Presented {
-            self.ready = true;
-            status(
-                "ready",
-                "Ready — drag tabs to dock; Shift + drag to float inside the canvas.",
-            );
+        if frame.presentation == SurfacePresentationResult::Presented {
+            let theme = frame.context.theme();
+            if self.shell_theme != theme {
+                let _ = self.body.set_attribute(
+                    "data-theme",
+                    match theme {
+                        Theme::Dark => "dark",
+                        Theme::Light => "light",
+                    },
+                );
+                self.shell_theme = theme;
+                changed = true;
+            }
+            if !self.ready {
+                self.ready = true;
+                status(
+                    "ready",
+                    "Ready. Drag tabs to dock, or hold Shift while dragging to float.",
+                );
+            }
         }
         Ok(if changed {
             FrameControl::Repaint
