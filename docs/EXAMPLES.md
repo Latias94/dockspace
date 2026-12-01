@@ -17,6 +17,7 @@ Run commands from the repository root with Rust 1.95 or later. Windowed examples
 | Try docking in a browser | [Web workbench](../integration/egui-web-demo) | The same panes and configurable motion in one WebAssembly canvas |
 | Start a small winit editor | [Winit editor](../crates/egui_dockspace/examples/winit.rs) | Application panes with the optional complete-output runner; no custom event-loop code |
 | Bring your own `winit` + `wgpu` loop | [Custom winit](../crates/egui_dockspace/examples/custom_winit.rs) | Caller-owned `ApplicationHandler`, `WinitIntegration`, library `WgpuRenderer`, backpressure deferral, and close confirmation |
+| Draw 3D content in a dockable pane | [WGPU viewport](../crates/egui_dockspace/examples/wgpu_viewport.rs) | Application pipelines in `on_renderer_ready`, depth testing, and multisampled paint callbacks |
 | Build real IDE workflows | [IDE workflows](../crates/egui_dockspace/examples/ide_workflows.rs) | Dynamic `+` tabs, Hide/Show View menu, `AutoHideSingle`, protected panes, `Ctrl+Tab`, `DragAndDrop` + file drops, and lifecycle events |
 | Resize shared Grid tracks | [Shared grid](../crates/egui_dockspace/examples/shared_grid.rs) | Shared row/column dividers, intersection dragging, bare cells and a nested layout tab |
 | Save and restore editor layouts | [Workspace persistence](../crates/egui_dockspace/examples/workspace_persistence.rs) | Draggable `wgpu` editor with JSON autosave, named presets, closed-pane inventory and layout locking |
@@ -72,11 +73,12 @@ Try editing text, dragging a tab into another group, resizing a split, moving th
 
 Hold **Shift** while dragging a tab to disable docking and release inside the window to float it. A tab bar's dotted grip moves its tab group; a floating window's dotted title grip moves or docks the entire window, including internal splits. These gestures also work with **Custom tabs** disabled.
 
-For shared-track resizing, custom `winit` event loops, IDE workflows, and draggable layout persistence on the complete-output `wgpu` host:
+Run these complete-output examples with the `wgpu` feature enabled.
 
 ```sh
 cargo run -p egui_dockspace --example shared_grid --features wgpu --locked
 cargo run -p egui_dockspace --example custom_winit --features wgpu --locked
+cargo run -p egui_dockspace --example wgpu_viewport --features wgpu --locked
 cargo run -p egui_dockspace --example ide_workflows --features wgpu --locked
 cargo run -p egui_dockspace --example workspace_persistence --features wgpu,serde --locked
 ```
@@ -84,6 +86,8 @@ cargo run -p egui_dockspace --example workspace_persistence --features wgpu,serd
 In **shared_grid**, columns resize across all rows, rows across all columns, and their intersection controls both axes. Bare cells have no implicit tab bar; **Layout actions → Active Panes** exposes their scoped commands. Nested layout and Grid transitions currently settle immediately; flat Tabs/Split layouts retain configured motion.
 
 In **custom_winit**, the application owns its winit `ApplicationHandler` and uses `WinitIntegration` with the library's `WgpuRenderer`. It schedules redraws from `OutputResponse::repaint`, settles `DockspaceOutput::into_parts()` receipts from actual renderer results, preserves deferred input on `OutputBackpressure`, and can veto close with `ViewportCommand::CancelClose`.
+
+In **wgpu_viewport**, a dockable pane renders an animated cube using the runner's device, surface format, depth buffer, and multisampling. `WinitApp::on_renderer_ready` creates the resources consumed by its egui paint callback.
 
 In **ide_workflows**, click **`+`** in any tab bar to open new dynamic documents, toggle pane visibility in **View**, test `AutoHideSingle`, protected `DockItemRule` panes, `PreferCentral` / `Compress`, `Ctrl+Tab` cycling and `DockingActivation` in **Policy / Input**, drag Asset chips or OS files into documents without triggering docking, and watch committed `DockspaceEventKind` entries in **Activity Log**.
 

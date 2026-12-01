@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 To enable multi-OS-window registries and physical placement helpers, turn on the optional `native` feature:
 
 ```toml
-dockspace_winit = { version = "0.2", features = ["native"] }
+dockspace_winit = { version = "0.2.1", features = ["native"] }
 ```
 
 ### Core Helpers

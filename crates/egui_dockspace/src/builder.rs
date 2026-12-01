@@ -43,6 +43,7 @@ impl DockspaceBuilder {
     /// accept every stored application key, including closed historical panes.
     /// Numeric item identities and document lineage come from the document.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn from_document_json<F>(
         id_salt: impl Hash + Debug,
         bytes: &[u8],
@@ -58,6 +59,7 @@ impl DockspaceBuilder {
     ///
     /// Every item in the layout must have been allocated through `bootstrap`.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     #[must_use]
     pub fn persistence(mut self, bootstrap: DockspaceDocumentBootstrap) -> Self {
         self.document = Some(bootstrap);
@@ -87,6 +89,7 @@ impl DockspaceBuilder {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl<F> DockspaceBuilder<(&[u8], F)>
 where
     F: Fn(DockspaceDocumentId, &str) -> bool,
@@ -151,6 +154,7 @@ impl<Source> DockspaceBuilder<Source> {
 
     /// Sets the initial runtime motion settings.
     #[cfg(feature = "motion")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
     #[must_use]
     pub fn motion_settings(mut self, settings: MotionSettings) -> Self {
         self.motion_settings = settings;
@@ -159,6 +163,7 @@ impl<Source> DockspaceBuilder<Source> {
 
     /// Supplies the application-observed initial motion preference.
     #[cfg(feature = "motion")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
     #[must_use]
     pub fn motion_preference(mut self, preference: MotionPreference) -> Self {
         self.motion_preference = preference;

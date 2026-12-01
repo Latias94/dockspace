@@ -136,7 +136,7 @@ changing only painted dimensions would leave native hit geometry stale.
 | Horizontal tab padding `P` | 8 | 10 |
 | Close target side `C` | `min(H - 4, max(18, F + 2))` | `min(H - 4, max(22, F + 4))` |
 | Grip / menu target side | `H - 2` | `H - 2` |
-| Minimum tab width | `max(56, C + 2*P + F)` | `max(64, C + 2*P + F)` |
+| Minimum tab width | `max(96, C + 3*P + max(F, 54))` | `max(112, C + 3*P + max(F, 54))` |
 | Close glyph | 8 | 10 |
 | Tab background inset per side | 2 horizontally and vertically | Same |
 | Tab corner radius | 6, clamped to the visible background | Same |

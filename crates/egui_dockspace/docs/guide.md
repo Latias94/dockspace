@@ -407,11 +407,10 @@ let input = DockInputConfig {
 };
 ```
 
-`next_tab` and `previous_tab` optionally accept egui `KeyboardShortcut` values;
-both default to `None`, leaving application Ctrl+Tab handling unchanged. For
-example, use `KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)` for forward
-cycling and `KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)`
-for backward cycling. Unlike gesture modifiers, Shift and Alt match exactly.
+`next_tab` and `previous_tab` accept optional egui `KeyboardShortcut` values.
+Both default to `None`, leaving application Ctrl+Tab handling unchanged.
+`DockInputConfig::ide()` enables Ctrl+Tab and Ctrl+Shift+Tab on all platforms.
+Unlike gesture modifiers, Shift and Alt match exactly.
 Bindings can change at runtime through `set_input`, and either direction can be
 disabled independently. If both bindings match the same event, backward wins.
 
@@ -421,10 +420,11 @@ pane-focus observation. A pane with composite focus can implement
 `PaneView::focus_state`; an unknown focus scope cannot authorize a shortcut.
 Pane widgets process input before cycling, so they can consume an application
 shortcut themselves. Disabled UI, foreign focus, popups and pointer gestures
-leave the event with its existing owner. Navigation wraps in visual tab order,
-reveals a clipped destination and retains its tab focus; Enter or Space then
-activates the pane content. The same deferred navigation path handles ordinary
-tab arrow keys and repeated egui passes.
+leave the event with its existing owner. Cycling wraps in visual tab order,
+reveals a clipped destination, and hands focus to the destination pane when
+its declared target can be registered. Otherwise focus stays on its tab.
+Ordinary tab arrow keys keep focus in the header. Enter or Space activates the
+pane content.
 
 Several navigation presses delivered in one frame retain their input order,
 including a round trip back to the original tab. When a header owns focus,
@@ -597,10 +597,12 @@ and call `run_web(WebOptions::new(canvas), context, app, on_error)` on
 Move GPU setup that used `CreationContext::wgpu_render_state` to
 `WinitApp::on_renderer_ready(&mut self, gpu: &mut WgpuContext<'_>) -> AppResult<()>`.
 The hook runs before the first update with each ready device, including after
-browser fallback to WebGL2 or WebGL2 recovery. Use `gpu.device()`, `gpu.queue()`
-and `gpu.surface_format()` to build pipelines. Match `gpu.sample_count()` and
+browser fallback to WebGL2 or WebGL2 recovery. It also runs again if a recreated
+surface changes color format. Use `gpu.device()`, `gpu.queue()` and
+`gpu.surface_format()` to build pipelines. Match `gpu.sample_count()` and
 `gpu.depth_stencil_format()` when configuring paint callbacks. Install resources
-through `gpu.callback_resources()` or register native textures for that device.
+through `gpu.callback_resources()` or register native textures for the current
+device and format.
 On desktop, `NativeOptions` builders such as `with_required_features` and
 `with_renderer_options` return `NativeRunnerOptions` for `run_native_with_renderer`.
 See the [WGPU viewport example](../examples/wgpu_viewport.rs) for a dockable 3D pane.
@@ -924,8 +926,8 @@ derives Compact metrics. After a font change, derive the style again with the
 selected density and reapply application
 overrides. All returned fields remain editable for application-specific sizing.
 The `basic` example has density and font controls. The workbench starts with the
-Rounded recipe: 24-point tabs, eight-point horizontal padding and a 56-point minimum
-width. Its backgrounds have six-point corner radii, two-point insets and
+Rounded recipe, which uses 24-point tabs, eight-point horizontal padding and a
+96-point minimum width. Its backgrounds have six-point corner radii, two-point insets and
 theme-relative fills, with a thin border on the selected tab. Enable **Custom tabs**
 to add icons, an accent outline and fixed controls.
 
