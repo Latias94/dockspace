@@ -169,11 +169,13 @@ fn setup_with_profile(edge_band: f32, tab_width: f32) -> (Context, Dockspace, Po
 }
 
 #[test]
-fn stationary_drag_edge_scroll_repeats_after_presented_output_without_selecting_or_focusing() {
+fn stationary_drag_over_arrow_repeats_after_presented_output_without_selecting_or_focusing() {
     let (context, mut dockspace, source) = setup();
     let (viewport, initial, maximum) = overflow(&mut dockspace);
     assert!(maximum > 80.0);
-    let edge = Pos2::new(viewport.max.x - 2.0, viewport.max.y - 2.0);
+    let output = frame(&context, &mut dockspace, 0.5, Vec::new());
+    let edge = button_center(&output, "Scroll tabs forward");
+    assert!(edge.x > viewport.max.x);
     let before = dockspace.version();
     frame(
         &context,
@@ -196,7 +198,8 @@ fn stationary_drag_edge_scroll_repeats_after_presented_output_without_selecting_
     frame(&context, &mut dockspace, 1.059, Vec::new());
     assert_eq!(overflow(&mut dockspace).1, initial);
     frame(&context, &mut dockspace, 1.06, Vec::new());
-    assert_eq!(overflow(&mut dockspace).1, initial + 40.0);
+    let step = overflow(&mut dockspace).1 - initial;
+    assert!((20.0..40.0).contains(&step));
     assert!(dockspace.session.has_active_gesture());
     assert_eq!(dockspace.version(), before);
     assert!(dockspace.view().item(TARGET).unwrap().is_active());
@@ -207,7 +210,7 @@ fn stationary_drag_edge_scroll_repeats_after_presented_output_without_selecting_
     assert_eq!(second.deadline(), std::time::Duration::from_millis(1110));
     assert_ne!(second.token(), wake.token());
     frame(&context, &mut dockspace, 1.11, Vec::new());
-    assert_eq!(overflow(&mut dockspace).1, initial + 80.0);
+    assert_eq!(overflow(&mut dockspace).1, initial + step * 2.0);
     assert_eq!(dockspace.version(), before);
     assert!(dockspace.view().item(TARGET).unwrap().is_active());
     assert_eq!(context.memory(|memory| memory.focused()), focus_before);
@@ -259,7 +262,8 @@ fn renderer_result_wakes_the_idle_host_to_accept_the_next_edge_scroll_output() {
     );
     let (output, receipt) = run(&context, &mut dockspace, 1.06, Vec::new(), None).into_parts();
     output.drop_without_applying_deltas();
-    assert_eq!(overflow(&mut dockspace).1, 40.0);
+    let step = overflow(&mut dockspace).1;
+    assert!(step > 0.0 && step <= 20.0);
     assert!(dockspace.session.pointer_continuation().is_none());
     let mut pending = Vec::new();
     let mut idle = false;
@@ -299,7 +303,7 @@ fn renderer_result_wakes_the_idle_host_to_accept_the_next_edge_scroll_output() {
         receipt.report(crate::SurfacePresentationResult::Presented);
     }
     frame(&context, &mut dockspace, 2.0, Vec::new());
-    assert_eq!(overflow(&mut dockspace).1, 80.0);
+    assert_eq!(overflow(&mut dockspace).1, step * 2.0);
 }
 
 #[test]
@@ -308,12 +312,14 @@ fn a_presented_tab_strip_blocker_revokes_both_kinds_of_stationary_deadline() {
 
     let inactive = ItemId::new(11);
     for edge_scroll in [false, true] {
-        let (context, mut dockspace, source) = setup();
-        let (viewport, initial_offset, maximum) = overflow(&mut dockspace);
+        // Both initial tabs fit between the reserved arrows, so selecting the
+        // second tab exercises hover dwell without also requiring a reveal.
+        let (context, mut dockspace, source) = setup_with_profile(24.0, 132.0);
+        let (_, initial_offset, maximum) = overflow(&mut dockspace);
         assert!(maximum > 40.0);
         let output = frame(&context, &mut dockspace, 0.5, Vec::new());
         let point = if edge_scroll {
-            Pos2::new(viewport.max.x - 2.0, viewport.max.y - 2.0)
+            button_center(&output, "Scroll tabs forward")
         } else {
             try_tab_rect(&output, "Target 11").unwrap().center()
         };
@@ -369,7 +375,7 @@ fn a_presented_tab_strip_blocker_revokes_both_kinds_of_stationary_deadline() {
             Vec::new(),
         );
         if edge_scroll {
-            assert_eq!(overflow(&mut dockspace).1, initial_offset + 40.0);
+            assert!((20.0..40.0).contains(&(overflow(&mut dockspace).1 - initial_offset)));
             assert_eq!(dockspace.version(), before);
         } else {
             assert!(dockspace.view().item(inactive).unwrap().is_active());
@@ -409,6 +415,26 @@ fn a_presented_tab_strip_blocker_revokes_both_kinds_of_stationary_deadline() {
         frame(&context, &mut dockspace, 2.0, Vec::new());
         assert_eq!(dockspace.version(), delivered);
     }
+}
+
+fn button_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == Role::Button && node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap_or_else(|| panic!("the button {label:?} must expose its bounds"));
+    Pos2::new(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    )
 }
 
 fn semantic_action(output: &egui::FullOutput, role: Role, label: &str) -> Event {
@@ -451,7 +477,8 @@ fn edge_scroll_yields_to_explicit_scroll_then_menu_selection_and_reveal() {
     let wake = dockspace.session.pointer_continuation().unwrap();
     assert_eq!(wake.deadline(), std::time::Duration::from_millis(1060));
     frame(&context, &mut dockspace, 1.06, Vec::new());
-    assert_eq!(overflow(&mut dockspace).1, 40.0);
+    let edge_scroll_offset = overflow(&mut dockspace).1;
+    assert!(edge_scroll_offset > 0.0 && edge_scroll_offset <= 20.0);
     let output = frame(&context, &mut dockspace, 1.08, Vec::new());
     assert!(dockspace.session.pointer_continuation().is_some());
     let manual = semantic_action(&output, Role::Button, "Scroll tabs forward");
@@ -459,7 +486,10 @@ fn edge_scroll_yields_to_explicit_scroll_then_menu_selection_and_reveal() {
     let output = frame(&context, &mut dockspace, 1.1, Vec::new());
     assert!(dockspace.session.pointer_continuation().is_none());
     let offset = overflow(&mut dockspace).1;
-    assert!(offset > 40.0, "manual scroll uses its own aligned offset");
+    assert!(
+        offset > edge_scroll_offset,
+        "manual scroll uses its own aligned offset"
+    );
     assert_eq!(dockspace.version(), original);
     assert!(dockspace.view().item(TARGET).unwrap().is_active());
     assert!(dockspace.session.has_active_gesture());
@@ -536,23 +566,7 @@ fn edge_scroll_yields_to_explicit_scroll_then_menu_selection_and_reveal() {
 fn edge_scroll_does_not_cross_a_visible_close_control() {
     let (context, mut dockspace, source) = setup_with_profile(1_000.0, 200.0);
     let output = frame(&context, &mut dockspace, 1.0, Vec::new());
-    let close = output
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .unwrap()
-        .nodes
-        .iter()
-        .find_map(|(_, node)| {
-            (node.role() == Role::Button && node.label() == Some("Close Target 10"))
-                .then(|| node.bounds())
-                .flatten()
-        })
-        .expect("the first target tab exposes its close control");
-    let close_point = Pos2::new(
-        ((close.x0 + close.x1) * 0.5) as f32,
-        ((close.y0 + close.y1) * 0.5) as f32,
-    );
+    let close_point = button_center(&output, "Close Target 10");
     let (viewport, _, maximum) = overflow(&mut dockspace);
     assert!(viewport.contains(close_point));
     assert!(close_point.x >= viewport.center().x);

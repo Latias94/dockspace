@@ -15,8 +15,9 @@ use dockspace::runtime::{
         DockPresentationConfig, DockspaceReceiverDescriptor, DockspaceReceiverRole,
         PaintedSurfaceOutput, SurfaceMeasurementAnswer, SurfaceMeasurementRequest,
         SurfacePaintProgramOperation as Operation, SurfacePaintProgramStep as Step,
-        SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlMetric,
-        TabStripControlMetrics, TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
+        SurfacePresentationResult, SurfaceUnavailableReason, TabStripControlKind,
+        TabStripControlMetric, TabStripControlMetrics, TabStripControlPaintRecord,
+        TabStripControlPlacement, TabStripMetrics, UniformSurfaceMetrics,
     },
     pointer::{
         DockspacePointerContinuation, HostPointerCapture, HostPointerEvent, HostPointerInput,
@@ -45,9 +46,23 @@ struct Bar {
 
 struct Snapshot {
     bar: Bar,
-    control_hits: Vec<LogicalRect>,
+    controls: Vec<TabStripControlPaintRecord>,
     source: DockspaceReceiverDescriptor,
     focus: [Option<DockspacePaneFocusRequest>; 2],
+}
+
+impl Snapshot {
+    fn control(&self, kind: TabStripControlKind) -> TabStripControlPaintRecord {
+        self.controls
+            .iter()
+            .copied()
+            .find(|control| control.kind() == kind)
+            .unwrap()
+    }
+
+    fn control_hits(&self) -> impl Iterator<Item = LogicalRect> + '_ {
+        self.controls.iter().map(|control| control.hit_bounds())
+    }
 }
 
 fn inspect(frame: &mut DockspaceHostFrame<'_>) -> Snapshot {
@@ -57,7 +72,7 @@ fn inspect(frame: &mut DockspaceHostFrame<'_>) -> Snapshot {
     let target = frame.paint_plan(TARGET).unwrap().unwrap();
     let target_focus = target.pane_focus_request();
     let mut bar = None;
-    let mut control_hits = Vec::new();
+    let mut controls = Vec::new();
     target
         .visit_surface_program(|step| {
             match step {
@@ -75,7 +90,7 @@ fn inspect(frame: &mut DockspaceHostFrame<'_>) -> Snapshot {
                 Step::Operation {
                     operation: Operation::TabStripControl(control),
                     ..
-                } => control_hits.push(control.hit_bounds()),
+                } => controls.push(control),
                 _ => {}
             }
             Ok::<(), ()>(())
@@ -83,7 +98,7 @@ fn inspect(frame: &mut DockspaceHostFrame<'_>) -> Snapshot {
         .unwrap();
     Snapshot {
         bar: bar.unwrap(),
-        control_hits,
+        controls,
         source: source_receiver,
         focus: [source_focus, target_focus],
     }
@@ -183,6 +198,62 @@ fn fixture_with_controls(
         Some(Duration::from_millis(50))
     );
     assert_eq!(config.tab_strip_scroll_line_extent(), 40.0);
+    let controls = placement.map(|placement| {
+        let metric = TabStripControlMetric::new(60.0, placement).unwrap();
+        TabStripControlMetrics::new(0.0)
+            .unwrap()
+            .with_scroll_backward(metric)
+            .with_scroll_forward(metric)
+            .with_tab_list_menu(metric)
+    });
+    let (mut session, initial) = setup(config, controls);
+    let content_right = if placement == Some(TabStripControlPlacement::OverlayTrailing) {
+        initial
+            .control_hits()
+            .map(|hit| hit.x())
+            .fold(initial.bar.viewport.max().x(), f64::min)
+    } else {
+        initial.bar.viewport.max().x()
+    };
+    let edge = LogicalPoint::new(
+        content_right - 1.0,
+        if placement.is_some() {
+            // Keep the content probe clear of the tab's centered close button.
+            initial.bar.viewport.y() + 1.0
+        } else {
+            initial.bar.viewport.y() + initial.bar.viewport.height() * 0.5
+        },
+    )
+    .unwrap();
+    if placement.is_some() {
+        let hit = session.host_pointer_hit(TARGET, edge).unwrap();
+        for receiver in [hit.delivery(), hit.drag_delivery()] {
+            assert!(
+                receiver.is_none_or(|receiver| matches!(
+                    receiver.descriptor().role(),
+                    DockspaceReceiverRole::TabBody
+                        | DockspaceReceiverRole::TabGroupGrip
+                        | DockspaceReceiverRole::TabGroupTrailingEmpty
+                )),
+                "the content edge must be unclaimed or tab chrome, away from close/control receivers: {placement:?}, {edge:?}, {receiver:?}"
+            );
+        }
+    }
+    let moved = begin_drag(&mut session, &initial, edge);
+    let request = session.pointer_continuation().unwrap();
+    assert_eq!(request.deadline(), Duration::from_millis(60));
+    assert_eq!(request.surface(), TARGET);
+    assert_eq!(request.position(), edge);
+    let (baseline, _, outputs) = paint(session.begin_host_frame().unwrap());
+    present(&mut session, outputs);
+    assert_eq!(session.pointer_continuation(), Some(request));
+    (session, moved, edge, baseline)
+}
+
+fn setup(
+    config: DockPresentationConfig,
+    controls: Option<TabStripControlMetrics>,
+) -> (DockspaceSession, Snapshot) {
     let layout = DockspaceLayout::new([
         DockspaceSurfaceLayout::new(
             SOURCE,
@@ -204,17 +275,11 @@ fn fixture_with_controls(
     let mut frame = session.begin_host_frame().unwrap();
     // Keep the 180-point overlay group and an uncovered content edge beside
     // both root and group menus; the overlay must still cross the midpoint.
-    let target_width = if placement.is_some() { 300.0 } else { 240.0 };
+    let target_width = if controls.is_some() { 300.0 } else { 240.0 };
     for (surface, width) in [(SOURCE, 800.0), (TARGET, target_width)] {
         if surface == TARGET
-            && let Some(placement) = placement
+            && let Some(controls) = controls
         {
-            let metric = TabStripControlMetric::new(60.0, placement).unwrap();
-            let controls = TabStripControlMetrics::new(0.0)
-                .unwrap()
-                .with_scroll_backward(metric)
-                .with_scroll_forward(metric)
-                .with_tab_list_menu(metric);
             let strip = TabStripMetrics::new(0.0, 0.0)
                 .unwrap()
                 .with_controls(controls);
@@ -260,43 +325,18 @@ fn fixture_with_controls(
     present(&mut session, outputs);
     assert_eq!(initial.bar.offset, 0.0);
     assert!(initial.bar.maximum > 80.0);
+    (session, initial)
+}
+
+fn begin_drag(
+    session: &mut DockspaceSession,
+    initial: &Snapshot,
+    point: LogicalPoint,
+) -> LogicalPoint {
     let source = session.bind_presented_receiver(&initial.source).unwrap();
     let a = session.presented_surface(SOURCE).unwrap();
     let b = session.presented_surface(TARGET).unwrap();
     let moved = LogicalPoint::new(700.0, 500.0).unwrap();
-    let content_right = if placement == Some(TabStripControlPlacement::OverlayTrailing) {
-        initial
-            .control_hits
-            .iter()
-            .map(|hit| hit.x())
-            .fold(initial.bar.viewport.max().x(), f64::min)
-    } else {
-        initial.bar.viewport.max().x()
-    };
-    let edge = LogicalPoint::new(
-        content_right - 1.0,
-        if placement.is_some() {
-            // Keep the content probe clear of the tab's centered close button.
-            initial.bar.viewport.y() + 1.0
-        } else {
-            initial.bar.viewport.y() + initial.bar.viewport.height() * 0.5
-        },
-    )
-    .unwrap();
-    if placement.is_some() {
-        let hit = session.host_pointer_hit(TARGET, edge).unwrap();
-        for receiver in [hit.delivery(), hit.drag_delivery()] {
-            assert!(
-                receiver.is_none_or(|receiver| matches!(
-                    receiver.descriptor().role(),
-                    DockspaceReceiverRole::TabBody
-                        | DockspaceReceiverRole::TabGroupGrip
-                        | DockspaceReceiverRole::TabGroupTrailingEmpty
-                )),
-                "the content edge must be unclaimed or tab chrome, away from close/control receivers: {placement:?}, {edge:?}, {receiver:?}"
-            );
-        }
-    }
     let mut frame = session.begin_host_frame().unwrap();
     frame
         .submit_host_pointer_batch([
@@ -314,21 +354,14 @@ fn fixture_with_controls(
                 a,
                 moved,
                 b,
-                edge,
+                point,
                 HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
                 10,
             ),
         ])
         .unwrap();
     assert!(!finish(frame).workspace_changed());
-    let request = session.pointer_continuation().unwrap();
-    assert_eq!(request.deadline(), Duration::from_millis(60));
-    assert_eq!(request.surface(), TARGET);
-    assert_eq!(request.position(), edge);
-    let (baseline, _, outputs) = paint(session.begin_host_frame().unwrap());
-    present(&mut session, outputs);
-    assert_eq!(session.pointer_continuation(), Some(request));
-    (session, moved, edge, baseline)
+    moved
 }
 
 fn assert_durable_unchanged(session: &DockspaceSession, version: WorkspaceVersion) {
@@ -368,6 +401,114 @@ fn assert_durable_unchanged(session: &DockspaceSession, version: WorkspaceVersio
 }
 
 #[test]
+fn drag_on_reserved_scroll_arrows_ramps_and_waits_for_exact_output() {
+    let controls = TabStripControlMetrics::new(0.0)
+        .unwrap()
+        .with_scroll_backward(
+            TabStripControlMetric::new(36.0, TabStripControlPlacement::ReservedLeading).unwrap(),
+        )
+        .with_scroll_forward(
+            TabStripControlMetric::new(36.0, TabStripControlPlacement::ReservedTrailing).unwrap(),
+        );
+    let config = DockPresentationConfig::builder()
+        .hover_selection_delay(None)
+        .tab_strip_scroll_line_extent(32.0)
+        .tab_strip_edge_scroll_interval(Some(Duration::from_millis(75)))
+        .build()
+        .unwrap();
+    let (mut session, initial) = setup(config, Some(controls));
+    let version = session.version();
+    let forward = initial.control(TabStripControlKind::ScrollForward);
+    let backward = initial.control(TabStripControlKind::ScrollBackward);
+    assert!(forward.enabled());
+    assert!(!backward.enabled());
+    let bounds = forward.hit_bounds();
+    let y = bounds.y() + bounds.height() * 0.5;
+    let inner = LogicalPoint::new(bounds.x() + 1.0, y).unwrap();
+    let outer = LogicalPoint::new(bounds.max().x() - 1.0, y).unwrap();
+    assert!(!initial.bar.viewport.contains(inner));
+    assert!(!initial.bar.viewport.contains(outer));
+    let moved = begin_drag(&mut session, &initial, inner);
+    let wake = session
+        .pointer_continuation()
+        .expect("hovering over the reserved forward arrow schedules drag edge scrolling");
+    assert_eq!(wake.position(), inner);
+    assert_eq!(wake.deadline(), Duration::from_millis(85));
+    let (baseline, _, outputs) = paint(session.begin_host_frame().unwrap());
+    present(&mut session, outputs);
+    assert_eq!(session.pointer_continuation(), Some(wake));
+    let a = session.presented_surface(SOURCE).unwrap();
+    let b = session.presented_surface(TARGET).unwrap();
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .submit_host_pointer(timed_input(
+            wake.event(),
+            a,
+            moved,
+            b,
+            inner,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            85,
+        ))
+        .unwrap();
+    let (first, report, mut outputs) = paint(frame);
+    assert!(!report.workspace_changed());
+    assert_eq!(first.focus, baseline.focus);
+    assert!((0.0..32.0).contains(&first.bar.offset) && first.bar.offset > 0.0);
+    assert_durable_unchanged(&session, version);
+    assert!(session.pointer_continuation().is_none());
+    let target = outputs.remove(
+        outputs
+            .iter()
+            .position(|output| output.surface() == TARGET)
+            .unwrap(),
+    );
+    present(&mut session, outputs);
+    assert!(session.pointer_continuation().is_none());
+    present(&mut session, vec![target]);
+    let next = session.pointer_continuation().unwrap();
+    assert_eq!(next.position(), inner);
+    assert_eq!(next.deadline(), Duration::from_millis(160));
+    assert_ne!(wake.token(), next.token());
+
+    let a = session.presented_surface(SOURCE).unwrap();
+    let b = session.presented_surface(TARGET).unwrap();
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .submit_host_pointer(timed_input(
+            HostPointerEvent::Moved,
+            a,
+            moved,
+            b,
+            outer,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            100,
+        ))
+        .unwrap();
+    finish(frame);
+    let wake = session.pointer_continuation().unwrap();
+    assert_eq!(wake.position(), outer);
+    let mut frame = session.begin_host_frame().unwrap();
+    frame
+        .submit_host_pointer(timed_input(
+            wake.event(),
+            a,
+            moved,
+            b,
+            outer,
+            HostPointerReceiverFacts::unknown().with_clear_hover_lane(&b),
+            u64::try_from(wake.deadline().as_millis()).unwrap(),
+        ))
+        .unwrap();
+    let (second, report, _) = paint(frame);
+    let deep_step = second.bar.offset - first.bar.offset;
+    assert!(deep_step > first.bar.offset && deep_step <= 32.0);
+    assert_eq!(second.focus, baseline.focus);
+    assert!(!report.workspace_changed());
+    assert_durable_unchanged(&session, version);
+}
+
+#[test]
 fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scrolling() {
     for placement in [
         TabStripControlPlacement::OverlayLeading,
@@ -376,8 +517,8 @@ fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scr
         let (mut session, moved, edge, baseline) = fixture_with_controls(Some(placement));
         let version = session.version();
         let raw = baseline.bar.viewport;
-        assert_eq!(baseline.control_hits.len(), 3, "{placement:?}");
-        let total_width: f64 = baseline.control_hits.iter().map(|hit| hit.width()).sum();
+        assert_eq!(baseline.controls.len(), 3, "{placement:?}");
+        let total_width: f64 = baseline.control_hits().map(|hit| hit.width()).sum();
         assert_eq!(total_width, 180.0, "{placement:?}");
         assert!(total_width > raw.width() * 0.5, "{placement:?}");
         assert!(total_width < raw.width(), "{placement:?}");
@@ -386,14 +527,12 @@ fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scr
             TabStripControlPlacement::OverlayLeading => {
                 assert!(
                     baseline
-                        .control_hits
-                        .iter()
+                        .control_hits()
                         .any(|hit| { hit.x() + hit.width() * 0.5 > midpoint })
                 );
                 (
                     baseline
-                        .control_hits
-                        .iter()
+                        .control_hits()
                         .map(|hit| hit.max().x())
                         .fold(raw.x(), f64::max),
                     raw.max().x(),
@@ -402,15 +541,13 @@ fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scr
             TabStripControlPlacement::OverlayTrailing => {
                 assert!(
                     baseline
-                        .control_hits
-                        .iter()
+                        .control_hits()
                         .any(|hit| { hit.x() + hit.width() * 0.5 < midpoint })
                 );
                 (
                     raw.x(),
                     baseline
-                        .control_hits
-                        .iter()
+                        .control_hits()
                         .map(|hit| hit.x())
                         .fold(raw.max().x(), f64::min),
                 )
@@ -421,7 +558,7 @@ fn same_side_overlay_controls_crossing_the_midpoint_preserve_stationary_edge_scr
         assert_eq!(edge.x(), content_right - 1.0);
         assert!(edge.x() > content_left, "{placement:?}");
         assert!(raw.contains(edge));
-        assert!(!baseline.control_hits.iter().any(|hit| hit.contains(edge)));
+        assert!(!baseline.control_hits().any(|hit| hit.contains(edge)));
         assert!(baseline.bar.maximum > 0.0);
 
         let wake = session.pointer_continuation().unwrap();

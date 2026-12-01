@@ -828,7 +828,7 @@ fn front_contained_chrome_blocks_a_background_tab_strip_control() {
 }
 
 #[test]
-fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_tabs() {
+fn reserved_overflow_controls_block_disabled_click_and_drag_without_selecting_tabs() {
     use dockspace::runtime::paint::TabStripControlKind;
 
     let first = ItemId::new(1);
@@ -925,7 +925,7 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                 &panes,
                 &style,
             )
-            .expect("overflow surface measures with overlay controls");
+            .expect("overflow surface measures with reserved controls");
             frame.commit().expect("overflow measurement commits");
         },
     );
@@ -1003,11 +1003,7 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                             }
                             SurfacePaintProgramOperation::Tab(tab) => {
                                 assert_eq!(tab.full_bounds().width(), 400.0);
-                                tab_bounds.push((
-                                    tab.item().expect("fixture tabs contain application items"),
-                                    ui.make_persistent_id((instance_id, "tab", tab.input_id())),
-                                    tab.drag_bounds(),
-                                ));
+                                tab_bounds.push(tab.visible_bounds());
                             }
                             SurfacePaintProgramOperation::TabStripControl(control)
                                 if control.kind() == kind =>
@@ -1098,14 +1094,10 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
                 hit_bounds.x() + hit_bounds.width() * 0.25,
                 hit_bounds.y() + hit_bounds.height() * 0.5,
             )
-            .expect("disabled overlay regression point validates")
+            .expect("disabled reserved control point validates")
         };
         assert!(hit_bounds.contains(point));
-        let (underlying_item, underlying_id, _) = tab_bounds
-            .into_iter()
-            .find(|(_, _, bounds)| bounds.contains(point))
-            .expect("the overlay control must cover a tab body at the query point");
-        assert_eq!(underlying_item, if step == 1 { second } else { first });
+        assert!(tab_bounds.iter().all(|bounds| !bounds.contains(point)));
 
         assert!(output.matches_semantic_output(paint.semantic_output().unwrap()));
         let hit_authority = context
@@ -1139,7 +1131,6 @@ fn overflow_controls_block_disabled_click_and_drag_without_selecting_underlying_
             assert!(!accessibility.supports_action(egui::accesskit::Action::Focus));
         }
         assert_eq!(click.id(), control_id);
-        assert_ne!(click.id(), underlying_id);
         assert_eq!(
             drag, click,
             "both lanes must hit the exact same control identity"
@@ -2111,20 +2102,28 @@ fn presented_scroll_candidate_answers_the_native_delivery_query() {
                 .expect("native paint plan resolves")
                 .expect("native paint plan is ready");
             let mut bar = None;
+            let mut first_tab = None;
             plan.visit_surface_program(|step| {
-                if let SurfacePaintProgramStep::Operation {
-                    operation: SurfacePaintProgramOperation::TabBar(record),
-                    ..
-                } = step
-                {
-                    assert!(bar.replace(record).is_none());
+                if let SurfacePaintProgramStep::Operation { operation, .. } = step {
+                    match operation {
+                        SurfacePaintProgramOperation::TabBar(record) => {
+                            assert!(bar.replace(record).is_none());
+                        }
+                        SurfacePaintProgramOperation::Tab(record)
+                            if record.item() == Some(ItemId::new(1)) =>
+                        {
+                            first_tab = plan.receiver_for_tab_body(record);
+                        }
+                        _ => {}
+                    }
                 }
                 Ok::<(), ()>(())
             })
             .expect("native scroll paint program resolves");
             receiver_point = bar.and_then(|bar| {
-                plan.receiver_for_tab_strip_scroll(bar)
-                    .map(|receiver| receiver.center())
+                let scroll = plan.receiver_for_tab_strip_scroll(bar)?;
+                let point = first_tab?.center();
+                scroll.bounds().contains(point).then_some(point)
             });
             paint_surface(
                 &mut frame,

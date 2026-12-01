@@ -43,7 +43,7 @@ fn paint_control_records(
         let response = context.interact_receiver(
             hit,
             id,
-            // Overlay controls own both input lanes above underlying tab bodies.
+            // Strip controls shield both input lanes at their exact bounds.
             if enabled {
                 Sense::click_and_drag()
             } else {
@@ -59,8 +59,7 @@ fn paint_control_records(
                 TabStripControlKind::ScrollBackward | TabStripControlKind::ScrollForward
             )
         {
-            // Keep disabled overflow chevrons from blocking wheel scrolling
-            // over the underlying tab strip while still shielding clicks/drags.
+            // Disabled chevrons still shield clicks and drags without taking wheel input.
             context
                 .wheel_owned_widgets
                 .push((response.id, response.interact_rect));
@@ -140,11 +139,12 @@ fn paint_control(
         };
         context.visuals.tab_text_color.gamma_multiply(alpha)
     };
-    if control.kind() != TabStripControlKind::TabListMenu {
-        context.ui.painter().rect_filled(bounds, 0.0, fill);
-    }
     match control.kind() {
         TabStripControlKind::ScrollBackward | TabStripControlKind::ScrollForward => {
+            let inset = bounds.shrink(1.0);
+            if emphasized && inset.is_positive() {
+                context.ui.painter().rect_filled(inset, 0.0, fill);
+            }
             let direction = if control.kind() == TabStripControlKind::ScrollBackward {
                 -1.0
             } else {
@@ -185,6 +185,7 @@ fn paint_control(
             });
         }
         TabStripControlKind::RevealTabBar => {
+            context.ui.painter().rect_filled(bounds, 0.0, fill);
             let inset = bounds.width().min(bounds.height()) * 0.15;
             let corner = bounds.min + vec2(inset, inset);
             let extent = bounds.width().min(bounds.height()) - inset * 2.0;
@@ -856,6 +857,27 @@ mod tests {
                             .then(|| node.bounds().unwrap())
                     })
                     .expect("overflow buttons remain visible even at the end of the strip");
+                let mut tabs = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| {
+                        (node.role() == Role::Tab).then(|| node.bounds()).flatten()
+                    })
+                    .peekable();
+                assert!(
+                    tabs.peek().is_some(),
+                    "the overflowing strip has visible tabs"
+                );
+                for tab in tabs {
+                    assert!(
+                        if direction < 0.0 {
+                            bounds.x1 <= tab.x0
+                        } else {
+                            bounds.x0 >= tab.x1
+                        },
+                        "{label} owns space beside every visible tab, including when disabled: arrow={bounds:?}, tab={tab:?}",
+                    );
+                }
                 let arms = output
                     .shapes
                     .iter()

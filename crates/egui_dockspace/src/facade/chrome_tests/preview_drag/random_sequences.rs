@@ -155,8 +155,8 @@ enum Action {
 }
 
 fn tab_gap_point(control: TabControl, after: bool) -> Option<Pos2> {
-    // Full tab tails can lie under close or scroll controls. Stay within the
-    // requested insertion half and let the completed hit graph prove exposure.
+    // Full tab tails can extend past the viewport and include close chrome.
+    // Stay within the requested half and let the completed hit graph prove exposure.
     let mut half = control.rect;
     if after {
         half.min.x = control.rect.center().x;
@@ -1131,27 +1131,13 @@ fn nested_shared_grid_tail_gap_after_repeated_inner_moves_uses_the_current_strip
     assert_eq!(target.tabs(), &[F.into(), C.into()]);
     let owner = target.key();
     let control = harness.panes.tab_controls[&C.into()];
-    let covered = egui::pos2(control.rect.right() - 1.0, control.drag.center().y);
-    let time = harness.context.input(|input| input.time);
-    let output = harness.run_at(time, vec![Event::PointerMoved(covered)]);
-    let covered_hit = harness
-        .context
-        .viewport(|viewport| viewport.hits.drag.unwrap().id);
-    assert!(
-        nodes(&output).iter().any(|(id, node)| {
-            *id == covered_hit.accesskit_id()
-                && node.role() == Role::Button
-                && node.label() == Some("Scroll tabs forward")
-        }),
-        "the last tab's allocated tail is covered by the real scroll-forward control",
-    );
     let exposed = tab_gap_point(control, true).unwrap();
     assert!(exposed.x > control.rect.center().x);
-    assert!(exposed.x < control.drag.right());
+    assert!(harness.panes.tabs[&C.into()].contains(exposed));
     assert_eq!(
         harness.pointer_hits(exposed),
         (Some(control.id), Some(control.id)),
-        "the gap beside the scroll button remains exposed through the tab body",
+        "the gap after the last tab is reachable through its visible body",
     );
     harness.random_gap(&source, 111, true, Finish::Release, &mut trace);
     harness.assert_tabs(owner, &[F.into(), C.into(), E.into()], E.into());
@@ -1268,6 +1254,7 @@ fn shared_grid_edge_scroll_revokes_an_old_gap_and_accepts_fresh_presented_geomet
     let (mut harness, owner, point) = start_nested_overflow_gap_drag();
     let before = harness.layout_signature();
     let version = harness.dockspace.version();
+    let old_c = harness.panes.tab_controls[&C.into()].rect;
     harness.run(vec![Event::PointerMoved(point)]);
     harness.assert_preview(
         point,
@@ -1290,22 +1277,45 @@ fn shared_grid_edge_scroll_revokes_an_old_gap_and_accepts_fresh_presented_geomet
     harness.run_at(deadline + 0.001, Vec::new());
     assert!(harness.dockspace.has_active_gesture());
     assert!(harness.panes.preview.is_none());
-    assert!(!harness.panes.tab_controls.contains_key(&C.into()));
-    assert!(harness.panes.tab_controls.contains_key(&B.into()));
+    assert!(
+        harness
+            .panes
+            .tab_controls
+            .get(&C.into())
+            .is_none_or(|control| control.rect.left() > old_c.left())
+    );
     assert_eq!(harness.layout_signature(), before);
     assert_eq!(harness.dockspace.version(), version);
     harness.assert_tabs(owner, &[B.into(), C.into()], C.into());
 
-    // Admit the newly Presented strip at the same time, then use only its exposed gap.
+    // A shallow edge hover can take several Presented steps to expose B's
+    // leading half. Its midpoint avoids the adjacent splitter's hit slop.
+    let mut replacement = None;
+    for _ in 0..8 {
+        let time = harness.context.input(|input| input.time);
+        harness.run_at(time, Vec::new());
+        if let Some(control) = harness.panes.tab_controls.get(&B.into()) {
+            let leading_half = Rect::from_min_max(
+                control.rect.min,
+                egui::pos2(control.rect.center().x, control.rect.bottom()),
+            );
+            let hit = leading_half.intersect(control.drag);
+            if hit.width() >= 2.0 && hit.height() > 0.0 {
+                replacement = Some((control.id, hit.center()));
+            }
+        }
+        if replacement.is_some() {
+            break;
+        }
+        let next = harness
+            .dockspace
+            .session
+            .pointer_continuation()
+            .expect("backward scrolling continues until the earlier tab is exposed");
+        harness.run_at(next.deadline().as_secs_f64() + 0.001, Vec::new());
+    }
     let time = harness.context.input(|input| input.time);
-    harness.run_at(time, Vec::new());
-    let current = harness.panes.tab_controls[&B.into()];
-    // The clipped tab's left edge lies inside the adjacent splitter's hit slop.
-    let leading_half = Rect::from_min_max(
-        current.rect.min,
-        egui::pos2(current.rect.center().x, current.rect.bottom()),
-    );
-    let current_gap = leading_half.intersect(current.drag).center();
+    let (current, current_gap) = replacement.expect("backward scrolling exposes B's leading gap");
     assert!(
         harness
             .panes
@@ -1315,7 +1325,7 @@ fn shared_grid_edge_scroll_revokes_an_old_gap_and_accepts_fresh_presented_geomet
     );
     assert_eq!(
         harness.pointer_hits(current_gap),
-        (Some(current.id), Some(current.id)),
+        (Some(current), Some(current)),
         "the replacement gap belongs to B in the newly admitted strip",
     );
     harness.assert_preview(

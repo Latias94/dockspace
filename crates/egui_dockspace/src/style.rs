@@ -309,6 +309,10 @@ pub struct DockStyle {
     pub visuals: DockVisualOverrides,
 }
 
+const COMPACT_TAB_MIN_WIDTH: f32 = 96.0;
+const COMFORTABLE_TAB_MIN_WIDTH: f32 = 112.0;
+const MIN_TAB_TITLE_WIDTH: f32 = 54.0;
+
 impl DockStyle {
     /// Derives compact chrome geometry from the current egui fonts and spacing.
     ///
@@ -369,6 +373,11 @@ impl DockStyle {
             (font_height + 4.0).max(22.0)
         }
         .min(height - 4.0);
+        let minimum_width = if compact {
+            COMPACT_TAB_MIN_WIDTH
+        } else {
+            COMFORTABLE_TAB_MIN_WIDTH
+        };
         let mut result = Self {
             tab_bar_height: height,
             floating_title_height: height + 4.0,
@@ -376,11 +385,11 @@ impl DockStyle {
             tab_close_extent: close_extent,
             tab_close_icon_size: if compact { 8.0 } else { 10.0 },
             tab_horizontal_padding: padding,
+            tab_min_width: minimum_width
+                .max(close_extent + padding * 3.0 + font_height.max(MIN_TAB_TITLE_WIDTH)),
             floating_border_width: style.visuals.window_stroke.width,
             ..Self::default()
         };
-        let minimum: f32 = if compact { 56.0 } else { 64.0 };
-        result.tab_min_width = minimum.max(close_extent + padding * 2.0 + font_height);
         result.tab_max_width = result.tab_max_width.max(result.tab_min_width);
         result.floating_resize_extent = result
             .floating_resize_extent
@@ -570,7 +579,7 @@ impl Default for DockStyle {
             tab_group_grip_extent: 22.0,
             tab_group_grip_visibility: TabGroupGripVisibility::Always,
             tab_horizontal_padding: 8.0,
-            tab_min_width: 56.0,
+            tab_min_width: COMPACT_TAB_MIN_WIDTH,
             tab_max_width: geometry.tab_max_width() as f32,
             tab_close_extent: 18.0,
             tab_close_icon_size: 8.0,
@@ -671,7 +680,13 @@ mod tests {
         assert_eq!(config.floating_title_height(), 28.0);
         assert_eq!(config.tab_close_extent(), 18.0);
         assert_eq!(config.tab_group_grip_extent(), 22.0);
-        assert_eq!(config.tab_min_width(), 56.0);
+        assert_eq!(config.tab_min_width(), 96.0);
+        assert!(
+            config.tab_min_width()
+                - 3.0 * config.tab_horizontal_padding()
+                - config.tab_close_extent()
+                >= 54.0
+        );
         assert_eq!(config.splitter_thickness(), 1.0);
         assert_eq!(config.splitter_hit_extent(), 10.0);
         assert_eq!(style.tab_background_inset, Vec2::splat(2.0));
@@ -720,6 +735,8 @@ mod tests {
                 let (compact, comfortable, row_height) = observed.unwrap();
                 assert!(compact.tab_bar_height < comfortable.tab_bar_height);
                 assert!(compact.tab_min_width <= comfortable.tab_min_width);
+                assert!(compact.tab_min_width >= 96.0);
+                assert!(comfortable.tab_min_width >= 112.0);
                 assert!(compact.tab_close_extent < comfortable.tab_close_extent);
                 assert!(comfortable.tab_bar_height >= 40.0);
                 for style in [compact, comfortable] {
@@ -731,8 +748,8 @@ mod tests {
                     assert!(
                         style.tab_min_width
                             >= style.tab_close_extent
-                                + style.tab_horizontal_padding * 2.0
-                                + row_height
+                                + style.tab_horizontal_padding * 3.0
+                                + row_height.max(54.0)
                     );
                     assert!(style.floating_title_height > style.tab_bar_height);
                 }

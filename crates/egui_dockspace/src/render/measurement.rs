@@ -323,11 +323,11 @@ impl<'a> SurfaceMeasurementContext<'a> {
                             Ok(controls
                                 .with_scroll_backward(TabStripControlMetric::new(
                                     extent,
-                                    TabStripControlPlacement::OverlayLeading,
+                                    TabStripControlPlacement::ReservedLeading,
                                 )?)
                                 .with_scroll_forward(TabStripControlMetric::new(
                                     extent,
-                                    TabStripControlPlacement::OverlayTrailing,
+                                    TabStripControlPlacement::ReservedTrailing,
                                 )?)
                                 .with_tab_list_menu(TabStripControlMetric::new(
                                     extent,

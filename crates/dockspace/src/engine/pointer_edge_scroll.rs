@@ -1,7 +1,18 @@
 //! Bounded stationary tab-strip scrolling owned by the active drag.
 
 use super::*;
-use crate::presentation::manifest::{TabStripControlPlacement, TabStripKey};
+use crate::presentation::manifest::{
+    TabStripControlMetrics, TabStripControlPlacement, TabStripKey,
+};
+
+const ARROW_ENTRY_STRENGTH: f64 = 0.5;
+
+#[derive(PartialEq)]
+struct EdgeScrollTarget<'plan> {
+    bar: &'plan TabBarRecord,
+    direction: TabStripEdgeDirection,
+    strength: f64,
+}
 
 impl DockEngine {
     pub(crate) fn pointer_continuation_awaits_presentation(&self, surface: SurfaceId) -> bool {
@@ -33,17 +44,16 @@ impl DockEngine {
         snapshot: &'snapshot JournalPresentationSnapshot,
     ) -> Option<(
         &'snapshot JournalSurfacePresentation,
-        &'snapshot TabBarRecord,
         LogicalPoint,
-        TabStripEdgeDirection,
+        EdgeScrollTarget<'snapshot>,
     )> {
         let (presentation, point) = self.stationary_hover_presentation(receipt, snapshot)?;
-        let (bar, direction) = self.tab_strip_edge_scroll_target_at(
+        let target = self.tab_strip_edge_scroll_target_at(
             presentation.plan(),
             presentation.hit_manifest(),
             point,
         )?;
-        Some((presentation, bar, point, direction))
+        Some((presentation, point, target))
     }
 
     fn tab_strip_edge_scroll_target_at<'plan>(
@@ -51,29 +61,55 @@ impl DockEngine {
         plan: &'plan PresentationPlan,
         hit_manifest: &crate::presentation::hit::PresentationHitManifest,
         point: LogicalPoint,
-    ) -> Option<(&'plan TabBarRecord, TabStripEdgeDirection)> {
+    ) -> Option<EdgeScrollTarget<'plan>> {
         let config = &self.presentation_authority.presentation_config;
         config.tab_strip_edge_scroll_interval()?;
-        if self
-            .presentation_authority
-            .tab_strip_states
-            .active_menu()
-            .is_some()
+        let edge_band = config.tab_strip_edge_scroll_band();
+        if edge_band <= 0.0
+            || self
+                .presentation_authority
+                .tab_strip_states
+                .active_menu()
+                .is_some()
         {
             return None;
         }
-        let hit = hit_manifest
-            .resolve_exclusive(PresentationPointerLane::Scroll, point)
-            .ok()??;
-        let PresentationHitRegionKind::TabStripScroll(bar) = hit.id().kind() else {
-            return None;
+        let resolve = |lane| {
+            hit_manifest
+                .resolve_exclusive(lane, point)
+                .ok()
+                .map(|winner| winner.map(|winner| winner.id().kind()))
         };
-        for lane in [
-            PresentationPointerLane::Click,
-            PresentationPointerLane::Drag,
-        ] {
-            let winner = hit_manifest.resolve_exclusive(lane, point).ok()?;
-            let same_strip = winner.is_none_or(|winner| match winner.id().kind() {
+        let click = resolve(PresentationPointerLane::Click)?;
+        let drag = resolve(PresentationPointerLane::Drag)?;
+        let scroll = resolve(PresentationPointerLane::Scroll)?;
+        // A reserved arrow may be outside the wheel lane. Require it to win both
+        // button lanes in the exact presentation before treating it as a strip edge.
+        let arrow = match click {
+            Some(PresentationHitRegionKind::TabStripControl(control)) if click == drag => {
+                match control {
+                    TabStripControlId::ScrollBackward(_) => {
+                        Some((control, TabStripEdgeDirection::Backward))
+                    }
+                    TabStripControlId::ScrollForward(_) => {
+                        Some((control, TabStripEdgeDirection::Forward))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let bar = match (arrow, scroll) {
+            (Some((control, _)), _) => control.bar(),
+            (None, Some(PresentationHitRegionKind::TabStripScroll(bar))) => bar,
+            _ => return None,
+        };
+        if ![click, drag, scroll].into_iter().all(|winner| {
+            winner.is_none_or(|winner| match winner {
+                PresentationHitRegionKind::TabStripControl(control) => {
+                    arrow.is_some_and(|(owner, _)| owner == control)
+                }
+                PresentationHitRegionKind::TabStripScroll(owner) => owner == bar,
                 PresentationHitRegionKind::TabBody(tab) => {
                     tab.root == bar.root && tab.tabs == bar.tabs
                 }
@@ -90,10 +126,9 @@ impl DockEngine {
                     .contained_record(floating)
                     .is_some_and(|contained| contained.root() == bar.root),
                 _ => false,
-            });
-            if !same_strip {
-                return None;
-            }
+            })
+        }) {
+            return None;
         }
         let key = TabStripStateKey::new(plan.surface(), bar);
         if self.tab_strip_has_manual_scroll_owner(key) {
@@ -103,29 +138,32 @@ impl DockEngine {
             .tab_bar_records()
             .iter()
             .find(|record| *record.id() == bar)?;
-        let viewport = edge_content_viewport(plan, record)?;
-        if record.interaction() != TabBarInteraction::Enabled || !viewport.contains(point) {
+        if record.interaction() != TabBarInteraction::Enabled {
             return None;
         }
-        let band = config
-            .tab_strip_edge_scroll_band()
-            .min(viewport.width() * 0.5);
-        if band <= 0.0 {
-            return None;
-        }
-        let left = point.x() - viewport.x();
-        let right = viewport.max().x() - point.x();
-        let direction = if left <= band && left < right && record.scroll_offset() > 0.0 {
-            TabStripEdgeDirection::Backward
-        } else if right <= band
-            && right <= left
-            && record.scroll_offset() < record.maximum_scroll_offset()
-        {
-            TabStripEdgeDirection::Forward
+        let metrics = plan
+            .layout_facts()?
+            .tab_strip(TabStripKey::new(plan.surface(), bar))?
+            .controls();
+        let (direction, strength) = if let Some((control, direction)) = arrow {
+            (
+                direction,
+                edge_arrow_strength(plan, metrics?, control, point)?,
+            )
         } else {
-            return None;
+            edge_content_target(plan, record, metrics, edge_band, point)?
         };
-        Some((record, direction))
+        let can_scroll = match direction {
+            TabStripEdgeDirection::Backward => record.scroll_offset() > 0.0,
+            TabStripEdgeDirection::Forward => {
+                record.scroll_offset() < record.maximum_scroll_offset()
+            }
+        };
+        can_scroll.then_some(EdgeScrollTarget {
+            bar: record,
+            direction,
+            strength,
+        })
     }
 
     /// Rebinds unchanged stationary work after a local strip-state recompile.
@@ -228,24 +266,23 @@ impl DockEngine {
         {
             return None;
         }
-        let (before, before_direction) = self.tab_strip_edge_scroll_target_at(
+        let before = self.tab_strip_edge_scroll_target_at(
             previous.plan(),
             previous.hit_manifest(),
             pending.request.point,
         )?;
-        let (after, after_direction) = self.tab_strip_edge_scroll_target_at(
+        let after = self.tab_strip_edge_scroll_target_at(
             candidate.plan(),
             candidate.hit_manifest(),
             pending.request.point,
         )?;
         // Compare only the affected strip's actual records. A sibling's changed
         // offset must not revoke the stationary point on this unchanged strip.
-        if *before.id() != pending.key.bar()
-            || before.viewport() != pending.viewport
-            || before.scroll_offset() != pending.offset
-            || before.maximum_scroll_offset() != pending.maximum
-            || before_direction != pending.direction
-            || after_direction != pending.direction
+        if *before.bar.id() != pending.key.bar()
+            || before.bar.viewport() != pending.viewport
+            || before.bar.scroll_offset() != pending.offset
+            || before.bar.maximum_scroll_offset() != pending.maximum
+            || before.direction != pending.direction
             || before != after
             || !previous
                 .plan()
@@ -313,11 +350,12 @@ impl DockEngine {
         else {
             return Ok(false);
         };
-        let Some((presentation, bar, point, direction)) =
+        let Some((presentation, point, target)) =
             self.tab_strip_edge_scroll_target(receipt, snapshot)
         else {
             return Ok(false);
         };
+        let EdgeScrollTarget { bar, direction, .. } = target;
         let authority = presentation.authority();
         let key = TabStripStateKey::new(presentation.surface(), *bar.id());
         let previous =
@@ -388,12 +426,17 @@ impl DockEngine {
             self.clear_drag_continuation(session);
             return Ok(Vec::new());
         }
-        let Some((presentation, bar, point, direction)) =
+        let Some((presentation, point, target)) =
             self.tab_strip_edge_scroll_target(receipt, snapshot)
         else {
             self.clear_drag_continuation(session);
             return Ok(Vec::new());
         };
+        let EdgeScrollTarget {
+            bar,
+            direction,
+            strength,
+        } = target;
         if point != pending.request.point
             || *bar.id() != pending.key.bar()
             || presentation.surface() != pending.key.surface()
@@ -416,12 +459,17 @@ impl DockEngine {
         let step = self
             .presentation_authority
             .presentation_config
-            .tab_strip_scroll_line_extent();
+            .tab_strip_scroll_line_extent()
+            * strength;
         let delta = match direction {
             TabStripEdgeDirection::Backward => -step,
             TabStripEdgeDirection::Forward => step,
         };
         let offset = (bar.scroll_offset() + delta).clamp(0.0, bar.maximum_scroll_offset());
+        if offset == bar.scroll_offset() {
+            self.clear_drag_continuation(session);
+            return Ok(Vec::new());
+        }
         let preview_was_present = self
             .interaction
             .active_drag(session)
@@ -439,17 +487,10 @@ impl DockEngine {
             .scene()
             .ready_candidate(pending.key.surface())
             .ok_or_else(|| edge_scroll_invariant(cause, "edge scroll lost its ready candidate"))?;
-        let bar = candidate
-            .plan()
-            .tab_bar_records()
-            .iter()
-            .find(|bar| *bar.id() == pending.key.bar())
-            .ok_or_else(|| edge_scroll_invariant(cause, "edge scroll lost its tab strip"))?;
-        let can_continue = match direction {
-            TabStripEdgeDirection::Backward => bar.scroll_offset() > 0.0,
-            TabStripEdgeDirection::Forward => bar.scroll_offset() < bar.maximum_scroll_offset(),
-        };
-        if can_continue
+        let next =
+            self.tab_strip_edge_scroll_target_at(candidate.plan(), candidate.hit_manifest(), point);
+        if let Some(next) =
+            next.filter(|next| *next.bar.id() == pending.key.bar() && next.direction == direction)
             && let Some(deadline) = self
                 .presentation_authority
                 .presentation_config
@@ -457,6 +498,7 @@ impl DockEngine {
                 .and_then(|interval| now.checked_add(interval))
         {
             let output = candidate.output_ticket();
+            let bar = next.bar;
             let viewport = bar.viewport();
             let offset = bar.scroll_offset();
             let maximum = bar.maximum_scroll_offset();
@@ -493,12 +535,99 @@ fn edge_scroll_invariant(cause: ReductionCause, detail: impl std::fmt::Display) 
     }
 }
 
-fn edge_content_viewport(plan: &PresentationPlan, bar: &TabBarRecord) -> Option<LogicalRect> {
+fn edge_arrow_strength(
+    plan: &PresentationPlan,
+    metrics: TabStripControlMetrics,
+    id: TabStripControlId,
+    point: LogicalPoint,
+) -> Option<f64> {
+    let arrow = plan
+        .tab_strip_control_records()
+        .iter()
+        .find(|control| control.id() == id && control.enabled())?;
+    let hit = arrow.hit().rect();
+    let depth =
+        match control_placement(metrics, id)? {
+            TabStripControlPlacement::ReservedLeading
+            | TabStripControlPlacement::OverlayLeading => hit.max().x() - point.x(),
+            TabStripControlPlacement::ReservedTrailing
+            | TabStripControlPlacement::OverlayTrailing => point.x() - hit.x(),
+        };
+    let progress = (depth / hit.width()).clamp(0.0, 1.0);
+    Some(progress.mul_add(1.0 - ARROW_ENTRY_STRENGTH, ARROW_ENTRY_STRENGTH))
+}
+
+fn edge_content_target(
+    plan: &PresentationPlan,
+    bar: &TabBarRecord,
+    metrics: Option<TabStripControlMetrics>,
+    edge_band: f64,
+    point: LogicalPoint,
+) -> Option<(TabStripEdgeDirection, f64)> {
+    let viewport = edge_content_viewport(plan, bar, metrics)?;
+    let band = edge_band.min(viewport.width() * 0.5);
+    if band <= 0.0 || !viewport.contains(point) {
+        return None;
+    }
+    let left = point.x() - viewport.x();
+    let right = viewport.max().x() - point.x();
+    let (direction, distance, arrow, placement) = if left <= band && left < right {
+        (
+            TabStripEdgeDirection::Backward,
+            left,
+            TabStripControlId::ScrollBackward(*bar.id()),
+            TabStripControlPlacement::ReservedLeading,
+        )
+    } else if right <= band && right <= left {
+        (
+            TabStripEdgeDirection::Forward,
+            right,
+            TabStripControlId::ScrollForward(*bar.id()),
+            TabStripControlPlacement::ReservedTrailing,
+        )
+    } else {
+        return None;
+    };
+    let touches_arrow = metrics.and_then(|metrics| control_placement(metrics, arrow))
+        == Some(placement)
+        && plan.tab_strip_control_records().iter().any(|control| {
+            control.id() == arrow && {
+                let hit = control.hit().rect();
+                match direction {
+                    TabStripEdgeDirection::Backward => hit.max().x() == viewport.x(),
+                    TabStripEdgeDirection::Forward => hit.x() == viewport.max().x(),
+                }
+            }
+        });
+    // Meet a reserved arrow at half a step. Keep the full configured content
+    // step for strips without an adjacent reserved arrow, including legacy overlays.
+    let strength = if touches_arrow {
+        (2.0 - distance / band) * (ARROW_ENTRY_STRENGTH * 0.5)
+    } else {
+        1.0
+    };
+    Some((direction, strength))
+}
+
+fn control_placement(
+    metrics: TabStripControlMetrics,
+    id: TabStripControlId,
+) -> Option<TabStripControlPlacement> {
+    let metric = match id {
+        TabStripControlId::ScrollBackward(_) => metrics.scroll_backward(),
+        TabStripControlId::ScrollForward(_) => metrics.scroll_forward(),
+        TabStripControlId::TabListMenu(_) => metrics.tab_list_menu(),
+        TabStripControlId::RevealTabBar(_) => None,
+    }?;
+    Some(metric.placement())
+}
+
+fn edge_content_viewport(
+    plan: &PresentationPlan,
+    bar: &TabBarRecord,
+    metrics: Option<TabStripControlMetrics>,
+) -> Option<LogicalRect> {
     let viewport = bar.viewport();
-    let metrics = plan
-        .layout_facts()?
-        .tab_strip(TabStripKey::new(plan.surface(), *bar.id()))?
-        .controls();
     let mut left = viewport.x();
     let mut right = viewport.max().x();
     for control in plan
@@ -514,13 +643,7 @@ fn edge_content_viewport(plan: &PresentationPlan, bar: &TabBarRecord) -> Option<
         {
             continue;
         }
-        let metric = match control.id() {
-            TabStripControlId::ScrollBackward(_) => metrics?.scroll_backward(),
-            TabStripControlId::ScrollForward(_) => metrics?.scroll_forward(),
-            TabStripControlId::TabListMenu(_) => metrics?.tab_list_menu(),
-            TabStripControlId::RevealTabBar(_) => None,
-        }?;
-        match metric.placement() {
+        match control_placement(metrics?, control.id())? {
             TabStripControlPlacement::OverlayLeading => left = left.max(hit.max().x()),
             TabStripControlPlacement::OverlayTrailing => right = right.min(hit.x()),
             TabStripControlPlacement::ReservedLeading

@@ -1203,7 +1203,7 @@ fn unloaded_panes_use_default_missing_tabs_without_application_callbacks() {
 #[test]
 fn fixed_slots_keep_their_identity_and_position_while_tabs_scroll() {
     let mut harness = Harness::new(DockPolicy::default());
-    harness.width = 380.0;
+    harness.width = 420.0;
     let mut style = harness.dock.style().clone();
     style.tab_min_width = 160.0;
     style.tab_max_width = 160.0;

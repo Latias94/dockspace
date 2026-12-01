@@ -1449,7 +1449,7 @@ fn shrinking_a_strip_reveals_selection_without_overriding_later_manual_scroll() 
         .find(|(_, node)| node.label() == Some("Scroll tabs backward"))
         .unwrap()
         .0;
-    for _ in 0..4 {
+    for _ in 0..6 {
         harness.run(
             360.0,
             vec![Event::AccessKitActionRequest(
