@@ -196,6 +196,13 @@ impl ScopedPaneInput {
     ) {
         let mut input = self.restore_scope();
         let Some(events) = input.unconsumed else {
+            if let Some(events) = &mut input.events
+                && let crate::render::tab_shortcuts::TabKeyboard::PaneShortcut(cycle) =
+                    &mut self.keyboard
+            {
+                // The original cycle key is still in the undelivered packet.
+                events.append(&mut cycle.tail);
+            }
             if self.context.will_discard() {
                 if let Some(widget) = self.target.widget {
                     self.context.check_for_id_clash(
@@ -204,15 +211,7 @@ impl ScopedPaneInput {
                         "retained dockspace keyboard focus",
                     );
                 }
-                if let Some(mut events) = input.events {
-                    if let crate::render::tab_shortcuts::TabKeyboard::PaneShortcut(cycle) =
-                        std::mem::replace(
-                            &mut self.keyboard,
-                            crate::render::tab_shortcuts::TabKeyboard::Done,
-                        )
-                    {
-                        events.extend(cycle.tail);
-                    }
+                if let Some(events) = input.events {
                     defer(
                         context,
                         PaneInputPacket {

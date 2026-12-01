@@ -1,8 +1,16 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+enum EditorInput {
+    Scoped,
+    Unwrapped,
+    Cropped,
+}
+
 struct Editors {
     text: [String; 2],
     consume_cycle: bool,
+    editor_input: EditorInput,
     second_editor: Option<String>,
     second_consumed_cycle: bool,
 }
@@ -25,11 +33,21 @@ impl PaneView for Editors {
         if self.consume_cycle && ui.memory(|memory| memory.has_focus(id)) {
             ui.input_mut(|input| input.consume_shortcut(&bindings().next_tab.unwrap()));
         }
-        let response = crate::pane_text_edit(
-            ui,
-            id,
-            egui::TextEdit::multiline(&mut self.text[usize::try_from(item.get()).unwrap() - 1]),
-        );
+        let text = &mut self.text[usize::try_from(item.get()).unwrap() - 1];
+        let edit = egui::TextEdit::multiline(text);
+        let response = match self.editor_input {
+            EditorInput::Scoped => crate::pane_text_edit(ui, id, edit),
+            EditorInput::Unwrapped => ui.add(edit.id(id)),
+            EditorInput::Cropped => {
+                ui.scope(|ui| {
+                    ui.shrink_clip_rect(Rect::from_min_size(ui.clip_rect().min, egui::Vec2::ZERO));
+                    let response = crate::pane_text_edit(ui, id, edit);
+                    assert!(!response.interact_rect.is_positive());
+                    response
+                })
+                .inner
+            }
+        };
         let mut content = PaneResponse::from(&response);
         if item == ItemId::new(2)
             && let Some(text) = &mut self.second_editor
@@ -77,6 +95,7 @@ impl Fixture {
             editors: Editors {
                 text: Default::default(),
                 consume_cycle: false,
+                editor_input: EditorInput::Scoped,
                 second_editor: None,
                 second_consumed_cycle: false,
             },
@@ -321,5 +340,73 @@ fn replayed_tab_before_cycle_preserves_text_and_the_later_packet() {
             Some("xy"),
             "{entry:?}"
         );
+    }
+}
+
+#[test]
+fn undelivered_pane_cycle_returns_exact_host_keys_in_packet_order() {
+    for entry in [Entry::Owned, Entry::Composed] {
+        for editor_input in [EditorInput::Unwrapped, EditorInput::Cropped] {
+            let mut fixture = Fixture::new(entry);
+            fixture.focus(fixture.editors.focus_target(ItemId::new(1)).unwrap());
+            let cycle = Event::Key {
+                key: Key::Tab,
+                physical_key: Some(Key::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: bindings().next_tab.unwrap().modifiers,
+            };
+            let release = Event::Key {
+                key: Key::Tab,
+                physical_key: Some(Key::Tab),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let save = shortcut(KeyboardShortcut::new(Modifiers::COMMAND, Key::S));
+            let later = shortcut(KeyboardShortcut::new(Modifiers::COMMAND, Key::Z));
+
+            let selection = fixture
+                .harness
+                .dockspace
+                .select_item(ItemId::new(2))
+                .unwrap();
+            assert!(matches!(
+                selection.status(),
+                crate::DockspaceActionStatus::Applied(_)
+            ));
+            fixture.run(vec![
+                cycle.clone(),
+                release.clone(),
+                Event::Text("private".into()),
+                save.clone(),
+            ]);
+            assert_selected(&fixture.harness, 2);
+            assert_eq!(
+                fixture.harness.context.memory(egui::Memory::focused),
+                fixture.editors.focus_target(ItemId::new(2)),
+                "{entry:?}, {editor_input:?}"
+            );
+
+            let mut returned = Vec::new();
+            fixture.editors.editor_input = editor_input;
+            fixture.run(vec![Event::Text("later".into()), later.clone()]);
+            fixture.editors.editor_input = EditorInput::Scoped;
+            for _ in 0..4 {
+                returned.extend(fixture.harness.context.input(|input| input.events.clone()));
+                fixture.run(Vec::new());
+            }
+            assert_selected(&fixture.harness, 2);
+            assert_eq!(
+                fixture.editors.text,
+                ["", ""],
+                "{entry:?}, {editor_input:?}"
+            );
+            assert_eq!(
+                returned,
+                [cycle, release, save, later],
+                "{entry:?}, {editor_input:?}"
+            );
+        }
     }
 }
