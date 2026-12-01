@@ -8,6 +8,7 @@ use super::{RenderContext, geometry};
 pub(super) enum Effect {
     Drop = 0,
     PointerFocus = 1,
+    TabInsertion = 2,
 }
 
 fn key(context: &RenderContext<'_, '_, '_>, effect: Effect) -> egui::Id {
@@ -50,7 +51,9 @@ pub(super) fn sample(
     };
     let id = key(context, effect);
     let transition = match effect {
-        Effect::Drop => frame.settings.drop_preview_transition(frame.preference),
+        Effect::Drop | Effect::TabInsertion => {
+            frame.settings.drop_preview_transition(frame.preference)
+        }
         Effect::PointerFocus => {
             // Focus observations can commit a frame after their initiating key.
             // Keep keyboard navigation immediate until a new pointer press.
@@ -83,7 +86,7 @@ pub(super) fn sample(
 }
 
 pub(super) fn finish(context: &mut RenderContext<'_, '_, '_>) {
-    for effect in [Effect::Drop, Effect::PointerFocus] {
+    for effect in [Effect::Drop, Effect::PointerFocus, Effect::TabInsertion] {
         if !context.decoration_seen[effect as usize] {
             let id = key(context, effect);
             context

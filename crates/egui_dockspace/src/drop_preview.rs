@@ -171,9 +171,27 @@ impl DropPreview {
         }
     }
 
-    /// Paints the resulting area unless the candidate layout already draws it.
+    /// Paints the insertion marker or the resulting area when it needs an overlay.
     pub fn paint_result(&self, ui: &Ui) {
-        if !self.layout_projected {
+        if matches!(self.target.action(), DockspaceDropAction::InsertTab { .. }) {
+            let limit = self
+                .tab_bar_rect
+                .unwrap_or(ui.clip_rect())
+                .intersect(ui.clip_rect());
+            let width = 2.75_f32.min(limit.width());
+            let height = self.presentation_rect.height() - 6.0;
+            if width > 0.0 && height > 0.0 {
+                let half = width * 0.5;
+                let x = self.presentation_rect.center().x.clamp(
+                    limit.left() + half,
+                    (limit.right() - half).max(limit.left() + half),
+                );
+                let center = egui::pos2(x, self.presentation_rect.center().y);
+                let marker = Rect::from_center_size(center, egui::vec2(width, height));
+                ui.painter_at(limit)
+                    .rect_filled(marker, 2.0, self.stroke.color);
+            }
+        } else if !self.layout_projected {
             ui.painter().rect(
                 self.presentation_rect,
                 self.corner_radius,

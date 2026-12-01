@@ -217,7 +217,7 @@ struct RenderContext<'ui, 'plan, 'scroll> {
     pointer_authority: PointerActionAuthority,
     gesture_cursor: Option<CursorIcon>,
     #[cfg(feature = "motion")]
-    decoration_seen: [bool; 2],
+    decoration_seen: [bool; 3],
     #[cfg(feature = "motion")]
     motion_needs_repaint: &'ui mut bool,
 }
@@ -565,7 +565,7 @@ pub(crate) fn paint_surface(
             pointer_authority,
             gesture_cursor: None,
             #[cfg(feature = "motion")]
-            decoration_seen: [false; 2],
+            decoration_seen: [false; 3],
             #[cfg(feature = "motion")]
             motion_needs_repaint: &mut motion_needs_repaint,
         };
@@ -958,17 +958,36 @@ fn paint_preview(
     }
     let external =
         native_preview_visible && matches!(visual, DockspacePreviewVisual::Native { .. });
-    if !external && !drop_feedback::paint(context, preview, rect) && !preview.is_layout_projected()
-    {
-        painter.extend([
-            Shape::rect_filled(rect, 2.0, context.visuals.drop_fill),
-            Shape::rect_stroke(
+    if !external && !drop_feedback::paint(context, preview, rect) {
+        if matches!(visual, DockspacePreviewVisual::Contained { .. }) {
+            let title_height = context.style.floating_title_height.min(rect.height());
+            let title = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), title_height));
+            if !preview.is_layout_projected() {
+                painter.rect_filled(rect, 5.0, context.visuals.drop_fill);
+                let top = egui::CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                };
+                painter.rect_filled(
+                    title,
+                    top,
+                    context.visuals.drop_border_color.gamma_multiply(0.3),
+                );
+            }
+            let accent = Stroke::new(1.5, context.visuals.drop_border_color);
+            painter.rect_stroke(rect, 5.0, accent, StrokeKind::Inside);
+            painter.line_segment([title.left_bottom(), title.right_bottom()], accent);
+        } else if !preview.is_layout_projected() {
+            painter.rect(
                 rect,
                 2.0,
+                context.visuals.drop_fill,
                 Stroke::new(1.0, context.visuals.drop_border_color),
                 StrokeKind::Inside,
-            ),
-        ]);
+            );
+        }
     }
     #[cfg(feature = "native-render-support")]
     if !preview.is_layout_projected() {

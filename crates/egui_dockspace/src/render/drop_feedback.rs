@@ -97,7 +97,15 @@ pub(super) fn paint(
         presentation_rect: {
             #[cfg(feature = "motion")]
             {
-                super::motion::sample(context, super::motion::Effect::Drop, rect)
+                let effect = if matches!(
+                    target.action(),
+                    dockspace::runtime::paint::DockspaceDropAction::InsertTab { .. }
+                ) {
+                    super::motion::Effect::TabInsertion
+                } else {
+                    super::motion::Effect::Drop
+                };
+                super::motion::sample(context, effect, rect)
             }
             #[cfg(not(feature = "motion"))]
             {

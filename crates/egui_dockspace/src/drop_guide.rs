@@ -4,14 +4,13 @@ use dockspace::runtime::paint::DropAffordanceTargetPaintRecord;
 pub use dockspace::runtime::paint::{
     DockspaceDropDirection, DockspaceDropEligibility, DockspaceGuideScope,
 };
-use egui::{Color32, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui, vec2};
+use egui::{Color32, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui};
 
 use crate::RootId;
 use crate::style::ResolvedDockVisuals;
 
 const CUE_INSET: f32 = 5.0;
-const CUE_CENTER_EXTENT: f32 = 5.0;
-const CUE_EDGE_EXTENT: f32 = 4.0;
+const CUE_EDGE_FRACTION: f32 = 0.38;
 const DISABLED_FILL_OPACITY: f32 = 0.35;
 const DISABLED_CUE_OPACITY: f32 = 0.5;
 
@@ -64,8 +63,19 @@ impl DropGuide {
 
     /// Paints the background, leaving the interior available for custom icons.
     pub fn paint_background(&self, ui: &Ui) {
+        // Reserve a sliver for elevation inside the guide's supplied clip.
+        let face = self
+            .rect
+            .shrink(1.5_f32.min(self.rect.size().min_elem() * 0.25));
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: Color32::from_black_alpha(55),
+        };
+        ui.painter().add(shadow.as_shape(face, self.corner_radius));
         ui.painter().rect(
-            self.rect,
+            face,
             self.corner_radius,
             self.fill,
             self.stroke,
@@ -132,7 +142,7 @@ pub(crate) fn describe_guide_button(
         active,
         rect,
         fill,
-        stroke: Stroke::new(1.0, outline_color),
+        stroke: Stroke::new(if active { 1.75 } else { 1.0 }, outline_color),
         corner_radius: CornerRadius::same(6),
         cue_rect,
         emphasis_rect,
@@ -145,30 +155,25 @@ fn describe_guide_cue(direction: DockspaceDropDirection, button: Rect) -> (Rect,
         .min(0.5 * button.width())
         .min(0.5 * button.height());
     let pane = button.shrink(inset);
+    let inner = pane.shrink(2.0_f32.min(pane.size().min_elem() * 0.5));
+    let width = inner.width() * CUE_EDGE_FRACTION;
+    let height = inner.height() * CUE_EDGE_FRACTION;
     let emphasis = match direction {
-        DockspaceDropDirection::Center => Rect::from_center_size(
-            pane.center(),
-            vec2(
-                CUE_CENTER_EXTENT.min(pane.width()),
-                CUE_CENTER_EXTENT.min(pane.height()),
-            ),
-        ),
-        DockspaceDropDirection::Left => Rect::from_min_max(
-            pane.min,
-            egui::pos2(pane.min.x + CUE_EDGE_EXTENT.min(pane.width()), pane.max.y),
-        ),
-        DockspaceDropDirection::Right => Rect::from_min_max(
-            egui::pos2(pane.max.x - CUE_EDGE_EXTENT.min(pane.width()), pane.min.y),
-            pane.max,
-        ),
-        DockspaceDropDirection::Top => Rect::from_min_max(
-            pane.min,
-            egui::pos2(pane.max.x, pane.min.y + CUE_EDGE_EXTENT.min(pane.height())),
-        ),
-        DockspaceDropDirection::Bottom => Rect::from_min_max(
-            egui::pos2(pane.min.x, pane.max.y - CUE_EDGE_EXTENT.min(pane.height())),
-            pane.max,
-        ),
+        DockspaceDropDirection::Center => {
+            Rect::from_center_size(inner.center(), inner.size() * 0.62)
+        }
+        DockspaceDropDirection::Left => {
+            Rect::from_min_max(inner.min, egui::pos2(inner.min.x + width, inner.max.y))
+        }
+        DockspaceDropDirection::Right => {
+            Rect::from_min_max(egui::pos2(inner.max.x - width, inner.min.y), inner.max)
+        }
+        DockspaceDropDirection::Top => {
+            Rect::from_min_max(inner.min, egui::pos2(inner.max.x, inner.min.y + height))
+        }
+        DockspaceDropDirection::Bottom => {
+            Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - height), inner.max)
+        }
     };
     (pane, emphasis)
 }

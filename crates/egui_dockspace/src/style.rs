@@ -173,7 +173,9 @@ impl DockVisualOverrides {
             floating_title_fill: self
                 .floating_title_fill
                 .unwrap_or(visuals.widgets.noninteractive.bg_fill),
-            ghost_fill: self.ghost_fill.unwrap_or_else(|| with_alpha(selection, 64)),
+            ghost_fill: self
+                .ghost_fill
+                .unwrap_or_else(|| with_alpha(selection, 225)),
             ghost_border_color: self
                 .ghost_border_color
                 .unwrap_or(visuals.selection.stroke.color),
@@ -603,7 +605,7 @@ impl Default for DockStyle {
             splitter_thickness: 1.0,
             splitter_hit_extent: 10.0,
             splitter_keyboard_step: geometry.splitter_keyboard_step() as f32,
-            drop_guide_extent: geometry.guide_extent() as f32,
+            drop_guide_extent: 36.0,
             drop_guide_gap: geometry.guide_gap() as f32,
             drop_guide_hit_padding: geometry.guide_hit_padding() as f32,
             drop_guide_outer_inset: geometry.guide_outer_inset() as f32,
@@ -1139,7 +1141,7 @@ mod tests {
         );
         assert_eq!(
             resolved.ghost_fill,
-            Color32::from_rgba_unmultiplied(red, green, blue, 64)
+            Color32::from_rgba_unmultiplied(red, green, blue, 225)
         );
     }
 
