@@ -247,6 +247,61 @@ fn an_explicit_initial_whole_client_placement_keeps_its_layout_after_window_resi
 }
 
 #[test]
+fn returning_from_an_equivalent_declaration_resumes_observed_client_area_in_place() {
+    let (mut session, binding) = session();
+    let window = binding.window();
+    let placement = session.native_surface_placement(binding).unwrap();
+    fn native_frame(session: &mut DockspaceSession) -> DockspaceHostFrame<'_> {
+        session
+            .begin_native_host_frame(|_| NativeReceiverAnswer::Unknown)
+            .unwrap()
+    }
+    let mut frame = native_frame(&mut session);
+    frame
+        .set_native_surface_placements(window, &[placement])
+        .unwrap();
+    finish(frame);
+
+    let mut candidate = native_frame(&mut session);
+    assert_eq!(
+        candidate.native_surface_explicit_placement(binding),
+        Some(placement)
+    );
+    candidate.use_native_root_client_area(window, A).unwrap();
+    assert_eq!(candidate.native_surface_explicit_placement(binding), None);
+    drop(candidate);
+
+    let mut frame = native_frame(&mut session);
+    assert_eq!(
+        frame.native_surface_explicit_placement(binding),
+        Some(placement)
+    );
+    frame.use_native_root_client_area(window, A).unwrap();
+    finish(frame);
+    session
+        .report_managed_native_snapshot(
+            [(
+                window,
+                facts(1.5)
+                    .with_content_size(PhysicalSize::new(1800.0, 1200.0).unwrap())
+                    .with_presentation_scale_factor(ScaleFactor::new(1.5).unwrap()),
+            )],
+            NativeWorkAreaRoster::Unknown,
+        )
+        .unwrap();
+    idle(&mut session);
+    let resized = session.native_surface_placement(binding).unwrap();
+    assert_eq!(resized.size(), LogicalSize::new(1200.0, 800.0).unwrap());
+    assert_eq!(resized.scale_factor(), ScaleFactor::new(1.5).unwrap());
+    assert_eq!(
+        session
+            .native_surface_bindings_for_window(window)
+            .collect::<Vec<_>>(),
+        [binding]
+    );
+}
+
+#[test]
 fn an_equivalent_explicit_declaration_can_precede_workspace_reset() {
     let (mut session, original) = session();
     let geometry = session.native_surface_placement(original).unwrap();

@@ -1,14 +1,18 @@
 use std::time::Duration;
 
 use dockspace::{
+    close::{CloseDecision, CloseRequestId, DeferredCloseDecision, DeferredCloseToken},
     geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor},
     model::{
         DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, RootId,
     },
+    policy::{CloseCapability, DockPolicy},
     runtime::{
         DockspaceSession, HostInputOutcome,
+        close::DockspaceCloseResolution,
         native::{
-            HostWindowToken, NativeHostCapabilities, NativeHostCapability, NativeWindowFacts,
+            HostWindowToken, NativeCloseState, NativeEffectAcknowledgement, NativeHostCapabilities,
+            NativeHostCapability, NativeSurfaceCloseAction, NativeWindowFacts,
             NativeWindowInputState, NativeWindowPresentationState, NativeWorkAreaRoster,
         },
     },
@@ -64,9 +68,11 @@ impl TestHost {
         ])
         .unwrap();
         let style = DockStyle::default();
+        let mut policy = DockPolicy::default();
+        policy.set_close_capability(CloseCapability::DeferredAllowed);
         let session = DockspaceSession::from_layout_with_presentation_config(
             layout,
-            Default::default(),
+            policy,
             style.presentation_config().unwrap(),
         )
         .unwrap();
@@ -80,7 +86,8 @@ impl TestHost {
                 .session
                 .configure_managed_native_capabilities(
                     NativeHostCapabilities::none_supported()
-                        .with(NativeHostCapability::AuthoritativeInventory),
+                        .with(NativeHostCapability::AuthoritativeInventory)
+                        .with(NativeHostCapability::CloseCancellation),
                 )
                 .unwrap();
             state
@@ -108,7 +115,11 @@ impl TestHost {
     }
 
     fn resize(&mut self, width: f32, height: f32) {
-        self.viewport = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+        self.observe_client(width, height, 1.0, NativeCloseState::Clear);
+    }
+
+    fn observe_client(&mut self, width: f32, height: f32, zoom: f32, close: NativeCloseState) {
+        self.viewport = Rect::from_min_size(Pos2::ZERO, vec2(width, height) / zoom);
         let bounds = PhysicalRect::new(0.0, 0.0, f64::from(width), f64::from(height)).unwrap();
         let scale = ScaleFactor::new(1.0).unwrap();
         let mut state = self.app.state.borrow_mut();
@@ -121,14 +132,90 @@ impl TestHost {
                         .with_content_bounds(bounds)
                         .with_outer_bounds(bounds)
                         .with_native_scale_factor(scale)
-                        .with_presentation_scale_factor(scale)
+                        .with_presentation_scale_factor(ScaleFactor::new(f64::from(zoom)).unwrap())
                         .with_input(NativeWindowInputState::ReceivesInput, None)
-                        .with_presentation(NativeWindowPresentationState::Visible),
+                        .with_presentation(NativeWindowPresentationState::Visible)
+                        .with_close(close, None),
                 )],
                 NativeWorkAreaRoster::Unknown,
             )
             .unwrap();
         service(&mut state.session, &mut self.receivers);
+    }
+
+    fn defer_close(&mut self) -> (CloseRequestId, DeferredCloseToken) {
+        let mut state = self.app.state.borrow_mut();
+        let session = &mut state.session;
+        session
+            .publish_native_close(self.window, NativeCloseState::Requested, None)
+            .unwrap();
+        let observed = service(session, &mut self.receivers);
+        let close = observed
+            .inputs()
+            .iter()
+            .find_map(|input| match input {
+                HostInputOutcome::NativeCloseObservationApplied { close_requests } => {
+                    close_requests.first().copied()
+                }
+                _ => None,
+            })
+            .unwrap();
+        session
+            .request_native_surface_close(close, NativeSurfaceCloseAction::RetainLayout)
+            .unwrap();
+        let requested = service(session, &mut self.receivers);
+        let [HostInputOutcome::NativeSurfaceCloseRequested { plan, .. }] = requested.inputs()
+        else {
+            panic!("one root close plan: {requested:?}");
+        };
+        let mut frame = session
+            .begin_native_host_frame(|query| self.receivers.resolve(query))
+            .unwrap();
+        for (index, item) in plan.items().iter().enumerate() {
+            let decision = if index == 0 {
+                CloseDecision::Deferred
+            } else {
+                CloseDecision::Allow
+            };
+            frame
+                .resolve_close(plan.request(), item.token(), decision)
+                .unwrap();
+        }
+        native_support::defer_unpainted_surfaces(&mut frame).unwrap();
+        let report = frame.commit().unwrap();
+        let continuation = report
+            .inputs()
+            .iter()
+            .find_map(|input| match input {
+                HostInputOutcome::CloseDecisionProcessed {
+                    resolution: DockspaceCloseResolution::Deferred { continuation, .. },
+                    ..
+                } => Some(*continuation),
+                _ => None,
+            })
+            .expect("the root close waits on the application decision");
+        (plan.request(), continuation)
+    }
+
+    fn veto_and_clear(&mut self, request: CloseRequestId, continuation: DeferredCloseToken) {
+        let mut state = self.app.state.borrow_mut();
+        let session = &mut state.session;
+        let mut frame = session
+            .begin_native_host_frame(|query| self.receivers.resolve(query))
+            .unwrap();
+        frame
+            .continue_deferred_close(request, continuation, DeferredCloseDecision::Veto)
+            .unwrap();
+        native_support::defer_unpainted_surfaces(&mut frame).unwrap();
+        let mut report = frame.commit().unwrap();
+        let [effect] = report.take_native_effects().try_into().unwrap();
+        let Some(NativeEffectAcknowledgement::Close(ack)) = effect.accepted() else {
+            panic!("veto must issue one native close cancellation");
+        };
+        session
+            .publish_native_close(self.window, NativeCloseState::Clear, Some(ack))
+            .unwrap();
+        service(session, &mut self.receivers);
     }
 
     fn encode(
@@ -171,7 +258,7 @@ impl TestHost {
 
     fn present(&mut self, draw: &mut PaintRun, output: &mut egui::FullOutput) -> Vec<SurfaceId> {
         let mut state = self.app.state.borrow_mut();
-        let (mut report, proven) = draw.finish(&mut state, output).unwrap();
+        let (mut report, proven) = draw.finish(&mut state, output).unwrap().unwrap();
         assert!(
             proven,
             "the final egui pass must contain exact native outputs"
@@ -294,12 +381,109 @@ fn returning_to_default_root_restores_one_exact_placement_and_tracks_resizes() {
     host.resize(800.0, 500.0);
     assert_eq!(host.render(None), [ROOT]);
     assert_eq!(
+        host.roster(),
+        default,
+        "resizing the client must keep the binding"
+    );
+    assert_eq!(
         root_placement(&host, host.roster()[0]),
         Some(placement(ROOT, 0.0, 0.0, 800.0, 500.0))
     );
     assert_eq!(
         host.clicked_widget_at(pos2(750.0, 250.0)),
         Some(pane_id(FIRST_PANE))
+    );
+}
+
+#[test]
+fn deferred_root_close_keeps_painting_when_composition_changes() {
+    let mut host = TestHost::new(DockspaceNode::central_tabs([FIRST_PANE]));
+    let shared = [
+        placement(ROOT, 40.0, 20.0, 240.0, 440.0),
+        placement(SECONDARY, 300.0, 20.0, 300.0, 440.0),
+    ];
+    assert_eq!(host.render(Some(&shared)), [ROOT, SECONDARY]);
+    let roster = host.roster();
+    let (request, continuation) = host.defer_close();
+    host.observe_client(800.0, 520.0, 1.0, NativeCloseState::Requested);
+    assert_eq!(host.render(Some(&shared[..1])), [ROOT, SECONDARY]);
+    assert_eq!(host.render(None), [ROOT, SECONDARY]);
+    assert_eq!(host.roster(), roster);
+    assert_eq!(
+        host.clicked_widget_at(pos2(420.0, 240.0)),
+        Some(pane_id(ItemId::new(9)))
+    );
+
+    host.veto_and_clear(request, continuation);
+    assert_eq!(host.render(None), [ROOT]);
+    assert_eq!(host.roster().len(), 1);
+    assert_eq!(
+        host.clicked_widget_at(pos2(710.0, 240.0)),
+        Some(pane_id(FIRST_PANE))
+    );
+}
+
+#[test]
+fn deferred_root_close_survives_an_egui_zoom_before_the_native_observation() {
+    let mut host = TestHost::new(DockspaceNode::central_tabs([FIRST_PANE]));
+    assert_eq!(host.render(None), [ROOT]);
+    let roster = host.roster();
+    let (request, continuation) = host.defer_close();
+    let (mut draw, mut output) = host
+        .encode(None, Duration::ZERO, |ui| ui.ctx().set_zoom_factor(1.25))
+        .unwrap();
+    assert_eq!(host.present(&mut draw, &mut output), [ROOT]);
+    let (mut draw, mut output) = host.encode(None, Duration::ZERO, |_| {}).unwrap();
+    assert_eq!(output.pixels_per_point, 1.25);
+    let (mut report, proven) = draw
+        .finish(&mut host.app.state.borrow_mut(), &mut output)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !proven,
+        "the new scale needs a native observation before presentation"
+    );
+    assert!(report.take_painted_outputs().is_empty());
+
+    host.observe_client(800.0, 500.0, 1.25, NativeCloseState::Requested);
+    assert_eq!(host.render(None), [ROOT]);
+    assert_eq!(host.roster(), roster);
+    assert_eq!(
+        host.clicked_widget_at(pos2(580.0, 240.0)),
+        Some(pane_id(FIRST_PANE))
+    );
+    host.veto_and_clear(request, continuation);
+}
+
+#[test]
+fn shutdown_rolls_back_the_in_flight_root_composition() {
+    let mut host = TestHost::new(DockspaceNode::central_tabs([FIRST_PANE]));
+    assert_eq!(host.render(None), [ROOT]);
+    let original = host.roster();
+    let shared = [
+        placement(ROOT, 40.0, 20.0, 240.0, 440.0),
+        placement(SECONDARY, 300.0, 20.0, 300.0, 440.0),
+    ];
+    let (mut draw, mut output) = host.encode(Some(&shared), Duration::ZERO, |_| {}).unwrap();
+    assert_eq!(host.roster(), original);
+
+    host.app.request_shutdown();
+    assert!(
+        draw.finish(&mut host.app.state.borrow_mut(), &mut output)
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(host.roster(), original);
+    let mut state = host.app.state.borrow_mut();
+    let next = state
+        .session
+        .begin_native_host_frame(|query| host.receivers.resolve(query))
+        .unwrap();
+    assert_eq!(
+        next.native_surface_bindings_for_window(host.window)
+            .collect::<Vec<_>>(),
+        original
     );
 }
 

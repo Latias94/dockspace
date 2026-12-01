@@ -148,6 +148,15 @@ struct WindowRecord {
     coordinate_generation: CoordinateGeneration,
 }
 
+impl WindowRecord {
+    fn placements_are_frozen(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            ViewportLifecycle::AwaitingDestroyed | ViewportLifecycle::Destroyed
+        ) || self.pending_close_request.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ObservedWindowPlacement {
     pub(crate) outer_rect: PhysicalRect,
@@ -176,13 +185,7 @@ impl SurfacePlacementRecord {
                 placement.clip(),
             )
         } else {
-            let scale = window
-                .coordinate_observations
-                .current()?
-                .presentation_scale_factor()
-                .known()
-                .copied()?;
-            SurfaceClientGeometry::whole_client(coordinates.content_size(), scale).ok()?
+            whole_client_geometry(window, coordinates)?
         };
         CoordinateSnapshot::from_window_coordinates(
             self.binding,
@@ -199,6 +202,57 @@ impl SurfacePlacementRecord {
                 |recovery| recovery.observe(coordinates),
             ));
         }
+    }
+}
+
+fn whole_client_geometry(
+    window: &WindowRecord,
+    coordinates: WindowCoordinateSnapshot,
+) -> Option<SurfaceClientGeometry> {
+    let scale = *window
+        .coordinate_observations
+        .current()?
+        .presentation_scale_factor()
+        .known()?;
+    SurfaceClientGeometry::whole_client(coordinates.content_size(), scale).ok()
+}
+
+fn effective_client_placement(
+    surface: SurfaceId,
+    client: PhysicalSize,
+    mapping: SurfaceClientGeometry,
+) -> Option<NativeSurfacePlacement> {
+    let scale = mapping.scale_factor();
+    let size =
+        LogicalSize::new(client.width() / scale.get(), client.height() / scale.get()).ok()?;
+    Some(NativeSurfacePlacement::new(
+        surface,
+        size,
+        mapping.origin(),
+        scale,
+        mapping.clip(),
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NativePlacementRoster<'a> {
+    Explicit(&'a [NativeSurfacePlacement]),
+    WholeClient(SurfaceId),
+}
+
+impl<'a> NativePlacementRoster<'a> {
+    pub(crate) fn entries(
+        self,
+    ) -> impl Iterator<Item = (SurfaceId, Option<NativeSurfacePlacement>)> + 'a {
+        let (whole_client, explicit) = match self {
+            Self::Explicit(explicit) => (None, explicit),
+            Self::WholeClient(surface) => (Some((surface, None)), &[][..]),
+        };
+        whole_client.into_iter().chain(
+            explicit
+                .iter()
+                .map(|&placement| (placement.surface(), Some(placement))),
+        )
     }
 }
 
@@ -227,6 +281,9 @@ impl WindowRecordView<'_> {
     }
     pub(crate) const fn coordinates(self) -> Option<WindowCoordinateSnapshot> {
         self.record.coordinates
+    }
+    pub(crate) fn placements_are_frozen(self) -> bool {
+        self.record.placements_are_frozen()
     }
     #[cfg(any(test, feature = "serde"))]
     pub(crate) fn last_visible_placement(self) -> Option<ObservedWindowPlacement> {
@@ -1723,49 +1780,64 @@ impl ViewportRegistry {
             return Some(placement);
         }
         let coordinates = record.coordinates()?;
-        let mapping = coordinates.surface_client_geometry();
-        let size = LogicalSize::new(
-            coordinates.content_size().width() / mapping.scale_factor().get(),
-            coordinates.content_size().height() / mapping.scale_factor().get(),
-        )
-        .ok()?;
-        Some(NativeSurfacePlacement::new(
+        effective_client_placement(
             binding.surface(),
-            size,
-            mapping.origin(),
-            mapping.scale_factor(),
-            mapping.clip(),
-        ))
+            coordinates.content_size(),
+            coordinates.surface_client_geometry(),
+        )
     }
 
-    /// Replaces a root's roster or reprojects a child's one exact placement.
-    /// Returns the surfaces whose coordinate authority changed.
+    pub(crate) fn explicit_surface_placement(
+        &self,
+        binding: ViewportBinding,
+    ) -> Option<NativeSurfacePlacement> {
+        self.placement_record(binding)?.placement.placement
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_surface_placements(
         &mut self,
         binding: WindowBinding,
         placements: &[NativeSurfacePlacement],
         retains_binding: impl Fn(ViewportBinding) -> bool,
     ) -> Result<Vec<SurfaceId>, ViewportRegistryError> {
+        self.set_window_placement_roster(
+            binding,
+            NativePlacementRoster::Explicit(placements),
+            retains_binding,
+        )
+    }
+
+    /// Replaces a root's roster or reprojects a child's one exact placement.
+    /// Returns the surfaces whose coordinate authority changed.
+    pub(crate) fn set_window_placement_roster(
+        &mut self,
+        binding: WindowBinding,
+        roster: NativePlacementRoster<'_>,
+        retains_binding: impl Fn(ViewportBinding) -> bool,
+    ) -> Result<Vec<SurfaceId>, ViewportRegistryError> {
         let window = self
             .windows
             .get(&binding)
             .ok_or(ViewportRegistryError::UnknownWindow { binding })?;
-        if placements.is_empty() {
-            return Err(ViewportRegistryError::WindowPlacementUnavailable { binding });
+        match roster {
+            NativePlacementRoster::Explicit([]) => {
+                return Err(ViewportRegistryError::WindowPlacementUnavailable { binding });
+            }
+            NativePlacementRoster::Explicit(placements) if window.role == ViewportRole::Child => {
+                return self.set_child_surface_placement(window.observation_binding, placements);
+            }
+            NativePlacementRoster::WholeClient(_) if window.role != ViewportRole::Root => {
+                return Err(ViewportRegistryError::WindowPlacementUnavailable { binding });
+            }
+            _ => {}
         }
-        if window.role == ViewportRole::Child {
-            return self.set_child_surface_placement(window.observation_binding, placements);
-        }
-        let frozen = matches!(
-            window.lifecycle,
-            ViewportLifecycle::AwaitingDestroyed | ViewportLifecycle::Destroyed
-        ) || window.pending_close_request.is_some();
+        let frozen = window.placements_are_frozen();
 
         let mut surfaces = BTreeSet::new();
         let mut replacements = Vec::new();
         let mut declarations = Vec::new();
-        for &placement in placements {
-            let surface = placement.surface();
+        for (surface, placement) in roster.entries() {
             let existing = self.records.get(&surface);
             if !surfaces.insert(surface)
                 || existing.is_some_and(|record| record.binding.window() != binding)
@@ -1776,20 +1848,38 @@ impl ViewportRegistry {
                     ViewportRegistryError::SurfaceAlreadyRegistered { surface }
                 });
             }
-            if let Some(existing) = existing
-                && self.surface_placement(existing.binding) == Some(placement)
-            {
-                if existing.placement.is_none() {
-                    declarations.push(placement);
+            if let Some(existing) = existing {
+                let equivalent = if let Some(placement) = placement {
+                    self.surface_placement(existing.binding) == Some(placement)
+                } else if let Some(explicit) = existing.placement {
+                    !frozen
+                        && window.coordinates.is_some_and(|coordinates| {
+                            whole_client_geometry(window, coordinates).and_then(|mapping| {
+                                effective_client_placement(
+                                    surface,
+                                    coordinates.content_size(),
+                                    mapping,
+                                )
+                            }) == Some(explicit)
+                        })
+                } else {
+                    true
+                };
+                if equivalent {
+                    if existing.placement != placement {
+                        declarations.push((surface, placement));
+                    }
+                    continue;
                 }
-                continue;
             }
             if frozen {
                 return Err(ViewportRegistryError::WindowPlacementUnavailable { binding });
             }
 
-            Self::validate_surface_placement(placement)?;
-            replacements.push(placement);
+            if let Some(explicit) = placement {
+                Self::validate_surface_placement(explicit)?;
+            }
+            replacements.push((surface, placement));
         }
         let removed: Vec<_> = self
             .bindings_for_window(binding)
@@ -1815,9 +1905,14 @@ impl ViewportRegistry {
                 candidate.records.remove(&old.surface());
                 changed.push(old.surface());
             }
-            for placement in replacements {
-                candidate.replace_surface_placement(binding, placement, &retains_binding)?;
-                changed.push(placement.surface());
+            for (surface, placement) in replacements {
+                candidate.replace_surface_placement(
+                    binding,
+                    surface,
+                    placement,
+                    &retains_binding,
+                )?;
+                changed.push(surface);
             }
             candidate.declare_preserved_placements(declarations);
             let current_observation = candidate.windows[&binding].observation_binding;
@@ -1893,24 +1988,27 @@ impl ViewportRegistry {
         Ok(())
     }
 
-    fn declare_preserved_placements(&mut self, placements: Vec<NativeSurfacePlacement>) {
-        // An explicit declaration may match the previous implicit mapping.
-        // Keep its identity while freezing the declared geometry across resizes.
-        for placement in placements {
+    fn declare_preserved_placements(
+        &mut self,
+        placements: Vec<(SurfaceId, Option<NativeSurfacePlacement>)>,
+    ) {
+        // Equal mappings can change how future observations affect geometry.
+        // Keep the current exact identity until the mapping itself changes.
+        for (surface, placement) in placements {
             self.records
-                .get_mut(&placement.surface())
+                .get_mut(&surface)
                 .expect("unchanged placements remain in the window roster")
-                .placement = Some(placement);
+                .placement = placement;
         }
     }
 
     fn replace_surface_placement(
         &mut self,
         binding: WindowBinding,
-        placement: NativeSurfacePlacement,
+        surface: SurfaceId,
+        placement: Option<NativeSurfacePlacement>,
         retains_binding: impl Fn(ViewportBinding) -> bool,
     ) -> Result<(), ViewportRegistryError> {
-        let surface = placement.surface();
         let previous = self.records.get(&surface);
         let previous_admission =
             previous.map_or(ViewportAdmission::Admitted, |record| record.admission);
@@ -1934,7 +2032,7 @@ impl ViewportRegistry {
             coordinates: None,
             recovery_coordinates: None,
             coordinate_generation: generation,
-            placement: Some(placement),
+            placement,
         };
         record.coordinates = self
             .windows

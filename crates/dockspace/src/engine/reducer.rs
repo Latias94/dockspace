@@ -1337,7 +1337,25 @@ impl DockEngine {
                 *provider,
                 *expected,
                 *window,
-                placements,
+                crate::platform::registry::NativePlacementRoster::Explicit(placements),
+                focus_causal,
+                PlatformSnapshotReductionContext {
+                    application_base,
+                    events,
+                    interaction_events,
+                },
+            ),
+            EngineInput::UseNativeRootClientArea {
+                provider,
+                expected,
+                window,
+                surface,
+            } => self.reduce_native_surface_placements(
+                input.sequence,
+                *provider,
+                *expected,
+                *window,
+                crate::platform::registry::NativePlacementRoster::WholeClient(*surface),
                 focus_causal,
                 PlatformSnapshotReductionContext {
                     application_base,

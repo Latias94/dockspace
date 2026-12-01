@@ -175,16 +175,7 @@ impl<'session> DockspaceHostFrame<'session> {
         window: super::NativeWindowBinding,
         placements: &[super::NativeSurfacePlacement],
     ) -> Result<(), DockspaceRuntimeError> {
-        self.ensure_semantic_input_allowed()?;
-        self.session.ensure_managed_native_host_available()?;
-        let native = self
-            .session
-            .native
-            .as_ref()
-            .ok_or(NativePlatformError::ProviderUnavailable)?;
-        if native.provider() != window.provider() {
-            return Err(NativePlatformError::ProviderSuperseded.into());
-        }
+        let native = self.native_placement_provider(window)?;
         if native
             .placement_roster_capacity()
             .is_some_and(|capacity| placements.len() > capacity)
@@ -203,6 +194,66 @@ impl<'session> DockspaceHostFrame<'session> {
             window: window.core(),
             placements: owned,
         })
+    }
+
+    /// Uses the observed whole client area as an external root window's only placement.
+    ///
+    /// The placement follows subsequent client size and presentation scale observations
+    /// without replacing its binding. The change is part of this frame's candidate.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale or non-root window, a missing or already hosted surface, a
+    /// change to a frozen close roster, removal of a required recovery host, storage
+    /// refusal, pending native input or a started presentation phase.
+    pub fn use_native_root_client_area(
+        &mut self,
+        window: super::NativeWindowBinding,
+        surface: SurfaceId,
+    ) -> Result<(), DockspaceRuntimeError> {
+        let native = self.native_placement_provider(window)?;
+        if native.placement_roster_capacity() == Some(0) {
+            return Err(NativePlatformError::InputCapacity.into());
+        }
+        self.append(EngineInput::UseNativeRootClientArea {
+            provider: window.provider(),
+            expected: self.frame.view().version(),
+            window: window.core(),
+            surface,
+        })
+    }
+
+    fn native_placement_provider(
+        &self,
+        window: super::NativeWindowBinding,
+    ) -> Result<&super::native::RuntimeNativeState, DockspaceRuntimeError> {
+        self.ensure_semantic_input_allowed()?;
+        self.session.ensure_managed_native_host_available()?;
+        let native = self
+            .session
+            .native
+            .as_ref()
+            .ok_or(NativePlatformError::ProviderUnavailable)?;
+        if native.provider() != window.provider() {
+            return Err(NativePlatformError::ProviderSuperseded.into());
+        }
+        Ok(native)
+    }
+
+    /// Reports whether a pending or retiring close has frozen this candidate's placement roster.
+    #[must_use]
+    pub fn native_window_placements_are_frozen(&self, window: super::NativeWindowBinding) -> bool {
+        self.session
+            .native
+            .as_ref()
+            .is_some_and(|native| native.provider() == window.provider())
+            && self
+                .frame
+                .view()
+                .viewport()
+                .registry()
+                .window(window.core())
+                .is_some_and(crate::platform::registry::WindowRecordView::placements_are_frozen)
     }
 
     /// Queries the exact proposed surface roster of a real window.
@@ -252,6 +303,25 @@ impl<'session> DockspaceHostFrame<'session> {
             .viewport()
             .registry()
             .surface_placement(binding.core_binding())
+    }
+
+    /// Returns the explicit declaration for this exact proposed placement, if present.
+    ///
+    /// A binding that follows the observed client area has no explicit declaration.
+    #[must_use]
+    pub fn native_surface_explicit_placement(
+        &self,
+        binding: NativeSurfaceBinding,
+    ) -> Option<super::NativeSurfacePlacement> {
+        let native = self.session.native.as_ref()?;
+        if binding.window().provider() != native.provider() {
+            return None;
+        }
+        self.frame
+            .view()
+            .viewport()
+            .registry()
+            .explicit_surface_placement(binding.core_binding())
     }
 
     /// Returns exact Root binding pairs proposed by this terminal replacement.

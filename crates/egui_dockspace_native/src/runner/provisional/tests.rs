@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use dockspace::{
     model::{DockspaceLayout, DockspaceNode, ItemId},
@@ -16,10 +16,13 @@ use dockspace::{
 };
 
 use super::{
-    Instant, MultiWindowRepaintScheduler, NativeWindowBinding, PhysicalRect, ProvisionalHandoff,
-    SurfaceId, SurfacePresentationResult, WindowId, cancelled_child_bounds, child_preview_position,
-    handle_drag_platform_output, take_destroyed_provisional, take_stopped_drag_visuals,
+    CancelledChildRestore, ChildGeometry, ChildRestorePlacement, Instant,
+    MultiWindowRepaintScheduler, NativeWindowBinding, PhysicalRect, ProvisionalHandoff,
+    ScaleFactor, SurfaceId, SurfacePresentationResult, WindowId, child_preview_position,
+    handle_drag_platform_output, restores_cancelled_child, take_destroyed_provisional,
+    take_stopped_drag_visuals,
 };
+use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 
 #[test]
 fn dock_preview_keeps_the_existing_child_at_its_last_native_position() {
@@ -30,8 +33,7 @@ fn dock_preview_keeps_the_existing_child_at_its_last_native_position() {
 }
 
 #[test]
-fn committed_cancellation_or_rejection_restores_the_exact_origin() {
-    let original = PhysicalRect::new(-140.0, 170.0, 440.0, 320.0).unwrap();
+fn cancellation_and_rejection_qualify_for_child_restoration() {
     for terminal in [
         DockspaceManipulationStatus::Cancelled(
             DockspaceManipulationCancelReason::ExplicitCancellation,
@@ -40,16 +42,141 @@ fn committed_cancellation_or_rejection_restores_the_exact_origin() {
             DockspaceManipulationRejection::PresentationUnavailable,
         ),
     ] {
-        assert_eq!(
-            cancelled_child_bounds(Some(terminal), original),
-            Some(original)
-        );
+        assert!(restores_cancelled_child(Some(terminal)));
+    }
+}
+
+fn original_child() -> ChildGeometry {
+    ChildGeometry {
+        origin: PhysicalPosition::new(-680, 160),
+        outer_size: PhysicalSize::new(516, 396),
+        client_size: PhysicalSize::new(500, 340),
+        scale: ScaleFactor::new(2.0).unwrap(),
     }
 }
 
 #[test]
+fn cancelled_child_restore_survives_a_transient_native_geometry_sample() {
+    let original = original_child();
+    let now = Instant::now();
+    let mut restore = CancelledChildRestore::new(now);
+    assert!(
+        restore.retry(
+            now,
+            original,
+            || None,
+            |_| panic!("geometry is unavailable")
+        ),
+        "the cancelled child still needs to be restored"
+    );
+    assert_eq!(restore.retry_at, now + Duration::from_millis(32));
+    assert!(restore.retry(
+        now + Duration::from_millis(1),
+        original,
+        || panic!("another callback must respect the paced deadline"),
+        |_| panic!("another callback must respect the paced deadline"),
+    ));
+
+    // A last drag move can still be in the native queue even if this sample matches.
+    let next = restore.retry_at;
+    assert!(restore.retry(
+        next,
+        original,
+        || Some(original),
+        |placement| {
+            assert!(placement.origin.is_some());
+            assert_eq!(placement.client_size, Some(PhysicalSize::new(500, 340)));
+        }
+    ));
+    let next = restore.retry_at;
+    assert!(!restore.retry(
+        next,
+        original,
+        || Some(original),
+        |_| {
+            panic!("exact observed geometry settles the request");
+        }
+    ));
+}
+
+#[test]
+fn cancelled_child_restores_original_client_pixels_after_the_original_dpi_returns() {
+    let original = original_child();
+    let away = ChildGeometry {
+        origin: PhysicalPosition::new(640, 80),
+        outer_size: PhysicalSize::new(510, 372),
+        client_size: PhysicalSize::new(502, 344),
+        scale: ScaleFactor::new(1.0).unwrap(),
+    };
+    let now = Instant::now();
+    let mut restore = CancelledChildRestore::new(now);
+    let expected_origin = if cfg!(target_os = "macos") {
+        Position::Logical(LogicalPosition::new(-340.0, 80.0))
+    } else {
+        Position::Physical(PhysicalPosition::new(-680, 160))
+    };
+
+    assert!(restore.retry(
+        now,
+        original,
+        || Some(away),
+        |placement| {
+            assert_eq!(
+                placement,
+                ChildRestorePlacement {
+                    origin: Some(expected_origin),
+                    client_size: None,
+                }
+            );
+        }
+    ));
+    let next = restore.retry_at;
+    let dpi_returned = ChildGeometry {
+        origin: PhysicalPosition::new(-680, 160),
+        outer_size: PhysicalSize::new(1020, 744),
+        client_size: PhysicalSize::new(1004, 688),
+        scale: ScaleFactor::new(2.0).unwrap(),
+    };
+    assert!(restore.retry(
+        next,
+        original,
+        || Some(dpi_returned),
+        |placement| {
+            assert_eq!(placement.client_size, Some(PhysicalSize::new(500, 340)));
+        }
+    ));
+    let next = restore.retry_at;
+    assert!(!restore.retry(
+        next,
+        original,
+        || Some(original),
+        |_| {
+            panic!("restored outer and client geometry must settle");
+        }
+    ));
+}
+
+#[test]
+fn cancelled_child_restore_expires_if_the_original_display_stays_unavailable() {
+    let original = original_child();
+    let now = Instant::now();
+    let mut restore = CancelledChildRestore::new(now);
+    assert!(restore.retry(
+        now,
+        original,
+        || None,
+        |_| panic!("geometry is unavailable")
+    ));
+    assert!(!restore.retry(
+        now + Duration::from_secs(1),
+        original,
+        || panic!("an expired restore must not sample stale geometry"),
+        |_| panic!("an expired restore must not move the window"),
+    ));
+}
+
+#[test]
 fn delivery_and_unexplained_retirement_do_not_restore_the_old_window() {
-    let original = PhysicalRect::new(-140.0, 170.0, 440.0, 320.0).unwrap();
     for terminal in [
         None,
         Some(DockspaceManipulationStatus::Delivered(
@@ -59,7 +186,7 @@ fn delivery_and_unexplained_retirement_do_not_restore_the_old_window() {
             DockspaceManipulationDelivery::Native,
         )),
     ] {
-        assert_eq!(cancelled_child_bounds(terminal, original), None);
+        assert!(!restores_cancelled_child(terminal));
     }
 }
 

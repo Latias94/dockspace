@@ -644,6 +644,13 @@ pub enum EngineInput {
         window: crate::platform::viewport::WindowBinding,
         placements: Vec<crate::platform::coordinates::NativeSurfacePlacement>,
     },
+    /// Uses the observed whole client for an external root's only placement.
+    UseNativeRootClientArea {
+        provider: PlatformObservationLease,
+        expected: WorkspaceVersion,
+        window: crate::platform::viewport::WindowBinding,
+        surface: crate::ids::SurfaceId,
+    },
     /// Bind an existing adapter window to a current logical surface.
     RegisterViewport {
         /// Exact platform provider enrolling this native binding.
@@ -1131,6 +1138,7 @@ impl EngineInput {
     pub const fn priority(&self) -> InputPriority {
         match self {
             Self::SetNativeSurfacePlacements { .. }
+            | Self::UseNativeRootClientArea { .. }
             | Self::RegisterViewport { .. }
             | Self::BootstrapChildViewport { .. }
             | Self::CreateNativeSurface { .. }

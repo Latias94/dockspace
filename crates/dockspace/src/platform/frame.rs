@@ -558,13 +558,25 @@ impl ViewportCoordinator {
         self.registry.native_binding_allocation_available()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_surface_placements(
         &mut self,
         window: crate::platform::viewport::WindowBinding,
         placements: &[crate::platform::coordinates::NativeSurfacePlacement],
     ) -> Result<Vec<SurfaceId>, ViewportCoordinatorError> {
+        self.set_window_placement_roster(
+            window,
+            crate::platform::registry::NativePlacementRoster::Explicit(placements),
+        )
+    }
+
+    pub(crate) fn set_window_placement_roster(
+        &mut self,
+        window: crate::platform::viewport::WindowBinding,
+        roster: crate::platform::registry::NativePlacementRoster<'_>,
+    ) -> Result<Vec<SurfaceId>, ViewportCoordinatorError> {
         self.registry
-            .set_surface_placements(window, placements, |binding| {
+            .set_window_placement_roster(window, roster, |binding| {
                 self.binding_cleanup.contains_key(&binding)
                     || self.binding_cleanup.is_terminal(binding)
             })

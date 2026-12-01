@@ -128,6 +128,9 @@ impl NativeFrame<'_> {
     }
 
     /// Places the default root docking surface in the remaining UI space.
+    ///
+    /// The placement follows the native client area, replacing any explicit
+    /// roster. While a native close is pending, the previous roster stays in use.
     pub fn show(&mut self, ui: &mut Ui) {
         self.place(ui, None);
     }
@@ -341,6 +344,10 @@ struct NativeDockspaceRunner<'a, A> {
 }
 
 impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
+    fn is_stopping(&self) -> bool {
+        self.app.dockspace().state.borrow().stopping
+    }
+
     fn request_redraw(&mut self, id: WindowId) {
         self.repaint.for_window(id).request(Instant::now());
     }
@@ -402,8 +409,15 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     }
 
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
-        let due: Vec<_> = self.repaint.take_due(Instant::now()).collect();
+        let due = if self.is_stopping() {
+            Vec::new()
+        } else {
+            self.repaint.take_due(Instant::now()).collect()
+        };
         for id in due {
+            if self.is_stopping() || event_loop.exiting() {
+                break;
+            }
             if let Some(window) = self
                 .provisional
                 .as_ref()
@@ -439,15 +453,22 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 window.request_redraw();
             }
         }
-        let repaint = self.repaint.deadline();
-        let deadline = [
-            repaint,
-            self.pointer_deadline(),
-            self.windows.initial_placement_retry_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        if event_loop.exiting() {
+            return;
+        }
+        let deadline = if self.is_stopping() {
+            None
+        } else {
+            [
+                self.repaint.deadline(),
+                self.pointer_deadline(),
+                self.windows.initial_placement_retry_deadline(),
+                self.moving_child_restore_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        };
         event_loop.set_control_flow(deadline.map_or(
             winit::event_loop::ControlFlow::Wait,
             winit::event_loop::ControlFlow::WaitUntil,
@@ -483,13 +504,20 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
         if event_loop.exiting() {
             return;
         }
+        let stopping = self.is_stopping();
         match event.0 {
-            UserEvent::Repaint(request) if request.is_current(&self.context) => {
+            UserEvent::Repaint(request) if !stopping && request.is_current(&self.context) => {
                 if let Some(id) = self.window_for_viewport(request.viewport_id()) {
                     self.repaint.for_window(id).request(request.deadline());
                 }
             }
-            UserEvent::AccessKit(event) => {
+            UserEvent::AccessKit(event)
+                if !stopping
+                    || matches!(
+                        event.window_event,
+                        AccessKitWindowEvent::AccessibilityDeactivated
+                    ) =>
+            {
                 if let Some(window) = self
                     .provisional
                     .as_mut()
@@ -516,7 +544,7 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
                     self.request_redraw(event.window_id);
                 }
             }
-            UserEvent::Wake | UserEvent::Repaint(_) => {}
+            UserEvent::Wake | UserEvent::Repaint(_) | UserEvent::AccessKit(_) => {}
         }
         self.schedule(event_loop);
     }
@@ -526,8 +554,13 @@ impl<A: NativeMultiviewApp> ApplicationHandler<NativeEvent> for NativeDockspaceR
             let result = self
                 .service_initial_placements()
                 .and_then(|()| self.advance(event_loop))
-                .and_then(|()| self.sample_pointer(event_loop))
-                .and_then(|()| self.advance(event_loop));
+                .and_then(|()| {
+                    if event_loop.exiting() {
+                        return Ok(());
+                    }
+                    self.sample_pointer(event_loop)?;
+                    self.advance(event_loop)
+                });
             self.finish(event_loop, result);
         }
     }

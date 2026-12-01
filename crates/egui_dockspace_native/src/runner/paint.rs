@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use dockspace::{
-    geometry::{LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor},
     model::SurfaceId,
     runtime::{
         DockspaceHostFrame, DockspaceSession, DockspaceUpdate, HostFrameReport,
@@ -56,6 +55,7 @@ impl PaintRun {
     fn encode<P: PaneView>(&mut self, mut cx: Encode<'_, P>) -> Result<(), NativeRuntimeError> {
         let state = &mut *cx.state;
         let first_pass = self.update.is_none();
+        let root = cx.region.ui.ctx().viewport_id() == ViewportId::ROOT;
         let mut frame = match self.update.take() {
             Some(update) => {
                 if cx.region.placements != self.placements {
@@ -66,22 +66,21 @@ impl PaintRun {
                 frame
             }
             None => {
-                let default_placement = if cx.region.placements.is_none() {
-                    default_root_placement(state, cx.binding, &cx.region.ui)
-                } else {
-                    None
-                };
                 let mut frame = state
                     .session
                     .begin_native_host_frame(|query| cx.receivers.resolve(query))?;
-                if let Some(placements) = cx
-                    .region
-                    .placements
-                    .as_deref()
-                    .or_else(|| default_placement.as_ref().map(std::slice::from_ref))
-                    && !native_placements_match(&frame, cx.binding, placements)
-                {
-                    frame.set_native_surface_placements(cx.binding, placements)?;
+                if root && !frame.native_window_placements_are_frozen(cx.binding) {
+                    match cx.region.placements.as_deref() {
+                        Some(placements)
+                            if !native_placements_match(&frame, cx.binding, placements) =>
+                        {
+                            frame.set_native_surface_placements(cx.binding, placements)?;
+                        }
+                        None if !uses_root_client_area(&frame, cx.binding, state.root_surface) => {
+                            frame.use_native_root_client_area(cx.binding, state.root_surface)?;
+                        }
+                        _ => {}
+                    }
                 }
                 self.placements = cx.region.placements.clone();
                 #[cfg(feature = "motion")]
@@ -93,8 +92,26 @@ impl PaintRun {
         let bindings: Vec<_> = frame
             .native_surface_bindings_for_window(cx.binding)
             .collect();
+        let frozen = root && frame.native_window_placements_are_frozen(cx.binding);
+        let placements = cx
+            .region
+            .placements
+            .filter(|placements| !frozen || native_placements_match(&frame, cx.binding, placements))
+            .or_else(|| {
+                if !frozen {
+                    return None;
+                }
+                // A close decision owns the exact roster until the OS clears or
+                // destroys it. Keep painting that roster while the app can vote.
+                let committed: Vec<_> = bindings
+                    .iter()
+                    .filter_map(|&binding| frame.native_surface_explicit_placement(binding))
+                    .collect();
+                (!committed.is_empty()).then_some(committed)
+            });
         let mut regions = Vec::new();
-        if let Some(placements) = cx.region.placements {
+        let mut scale_matches = true;
+        if let Some(placements) = placements {
             let parent = &mut cx.region.ui;
             let parent_transform = parent
                 .ctx()
@@ -111,10 +128,19 @@ impl PaintRun {
                 regions.push((placement.surface(), ui, true));
             }
         } else if let [binding] = bindings.as_slice() {
+            scale_matches = !root
+                || frame
+                    .native_surface_placement(*binding)
+                    .is_none_or(|placement| uses_observed_client_scale(&cx.region.ui, placement));
+            if !scale_matches {
+                // Egui applies a requested zoom at pass start. Wait for the
+                // next native observation before presenting pixels at that scale.
+                cx.region.ui.ctx().request_repaint();
+            }
             regions.push((binding.surface(), cx.region.ui, false));
         }
         if first_pass {
-            for (surface, ui, _) in &regions {
+            for (surface, ui, _) in regions.iter().filter(|_| scale_matches) {
                 let actual = frame.view().surface(*surface).map(|view| {
                     let rect = ui.available_rect_before_wrap();
                     let context = ui.ctx();
@@ -140,7 +166,8 @@ impl PaintRun {
             frame.begin_encoding_pass()?;
         }
         let scheduled = frame.surfaces();
-        let mut ready = !regions.is_empty()
+        let mut ready = scale_matches
+            && !regions.is_empty()
             && regions
                 .iter()
                 .all(|(surface, _, _)| scheduled.contains(surface));
@@ -244,11 +271,13 @@ impl PaintRun {
         &mut self,
         state: &mut AppState<impl PaneView>,
         full_output: &mut egui::FullOutput,
-    ) -> Result<(HostFrameReport, bool), NativeRuntimeError> {
-        let update = self
-            .update
-            .take()
-            .ok_or(NativeHostProtocolError::RootCompositionMissing)?;
+    ) -> Result<Option<(HostFrameReport, bool)>, NativeRuntimeError> {
+        let update = self.update.take();
+        if state.stopping {
+            // App UI or an egui output hook can stop the host before this update publishes.
+            return Ok(None);
+        }
+        let update = update.ok_or(NativeHostProtocolError::RootCompositionMissing)?;
         let mut frame = state.session.resume_update(update)?;
         let ready = !self.paints.is_empty();
         let proven = ready
@@ -273,36 +302,26 @@ impl PaintRun {
         }
         native_support::defer_unpainted_surfaces(&mut frame)?;
         let report = frame.commit()?;
-        Ok((report, proven))
+        Ok(Some((report, proven)))
     }
 }
 
-fn default_root_placement(
-    state: &AppState<impl PaneView>,
+fn uses_root_client_area(
+    frame: &DockspaceHostFrame<'_>,
     window: NativeWindowBinding,
-    ui: &Ui,
-) -> Option<NativeSurfacePlacement> {
-    if ui.ctx().viewport_id() != ViewportId::ROOT {
-        return None;
-    }
-    // Default composition paints in viewport coordinates. The layout can start
-    // inside application chrome while its coordinate mapping covers the client.
-    let geometry = state.session.native_local_coordinates(window)?.geometry();
-    let client = geometry.content_size();
-    let scale =
-        ScaleFactor::new(geometry.native_scale_factor().get() * f64::from(ui.ctx().zoom_factor()))
-            .ok()?;
-    let origin = PhysicalPoint::new(0.0, 0.0).ok()?;
-    let size =
-        LogicalSize::new(client.width() / scale.get(), client.height() / scale.get()).ok()?;
-    let clip = PhysicalRect::from_min_size(origin, client).ok()?;
-    Some(NativeSurfacePlacement::new(
-        state.root_surface,
-        size,
-        origin,
-        scale,
-        clip,
-    ))
+    root: SurfaceId,
+) -> bool {
+    let mut current = frame.native_surface_bindings_for_window(window);
+    current.next().is_some_and(|binding| {
+        binding.surface() == root && frame.native_surface_explicit_placement(binding).is_none()
+    }) && current.next().is_none()
+}
+
+fn uses_observed_client_scale(ui: &Ui, placement: NativeSurfacePlacement) -> bool {
+    let rendered = f64::from(ui.ctx().pixels_per_point());
+    let observed = placement.scale_factor().get();
+    // Egui multiplies native scale and zoom in f32, while the host observes in f64.
+    (observed - rendered).abs() <= observed * f64::from(f32::EPSILON) * 2.0
 }
 
 fn native_placements_match(
@@ -321,7 +340,7 @@ fn native_placements_match(
         .take(placements.len())
         .filter(|&binding| {
             frame
-                .native_surface_placement(binding)
+                .native_surface_explicit_placement(binding)
                 .is_some_and(|placement| placements.contains(&placement))
         })
         .count();
@@ -404,7 +423,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             .as_mut()
             .ok_or(NativeHostProtocolError::PaintedOutputMismatch)?;
         let mut output = context.run_ui(input, |ui| {
-            if pass_result.is_err() {
+            if pass_result.is_err() || self.app.dockspace().state.borrow().stopping {
                 return;
             }
             let mut native_frame = NativeFrame {
@@ -437,9 +456,13 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             } else {
                 native_frame.show(ui);
             }
+            let mut state = self.app.dockspace().state.borrow_mut();
+            if state.stopping {
+                return;
+            }
             pass_result = match native_frame.region {
                 Some(region) if !native_frame.duplicate => draw.encode(Encode {
-                    state: &mut self.app.dockspace().state.borrow_mut(),
+                    state: &mut state,
                     region,
                     binding,
                     receivers: &self.receivers,
@@ -455,22 +478,26 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         // Texture changes remain ordered even when this run cannot publish a surface.
         renderer.stage_textures(std::mem::take(&mut output.textures_delta));
         pass_result?;
-        let (mut report, proven) =
-            draw.finish(&mut self.app.dockspace().state.borrow_mut(), &mut output)?;
-        let outputs = report.take_painted_outputs();
-        self.accept_report(&mut report)?;
-        let presentation = self.settle_window_output(
-            event_loop,
-            OutputDraw {
-                binding,
-                viewport,
-                window,
-                output,
-                outputs,
-                draw,
-                proven,
-            },
-        )?;
+        let finished = draw.finish(&mut self.app.dockspace().state.borrow_mut(), &mut output)?;
+        let presentation = if let Some((mut report, proven)) = finished {
+            let outputs = report.take_painted_outputs();
+            self.accept_report(&mut report)?;
+            self.settle_window_output(
+                event_loop,
+                OutputDraw {
+                    binding,
+                    viewport,
+                    window,
+                    output,
+                    outputs,
+                    draw,
+                    proven,
+                },
+            )?
+        } else {
+            drop(window);
+            SurfacePresentationResult::Dropped
+        };
         self.advance(event_loop)?;
         self.app.frame_finished(NativeFrameReport {
             output: output_key,
@@ -494,7 +521,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             proven,
         } = frame;
         let id = window.id();
-        let mut eligible = proven && !outputs.is_empty();
+        let mut eligible = !self.is_stopping() && proven && !outputs.is_empty();
         let staged = if eligible {
             let pass =
                 NativeReceiverPass::capture(&self.context, viewport, output.pixels_per_point);
@@ -540,7 +567,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let mut requested = !eligible && (!draw.paints.is_empty() || proven);
         if !outputs.is_empty() {
             let mut state = self.app.dockspace().state.borrow_mut();
-            if terminal == SurfacePresentationResult::Presented {
+            if !state.stopping && terminal == SurfacePresentationResult::Presented {
                 for mut paint in draw.paints.drain(..) {
                     if let Some(observation) = paint.take_pane_focus_observation()
                         && let Some((binding, artifact)) =
@@ -564,6 +591,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             {
                 self.receivers.renderer_presented(staged);
             }
+        }
+        if self.is_stopping() {
+            return Ok(terminal);
         }
         self.local_actions.extend(
             draw.actions

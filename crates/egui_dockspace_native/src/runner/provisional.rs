@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use dockspace::{
-    geometry::PhysicalRect,
+    geometry::{PhysicalRect, ScaleFactor},
     model::{DockspaceView, ItemId, NodeKey, SurfaceId},
     runtime::{
         HostFrameReport,
@@ -14,6 +14,7 @@ use dockspace::{
 };
 use dockspace_winit::native::{request_outer_bounds, window_attributes};
 use egui_dockspace::{native_support, winit::WinitIntegration};
+use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 
 use super::{lifecycle::show_without_activation, *};
 use crate::app::AppState;
@@ -82,10 +83,11 @@ impl DragContent {
 
 pub(super) struct MovingChild {
     drag: NativeDragTearOff,
-    binding: NativeSurfaceBinding,
-    original: PhysicalRect,
+    pub(super) binding: NativeSurfaceBinding,
+    original: ChildGeometry,
     placed: PhysicalRect,
     terminal: Option<DockspaceManipulationStatus>,
+    restore: Option<CancelledChildRestore>,
 }
 
 impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
@@ -208,8 +210,15 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         }
     }
 
+    pub(super) fn moving_child_restore_deadline(&self) -> Option<Instant> {
+        self.moving_children
+            .iter()
+            .filter_map(|child| child.restore.as_ref().map(|restore| restore.retry_at))
+            .min()
+    }
+
     pub(super) fn sync_drag_visual(&mut self, event_loop: &ActiveEventLoop) {
-        if self.app.dockspace().state.borrow().stopping {
+        if self.is_stopping() {
             self.retire_drag_visuals();
             return;
         }
@@ -221,18 +230,35 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             let retired = |drag| {
                 state.session.native_drag_tear_off_status(drag) == NativeDragTearOffStatus::Retired
             };
-            self.moving_children.retain(|child| {
+            let gesture_window = state
+                .session
+                .native_pointer_gesture_source()
+                .map(|(_, source)| source.window());
+            let now = Instant::now();
+            self.moving_children.retain_mut(|child| {
+                if !state.session.is_current_native_binding(child.binding) {
+                    return false;
+                }
+                let Some(record) = self.windows.windows().get(child.binding) else {
+                    return false;
+                };
                 if !retired(child.drag) {
                     return true;
                 }
-                // Retirement also follows successful delivery. Restore only after a failed drag.
-                if let Some(original) = cancelled_child_bounds(child.terminal, child.original)
-                    && state.session.is_current_native_binding(child.binding)
-                    && let Some(record) = self.windows.windows().get(child.binding)
+                if !restores_cancelled_child(child.terminal)
+                    || gesture_window == Some(child.binding.window())
                 {
-                    let _ = request_outer_bounds(&record.window, original);
+                    return false;
                 }
-                false
+                child
+                    .restore
+                    .get_or_insert_with(|| CancelledChildRestore::new(now))
+                    .retry(
+                        now,
+                        child.original,
+                        || ChildGeometry::capture(&record.window),
+                        |placement| placement.apply(&record.window),
+                    )
             });
             let retire_provisional = self
                 .provisional
@@ -501,7 +527,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     }
 
     pub(super) fn draw_provisional(&mut self, event_loop: &ActiveEventLoop) {
-        if self.app.dockspace().state.borrow().stopping {
+        if self.is_stopping() {
             self.retire_drag_visuals();
             return;
         }
@@ -574,7 +600,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 child.placed = bounds;
             }
         } else if placement.active
-            && let Some(original) = observed_outer_bounds(&record.window)
+            && let Some(original) = ChildGeometry::capture(&record.window)
             && request_outer_bounds(&record.window, bounds).is_ok()
         {
             self.moving_children.push(MovingChild {
@@ -583,6 +609,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 original,
                 placed: bounds,
                 terminal: None,
+                restore: None,
             });
         }
     }
@@ -612,18 +639,6 @@ fn take_stopped_drag_visuals<P, H, M>(
     (active.take(), std::mem::take(handoffs))
 }
 
-fn observed_outer_bounds(window: &Window) -> Option<PhysicalRect> {
-    let position = window.outer_position().ok()?;
-    let size = window.outer_size();
-    PhysicalRect::new(
-        f64::from(position.x),
-        f64::from(position.y),
-        f64::from(size.width),
-        f64::from(size.height),
-    )
-    .ok()
-}
-
 fn child_preview_position(
     outer: Option<PhysicalRect>,
     last: Option<PhysicalRect>,
@@ -631,15 +646,133 @@ fn child_preview_position(
     outer.filter(|&bounds| last != Some(bounds))
 }
 
-fn cancelled_child_bounds(
-    terminal: Option<DockspaceManipulationStatus>,
-    original: PhysicalRect,
-) -> Option<PhysicalRect> {
+fn restores_cancelled_child(terminal: Option<DockspaceManipulationStatus>) -> bool {
     matches!(
         terminal,
         Some(DockspaceManipulationStatus::Cancelled(_) | DockspaceManipulationStatus::Rejected(_))
     )
-    .then_some(original)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChildGeometry {
+    origin: PhysicalPosition<i32>,
+    outer_size: PhysicalSize<u32>,
+    client_size: PhysicalSize<u32>,
+    scale: ScaleFactor,
+}
+
+impl ChildGeometry {
+    fn capture(window: &Window) -> Option<Self> {
+        if window.is_visible() == Some(false)
+            || (!cfg!(target_os = "macos") && window.is_minimized() == Some(true))
+        {
+            return None;
+        }
+        let scale = ScaleFactor::new(window.scale_factor()).ok()?;
+        let origin = window.outer_position().ok()?;
+        let client_size = window.inner_size();
+        let outer_size = window.outer_size();
+        if client_size.width == 0
+            || client_size.height == 0
+            || outer_size.width < client_size.width
+            || outer_size.height < client_size.height
+            || client_size != window.inner_size()
+            || origin != window.outer_position().ok()?
+            || scale != ScaleFactor::new(window.scale_factor()).ok()?
+        {
+            return None;
+        }
+        Some(Self {
+            origin,
+            outer_size,
+            client_size,
+            scale,
+        })
+    }
+
+    fn restore_position(self) -> Position {
+        // AppKit interprets physical positions using the window's current backing scale.
+        if cfg!(target_os = "macos") {
+            Position::Logical(self.origin.to_logical(self.scale.get()))
+        } else {
+            Position::Physical(self.origin)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ChildRestorePlacement {
+    origin: Option<Position>,
+    client_size: Option<PhysicalSize<u32>>,
+}
+
+impl ChildRestorePlacement {
+    fn apply(self, window: &Window) {
+        if let Some(origin) = self.origin {
+            window.set_outer_position(origin);
+        }
+        if let Some(size) = self.client_size {
+            let _ = window.request_inner_size(size);
+        }
+    }
+}
+
+struct CancelledChildRestore {
+    retry_at: Instant,
+    expires_at: Instant,
+    delay: Duration,
+    requested_client: bool,
+}
+
+impl CancelledChildRestore {
+    fn new(now: Instant) -> Self {
+        Self {
+            retry_at: now,
+            expires_at: now + Duration::from_secs(1),
+            delay: Duration::from_millis(32),
+            requested_client: false,
+        }
+    }
+
+    fn retry(
+        &mut self,
+        now: Instant,
+        original: ChildGeometry,
+        observe: impl FnOnce() -> Option<ChildGeometry>,
+        request: impl FnOnce(ChildRestorePlacement),
+    ) -> bool {
+        if now >= self.expires_at {
+            return false;
+        }
+        if now < self.retry_at {
+            return true;
+        }
+        if let Some(observed) = observe() {
+            if self.requested_client && observed == original {
+                return false;
+            }
+            let at_original_scale = observed.scale == original.scale;
+            let at_original_origin = observed.origin == original.origin;
+            // Put the origin back first across displays, then resize in the original DPI.
+            // Send both original values at least once, ordering them after any last drag move.
+            let origin = (!self.requested_client || !at_original_scale || !at_original_origin)
+                .then(|| original.restore_position());
+            let client_size = (at_original_origin
+                && at_original_scale
+                && (!self.requested_client || observed.client_size != original.client_size))
+                .then_some(original.client_size);
+            if origin.is_some() || client_size.is_some() {
+                request(ChildRestorePlacement {
+                    origin,
+                    client_size,
+                });
+                self.requested_client |= client_size.is_some();
+            }
+        }
+        self.retry_at = (now + self.delay).min(self.expires_at);
+        self.delay = (self.delay * 2).min(Duration::from_millis(128));
+        true
+    }
 }
 
 struct DragPlacement {

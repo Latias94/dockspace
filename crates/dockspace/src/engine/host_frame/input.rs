@@ -263,6 +263,7 @@ impl CoreHostFrame {
         let refresh_presented_interaction_authority = matches!(
             &input,
             EngineInput::SetNativeSurfacePlacements { .. }
+                | EngineInput::UseNativeRootClientArea { .. }
                 | EngineInput::RegisterViewport { .. }
                 | EngineInput::BootstrapChildViewport { .. }
                 | EngineInput::CreateNativeSurface { .. }

@@ -193,7 +193,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             .windows()
             .get(binding)
             .expect("registered root");
-        if attrs.visible {
+        if attrs.visible && !self.is_stopping() {
             if attrs.active {
                 state.window.set_visible(true);
                 state.window.focus_window();
@@ -242,14 +242,17 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         id: WindowId,
         event: WindowEvent,
     ) -> Result<(), NativeRuntimeError> {
-        if self.process_provisional_event(event_loop, id, &event) {
-            return if matches!(event, WindowEvent::Destroyed) {
+        let destroyed = matches!(event, WindowEvent::Destroyed);
+        if (destroyed || !self.is_stopping())
+            && self.process_provisional_event(event_loop, id, &event)
+        {
+            return if destroyed {
                 self.advance(event_loop)
             } else {
                 Ok(())
             };
         }
-        if matches!(event, WindowEvent::Destroyed) {
+        if destroyed {
             if let Some(binding) = self.windows.windows().binding(id) {
                 self.retire_window(binding, None);
                 if self.root == Some(id) {
@@ -275,11 +278,6 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         if matches!(event, WindowEvent::RedrawRequested) {
             return self.draw(event_loop, id);
         }
-        if let WindowEvent::Resized(size) = event {
-            if let Some(renderer) = &mut self.renderer {
-                renderer.resize(id, size);
-            }
-        }
         if matches!(
             event,
             WindowEvent::Resized(_)
@@ -288,10 +286,21 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 | WindowEvent::Occluded(_)
                 | WindowEvent::Focused(_)
         ) {
-            self.retry_initial_placement(id)?;
-            self.repaint.for_window(id).resume();
-            self.request_redraw(id);
+            if !self.is_stopping() {
+                if let WindowEvent::Resized(size) = event
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.resize(id, size);
+                }
+                self.retry_initial_placement(id)?;
+                self.repaint.for_window(id).resume();
+                self.request_redraw(id);
+            }
             self.advance(event_loop)?;
+        }
+        // Lifecycle work can commit the root close before this event reaches input.
+        if self.is_stopping() {
+            return Ok(());
         }
         let external_motion = self.external_drag_motion(binding, &event);
         let Some(record) = self.windows.window_mut(binding) else {
@@ -344,7 +353,8 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), NativeRuntimeError> {
-        if self.root.is_none() {
+        // Winit releases native capture with the source window during shutdown.
+        if self.root.is_none() || self.is_stopping() {
             return Ok(());
         }
         let mut state = self.app.dockspace().state.borrow_mut();
@@ -373,9 +383,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         &mut self,
         device: DeviceId,
     ) -> Result<(), NativeRuntimeError> {
-        self.pointer
-            .remove_device(device, &mut self.app.dockspace().state.borrow_mut().session)?;
-        Ok(())
+        record_pointer_device_removal(
+            &mut self.app.dockspace().state.borrow_mut(),
+            &mut self.pointer,
+            device,
+        )
     }
 
     pub(super) fn advance(
@@ -385,7 +397,7 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         if self.root.is_none() {
             return Ok(());
         }
-        if !self.app.dockspace().state.borrow().stopping
+        if !self.is_stopping()
             && let Some(renderer) = &self.renderer
         {
             renderer.check_device_health()?;
@@ -400,9 +412,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
         }
         self.sync_drag_visual(event_loop);
-        self.refresh_child_options();
+        if !self.is_stopping() {
+            self.refresh_child_options();
+        }
         self.refresh_pending_work();
-        if self.app.dockspace().state.borrow().stopping
+        if self.is_stopping()
             && self.windows.windows().is_empty()
             && !self.windows.has_retiring_windows()
         {
@@ -426,6 +440,9 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
     }
 
     pub(super) fn service_initial_placements(&mut self) -> Result<(), NativeRuntimeError> {
+        if self.is_stopping() {
+            return Ok(());
+        }
         let now = Instant::now();
         loop {
             let result = self.windows.retry_initial_placements(now, |resource| {
@@ -492,24 +509,24 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             self.close_cancellations += cancellations;
         }
-        let focus = {
+        if !state.stopping && !state.session.has_pending_native_input() {
             let mut focused = self
                 .windows
                 .windows()
                 .iter()
                 .filter(|(_, _, window)| window.window.has_focus());
-            match (focused.next(), focused.next()) {
+            let focus = match (focused.next(), focused.next()) {
                 (Some((binding, _, _)), None)
                     if state.session.native_binding_can_report_focus(binding) =>
                 {
                     NativeGlobalFocus::Dock(binding)
                 }
                 _ => NativeGlobalFocus::Unknown,
+            };
+            if self.observed_focus != focus {
+                state.session.report_native_global_focus(focus)?;
+                self.observed_focus = focus;
             }
-        };
-        if self.observed_focus != focus && !state.session.has_pending_native_input() {
-            state.session.report_native_global_focus(focus)?;
-            self.observed_focus = focus;
         }
         self.windows.drain_retirements(&mut state.session)?;
         if !state.session.has_pending_native_input()
@@ -550,6 +567,11 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         let pending_native = state.session.has_pending_native_input();
         let stopping = state.stopping;
         let pending_create = state.session.has_pending_native_create();
+        if stopping {
+            self.local_actions.clear();
+            self.pending_focus.clear();
+            self.touch_menu = None;
+        }
         let pending_actions = !self.local_actions.is_empty() || !self.pending_focus.is_empty();
         let shutdown_cancellations = if stopping && !pending_native {
             state
@@ -690,6 +712,8 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             }
             for binding in retired {
                 self.receivers.retire_binding(binding);
+                self.moving_children
+                    .retain(|child| child.binding != binding);
                 if !state
                     .session
                     .recognizes_native_window_binding(binding.window())
@@ -714,12 +738,14 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             for (_, id) in digest.dirty_windows(&state.session, self.windows.windows()) {
                 self.repaint.for_window(id).request(Instant::now());
             }
-            if let Some(request) = report.inputs().iter().rev().find_map(|input| match input {
-                HostInputOutcome::Touch(DockspaceTouchEvent::ContextMenuRequested(request)) => {
-                    Some(*request)
-                }
-                _ => None,
-            }) {
+            if !state.stopping
+                && let Some(request) = report.inputs().iter().rev().find_map(|input| match input {
+                    HostInputOutcome::Touch(DockspaceTouchEvent::ContextMenuRequested(request)) => {
+                        Some(*request)
+                    }
+                    _ => None,
+                })
+            {
                 let binding = state.session.native_window_bindings().find_map(|window| {
                     state
                         .session
@@ -801,6 +827,13 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
                 }
                 NativeEffectOperation::RetainChild { .. } => {
                     let _ = request.begin_dispatch().accepted();
+                }
+                NativeEffectOperation::RequestFocus { .. }
+                | NativeEffectOperation::SetPointerPassthrough { enabled: true, .. }
+                    if self.is_stopping() =>
+                {
+                    self.effect_results
+                        .push_back(request.not_applied(NativeDispatchFailure::ProviderStopped));
                 }
                 NativeEffectOperation::RequestFocus { binding } => {
                     if let Some(record) = self.windows.windows().get(binding) {
@@ -1074,6 +1107,8 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
         self.settle_provisional_handoff(binding);
         let state = self.app.dockspace().state.borrow();
         if let Some(record) = self.windows.retire_window(&state.session, binding, close) {
+            self.moving_children
+                .retain(|child| child.binding.window() != binding);
             self.pointer.retire_binding(binding);
             if state.session.recognizes_native_window_binding(binding) {
                 self.pending_input_retirements.push_back(binding);
@@ -1162,6 +1197,10 @@ impl<A: NativeMultiviewApp> NativeDockspaceRunner<'_, A> {
             self.receivers.has_pending_commit(),
         );
         work.include(
+            NativeWaitReason::WindowTransition,
+            self.moving_child_restore_deadline().is_some(),
+        );
+        work.include(
             NativeWaitReason::HostEvents,
             self.native_report_pending
                 || self
@@ -1193,6 +1232,17 @@ fn record_effect_result(
         .map_err(|error| NativeRuntimeError::native("settle native effect", error))
 }
 
+fn record_pointer_device_removal(
+    state: &mut crate::app::AppState<impl PaneView>,
+    pointer: &mut crate::pointer_event::NativePointerState,
+    device: DeviceId,
+) -> Result<(), NativeRuntimeError> {
+    if !state.stopping {
+        pointer.remove_device(device, &mut state.session)?;
+    }
+    Ok(())
+}
+
 fn finish_initial_placement<T>(
     result: Result<T, WindowPlacementError>,
 ) -> Result<Option<T>, NativeRuntimeError> {
@@ -1208,7 +1258,56 @@ fn finish_initial_placement<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId, SurfaceId};
+    use egui_dockspace::{DockStyle, PaneResponse};
     use winit::dpi::PhysicalSize;
+
+    struct Panes;
+
+    impl PaneView for Panes {
+        fn title(&self, _: ItemId) -> Option<egui::WidgetText> {
+            None
+        }
+
+        fn ui(&mut self, _: ItemId, _: &mut Ui) -> PaneResponse {
+            PaneResponse::default()
+        }
+    }
+
+    #[test]
+    fn device_removal_stops_recording_semantic_input_during_shutdown() {
+        let style = DockStyle::default();
+        let layout =
+            DockspaceLayout::single(DockspaceNode::central_tabs([ItemId::new(1)])).unwrap();
+        let session = DockspaceSession::from_layout_with_presentation_config(
+            layout,
+            Default::default(),
+            style.presentation_config().unwrap(),
+        )
+        .unwrap();
+        let app = NativeDockspaceApp::new(
+            Id::unique("runner-device-removal"),
+            session,
+            SurfaceId::new(1),
+            Panes,
+            style,
+        )
+        .unwrap();
+        let mut pointer = crate::pointer_event::NativePointerState::default();
+        let device = DeviceId::dummy();
+
+        {
+            let mut state = app.state.borrow_mut();
+            let before = state.session.native_input_recorded_count();
+            record_pointer_device_removal(&mut state, &mut pointer, device).unwrap();
+            assert_eq!(state.session.native_input_recorded_count(), before + 1);
+        }
+        app.request_shutdown();
+        let mut state = app.state.borrow_mut();
+        let before = state.session.native_input_recorded_count();
+        record_pointer_device_removal(&mut state, &mut pointer, device).unwrap();
+        assert_eq!(state.session.native_input_recorded_count(), before);
+    }
 
     #[test]
     fn small_decorated_child_uses_observed_geometry_when_initial_outer_bounds_do_not_fit() {
