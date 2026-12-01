@@ -52,12 +52,17 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod coordinates;
 mod mouse;
 mod repaint;
 
 #[cfg(any(feature = "native-windows", feature = "native-geometry"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "native-windows", feature = "native-geometry")))
+)]
 pub mod native;
 
 pub use coordinates::SurfaceCoordinates;

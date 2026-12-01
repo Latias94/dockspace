@@ -45,22 +45,16 @@ use dockspace::host::{
     LogicalHost, LogicalPaintOutcome, LogicalPointerEvent, PointerClearance,
     SurfaceDisplayStep, SurfaceMetrics,
 };
-use dockspace::model::{
-    DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-    ItemId, RootId, SurfaceId,
-};
+use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId, SurfaceId};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{paint::SurfacePresentationResult, pointer::PointerButton};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let surface = SurfaceId::new(1);
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        surface,
-        DockspaceRootLayout::new(
-            RootId::new(1),
-            DockspaceNode::central_tabs([ItemId::new(1), ItemId::new(2)]),
-        ),
-    )])?;
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
+        ItemId::new(1),
+        ItemId::new(2),
+    ]))?;
     let mut host = LogicalHost::from_layout(layout, DockPolicy::default())?;
     let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 800.0, 600.0)?);
 
@@ -74,16 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = (pane.item, pane.content_geometry);
             }
         }
-        // 2. Report actual renderer presentation so hit authority settles atomically.
-        host.finish_presentation(presentation, SurfacePresentationResult::Presented)?;
+        // 2. Discard this sample output. Report Presented once your renderer presents it.
+        host.finish_presentation(presentation, SurfacePresentationResult::Dropped)?;
     }
 
-    // 3. Forward pointer & wheel events with explicit framework occlusion clearance.
+    // 3. Forward pointer events with the host's occlusion proof, if available.
     host.submit_pointer(LogicalPointerEvent::pressed(
         surface,
         LogicalPoint::new(120.0, 14.0)?,
         PointerButton::Primary,
-        PointerClearance::Unobstructed,
+        PointerClearance::Unknown,
     ))?;
     Ok(())
 }

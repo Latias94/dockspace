@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use egui::{Color32, Context, FontId, Frame, Margin, TextStyle, Theme};
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, DockMenu, DockMenuAction, DockMenuButton, DockStyle,
-    Dockspace, DockspaceAxis, DockspaceContainedLayout, DockspaceError, DockspaceLayout,
-    DockspaceNode, DockspaceOutput, DockspaceResponse, DockspaceRootLayout, DockspaceSurfaceLayout,
-    DragPreview, DropGuide, FloatingPresentationId, ItemId, LogicalRect, PaneResponse, PaneSizing,
-    PaneView, RootId, SurfaceId, Tab, TabBar, TabBarId, TabBarLayout, TabBarSlot, TabClose, TabKey,
-    TabStylePreset, TabVisuals,
+    DockMenu, DockMenuAction, DockMenuButton, DockStyle, Dockspace, DockspaceAxis,
+    DockspaceContainedLayout, DockspaceError, DockspaceLayout, DockspaceNode, DockspaceOutput,
+    DockspaceResponse, DockspaceRootLayout, DockspaceSurfaceLayout, DragPreview, DropGuide,
+    FloatingPresentationId, ItemId, LogicalRect, PaneResponse, PaneSizing, PaneView, RootId,
+    SurfaceId, Tab, TabBar, TabBarId, TabBarLayout, TabBarSlot, TabClose, TabKey, TabStylePreset,
+    TabVisuals,
 };
 
 #[cfg(feature = "motion")]
@@ -237,24 +237,13 @@ pub(super) fn apply_editor_commands(
             .reset_layout(demo_layout_in(viewport))
             .map(|mutation| mutation.workspace_changed());
     }
-    let mut changed = false;
+    let Some(response) = response else {
+        return Ok(false);
+    };
     // Closing a sample pane retains its application data for Restore layout.
-    for request in response
-        .into_iter()
-        .flat_map(DockspaceResponse::close_request_events)
-        .filter(|request| !request.reused())
-    {
-        let plan = request.plan();
-        for item in plan.items() {
-            if item.state() == CloseItemDecisionState::Pending {
-                changed |= dockspace
-                    .resolve_close(plan.request(), item.token(), CloseDecision::Allow)?
-                    .mutation()
-                    .workspace_changed();
-            }
-        }
-    }
-    Ok(changed)
+    Ok(dockspace
+        .allow_pending_closes(response)?
+        .workspace_changed())
 }
 
 pub(super) fn demo_layout() -> DockspaceLayout {

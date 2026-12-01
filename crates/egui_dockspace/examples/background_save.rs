@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dockspace::policy::{CloseCapability, DockPolicy};
 use eframe::egui;
 use egui_dockspace::{
     CloseDecision, CloseItemDecisionState, CloseRequestId, DeferredCloseDecision,
     DeferredCloseToken, Dockspace, DockspaceCloseDecisionOutcome, DockspaceClosePlan,
     DockspaceCloseResolution, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
     DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
+    policy::{CloseCapability, DockPolicy},
 };
 
 const SURFACE: SurfaceId = SurfaceId::new(1);

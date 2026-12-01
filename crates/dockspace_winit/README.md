@@ -28,6 +28,32 @@ dockspace = "0.2"
 dockspace_winit = "0.2"
 ```
 
+Create a single-surface layout and convert winit cursor coordinates into the
+logical points that your renderer uses for that surface.
+
+```rust
+use dockspace::geometry::{PhysicalPoint, ScaleFactor};
+use dockspace::host::LogicalHost;
+use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+use dockspace::policy::DockPolicy;
+use dockspace_winit::{SurfaceCoordinates, backend::dpi::PhysicalPosition};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let item = ItemId::new(1);
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([item]))?;
+    let host = LogicalHost::from_layout(layout, DockPolicy::default())?;
+    assert!(host.view().item(item).is_some());
+
+    let coordinates = SurfaceCoordinates::new(
+        PhysicalPoint::new(100.0, 50.0)?,
+        ScaleFactor::new(2.0)?,
+    );
+    let point = coordinates.to_surface(PhysicalPosition::new(140.0, 90.0))?;
+    assert_eq!((point.x(), point.y()), (20.0, 20.0));
+    Ok(())
+}
+```
+
 To enable multi-OS-window registries and physical placement helpers, turn on the optional `native` feature:
 
 ```toml

@@ -68,6 +68,7 @@ impl MotionClock {
     }
 }
 
+#[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
 impl Dockspace {
     /// Returns runtime motion settings; changing them does not remeasure layout.
     #[must_use]

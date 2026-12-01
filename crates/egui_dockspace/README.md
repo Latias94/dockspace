@@ -36,7 +36,7 @@ Try the **[browser workbench](https://frankorz.com/dockspace/demo/egui/)** with 
 # Full-featured workbench (tabs, splits, floating groups, sizing, custom chrome, motion)
 cargo run -p egui_dockspace --example workbench --features wgpu --locked
 
-# Minimal 96-line runnable editor with full drag docking
+# Minimal runnable editor with full drag docking
 cargo run -p egui_dockspace --example winit --features wgpu --locked
 ```
 
@@ -51,31 +51,57 @@ In the workbench: drag tabs onto panes to merge or split, resize dividers, hold 
 | Built-in `wgpu` runner (desktop) | Full drag docking, guides, contained floats & focus confirmation in one OS window | `egui_dockspace::winit::run_native` ([`examples/winit.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/winit.rs)) |
 | Browser canvas (`web`) | Full drag docking and contained floats inside an HTML canvas | `egui_dockspace::winit::run_web` ([`integration/egui-web-demo`](https://github.com/Latias94/dockspace/tree/main/integration/egui-web-demo)) |
 | Custom complete-output host | Full drag docking with your own `winit` event loop or GPU renderer | `WinitIntegration` + `Dockspace::run_single_surface_with_ui` ([`examples/custom_winit.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/custom_winit.rs) · [host guide](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/docs/guide.md#complete-output-hosts)) |
-| Ordinary `eframe::App::ui` callback | Rendering, tab selection, close approval, menus & keyboard resize *(no drag docking or focus confirmation)* | `Dockspace::show_single_surface` ([`examples/basic.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/basic.rs)) |
+| Ordinary `eframe::App::ui` callback | Rendering, tab selection, close approval, menus & keyboard resize *(no drag docking or focus confirmation)* | `Dockspace::show` ([`examples/basic.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/basic.rs)) |
 | Multi-OS-window native host (experimental) | Child OS windows, cross-window drag & OS recovery *(requires pinned `egui`/`winit` forks)* | [`egui_dockspace_native`](https://github.com/Latias94/dockspace/tree/main/crates/egui_dockspace_native) · [platform matrix](https://github.com/Latias94/dockspace/blob/main/docs/PLATFORM_SUPPORT.md) |
 
 Complete-output hosts settle hit authority only after the renderer presents that exact `FullOutput`; a plain `eframe::App::ui` callback cannot observe renderer presentation.
+
+See [Migrating from eframe](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/docs/guide.md#migrating-from-eframe) for desktop and browser setup, GPU callbacks, application chrome, and layout persistence.
 
 ---
 
 ## Quickstart (`wgpu` Runner)
 
-Add `egui_dockspace` and `egui` to your `Cargo.toml`.
+Add `egui_dockspace` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.2", features = ["wgpu"] }
-egui = "0.37"
+egui_dockspace = { version = "0.2.1", features = ["wgpu"] }
 ```
 
-Keep pane data in your own struct, implement `PaneView`, and drive a single window with `winit::run_native`:
+The `egui` re-export keeps your widgets on the adapter's egui version. Copy this editor into `src/main.rs` and run `cargo run`.
 
 ```rust
 use egui_dockspace::{
     Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, ItemId, PaneResponse, PaneView,
+    egui, pane_text_edit,
     policy::{CloseCapability, DockPolicy},
     winit::{AppResult, NativeOptions, WinitApp, run_native},
 };
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
+        ItemId::new(1),
+        ItemId::new(2),
+    ]))?;
+    let mut policy = DockPolicy::default();
+    policy.set_close_capability(CloseCapability::Disabled);
+    let mut editor = Editor {
+        dockspace: Dockspace::builder("editor", layout)
+            .policy(policy)
+            .build()?,
+        documents: Documents([
+            "Edit this document. Drag its tab to split or move it.".into(),
+            "Hold Shift while dragging to float this tab inside the window.".into(),
+        ]),
+    };
+    run_native(
+        NativeOptions::default(),
+        egui::Context::default(),
+        &mut editor,
+    )?;
+    Ok(())
+}
 
 struct Editor {
     dockspace: Dockspace,
@@ -106,19 +132,12 @@ impl PaneView for Documents {
 
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
         let index = usize::from(item.get() == 2);
-        let id = document_focus(item);
-        let editor = egui::TextEdit::multiline(&mut self.0[index])
-            .id(id)
-            .frame(egui::Frame::NONE);
-        let bounds = ui.available_rect_before_wrap();
-        let response = egui_dockspace::with_pane_keyboard_input_at(
-            ui,
-            id,
-            editor.get_event_filter(),
-            bounds,
-            |ui| ui.put(bounds, editor),
-        );
-        PaneResponse::from(&response)
+        PaneResponse::capture(ui, |ui| {
+            let editor = egui::TextEdit::multiline(&mut self.0[index])
+                .frame(egui::Frame::NONE)
+                .min_size(ui.available_size());
+            pane_text_edit(ui, document_focus(item), editor);
+        })
     }
 
     fn focus_target(&self, item: ItemId) -> Option<egui::Id> {
@@ -133,24 +152,6 @@ impl PaneView for Documents {
 fn document_focus(item: ItemId) -> egui::Id {
     egui::Id::unique(("editor-document", item))
 }
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
-        ItemId::new(1),
-        ItemId::new(2),
-    ]))?;
-    let mut policy = DockPolicy::default();
-    policy.set_close_capability(CloseCapability::Disabled);
-    let mut editor = Editor {
-        dockspace: Dockspace::builder("editor", layout).policy(policy).build()?,
-        documents: Documents([
-            "Edit this document. Drag its tab to split or move it.".into(),
-            "Hold Shift while dragging to float this tab inside the window.".into(),
-        ]),
-    };
-    run_native(NativeOptions::default(), egui::Context::default(), &mut editor)?;
-    Ok(())
-}
 ```
 
 Use `WinitApp::frame_finished` for application commands after rendering, or enable the `winit` feature (without `wgpu`) to connect `WinitIntegration` to your own event loop and renderer. For non-`egui` frameworks on `winit`, see [`dockspace_winit`](https://github.com/Latias94/dockspace/tree/main/crates/dockspace_winit).
@@ -159,7 +160,7 @@ Use `WinitApp::frame_finished` for application commands after rendering, or enab
 
 ## Pane Contract, Sizing & Async I/O
 
-- **Input ownership (`PaneResponse`)** — Return widget responses created inside `PaneView::ui` via `PaneResponse::from`, `with_content`, `with_content_ids`, or `with_scroll_area` (registering inner scrollable controls separately) so ordinary widgets retain pointer ownership during docking.
+- **Input ownership (`PaneResponse`)** — Use `PaneResponse::capture` to register widgets drawn inside the pane, or submit explicit responses with `PaneResponse::from`, `with_content`, `with_content_ids`, or `with_scroll_area`. These declarations let ordinary widgets retain pointer ownership during docking.
 - **Focus & missing panes** — Provide a stable `focus_target` (or override `focus_state` for multi-widget panes) so tab activation focuses your editor. Returning `None` from `title` preserves an unavailable pane's layout slot. `Box<T>` and `&mut T` forward pane callbacks when `T` implements `PaneView`, including trait objects.
 - **Per-pane sizing (`PaneSizing`)** — Override `PaneView::sizing(&self, item: ItemId) -> PaneSizing` to declare minimum, preferred, maximum, or fixed dimensions. When the layout cannot fit inside the viewport, configure clipping vs. proportional compression via `DockStyle::pane_overflow_policy`.
 - **Synchronous callbacks & background tasks** — `PaneView::ui` is synchronous and may run across multiple `egui` passes. Perform I/O on application-owned background threads, merge results back on the UI thread, and request a repaint (see [`examples/background_save.rs`](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/background_save.rs)).
@@ -211,13 +212,14 @@ Enable the `serde` feature to save and restore layouts via `save_document_json` 
 
 ## Examples
 
-Run any example from the repository root (`workbench`, `winit`, `custom_winit`, `ide_workflows`, `shared_grid`, and `workspace_persistence` use the complete-output `wgpu` path for full drag docking; the remaining examples focus on `eframe::App::ui` callback workflows):
+Run the examples from the repository root. Examples using `wgpu` support drag docking. Basic panes, Composable layouts, and Background save demonstrate `eframe::App::ui` callbacks.
 
 | Example | What it demonstrates | Run command |
 | --- | --- | --- |
 | [Workbench](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/workbench.rs) | Complete editor with custom tabs, sizing demo, motion & themes | `cargo run -p egui_dockspace --example workbench --features wgpu --locked` |
-| [Minimal winit editor](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/winit.rs) | 96-line complete-output single-window editor | `cargo run -p egui_dockspace --example winit --features wgpu --locked` |
+| [Minimal winit editor](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/winit.rs) | Complete-output single-window editor | `cargo run -p egui_dockspace --example winit --features wgpu --locked` |
 | [Custom winit + WGPU](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/custom_winit.rs) | Caller-owned `winit` loop (`WinitIntegration`) + `wgpu 30` + backpressure deferral | `cargo run -p egui_dockspace --example custom_winit --features wgpu --locked` |
+| [WGPU viewport](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/wgpu_viewport.rs) | Animated 3D pane with GPU initialization in `on_renderer_ready` | `cargo run -p egui_dockspace --example wgpu_viewport --features wgpu --locked` |
 | [IDE workflows](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/ide_workflows.rs) | Dynamic `+` tabs, Hide/Show View menu, `AutoHideSingle`, `Ctrl+Tab`, `DragAndDrop` & event log | `cargo run -p egui_dockspace --example ide_workflows --features wgpu --locked` |
 | [Shared grid](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/shared_grid.rs) | Shared `Grid` row/column tracks & nested layout tabs | `cargo run -p egui_dockspace --example shared_grid --features wgpu --locked` |
 | [Workspace persistence](https://github.com/Latias94/dockspace/blob/main/crates/egui_dockspace/examples/workspace_persistence.rs) | Draggable JSON layout autosave, presets & closed-pane recovery | `cargo run -p egui_dockspace --example workspace_persistence --features wgpu,serde --locked` |

@@ -20,10 +20,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use dockspace::policy::{
-    CloseCapability, DockItemRule, DockPolicy, TabBarInteraction, TabBarPolicy, TabBarVisibility,
-};
-use egui::{Context, Key, KeyboardShortcut, Modifiers, RawInput, Ui};
 use egui_dockspace::{
     DockAnchor, DockInputConfig, DockPlacement, DockingActivation, Dockspace,
     DockspaceActionStatus, DockspaceAppliedClose, DockspaceAxis, DockspaceEventKind,
@@ -31,6 +27,11 @@ use egui_dockspace::{
     DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneOverflowPolicy, PaneResponse,
     PaneSizing, PaneView, RootAllocation, RootId, SplitterDoubleClick, SurfaceId, TabBar, TabBarId,
     TabBarLayout, TabBarSlot,
+    egui::{self, Context, Key, KeyboardShortcut, Modifiers, RawInput, Ui},
+    policy::{
+        CloseCapability, DockItemRule, DockPolicy, TabBarInteraction, TabBarPolicy,
+        TabBarVisibility,
+    },
     winit::{AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native},
 };
 

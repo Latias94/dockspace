@@ -1,22 +1,17 @@
 //! Small complete-output editor using the optional winit/WGPU runner.
 
-use dockspace::policy::{CloseCapability, DockPolicy};
 use egui_dockspace::{
-    Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, SurfaceId,
+    Dockspace, DockspaceLayout, DockspaceNode, DockspaceOutput, ItemId, PaneResponse, PaneView,
+    egui, pane_text_edit,
+    policy::{CloseCapability, DockPolicy},
     winit::{AppResult, NativeOptions, WinitApp, run_native},
 };
 
-const SURFACE: SurfaceId = SurfaceId::new(1);
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        SURFACE,
-        DockspaceRootLayout::new(
-            RootId::new(1),
-            DockspaceNode::central_tabs([ItemId::new(1), ItemId::new(2)]),
-        ),
-    )])?;
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
+        ItemId::new(1),
+        ItemId::new(2),
+    ]))?;
     let mut policy = DockPolicy::default();
     policy.set_close_capability(CloseCapability::Disabled);
     let mut editor = Editor {
@@ -47,9 +42,7 @@ impl WinitApp for Editor {
         context: &egui::Context,
         input: egui::RawInput,
     ) -> AppResult<DockspaceOutput> {
-        let (output, _) =
-            self.dockspace
-                .run_single_surface(context, input, SURFACE, &mut self.documents)?;
+        let (output, _) = self.dockspace.run(context, input, &mut self.documents)?;
         Ok(output)
     }
 }
@@ -67,19 +60,12 @@ impl PaneView for Documents {
 
     fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
         let index = usize::from(item.get() == 2);
-        let id = document_focus(item);
-        let editor = egui::TextEdit::multiline(&mut self.0[index])
-            .id(id)
-            .frame(egui::Frame::NONE);
-        let bounds = ui.available_rect_before_wrap();
-        let response = egui_dockspace::with_pane_keyboard_input_at(
-            ui,
-            id,
-            editor.get_event_filter(),
-            bounds,
-            |ui| ui.put(bounds, editor),
-        );
-        PaneResponse::from(&response)
+        PaneResponse::capture(ui, |ui| {
+            let editor = egui::TextEdit::multiline(&mut self.0[index])
+                .frame(egui::Frame::NONE)
+                .min_size(ui.available_size());
+            pane_text_edit(ui, document_focus(item), editor);
+        })
     }
 
     fn focus_target(&self, item: ItemId) -> Option<egui::Id> {

@@ -46,20 +46,27 @@ Browse [docs/EXAMPLES.md](docs/EXAMPLES.md) for all runnable examples (shared gr
 
 ## Quickstart
 
-The dependency snippets target the `0.2.0` registry release. If you are upgrading from `0.1.0`, see the [migration notes](CHANGELOG.md#migration-from-010).
+The egui quickstart uses `egui_dockspace` 0.2.1. If you are upgrading from `0.1.0`, see the [migration notes](CHANGELOG.md#migration-from-010).
 
 ### Option A — Use with `egui` (`egui_dockspace`)
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.2.0", features = ["wgpu"] }
-egui = "0.37"
+egui_dockspace = "0.2.1"
 ```
 
-Keep pane data in your own struct and implement `PaneView`:
+Build the layout once, keep pane data in your own `PaneView` and call `Dockspace::show` from your egui callback.
 
 ```rust
-use egui_dockspace::{ItemId, PaneResponse, PaneView};
+use egui_dockspace::{
+    Dockspace, DockspaceError, DockspaceLayout, DockspaceNode, DockspaceResponse, ItemId,
+    PaneResponse, PaneView, egui,
+};
+
+fn new_dockspace() -> Result<Dockspace, Box<dyn std::error::Error>> {
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([ItemId::new(1)]))?;
+    Ok(Dockspace::builder("editor", layout).build()?)
+}
 
 struct Documents {
     text: String,
@@ -70,15 +77,22 @@ impl PaneView for Documents {
         Some("Document".into())
     }
 
-    fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
-        let id = egui::Id::unique(("editor", item));
-        let editor = ui.add(egui::TextEdit::multiline(&mut self.text).id(id));
+    fn ui(&mut self, _item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
+        let editor = ui.text_edit_multiline(&mut self.text);
         PaneResponse::from(&editor)
     }
 }
+
+fn show_editor(
+    dockspace: &mut Dockspace,
+    ui: &mut egui::Ui,
+    documents: &mut Documents,
+) -> Result<DockspaceResponse, DockspaceError> {
+    dockspace.show(ui, documents)
+}
 ```
 
-Implement `egui_dockspace::winit::WinitApp` and call `run_native` for full drag docking in one OS window. For an existing `eframe::App::ui` callback, use `Dockspace::show` for rendering, selection, close requests, menus, and keyboard resizing. Core types and modules are available through `egui_dockspace::dockspace`, with policies also available at `egui_dockspace::policy`. See the [egui adapter guide](crates/egui_dockspace/README.md) and the [winit editor example](crates/egui_dockspace/examples/winit.rs).
+An `eframe::App::ui` callback supports rendering, selection, close requests, menus, and keyboard resizing. For full drag docking in one OS window, enable `wgpu`, implement `egui_dockspace::winit::WinitApp`, and call `run_native`. Core types and modules are available through `egui_dockspace::dockspace`, with policies also available at `egui_dockspace::policy`. See the [egui adapter guide](crates/egui_dockspace/README.md) and the [winit editor example](crates/egui_dockspace/examples/winit.rs).
 
 ### Option B — Integrate Any Rust UI Framework (`dockspace::host`)
 
@@ -99,32 +113,38 @@ use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId, SurfaceId};
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{paint::SurfacePresentationResult, pointer::PointerButton};
 
-let surface = SurfaceId::new(1);
-let layout = DockspaceLayout::single(DockspaceNode::tabs([ItemId::new(1), ItemId::new(2)]))?;
-let mut host = LogicalHost::from_layout(layout, DockPolicy::default())?;
-let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 800.0, 600.0)?);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let surface = SurfaceId::new(1);
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([
+        ItemId::new(1),
+        ItemId::new(2),
+    ]))?;
+    let mut host = LogicalHost::from_layout(layout, DockPolicy::default())?;
+    let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 800.0, 600.0)?);
 
-// 1. Measure and compile an owned `'static` display list (or call `paint_with_visitor`).
-if let LogicalPaintOutcome::Ready { payload, presentation, .. } =
-    host.paint_display_list(surface, &mut metrics)?
-{
-    for step in payload.steps() {
-        if let SurfaceDisplayStep::Pane(pane) = step {
-            // Render your widget for `pane.item` inside `pane.content_geometry`.
+    // 1. Measure and compile an owned `'static` display list (or call `paint_with_visitor`).
+    if let LogicalPaintOutcome::Ready { payload, presentation, .. } =
+        host.paint_display_list(surface, &mut metrics)?
+    {
+        for step in payload.steps() {
+            if let SurfaceDisplayStep::Pane(pane) = step {
+                // Render your widget for `pane.item` inside `pane.content_geometry`.
+                let _ = (pane.item, pane.content_geometry);
+            }
         }
+        // 2. Discard this sample output. Report Presented once your renderer presents it.
+        host.finish_presentation(presentation, SurfacePresentationResult::Dropped)?;
     }
-    // 2. Report actual renderer presentation so hit authority settles atomically.
-    host.finish_presentation(presentation, SurfacePresentationResult::Presented)?;
-}
 
-// 3. Forward pointer and wheel events with explicit framework occlusion clearance.
-let pos = LogicalPoint::new(50.0, 15.0)?;
-host.submit_pointer(LogicalPointerEvent::pressed(
-    surface,
-    pos,
-    PointerButton::Primary,
-    PointerClearance::Unobstructed,
-))?;
+    // 3. Forward pointer events with the host's occlusion proof, if available.
+    host.submit_pointer(LogicalPointerEvent::pressed(
+        surface,
+        LogicalPoint::new(120.0, 14.0)?,
+        PointerButton::Primary,
+        PointerClearance::Unknown,
+    ))?;
+    Ok(())
+}
 ```
 
 See [crates/dockspace/README.md](crates/dockspace/README.md), [examples/custom_ui_host.rs](crates/dockspace/examples/custom_ui_host.rs), and the full interactive [Ratatui terminal workbench](integration/ratatui-demo/README.md).

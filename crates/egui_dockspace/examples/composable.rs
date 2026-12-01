@@ -67,6 +67,7 @@ impl eframe::App for Example {
         egui::Panel::top("example-help").show(ui, |ui| {
             ui.label("Open Tools to show its nested tab group and Bare D side by side.");
             ui.label("Tools keeps its own title when you switch between Editor A and Editor B.");
+            ui.small("Select and close tabs, or resize with the keyboard. For drag docking, run the workbench example.");
             ui.horizontal(|ui| {
                 ui.label("Activate content:");
                 for item in [C, A, B, D] {

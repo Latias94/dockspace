@@ -12,6 +12,7 @@ use dockspace::runtime::{
 use egui::Id;
 use std::{fmt::Debug, hash::Hash};
 
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl Dockspace {
     #[cfg(feature = "serde")]
     pub(crate) fn from_persistent_layout_parts(

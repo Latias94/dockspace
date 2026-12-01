@@ -3,7 +3,7 @@
 [Crate overview](../README.md) · [Examples](../../../docs/EXAMPLES.md)
 
 - [Pane rendering](#pane-rendering) and background work
-- [Complete-output hosts](#complete-output-hosts), [winit/browser setup](#winit-and-browser-hosts) and [callback hosts](#callback-hosts)
+- [Complete-output hosts](#complete-output-hosts), [winit/browser setup](#winit-and-browser-hosts), [callback hosts](#callback-hosts) and [migrating from eframe](#migrating-from-eframe)
 - [Pointer input](#pointer-input) and [output contract](#output-contract)
 - [Close decisions](#closing-content-and-dock-back)
 - [Committed lifecycle events](#committed-lifecycle-events)
@@ -17,17 +17,11 @@ one logical egui surface, including tabs, close decisions, splitters, docking
 guides, and contained floating presentations.
 
 ```rust
-use egui_dockspace::{
-    Dockspace, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, RootId, SurfaceId,
-};
+use egui_dockspace::{Dockspace, DockspaceLayout, DockspaceNode, ItemId};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let item = ItemId::new(1);
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        SurfaceId::new(1),
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::central_tabs([item])),
-    )])?;
+    let layout = DockspaceLayout::single(DockspaceNode::central_tabs([item]))?;
     let dockspace = Dockspace::builder("my-dockspace", layout).build()?;
     assert!(dockspace.view().item(item).is_some());
     Ok(())
@@ -56,10 +50,12 @@ fn ui(&mut self, item: ItemId, ui: &mut egui::Ui) -> PaneResponse {
 }
 ```
 
-Use `with_content` or `with_content_ids` for composite content. Only declare
-ordinary controls created during that callback; popups and foreign overlays
-remain docking blockers. Returning `PaneResponse::default()` declares no
-content. Focus targets remain separate application observations.
+Use `PaneResponse::capture(ui, |ui| { /* draw pane widgets */ })` to register
+new, enabled widgets in the pane's UI subtree on the same layer and inside its
+clip. `with_content` and `with_content_ids` declare specific widgets. Popups
+and foreign overlays remain docking blockers. Returning
+`PaneResponse::default()` declares no content. Focus targets remain separate
+application observations.
 
 Use `PaneResponse::with_scroll_area(ui, &output)` for a `ScrollArea`'s own
 background and scrollbars, then add its inner content responses explicitly:
@@ -166,8 +162,8 @@ path with a composition callback:
 
 ```rust,ignore
 let mut restore = false;
-let (output, response) = dockspace.run_single_surface_with_ui(
-    &context, raw_input, surface, panes, |ui| {
+let (output, response) = dockspace.run_with_ui(
+    &context, raw_input, panes, |ui| {
         egui::Panel::top("toolbar").show(ui, |ui| {
             restore |= ui.button("Restore layout").clicked();
         });
@@ -186,12 +182,11 @@ passes may invoke it again; application-side mutations are not rolled back by
 a rejected final output. Collect command intents and apply them after success.
 The original `run_single_surface` delegates to this same driver with no panels.
 
-For shortcuts that must observe edits from the same input packet, read the
-shortcut after pane input has run. For example, use `egui_dockspace::run_ui`
-with `show_single_surface`, then consume the Save shortcut after
-`show_single_surface` in the same callback. Record the save intent there and
-take the document snapshot after the run. Processing Save in `before_docking`
-can see the document before a paste from that packet reaches its editor.
+Use `Dockspace::run_with_chrome` for overlays or shortcuts that run after the
+panes draw. Consume a Save shortcut in `after_docking` to include edits from
+the same input packet. Record the intent there and take the document snapshot
+after the run. Both chrome helpers also draw their panels when the workspace
+has zero surfaces, so actions such as restoring a layout stay available.
 
 A pane can opt into deferred keyboard input with
 `PaneView::accepts_deferred_keyboard_input`. Use `pane_text_edit` in place of
@@ -275,15 +270,16 @@ individually validated small steps.
 
 ## Winit and browser hosts
 
-Enable only the integration your application needs. Winit, WGPU and eframe stay
-optional. The default Linux backend selection takes effect when one of those
-integrations is enabled:
+Enable the integration your application needs. The default Linux backends take
+effect when you enable `winit`, which `wgpu` and `web` also enable. Callback
+hosts such as `eframe` bring their own windowing dependencies.
 
 ```toml
 [dependencies]
-egui_dockspace = { version = "0.2", features = ["wgpu"] }
-egui = "0.37"
+egui_dockspace = { version = "0.2.1", features = ["wgpu"] }
 ```
+
+Use the `egui_dockspace::egui` re-export to match the adapter's egui version.
 
 - `winit` exposes `egui_dockspace::winit::WinitIntegration` for an existing
   event loop and renderer (see the [custom winit example](../examples/custom_winit.rs)).
@@ -307,7 +303,7 @@ The default backend features support X11 and Wayland. To build only one Linux
 backend, disable defaults and select it explicitly:
 
 ```toml
-egui_dockspace = { version = "0.2", default-features = false, features = ["default_fonts", "motion", "wgpu", "x11"] }
+egui_dockspace = { version = "0.2.1", default-features = false, features = ["default_fonts", "motion", "wgpu", "x11"] }
 ```
 
 Replace `x11` with `wayland` for Wayland-only support. Add
@@ -355,9 +351,10 @@ In `WebRenderer::Auto` mode, non-secure origins skip WebGPU and use WebGL2
 directly; HTTPS and localhost prefer WebGPU and fall back to WebGL2 (replacing
 the canvas element when WebGPU already claimed it) if initialization fails, times
 out after five seconds, loses its device before the first frame, or cannot
-present its first frame. Runtime GPU device loss and DOM `webglcontextlost`
-events are delivered through `on_error` as `WinitError::DeviceLost`. The runner
-supports one canvas and contained floating groups.
+present its first frame. A lost WebGL2 context pauses rendering until the
+browser restores it. The runner then recreates the renderer on the same canvas
+and resumes with the existing app state and textures. Fatal renderer failures
+go to `on_error`. The runner supports one canvas and contained floating groups.
 
 The [browser workbench](../../../integration/egui-web-demo) reuses the desktop
 panes and motion toolbar. It observes `prefers-reduced-motion` and keeps manual
@@ -567,18 +564,17 @@ selection and the optional system accessibility adapter.
 
 ## Callback hosts
 
-An unmodified `eframe::App::ui` callback can call
-`Dockspace::show_single_surface` directly, but eframe does not expose the
-surrounding `RawInput` and terminal `FullOutput`. That path truthfully reports
-`PresentationSettlementRequired`: rendering, selection, close, menus, and
-discrete keyboard/AccessKit actions remain available, while pointer gestures
-that require preview or focus settlement are disabled. See the packaged
-`basic` example for this boundary and the fork-backed native example for the
-full draggable editor path. Each accepted callback publishes independently;
-late hooks or an enclosing run cannot roll that publication back. The composed
-`egui_dockspace::run_ui` wrapper offers output settlement for callback integration
-with the same limitation. UI-generated actions are bounded and enter the next
-update before its encoding phase.
+Call `Dockspace::show` for the sole surface from `eframe::App::ui`. This callback
+works with an existing `Ui` and reports `PresentationSettlementRequired`. It
+supports rendering, selection, close decisions, menus, and discrete keyboard
+and AccessKit actions. The official-egui runners add drag docking and pane-focus
+confirmation. See the [basic callback example](../examples/basic.rs) and the
+official-egui [small editor](../examples/winit.rs) and [workbench](../examples/workbench.rs).
+
+Each accepted callback publishes independently of the enclosing egui run.
+The `egui_dockspace::run_ui` wrapper can settle a callback's output while
+keeping the same input capabilities. UI-generated actions are bounded and
+enter the next update before its encoding phase.
 
 An ordinary logical release commits once with accepted input, including when
 output capacity defers rendering. Later dropped output does not cancel it.
@@ -588,6 +584,64 @@ For a non-root caller-owned viewport, terminal pane-focus confirmation uses the
 viewport's final AccessKit tree. Enable AccessKit and ensure the `focus_target`
 identity belongs to the pane's emitted accessibility node; otherwise Dockspace
 settles that request as unavailable rather than guessing from the root viewport.
+
+## Migrating from `eframe`
+
+Keep your `Dockspace`, `PaneView` implementations and application-owned pane
+state. Move setup from `eframe::CreationContext` to the egui context you pass
+to the runner. Implement `WinitApp`, enable `wgpu` and start the desktop host
+with `run_native(options, context, &mut app)`. For an HTML canvas, enable `web`
+and call `run_web(WebOptions::new(canvas), context, app, on_error)` on
+`wasm32-unknown-unknown`. The browser runner takes ownership of the app.
+
+Move GPU setup that used `CreationContext::wgpu_render_state` to
+`WinitApp::on_renderer_ready(&mut self, gpu: &mut WgpuContext<'_>) -> AppResult<()>`.
+The hook runs before the first update with each ready device, including after
+browser fallback to WebGL2 or WebGL2 recovery. Use `gpu.device()`, `gpu.queue()`
+and `gpu.surface_format()` to build pipelines. Match `gpu.sample_count()` and
+`gpu.depth_stencil_format()` when configuring paint callbacks. Install resources
+through `gpu.callback_resources()` or register native textures for that device.
+On desktop, `NativeOptions` builders such as `with_required_features` and
+`with_renderer_options` return `NativeRunnerOptions` for `run_native_with_renderer`.
+See the [WGPU viewport example](../examples/wgpu_viewport.rs) for a dockable 3D pane.
+
+Use `Dockspace::run` for panes alone. Use `run_with_chrome` to move panels and
+post-pane shortcuts from `App::ui` into the same complete output. In
+`WinitApp::update`, collect the Save command after the editor handles that
+frame's input.
+
+```rust,ignore
+let mut save_requested = false;
+let (output, response) = self.dockspace.run_with_chrome(
+    context,
+    input,
+    &mut self.panes,
+    |ui| {
+        egui::Panel::top("editor-toolbar").show(ui, |ui| {
+            ui.label("Editor");
+        });
+    },
+    |ui| {
+        save_requested |= ui.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ))
+        });
+    },
+)?;
+self.save_requested |= save_requested;
+self.layout_dirty |= response.mutation().notification().document_changed();
+Ok(output)
+```
+
+Handle the queued commands in `WinitApp::frame_finished`, after the runner
+settles the output. To persist the layout, enable `serde` and initialize a fresh
+workspace with `DockspaceDocumentBootstrap` and stable pane keys. Use
+`DockspaceBuilder::from_document_json` to restore saved bytes at startup and
+`Dockspace::save_document_json` to capture a document when the committed layout
+changes. Supply your own storage and keep pane data under the same stable keys.
+See [layout persistence](#persistence) and the [persistence example](../examples/workspace_persistence.rs).
 
 ## Closing Content And Dock Back
 

@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(test)]
 extern crate self as dockspace;
@@ -74,6 +75,7 @@ mod input;
 mod interaction;
 pub mod model;
 #[cfg(feature = "motion")]
+#[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
 pub mod motion;
 #[cfg(any(feature = "serde", test))]
 mod persistence;

@@ -5,10 +5,9 @@ use std::num::NonZeroUsize;
 
 use egui::{Color32, Galley, Painter, Rect, Ui, WidgetText, vec2};
 use egui_dockspace::{
-    CloseDecision, CloseItemDecisionState, Dockspace, DockspaceAxis, DockspaceGridShape,
-    DockspaceLayout, DockspaceNode, DockspaceOutput, DockspaceResponse, DockspaceRootLayout,
-    DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView, RootId, Splitter, SplitterKind,
-    SurfaceId, Tab, TabKey, TabVisuals,
+    Dockspace, DockspaceAxis, DockspaceGridShape, DockspaceLayout, DockspaceNode, DockspaceOutput,
+    DockspaceResponse, DockspaceRootLayout, DockspaceSurfaceLayout, ItemId, PaneResponse, PaneView,
+    RootId, Splitter, SplitterKind, SurfaceId, Tab, TabKey, TabVisuals,
     winit::{AppResult, FrameControl, FrameReport, NativeOptions, WinitApp, backend, run_native},
 };
 
@@ -119,32 +118,15 @@ impl WinitApp for Example {
             self.dockspace.reset_layout(layout())?;
             return Ok(FrameControl::Repaint);
         }
-        let mut changed = false;
-        for request in self
-            .response
-            .as_ref()
-            .into_iter()
-            .flat_map(DockspaceResponse::close_request_events)
-            .filter(|request| !request.reused())
+        if let Some(response) = &self.response
+            && self
+                .dockspace
+                .allow_pending_closes(response)?
+                .workspace_changed()
         {
-            let plan = request.plan();
-            for item in plan
-                .items()
-                .iter()
-                .filter(|item| item.state() == CloseItemDecisionState::Pending)
-            {
-                changed |= self
-                    .dockspace
-                    .resolve_close(plan.request(), item.token(), CloseDecision::Allow)?
-                    .mutation()
-                    .workspace_changed();
-            }
+            return Ok(FrameControl::Repaint);
         }
-        Ok(if changed {
-            FrameControl::Repaint
-        } else {
-            FrameControl::Continue
-        })
+        Ok(FrameControl::Continue)
     }
 }
 

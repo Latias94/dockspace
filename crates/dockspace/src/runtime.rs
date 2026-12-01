@@ -28,6 +28,7 @@ mod native_effect;
 mod notification;
 pub mod paint;
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub mod persistence;
 pub mod pointer;
 mod pointer_continuation;
