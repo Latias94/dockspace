@@ -1500,6 +1500,50 @@ fn declared_interactive_widget_under_declared_hover_content_clears_native_hover_
 }
 
 #[test]
+fn captured_and_explicit_content_resolve_to_the_same_native_receiver() {
+    struct Mixed;
+
+    impl PaneView for Mixed {
+        fn title(&self, _: ItemId) -> Option<egui::WidgetText> {
+            Some("Mixed registration".into())
+        }
+
+        fn ui(&mut self, _: ItemId, ui: &mut Ui) -> egui_dockspace::PaneResponse {
+            let (response, captured) = egui_dockspace::PaneResponse::capture_with(ui, |ui| {
+                ui.interact(
+                    ui.max_rect(),
+                    ui.scope_id().with("receiver"),
+                    Sense::click_and_drag(),
+                )
+            });
+            assert!(captured.content_widgets().any(|id| id == response.id));
+            captured
+                .with_content(&response)
+                .with_content_ids([response.id, response.id])
+        }
+    }
+
+    assert_native_hover_receiver_contract(&mut Mixed, None, true);
+}
+
+#[test]
+fn default_missing_pane_content_clears_native_hover() {
+    struct Missing;
+
+    impl PaneView for Missing {
+        fn title(&self, _: ItemId) -> Option<egui::WidgetText> {
+            None
+        }
+
+        fn ui(&mut self, _: ItemId, _: &mut Ui) -> egui_dockspace::PaneResponse {
+            panic!("only the default missing pane should paint")
+        }
+    }
+
+    assert_native_hover_receiver_contract(&mut Missing, None, true);
+}
+
+#[test]
 fn foreign_hover_overlay_blocks_declared_pane_content_in_native_hover_lane() {
     let mut panes = HoverContentPanes {
         declared: true,

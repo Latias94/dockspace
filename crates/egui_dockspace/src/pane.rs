@@ -64,15 +64,25 @@ impl PaneResponse {
         content: impl IntoIterator<Item = Id>,
         containers: impl IntoIterator<Item = Id>,
     ) -> Self {
-        let mut seen = IdSet::default();
-        seen.extend(self.first);
-        self.additional.retain(|id| seen.insert(*id));
-        let mut merged = self.with_content_ids(content.into_iter().filter(|id| seen.insert(*id)));
-        merged.internal_containers.retain(|id| seen.insert(*id));
-        merged
-            .internal_containers
-            .extend(containers.into_iter().filter(|id| seen.insert(*id)));
-        merged
+        let mut content = content.into_iter().peekable();
+        let mut containers = containers.into_iter().peekable();
+        if self.first.is_none() {
+            self.first = content.next();
+        }
+        if self.internal_containers.is_empty()
+            && content.peek().is_none()
+            && containers.peek().is_none()
+        {
+            return self;
+        }
+
+        let mut seen: IdSet = self.content_widgets().collect();
+        self.additional
+            .extend(content.filter(|id| seen.insert(*id)));
+        self.internal_containers.retain(|id| seen.insert(*id));
+        self.internal_containers
+            .extend(containers.filter(|id| seen.insert(*id)));
+        self
     }
 
     /// Draws ordinary pane content and captures the widgets created by the callback.
@@ -159,7 +169,7 @@ impl PaneResponse {
     /// # }
     /// ```
     #[must_use]
-    pub fn with_scroll_area<R>(mut self, ui: &Ui, output: &ScrollAreaOutput<R>) -> Self {
+    pub fn with_scroll_area<R>(self, ui: &Ui, output: &ScrollAreaOutput<R>) -> Self {
         let mut controls = [None; 3];
         let mut containers = Vec::new();
         ui.ctx().viewport(|viewport| {
@@ -211,8 +221,7 @@ impl PaneResponse {
                 }
             }
         });
-        self.internal_containers.extend(containers);
-        self.with_content_ids(controls.into_iter().flatten())
+        self.merge_registrations(controls.into_iter().flatten(), containers)
     }
 
     /// Declares the exact IDs of additional ordinary content registrations.
@@ -228,13 +237,8 @@ impl PaneResponse {
     /// interactive widget. Popup, modal, and foreign-overlay controls must not
     /// be declared, even when their geometry fits.
     #[must_use]
-    pub fn with_content_ids(mut self, ids: impl IntoIterator<Item = Id>) -> Self {
-        let mut ids = ids.into_iter();
-        if self.first.is_none() {
-            self.first = ids.next();
-        }
-        self.additional.extend(ids);
-        self
+    pub fn with_content_ids(self, ids: impl IntoIterator<Item = Id>) -> Self {
+        self.merge_registrations(ids, [])
     }
 
     /// Returns the ordinary content IDs declared by this callback.
@@ -508,10 +512,11 @@ pub trait PaneView {
     /// ordinary content, and apply any requested workspace changes after the
     /// docking update returns.
     fn missing_pane_ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
-        ui.centered_and_justified(|ui| {
-            ui.label(format!("Missing pane {}", item.get()));
-        });
-        PaneResponse::default()
+        PaneResponse::capture(ui, |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.label(format!("Missing pane {}", item.get()));
+            });
+        })
     }
 
     /// Renders optional placeholder content inside a root's empty central area.

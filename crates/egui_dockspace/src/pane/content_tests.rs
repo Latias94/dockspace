@@ -200,6 +200,28 @@ fn merge_and_with_inner_keep_both_registration_kinds_with_one_entry_per_id() {
         .drop_without_applying_deltas();
 }
 
+#[test]
+fn capture_and_explicit_registrations_keep_one_receiver_per_widget() {
+    context()
+        .run_ui(input(0, Vec::new()), |ui| {
+            let (scroll, capture) =
+                PaneResponse::capture_with(ui, |ui| contents(ui, |ui| ui.button("Nested action")));
+            let captured = capture.content_widgets().collect::<Vec<_>>();
+            let button = scroll.inner.id;
+            let scrollbar = scroll.id.with(1_usize);
+            assert!(captured.contains(&button));
+            assert!(captured.contains(&scrollbar));
+            let combined = capture
+                .with_content(&scroll.inner)
+                .with_content_ids([button, scrollbar, scrollbar])
+                .with_scroll_area(ui, &scroll)
+                .with_scroll_area(ui, &scroll);
+            assert_eq!(combined.content_widgets().collect::<Vec<_>>(), captured);
+            assert!(combined.internal_container_widgets().next().is_none());
+        })
+        .drop_without_applying_deltas();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Overlay {
     Modal,
@@ -499,7 +521,7 @@ fn modal_and_popup_block_the_real_hit_over_captured_contained_content() {
 }
 
 #[test]
-fn missing_pane_defaults_to_the_existing_label() {
+fn default_missing_pane_label_can_raise_its_contained_window() {
     struct Missing;
 
     impl PaneView for Missing {
@@ -514,18 +536,28 @@ fn missing_pane_defaults_to_the_existing_label() {
 
     let mut fixture = Fixture::new();
     fixture.context.enable_accesskit();
+    fixture
+        .context
+        .all_styles_mut(|style| style.interaction.selectable_labels = true);
     fixture.settle(&mut Missing);
     let output = fixture.frame(&mut Missing, Vec::new());
-    assert!(
-        output
-            .platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.role() == egui::accesskit::Role::Label
-                && node.value() == Some("Missing pane 2"))
-    );
+    let (label, _) = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Label && node.value() == Some("Missing pane 2")
+        })
+        .expect("the default missing pane renders the item label");
+    let point = pos2(200.0, 205.0);
+    fixture.frame(&mut Missing, vec![Event::PointerMoved(point)]);
+    assert_eq!(fixture.click_hit().map(|id| id.accesskit_id()), Some(label));
+    assert_eq!(fixture.frontmost(), FRONT);
+    fixture.frame(&mut Missing, vec![press(point, true)]);
+    assert_eq!(fixture.frontmost(), REAR);
+    fixture.frame(&mut Missing, vec![press(point, false)]);
 }
 
 #[test]

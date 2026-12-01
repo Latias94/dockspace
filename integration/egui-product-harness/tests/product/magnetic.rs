@@ -1844,17 +1844,20 @@ fn unknown_content_and_overlapping_undeclared_widgets_block_docking_hover() {
                 let response = panes.widget_response(FIRST);
                 let target = normalized_pane_point(response.interact_rect, case);
                 assert!(response.enabled() && response.interact_rect.contains(target));
-                assert_eq!(
-                    panes.content_widgets[&FIRST].len(),
-                    if registered { 2 } else { 0 }
-                );
+                let declared = panes.content_widgets[&FIRST].as_slice();
+                let expected = if registered {
+                    std::slice::from_ref(&response.id)
+                } else {
+                    &[]
+                };
+                assert_eq!(declared, expected);
                 if overlapping {
                     let blocker = context
                         .read_response(response.id.with("unknown-blocker"))
                         .expect("the overlapping blocker registered a real response");
                     assert!(blocker.enabled() && blocker.sense.interactive());
                     assert_eq!(blocker.interact_rect, response.interact_rect);
-                    assert!(!panes.content_widgets[&FIRST].contains(&blocker.id));
+                    assert!(!declared.contains(&blocker.id));
                 }
                 let before = product_magnetic_snapshot(&dockspace);
                 let drop_fill = dockspace

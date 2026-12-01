@@ -11,13 +11,15 @@ struct Editors {
     text: [String; 2],
     consume_cycle: bool,
     editor_input: EditorInput,
+    missing_second: bool,
     second_editor: Option<String>,
     second_consumed_cycle: bool,
 }
 
 impl PaneView for Editors {
     fn title(&self, item: ItemId) -> Option<egui::WidgetText> {
-        Some(format!("Document {}", item.get()).into())
+        (item != ItemId::new(2) || !self.missing_second)
+            .then(|| format!("Document {}", item.get()).into())
     }
 
     fn focus_target(&self, item: ItemId) -> Option<egui::Id> {
@@ -29,6 +31,18 @@ impl PaneView for Editors {
     }
 
     fn ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
+        assert!(item != ItemId::new(2) || !self.missing_second);
+        self.draw_editor(item, ui)
+    }
+
+    fn missing_pane_ui(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
+        assert!(item == ItemId::new(2) && self.missing_second);
+        self.draw_editor(item, ui)
+    }
+}
+
+impl Editors {
+    fn draw_editor(&mut self, item: ItemId, ui: &mut Ui) -> PaneResponse {
         let id = self.focus_target(item).unwrap();
         if self.consume_cycle && ui.memory(|memory| memory.has_focus(id)) {
             ui.input_mut(|input| input.consume_shortcut(&bindings().next_tab.unwrap()));
@@ -96,6 +110,7 @@ impl Fixture {
                 text: Default::default(),
                 consume_cycle: false,
                 editor_input: EditorInput::Scoped,
+                missing_second: false,
                 second_editor: None,
                 second_consumed_cycle: false,
             },
@@ -205,6 +220,27 @@ fn cycling_does_not_write_trailing_input_into_the_old_document() {
                 "{entry:?}, batched={batched}"
             );
         }
+    }
+}
+
+#[test]
+fn missing_pane_receives_tab_cycle_focus_and_replayed_input() {
+    for entry in ENTRIES {
+        let mut fixture = Fixture::new(entry);
+        fixture.editors.missing_second = true;
+        fixture.focus(fixture.editors.focus_target(ItemId::new(1)).unwrap());
+        fixture.run(vec![
+            shortcut(bindings().next_tab.unwrap()),
+            Event::Text("recover".into()),
+        ]);
+        fixture.settle();
+        assert_selected(&fixture.harness, 2);
+        assert_eq!(
+            fixture.harness.context.memory(egui::Memory::focused),
+            fixture.editors.focus_target(ItemId::new(2)),
+            "{entry:?}"
+        );
+        assert_eq!(fixture.editors.text, ["", "recover"], "{entry:?}");
     }
 }
 

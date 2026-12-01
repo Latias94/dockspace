@@ -11,8 +11,8 @@ use dockspace::runtime::{
 };
 use egui::accesskit::{Action, Role};
 use egui::{
-    Align, Color32, CursorIcon, EventFilter, Id, Layout, PointerButton, Rect, Sense, StrokeKind,
-    Ui, UiBuilder, pos2,
+    Align, Color32, CursorIcon, EventFilter, Id, IdSet, Layout, PointerButton, Rect, Sense,
+    StrokeKind, Ui, UiBuilder, pos2,
 };
 
 use crate::DockInputConfig;
@@ -146,16 +146,24 @@ fn register_content_widgets(
     if !bounds.is_finite() || !bounds.is_positive() {
         return;
     }
+    let mut seen = IdSet::default();
     for widget_id in pane_response
         .content_widgets()
         .chain(pane_response.internal_container_widgets())
     {
+        if !seen.insert(widget_id) {
+            continue;
+        }
         let Some(widget) = child_ui
             .ctx()
             .viewport(|viewport| viewport.this_pass.widgets.get(widget_id).copied())
         else {
             continue;
         };
+        // The adapter registers the hover-only outer Ui after finalizing it.
+        if widget.id == child_ui.unique_id() && !widget.sense.interactive() {
+            continue;
+        }
         if widget.enabled
             && widget.layer_id == child_layer
             && widget.interact_rect.is_finite()
@@ -264,123 +272,121 @@ pub(crate) fn paint_pane(
     let mut child = Some(child);
     let mut paint_contents = || {
         let child_ui = child.as_mut().expect("the pane child is still open");
+        let focus_request = context
+            .pane_focus_request
+            .filter(|request| request.item() == Some(item))
+            .filter(|_| {
+                (context.pointer_authority.supports_preview_gestures()
+                    || context
+                        .pane_input
+                        .as_ref()
+                        .is_some_and(|input| input.targets(item)))
+                    && effective_enabled(child_ui, true)
+                    && !*context.pane_focus_target_requested
+            });
+        let mut delivery = super::tab_shortcuts::PaneInputDelivery::take_for(
+            &mut context.pane_input,
+            child_ui,
+            pane,
+        );
+        let focus_before_contents =
+            focus_request.and_then(|_| child_ui.memory(egui::Memory::focused));
+        let focus_target = focus_request.and_then(|_| context.panes.focus_target(item));
+        let preapplied = match (focus_request, focus_target) {
+            (Some(request), Some(target))
+                if !child_ui.ctx().will_discard()
+                    && !crate::focus::input_may_surrender_focus(child_ui.ctx())
+                    && !super::tab_shortcuts::has_live_keyboard_input(child_ui.ctx())
+                    && (crate::focus::pane_registered_focus_target(
+                        child_ui, clip, target, true,
+                    ) || delivery
+                        .as_ref()
+                        .is_some_and(|input| input.awaits_registration())) =>
+            {
+                // Let the widget initialize its selection while holding
+                // the focus claim until actual post-UI registration.
+                let pending = crate::focus::pane_focus_handoff_pending(
+                    child_ui.ctx(),
+                    context.instance_id,
+                    request,
+                    Some(target),
+                    focus_before_contents,
+                );
+                if pending {
+                    child_ui.memory_mut(|memory| memory.request_focus(target));
+                }
+                pending
+            }
+            _ => false,
+        };
+        let replay = if delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.can_replay(child_ui, clip))
+        {
+            delivery
+                .take()
+                .map(|delivery| delivery.replay(context, pane))
+        } else {
+            None
+        };
         let pane_response = if context.resources.is_missing(item) {
             context.panes.missing_pane_ui(item, child_ui)
         } else {
-            let focus_request = context
-                .pane_focus_request
-                .filter(|request| request.item() == Some(item))
-                .filter(|_| {
-                    (context.pointer_authority.supports_preview_gestures()
-                        || context
-                            .pane_input
-                            .as_ref()
-                            .is_some_and(|input| input.targets(item)))
-                        && effective_enabled(child_ui, true)
-                        && !*context.pane_focus_target_requested
-                });
-            let mut delivery = super::tab_shortcuts::PaneInputDelivery::take_for(
-                &mut context.pane_input,
-                child_ui,
-                pane,
-            );
-            let focus_before_contents =
-                focus_request.and_then(|_| child_ui.memory(egui::Memory::focused));
-            let focus_target = focus_request.and_then(|_| context.panes.focus_target(item));
-            let preapplied = match (focus_request, focus_target) {
-                (Some(request), Some(target))
-                    if !child_ui.ctx().will_discard()
-                        && !crate::focus::input_may_surrender_focus(child_ui.ctx())
-                        && !super::tab_shortcuts::has_live_keyboard_input(child_ui.ctx())
-                        && (crate::focus::pane_registered_focus_target(
-                            child_ui, clip, target, true,
-                        ) || delivery
-                            .as_ref()
-                            .is_some_and(|input| input.awaits_registration())) =>
-                {
-                    // Let the widget initialize its selection while holding
-                    // the focus claim until actual post-UI registration.
-                    let pending = crate::focus::pane_focus_handoff_pending(
-                        child_ui.ctx(),
-                        context.instance_id,
-                        request,
-                        Some(target),
-                        focus_before_contents,
-                    );
-                    if pending {
-                        child_ui.memory_mut(|memory| memory.request_focus(target));
-                    }
-                    pending
-                }
-                _ => false,
-            };
-            let replay = if delivery
-                .as_ref()
-                .is_some_and(|delivery| delivery.can_replay(child_ui, clip))
-            {
-                delivery
-                    .take()
-                    .map(|delivery| delivery.replay(context, pane))
-            } else {
-                None
-            };
-            let pane_response = context.panes.ui(item, child_ui);
-            let retry = delivery
-                .as_ref()
-                .is_some_and(|input| input.awaits_registration())
-                && child_ui.ctx().will_discard();
-            let registered_target = context.panes.focus_target(item).filter(|target| {
-                !retry && crate::focus::pane_registered_focus_target(child_ui, clip, *target, false)
-            });
-            if preapplied
-                && focus_target != registered_target
-                && let Some(target) = focus_target
-                && child_ui.memory(|memory| memory.has_focus(target))
-            {
-                child_ui.memory_mut(|memory| {
-                    memory.surrender_focus(target);
-                    if let Some(previous) =
-                        focus_before_contents.filter(|previous| *previous != target)
-                    {
-                        memory.request_focus(previous);
-                    }
-                });
-            }
-            if let Some(target) = registered_target {
-                context.pane_focus_bindings.push((item, target));
-                if let Some(request) = focus_request {
-                    // Register content first: egui surrenders a target's focus
-                    // when a title/tab-group click lands outside that widget.
-                    crate::focus::apply_pane_focus_request(
-                        context.ui.ctx(),
-                        context.instance_id,
-                        request,
-                        target,
-                        focus_before_contents,
-                    );
-                    *context.pane_focus_target_requested = true;
-                    *context.pane_focus_target = Some(target);
-                }
-            }
-            if let Some(delivery) = delivery {
-                let target = delivery
-                    .registration_target(registered_target)
-                    .filter(|target| {
-                        !retry
-                            && crate::focus::pane_registered_focus_target(
-                                child_ui, clip, *target, false,
-                            )
-                    });
-                delivery.settle_registration(context, target);
-            }
-            if let Some(replay) = replay {
-                replay.finish(context, child_ui, clip);
-            }
-            if !paint_omitted {
-                super::pane_group::observe_pane(context, child_ui, pane, &body);
-            }
-            pane_response
+            context.panes.ui(item, child_ui)
         };
+        let retry = delivery
+            .as_ref()
+            .is_some_and(|input| input.awaits_registration())
+            && child_ui.ctx().will_discard();
+        let registered_target = context.panes.focus_target(item).filter(|target| {
+            !retry && crate::focus::pane_registered_focus_target(child_ui, clip, *target, false)
+        });
+        if preapplied
+            && focus_target != registered_target
+            && let Some(target) = focus_target
+            && child_ui.memory(|memory| memory.has_focus(target))
+        {
+            child_ui.memory_mut(|memory| {
+                memory.surrender_focus(target);
+                if let Some(previous) = focus_before_contents.filter(|previous| *previous != target)
+                {
+                    memory.request_focus(previous);
+                }
+            });
+        }
+        if let Some(target) = registered_target {
+            context.pane_focus_bindings.push((item, target));
+            if let Some(request) = focus_request {
+                // Register content first: egui surrenders a target's focus
+                // when a title/tab-group click lands outside that widget.
+                crate::focus::apply_pane_focus_request(
+                    context.ui.ctx(),
+                    context.instance_id,
+                    request,
+                    target,
+                    focus_before_contents,
+                );
+                *context.pane_focus_target_requested = true;
+                *context.pane_focus_target = Some(target);
+            }
+        }
+        if let Some(delivery) = delivery {
+            let target = delivery
+                .registration_target(registered_target)
+                .filter(|target| {
+                    !retry
+                        && crate::focus::pane_registered_focus_target(
+                            child_ui, clip, *target, false,
+                        )
+                });
+            delivery.settle_registration(context, target);
+        }
+        if let Some(replay) = replay {
+            replay.finish(context, child_ui, clip);
+        }
+        if !paint_omitted {
+            super::pane_group::observe_pane(context, child_ui, pane, &body);
+        }
         register_content_widgets(
             context,
             child_ui,
