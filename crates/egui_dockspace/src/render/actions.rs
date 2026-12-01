@@ -10,6 +10,7 @@ struct PointerClickScope {
     pass: u64,
     cancelled: [bool; egui::NUM_POINTER_BUTTONS],
     focus_uninterrupted: bool,
+    primary_down: bool,
 }
 
 fn pointer_click_scope(ui: &Ui) -> PointerClickScope {
@@ -22,15 +23,16 @@ fn pointer_click_scope(ui: &Ui) -> PointerClickScope {
     }
     // This only vetoes egui clicks after deactivation or a missed paint pass.
     // It does not choose receivers, synthesize clicks, or authorize core input.
-    let mut cancelled = previous
-        .filter(|scope| scope.pass.checked_add(1) == Some(pass))
-        .map_or([true; egui::NUM_POINTER_BUTTONS], |scope| scope.cancelled);
+    let previous = previous.filter(|scope| scope.pass.checked_add(1) == Some(pass));
+    let mut cancelled = previous.map_or([true; egui::NUM_POINTER_BUTTONS], |scope| scope.cancelled);
+    let mut primary_down = previous.is_some_and(|scope| scope.primary_down);
     let focus_uninterrupted = ui.input(|input| {
         let host_focused = input.raw.focused;
         let mut focused = host_focused;
         let mut uninterrupted = focused;
         if !focused {
             cancelled.fill(true);
+            primary_down = false;
         }
         for event in &input.raw.events {
             match event {
@@ -38,14 +40,21 @@ fn pointer_click_scope(ui: &Ui) -> PointerClickScope {
                     focused = host_focused && *value;
                     if !focused {
                         cancelled.fill(true);
+                        primary_down = false;
                         uninterrupted = false;
                     }
                 }
                 Event::PointerButton {
-                    button,
-                    pressed: true,
-                    ..
-                } if focused => cancelled[*button as usize] = false,
+                    button, pressed, ..
+                } if focused => {
+                    if *button == PointerButton::Primary {
+                        primary_down = *pressed;
+                    }
+                    if *pressed {
+                        cancelled[*button as usize] =
+                            *button == PointerButton::Secondary && primary_down;
+                    }
+                }
                 _ => {}
             }
         }
@@ -55,6 +64,7 @@ fn pointer_click_scope(ui: &Ui) -> PointerClickScope {
         pass,
         cancelled,
         focus_uninterrupted,
+        primary_down,
     };
     context.data_mut(|data| data.insert_temp(id, scope));
     scope

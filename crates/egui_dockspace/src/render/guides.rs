@@ -1,8 +1,8 @@
 //! Core-derived four-way and center docking-guide rendering.
 
 use dockspace::runtime::paint::{
-    DockspaceDropDirection, DockspaceGuideScope, DropAffordanceClusterPaintRecord,
-    DropAffordanceTargetPaintRecord,
+    DockspaceDropDirection, DockspaceDropEligibility, DockspaceGuideScope,
+    DropAffordanceClusterPaintRecord, DropAffordanceTargetPaintRecord,
 };
 use egui::accesskit::Role;
 use egui::{Sense, UiBuilder};
@@ -47,6 +47,9 @@ fn paint_target(
             .ui
             .make_persistent_id((context.instance_id, "drop-target", target.visual_id()));
     let guide = describe_guide_button(id, root, scope, target, button, context.visuals);
+    if guide.active && guide.eligibility == DockspaceDropEligibility::Rejected {
+        context.gesture_cursor = Some(egui::CursorIcon::NoDrop);
+    }
     let mut child = context
         .ui
         .new_child(UiBuilder::new().id_salt(id).max_rect(button));

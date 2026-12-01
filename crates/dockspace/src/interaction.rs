@@ -31,8 +31,9 @@ use crate::ids::{
 };
 use crate::input::intent::{
     Authority, CloseSceneTarget, ContainedGestureKind, ContainedPresentationOffer,
-    ContainedTearOffProposal, ContainedTransformKind, NativePresentationOffer, PointerButton,
-    PointerId, SurfaceBackgroundRootOffer, SurfacePointer, TabGestureSource,
+    ContainedResizeEdges, ContainedTearOffProposal, ContainedTransformKind,
+    NativePresentationOffer, PointerButton, PointerId, SurfaceBackgroundRootOffer, SurfacePointer,
+    TabGestureSource,
 };
 use crate::input::journal::{
     DesktopRouteValidation, HostLocalPointerRoute, PointerCaptureOwner, PointerEventDeliveryOwner,
@@ -451,6 +452,13 @@ impl<'state> ActiveContainedTransformView<'state> {
     #[must_use]
     pub const fn surface(self) -> SurfaceId {
         self.surface
+    }
+
+    pub(crate) const fn resize_edges(self) -> Option<ContainedResizeEdges> {
+        match self.kind {
+            ContainedTransformKind::Resize(edges) => Some(edges),
+            ContainedTransformKind::Move => None,
+        }
     }
 
     /// Returns the exact current preview eligible for painting.

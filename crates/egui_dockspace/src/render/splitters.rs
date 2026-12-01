@@ -6,7 +6,7 @@ use dockspace::runtime::paint::{
     SurfaceSplitterAdjustment,
 };
 use egui::accesskit::{Action, Orientation, Role};
-use egui::{Color32, CursorIcon, Event, EventFilter, Key, PointerButton, Sense, UiBuilder};
+use egui::{CursorIcon, Event, EventFilter, Key, PointerButton, Sense, UiBuilder, vec2};
 
 use crate::{Splitter, SplitterDoubleClick, SplitterKind};
 
@@ -52,7 +52,7 @@ pub(crate) fn paint_splitter(
         .then(|| context.plan.receiver_for_splitter(splitter))
         .flatten();
     let response = context.interact_receiver(hit, id, sense, receiver);
-    let response = response.on_hover_text(match (drag_enabled, double_click) {
+    let description = match (drag_enabled, double_click) {
         (true, Some(SplitterDoubleClick::Equalize)) => {
             "Drag to resize panes; double-click to equalize adjacent panes. Use Tab to focus, then arrows or Home/End."
         }
@@ -72,13 +72,26 @@ pub(crate) fn paint_splitter(
             "Use Tab to focus, then arrows or Home/End to resize panes. Drag resizing is unavailable in this host."
         }
         (false, None) => "Pane resizing is unavailable.",
-    });
-    configure_accessibility(context.ui, context.plan, &response, splitter, enabled);
+    };
+    configure_accessibility(
+        context.ui,
+        context.plan,
+        &response,
+        splitter,
+        enabled,
+        description,
+    );
     let focused = enabled && response.has_focus();
+    let dragging = context.plan.active_splitter_resize() == Some(splitter.visual_id());
+    let horizontal = splitter.axis() == DockspaceAxis::Horizontal;
     if !paint.is_source_gap() {
         let hovered = response.hovered();
-        let dragging = context.plan.active_splitter_resize() == Some(splitter.visual_id());
-        let emphasized = focused || dragging || (drag_enabled && hovered);
+        let emphasis = hover_emphasis(context.ui, id, drag_enabled && hovered, focused || dragging);
+        let added = if horizontal {
+            vec2((3.0 - draw.width()).max(0.0), 0.0)
+        } else {
+            vec2(0.0, (3.0 - draw.height()).max(0.0))
+        };
         context.panes.splitter_ui(
             &context.ui.painter_at(draw.union(hit)),
             &Splitter {
@@ -86,21 +99,25 @@ pub(crate) fn paint_splitter(
                 surface: context.plan.surface(),
                 root: splitter.root(),
                 kind: SplitterKind::Divider(splitter.axis()),
-                rect: draw,
+                rect: draw
+                    .expand2(added * (emphasis * 0.5))
+                    .intersect(draw.union(hit)),
                 hit_rect: response.interact_rect,
                 enabled,
                 drag_enabled,
                 hovered,
                 focused,
                 dragging,
-                fill: context.splitter_fill(&response, emphasized),
+                fill: context
+                    .visuals
+                    .splitter_color
+                    .lerp_to_gamma(context.visuals.splitter_hover_color, emphasis),
             },
         );
     }
     if !enabled {
         return;
     }
-    let horizontal = splitter.axis() == DockspaceAxis::Horizontal;
     let keyboard_focused = focused && keyboard_focus_available(context.ui);
     if keyboard_focused {
         context.ui.memory_mut(|memory| {
@@ -147,11 +164,15 @@ pub(crate) fn paint_splitter(
     if let Some((origin, action)) = adjustment {
         context.push_local_action(origin, action);
     }
-    if drag_enabled && response.hovered() {
-        context.ui.ctx().set_cursor_icon(match splitter.axis() {
+    if drag_enabled && (response.hovered() || dragging) {
+        let cursor = match splitter.axis() {
             DockspaceAxis::Horizontal => CursorIcon::ResizeHorizontal,
             DockspaceAxis::Vertical => CursorIcon::ResizeVertical,
-        });
+        };
+        context.ui.ctx().set_cursor_icon(cursor);
+        if dragging {
+            context.gesture_cursor = Some(cursor);
+        }
     }
 }
 
@@ -262,22 +283,31 @@ pub(crate) fn paint_junction(
     if !paint.is_source_gap() {
         let hovered = response.hovered();
         let dragging = context.plan.active_splitter_resize() == Some(junction.visual_id());
-        if drag_operable && hovered {
+        if drag_operable && (hovered || dragging) {
             context.ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
+            if dragging {
+                context.gesture_cursor = Some(CursorIcon::AllScroll);
+            }
         }
-        let fill = if focused || dragging || (drag_operable && hovered) {
-            context.splitter_fill(&response, true)
-        } else {
-            Color32::TRANSPARENT
-        };
+        let emphasis = hover_emphasis(
+            context.ui,
+            id,
+            drag_operable && hovered,
+            focused || dragging,
+        );
+        let fill = context
+            .visuals
+            .splitter_hover_color
+            .gamma_multiply(emphasis);
+        let draw = egui::Rect::from_center_size(hit.center(), vec2(13.0, 13.0));
         context.panes.splitter_ui(
-            &context.ui.painter_at(hit),
+            &context.ui.painter_at(hit.union(draw)),
             &Splitter {
                 id,
                 surface: context.plan.surface(),
                 root: junction.root(),
                 kind: SplitterKind::Junction,
-                rect: hit,
+                rect: draw,
                 hit_rect: response.interact_rect,
                 enabled: drag_operable || axis_operability.iter().any(|axis| axis.3),
                 drag_enabled: drag_operable,
@@ -288,6 +318,41 @@ pub(crate) fn paint_junction(
             },
         );
     }
+}
+
+fn hover_emphasis(ui: &egui::Ui, id: egui::Id, hovered: bool, immediate: bool) -> f32 {
+    use std::time::Duration;
+
+    let key = id.with("splitter-hover-start");
+    let now = ui.input(|input| input.time);
+    let elapsed = ui.ctx().data_mut(|data| {
+        if hovered && now.is_finite() {
+            let start = data.get_temp_mut_or_insert_with(key, || now);
+            if *start > now {
+                *start = now;
+            }
+            Some(now - *start)
+        } else {
+            data.remove::<f64>(key);
+            None
+        }
+    });
+    const DWELL: f64 = 0.1;
+    if !immediate && let Some(elapsed) = elapsed.filter(|elapsed| *elapsed < DWELL) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(DWELL - elapsed));
+    }
+    let ready = elapsed.is_some_and(|elapsed| elapsed >= DWELL);
+    let time = ui.style().animation_time;
+    let time = if time.is_finite() {
+        time.clamp(0.0, 0.1)
+    } else {
+        0.0
+    };
+    let emphasis = ui
+        .ctx()
+        .animate_bool_with_time(id.with("splitter-emphasis"), ready, time);
+    if immediate { 1.0 } else { emphasis }
 }
 
 fn junction_description(
@@ -458,10 +523,12 @@ fn configure_accessibility(
     response: &egui::Response,
     splitter: dockspace::runtime::paint::SplitterPaintRecord<'_>,
     enabled: bool,
+    description: &str,
 ) {
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(Role::Splitter);
         node.set_label("Resize panes");
+        node.set_description(description);
         node.set_orientation(match splitter.axis() {
             DockspaceAxis::Horizontal => Orientation::Vertical,
             DockspaceAxis::Vertical => Orientation::Horizontal,

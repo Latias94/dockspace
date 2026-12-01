@@ -151,7 +151,6 @@ impl ActiveDrag {
         self.target.preview()
     }
 
-    #[cfg(test)]
     pub(crate) const fn preview_status(&self) -> PreviewResolutionStatus {
         self.target.status()
     }

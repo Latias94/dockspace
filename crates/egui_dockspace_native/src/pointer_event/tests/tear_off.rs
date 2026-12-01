@@ -251,6 +251,49 @@ fn commit(mut frame: DockspaceHostFrame<'_>) -> HostFrameReport {
 }
 
 #[test]
+fn secondary_mouse_press_cancels_the_committed_native_drag() {
+    let mut fixture = Fixture::new();
+    let (pointer, drag) = fixture.start_drag_over_foreign(PhysicalPosition::new(940.0, 250.0));
+    assert_eq!(
+        fixture.session.native_pointer_gesture_source().unwrap().0,
+        pointer
+    );
+    let window = fixture.windows.binding(WindowId::from(WINDOW)).unwrap();
+    let event = WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state: ElementState::Pressed,
+        button: MouseButton::Right,
+        facts: PointerEventFacts::default(),
+        primary_press: None,
+    };
+    assert!(
+        fixture
+            .pointer
+            .record_bound_event(
+                window,
+                &event,
+                ModifiersState::empty(),
+                None,
+                NativePointerContext {
+                    windows: &fixture.windows,
+                    session: &mut fixture.session,
+                    config: &DockInputConfig::default(),
+                    work_areas: &fixture.work_areas,
+                    provisional: fixture.provisional,
+                    now: fixture.time + Duration::from_millis(1),
+                },
+            )
+            .unwrap()
+    );
+    fixture.settle(false);
+    assert!(fixture.session.native_pointer_gesture_source().is_none());
+    assert_eq!(
+        fixture.session.native_drag_tear_off_status(drag),
+        NativeDragTearOffStatus::Retired
+    );
+}
+
+#[test]
 fn foreign_input_uses_each_edges_work_area_without_hitting_covered_dock_receivers() {
     let mut fixture = Fixture::new();
     let move_over_root = PhysicalPosition::new(420.0, 320.0);

@@ -315,6 +315,48 @@ fn floating_harness(style: DockStyle) -> Harness {
 }
 
 #[test]
+fn contained_resize_keeps_the_active_edge_cursor_away_from_the_handle() {
+    let mut harness = floating_harness(DockStyle::default());
+    for _ in 0..3 {
+        harness.run(640.0, Vec::new());
+    }
+    let output = harness.run(640.0, Vec::new());
+    let edge = nodes(&output)
+        .iter()
+        .find(|(_, node)| node.label() == Some("Resize floating right edge"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let point = Pos2::new(
+        ((edge.x0 + edge.x1) * 0.5) as f32,
+        ((edge.y0 + edge.y1) * 0.5) as f32,
+    );
+    let away = point + vec2(-75.0, -190.0);
+    harness.run(640.0, vec![Event::PointerMoved(point)]);
+    harness.run(
+        640.0,
+        vec![Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let output = harness.run(640.0, vec![Event::PointerMoved(away)]);
+    assert!(harness.dockspace.has_active_gesture());
+    assert_eq!(
+        output.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeHorizontal
+    );
+    let released = harness.run(640.0, vec![key(Key::Escape)]);
+    assert_ne!(
+        released.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeHorizontal
+    );
+}
+
+#[test]
 fn floating_resize_edge_paints_keyboard_focus_and_adjusts_the_same_edge() {
     let focus_color = egui::Color32::from_rgb(29, 213, 117);
     let mut style = DockStyle::default();

@@ -151,7 +151,7 @@ impl DockVisualOverrides {
             splitter_color: self.splitter_color.unwrap_or(tab_bar_fill),
             splitter_hover_color: self
                 .splitter_hover_color
-                .unwrap_or(visuals.widgets.hovered.fg_stroke.color),
+                .unwrap_or(visuals.selection.stroke.color),
             drop_fill: self.drop_fill.unwrap_or_else(|| with_alpha(selection, 72)),
             drop_border_color: self
                 .drop_border_color
@@ -411,6 +411,19 @@ impl DockStyle {
         active: bool,
     ) -> ResolvedContainedWindowVisuals {
         let mut frame = self.visuals.floating.apply(Frame::window(style));
+        let theme_default = if style.visuals.dark_mode {
+            Visuals::dark().window_shadow
+        } else {
+            Visuals::light().window_shadow
+        };
+        if self.visuals.floating.shadow.is_none() && frame.shadow == theme_default {
+            frame.shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 1,
+                color: Color32::from_black_alpha(if style.visuals.dark_mode { 125 } else { 60 }),
+            };
+        }
         let title_margin = frame.inner_margin;
         frame.inner_margin = Margin::ZERO;
         frame.outer_margin = Margin::ZERO;
@@ -1100,7 +1113,7 @@ mod tests {
         let popup = style.resolved_popup_frame(&theme);
         assert_eq!(inactive.frame.fill, Color32::RED);
         assert_eq!(inactive.frame.corner_radius, CornerRadius::same(9));
-        assert_eq!(inactive.frame.shadow, theme.visuals.window_shadow);
+        assert_eq!(inactive.frame.shadow.offset, [0, 6]);
         assert_eq!(inactive.title_fill, Color32::YELLOW);
         assert_eq!(active.title_fill, Color32::GREEN);
         assert_eq!(active.title_text_color, Color32::BLACK);

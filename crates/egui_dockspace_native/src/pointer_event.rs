@@ -191,6 +191,21 @@ impl NativePointerState {
                 }
                 return Ok(false);
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if let Some(NativePointerDeviceEntry::Live(device)) =
+                pointer_device(event).and_then(|key| self.translator.devices.get(&key))
+                && device.mouse.is_pressed(PointerButton::Primary)
+                && cx
+                    .session
+                    .native_pointer_gesture_source()
+                    .is_some_and(|(pointer, _)| pointer == device.pointer) =>
+            {
+                self.cancel_pointer(device.pointer, cx.session, cx.now)?;
+                return Ok(true);
+            }
             WindowEvent::Focused(false) => {
                 self.modifiers.remove(&binding);
                 return Ok(false);
@@ -270,7 +285,7 @@ impl NativePointerState {
         session: &mut DockspaceSession,
         now: Duration,
     ) -> Result<(), DockspaceRuntimeError> {
-        // Keyboard delivery supplies neither pointer position nor capture.
+        // An explicit cancellation supplies neither pointer position nor capture.
         session.record_native_pointer(
             NativePointerInput::new(
                 pointer,

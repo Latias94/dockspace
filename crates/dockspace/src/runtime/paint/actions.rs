@@ -40,6 +40,24 @@ pub enum ContainedResizeDirection {
 }
 
 impl ContainedResizeDirection {
+    fn from_edges(edges: crate::input::intent::ContainedResizeEdges) -> Option<Self> {
+        use crate::input::intent::{
+            ContainedHorizontalResizeEdge as X, ContainedVerticalResizeEdge as Y,
+        };
+
+        Some(match (edges.horizontal_edge(), edges.vertical_edge()) {
+            (None, Some(Y::Top)) => Self::North,
+            (Some(X::Right), Some(Y::Top)) => Self::NorthEast,
+            (Some(X::Right), None) => Self::East,
+            (Some(X::Right), Some(Y::Bottom)) => Self::SouthEast,
+            (None, Some(Y::Bottom)) => Self::South,
+            (Some(X::Left), Some(Y::Bottom)) => Self::SouthWest,
+            (Some(X::Left), None) => Self::West,
+            (Some(X::Left), Some(Y::Top)) => Self::NorthWest,
+            (None, None) => return None,
+        })
+    }
+
     pub(super) const fn from_core(direction: CoreContainedResizeDirection) -> Self {
         match direction {
             CoreContainedResizeDirection::North => Self::North,
@@ -64,6 +82,41 @@ impl ContainedResizeDirection {
             Self::West => CoreContainedResizeDirection::West,
             Self::NorthWest => CoreContainedResizeDirection::NorthWest,
         }
+    }
+}
+
+impl SurfacePaintPlan<'_> {
+    /// Returns the direction of the active contained resize on this surface.
+    #[must_use]
+    pub fn active_contained_resize(self) -> Option<ContainedResizeDirection> {
+        let transform = self
+            .candidate
+            .interaction()
+            .active_contained_transform_view()?;
+        if transform.surface() != self.surface {
+            return None;
+        }
+        ContainedResizeDirection::from_edges(transform.resize_edges()?)
+    }
+
+    /// Returns whether core rejected the active pointer's target on this surface.
+    ///
+    /// Absence of a target and hover over a foreign surface do not count as rejection.
+    #[must_use]
+    pub fn drag_target_is_rejected(self) -> bool {
+        use crate::interaction::PreviewResolutionStatus;
+
+        let interaction = self.candidate.interaction();
+        interaction
+            .active_drag_view()
+            .and_then(|drag| interaction.active_drag(drag.session()).ok())
+            .is_some_and(|drag| {
+                drag.preview_status() == PreviewResolutionStatus::Rejected
+                    && drag
+                        .last_advanced_position()
+                        .and_then(|position| position.surface())
+                        == Some(self.surface)
+            })
     }
 }
 

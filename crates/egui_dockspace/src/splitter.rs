@@ -1,6 +1,6 @@
 //! Paint-only customization of divider handles and intersections.
 
-use egui::{Color32, Id, Painter, Rect};
+use egui::{Color32, Id, Painter, Rect, Stroke, vec2};
 
 use crate::{DockspaceAxis, RootId, SurfaceId};
 
@@ -46,7 +46,25 @@ pub struct Splitter {
 impl Splitter {
     /// Paints the default fill using the adapter's clipped painter.
     pub fn paint(&self, painter: &Painter) {
-        if self.fill.a() > 0 {
+        if self.fill.a() == 0 {
+            return;
+        }
+        if self.kind == SplitterKind::Junction {
+            painter.rect_filled(self.rect, 5.0, self.fill);
+            let color = self.fill.to_srgba_unmultiplied();
+            let light = u16::from(color[0]) * 3 + u16::from(color[1]) * 6 + u16::from(color[2]);
+            let contrast = if light > 1280 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
+            let center = self.rect.center();
+            let arm = (self.rect.size().min_elem() * 0.25).min(3.5);
+            let stroke = Stroke::new(1.0, contrast.gamma_multiply(f32::from(color[3]) / 255.0));
+            for offset in [vec2(arm, 0.0), vec2(0.0, arm)] {
+                painter.line_segment([center - offset, center + offset], stroke);
+            }
+        } else {
             painter.rect_filled(self.rect, 0.0, self.fill);
         }
     }

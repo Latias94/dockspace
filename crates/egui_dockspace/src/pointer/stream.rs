@@ -359,6 +359,16 @@ impl PointerStreams {
                     HostPointerEvent::ButtonReleased(PointerButton::Primary)
                 }
             }
+            Event::PointerButton {
+                pos,
+                button: EguiPointerButton::Secondary,
+                pressed: true,
+                ..
+            } if self.generic_phase == GenericPointerPhase::Pressed => {
+                self.position = Some(pos);
+                self.cancel_generic(PointerCancelReason::ExplicitCancellation, samples);
+                return Ok(());
+            }
             Event::PointerGone => {
                 self.position = None;
                 HostPointerEvent::Moved

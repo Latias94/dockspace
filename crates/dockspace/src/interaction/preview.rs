@@ -400,7 +400,6 @@ impl DragTargetState {
         }
     }
 
-    #[cfg(test)]
     pub(super) const fn status(&self) -> PreviewResolutionStatus {
         match &self.preview {
             DragPreviewState::Published { .. } => PreviewResolutionStatus::Resolved,

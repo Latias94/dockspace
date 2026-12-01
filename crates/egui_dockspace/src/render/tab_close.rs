@@ -81,6 +81,11 @@ pub(super) fn paint(
             TabCloseVisibility::Hovered => hovered,
         };
     if visible && let Some(tab_visuals) = tab_visuals {
+        let middle_pressed = tab_response.is_pointer_button_down_on()
+            && context
+                .ui
+                .input(|input| input.pointer.button_down(PointerButton::Middle));
+        paint_hover(context.ui, &response, rect, enabled, middle_pressed);
         let mut stroke =
             context.interaction_stroke(&response, context.style.visuals.tab_text_color);
         stroke.color = tab_visuals.close_color.unwrap_or(stroke.color);
@@ -131,6 +136,31 @@ pub(super) fn paint(
     {
         context.push_local_action(origin, action);
     }
+}
+
+pub(super) fn paint_hover(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    rect: egui::Rect,
+    enabled: bool,
+    middle_pressed: bool,
+) {
+    if !enabled {
+        return;
+    }
+    let pressed = middle_pressed || response.is_pointer_button_down_on();
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    } else if !pressed {
+        return;
+    }
+    let fill = if pressed {
+        ui.visuals().widgets.active.bg_fill
+    } else {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    };
+    let size = (rect.width().min(rect.height()) - 2.0).max(0.0);
+    ui.painter().circle_filled(rect.center(), size * 0.5, fill);
 }
 
 pub(super) fn id(context: &RenderContext<'_, '_, '_>, tab: TabPaintRecord<'_>) -> egui::Id {

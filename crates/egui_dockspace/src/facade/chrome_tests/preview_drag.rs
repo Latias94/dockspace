@@ -567,6 +567,34 @@ fn shared_grid_document_tab_previews_and_commits_into_a_bare_pane_center() {
 }
 
 #[test]
+fn rejected_guide_takes_cursor_priority_over_the_drag_source() {
+    use dockspace::policy::{DockOperation, DockPolicy};
+
+    let mut harness = GridHarness::new();
+    let mut policy = DockPolicy::default();
+    policy.set_allowed(DockOperation::EdgeSplit, false);
+    harness.dockspace.set_policy(policy).unwrap();
+    harness.settle();
+    harness.begin_drag(C.into());
+
+    let body = harness.panes.bodies[&A].center();
+    harness.run(vec![Event::PointerMoved(body)]);
+    let guide = harness
+        .panes
+        .guides
+        .iter()
+        .find(|guide| {
+            guide.scope == DockspaceGuideScope::Inner
+                && guide.direction == DockspaceDropDirection::Right
+        })
+        .unwrap();
+    assert_eq!(guide.eligibility, DockspaceDropEligibility::Rejected);
+    let output = harness.run(vec![Event::PointerMoved(guide.rect.center())]);
+    assert!(harness.dockspace.has_active_gesture());
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::NoDrop);
+}
+
+#[test]
 fn shared_grid_layout_tab_previews_and_commits_its_subtree_into_a_bare_pane_center() {
     let mut harness = GridHarness::new();
     harness.begin_drag(harness.tools);

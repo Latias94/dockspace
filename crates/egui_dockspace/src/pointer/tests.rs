@@ -507,6 +507,60 @@ fn configured_drag_cancellation_replaces_escape_and_allows_extra_modifiers() {
 }
 
 #[test]
+fn secondary_press_cancels_the_drag_before_a_later_primary_release() {
+    let context = Context::default();
+    context.enable_accesskit();
+    let layout = DockspaceLayout::single(DockspaceNode::tabs([FIRST, SECOND])).unwrap();
+    let mut dockspace = Dockspace::builder("right-click-cancel", layout)
+        .build()
+        .unwrap();
+    let mut source = None;
+    for index in 0..4 {
+        let (output, _) = frame(&context, &mut dockspace, f64::from(index) * 0.1, Vec::new());
+        source = tab(&output, "First").or(source);
+    }
+    let source = source.unwrap();
+    frame(
+        &context,
+        &mut dockspace,
+        0.5,
+        vec![Event::PointerMoved(source), button(source, true)],
+    );
+    let position = source + egui::vec2(50.0, 60.0);
+    frame(
+        &context,
+        &mut dockspace,
+        0.6,
+        vec![Event::PointerMoved(position)],
+    );
+    assert!(dockspace.has_active_gesture());
+
+    let right = |pressed| Event::PointerButton {
+        pos: position,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let version = dockspace.version();
+    let (_, statuses) = frame(
+        &context,
+        &mut dockspace,
+        0.7,
+        vec![right(true), button(position, false)],
+    );
+    assert_eq!(
+        statuses,
+        [DockspaceManipulationStatus::Cancelled(
+            DockspaceManipulationCancelReason::ExplicitCancellation
+        )]
+    );
+    assert!(!dockspace.has_active_gesture());
+    let (_, statuses) = frame(&context, &mut dockspace, 0.8, vec![right(false)]);
+    assert!(statuses.is_empty());
+    assert_eq!(dockspace.version(), version);
+}
+
+#[test]
 fn touch_suppression_cancels_held_generic_once_and_allows_fresh_generic_press() {
     // The ambiguous generic terminal may precede or follow the explicit touch.
     // Neither order can leave pointer one's old button/gesture owner alive.

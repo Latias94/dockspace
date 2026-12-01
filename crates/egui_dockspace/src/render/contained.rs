@@ -67,9 +67,16 @@ pub(crate) fn paint_background(
     if !paint_omitted {
         let label = title_label(context, root);
         let drag = egui_rect(contained.title_drag_bounds()).unwrap_or(title);
+        let divider = title.intersect(outer.shrink2(egui::vec2(visuals.frame.stroke.width, 0.0)));
+        if divider.width() > 0.0 {
+            context.ui.painter().line_segment(
+                [divider.left_bottom(), divider.right_bottom()],
+                egui::Stroke::new(1.0, visuals.frame.stroke.color),
+            );
+        }
         let title_text_bounds = egui::Rect::from_min_max(
-            egui::pos2((drag.left() + 20.0).min(drag.right()), title.top()),
-            egui::pos2(drag.right(), title.bottom()),
+            egui::pos2((drag.left() + 20.0).min(drag.right()), drag.top()),
+            drag.right_bottom(),
         );
         let title_content_bounds = inset_title_rect(title_text_bounds, visuals.title_margin);
         if title_content_bounds.is_positive() {
@@ -138,7 +145,6 @@ pub(crate) fn paint_controls(
             "Floating window movement is unavailable"
         };
         let label = title_label(context, root);
-        let response = response.on_hover_text(format!("{label}\n{description}"));
         context.ui.ctx().accesskit_node_builder(id, |node| {
             node.set_role(Role::TitleBar);
             node.set_bounds(accesskit_bounds(title));
@@ -202,7 +208,12 @@ pub(crate) fn paint_controls(
         });
         if !paint_omitted {
             let visuals = *context.ui.style().interact(&response);
-            let close = close.shrink(2.0).expand(visuals.expansion);
+            super::tab_close::paint_hover(context.ui, &response, close, enabled, false);
+            let size = context
+                .style
+                .tab_close_icon_size
+                .min(close.width().min(close.height()));
+            let close = egui::Rect::from_center_size(close.center(), egui::Vec2::splat(size));
             let stroke = visuals.fg_stroke;
             context
                 .ui
@@ -264,7 +275,7 @@ pub(crate) fn paint_controls(
                 context.ui.painter().rect_filled(
                     bounds.shrink2(inset),
                     0.0,
-                    context.splitter_fill(&response, true),
+                    context.visuals.splitter_hover_color,
                 );
             }
             let keyboard_focused = focused && keyboard_focus_available(context.ui);
@@ -479,7 +490,7 @@ fn title_label<'a>(
     }
 }
 
-const fn resize_cursor(direction: ContainedResizeDirection) -> CursorIcon {
+pub(super) const fn resize_cursor(direction: ContainedResizeDirection) -> CursorIcon {
     match direction {
         ContainedResizeDirection::North | ContainedResizeDirection::South => {
             CursorIcon::ResizeVertical

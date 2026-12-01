@@ -44,7 +44,7 @@ use dockspace::runtime::{
         SurfacePaintProgramStep, SurfacePaintProgramVisitError, SurfaceProgramExecutionReceipt,
     },
 };
-use egui::{Color32, Id, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder};
+use egui::{Color32, CursorIcon, Id, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder};
 
 use crate::pane::{PaneFocusState, PaneView};
 use crate::pass_settlement::PendingPaneFocusObservation;
@@ -213,6 +213,7 @@ struct RenderContext<'ui, 'plan, 'scroll> {
     defer_measurement: &'ui mut bool,
     paint_audit: Option<&'ui mut crate::output_proof::PaintAudit>,
     pointer_authority: PointerActionAuthority,
+    gesture_cursor: Option<CursorIcon>,
     #[cfg(feature = "motion")]
     decoration_seen: [bool; 2],
     #[cfg(feature = "motion")]
@@ -293,17 +294,6 @@ impl RenderContext<'_, '_, '_> {
             .visuals
             .tab_hover_fill
             .unwrap_or_else(|| self.ui.style().interact(response).weak_bg_fill)
-    }
-
-    fn splitter_fill(&self, response: &Response, emphasized: bool) -> Color32 {
-        if emphasized {
-            self.style
-                .visuals
-                .splitter_hover_color
-                .unwrap_or_else(|| self.ui.style().interact(response).fg_stroke.color)
-        } else {
-            self.visuals.splitter_color
-        }
     }
 
     fn push_local_action(&mut self, origin: Id, action: PreparedSurfaceAction) {
@@ -570,6 +560,7 @@ pub(crate) fn paint_surface(
             defer_measurement: &mut defer_measurement,
             paint_audit: paint_audit.as_mut(),
             pointer_authority,
+            gesture_cursor: None,
             #[cfg(feature = "motion")]
             decoration_seen: [false; 2],
             #[cfg(feature = "motion")]
@@ -701,6 +692,7 @@ pub(crate) fn paint_surface(
                         }
                     }
                     SurfacePaintProgramStep::DragDecoration(decoration) => {
+                        context.gesture_cursor.get_or_insert(CursorIcon::Grabbing);
                         if !keep_source {
                             drag_feedback::paint(&mut context, decoration);
                         }
@@ -744,6 +736,16 @@ pub(crate) fn paint_surface(
                             keyboard.capture(&mut context);
                         }
                         wheel::capture(&mut context);
+                        let cursor = if context.plan.drag_target_is_rejected() {
+                            Some(CursorIcon::NoDrop)
+                        } else if let Some(direction) = context.plan.active_contained_resize() {
+                            Some(contained::resize_cursor(direction))
+                        } else {
+                            context.gesture_cursor
+                        };
+                        if let Some(cursor) = cursor {
+                            context.ui.ctx().set_cursor_icon(cursor);
+                        }
                         #[cfg(feature = "motion")]
                         motion::finish(&mut context);
                         terminal_semantic_output = Some(semantic_output);
