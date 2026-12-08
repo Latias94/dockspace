@@ -252,8 +252,6 @@ pub(crate) struct ActiveDrag {
     pub(crate) grab_offset: LogicalPoint,
     pub(crate) floating_size: (f64, f64),
     pub(crate) hovered_surface: Option<SurfaceId>,
-    pub(crate) hovered_pos: Option<LogicalPoint>,
-    pub(crate) direction: LayoutDirection,
     pub(crate) modifiers: DragModifiers,
     pub(crate) target: Option<DragTarget>,
     pub(crate) preview_rect: Option<LogicalRect>,
@@ -262,6 +260,30 @@ pub(crate) struct ActiveDrag {
     pub(crate) dwell: Option<DwellTimer>,
     #[cfg(feature = "multiview")]
     pub(crate) provisional: Option<ProvisionalTearOff>,
+}
+
+impl ActiveDrag {
+    pub(crate) fn clear_target(&mut self) {
+        self.hovered_surface = None;
+        self.target = None;
+        self.preview_rect = None;
+        self.active_guides.clear();
+        self.tab_gap = None;
+        self.dwell = None;
+    }
+
+    #[cfg(feature = "multiview")]
+    pub(crate) fn hide_provisional(&mut self, effects: &mut Vec<DockEffect>) {
+        if let Some(preview) = &mut self.provisional
+            && preview.visible
+        {
+            preview.visible = false;
+            effects.push(DockEffect::SetSurfaceVisible {
+                surface: preview.surface,
+                visible: false,
+            });
+        }
+    }
 }
 
 /// Internal state of an active external data drag (`AnyDrag`).
@@ -300,6 +322,8 @@ pub(crate) fn resolve_surface_drop(
         && slot.surface == layout.surface
         && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
         && !is_self_drop_node(tree, excluded_source, tabs.node)
+        && (matches!(excluded_source, Some(DragSource::Tab { tabs: node, .. }) if node == tabs.node)
+            || can_drop_at_center(tree, policy, tabs.node))
         && let Some(header_bounds) = tabs.header_bounds
     {
         return (
@@ -319,7 +343,8 @@ pub(crate) fn resolve_surface_drop(
     }
 
     // 2. Find topmost hovered leaf container respecting Z-order: contained floats (front-to-back) -> main -> edge docks.
-    let hovered_container = find_topmost_drop_container(tree, layout, point, excluded_source);
+    let hovered_container =
+        find_topmost_drop_container(tree, policy, layout, point, excluded_source);
 
     let mut clusters = Vec::new();
     let mut best_target: Option<DragTarget> = None;
@@ -466,6 +491,7 @@ pub(crate) fn resolve_surface_drop(
 
 fn find_topmost_drop_container(
     tree: &WorkspaceTree,
+    policy: &DockPolicy,
     layout: &SurfaceLayout,
     point: LogicalPoint,
     excluded: Option<DragSource>,
@@ -480,11 +506,11 @@ fn find_topmost_drop_container(
         if is_self_drop_root(tree, excluded, fl.root) {
             continue;
         }
-        return find_leaf_in_tree(tree, &fl.tree, point, excluded);
+        return find_leaf_in_tree(tree, policy, &fl.tree, point, excluded);
     }
     // 2. Check main tree.
     if let Some(main) = &layout.main
-        && let Some(found) = find_leaf_in_tree(tree, main, point, excluded)
+        && let Some(found) = find_leaf_in_tree(tree, policy, main, point, excluded)
     {
         return Some(found);
     }
@@ -493,7 +519,7 @@ fn find_topmost_drop_container(
         if dock.open
             && dock.bounds.contains(point)
             && let Some(dt) = &dock.tree
-            && let Some(found) = find_leaf_in_tree(tree, dt, point, excluded)
+            && let Some(found) = find_leaf_in_tree(tree, policy, dt, point, excluded)
         {
             return Some(found);
         }
@@ -503,6 +529,7 @@ fn find_topmost_drop_container(
 
 fn find_leaf_in_tree(
     tree: &WorkspaceTree,
+    policy: &DockPolicy,
     solved: &crate::layout::SolvedTree,
     point: LogicalPoint,
     excluded: Option<DragSource>,
@@ -513,7 +540,8 @@ fn find_leaf_in_tree(
     let mut candidates: Vec<(RootId, NodeId, LogicalRect, bool)> = Vec::new();
     for tabs in &solved.tabs {
         if tabs.bounds.contains(point) && !is_self_drop_node(tree, excluded, tabs.node) {
-            let allow_center = !is_sole_tab_self_center(tree, excluded, tabs.node);
+            let allow_center = can_drop_at_center(tree, policy, tabs.node)
+                && !is_sole_tab_self_center(tree, excluded, tabs.node);
             candidates.push((tabs.root, tabs.node, tabs.bounds, allow_center));
         }
     }
@@ -522,7 +550,12 @@ fn find_leaf_in_tree(
             && pane.layout_bounds.contains(point)
             && !is_self_drop_node(tree, excluded, pane.node)
         {
-            candidates.push((pane.root, pane.node, pane.layout_bounds, true));
+            candidates.push((
+                pane.root,
+                pane.node,
+                pane.layout_bounds,
+                policy.can_drop_at_item_center(pane.item),
+            ));
         }
     }
     // Pick the deepest candidate: one that is not a strict ancestor of any other matching candidate.
@@ -536,6 +569,25 @@ fn find_leaf_in_tree(
         }
     }
     candidates.pop()
+}
+
+pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
+    let item = match tree.nodes.get(&node).map(|n| &n.kind) {
+        Some(NodeKind::Pane { item }) => Some(*item),
+        Some(NodeKind::Tabs {
+            children, selected, ..
+        }) => children
+            .get(*selected)
+            .filter(|entry| tree.is_tab_key_visible(entry.key))
+            .or_else(|| {
+                children
+                    .iter()
+                    .find(|entry| tree.is_tab_key_visible(entry.key))
+            })
+            .and_then(|entry| entry.key.item()),
+        _ => None,
+    };
+    item.is_none_or(|item| policy.can_drop_at_item_center(item))
 }
 
 fn is_self_drop_root(tree: &WorkspaceTree, excluded: Option<DragSource>, root_id: RootId) -> bool {
@@ -656,7 +708,6 @@ pub(crate) fn update_dwell_timer(
 
 /// Updates an active internal drag with new pointer / desktop observations, producing updated target,
 /// guides, preview rect, dwell deadline, and multiview effects.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_active_drag(
     tree: &mut WorkspaceTree,
     policy: &DockPolicy,
@@ -665,253 +716,159 @@ pub(crate) fn step_active_drag(
     update: &DragUpdate,
     metrics: &dyn LayoutMetrics,
 ) -> Result<DragStatus, DockError> {
-    drag.direction = update.direction;
-    drag.modifiers = update.modifiers;
+    let local = update
+        .surface
+        .zip(update.local_pos)
+        .zip(update.surface_bounds)
+        .map(|((surface, point), bounds)| (surface, point, bounds));
+    #[cfg(feature = "multiview")]
+    let local = if let Some(desktop) = &update.desktop {
+        // Desktop sampling takes precedence over potentially occluded local coordinates.
+        let hovered = desktop
+            .hovered_surface
+            .zip(desktop.hovered_local_pos)
+            .filter(|_| !desktop.over_foreign_window)
+            .and_then(|(surface, point)| {
+                Some((surface, point, desktop.viewport(surface)?.logical_bounds))
+            });
+        if hovered.is_none() {
+            return step_desktop_tear_off(tree, policy, drag, desktop);
+        }
+        hovered
+    } else {
+        local
+    };
+
     #[cfg_attr(not(feature = "multiview"), allow(unused_mut))]
     let mut effects = Vec::new();
-    let empty_frozen = BTreeMap::new();
-    let float_allowed = can_float_source(tree, policy, drag.source);
-
-    // 1. Desktop-wide multiview path (live OS tear-off & cross-window docking).
-    // When a desktop observation is provided, it is authoritative for hovered surface & occlusion
-    // (never fall through to potentially occluded local coordinates when `over_foreign_window` is true).
-    #[cfg(feature = "multiview")]
-    if let Some(desktop) = &update.desktop {
-        let hovered_surface = if desktop.over_foreign_window {
-            None
-        } else {
-            desktop.hovered_surface
-        };
-
-        if let Some(target_surface) = hovered_surface
-            && let Some(local_pos) = desktop.hovered_local_pos
-            && let Some(vp) = desktop.viewport(target_surface)
-        {
-            let effective_slot = update
-                .tab_slot
-                .filter(|slot| slot.surface == target_surface);
-            let next_timer =
-                update_dwell_timer(tree, config, &mut drag.dwell, effective_slot, update.now);
-
-            // Hide provisional tear-off preview while over a host window!
-            if let Some(prov) = drag.provisional.as_mut()
-                && prov.visible
-            {
-                prov.visible = false;
-                effects.push(DockEffect::SetSurfaceVisible {
-                    surface: prov.surface,
-                    visible: false,
-                });
-            }
-
-            drag.hovered_surface = Some(target_surface);
-            drag.hovered_pos = Some(local_pos);
-            let layout = solve_surface(
-                tree,
-                policy,
-                config,
-                target_surface,
-                vp.logical_bounds,
-                update.direction,
-                metrics,
-                &empty_frozen,
-            )?;
-            let (target, preview, guides, tab_gap) = resolve_surface_drop(
-                tree,
-                policy,
-                config,
-                &layout,
-                local_pos,
-                effective_slot,
-                drag.target,
-                Some(drag.source),
-                !update.modifiers.suppress_docking,
-            );
-            if target.is_some() {
-                drag.target = target;
-                drag.preview_rect = preview;
-                drag.active_guides = guides;
-                drag.tab_gap = tab_gap;
-            } else if policy.allow_contained_floating && !policy.locked && float_allowed {
-                let float_rect = compute_contained_float_rect(
-                    local_pos,
-                    drag.grab_offset,
-                    drag.floating_size,
-                    vp.logical_bounds,
-                    config,
-                );
-                drag.target = Some(DragTarget::ContainedFloat {
-                    surface: target_surface,
-                    bounds: float_rect,
-                });
-                drag.preview_rect = Some(float_rect);
-                drag.active_guides = guides;
-                drag.tab_gap = None;
-            } else {
-                drag.target = None;
-                drag.preview_rect = None;
-                drag.active_guides = guides;
-                drag.tab_gap = None;
-            }
-            return Ok(DragStatus {
-                target: drag.target,
-                next_timer,
-                effects,
-            });
-        }
-
-        // Not over any unoccluded host surface: either live OS tear-off or empty target.
-        drag.dwell = None;
-        drag.hovered_surface = None;
-        drag.hovered_pos = None;
-        drag.active_guides.clear();
-        drag.tab_gap = None;
-        drag.preview_rect = None;
-
-        if policy.allow_multiview && !policy.locked && float_allowed {
-            let proposed = propose_tear_off_bounds(
-                desktop.cursor,
-                drag.floating_size,
-                desktop.target_monitor(),
-            );
-            let prov_surface = if let Some(prov) = drag.provisional.as_mut() {
-                prov.outer_bounds = proposed;
-                if !prov.visible {
-                    prov.visible = true;
-                    effects.push(DockEffect::SetSurfaceVisible {
-                        surface: prov.surface,
-                        visible: true,
-                    });
-                }
-                effects.push(DockEffect::MoveSurface {
-                    surface: prov.surface,
-                    bounds: proposed,
-                });
-                prov.surface
-            } else {
-                let sid = tree.alloc_surface_id();
-                tree.surfaces.insert(
-                    sid,
-                    Surface {
-                        id: sid,
-                        kind: crate::model::SurfaceKind::Provisional,
-                        main_root: None,
-                        edge_docks: BTreeMap::new(),
-                        contained: Vec::new(),
-                        zoomed: None,
-                        viewport_hint: Some(proposed),
-                    },
-                );
-                drag.provisional = Some(ProvisionalTearOff {
-                    surface: sid,
-                    outer_bounds: proposed,
-                    created: true,
-                    visible: true,
-                });
-                effects.push(DockEffect::CreateProvisionalSurface {
-                    surface: sid,
-                    bounds: proposed,
-                    title: None,
-                });
-                effects.push(DockEffect::SetSurfacePassthrough {
-                    surface: sid,
-                    passthrough: true,
-                });
-                sid
-            };
-            drag.target = Some(DragTarget::NativeTearOff {
-                surface: prov_surface,
-                outer_bounds: proposed,
-            });
-        } else {
-            if let Some(prov) = drag.provisional.as_mut()
-                && prov.visible
-            {
-                prov.visible = false;
-                effects.push(DockEffect::SetSurfaceVisible {
-                    surface: prov.surface,
-                    visible: false,
-                });
-            }
-            drag.target = None;
-        }
-        return Ok(DragStatus {
-            target: drag.target,
-            next_timer: None,
-            effects,
-        });
-    }
-
-    // 2. Single-window / logical surface drag path.
-    let effective_slot = update
-        .tab_slot
-        .filter(|slot| Some(slot.surface) == update.surface);
-    let next_timer = update_dwell_timer(tree, config, &mut drag.dwell, effective_slot, update.now);
-
-    if let (Some(surface_id), Some(local_pos), Some(surface_bounds)) =
-        (update.surface, update.local_pos, update.surface_bounds)
-    {
-        drag.hovered_surface = Some(surface_id);
-        drag.hovered_pos = Some(local_pos);
+    let next_timer = if let Some((surface, point, bounds)) = local {
+        tree.persistent_surface(surface)?;
         let layout = solve_surface(
             tree,
             policy,
             config,
-            surface_id,
-            surface_bounds,
+            surface,
+            bounds,
             update.direction,
             metrics,
-            &empty_frozen,
+            &BTreeMap::new(),
         )?;
-        let (target, preview, guides, tab_gap) = resolve_surface_drop(
+        let slot = update.tab_slot.filter(|slot| {
+            slot.surface == surface && layout.all_tabs().any(|tabs| tabs.node == slot.tabs_node)
+        });
+        let (mut target, mut preview, guides, tab_gap) = resolve_surface_drop(
             tree,
             policy,
             config,
             &layout,
-            local_pos,
-            effective_slot,
+            point,
+            slot,
             drag.target,
             Some(drag.source),
             !update.modifiers.suppress_docking,
         );
-        if target.is_some() {
-            drag.target = target;
-            drag.preview_rect = preview;
-            drag.active_guides = guides;
-            drag.tab_gap = tab_gap;
-        } else if policy.allow_contained_floating && !policy.locked && float_allowed {
-            let float_rect = compute_contained_float_rect(
-                local_pos,
+        if target.is_none()
+            && policy.allow_contained_floating
+            && can_float_source(tree, policy, drag.source)
+        {
+            let bounds = compute_contained_float_rect(
+                point,
                 drag.grab_offset,
                 drag.floating_size,
-                surface_bounds,
+                bounds,
                 config,
             );
-            drag.target = Some(DragTarget::ContainedFloat {
-                surface: surface_id,
-                bounds: float_rect,
-            });
-            drag.preview_rect = Some(float_rect);
-            drag.active_guides = guides;
-            drag.tab_gap = None;
-        } else {
-            drag.target = None;
-            drag.preview_rect = None;
-            drag.active_guides = guides;
-            drag.tab_gap = None;
+            target = Some(DragTarget::ContainedFloat { surface, bounds });
+            preview = Some(bounds);
         }
+        drag.hovered_surface = Some(surface);
+        drag.target = target;
+        drag.preview_rect = preview;
+        drag.active_guides = guides;
+        drag.tab_gap = tab_gap;
+        update_dwell_timer(tree, config, &mut drag.dwell, slot, update.now)
     } else {
-        drag.hovered_surface = None;
-        drag.hovered_pos = None;
-        drag.target = None;
-        drag.preview_rect = None;
-        drag.active_guides.clear();
-        drag.tab_gap = None;
-    }
-
+        drag.clear_target();
+        None
+    };
+    // Hide the desktop preview when hovering a host surface or falling back to local sampling.
+    #[cfg(feature = "multiview")]
+    drag.hide_provisional(&mut effects);
     Ok(DragStatus {
         target: drag.target,
         next_timer,
+        effects,
+    })
+}
+
+#[cfg(feature = "multiview")]
+fn step_desktop_tear_off(
+    tree: &mut WorkspaceTree,
+    policy: &DockPolicy,
+    drag: &mut ActiveDrag,
+    desktop: &DesktopDragInput,
+) -> Result<DragStatus, DockError> {
+    let mut effects = Vec::new();
+    if policy.allow_multiview && can_float_source(tree, policy, drag.source) {
+        let bounds =
+            propose_tear_off_bounds(desktop.cursor, drag.floating_size, desktop.target_monitor());
+        let surface = if let Some(preview) = &mut drag.provisional {
+            preview.outer_bounds = bounds;
+            if !preview.visible {
+                preview.visible = true;
+                effects.push(DockEffect::SetSurfaceVisible {
+                    surface: preview.surface,
+                    visible: true,
+                });
+            }
+            effects.push(DockEffect::MoveSurface {
+                surface: preview.surface,
+                bounds,
+            });
+            preview.surface
+        } else {
+            let surface = tree.alloc_surface_id()?;
+            tree.surfaces.insert(
+                surface,
+                Surface {
+                    id: surface,
+                    kind: crate::model::SurfaceKind::Provisional,
+                    main_root: None,
+                    edge_docks: BTreeMap::new(),
+                    contained: Vec::new(),
+                    zoomed: None,
+                    viewport_hint: Some(bounds),
+                },
+            );
+            drag.provisional = Some(ProvisionalTearOff {
+                surface,
+                outer_bounds: bounds,
+                created: true,
+                visible: true,
+            });
+            effects.push(DockEffect::CreateProvisionalSurface {
+                surface,
+                bounds,
+                title: None,
+            });
+            effects.push(DockEffect::SetSurfacePassthrough {
+                surface,
+                passthrough: true,
+            });
+            surface
+        };
+        drag.clear_target();
+        drag.target = Some(DragTarget::NativeTearOff {
+            surface,
+            outer_bounds: bounds,
+        });
+    } else {
+        drag.clear_target();
+        drag.hide_provisional(&mut effects);
+    }
+    Ok(DragStatus {
+        target: drag.target,
+        next_timer: None,
         effects,
     })
 }

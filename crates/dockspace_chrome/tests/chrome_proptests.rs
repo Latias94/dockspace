@@ -4,6 +4,17 @@ use dockspace::{ItemId, LayoutDirection, LogicalPoint, LogicalRect, TabKey, TabM
 use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripHit};
 use proptest::prelude::*;
 
+fn member(id: u64) -> TabMemberInfo {
+    let item = ItemId::new(id);
+    TabMemberInfo {
+        key: TabKey::Item(item),
+        item: Some(item),
+        layout_title: None,
+        visible: true,
+        selected: false,
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -92,15 +103,46 @@ proptest! {
             let idx = strip.drop_index_at(pt);
             assert!(idx <= members.len(), "drop index {idx} out of 0..={}", members.len());
         }
+    }
 
-        // Popup menu stays strictly inside `popup_plane`.
-        let plane = LogicalRect::new(0.0, 0.0, (header_w + 40.0).max(20.0), 300.0).expect("plane");
-        let anchor = strip.overflow_menu.unwrap_or(header);
-        let popup = SolvedPopupMenu::solve(anchor, plane, &members, 24.0, 220.0, 180.0, 6.0, scroll_offset);
-        assert!(popup.bounds.x() >= plane.x() - eps);
-        assert!(popup.bounds.y() >= plane.y() - eps);
-        assert!(popup.bounds.max().x() <= plane.max().x() + eps);
-        assert!(popup.bounds.max().y() <= plane.max().y() + eps);
-        assert!(popup.scroll_offset >= 0.0 && popup.scroll_offset <= popup.max_scroll_offset + eps);
+    #[test]
+    fn popup_geometry_stays_in_bounds_with_off_plane_anchors(
+        plane_x in -800.0f64..-100.0,
+        plane_y in 10.0f64..800.0,
+        plane_w in 0.0f64..640.0,
+        plane_h in 0.0f64..480.0,
+        anchor_w in 1.0f64..150.0,
+        anchor_h in 1.0f64..80.0,
+        gap in 1.0f64..240.0,
+        width in 0.0f64..800.0,
+        max_height in 12.0f64..280.0,
+        scroll_offset in -100.0f64..1000.0,
+        visibility in prop::collection::vec(any::<bool>(), 0..24),
+    ) {
+        let members: Vec<_> = visibility
+            .iter()
+            .enumerate()
+            .map(|(i, &visible)| TabMemberInfo { visible, ..member(i as u64 + 1) })
+            .collect();
+        let plane = LogicalRect::new(plane_x, plane_y, plane_w, plane_h).expect("plane");
+        let center = plane.center();
+        let anchor_origins = [
+            (plane.x() - gap - anchor_w, center.y()),
+            (plane.max().x() + gap, center.y()),
+            (center.x(), plane.y() - gap - anchor_h),
+            (center.x(), plane.max().y() + gap),
+        ];
+
+        for (x, y) in anchor_origins {
+            let anchor = LogicalRect::new(x, y, anchor_w, anchor_h).expect("anchor");
+            let popup = SolvedPopupMenu::solve(
+                anchor, plane, &members, 24.0, width, max_height, 6.0, scroll_offset,
+            );
+            prop_assert_eq!(
+                popup.bounds, popup.bounds.clamp_to(plane),
+                "popup with anchor {:?} must fit plane {:?}", anchor, plane
+            );
+            prop_assert!(popup.scroll_offset >= 0.0 && popup.scroll_offset <= popup.max_scroll_offset);
+        }
     }
 }

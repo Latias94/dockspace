@@ -1280,110 +1280,82 @@ proptest! {
     #[cfg(feature = "serde")]
     #[test]
     fn adversarial_dock_document_json_never_panics_and_preserves_state_on_error(
-        schema_version in prop_oneof![Just(0u32), Just(1), Just(2), Just(3), Just(4), Just(999)],
-        bad_weight in prop_oneof![Just(-5.0f64), Just(0.0), Just(1.0), Just(1e308)],
-        bad_rows in 0usize..4,
-        bad_cols in 0usize..4,
-        dup_key in any::<bool>(),
-        dup_side in any::<bool>(),
-        nesting in 0usize..40,
+        mutation in 0u8..6,
+        invalid_schema in prop_oneof![Just(0u32), Just(1), Just(2), Just(4), Just(999)],
+        bad_weight in -10.0f64..=0.0,
         policy_idx in 0u8..3,
     ) {
-        let mut ds = Dockspace::from_layout(
-            DockLayout::single(DockNode::central_tabs([ItemId::new(1), ItemId::new(2)])),
-            DockPolicy::default(),
-        )
-        .expect("baseline");
+        use serde_json::json;
+
+        let baseline = DockLayout::single(DockNode::equal_split(
+            Axis::Horizontal, [DockNode::pane(ItemId::new(1)), DockNode::pane(ItemId::new(2))],
+        ).unwrap());
+        let mut ds = Dockspace::from_layout(baseline, DockPolicy::new()).unwrap();
         let mut keys = ItemKeyMap::new();
-        keys.bind(ItemId::new(1), ExternalKey::new("a")).expect("a");
-        keys.bind(ItemId::new(2), ExternalKey::new("b")).expect("b");
-        let before_layout = ds.to_layout();
-        let before_ver = ds.version();
-        let before_keys = keys.clone();
-
-        // Construct adversarial JSON payloads.
-        let mut node_json = if dup_key {
-            serde_json::json!({
-                "Tabs": {
-                    "tabs": [
-                        { "Item": "a" },
-                        { "Item": "a" }
-                    ],
-                    "selected": 99
-                }
-            })
-        } else {
-            serde_json::json!({
-                "Grid": {
-                    "shape": { "Fixed": { "rows": bad_rows, "columns": bad_cols } },
-                    "children": [
-                        { "Pane": "a" },
-                        { "Pane": "b" },
-                        { "Pane": "unknown_plugin" }
-                    ]
-                }
-            })
-        };
-        for _ in 0..nesting {
-            node_json = serde_json::json!({
-                "Split": {
-                    "axis": "Horizontal",
-                    "children": [
-                        [node_json, bad_weight],
-                        [{ "Pane": "extra" }, 1.0]
-                    ]
-                }
-            });
-        }
-
-        let edge_docks = if dup_side {
-            serde_json::json!([
-                { "side": "Left", "root": { "id": 10, "node": { "Pane": "e1" } }, "extent": -20.0 },
-                { "side": "Left", "root": { "id": 11, "node": { "Pane": "e2" } }, "extent": 200.0 }
-            ])
-        } else {
-            serde_json::json!([])
-        };
-
-        let raw_doc = serde_json::json!({
-            "schema_version": schema_version,
-            "surfaces": [
-                {
-                    "id": 1,
-                    "main_root": { "id": 1, "node": node_json },
-                    "edge_docks": edge_docks,
-                    "floating": []
-                }
-            ]
-        })
-        .to_string();
-
-        if let Ok(doc) = serde_json::from_str::<DockDocument>(&raw_doc) {
-            let u_policy = match policy_idx % 3 {
-                0 => UnknownKeyPolicy::KeepVisible,
-                1 => UnknownKeyPolicy::HidePlaceholder,
-                _ => UnknownKeyPolicy::Prune,
-            };
-            if ds
-                .load_document_with_policy(doc, &mut keys, u_policy, |k| {
-                    k.as_str() == "a" || k.as_str() == "b"
-                })
-                .is_ok()
-            {
-                let bounds = LogicalRect::new(0.0, 0.0, 1000.0, 700.0).expect("bounds");
-                assert_full_workspace_invariants(
-                    &ds,
-                    bounds,
-                    LayoutDirection::Ltr,
-                    &DefaultMetrics,
-                    None,
-                );
-            } else {
-                // Failed document load MUST leave caller's Dockspace AND ItemKeyMap untouched!
-                assert_eq!(ds.to_layout(), before_layout);
-                assert_eq!(ds.version(), before_ver);
-                assert_eq!(keys, before_keys);
+        keys.bind(ItemId::new(1), "a").unwrap();
+        keys.bind(ItemId::new(2), "b").unwrap();
+        keys.bind(ItemId::new(3), "drawer").unwrap();
+        ds.set_edge_dock(MAIN_SURFACE, EdgeDockSpec::new(
+            DockSide::Left, DockRoot::new(RootId::new(10), DockNode::pane(ItemId::new(3))), 200.0,
+        )).unwrap();
+        let original = ds.save_document(&keys, None).unwrap();
+        let mut json = serde_json::to_value(&original).unwrap();
+        // The known but unbound key would allocate a new ID during several failed restores.
+        json["surfaces"][0]["edge_docks"][0]["root"]["node"]["Pane"] = json!("unbound");
+        let expected = match mutation {
+            0 => {
+                json["schema_version"] = json!(invalid_schema);
+                DockError::Persistence(format!(
+                    "unsupported dock document schema version {invalid_schema} (expected {DOCK_DOCUMENT_SCHEMA_VERSION})",
+                ))
             }
-        }
+            1 => {
+                json["surfaces"][0]["main"]["node"]["Split"]["children"][0][1] = json!(bad_weight);
+                DockError::InvalidWeights
+            }
+            2 => {
+                json["surfaces"][0]["main"]["node"]["Split"]["children"][1][0]["Pane"] = json!("a");
+                DockError::DuplicateItem(ItemId::new(1))
+            }
+            3 => {
+                let mut duplicate = json["surfaces"][0]["edge_docks"][0].clone();
+                duplicate["root"]["id"] = json!(11);
+                duplicate["root"]["node"]["Pane"] = json!("second-drawer");
+                json["surfaces"][0]["edge_docks"].as_array_mut().unwrap().push(duplicate);
+                DockError::InvalidLayout("duplicate edge dock side on surface")
+            }
+            4 => {
+                json["surfaces"][0]["edge_docks"][0]["size"] = json!(-20.0);
+                DockError::InvalidLayout("invalid edge dock size limits")
+            }
+            _ => {
+                json["surfaces"][0]["main"]["node"] = json!({
+                    "Grid": {
+                        "shape": { "Fixed": { "rows": 1, "columns": 1 } },
+                        "children": [{ "Pane": "a" }, { "Pane": "b" }]
+                    }
+                });
+                DockError::InvalidLayout("grid children exceed fixed grid capacity")
+            }
+        };
+        let doc: DockDocument = serde_json::from_str(&json.to_string()).expect("valid document JSON");
+        assert!(doc.surfaces[0].main.is_some());
+        let unknown_policy = match policy_idx {
+            0 => UnknownKeyPolicy::KeepVisible,
+            1 => UnknownKeyPolicy::HidePlaceholder,
+            _ => UnknownKeyPolicy::Prune,
+        };
+        let before = ds.to_layout();
+        let version = ds.version();
+        let before_keys = keys.clone();
+        ds.drain_events();
+        ds.drain_effects();
+        assert_eq!(ds.load_document_with_policy(doc, &mut keys, unknown_policy, |_| true), Err(expected));
+        assert_eq!(ds.to_layout(), before);
+        assert_eq!(ds.version(), version);
+        assert_eq!(keys, before_keys);
+        assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+        assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
+        assert_eq!(ds.save_document(&keys, None).unwrap(), original);
     }
 }

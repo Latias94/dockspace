@@ -93,6 +93,8 @@ pub struct ItemPolicyRule {
     pub zoomable: Option<bool>,
     /// Override tab bar visibility when this item is the active tab of its `Tabs` container.
     pub tab_bar_visibility: Option<TabBarVisibility>,
+    /// Whether the item, when active, accepts new tabs through a center drop.
+    pub allow_center_drop: Option<bool>,
 }
 
 impl ItemPolicyRule {
@@ -128,6 +130,13 @@ impl ItemPolicyRule {
     #[must_use]
     pub const fn with_zoomable(mut self, zoomable: bool) -> Self {
         self.zoomable = Some(zoomable);
+        self
+    }
+
+    /// Overrides whether matching active items accept new tabs through a center drop.
+    #[must_use]
+    pub const fn with_allow_center_drop(mut self, allow: bool) -> Self {
+        self.allow_center_drop = Some(allow);
         self
     }
 
@@ -262,6 +271,20 @@ impl DockPolicy {
             }
         }
         true
+    }
+
+    /// Returns whether `item` accepts new tabs through a center drop.
+    pub fn can_drop_at_item_center(&self, item: ItemId) -> bool {
+        let Some(rule) = self.item_rules.get(&item) else {
+            return true;
+        };
+        rule.allow_center_drop
+            .or_else(|| {
+                self.class_rules
+                    .get(rule.class.as_ref()?)?
+                    .allow_center_drop
+            })
+            .unwrap_or(true)
     }
 
     /// Returns whether `item` allows zooming its container.

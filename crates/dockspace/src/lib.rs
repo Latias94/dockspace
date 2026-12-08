@@ -53,9 +53,9 @@ pub use interaction::{
 };
 pub use layout::{
     ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
-    GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape, SolvedEdgeDock,
-    SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter, SolvedTabs,
-    SolvedTree, SurfaceLayout, TabGapIndicator, resolve_grid_shape,
+    FloatingChromeQuery, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape,
+    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter,
+    SolvedTabs, SolvedTree, SurfaceLayout, TabGapIndicator, resolve_grid_shape,
 };
 pub use model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
@@ -77,4 +77,4 @@ pub use policy::{
     ClosePolicy, DockClassId, DockPolicy, ItemPolicyRule, LayoutConfig, PaneOverflowPolicy,
     ResizePropagation, TabBarVisibility,
 };
-pub use resize::{SplitterAdjustment, SplitterRange};
+pub use resize::{ActiveResizeTarget, SplitterAdjustment, SplitterRange};

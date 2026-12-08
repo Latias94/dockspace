@@ -77,6 +77,14 @@ pub enum TabStripHit {
     EmptySpace,
 }
 
+// Unscrolled horizontal geometry in logical flow order, including offscreen tabs.
+#[derive(Clone, Debug, PartialEq)]
+struct TabSpan {
+    key: TabKey,
+    start: f64,
+    width: f64,
+}
+
 /// Solved horizontal tab strip layout ready for rendering and hit-testing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolvedTabStrip {
@@ -102,6 +110,7 @@ pub struct SolvedTabStrip {
     pub trailing_space: Option<LogicalRect>,
     /// Effective flow direction.
     pub direction: LayoutDirection,
+    tab_spans: Vec<TabSpan>,
 }
 
 impl SolvedTabStrip {
@@ -119,14 +128,11 @@ impl SolvedTabStrip {
     where
         F: FnMut(&TabMemberInfo) -> f64,
     {
-        let visible_members: Vec<(usize, &TabMemberInfo)> = members
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.visible)
-            .collect();
+        let visible_members = members.iter().enumerate().filter(|(_, m)| m.visible);
         let spacing = config.spacing.max(0.0);
-        let widths: Vec<f64> = visible_members
-            .iter()
+        let mut next_start = 0.0;
+        let tab_spans: Vec<TabSpan> = visible_members
+            .clone()
             .map(|(_, m)| {
                 let text_w = measure_label_width(m).max(0.0);
                 let close_w = if closable(m) {
@@ -134,16 +140,22 @@ impl SolvedTabStrip {
                 } else {
                     0.0
                 };
-                (text_w + config.tab_horizontal_padding.max(0.0) + close_w).clamp(
+                let width = (text_w + config.tab_horizontal_padding.max(0.0) + close_w).clamp(
                     config.min_tab_width.max(1.0),
                     config.max_tab_width.max(config.min_tab_width.max(1.0)),
-                )
+                );
+                let span = TabSpan {
+                    key: m.key,
+                    start: next_start,
+                    width,
+                };
+                next_start += width + spacing;
+                span
             })
             .collect();
 
-        let content_width: f64 =
-            widths.iter().sum::<f64>() + spacing * (visible_members.len().saturating_sub(1) as f64);
-        let overflows = content_width > header_bounds.width() + 0.5 && visible_members.len() > 1;
+        let content_width = tab_spans.last().map_or(0.0, |span| span.start + span.width);
+        let overflows = content_width > header_bounds.width() + 0.5 && tab_spans.len() > 1;
 
         let avail_w = header_bounds.width().max(0.0);
         let btn_w = config.overflow_button_extent.max(0.0);
@@ -200,18 +212,18 @@ impl SolvedTabStrip {
             0.0
         };
 
-        let mut tabs = Vec::with_capacity(visible_members.len());
+        let mut tabs = Vec::with_capacity(tab_spans.len());
         let mut hidden_tabs = Vec::new();
-        let mut cursor = -scroll_offset;
 
-        for (&(member_ordinal, member), &w) in visible_members.iter().zip(&widths) {
+        for ((member_ordinal, member), span) in visible_members.zip(&tab_spans) {
+            let w = span.width;
+            let cursor = span.start - scroll_offset;
             let x = match direction {
                 LayoutDirection::Ltr => viewport.x() + cursor,
                 LayoutDirection::Rtl => viewport.max().x() - cursor - w,
             };
             let full_bounds =
                 LogicalRect::new(x, viewport.y(), w, viewport.height()).unwrap_or(viewport);
-            cursor += w + spacing;
 
             let Some(visible_bounds) = full_bounds.intersect(viewport) else {
                 hidden_tabs.push(member.key);
@@ -280,7 +292,37 @@ impl SolvedTabStrip {
             overflow_menu,
             trailing_space,
             direction,
+            tab_spans,
         }
+    }
+
+    /// Returns the scroll offset to use in the next [`Self::solve`] to reveal `key`.
+    ///
+    /// Moves the viewport by the smallest amount needed to show the entire tab,
+    /// or to fill the viewport with the tab when it is too wide to fit. Offsets
+    /// follow logical tab order in either flow direction, including tabs that
+    /// are currently scrolled completely out of view.
+    ///
+    /// Returns the current offset for absent or invisible members and empty viewports.
+    #[must_use]
+    pub fn ensure_tab_visible(&self, key: TabKey) -> f64 {
+        let Some(span) = self.tab_spans.iter().find(|span| span.key == key) else {
+            return self.scroll_offset;
+        };
+        let viewport_w = self.viewport.width();
+        let leading_offset = span.start;
+        let trailing_offset = span.start + span.width - viewport_w;
+        if viewport_w == 0.0 || !trailing_offset.is_finite() {
+            return self.scroll_offset;
+        }
+
+        // Either edge can be the lower scroll limit when a tab is wider than the viewport.
+        self.scroll_offset
+            .clamp(
+                leading_offset.min(trailing_offset),
+                leading_offset.max(trailing_offset),
+            )
+            .clamp(0.0, self.max_scroll_offset)
     }
 
     /// Hit-tests `point` against tabs, close buttons, overflow controls, and trailing space.
@@ -357,7 +399,7 @@ pub struct SolvedPopupMenu {
 }
 
 impl SolvedPopupMenu {
-    /// Solves popup menu bounds and row rectangles anchored below (or above) `anchor`.
+    /// Solves popup menu bounds and row rectangles using left-to-right alignment.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
@@ -370,6 +412,34 @@ impl SolvedPopupMenu {
         padding: f64,
         scroll_offset: f64,
     ) -> Self {
+        Self::solve_in_direction(
+            anchor,
+            popup_plane,
+            members,
+            row_height,
+            width,
+            max_height,
+            padding,
+            scroll_offset,
+            LayoutDirection::Ltr,
+        )
+    }
+
+    /// Solves a popup below (or above) `anchor`, aligning their trailing edges
+    /// in the given direction and clamping the final placement to `popup_plane`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_in_direction(
+        anchor: LogicalRect,
+        popup_plane: LogicalRect,
+        members: &[TabMemberInfo],
+        row_height: f64,
+        width: f64,
+        max_height: f64,
+        padding: f64,
+        scroll_offset: f64,
+        direction: LayoutDirection,
+    ) -> Self {
         let row_h = row_height.max(12.0);
         let pad = padding.max(0.0);
         let visible_members: Vec<&TabMemberInfo> = members.iter().filter(|m| m.visible).collect();
@@ -379,7 +449,11 @@ impl SolvedPopupMenu {
             .min(max_height.max(row_h))
             .min(popup_plane.height());
 
-        let x = (anchor.max().x() - popup_w).clamp(
+        let preferred_x = match direction {
+            LayoutDirection::Ltr => anchor.max().x() - popup_w,
+            LayoutDirection::Rtl => anchor.x(),
+        };
+        let x = preferred_x.clamp(
             popup_plane.x(),
             (popup_plane.max().x() - popup_w).max(popup_plane.x()),
         );
@@ -387,16 +461,23 @@ impl SolvedPopupMenu {
         let y = if below_y + popup_h <= popup_plane.max().y() {
             below_y
         } else {
-            (anchor.y() - popup_h).max(popup_plane.y())
-        };
-        let bounds = LogicalRect::new(x, y, popup_w, popup_h).unwrap_or(popup_plane);
+            anchor.y() - popup_h
+        }
+        .clamp(
+            popup_plane.y(),
+            (popup_plane.max().y() - popup_h).max(popup_plane.y()),
+        );
+        let bounds = LogicalRect::new(x, y, popup_w, popup_h)
+            .unwrap_or(popup_plane)
+            .clamp_to(popup_plane);
         let viewport = LogicalRect::new(
-            bounds.x() + pad,
-            bounds.y() + pad,
+            bounds.x() + pad.min(bounds.width() * 0.5),
+            bounds.y() + pad.min(bounds.height() * 0.5),
             (bounds.width() - pad * 2.0).max(0.0),
             (bounds.height() - pad * 2.0).max(0.0),
         )
-        .unwrap_or(bounds);
+        .unwrap_or(bounds)
+        .clamp_to(bounds);
         let max_scroll_offset = (content_h - viewport.height()).max(0.0);
         let scroll_offset = if scroll_offset.is_finite() {
             scroll_offset.clamp(0.0, max_scroll_offset)

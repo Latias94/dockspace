@@ -10,7 +10,12 @@ use crate::geometry::{
 use crate::ids::{FloatingId, ItemId, JunctionId, NodeId, RootId, SplitterId, SurfaceId, TabKey};
 use crate::model::{GridShape, RootAllocation, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
-use crate::tree::{EdgeDock, NodeKind, SplitChild, WorkspaceTree};
+use crate::tree::{EdgeDock, NodeKind, SplitChild, Surface, WorkspaceTree};
+
+#[cfg(feature = "motion")]
+mod animation;
+#[cfg(feature = "motion")]
+pub(crate) use animation::MotionTracker;
 
 /// Classification of a container whose chrome insets are queried via [`LayoutMetrics`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,12 +34,94 @@ pub enum ContainerChromeKind {
 pub struct ContainerChromeQuery {
     /// Target container node (`Pane` or `Tabs`).
     pub node: NodeId,
+    /// Surface hosting the container.
+    pub surface: SurfaceId,
+    /// Root owning the container.
+    pub root: RootId,
+    /// Whether the container is the persistent central tab anchor.
+    pub is_central: bool,
+    /// Whether the root belongs to a contained floating frame.
+    pub is_floating: bool,
+    /// Whether the container or its owning root is the zoom target.
+    pub is_zoomed: bool,
+    /// Logical side when the root belongs to an edge dock.
+    pub edge_dock: Option<DockSide>,
     /// Effective chrome classification after resolving policy visibility.
     pub kind: ContainerChromeKind,
     /// Active item inside the container, if it is a direct item (or bare `Pane`).
     pub active_item: Option<ItemId>,
     /// Number of visible tabs currently inside the container (`1` for a visible bare `Pane`).
     pub visible_tab_count: usize,
+}
+
+/// Context passed to [`LayoutMetrics::floating_title_height`] for a contained floating frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FloatingChromeQuery<'a> {
+    /// Surface hosting the floating frame.
+    pub surface: SurfaceId,
+    /// Floating frame identity.
+    pub floating: FloatingId,
+    /// Root hosted by the frame.
+    pub root: RootId,
+    /// Optional title supplied for the root.
+    pub title: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RootChrome {
+    surface: SurfaceId,
+    root: RootId,
+    is_floating: bool,
+    edge_dock: Option<DockSide>,
+    zoom: Option<ZoomTarget>,
+}
+
+impl RootChrome {
+    pub(crate) fn new(surface: &Surface, root: RootId) -> Self {
+        Self {
+            surface: surface.id,
+            root,
+            is_floating: surface.contained.iter().any(|frame| frame.root == root),
+            edge_dock: surface
+                .edge_docks
+                .values()
+                .find(|dock| dock.root == root)
+                .map(|d| d.side),
+            zoom: surface.zoomed,
+        }
+    }
+
+    pub(crate) fn query(
+        self,
+        node: NodeId,
+        kind: ContainerChromeKind,
+        active_item: Option<ItemId>,
+        visible_tab_count: usize,
+        is_central: bool,
+    ) -> ContainerChromeQuery {
+        ContainerChromeQuery {
+            node,
+            surface: self.surface,
+            root: self.root,
+            is_central,
+            is_floating: self.is_floating,
+            is_zoomed: matches!(self.zoom, Some(ZoomTarget::Node(id)) if id == node)
+                || matches!(self.zoom, Some(ZoomTarget::Root(id)) if id == self.root),
+            edge_dock: self.edge_dock,
+            kind,
+            active_item,
+            visible_tab_count,
+        }
+    }
+
+    fn show_tab_bar(
+        self,
+        node: NodeId,
+        visibility: TabBarVisibility,
+        visible_count: usize,
+    ) -> bool {
+        should_show_tab_bar(visibility, visible_count) || self.zoom == Some(ZoomTarget::Node(node))
+    }
 }
 
 /// Host-supplied pane sizing constraints and container chrome insets.
@@ -53,6 +140,11 @@ pub trait LayoutMetrics {
             ContainerChromeKind::TabsWithBar => config.tabs_chrome,
             ContainerChromeKind::Pane | ContainerChromeKind::TabsWithoutBar => ChromeInsets::ZERO,
         }
+    }
+
+    /// Returns the height of this contained floating frame's title bar in logical points.
+    fn floating_title_height(&self, _query: FloatingChromeQuery<'_>, config: &LayoutConfig) -> f64 {
+        config.floating_title_height
     }
 }
 
@@ -471,10 +563,12 @@ impl SurfaceLayout {
 
 /// Pre-computes `GridShape::Auto` dimensions top-down from pre-allocated node slots once per solve pass
 /// so measurement and placement always agree on the exact same grid shape (ADR-0008).
-pub(crate) fn precompute_grid_shapes(
+#[allow(clippy::too_many_arguments)]
+fn precompute_grid_shapes(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
+    chrome: RootChrome,
     node_id: NodeId,
     offered: LogicalRect,
     metrics: &dyn LayoutMetrics,
@@ -486,7 +580,10 @@ pub(crate) fn precompute_grid_shapes(
     match &node.kind {
         NodeKind::Pane { .. } => {}
         NodeKind::Tabs {
-            children, selected, ..
+            children,
+            selected,
+            central,
+            ..
         } => {
             let visible_count = children
                 .iter()
@@ -500,7 +597,8 @@ pub(crate) fn precompute_grid_shapes(
                 && let TabKey::Layout(sub) = entry.key
             {
                 let active_item = entry.key.item();
-                let show_bar = should_show_tab_bar(
+                let show_bar = chrome.show_tab_bar(
+                    node_id,
                     policy.effective_tab_bar_visibility(active_item),
                     visible_count,
                 );
@@ -510,16 +608,11 @@ pub(crate) fn precompute_grid_shapes(
                     ContainerChromeKind::TabsWithoutBar
                 };
                 let insets = metrics.chrome_insets(
-                    ContainerChromeQuery {
-                        node: node_id,
-                        kind,
-                        active_item,
-                        visible_tab_count: visible_count,
-                    },
+                    chrome.query(node_id, kind, active_item, visible_count, *central),
                     config,
                 );
                 let inner = apply_content_insets(offered, insets).unwrap_or(offered);
-                precompute_grid_shapes(tree, policy, config, sub, inner, metrics, shapes);
+                precompute_grid_shapes(tree, policy, config, chrome, sub, inner, metrics, shapes);
             }
         }
         NodeKind::Split { axis, children } => {
@@ -535,6 +628,7 @@ pub(crate) fn precompute_grid_shapes(
                     tree,
                     policy,
                     config,
+                    chrome,
                     visible[0].node,
                     offered,
                     metrics,
@@ -564,7 +658,7 @@ pub(crate) fn precompute_grid_shapes(
                     Axis::Vertical => LogicalRect::new(offered.x(), cursor, offered.width(), ext)
                         .unwrap_or(offered),
                 };
-                precompute_grid_shapes(tree, policy, config, c.node, slot, metrics, shapes);
+                precompute_grid_shapes(tree, policy, config, chrome, c.node, slot, metrics, shapes);
                 cursor += ext + sep;
             }
         }
@@ -630,7 +724,7 @@ pub(crate) fn precompute_grid_shapes(
                     row_hs[r].max(0.0),
                 )
                 .unwrap_or(offered);
-                precompute_grid_shapes(tree, policy, config, *cid, cell, metrics, shapes);
+                precompute_grid_shapes(tree, policy, config, chrome, *cid, cell, metrics, shapes);
             }
         }
     }
@@ -655,17 +749,21 @@ pub(crate) fn measure_surface_main_min(
     if let Some(main_rid) = surface.main_root
         && let Some(root) = tree.roots.get(&main_rid)
     {
+        let chrome = RootChrome::new(surface, root.id);
         let mut shapes = frozen_grids.clone();
         precompute_grid_shapes(
             tree,
             policy,
             config,
+            chrome,
             root.node,
             bounds,
             metrics,
             &mut shapes,
         );
-        let mb = measure_node_bounds(tree, policy, config, root.node, metrics, &shapes, bounds);
+        let mb = measure_node_bounds(
+            tree, policy, config, chrome, root.node, metrics, &shapes, bounds,
+        );
         (
             mb.min_w.max(config.minimum_pane_size.width()),
             mb.min_h.max(config.minimum_pane_size.height()),
@@ -708,18 +806,20 @@ pub(crate) fn solve_surface(
                         .roots
                         .get(&root_id)
                         .map_or(RootAllocation::Weighted, |r| r.allocation);
+                    let chrome = RootChrome::new(surface, root_id);
                     let mut shapes = frozen_grids.clone();
                     precompute_grid_shapes(
                         tree,
                         policy,
                         config,
+                        chrome,
                         node_id,
                         bounds,
                         metrics,
                         &mut shapes,
                     );
                     let mb = measure_node_bounds(
-                        tree, policy, config, node_id, metrics, &shapes, bounds,
+                        tree, policy, config, chrome, node_id, metrics, &shapes, bounds,
                     );
                     req_w = mb.min_w;
                     req_h = mb.min_h;
@@ -727,7 +827,7 @@ pub(crate) fn solve_surface(
                         tree,
                         policy,
                         config,
-                        root_id,
+                        chrome,
                         node_id,
                         allocation,
                         bounds,
@@ -735,8 +835,6 @@ pub(crate) fn solve_surface(
                         direction,
                         metrics,
                         &shapes,
-                        false,
-                        Some(zoom),
                         &mut solved_main,
                         &mut overflowed,
                     )?;
@@ -744,18 +842,20 @@ pub(crate) fn solve_surface(
             }
             ZoomTarget::Root(root_id) => {
                 if let Some(root) = tree.roots.get(&root_id) {
+                    let chrome = RootChrome::new(surface, root_id);
                     let mut shapes = frozen_grids.clone();
                     precompute_grid_shapes(
                         tree,
                         policy,
                         config,
+                        chrome,
                         root.node,
                         bounds,
                         metrics,
                         &mut shapes,
                     );
                     let mb = measure_node_bounds(
-                        tree, policy, config, root.node, metrics, &shapes, bounds,
+                        tree, policy, config, chrome, root.node, metrics, &shapes, bounds,
                     );
                     req_w = mb.min_w;
                     req_h = mb.min_h;
@@ -763,7 +863,7 @@ pub(crate) fn solve_surface(
                         tree,
                         policy,
                         config,
-                        root_id,
+                        chrome,
                         root.node,
                         root.allocation,
                         bounds,
@@ -771,8 +871,6 @@ pub(crate) fn solve_surface(
                         direction,
                         metrics,
                         &shapes,
-                        false,
-                        Some(zoom),
                         &mut solved_main,
                         &mut overflowed,
                     )?;
@@ -912,10 +1010,7 @@ pub(crate) fn solve_surface(
     }
 
     // 2. Carve edge docks (Left & Right span full height; Top & Bottom sit between them).
-    let mut rem_min_x = bounds.x();
-    let mut rem_max_x = bounds.max().x();
-    let mut rem_min_y = bounds.y();
-    let mut rem_max_y = bounds.max().y();
+    let mut main_bounds = bounds;
 
     let mut solved_edge_docks = Vec::with_capacity(surface.edge_docks.len());
     let mut overflowed = false;
@@ -930,7 +1025,7 @@ pub(crate) fn solve_surface(
                 .unwrap_or(dock.open);
             let is_auto_collapsed = auto_collapsed_edge_docks.contains(&logical_side);
             let physical = logical_side.physical(direction);
-            let avail_w = (rem_max_x - rem_min_x).max(0.0);
+            let avail_w = main_bounds.width();
             let other_reserved = if idx == 0 {
                 let right_open = effective_open
                     .get(&DockSide::Right)
@@ -945,35 +1040,12 @@ pub(crate) fn solve_surface(
             if is_open && extent + 1e-6 < dock.min_size {
                 overflowed = true;
             }
-            let dock_rect = match physical {
-                DockSide::Left => {
-                    let x0 = rem_min_x;
-                    let x1 = (x0 + extent).min(rem_max_x);
-                    rem_min_x = x1;
-                    LogicalRect::new(
-                        x0,
-                        rem_min_y,
-                        (x1 - x0).max(0.0),
-                        (rem_max_y - rem_min_y).max(0.0),
-                    )?
-                }
-                DockSide::Right => {
-                    let x1 = rem_max_x;
-                    let x0 = (x1 - extent).max(rem_min_x);
-                    rem_max_x = x0;
-                    LogicalRect::new(
-                        x0,
-                        rem_min_y,
-                        (x1 - x0).max(0.0),
-                        (rem_max_y - rem_min_y).max(0.0),
-                    )?
-                }
-                _ => unreachable!(),
-            };
+            let dock_rect = carve_edge(&mut main_bounds, physical, extent)?;
             solved_edge_docks.push(build_solved_edge_dock(
                 tree,
                 policy,
                 config,
+                surface,
                 dock,
                 is_open,
                 is_auto_collapsed,
@@ -997,7 +1069,7 @@ pub(crate) fn solve_surface(
                 .copied()
                 .unwrap_or(dock.open);
             let is_auto_collapsed = auto_collapsed_edge_docks.contains(&logical_side);
-            let avail_h = (rem_max_y - rem_min_y).max(0.0);
+            let avail_h = main_bounds.height();
             let other_reserved = if idx == 0 {
                 let bottom_open = effective_open
                     .get(&DockSide::Bottom)
@@ -1012,35 +1084,12 @@ pub(crate) fn solve_surface(
             if is_open && extent + 1e-6 < dock.min_size {
                 overflowed = true;
             }
-            let dock_rect = match logical_side {
-                DockSide::Top => {
-                    let y0 = rem_min_y;
-                    let y1 = (y0 + extent).min(rem_max_y);
-                    rem_min_y = y1;
-                    LogicalRect::new(
-                        rem_min_x,
-                        y0,
-                        (rem_max_x - rem_min_x).max(0.0),
-                        (y1 - y0).max(0.0),
-                    )?
-                }
-                DockSide::Bottom => {
-                    let y1 = rem_max_y;
-                    let y0 = (y1 - extent).max(rem_min_y);
-                    rem_max_y = y0;
-                    LogicalRect::new(
-                        rem_min_x,
-                        y0,
-                        (rem_max_x - rem_min_x).max(0.0),
-                        (y1 - y0).max(0.0),
-                    )?
-                }
-                _ => unreachable!(),
-            };
+            let dock_rect = carve_edge(&mut main_bounds, logical_side, extent)?;
             solved_edge_docks.push(build_solved_edge_dock(
                 tree,
                 policy,
                 config,
+                surface,
                 dock,
                 is_open,
                 is_auto_collapsed,
@@ -1055,12 +1104,6 @@ pub(crate) fn solve_surface(
         }
     }
 
-    let main_bounds = LogicalRect::new(
-        rem_min_x,
-        rem_min_y,
-        (rem_max_x - rem_min_x).max(0.0),
-        (rem_max_y - rem_min_y).max(0.0),
-    )?;
     if surface.main_root.is_some()
         && (main_bounds.width() + 1e-6 < main_min_w || main_bounds.height() + 1e-6 < main_min_h)
     {
@@ -1071,39 +1114,19 @@ pub(crate) fn solve_surface(
     let main = if let Some(main_rid) = surface.main_root
         && let Some(root) = tree.roots.get(&main_rid)
     {
-        let mut solved_main = SolvedTree {
-            bounds: Some(main_bounds),
-            ..SolvedTree::default()
-        };
-        let mut shapes = frozen_grids.clone();
-        precompute_grid_shapes(
+        Some(solve_root_tree(
             tree,
             policy,
             config,
-            root.node,
-            main_bounds,
-            metrics,
-            &mut shapes,
-        );
-        solve_node(
-            tree,
-            policy,
-            config,
-            main_rid,
-            root.node,
-            root.allocation,
+            surface,
+            root,
             main_bounds,
             main_bounds.clamp_to(bounds),
             direction,
             metrics,
-            &shapes,
-            false,
-            None,
-            &mut solved_main,
+            frozen_grids,
             &mut overflowed,
-        )?;
-        detect_junctions(&mut solved_main, config);
-        Some(solved_main)
+        )?)
     } else {
         None
     };
@@ -1115,66 +1138,21 @@ pub(crate) fn solve_surface(
         let Some(root) = tree.roots.get(&fl.root) else {
             continue;
         };
-        let outer = fl.bounds;
-        let clip = outer.clamp_to(bounds);
-        let border = config.floating_border_width.max(0.0);
-        let inner = LogicalRect::new(
-            outer.x() + border,
-            outer.y() + border,
-            (outer.width() - border * 2.0).max(0.0),
-            (outer.height() - border * 2.0).max(0.0),
-        )?;
-        let title_h = config.floating_title_height.min(inner.height()).max(0.0);
-        let title_bounds = LogicalRect::new(inner.x(), inner.y(), inner.width(), title_h)?;
-        let content_bounds = inner.inset_top(title_h)?;
-        let resize_edges = compute_floating_resize_edges(outer, config, policy.allow_resizing);
-
-        let mut fl_tree = SolvedTree {
-            bounds: Some(content_bounds),
-            ..SolvedTree::default()
-        };
-        let mut shapes = frozen_grids.clone();
-        precompute_grid_shapes(
+        contained.push(solve_floating(
             tree,
             policy,
             config,
-            root.node,
-            content_bounds,
-            metrics,
-            &mut shapes,
-        );
-        let mut fl_overflow = false;
-        solve_node(
-            tree,
-            policy,
-            config,
-            fl.root,
-            root.node,
-            root.allocation,
-            content_bounds,
-            content_bounds.clamp_to(clip),
+            surface,
+            root,
+            fl.id,
+            z_order,
+            z_order + 1 == float_count,
+            fl.bounds,
+            bounds,
             direction,
             metrics,
-            &shapes,
-            true,
-            None,
-            &mut fl_tree,
-            &mut fl_overflow,
-        )?;
-        detect_junctions(&mut fl_tree, config);
-        contained.push(SolvedFloating {
-            id: fl.id,
-            root: fl.root,
-            z_order,
-            is_frontmost: z_order + 1 == float_count,
-            title: root.title.clone(),
-            outer_bounds: outer,
-            clip_bounds: clip,
-            title_bounds,
-            content_bounds,
-            resize_edges,
-            tree: fl_tree,
-        });
+            frozen_grids,
+        )?);
     }
 
     Ok(SurfaceLayout {
@@ -1194,6 +1172,160 @@ pub(crate) fn solve_surface(
     })
 }
 
+// Carve in physical directions. Both the static solve and animated frames share this partition.
+fn carve_edge(
+    remaining: &mut LogicalRect,
+    side: DockSide,
+    extent: f64,
+) -> Result<LogicalRect, DockError> {
+    let x = remaining.x();
+    let y = remaining.y();
+    let right = remaining.max().x();
+    let bottom = remaining.max().y();
+    let (dock_min, dock_max, main_min, main_max) = match side {
+        DockSide::Left => {
+            let boundary = (x + extent).min(right);
+            ((x, y), (boundary, bottom), (boundary, y), (right, bottom))
+        }
+        DockSide::Right => {
+            let boundary = (right - extent).max(x);
+            ((boundary, y), (right, bottom), (x, y), (boundary, bottom))
+        }
+        DockSide::Top => {
+            let boundary = (y + extent).min(bottom);
+            ((x, y), (right, boundary), (x, boundary), (right, bottom))
+        }
+        DockSide::Bottom => {
+            let boundary = (bottom - extent).max(y);
+            ((x, boundary), (right, bottom), (x, y), (right, boundary))
+        }
+    };
+    let rect = |min: (f64, f64), max: (f64, f64)| {
+        LogicalRect::from_min_max(
+            LogicalPoint::new(min.0, min.1)?,
+            LogicalPoint::new(max.0, max.1)?,
+        )
+    };
+    *remaining = rect(main_min, main_max)?;
+    Ok(rect(dock_min, dock_max)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_root_tree(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    surface: &Surface,
+    root: &crate::tree::Root,
+    bounds: LogicalRect,
+    clip: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    overflowed: &mut bool,
+) -> Result<SolvedTree, DockError> {
+    let chrome = RootChrome::new(surface, root.id);
+    let mut shapes = frozen_grids.clone();
+    precompute_grid_shapes(
+        tree,
+        policy,
+        config,
+        chrome,
+        root.node,
+        bounds,
+        metrics,
+        &mut shapes,
+    );
+    let mut solved = SolvedTree {
+        bounds: Some(bounds),
+        ..SolvedTree::default()
+    };
+    solve_node(
+        tree,
+        policy,
+        config,
+        chrome,
+        root.node,
+        root.allocation,
+        bounds,
+        clip,
+        direction,
+        metrics,
+        &shapes,
+        &mut solved,
+        overflowed,
+    )?;
+    detect_junctions(&mut solved, config);
+    Ok(solved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_floating(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    surface: &Surface,
+    root: &crate::tree::Root,
+    id: FloatingId,
+    z_order: usize,
+    is_frontmost: bool,
+    outer: LogicalRect,
+    bounds: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+) -> Result<SolvedFloating, DockError> {
+    let clip = outer.clamp_to(bounds);
+    let border = config.floating_border_width.max(0.0);
+    let inner = LogicalRect::new(
+        outer.x() + border,
+        outer.y() + border,
+        (outer.width() - border * 2.0).max(0.0),
+        (outer.height() - border * 2.0).max(0.0),
+    )?;
+    let title_h = metrics
+        .floating_title_height(
+            FloatingChromeQuery {
+                surface: surface.id,
+                floating: id,
+                root: root.id,
+                title: root.title.as_deref(),
+            },
+            config,
+        )
+        .min(inner.height())
+        .max(0.0);
+    let title_bounds = LogicalRect::new(inner.x(), inner.y(), inner.width(), title_h)?;
+    let content_bounds = inner.inset_top(title_h)?;
+    let mut overflowed = false;
+    let solved = solve_root_tree(
+        tree,
+        policy,
+        config,
+        surface,
+        root,
+        content_bounds,
+        content_bounds.clamp_to(clip),
+        direction,
+        metrics,
+        frozen_grids,
+        &mut overflowed,
+    )?;
+    Ok(SolvedFloating {
+        id,
+        root: root.id,
+        z_order,
+        is_frontmost,
+        title: root.title.clone(),
+        outer_bounds: outer,
+        clip_bounds: clip,
+        title_bounds,
+        content_bounds,
+        resize_edges: compute_floating_resize_edges(outer, config, policy.allow_resizing),
+        tree: solved,
+    })
+}
+
 fn edge_dock_extent(dock: &EdgeDock, open: bool, max_allowed: f64) -> f64 {
     if open {
         let clamped_max = dock.max_size.map_or(max_allowed, |m| m.min(max_allowed));
@@ -1208,6 +1340,7 @@ fn build_solved_edge_dock(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
+    surface: &Surface,
     dock: &EdgeDock,
     is_open: bool,
     auto_collapsed: bool,
@@ -1257,46 +1390,20 @@ fn build_solved_edge_dock(
     let collapsed_strip_bounds =
         (!is_open && dock.collapsed_strip_extent > 0.0).then_some(dock_rect);
 
-    let solved_tree = if is_open {
-        if let Some(root) = tree.roots.get(&dock.root) {
-            let mut st = SolvedTree {
-                bounds: Some(dock_rect),
-                ..SolvedTree::default()
-            };
-            let mut shapes = frozen_grids.clone();
-            precompute_grid_shapes(
-                tree,
-                policy,
-                config,
-                root.node,
-                dock_rect,
-                metrics,
-                &mut shapes,
-            );
-            // Intersect drawer clip with `dock_rect` so Clip overflow never bleeds into the adjacent main area!
-            let dock_clip = dock_rect.clamp_to(surface_bounds);
-            solve_node(
-                tree,
-                policy,
-                config,
-                dock.root,
-                root.node,
-                root.allocation,
-                dock_rect,
-                dock_clip,
-                direction,
-                metrics,
-                &shapes,
-                false,
-                None,
-                &mut st,
-                overflowed,
-            )?;
-            detect_junctions(&mut st, config);
-            Some(st)
-        } else {
-            None
-        }
+    let solved_tree = if is_open && let Some(root) = tree.roots.get(&dock.root) {
+        Some(solve_root_tree(
+            tree,
+            policy,
+            config,
+            surface,
+            root,
+            dock_rect,
+            dock_rect.clamp_to(surface_bounds),
+            direction,
+            metrics,
+            frozen_grids,
+            overflowed,
+        )?)
     } else {
         None
     };
@@ -1392,10 +1499,12 @@ fn compute_floating_resize_edges(
 }
 
 /// Computes bottom-up composed minimum/maximum/preferred logical bounds for `node_id`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_node_bounds(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
+    chrome: RootChrome,
     node_id: NodeId,
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
@@ -1417,12 +1526,7 @@ pub(crate) fn measure_node_bounds(
         NodeKind::Pane { item } => {
             let s = metrics.pane_sizing(*item);
             let insets = metrics.chrome_insets(
-                ContainerChromeQuery {
-                    node: node_id,
-                    kind: ContainerChromeKind::Pane,
-                    active_item: Some(*item),
-                    visible_tab_count: 1,
-                },
+                chrome.query(node_id, ContainerChromeKind::Pane, Some(*item), 1, false),
                 config,
             );
             let min_w = s.width().maximum().map_or_else(
@@ -1443,7 +1547,10 @@ pub(crate) fn measure_node_bounds(
             }
         }
         NodeKind::Tabs {
-            children, selected, ..
+            children,
+            selected,
+            central,
+            ..
         } => {
             let visible_count = children
                 .iter()
@@ -1454,7 +1561,8 @@ pub(crate) fn measure_node_bounds(
                 .filter(|e| tree.is_tab_key_visible(e.key))
                 .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
             let active_item = active.and_then(|e| e.key.item());
-            let show_bar = should_show_tab_bar(
+            let show_bar = chrome.show_tab_bar(
+                node_id,
                 policy.effective_tab_bar_visibility(active_item),
                 visible_count,
             );
@@ -1464,12 +1572,7 @@ pub(crate) fn measure_node_bounds(
                 ContainerChromeKind::TabsWithoutBar
             };
             let insets = metrics.chrome_insets(
-                ContainerChromeQuery {
-                    node: node_id,
-                    kind: chrome_kind,
-                    active_item,
-                    visible_tab_count: visible_count,
-                },
+                chrome.query(node_id, chrome_kind, active_item, visible_count, *central),
                 config,
             );
             let inner = match active.map(|e| e.key) {
@@ -1496,6 +1599,7 @@ pub(crate) fn measure_node_bounds(
                     tree,
                     policy,
                     config,
+                    chrome,
                     sub,
                     metrics,
                     frozen_grids,
@@ -1549,6 +1653,7 @@ pub(crate) fn measure_node_bounds(
                     tree,
                     policy,
                     config,
+                    chrome,
                     child.node,
                     metrics,
                     frozen_grids,
@@ -1600,6 +1705,7 @@ pub(crate) fn measure_node_bounds(
                 tree,
                 policy,
                 config,
+                chrome,
                 children,
                 resolved,
                 metrics,
@@ -1641,6 +1747,7 @@ pub(crate) fn compute_grid_track_bounds(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
+    chrome: RootChrome,
     children: &[NodeId],
     resolved: ResolvedGridShape,
     metrics: &dyn LayoutMetrics,
@@ -1669,6 +1776,7 @@ pub(crate) fn compute_grid_track_bounds(
             tree,
             policy,
             config,
+            chrome,
             *cid,
             metrics,
             frozen_grids,
@@ -1697,7 +1805,10 @@ pub(crate) fn compute_grid_track_bounds(
     (col_mins, col_maxs, row_mins, row_maxs)
 }
 
-fn clamp_leaf_bounds(slot: LogicalRect, sizing: PaneSizing) -> Result<LogicalRect, DockError> {
+pub(crate) fn clamp_leaf_bounds(
+    slot: LogicalRect,
+    sizing: PaneSizing,
+) -> Result<LogicalRect, DockError> {
     let w = sizing
         .width()
         .maximum()
@@ -1719,7 +1830,7 @@ fn solve_node(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
-    root_id: RootId,
+    chrome: RootChrome,
     node_id: NodeId,
     allocation: RootAllocation,
     bounds: LogicalRect,
@@ -1727,11 +1838,10 @@ fn solve_node(
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
-    is_floating: bool,
-    zoom_target: Option<ZoomTarget>,
     out: &mut SolvedTree,
     overflowed: &mut bool,
 ) -> Result<(), DockError> {
+    let root_id = chrome.root;
     out.node_bounds.insert(node_id, bounds);
     let Some(node) = tree.nodes.get(&node_id) else {
         return Ok(());
@@ -1742,12 +1852,7 @@ fn solve_node(
                 return Ok(());
             }
             let insets = metrics.chrome_insets(
-                ContainerChromeQuery {
-                    node: node_id,
-                    kind: ContainerChromeKind::Pane,
-                    active_item: Some(*item),
-                    visible_tab_count: 1,
-                },
+                chrome.query(node_id, ContainerChromeKind::Pane, Some(*item), 1, false),
                 config,
             );
             let slot = apply_content_insets(bounds, insets)?;
@@ -1779,38 +1884,21 @@ fn solve_node(
                 .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
             let active_key = active_entry.map(|e| e.key);
             let active_item = active_key.and_then(TabKey::item);
-            let show_bar = should_show_tab_bar(
+            let show_bar = chrome.show_tab_bar(
+                node_id,
                 policy.effective_tab_bar_visibility(active_item),
                 visible_count,
-            ) || zoom_target == Some(ZoomTarget::Node(node_id));
+            );
             let chrome_kind = if show_bar {
                 ContainerChromeKind::TabsWithBar
             } else {
                 ContainerChromeKind::TabsWithoutBar
             };
             let insets = metrics.chrome_insets(
-                ContainerChromeQuery {
-                    node: node_id,
-                    kind: chrome_kind,
-                    active_item,
-                    visible_tab_count: visible_count,
-                },
+                chrome.query(node_id, chrome_kind, active_item, visible_count, *central),
                 config,
             );
-            let inner = LogicalRect::new(
-                bounds.x() + insets.left.max(0.0),
-                bounds.y() + insets.top.max(0.0),
-                (bounds.width() - insets.horizontal()).max(0.0),
-                (bounds.height() - insets.top.max(0.0) - insets.bottom.max(0.0)).max(0.0),
-            )?;
-            let (header_bounds, content_bounds) = if show_bar && insets.header_height > 0.0 {
-                let hh = insets.header_height.min(inner.height());
-                let header = LogicalRect::new(inner.x(), inner.y(), inner.width(), hh)?;
-                let content = inner.inset_top(hh)?;
-                (Some(header), content)
-            } else {
-                (None, inner)
-            };
+            let (header_bounds, content_bounds) = tabs_geometry(bounds, insets, show_bar)?;
             let content_clip = content_bounds.clamp_to(clip);
             let can_close_active = active_key.is_some_and(|k| match k {
                 TabKey::Item(item) => {
@@ -1839,8 +1927,8 @@ fn solve_node(
                 members,
                 selected: active_key,
                 is_central: *central,
-                is_zoomed: zoom_target == Some(ZoomTarget::Node(node_id)),
-                is_floating,
+                is_zoomed: chrome.zoom == Some(ZoomTarget::Node(node_id)),
+                is_floating: chrome.zoom.is_none() && chrome.is_floating,
                 can_close_active,
                 can_zoom,
             });
@@ -1865,7 +1953,7 @@ fn solve_node(
                             tree,
                             policy,
                             config,
-                            root_id,
+                            chrome,
                             sub,
                             allocation,
                             content_bounds,
@@ -1873,8 +1961,6 @@ fn solve_node(
                             direction,
                             metrics,
                             frozen_grids,
-                            is_floating,
-                            zoom_target,
                             out,
                             overflowed,
                         )?;
@@ -1896,7 +1982,7 @@ fn solve_node(
                     tree,
                     policy,
                     config,
-                    root_id,
+                    chrome,
                     visible[0].1.node,
                     allocation,
                     bounds,
@@ -1904,8 +1990,6 @@ fn solve_node(
                     direction,
                     metrics,
                     frozen_grids,
-                    is_floating,
-                    zoom_target,
                     out,
                     overflowed,
                 );
@@ -1918,7 +2002,16 @@ fn solve_node(
             let child_bounds: Vec<ResolvedBounds> = visible
                 .iter()
                 .map(|(_, c)| {
-                    measure_node_bounds(tree, policy, config, c.node, metrics, frozen_grids, bounds)
+                    measure_node_bounds(
+                        tree,
+                        policy,
+                        config,
+                        chrome,
+                        c.node,
+                        metrics,
+                        frozen_grids,
+                        bounds,
+                    )
                 })
                 .collect();
             let mins: Vec<f64> = child_bounds.iter().map(|b| b.axis_min(*axis)).collect();
@@ -2023,7 +2116,7 @@ fn solve_node(
                     tree,
                     policy,
                     config,
-                    root_id,
+                    chrome,
                     child.node,
                     allocation,
                     child_rects[vi],
@@ -2031,8 +2124,6 @@ fn solve_node(
                     direction,
                     metrics,
                     frozen_grids,
-                    is_floating,
-                    zoom_target,
                     out,
                     overflowed,
                 )?;
@@ -2069,6 +2160,7 @@ fn solve_node(
                 tree,
                 policy,
                 config,
+                chrome,
                 children,
                 resolved,
                 metrics,
@@ -2194,7 +2286,7 @@ fn solve_node(
                     tree,
                     policy,
                     config,
-                    root_id,
+                    chrome,
                     *cid,
                     allocation,
                     cell,
@@ -2202,8 +2294,6 @@ fn solve_node(
                     direction,
                     metrics,
                     frozen_grids,
-                    is_floating,
-                    zoom_target,
                     out,
                     overflowed,
                 )?;
@@ -2435,7 +2525,30 @@ pub(crate) fn should_show_tab_bar(visibility: TabBarVisibility, visible_count: u
     }
 }
 
-fn apply_content_insets(rect: LogicalRect, insets: ChromeInsets) -> Result<LogicalRect, DockError> {
+pub(crate) fn tabs_geometry(
+    bounds: LogicalRect,
+    insets: ChromeInsets,
+    show_bar: bool,
+) -> Result<(Option<LogicalRect>, LogicalRect), DockError> {
+    let inner = LogicalRect::new(
+        bounds.x() + insets.left.max(0.0),
+        bounds.y() + insets.top.max(0.0),
+        (bounds.width() - insets.horizontal()).max(0.0),
+        (bounds.height() - insets.top.max(0.0) - insets.bottom.max(0.0)).max(0.0),
+    )?;
+    if show_bar && insets.header_height > 0.0 {
+        let height = insets.header_height.min(inner.height());
+        let header = LogicalRect::new(inner.x(), inner.y(), inner.width(), height)?;
+        Ok((Some(header), inner.inset_top(height)?))
+    } else {
+        Ok((None, inner))
+    }
+}
+
+pub(crate) fn apply_content_insets(
+    rect: LogicalRect,
+    insets: ChromeInsets,
+) -> Result<LogicalRect, DockError> {
     Ok(LogicalRect::new(
         rect.x() + insets.left.max(0.0),
         rect.y() + insets.top.max(0.0) + insets.header_height.max(0.0),
