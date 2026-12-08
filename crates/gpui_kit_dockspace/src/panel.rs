@@ -54,7 +54,7 @@ pub trait DockPanel: Render + 'static {
         Vec::new()
     }
 
-    /// Optional panel-specific items appended to the tab bar's overflow/options popup menu.
+    /// Adds panel-specific items before the standard actions in the tab bar's popup menu.
     fn popup_menu(&self, menu: PopupMenu, _window: &Window, _cx: &App) -> PopupMenu {
         menu
     }

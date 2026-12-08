@@ -39,10 +39,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path integration/ratatui-demo/Cargo.toml --all --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all --check
       - name: Check core dependency boundary
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/check_core_dependencies.py
+      - name: Check fuzz targets compile
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
       - name: Check wasm32 portability (dockspace + dockspace_chrome)
         if: matrix.os == 'ubuntu-latest'
         run: >-
@@ -85,16 +91,30 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy gpui_kit_dockspace
+      - name: Clippy gpui_kit_dockspace (native-multiview)
         run: >-
           cargo clippy -p gpui_kit_dockspace --no-default-features
           --features ${{ matrix.backend }},motion,serde,native-multiview,test-support
           --all-targets --locked -- -D warnings
-      - name: Run headless GPUI integration tests
+      - name: Run headless GPUI integration tests (native-multiview)
         run: >-
           cargo nextest run -p gpui_kit_dockspace --no-default-features
           --features ${{ matrix.backend }},motion,serde,native-multiview,test-support
           --locked
+      - name: Verify gpui-fast dependency boundary (no native-multiview)
+        if: matrix.backend == 'gpui-fast'
+        shell: bash
+        run: |
+          tree_out="$(cargo tree -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support -e normal --locked)"
+          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-pre|x11rb|egui|winit|open-gpui) v'; then
+            echo "ERROR: Forbidden crate leaked into gpui-fast normal dependency graph!"
+            exit 1
+          fi
+      - name: Clippy & test gpui_kit_dockspace (without native-multiview)
+        if: matrix.backend == 'gpui-fast'
+        run: |
+          cargo clippy -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support --all-targets --locked -- -D warnings
+          cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support --locked
 
   ratatui-demo:
     name: Ratatui Third-Party Adapter

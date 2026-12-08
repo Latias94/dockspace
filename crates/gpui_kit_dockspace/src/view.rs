@@ -1,15 +1,18 @@
 //! Mountable GPUI surface views (`DockSurfaceView` for main/pop-out windows,
 //! and `ProvisionalDragView` for translucent live tear-off previews).
 
-use dockspace::{PhysicalRect, SurfaceId};
+use dockspace::{DragSource, PhysicalRect, SurfaceId, SurfaceKind};
 use gpui::{
     Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window, WindowId, div,
 };
 
 use crate::element::DockspaceElement;
+use crate::multiview_bridge::viewport_bounds;
 #[cfg(feature = "native-multiview")]
-use crate::multiview_bridge::configure_provisional_window;
+use crate::multiview_bridge::{configure_provisional_window, move_window, set_window_visible};
+use crate::panel::DockPanelHandle;
+use crate::skin::ProvisionalGhostContext;
 use crate::workspace::DockWorkspace;
 
 /// Mountable GPUI view rendering one [`SurfaceId`] (main window or OS pop-out window)
@@ -22,7 +25,8 @@ pub struct DockSurfaceView {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
     _subscription: Subscription,
-    activation_sub: Option<(WindowId, Subscription)>,
+    window_subscriptions: Option<(WindowId, Subscription, Subscription)>,
+    last_viewport_bounds: Option<PhysicalRect>,
 }
 
 impl DockSurfaceView {
@@ -40,7 +44,32 @@ impl DockSurfaceView {
             workspace,
             surface,
             _subscription: subscription,
-            activation_sub: None,
+            window_subscriptions: None,
+            last_viewport_bounds: None,
+        }
+    }
+
+    fn record_viewport_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .workspace
+            .read(cx)
+            .dockspace()
+            .surface_kind(self.surface)
+            != Some(SurfaceKind::PopOut)
+        {
+            return;
+        }
+        let Some(bounds) = viewport_bounds(window) else {
+            return;
+        };
+        if self.last_viewport_bounds != Some(bounds) {
+            let result = self.workspace.update(cx, |ws, _| {
+                ws.dockspace_mut()
+                    .record_viewport_bounds(self.surface, bounds)
+            });
+            if result.is_ok() {
+                self.last_viewport_bounds = Some(bounds);
+            }
         }
     }
 
@@ -61,20 +90,23 @@ impl Render for DockSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = window.window_handle().window_id();
         if self
-            .activation_sub
+            .window_subscriptions
             .as_ref()
-            .is_none_or(|(id, _)| *id != window_id)
+            .is_none_or(|(id, _, _)| *id != window_id)
         {
             let ws = self.workspace.clone();
             let surface = self.surface;
-            let sub = cx.observe_window_activation(window, move |_, window, cx| {
+            let activation = cx.observe_window_activation(window, move |_, window, cx| {
                 if !window.is_window_active() {
                     ws.update(cx, |ws, cx| {
                         ws.handle_window_deactivated(surface, cx);
                     });
                 }
             });
-            self.activation_sub = Some((window_id, sub));
+            let bounds = cx.observe_window_bounds(window, Self::record_viewport_bounds);
+            self.window_subscriptions = Some((window_id, activation, bounds));
+            self.last_viewport_bounds = None;
+            self.record_viewport_bounds(window, cx);
         }
 
         div()
@@ -90,6 +122,10 @@ pub(crate) struct ProvisionalDragView {
     surface: SurfaceId,
     outer_bounds: PhysicalRect,
     title: SharedString,
+    source: Option<DragSource>,
+    panel: Option<DockPanelHandle>,
+    visible: bool,
+    passthrough: bool,
     configured: bool,
 }
 
@@ -99,33 +135,90 @@ impl ProvisionalDragView {
         surface: SurfaceId,
         outer_bounds: PhysicalRect,
         title: SharedString,
+        source: Option<DragSource>,
+        panel: Option<DockPanelHandle>,
     ) -> Self {
         Self {
             workspace,
             surface,
             outer_bounds,
             title,
+            source,
+            panel,
+            visible: true,
+            passthrough: false,
             configured: false,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) const fn requested_state(&self) -> (bool, bool) {
+        (self.visible, self.passthrough)
+    }
+
+    fn configure(&mut self, window: &Window) {
+        if self.passthrough && !self.configured {
+            #[cfg(feature = "native-multiview")]
+            {
+                self.configured =
+                    configure_provisional_window(window, self.outer_bounds, self.visible);
+            }
+            #[cfg(not(feature = "native-multiview"))]
+            let _ = window;
+        }
+    }
+
+    pub(crate) fn move_to(&mut self, bounds: PhysicalRect, window: &Window) {
+        self.outer_bounds = bounds;
+        #[cfg(feature = "native-multiview")]
+        if self.configured {
+            move_window(window, bounds);
+        }
+        self.configure(window);
+    }
+
+    pub(crate) fn set_visible(&mut self, visible: bool, window: &Window, cx: &mut Context<Self>) {
+        self.visible = visible;
+        #[cfg(feature = "native-multiview")]
+        if self.configured {
+            set_window_visible(window, visible);
+        }
+        self.configure(window);
+        cx.notify();
+    }
+
+    pub(crate) fn set_passthrough(
+        &mut self,
+        passthrough: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.passthrough = passthrough;
+        if !passthrough && self.configured {
+            #[cfg(feature = "native-multiview")]
+            set_window_visible(window, false);
+            self.configured = false;
+        }
+        self.configure(window);
+        cx.notify();
     }
 }
 
 impl Render for ProvisionalDragView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let skin = self.workspace.read(cx).skin();
-        let bounds = window.bounds();
-        if !self.configured {
-            self.configured = true;
-            let surface = self.surface;
-            let outer = self.outer_bounds;
-            self.workspace.update(cx, |ws, _| {
-                ws.register_window_bounds(surface, window, bounds, true);
-            });
-            #[cfg(feature = "native-multiview")]
-            configure_provisional_window(window, outer);
-            #[cfg(not(feature = "native-multiview"))]
-            let _ = outer;
+        self.configure(window);
+        if self.visible && self.configured {
+            self.workspace.read(cx).skin().render_provisional_ghost(
+                ProvisionalGhostContext {
+                    surface: self.surface,
+                    title: &self.title,
+                    source: self.source,
+                    panel: self.panel.clone(),
+                },
+                cx,
+            )
+        } else {
+            div().size_full().into_any_element()
         }
-        skin.render_provisional_ghost(&self.title, cx)
     }
 }

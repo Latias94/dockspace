@@ -23,8 +23,9 @@ pub use dockspace;
 pub use element::DockspaceElement;
 pub use panel::{DockPanel, DockPanelHandle, DockPanelView};
 pub use skin::{
-    DockChromeSkin, DockSkinLabels, FloatingChromeContext, GpuiKitDockSkin, MeasuredTabSlot,
-    OverlayRenderContext, TabBarRenderContext, TabSlotRecorder,
+    DockChromeSkin, DockSkinLabels, EdgeDockStripContext, FloatingChromeContext, GpuiKitDockSkin,
+    MeasuredTabSlot, OverlayRenderContext, ProvisionalGhostContext, TabBarRenderContext,
+    TabSlotRecorder,
 };
 pub use view::DockSurfaceView;
 pub use workspace::{
