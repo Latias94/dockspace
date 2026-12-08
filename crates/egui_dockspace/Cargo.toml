@@ -1,0 +1,36 @@
+[package]
+name = "egui_dockspace"
+description = "Official zero-fork egui adapter for dockspace v0.3.0 (pure single/multi-viewport docking + optional dockspace_os live OS tear-off)"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["motion", "serde", "eframe"]
+motion = ["dockspace/motion"]
+serde = ["dockspace/serde"]
+eframe = ["dep:eframe"]
+x11 = ["dockspace_os?/x11", "eframe?/x11"]
+native-multiview = ["dockspace/multiview", "dep:dockspace_os", "dep:raw-window-handle", "x11"]
+
+[dependencies]
+dockspace = { workspace = true, features = ["multiview"] }
+dockspace_chrome = { workspace = true }
+dockspace_os = { workspace = true, optional = true }
+eframe = { workspace = true, optional = true }
+egui = { workspace = true }
+raw-window-handle = { workspace = true, optional = true }
+
+[dev-dependencies]
+eframe = { workspace = true, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = { workspace = true, features = ["default_fonts"] }
+
+[[example]]
+name = "eframe_workbench"
+required-features = ["eframe"]
+
+[lints]
+workspace = true

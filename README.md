@@ -1,22 +1,23 @@
 # <img src="site/icon.svg" width="48" height="48" alt=""> Dockspace
 
-Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with a flagship zero-fork **`gpui_kit_dockspace`** adapter for [`gpui-kit`](https://github.com/longbridge/gpui-kit) (`gpui-pre` & `gpui-fast`) and a terminal `ratatui` integration.
+Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with zero-fork adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), official crates.io **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
 [Examples](docs/EXAMPLES.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.88+ (Edition 2024)` · `#![forbid(unsafe_code)]` Core & GPUI Adapter · `gpui-kit 0.12` (`gpui-pre` / `gpui-fast`) · `v0.3.0`
+`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.12` · `egui / eframe 0.38` · `v0.3.0`
 
 ---
 
 ## Architecture (`v0.3.0`)
 
-Dockspace `v0.3.0` is a clean, sharply layered 4-crate architecture that preserves and extends Dear ImGui Docking + Multiviewport capabilities with **zero UI framework forks**:
+Dockspace `v0.3.0` is a clean, sharply layered 5-crate architecture that preserves and extends Dear ImGui Docking + Multiviewport capabilities with **zero UI framework forks**:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
-| [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, deferred close plans, analytic spring/bezier `motion`, `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
+| [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, deferred close plans, analytic spring/bezier `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
 | [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | Flagship GPUI + `gpui-component` adapter: dual `gpui-pre`/`gpui-fast` backend, 0-frame-lag `Element::prepaint`, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit` + optional `dockspace_os` |
-| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
+| [`egui_dockspace`](crates/egui_dockspace) | Official zero-fork `egui 0.38` / `eframe 0.38` adapter: pure crates.io single-window docking + contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off (for 0-fork `winit` or optional ~85-line `eframe` patch) | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
+| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
 | [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 
 ## Capabilities
@@ -38,6 +39,9 @@ cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,s
 
 # Same workbench on the gpui-fast backend
 cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
+
+# Pure zero-fork official eframe 0.38 desktop workbench (0 patches, 0 forks)
+cargo run -p egui_dockspace --example eframe_workbench
 
 # Interactive terminal workbench built on dockspace v0.3.0 + dockspace_chrome + ratatui
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml
@@ -106,6 +110,10 @@ cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-
 
 # Headless GPUI integration tests on gpui-fast
 cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
+
+# Headless egui 0.38 integration tests (all-features & minimal)
+cargo nextest run -p egui_dockspace --all-features
+cargo nextest run -p egui_dockspace --no-default-features
 
 # Ratatui third-party adapter integration tests
 cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml

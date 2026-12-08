@@ -1,0 +1,770 @@
+//! Pure zero-fork `eframe 0.38` desktop workbench showcasing `egui_dockspace` v0.3.0.
+//!
+//! Run directly with zero patches or forks:
+//! ```sh
+//! cargo run -p egui_dockspace --example eframe_workbench
+//! ```
+//!
+//! Optional flags:
+//! - `--theme dark|light`
+//! - `--exit-after-ms <ms>`
+//! - `--screenshot <path.png>` (captures the rendered viewport to PNG and exits cleanly)
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use dockspace::{
+    Axis, CloseDecision, ClosePolicy, CloseToken, DockDocument, DockLayout, DockNode, DockPolicy,
+    DockRoot, DockSide, DockSurface, DragSource, EdgeDockSpec, ExternalKey, FloatingId,
+    FloatingSpec, GridShape, ItemId, ItemKeyMap, LayoutDirection, LogicalRect, MAIN_ROOT,
+    MAIN_SURFACE, RootId, SurfaceKind, TabDecl, TabKey,
+};
+use egui::{Color32, RichText, Vec2, ViewportCommand, Visuals, WidgetText};
+use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
+
+// Stable application item identifiers.
+const ITEM_EXPLORER: ItemId = ItemId::new(1);
+const ITEM_OUTLINE: ItemId = ItemId::new(2);
+const ITEM_MAIN_RS: ItemId = ItemId::new(3);
+const ITEM_README: ItemId = ItemId::new(4);
+const ITEM_UNSAVED: ItemId = ItemId::new(5);
+const ITEM_DIFF_LEFT: ItemId = ItemId::new(6);
+const ITEM_DIFF_RIGHT: ItemId = ItemId::new(7);
+const ITEM_GRID_CPU: ItemId = ItemId::new(8);
+const ITEM_GRID_GPU: ItemId = ItemId::new(9);
+const ITEM_GRID_MEM: ItemId = ItemId::new(10);
+const ITEM_GRID_NET: ItemId = ItemId::new(11);
+const ITEM_INSPECTOR: ItemId = ItemId::new(12);
+const ITEM_METRICS: ItemId = ItemId::new(13);
+const ITEM_TERMINAL: ItemId = ItemId::new(14);
+const ITEM_PROBLEMS: ItemId = ItemId::new(15);
+const ITEM_OUTPUT: ItemId = ItemId::new(16);
+const ITEM_PALETTE: ItemId = ItemId::new(17);
+
+struct CliOptions {
+    light_theme: bool,
+    exit_after_ms: Option<u64>,
+    screenshot_path: Option<PathBuf>,
+}
+
+impl CliOptions {
+    fn parse() -> Self {
+        let mut opts = Self {
+            light_theme: false,
+            exit_after_ms: None,
+            screenshot_path: None,
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--theme" => {
+                    if let Some(v) = args.next() {
+                        opts.light_theme = v.eq_ignore_ascii_case("light");
+                    }
+                }
+                "--exit-after-ms" => {
+                    if let Some(v) = args.next() {
+                        opts.exit_after_ms = v.parse().ok();
+                    }
+                }
+                "--screenshot" => {
+                    if let Some(v) = args.next() {
+                        opts.screenshot_path = Some(PathBuf::from(v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
+struct WorkbenchViewer {
+    titles: BTreeMap<ItemId, &'static str>,
+    dirty_items: BTreeSet<ItemId>,
+    editor_text: String,
+    notes_text: String,
+    unsaved_text: String,
+    palette_filter: String,
+    command_log: Vec<String>,
+}
+
+impl WorkbenchViewer {
+    fn new() -> Self {
+        let mut titles = BTreeMap::new();
+        titles.insert(ITEM_EXPLORER, "Explorer");
+        titles.insert(ITEM_OUTLINE, "Outline");
+        titles.insert(ITEM_MAIN_RS, "main.rs");
+        titles.insert(ITEM_README, "README.md");
+        titles.insert(ITEM_UNSAVED, "unsaved.rs *");
+        titles.insert(ITEM_DIFF_LEFT, "v0.2.rs");
+        titles.insert(ITEM_DIFF_RIGHT, "v0.3.rs");
+        titles.insert(ITEM_GRID_CPU, "CPU Frame");
+        titles.insert(ITEM_GRID_GPU, "GPU Pass");
+        titles.insert(ITEM_GRID_MEM, "Arena Heap");
+        titles.insert(ITEM_GRID_NET, "IPC Bus");
+        titles.insert(ITEM_INSPECTOR, "Inspector");
+        titles.insert(ITEM_METRICS, "Metrics");
+        titles.insert(ITEM_TERMINAL, "Terminal");
+        titles.insert(ITEM_PROBLEMS, "Problems");
+        titles.insert(ITEM_OUTPUT, "Output");
+        titles.insert(ITEM_PALETTE, "Quick Palette");
+
+        let mut dirty_items = BTreeSet::new();
+        dirty_items.insert(ITEM_UNSAVED);
+
+        Self {
+            titles,
+            dirty_items,
+            editor_text: concat!(
+                "use egui_dockspace::{EguiDockWorkspace, PaneViewer};\n",
+                "\n",
+                "// Pure zero-fork official eframe 0.38 docking workbench:\n",
+                "// - Drag any tab past 5pt to dock via the 5-way compass\n",
+                "// - Hold Shift while dragging to float inside the window\n",
+                "// - Hold Alt while dragging a floating titlebar to redock\n",
+                "// - Click the header pop-out button to open a native OS viewport\n",
+                "// - Double-click any splitter to equalize weights\n",
+                "fn main() {\n",
+                "    println!(\"dockspace v0.3.0 + egui 0.38.0\");\n",
+                "}\n",
+            )
+            .to_owned(),
+            notes_text: concat!(
+                "# egui_dockspace v0.3.0\n\n",
+                "Pure crates.io egui/eframe adapter with zero forks:\n",
+                "- Single-window docking, N-ary splits, 2x2 Grid + 4-way Junction\n",
+                "- Collapsible Left & Bottom EdgeDocks with drag resize\n",
+                "- Contained floating windows with Z-order occlusion & 8-way resize\n",
+                "- Programmatic OS multi-window Pop-Out via show_viewport_immediate\n",
+                "- Schema v4 flat-arena JSON persistence\n",
+            )
+            .to_owned(),
+            unsaved_text: concat!(
+                "// Try closing this tab (`x`) to see deferred ClosePolicy::Confirm!\n",
+                "pub const UNSAVED_BUFFER: bool = true;\n",
+            )
+            .to_owned(),
+            palette_filter: String::new(),
+            command_log: vec![
+                "[info] dockspace v0.3.0 initialized (Schema v4 flat arena)".to_owned(),
+                "[info] egui 0.38.0 / eframe 0.38.0 pure crates.io mode (0 patches)".to_owned(),
+                "[tip]  drag tabs onto compass guides, Shift+drag to float, Alt+drag float to redock"
+                    .to_owned(),
+            ],
+        }
+    }
+
+    fn title_of(&self, item: ItemId) -> &'static str {
+        self.titles.get(&item).copied().unwrap_or("Pane")
+    }
+}
+
+impl PaneViewer for WorkbenchViewer {
+    fn title(&mut self, item: ItemId) -> WidgetText {
+        self.title_of(item).into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| match item {
+                ITEM_EXPLORER => {
+                    ui.label(RichText::new("WORKSPACE").strong().size(11.0));
+                    ui.add_space(6.0);
+                    for entry in [
+                        "v crates/",
+                        "  > dockspace/",
+                        "  > dockspace_chrome/",
+                        "  > dockspace_os/",
+                        "  v egui_dockspace/",
+                        "      Cargo.toml",
+                        "      src/workspace.rs",
+                        "      examples/eframe_workbench.rs",
+                        "  > gpui_kit_dockspace/",
+                        "v patches/",
+                        "    eframe-0.38-viewport-handles.patch",
+                    ] {
+                        ui.monospace(entry);
+                    }
+                }
+                ITEM_OUTLINE => {
+                    ui.label(RichText::new("SYMBOLS").strong().size(11.0));
+                    ui.add_space(6.0);
+                    for sym in [
+                        "struct EguiDockWorkspace",
+                        "trait PaneViewer",
+                        "trait NativeViewportHandles",
+                        "struct EguiDockStyle",
+                        "enum PopOutCloseBehavior",
+                    ] {
+                        ui.monospace(sym);
+                    }
+                }
+                ITEM_MAIN_RS => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("crates/egui_dockspace/src/lib.rs").weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Rust 2024 | UTF-8").weak().size(11.0));
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.editor_text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(16),
+                        );
+                    });
+                }
+                ITEM_README => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.notes_text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(14),
+                        );
+                    });
+                }
+                ITEM_UNSAVED => {
+                    ui.colored_label(
+                        Color32::from_rgb(245, 176, 65),
+                        "Unsaved buffer: closing triggers deferred ClosePolicy::Confirm.",
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.unsaved_text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(10),
+                    );
+                }
+                ITEM_DIFF_LEFT => {
+                    ui.label(RichText::new("Schema v3 (Nested Recursive)").strong());
+                    ui.separator();
+                    ui.monospace("50 panes compact: 67,016 B");
+                    ui.monospace("200-deep split:   recursion risk");
+                }
+                ITEM_DIFF_RIGHT => {
+                    ui.label(RichText::new("Schema v4 (Flat Arena)").strong());
+                    ui.separator();
+                    ui.monospace("50 panes compact:  4,200 B (16x smaller)");
+                    ui.monospace("200-deep split:   0-recursion flat arena");
+                }
+                ITEM_GRID_CPU | ITEM_GRID_GPU | ITEM_GRID_MEM | ITEM_GRID_NET => {
+                    let (metric, value, hint) = match item {
+                        ITEM_GRID_CPU => ("Solve Latency", "0.04 ms", "Drag center 4-way junction"),
+                        ITEM_GRID_GPU => ("Tessellation", "0.18 ms", "Zero-copy egui mesh"),
+                        ITEM_GRID_MEM => ("Arena Nodes", "24 slots", "Flat Vec<ArenaNode>"),
+                        _ => ("Viewports", "Immediate", "Zero-fork eframe 0.38"),
+                    };
+                    ui.label(RichText::new(metric).strong());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(value).size(20.0).strong());
+                    ui.label(RichText::new(hint).weak().size(11.0));
+                }
+                ITEM_INSPECTOR => {
+                    ui.label(RichText::new("PROPERTIES").strong().size(11.0));
+                    ui.add_space(6.0);
+                    egui::Grid::new("inspector_kv").num_columns(2).show(ui, |ui| {
+                        for (k, v) in [
+                            ("Engine", "dockspace v0.3.0"),
+                            ("Adapter", "egui_dockspace"),
+                            ("Toolkit", "egui 0.38 / eframe"),
+                            ("Unsafe", "#![forbid(unsafe_code)]"),
+                            ("Persistence", "Schema v4 Flat Arena"),
+                            ("Pop-Out", "show_viewport_immediate"),
+                        ] {
+                            ui.label(RichText::new(k).weak());
+                            ui.monospace(v);
+                            ui.end_row();
+                        }
+                    });
+                }
+                ITEM_METRICS => {
+                    ui.label(RichText::new("BENCHMARK SNAPSHOT").strong().size(11.0));
+                    ui.add_space(6.0);
+                    ui.monospace("Schema v4 save:   16.0x smaller");
+                    ui.monospace("Solve 50 panes:   < 0.1 ms");
+                    ui.monospace("Tab strip solver: dockspace_chrome");
+                }
+                ITEM_TERMINAL => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for line in &self.command_log {
+                            ui.monospace(line);
+                        }
+                    });
+                }
+                ITEM_PROBLEMS => {
+                    ui.colored_label(
+                        Color32::from_rgb(76, 195, 138),
+                        "0 errors, 0 warnings — workspace clean.",
+                    );
+                }
+                ITEM_OUTPUT => {
+                    ui.monospace("egui_dockspace::eframe_workbench ready.");
+                }
+                ITEM_PALETTE => {
+                    ui.label(RichText::new("Contained Floating Frame").strong());
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.palette_filter)
+                            .hint_text("Type a command...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Drag titlebar to move | Edges to resize\nAlt+drag titlebar to redock | Top-right: Dock Back / Pop Out",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
+                }
+                _ => {
+                    ui.label(format!("Pane {}", item.get()));
+                }
+            });
+    }
+
+    fn on_close_request(&mut self, item: ItemId, _token: CloseToken) -> Option<CloseDecision> {
+        if self.dirty_items.contains(&item) {
+            None
+        } else {
+            Some(CloseDecision::Approve)
+        }
+    }
+}
+
+fn build_demo_layout() -> DockLayout {
+    let compare_split = DockNode::equal_split(
+        Axis::Horizontal,
+        [
+            DockNode::tabs([ITEM_DIFF_LEFT]),
+            DockNode::tabs([ITEM_DIFF_RIGHT]),
+        ],
+    )
+    .expect("compare split");
+
+    let two = NonZeroUsize::new(2).expect("non-zero");
+    let telemetry_grid = DockNode::grid(
+        GridShape::Fixed {
+            rows: two,
+            columns: two,
+        },
+        [
+            DockNode::tabs([ITEM_GRID_CPU]),
+            DockNode::tabs([ITEM_GRID_GPU]),
+            DockNode::tabs([ITEM_GRID_MEM]),
+            DockNode::tabs([ITEM_GRID_NET]),
+        ],
+    )
+    .expect("2x2 telemetry grid");
+
+    let central = DockNode::central_composed_tabs([
+        TabDecl::Item(ITEM_MAIN_RS),
+        TabDecl::Item(ITEM_README),
+        TabDecl::Item(ITEM_UNSAVED),
+        compare_split.named_tab("Compare Split"),
+        telemetry_grid.named_tab("Telemetry 2x2"),
+    ]);
+
+    let main_split = DockNode::split(
+        Axis::Horizontal,
+        [
+            (central, 0.72),
+            (DockNode::tabs([ITEM_INSPECTOR, ITEM_METRICS]), 0.28),
+        ],
+    )
+    .expect("main split");
+
+    let left_edge = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(
+            RootId::new(10),
+            DockNode::tabs([ITEM_EXPLORER, ITEM_OUTLINE]),
+        ),
+        248.0,
+    )
+    .with_collapsed_strip(26.0);
+
+    let bottom_edge = EdgeDockSpec::new(
+        DockSide::Bottom,
+        DockRoot::new(
+            RootId::new(11),
+            DockNode::tabs([ITEM_TERMINAL, ITEM_PROBLEMS, ITEM_OUTPUT]),
+        ),
+        165.0,
+    )
+    .with_collapsed_strip(26.0);
+
+    let floating = FloatingSpec::new(
+        FloatingId::new(100),
+        DockRoot::new(RootId::new(12), DockNode::pane(ITEM_PALETTE)).with_title("Quick Palette"),
+        LogicalRect::new(470.0, 220.0, 320.0, 145.0).expect("float rect"),
+    );
+
+    let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main_split))
+        .with_edge_dock(left_edge)
+        .with_edge_dock(bottom_edge)
+        .with_floating(floating);
+
+    DockLayout::new([surface]).expect("demo layout")
+}
+
+fn build_key_map() -> ItemKeyMap {
+    let mut keys = ItemKeyMap::new();
+    for (id, name) in [
+        (ITEM_EXPLORER, "explorer"),
+        (ITEM_OUTLINE, "outline"),
+        (ITEM_MAIN_RS, "editor.main_rs"),
+        (ITEM_README, "editor.readme"),
+        (ITEM_UNSAVED, "editor.unsaved"),
+        (ITEM_DIFF_LEFT, "diff.left"),
+        (ITEM_DIFF_RIGHT, "diff.right"),
+        (ITEM_GRID_CPU, "grid.cpu"),
+        (ITEM_GRID_GPU, "grid.gpu"),
+        (ITEM_GRID_MEM, "grid.mem"),
+        (ITEM_GRID_NET, "grid.net"),
+        (ITEM_INSPECTOR, "inspector"),
+        (ITEM_METRICS, "metrics"),
+        (ITEM_TERMINAL, "terminal"),
+        (ITEM_PROBLEMS, "problems"),
+        (ITEM_OUTPUT, "output"),
+        (ITEM_PALETTE, "palette"),
+    ] {
+        keys.bind(id, ExternalKey::new(name)).expect("unique key");
+    }
+    keys
+}
+
+struct WorkbenchApp {
+    workspace: EguiDockWorkspace,
+    viewer: WorkbenchViewer,
+    keys: ItemKeyMap,
+    saved_json: Option<String>,
+    light_theme: bool,
+    theme_applied: bool,
+    started_at: Instant,
+    exit_after_ms: Option<u64>,
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+    screenshot_saved: Arc<AtomicBool>,
+    frames: u32,
+}
+
+impl WorkbenchApp {
+    fn new(opts: CliOptions) -> Self {
+        let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+        let mut workspace = EguiDockWorkspace::new(build_demo_layout(), policy).expect("workspace");
+        workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
+        Self {
+            workspace,
+            viewer: WorkbenchViewer::new(),
+            keys: build_key_map(),
+            saved_json: None,
+            light_theme: opts.light_theme,
+            theme_applied: false,
+            started_at: Instant::now(),
+            exit_after_ms: opts.exit_after_ms,
+            screenshot_path: opts.screenshot_path,
+            screenshot_requested: false,
+            screenshot_saved: Arc::new(AtomicBool::new(false)),
+            frames: 0,
+        }
+    }
+}
+
+impl eframe::App for WorkbenchApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            ctx.set_visuals(if self.light_theme {
+                Visuals::light()
+            } else {
+                Visuals::dark()
+            });
+            self.theme_applied = true;
+        }
+
+        // Capture screenshot if requested via `--screenshot <path.png>`.
+        if let Some(path) = self.screenshot_path.clone() {
+            if self.screenshot_saved.load(Ordering::Acquire) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else if !self.screenshot_requested && self.frames >= 6 {
+                self.screenshot_requested = true;
+                let done = Arc::clone(&self.screenshot_saved);
+                let wake_ctx = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    if let Err(err) = write_rgba_png(&path, &image) {
+                        eprintln!("failed to save screenshot {}: {err}", path.display());
+                    }
+                    done.store(true, Ordering::Release);
+                    wake_ctx.request_repaint();
+                });
+            }
+            ctx.request_repaint();
+        }
+
+        if let Some(limit_ms) = self.exit_after_ms
+            && self.started_at.elapsed() >= Duration::from_millis(limit_ms)
+        {
+            self.workspace.close_all_pop_out_viewports(&ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        // Top toolbar.
+        egui::Panel::top("workbench_toolbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("dockspace v0.3.0").strong());
+                ui.label(RichText::new("egui 0.38 pure crates.io").weak().size(11.0));
+                ui.separator();
+
+                if ui
+                    .button(if self.light_theme {
+                        "Dark Theme"
+                    } else {
+                        "Light Theme"
+                    })
+                    .clicked()
+                {
+                    self.light_theme = !self.light_theme;
+                    ctx.set_visuals(if self.light_theme {
+                        Visuals::light()
+                    } else {
+                        Visuals::dark()
+                    });
+                }
+
+                let is_rtl = self.workspace.direction() == LayoutDirection::Rtl;
+                if ui
+                    .button(if is_rtl { "Dir: RTL" } else { "Dir: LTR" })
+                    .clicked()
+                {
+                    self.workspace.set_direction(if is_rtl {
+                        LayoutDirection::Ltr
+                    } else {
+                        LayoutDirection::Rtl
+                    });
+                }
+
+                let mut shift_dock = self.workspace.docking_with_shift();
+                if ui.checkbox(&mut shift_dock, "Dock With Shift").changed() {
+                    self.workspace.set_docking_with_shift(shift_dock);
+                }
+
+                ui.separator();
+
+                if ui.button("Save v4 JSON").clicked()
+                    && let Ok(doc) = self.workspace.save_document(&self.keys, Some(1))
+                    && let Ok(json) = doc.to_json()
+                {
+                    let bytes = json.len();
+                    self.saved_json = Some(json);
+                    self.viewer
+                        .command_log
+                        .push(format!("[save] Schema v4 compact JSON ({bytes} B)"));
+                }
+
+                if ui
+                    .add_enabled(self.saved_json.is_some(), egui::Button::new("Restore"))
+                    .clicked()
+                    && let Some(json) = &self.saved_json
+                    && let Ok(doc) = DockDocument::from_json(json)
+                {
+                    let _ = self.workspace.load_document(doc, &mut self.keys, |_| true);
+                    self.viewer
+                        .command_log
+                        .push("[restore] Restored Schema v4 layout".to_owned());
+                }
+
+                if ui.button("Pop Out main.rs").clicked()
+                    && let Some(loc) = self.workspace.dockspace().item_location(ITEM_MAIN_RS)
+                    && self.workspace.dockspace().surface_kind(loc.surface)
+                        == Some(SurfaceKind::Main)
+                {
+                    let _ = self.workspace.dockspace_mut().pop_out(
+                        DragSource::Tab {
+                            tabs: loc.node,
+                            key: TabKey::Item(ITEM_MAIN_RS),
+                        },
+                        None,
+                        Some("main.rs".to_owned()),
+                    );
+                }
+
+                if ui.button("Reset").clicked() {
+                    let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+                    if let Ok(mut fresh) = EguiDockWorkspace::new(build_demo_layout(), policy) {
+                        fresh.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
+                        fresh.set_direction(self.workspace.direction());
+                        fresh.set_docking_with_shift(self.workspace.docking_with_shift());
+                        self.workspace = fresh;
+                        self.keys = build_key_map();
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let surfaces = self.workspace.dockspace().surfaces().len();
+                    let items = self.workspace.dockspace().all_items().len();
+                    if let Some(json) = &self.saved_json {
+                        ui.label(
+                            RichText::new(format!(
+                                "Saved: {} B | {items} panes | {surfaces} surface(s)",
+                                json.len()
+                            ))
+                            .weak()
+                            .size(11.0),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{items} panes | {surfaces} surface(s)"))
+                                .weak()
+                                .size(11.0),
+                        );
+                    }
+                });
+            });
+        });
+
+        // Deferred ClosePolicy::Confirm banner.
+        let pending_first = self
+            .workspace
+            .pending_close_plans()
+            .first()
+            .and_then(|plan| plan.pending_items.first().copied());
+        if let Some(approval) = pending_first {
+            egui::Panel::top("close_confirm_banner").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name = self.viewer.title_of(approval.item);
+                    ui.colored_label(
+                        Color32::from_rgb(245, 176, 65),
+                        format!("Confirm close: '{name}' has unsaved changes."),
+                    );
+                    if ui.button("Discard & Close").clicked() {
+                        self.viewer.dirty_items.remove(&approval.item);
+                        self.workspace
+                            .resolve_close(approval.token, CloseDecision::Approve);
+                    }
+                    if ui.button("Keep Open").clicked() {
+                        self.workspace
+                            .resolve_close(approval.token, CloseDecision::Veto);
+                    }
+                });
+            });
+        }
+
+        // Main dockspace surface (plus automatic `show_viewport_immediate` pop-outs!).
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                self.workspace.show(ui, &mut self.viewer);
+            });
+
+        self.frames = self.frames.saturating_add(1);
+    }
+}
+
+/// Minimal pure-Rust uncompressed RGBA PNG writer (zero extra dependencies, zero `unsafe`).
+fn write_rgba_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    let width = image.width() as u32;
+    let height = image.height() as u32;
+    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0u8); // Filter type 0 (None)
+        let row_start = y * width as usize;
+        for px in &image.pixels()[row_start..row_start + width as usize] {
+            raw.extend_from_slice(&px.to_srgba_unmultiplied());
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_final = u8::from(offset + chunk_len == raw.len());
+        zlib.push(is_final);
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, png)
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn main() -> eframe::Result {
+    let opts = CliOptions::parse();
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("dockspace v0.3.0 — egui / eframe Workbench")
+            .with_inner_size(Vec2::new(1280.0, 780.0))
+            .with_min_inner_size(Vec2::new(640.0, 420.0)),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "dockspace-egui-workbench",
+        native_options,
+        Box::new(move |_cc| Ok(Box::new(WorkbenchApp::new(opts)))),
+    )
+}

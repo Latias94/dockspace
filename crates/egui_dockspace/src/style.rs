@@ -1,0 +1,160 @@
+//! Theme-adaptive visual styling and sizing metrics for [`crate::EguiDockWorkspace`].
+
+use dockspace_chrome::TabStripConfig;
+use egui::{Color32, CornerRadius, Stroke, Visuals};
+
+/// Complete visual palette and layout sizing configuration for `egui_dockspace`.
+///
+/// Construct via [`Self::from_visuals`] each frame to follow `egui`'s dark/light theme
+/// automatically, or customize individual colors, radii, and chrome dimensions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EguiDockStyle {
+    /// Tab bar height in logical egui points.
+    pub tab_bar_height: f32,
+    /// Contained floating window title bar height in logical egui points.
+    pub floating_title_height: f32,
+    /// Border thickness around docked containers and floating frames.
+    pub border_width: f32,
+    /// Corner radius for docked containers.
+    pub container_corner_radius: CornerRadius,
+    /// Corner radius for contained floating windows.
+    pub floating_corner_radius: CornerRadius,
+    /// Horizontal tab strip sizing passed to `dockspace_chrome::SolvedTabStrip`.
+    pub tab_strip: TabStripConfig,
+    /// Background color of the workspace backdrop behind splits and empty surfaces.
+    pub workspace_bg: Color32,
+    /// Pane content background color.
+    pub pane_bg: Color32,
+    /// Tab bar header background color.
+    pub tab_bar_bg: Color32,
+    /// Selected tab background color.
+    pub tab_active_bg: Color32,
+    /// Hovered inactive tab background color.
+    pub tab_hover_bg: Color32,
+    /// Primary text color (active tabs, headings).
+    pub text_active: Color32,
+    /// Secondary text color (inactive tabs, subtle buttons).
+    pub text_inactive: Color32,
+    /// Accent color (selected tab indicator bar, drop preview, active guide button).
+    pub accent: Color32,
+    /// Subtle divider & container border stroke.
+    pub border_color: Color32,
+    /// Focused container accent border color.
+    pub focused_border_color: Color32,
+    /// Splitter / junction hover highlight color.
+    pub splitter_hover: Color32,
+    /// Contained floating title bar background color.
+    pub floating_title_bg: Color32,
+    /// Contained floating shadow fill color.
+    pub floating_shadow: Color32,
+    /// Collapsed edge dock strip background color.
+    pub collapsed_strip_bg: Color32,
+    /// Translucent drop preview fill color.
+    pub drop_preview_fill: Color32,
+    /// Drop guide button background (idle).
+    pub guide_bg: Color32,
+    /// Drop guide button background (hovered).
+    pub guide_hover_bg: Color32,
+    /// Floating drag preview ghost fill color.
+    pub float_preview_fill: Color32,
+    /// Floating drag preview ghost border color.
+    pub float_preview_stroke: Color32,
+}
+
+impl EguiDockStyle {
+    /// Derives a crisp theme-aware palette matching `visuals` (`dark_mode` or light mode).
+    #[must_use]
+    pub fn from_visuals(visuals: &Visuals) -> Self {
+        let accent = visuals.selection.bg_fill;
+        if visuals.dark_mode {
+            Self {
+                tab_bar_height: 30.0,
+                floating_title_height: 28.0,
+                border_width: 1.0,
+                container_corner_radius: CornerRadius::same(4),
+                floating_corner_radius: CornerRadius::same(8),
+                tab_strip: TabStripConfig {
+                    min_tab_width: 76.0,
+                    max_tab_width: 210.0,
+                    tab_horizontal_padding: 20.0,
+                    close_button_extent: 18.0,
+                    overflow_button_extent: 22.0,
+                    spacing: 2.0,
+                },
+                workspace_bg: Color32::from_rgb(18, 20, 26),
+                pane_bg: Color32::from_rgb(24, 27, 34),
+                tab_bar_bg: Color32::from_rgb(20, 23, 30),
+                tab_active_bg: Color32::from_rgb(31, 35, 45),
+                tab_hover_bg: Color32::from_rgb(36, 41, 52),
+                text_active: Color32::from_rgb(235, 239, 248),
+                text_inactive: Color32::from_rgb(154, 163, 180),
+                accent: if accent == Color32::TRANSPARENT {
+                    Color32::from_rgb(86, 156, 255)
+                } else {
+                    Color32::from_rgb(accent.r().max(72), accent.g().max(132), accent.b().max(220))
+                },
+                border_color: Color32::from_rgb(44, 49, 62),
+                focused_border_color: Color32::from_rgb(86, 156, 255),
+                splitter_hover: Color32::from_rgba_unmultiplied(86, 156, 255, 160),
+                floating_title_bg: Color32::from_rgb(34, 38, 49),
+                floating_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                collapsed_strip_bg: Color32::from_rgb(22, 25, 33),
+                drop_preview_fill: Color32::from_rgba_unmultiplied(86, 156, 255, 58),
+                guide_bg: Color32::from_rgba_unmultiplied(28, 32, 42, 230),
+                guide_hover_bg: Color32::from_rgba_unmultiplied(86, 156, 255, 230),
+                float_preview_fill: Color32::from_rgba_unmultiplied(36, 42, 56, 180),
+                float_preview_stroke: Color32::from_rgb(112, 174, 255),
+            }
+        } else {
+            Self {
+                tab_bar_height: 30.0,
+                floating_title_height: 28.0,
+                border_width: 1.0,
+                container_corner_radius: CornerRadius::same(4),
+                floating_corner_radius: CornerRadius::same(8),
+                tab_strip: TabStripConfig {
+                    min_tab_width: 76.0,
+                    max_tab_width: 210.0,
+                    tab_horizontal_padding: 20.0,
+                    close_button_extent: 18.0,
+                    overflow_button_extent: 22.0,
+                    spacing: 2.0,
+                },
+                workspace_bg: Color32::from_rgb(232, 236, 243),
+                pane_bg: Color32::from_rgb(250, 251, 253),
+                tab_bar_bg: Color32::from_rgb(238, 241, 247),
+                tab_active_bg: Color32::from_rgb(255, 255, 255),
+                tab_hover_bg: Color32::from_rgb(226, 232, 242),
+                text_active: Color32::from_rgb(24, 30, 42),
+                text_inactive: Color32::from_rgb(95, 105, 124),
+                accent: Color32::from_rgb(37, 99, 235),
+                border_color: Color32::from_rgb(206, 213, 226),
+                focused_border_color: Color32::from_rgb(37, 99, 235),
+                splitter_hover: Color32::from_rgba_unmultiplied(37, 99, 235, 145),
+                floating_title_bg: Color32::from_rgb(233, 237, 245),
+                floating_shadow: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+                collapsed_strip_bg: Color32::from_rgb(236, 240, 247),
+                drop_preview_fill: Color32::from_rgba_unmultiplied(37, 99, 235, 44),
+                guide_bg: Color32::from_rgba_unmultiplied(248, 250, 253, 236),
+                guide_hover_bg: Color32::from_rgba_unmultiplied(37, 99, 235, 228),
+                float_preview_fill: Color32::from_rgba_unmultiplied(244, 247, 252, 195),
+                float_preview_stroke: Color32::from_rgb(37, 99, 235),
+            }
+        }
+    }
+
+    /// Returns a standard border stroke using [`Self::border_width`] and [`Self::border_color`].
+    #[must_use]
+    pub const fn border_stroke(&self) -> Stroke {
+        Stroke {
+            width: self.border_width,
+            color: self.border_color,
+        }
+    }
+}
+
+impl Default for EguiDockStyle {
+    fn default() -> Self {
+        Self::from_visuals(&Visuals::dark())
+    }
+}

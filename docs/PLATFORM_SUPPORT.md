@@ -44,3 +44,13 @@ gpui_kit_dockspace = { version = "0.3.0", default-features = false, features = [
 
 - Enable `native-multiview` to turn on live desktop tear-off via `dockspace_os` (this automatically forwards the `x11` feature to both `dockspace_os` and `gpui-kit` on Linux while remaining a no-op on Windows and macOS).
 - Enable `test-support` to attach `gpui_kit::TestSupportExt::test_support()` observation hooks across all interactive dockspace chrome elements.
+
+## Feature selection & multiview tiers for `egui_dockspace`
+
+`egui_dockspace` targets official crates.io `egui 0.38` / `eframe 0.38` (`rust-version = "1.95"`, `#![forbid(unsafe_code)]`) with zero framework forks:
+
+- **Pure crates.io (`default = ["motion", "serde", "eframe"]`, 0 patches)**: Works out of the box on Windows, macOS, and Linux with single-window docking, contained floating frames, and programmatic multi-window OS Pop-Outs via `egui::Context::show_viewport_immediate`.
+- **`wasm32-unknown-unknown`**: Use `default-features = false, features = ["motion", "serde"]` (embedded single-canvas docking + contained floats, zero native OS dependencies).
+- **Live OS drag tear-off (`features = ["native-multiview"]`)**: Implement `egui_dockspace::NativeViewportHandles` to connect `dockspace_os` across all open viewports:
+  - **Zero-patch path**: Host `winit` + `egui-winit` directly and return each viewport's `WindowHandle<'_>`.
+  - **Minimal `eframe 0.38` patch path**: Apply [`patches/eframe-0.38-viewport-handles.patch`](../patches/eframe-0.38-viewport-handles.patch) (~85 lines adding `eframe::Frame::viewport_window(ViewportId)`) via `scripts/apply_eframe_patch.py`; see `integration/eframe-multiview-demo`.
