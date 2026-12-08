@@ -234,7 +234,7 @@ impl WorkspaceTree {
             tree.hidden_items.insert(hidden);
         }
 
-        tree.next_id = tree.next_id.max(max_external_id.saturating_add(1));
+        tree.reserve_id(max_external_id);
         tree.normalize();
         Ok(tree)
     }
@@ -370,6 +370,7 @@ impl WorkspaceTree {
     }
 
     pub(crate) fn reserve_id(&mut self, id: u64) {
+        // MAX marks exhaustion, including when a layout imports MAX itself.
         self.next_id = self.next_id.max(id.saturating_add(1));
     }
 
@@ -384,28 +385,45 @@ impl WorkspaceTree {
         self.item_generations.get(&item).copied()
     }
 
-    pub(crate) fn alloc_node_id(&mut self) -> NodeId {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        NodeId::new(id)
+    pub(crate) fn alloc_ids<const N: usize>(&mut self) -> Result<[u64; N], DockError> {
+        let first = self.next_id;
+        self.next_id = first
+            .checked_add(N as u64)
+            .ok_or(DockError::InvalidLayout("identifier space exhausted"))?;
+        Ok(std::array::from_fn(|index| first + index as u64))
     }
 
-    pub(crate) fn alloc_root_id(&mut self) -> RootId {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        RootId::new(id)
+    pub(crate) fn alloc_node_id(&mut self) -> Result<NodeId, DockError> {
+        let [id] = self.alloc_ids()?;
+        Ok(NodeId::new(id))
     }
 
-    pub(crate) fn alloc_surface_id(&mut self) -> SurfaceId {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        SurfaceId::new(id)
+    pub(crate) fn alloc_root_id(&mut self) -> Result<RootId, DockError> {
+        let [id] = self.alloc_ids()?;
+        Ok(RootId::new(id))
     }
 
-    pub(crate) fn alloc_floating_id(&mut self) -> FloatingId {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        FloatingId::new(id)
+    pub(crate) fn alloc_surface_id(&mut self) -> Result<SurfaceId, DockError> {
+        let [id] = self.alloc_ids()?;
+        Ok(SurfaceId::new(id))
+    }
+
+    pub(crate) fn alloc_floating_id(&mut self) -> Result<FloatingId, DockError> {
+        let [id] = self.alloc_ids()?;
+        Ok(FloatingId::new(id))
+    }
+
+    pub(crate) fn persistent_surface(&self, id: SurfaceId) -> Result<&Surface, DockError> {
+        let surface = self
+            .surfaces
+            .get(&id)
+            .ok_or(DockError::UnknownSurface(id))?;
+        if surface.kind == SurfaceKind::Provisional {
+            return Err(DockError::InvalidLayout(
+                "cannot target provisional surface",
+            ));
+        }
+        Ok(surface)
     }
 
     fn insert_root_decl(
@@ -434,7 +452,7 @@ impl WorkspaceTree {
         decl: DockNode,
         seen_items: &mut BTreeSet<ItemId>,
     ) -> Result<NodeId, DockError> {
-        let id = self.alloc_node_id();
+        let id = self.alloc_node_id()?;
         let kind = match decl {
             DockNode::Pane(item) => {
                 if !seen_items.insert(item) {
@@ -1454,7 +1472,7 @@ impl WorkspaceTree {
                     let removed = children.remove(idx);
                     mru.retain(|k| *k != TabKey::Item(item));
                     restore_selected_after_removal(children, selected, mru, prev_selected);
-                    let new_pane = self.alloc_node_id();
+                    let new_pane = self.alloc_node_id()?;
                     self.nodes.insert(
                         new_pane,
                         Node {
@@ -1466,7 +1484,7 @@ impl WorkspaceTree {
                 }
                 // Bare Pane: replace it in its parent/root by detaching the node itself.
                 let pane_node = loc.node;
-                self.detach_node_from_parent(pane_node);
+                self.detach_node_from_parent(pane_node)?;
                 Ok((pane_node, None))
             }
             TabKey::Layout(sub_node) => {
@@ -1493,14 +1511,14 @@ impl WorkspaceTree {
                         return Ok((sub_node, title));
                     }
                 }
-                self.detach_node_from_parent(sub_node);
+                self.detach_node_from_parent(sub_node)?;
                 Ok((sub_node, title))
             }
         }
     }
 
     /// Detaches a complete container node from its parent or owning root (without deleting its descendants).
-    pub(crate) fn detach_node_from_parent(&mut self, target: NodeId) {
+    pub(crate) fn detach_node_from_parent(&mut self, target: NodeId) -> Result<(), DockError> {
         // Check if it is a root's top node.
         let matching_roots: Vec<RootId> = self
             .roots
@@ -1510,7 +1528,7 @@ impl WorkspaceTree {
             .collect();
         for rid in matching_roots {
             // Replace with an empty non-central Tabs placeholder so normalize() retires the root cleanly.
-            let placeholder = self.alloc_node_id();
+            let placeholder = self.alloc_node_id()?;
             self.nodes.insert(
                 placeholder,
                 Node {
@@ -1527,7 +1545,11 @@ impl WorkspaceTree {
                 root.node = placeholder;
             }
         }
-        // Check parent containers.
+        self.unlink_child(target);
+        Ok(())
+    }
+
+    fn unlink_child(&mut self, target: NodeId) {
         for node in self.nodes.values_mut() {
             match &mut node.kind {
                 NodeKind::Split { children, .. } => {
@@ -1682,7 +1704,7 @@ impl WorkspaceTree {
             mru.retain(|k| *k != TabKey::Item(item));
             restore_selected_after_removal(children, selected, mru, prev_selected);
         } else {
-            self.detach_node_from_parent(loc.node);
+            self.unlink_child(loc.node);
             self.nodes.remove(&loc.node);
         }
         self.hidden_items.remove(&item);
@@ -1771,7 +1793,7 @@ impl WorkspaceTree {
                             mru.retain(|x| *x != k);
                             mru.insert(0, k);
                         }
-                        let new_tabs = self.alloc_node_id();
+                        let new_tabs = self.alloc_node_id()?;
                         self.nodes.insert(
                             new_tabs,
                             Node {
@@ -1801,11 +1823,11 @@ impl WorkspaceTree {
                 };
                 let before = matches!(zone, DropZone::Left | DropZone::Top);
                 let placed_payload = if wrap_pane_in_tabs {
-                    self.ensure_dockable_split_child(payload_node)
+                    self.ensure_dockable_split_child(payload_node)?
                 } else {
                     payload_node
                 };
-                let split_id = self.alloc_node_id();
+                let split_id = self.alloc_node_id()?;
                 let children = if before {
                     vec![
                         SplitChild {
@@ -1859,13 +1881,13 @@ impl WorkspaceTree {
             return Err(DockError::InvalidMove("cannot dock a root into itself"));
         }
         let placed = if wrap_pane_in_tabs {
-            self.ensure_dockable_split_child(payload_node)
+            self.ensure_dockable_split_child(payload_node)?
         } else {
             payload_node
         };
         let axis = side.axis();
         let before = matches!(side, DockSide::Left | DockSide::Top);
-        let split_id = self.alloc_node_id();
+        let split_id = self.alloc_node_id()?;
         let children = if before {
             vec![
                 SplitChild {
@@ -1902,11 +1924,14 @@ impl WorkspaceTree {
         Ok(())
     }
 
-    pub(crate) fn ensure_dockable_split_child(&mut self, node_id: NodeId) -> NodeId {
+    pub(crate) fn ensure_dockable_split_child(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<NodeId, DockError> {
         match self.nodes.get(&node_id).map(|n| &n.kind) {
             Some(NodeKind::Pane { item }) => {
                 let item = *item;
-                let tabs_id = self.alloc_node_id();
+                let tabs_id = self.alloc_node_id()?;
                 self.nodes.insert(
                     tabs_id,
                     Node {
@@ -1923,9 +1948,9 @@ impl WorkspaceTree {
                     },
                 );
                 self.nodes.remove(&node_id);
-                tabs_id
+                Ok(tabs_id)
             }
-            _ => node_id,
+            _ => Ok(node_id),
         }
     }
 

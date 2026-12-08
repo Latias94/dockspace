@@ -91,6 +91,72 @@ fn geometry_curves_are_bounded_monotone_and_validated_once() {
 }
 
 #[test]
+fn bezier_inverts_nearly_flat_time_around_the_midpoint() {
+    let curve = Curve::Bezier(CubicBezier::new(1.0, 0.0, f64::from_bits(1), 1.0).unwrap());
+    let mut previous = 0.0;
+    for progress in [0.5_f64.next_down(), 0.5, 0.5_f64.next_up()] {
+        // The subnormal control has negligible effect on x = 0.5 + 4(t - 0.5)^3.
+        let parameter = 0.5 + ((progress - 0.5) / 4.0).cbrt();
+        let (value, slope) = curve.value_and_slope(progress);
+        assert_close(value, cubic(0.0, 1.0, parameter), 1.0e-12);
+        assert!((previous..=1.0).contains(&value));
+        assert!(slope.is_finite() && slope > 0.0);
+        previous = value;
+    }
+}
+
+#[test]
+fn bezier_preserves_finite_slopes_at_stationary_endpoints() {
+    for (curve, start_slope, end_slope) in [
+        (
+            CubicBezier::new(0.0, 0.0, 0.25, 0.75).unwrap(),
+            3.0,
+            1.0 / 3.0,
+        ),
+        (
+            CubicBezier::new(0.75, 0.25, 1.0, 1.0).unwrap(),
+            1.0 / 3.0,
+            3.0,
+        ),
+    ] {
+        let curve = Curve::Bezier(curve);
+        assert_eq!(curve.value_and_slope(f64::NAN), (0.0, start_slope));
+        assert_eq!(curve.value_and_slope(f64::NEG_INFINITY), (0.0, start_slope));
+        assert_eq!(curve.value_and_slope(f64::INFINITY), (1.0, end_slope));
+        let mut previous = 0.0;
+        for progress in [
+            f64::from_bits(1),
+            1.0e-300,
+            1.0e-12,
+            0.25,
+            0.5,
+            0.75,
+            1.0_f64.next_down(),
+        ] {
+            let (value, slope) = curve.value_and_slope(progress);
+            assert!((previous..=1.0).contains(&value));
+            assert!(slope.is_finite() && slope >= 0.0);
+            previous = value;
+        }
+        assert_close(curve.sample(1.0e-300) / 1.0e-300, start_slope, 1.0e-12);
+        let (_, slope) = curve.value_and_slope(1.0_f64.next_down());
+        assert_close(slope, end_slope, 1.0e-6);
+    }
+
+    for (x1, y1, x2, y2) in [
+        (0.0, 0.0, 0.0, 0.5),
+        (0.5, 0.5, 1.0, 0.5),
+        (1.0, 0.0, 0.0, 1.0),
+        (f64::from_bits(1), 1.0, 0.5, 0.5),
+    ] {
+        assert_eq!(
+            CubicBezier::new(x1, y1, x2, y2),
+            Err(CurveError::NonFiniteSlope)
+        );
+    }
+}
+
+#[test]
 fn tween_velocity_matches_the_derivative_of_the_time_mapped_curve() {
     let mut motion = RectMotion::new(rect(10.0, 20.0, 80.0, 60.0));
     motion.retarget(
@@ -188,6 +254,102 @@ fn unchanged_target_and_spec_do_not_restart_the_timeline() {
 }
 
 #[test]
+fn per_channel_jitter_preserves_active_motion_and_settles_to_the_latest_target() {
+    let start = rect(0.0, 0.0, 80.0, 60.0);
+    let target = rect(200.0, 100.0, 120.0, 80.0);
+    let jittered = rect(200.04, 99.96, 120.04, 79.96);
+    let finished = Duration::from_millis(400);
+    for transition in [
+        Transition::Tween {
+            duration: finished,
+            curve: Curve::EaseInOut,
+        },
+        Transition::CriticalSpring {
+            response: Duration::from_millis(200),
+        },
+    ] {
+        let mut motion = RectMotion::new(start);
+        motion.retarget(target, transition, Duration::ZERO);
+        let uninterrupted = motion;
+        for frame in 1..=9 {
+            let now = Duration::from_millis(16 * frame);
+            let requested = if frame % 2 == 0 { target } else { jittered };
+            motion.retarget(requested, transition, now);
+            let sample = motion.sample(now);
+            assert!(sample.is_active());
+            assert_eq!(sample, uninterrupted.sample(now));
+        }
+        assert!(!uninterrupted.sample(finished).is_active());
+        assert_eq!(
+            motion.sample(finished),
+            RectMotionSample::settled(jittered, false)
+        );
+
+        let settled_target = rect(200.08, 99.92, 120.08, 79.92);
+        motion.retarget(settled_target, transition, finished);
+        assert_eq!(
+            motion.sample(finished),
+            RectMotionSample::settled(settled_target, false)
+        );
+    }
+}
+
+#[test]
+fn cumulative_jitter_retargets_once_a_channel_exceeds_the_tolerance() {
+    let duration = Duration::from_millis(200);
+    let transition = Transition::Tween {
+        duration,
+        curve: Curve::Linear,
+    };
+    let target = rect(200.0, 100.0, 120.0, 80.0);
+    let mut motion = RectMotion::new(rect(0.0, 0.0, 80.0, 60.0));
+    motion.retarget(target, transition, Duration::ZERO);
+    let uninterrupted = motion;
+    let first = rect(200.0, 100.0, 120.0, 80.04);
+    let first_at = Duration::from_millis(50);
+    motion.retarget(first, transition, first_at);
+    assert_eq!(motion.sample(first_at), uninterrupted.sample(first_at));
+
+    let second = rect(200.0, 100.0, 120.0, 80.08);
+    let second_at = Duration::from_millis(100);
+    let before = motion.sample(second_at);
+    motion.retarget(second, transition, second_at);
+    assert_pose(motion.sample(second_at).rect(), before.rect());
+    assert_ne!(motion.sample(second_at).velocity(), before.velocity());
+    assert!(motion.sample(duration).is_active());
+    assert_eq!(
+        motion.sample(second_at + duration),
+        RectMotionSample::settled(second, false)
+    );
+}
+
+#[test]
+fn idle_and_immediate_retargets_use_the_exact_small_change() {
+    let transition = Transition::CriticalSpring {
+        response: Duration::from_millis(200),
+    };
+    let start = rect(0.0, 0.0, 80.0, 60.0);
+    let nearby = rect(0.05, -0.05, 80.02, 59.98);
+    let mut motion = RectMotion::new(start);
+    motion.retarget(nearby, transition, Duration::ZERO);
+    assert_eq!(
+        motion.sample(Duration::ZERO),
+        RectMotionSample::settled(nearby, false)
+    );
+
+    let target = rect(200.0, 100.0, 120.0, 80.0);
+    let jittered = rect(200.04, 99.96, 120.04, 79.96);
+    motion.retarget(target, transition, Duration::ZERO);
+    let now = Duration::from_millis(20);
+    assert!(motion.sample(now).is_active());
+    motion.retarget(jittered, Transition::Instant, now);
+    assert_eq!(
+        motion.sample(now),
+        RectMotionSample::settled(jittered, false)
+    );
+}
+
+#[test]
 fn equal_timestamps_are_independent_of_frame_rate_and_long_pauses_settle() {
     let mut motion = RectMotion::new(rect(0.0, 20.0, 80.0, 60.0));
     let target = rect(180.0, 80.0, 140.0, 100.0);
@@ -225,10 +387,6 @@ fn default_motion_allows_unknown_preferences_but_off_and_reduced_take_priority()
     assert!(settings.enabled(MotionPreference::Unknown));
     assert!(settings.enabled(MotionPreference::Full));
     assert!(!settings.enabled(MotionPreference::Reduced));
-    assert_eq!(
-        settings.pointer_focus_transition(MotionPreference::Unknown),
-        Transition::Instant
-    );
     for resolve in [
         MotionSettings::layout_transition,
         MotionSettings::drop_preview_transition,
@@ -303,13 +461,11 @@ fn zero_timing_and_accessibility_policy_take_the_immediate_path() {
         unknown_prefers_reduced_motion: true,
         layout: spring,
         drop_preview: spring,
-        pointer_focus: spring,
         ..MotionSettings::default()
     };
     for resolve in [
         MotionSettings::layout_transition,
         MotionSettings::drop_preview_transition,
-        MotionSettings::pointer_focus_transition,
     ] {
         assert_eq!(resolve(&settings, MotionPreference::Full), spring);
         assert_eq!(
@@ -335,10 +491,13 @@ fn zero_timing_and_accessibility_policy_take_the_immediate_path() {
     assert!(!settings.enabled(MotionPreference::Full));
     settings.mode = MotionMode::System;
     settings.layout = Transition::Instant;
-    assert_eq!(
-        settings.layout_transition(MotionPreference::Full),
-        Transition::Instant
-    );
+    assert!(settings.enabled(MotionPreference::Full));
+    settings.layout = spring;
+    settings.drop_preview = Transition::Instant;
+    assert!(settings.enabled(MotionPreference::Full));
+    settings.layout = Transition::Instant;
+    assert!(!settings.enabled(MotionPreference::Full));
+
     let start = rect(0.0, 0.0, 80.0, 60.0);
     let target = rect(200.0, 100.0, 120.0, 80.0);
     for transition in [
@@ -388,10 +547,40 @@ fn inherited_velocity_can_cross_the_target_with_critical_damping() {
 }
 
 #[test]
+fn spring_settlement_requires_both_position_and_velocity_tolerances() {
+    let start = rect(0.0, 0.0, 80.0, 60.0);
+    let scaled_time = 4.0_f64;
+    let decay = (-scaled_time).exp();
+    for (omega, displacement) in [
+        (1.0, 0.05 / ((1.0 + scaled_time) * decay)),
+        (20.0, 0.5 / (20.0 * scaled_time * decay)),
+    ] {
+        let transition = Transition::CriticalSpring {
+            response: Duration::from_secs_f64(std::f64::consts::TAU / omega),
+        };
+        let now = Duration::from_secs_f64(scaled_time / omega);
+        let mut motion = RectMotion::new(start);
+        let outside = rect(0.0, 0.0, 80.0, 60.0 + displacement * 1.001);
+        motion.retarget(outside, transition, Duration::ZERO);
+        let sample = motion.sample(now);
+        assert!(sample.is_active());
+        assert_ne!(sample.rect(), outside);
+
+        let inside = rect(0.0, 0.0, 80.0, 60.0 + displacement * 0.999);
+        let mut motion = RectMotion::new(start);
+        motion.retarget(inside, transition, Duration::ZERO);
+        let settled = RectMotionSample::settled(inside, false);
+        assert_eq!(motion.sample(now), settled);
+        assert_eq!(motion.sample(now + Duration::from_secs(1)), settled);
+    }
+}
+
+#[test]
 fn a_slow_near_target_crossing_does_not_mistakenly_stop_the_clock() {
-    let mut motion = RectMotion::new(rect(1.002, 0.0, 80.0, 60.0));
+    let target = rect(0.0, 0.0, 80.0, 60.0);
+    let mut motion = RectMotion::new(rect(12.0, 0.0, 80.0, 60.0));
     motion.retarget(
-        rect(0.998, 0.0, 80.0, 60.0),
+        target,
         Transition::Tween {
             duration: Duration::from_secs(2),
             curve: Curve::Linear,
@@ -400,17 +589,25 @@ fn a_slow_near_target_crossing_does_not_mistakenly_stop_the_clock() {
     );
     let now = Duration::from_secs(1);
     motion.retarget(
-        rect(0.0, 0.0, 80.0, 60.0),
+        target,
         Transition::CriticalSpring {
-            response: Duration::from_secs_f64(std::f64::consts::TAU / 0.001),
+            response: Duration::from_secs_f64(std::f64::consts::TAU / (2.0 / 3.0)),
         },
         now,
     );
-    let crossing = motion.sample(now + Duration::from_secs(1000));
-    assert!(crossing.rect().x().abs() < POSITION_TOLERANCE);
+    // The inherited velocity is -6 px/s at a 6 px displacement. With omega
+    // equal to 2/3, the trajectory crosses at 3 s and keeps moving past target.
+    let crossing = motion.sample(now + Duration::from_secs(3));
+    assert_close(crossing.rect().x(), 0.0, 1.0e-8);
     assert!(crossing.velocity().x.abs() < VELOCITY_TOLERANCE);
     assert!(crossing.is_active());
-    assert!(motion.sample(now + Duration::from_secs(2000)).rect().x() < -0.1);
+    let overshoot = motion.sample(now + Duration::from_millis(4500));
+    assert!(overshoot.rect().x() < -0.1);
+    assert!(overshoot.is_active());
+    assert_eq!(
+        motion.sample(now + Duration::from_secs(15)),
+        RectMotionSample::settled(target, false)
+    );
 }
 
 #[test]

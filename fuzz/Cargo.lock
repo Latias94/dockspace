@@ -55,8 +55,16 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "dockspace",
+ "dockspace_chrome",
  "libfuzzer-sys",
  "serde_json",
+]
+
+[[package]]
+name = "dockspace_chrome"
+version = "0.3.0"
+dependencies = [
+ "dockspace",
 ]
 
 [[package]]

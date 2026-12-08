@@ -25,9 +25,9 @@ pub struct MotionFrame {
 }
 
 /// Maximum spring position residual in logical points before settlement.
-pub const POSITION_TOLERANCE: f64 = 0.0001;
+pub const POSITION_TOLERANCE: f64 = 0.05;
 /// Maximum spring speed in logical points per second before settlement.
-pub const VELOCITY_TOLERANCE: f64 = 0.001;
+pub const VELOCITY_TOLERANCE: f64 = 0.5;
 
 /// The system preference reported by the host, without inferring OS support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,10 +51,10 @@ pub enum MotionMode {
 
 /// Runtime settings frozen by the host for one outer update.
 ///
-/// Defaults use a 200 ms ease-out tween for layout, a 125 ms ease-out tween for
-/// drop preview, and immediate pointer focus. Unknown system preferences allow
-/// motion by default; applications can choose a conservative fallback or disable
-/// motion entirely. An explicit reduced-motion preference always takes priority.
+/// Defaults use a 200 ms ease-out tween for layout and a 125 ms ease-out tween
+/// for drop preview. Unknown system preferences allow motion by default.
+/// Applications can choose a conservative fallback or disable motion entirely.
+/// An explicit reduced-motion preference always takes priority.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionSettings {
     /// Global motion policy.
@@ -65,8 +65,6 @@ pub struct MotionSettings {
     pub layout: Transition,
     /// Drop-decoration policy.
     pub drop_preview: Transition,
-    /// Pointer-focus decoration policy.
-    pub pointer_focus: Transition,
 }
 
 impl Default for MotionSettings {
@@ -82,7 +80,6 @@ impl Default for MotionSettings {
                 duration: Duration::from_millis(125),
                 curve: Curve::EaseOut,
             },
-            pointer_focus: Transition::Instant,
         }
     }
 }
@@ -100,20 +97,11 @@ impl MotionSettings {
         self.resolve(self.drop_preview, preference)
     }
 
-    /// Resolves global and accessibility policies for pointer-focus decoration.
-    ///
-    /// This decoration never delays keyboard focus or changes receiver authority.
-    #[must_use]
-    pub fn pointer_focus_transition(&self, preference: MotionPreference) -> Transition {
-        self.resolve(self.pointer_focus, preference)
-    }
-
     /// Whether any geometry effect is enabled after resolving the host preference.
     #[must_use]
     pub fn enabled(&self, preference: MotionPreference) -> bool {
         self.layout_transition(preference) != Transition::Instant
             || self.drop_preview_transition(preference) != Transition::Instant
-            || self.pointer_focus_transition(preference) != Transition::Instant
     }
 
     fn resolve(&self, transition: Transition, preference: MotionPreference) -> Transition {
@@ -248,6 +236,7 @@ impl RectMotionSample {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RectMotion {
     target: LogicalRect,
+    trajectory_target: LogicalRect,
     state: MotionState,
 }
 
@@ -300,16 +289,18 @@ impl RectMotion {
     pub const fn new(rect: LogicalRect) -> Self {
         Self {
             target: rect,
+            trajectory_target: rect,
             state: MotionState::Settled { constrained: false },
         }
     }
 
     /// Samples the running trajectory and starts toward a new target at `now`.
     ///
-    /// Springs inherit the sampled position and all four velocities; tweens
-    /// inherit position and restart their fixed timeline. Repeating an unchanged
-    /// target and transition preserves a running timeline and settles a finished
-    /// one. Changing settings uses this same retarget rule. An immediate
+    /// Springs inherit the sampled position and all four velocities. Tweens
+    /// inherit position and restart their fixed timeline. With the same transition,
+    /// changes within [`POSITION_TOLERANCE`] per channel of the running trajectory's
+    /// target preserve its timeline and take effect exactly on settlement. A
+    /// finished or idle trajectory snaps to nearby targets. An immediate
     /// transition discards velocity.
     /// A saturated timestamp or a time before the trajectory start settles
     /// immediately at the new target.
@@ -321,16 +312,23 @@ impl RectMotion {
             return;
         }
         let current = self.sample(now);
-        if self.target == target && self.state.transition() == transition && current.is_active() {
+        if current.is_active()
+            && self.state.transition() == transition
+            && within_position_tolerance(self.trajectory_target, target)
+        {
+            self.target = target;
             return;
         }
-        if current.rect == target && current.velocity == RectVelocity::ZERO {
+        if (current.rect == target && current.velocity == RectVelocity::ZERO)
+            || (!current.is_active() && within_position_tolerance(current.rect, target))
+        {
             self.settle(target);
             return;
         }
         let start = components(current.rect);
         let end = components(target);
         self.target = target;
+        self.trajectory_target = target;
         self.state = match transition {
             Transition::Instant => MotionState::Settled { constrained: false },
             Transition::Tween { duration, curve } => {
@@ -386,7 +384,7 @@ impl RectMotion {
     /// analytic evaluation.
     #[must_use]
     pub fn sample(&self, now: Duration) -> RectMotionSample {
-        let end = components(self.target);
+        let end = components(self.trajectory_target);
         let (position, velocity) = match self.state {
             MotionState::Settled { constrained } => {
                 return RectMotionSample::settled(self.target, constrained);
@@ -423,7 +421,7 @@ impl RectMotion {
             } => {
                 let elapsed = now.saturating_sub(started).as_secs_f64();
                 if elapsed == 0.0 {
-                    return project_sample(start, velocity, self.target);
+                    return project_sample(start, velocity, self.trajectory_target);
                 }
                 let scaled_time = omega * elapsed;
                 let decay = (-scaled_time).exp();
@@ -458,7 +456,7 @@ impl RectMotion {
                 )
             }
         };
-        project_sample(position, velocity, self.target)
+        project_sample(position, velocity, self.trajectory_target)
     }
 
     /// Explicitly discards the trajectory, including inherited velocity.
@@ -467,12 +465,20 @@ impl RectMotion {
     /// rebase. No C1 continuity is claimed across the reset.
     pub fn settle(&mut self, target: LogicalRect) {
         self.target = target;
+        self.trajectory_target = target;
         self.state = MotionState::Settled { constrained: false };
     }
 }
 
 fn components(rect: LogicalRect) -> [f64; 4] {
     [rect.x(), rect.y(), rect.width(), rect.height()]
+}
+
+fn within_position_tolerance(from: LogicalRect, to: LogicalRect) -> bool {
+    components(from)
+        .into_iter()
+        .zip(components(to))
+        .all(|(from, to)| (from - to).abs() <= POSITION_TOLERANCE)
 }
 
 fn all_finite(values: [f64; 4]) -> bool {

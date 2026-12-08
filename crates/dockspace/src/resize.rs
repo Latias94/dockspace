@@ -6,7 +6,7 @@ use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
 use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId, TabKey};
 use crate::layout::{
-    LayoutMetrics, ResolvedGridShape, SurfaceLayout, compute_grid_track_bounds,
+    LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout, compute_grid_track_bounds,
     measure_node_bounds, measure_surface_main_min, solve_surface,
 };
 use crate::policy::{DockPolicy, LayoutConfig, ResizePropagation};
@@ -39,6 +39,29 @@ pub struct SplitterRange {
     pub min: f64,
     /// Maximum feasible fraction respecting pane minimums and maxima.
     pub max: f64,
+}
+
+/// The control currently being dragged in a resize or floating move gesture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveResizeTarget {
+    /// Split or grid divider.
+    Splitter(SplitterId),
+    /// Multi-arm splitter junction.
+    Junction(JunctionId),
+    /// Edge dock resize handle.
+    EdgeDock {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Logical side of the edge dock.
+        side: DockSide,
+    },
+    /// Contained floating move or resize handle.
+    Floating {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Floating frame being manipulated.
+        floating: FloatingId,
+    },
 }
 
 /// Active interactive resize session frozen at pointer-down so Auto Grid & touching boundaries stay rock-solid.
@@ -91,6 +114,84 @@ pub(crate) enum ActiveResize {
         origin: LogicalPoint,
         initial_bounds: LogicalRect,
     },
+}
+
+impl ActiveResize {
+    #[cfg(feature = "motion")]
+    pub(crate) const fn surface(&self) -> SurfaceId {
+        match *self {
+            Self::Splitter { surface, .. }
+            | Self::Junction { surface, .. }
+            | Self::EdgeDock { surface, .. }
+            | Self::FloatingMove { surface, .. }
+            | Self::FloatingResize { surface, .. } => surface,
+        }
+    }
+
+    pub(crate) fn target(&self) -> ActiveResizeTarget {
+        match *self {
+            Self::Splitter { splitter, .. } => ActiveResizeTarget::Splitter(splitter),
+            Self::Junction { ref junction, .. } => ActiveResizeTarget::Junction(junction.clone()),
+            Self::EdgeDock { surface, side, .. } => ActiveResizeTarget::EdgeDock { surface, side },
+            Self::FloatingMove {
+                surface, floating, ..
+            }
+            | Self::FloatingResize {
+                surface, floating, ..
+            } => ActiveResizeTarget::Floating { surface, floating },
+        }
+    }
+
+    pub(crate) fn restore(&self, tree: &mut WorkspaceTree) {
+        match *self {
+            Self::Splitter {
+                ref initial_weights,
+                ..
+            }
+            | Self::Junction {
+                ref initial_weights,
+                ..
+            } => {
+                restore_weights_snapshot(tree, initial_weights);
+            }
+            Self::EdgeDock {
+                surface,
+                side,
+                initial_stored_size,
+                started_open,
+                ..
+            } => {
+                if let Some(dock) = tree
+                    .surfaces
+                    .get_mut(&surface)
+                    .and_then(|s| s.edge_docks.get_mut(&side))
+                {
+                    dock.size = initial_stored_size;
+                    dock.open = started_open;
+                }
+            }
+            Self::FloatingMove {
+                surface,
+                floating,
+                initial_bounds,
+                ..
+            }
+            | Self::FloatingResize {
+                surface,
+                floating,
+                initial_bounds,
+                ..
+            } => {
+                if let Some(frame) = tree
+                    .surfaces
+                    .get_mut(&surface)
+                    .and_then(|s| s.contained.iter_mut().find(|f| f.id == floating))
+                {
+                    frame.bounds = initial_bounds;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +349,7 @@ fn compute_splitter_feasible_delta_range(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
+    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
     if !solved.operable {
         return Ok((0.0, 0.0));
     }
@@ -281,8 +383,16 @@ fn compute_splitter_feasible_delta_range(
             for &orig_i in &visible_indices {
                 let cid = child_nodes[orig_i];
                 let rect = layout.node_bounds(cid).unwrap_or(container_rect);
-                let b =
-                    measure_node_bounds(tree, policy, config, cid, metrics, shapes, container_rect);
+                let b = measure_node_bounds(
+                    tree,
+                    policy,
+                    config,
+                    chrome,
+                    cid,
+                    metrics,
+                    shapes,
+                    container_rect,
+                );
                 extents.push(rect.axis_extent(axis));
                 mins.push(b.axis_min(axis));
                 maxs.push(b.axis_max(axis));
@@ -342,6 +452,7 @@ fn compute_splitter_feasible_delta_range(
                 tree,
                 policy,
                 config,
+                chrome,
                 &children,
                 resolved,
                 metrics,
@@ -554,6 +665,7 @@ fn apply_splitter_delta_on_layout(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
+    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
     if !solved.operable {
         return Ok(false);
     }
@@ -588,8 +700,16 @@ fn apply_splitter_delta_on_layout(
             for &orig_i in &visible_indices {
                 let cid = child_nodes[orig_i];
                 let rect = layout.node_bounds(cid).unwrap_or(container_rect);
-                let b =
-                    measure_node_bounds(tree, policy, config, cid, metrics, shapes, container_rect);
+                let b = measure_node_bounds(
+                    tree,
+                    policy,
+                    config,
+                    chrome,
+                    cid,
+                    metrics,
+                    shapes,
+                    container_rect,
+                );
                 extents.push(rect.axis_extent(axis));
                 mins.push(b.axis_min(axis));
                 maxs.push(b.axis_max(axis));
@@ -699,6 +819,7 @@ fn apply_splitter_delta_on_layout(
                 tree,
                 policy,
                 config,
+                chrome,
                 &children,
                 resolved,
                 metrics,
@@ -1202,6 +1323,7 @@ pub(crate) fn apply_splitter_adjustment(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
+    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
     if !solved.operable {
         return Ok(false);
     }
@@ -1371,10 +1493,11 @@ pub(crate) fn apply_splitter_adjustment(
             let left_node = child_nodes[visible_indices[vis_pos]];
             let right_node = child_nodes[visible_indices[vis_pos + 1]];
 
-            let lb =
-                measure_node_bounds(tree, policy, config, left_node, metrics, &shapes, container);
+            let lb = measure_node_bounds(
+                tree, policy, config, chrome, left_node, metrics, &shapes, container,
+            );
             let rb = measure_node_bounds(
-                tree, policy, config, right_node, metrics, &shapes, container,
+                tree, policy, config, chrome, right_node, metrics, &shapes, container,
             );
             let cur_l = layout
                 .node_bounds(left_node)

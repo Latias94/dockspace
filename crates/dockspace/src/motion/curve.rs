@@ -163,25 +163,61 @@ impl CubicBezier {
         if progress == 1.0 {
             return (1.0, self.end_slope);
         }
+
+        let parameter = self.parameter_at(progress);
+        let value = cubic_residual(self.y1, self.y2, parameter, 0.0).clamp(0.0, 1.0);
+        let slope = if parameter == 0.0 {
+            self.start_slope
+        } else if parameter == 1.0 {
+            self.end_slope
+        } else {
+            let dx = cubic_derivative(self.x1, self.x2, parameter);
+            let dy = cubic_derivative(self.y1, self.y2, parameter);
+            // A nearly vertical interior slope can exceed the finite range.
+            (dy / dx).min(f64::MAX)
+        };
+        (value, slope)
+    }
+
+    #[allow(clippy::float_cmp)]
+    fn parameter_at(self, progress: f64) -> f64 {
         let mut lower = 0.0;
         let mut upper = 1.0;
         let mut parameter = progress;
-        for _ in 0..48 {
-            parameter = f64::midpoint(lower, upper);
-            let x = cubic(self.x1, self.x2, parameter);
-            if x < progress {
+        let mut newton_steps = 6;
+        loop {
+            let error = cubic_residual(self.x1, self.x2, parameter, progress);
+            if error < 0.0 {
                 lower = parameter;
-            } else if x > progress {
+            } else if error > 0.0 {
                 upper = parameter;
             } else {
-                break;
+                return parameter;
+            }
+
+            if newton_steps > 0 {
+                newton_steps -= 1;
+                let dx = cubic_derivative(self.x1, self.x2, parameter);
+                if dx > f64::EPSILON {
+                    let next = parameter - error / dx;
+                    if next == parameter {
+                        return parameter;
+                    }
+                    if lower < next && next < upper {
+                        parameter = next;
+                        continue;
+                    }
+                }
+                newton_steps = 0;
+            }
+
+            // Positive floats are ordered by their bits. Bisect that range to
+            // reach adjacent parameters even for inputs near the subnormal range.
+            parameter = f64::from_bits(lower.to_bits().midpoint(upper.to_bits()));
+            if parameter == lower {
+                return parameter;
             }
         }
-        (
-            cubic(self.y1, self.y2, parameter),
-            cubic_derivative(self.y1, self.y2, parameter)
-                / cubic_derivative(self.x1, self.x2, parameter),
-        )
     }
 }
 
@@ -206,14 +242,43 @@ fn endpoint_slope(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<f64, CurveError>
 
 fn cubic(first: f64, second: f64, parameter: f64) -> f64 {
     let remaining = 1.0 - parameter;
-    3.0 * remaining * remaining * parameter * first
-        + 3.0 * remaining * parameter * parameter * second
+    (3.0 * remaining * remaining * first) * parameter
+        + (3.0 * remaining * second * parameter) * parameter
         + parameter * parameter * parameter
+}
+
+fn cubic_residual(first: f64, second: f64, parameter: f64, value: f64) -> f64 {
+    if first > second && (0.25..=0.75).contains(&parameter) {
+        // Reversed controls can flatten around the midpoint. Expand there to
+        // keep the small change in x when subtracting a nearby input time.
+        let offset = parameter - 0.5;
+        let complement = 1.0 - first;
+        let center = 0.375_f64.mul_add(second - complement, 0.5 - value);
+        let change = (1.0 + 3.0 * (first - second)) * offset * offset
+            + 1.5 * (complement - second) * offset
+            + 0.75 * (complement + second);
+        offset.mul_add(change, center)
+    } else if parameter > 0.5 {
+        (1.0 - value) - cubic(1.0 - second, 1.0 - first, 1.0 - parameter)
+    } else {
+        cubic(first, second, parameter) - value
+    }
 }
 
 fn cubic_derivative(first: f64, second: f64, parameter: f64) -> f64 {
     let remaining = 1.0 - parameter;
-    3.0 * (remaining * remaining * first
-        + 2.0 * remaining * parameter * (second - first)
-        + parameter * parameter * (1.0 - second))
+    let start_weight = 3.0 * remaining * remaining;
+    let end_weight = 3.0 * parameter * parameter;
+    if first > second {
+        // Express reversed controls as a sum of nonnegative terms so the
+        // derivative stays positive near an almost-flat interior tangent.
+        let centered = 1.0 - 2.0 * parameter;
+        (3.0 * centered * centered) * (first - second)
+            + start_weight * second
+            + end_weight * (1.0 - first)
+    } else {
+        start_weight * first
+            + (6.0 * remaining * parameter) * (second - first)
+            + end_weight * (1.0 - second)
+    }
 }

@@ -464,9 +464,25 @@ impl DockDocument {
                 viewport_hint: surf.viewport_hint,
             });
         }
+        let retained = (unknown_policy == UnknownKeyPolicy::Prune).then(|| {
+            let mut items = BTreeSet::new();
+            for surface in &surfaces {
+                let roots = surface
+                    .main
+                    .iter()
+                    .chain(surface.edge_docks.iter().map(|dock| &dock.root))
+                    .chain(surface.floating.iter().map(|floating| &floating.root));
+                for root in roots {
+                    collect_retained_items(&root.node, &mut items);
+                }
+            }
+            items
+        });
         let mut hidden_items = auto_hide;
         for hk in doc.hidden_keys {
-            if let Some(id) = staged_keys.id_of(&hk) {
+            if let Some(id) = staged_keys.id_of(&hk)
+                && retained.as_ref().is_none_or(|items| items.contains(&id))
+            {
                 hidden_items.insert(id);
             }
         }
@@ -486,6 +502,34 @@ impl DockDocument {
     /// Deserializes a document from JSON.
     pub fn from_json(json: &str) -> Result<Self, DockError> {
         serde_json::from_str(json).map_err(|e| DockError::Persistence(e.to_string()))
+    }
+}
+
+fn collect_retained_items(node: &DockNode, items: &mut BTreeSet<ItemId>) {
+    match node {
+        DockNode::Pane(item) => {
+            items.insert(*item);
+        }
+        DockNode::Tabs { tabs, .. } => {
+            for tab in tabs {
+                match tab {
+                    TabDecl::Item(item) => {
+                        items.insert(*item);
+                    }
+                    TabDecl::Layout { node, .. } => collect_retained_items(node, items),
+                }
+            }
+        }
+        DockNode::Split { children, .. } => {
+            for (child, _) in children {
+                collect_retained_items(child, items);
+            }
+        }
+        DockNode::Grid { children, .. } => {
+            for child in children {
+                collect_retained_items(child, items);
+            }
+        }
     }
 }
 

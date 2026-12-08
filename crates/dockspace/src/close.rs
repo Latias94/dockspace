@@ -87,7 +87,7 @@ pub enum CloseResolution {
         /// Cancelled close plan identity.
         request_id: CloseRequestId,
     },
-    /// Token was already resolved, cancelled, or belonged to an already-deleted item.
+    /// Token or its close plan is no longer valid for the current layout and policy.
     Stale,
 }
 
@@ -167,12 +167,6 @@ impl CloseManager {
             pending_tokens.insert(token, item);
             self.token_to_plan.insert(token, request_id);
         }
-        let approved_items: BTreeSet<ItemId> = items
-            .iter()
-            .copied()
-            .filter(|i| !pending_tokens.values().any(|p| p == i))
-            .collect();
-
         self.plans.insert(
             request_id,
             PendingPlan {
@@ -181,7 +175,7 @@ impl CloseManager {
                 all_items: items,
                 item_generations,
                 pending_tokens,
-                approved_items,
+                approved_items: BTreeSet::new(),
             },
         );
 
