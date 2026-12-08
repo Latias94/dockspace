@@ -25,7 +25,8 @@ use crate::layout::{
     LayoutMetrics, ResolvedGridShape, SolvedOverlay, SurfaceLayout, solve_surface,
 };
 use crate::model::{
-    DockLayout, EdgeDockSpec, ItemLocation, RootAllocation, SurfaceKind, TabMemberInfo, ZoomTarget,
+    DockLayout, EdgeDockSpec, ItemLocation, RootAllocation, SurfaceKind, TabMemberInfo,
+    ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use crate::persistence::{DockDocument, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -159,19 +160,19 @@ impl Dockspace {
                 "primary surface id does not match workspace main surface",
             ));
         }
-        let old_popouts: BTreeMap<SurfaceId, Option<PhysicalRect>> = self
+        let old_popouts: BTreeMap<SurfaceId, Option<ViewportPlacement>> = self
             .tree
             .surfaces
             .values()
             .filter(|s| s.kind == SurfaceKind::PopOut)
-            .map(|s| (s.id, s.viewport_hint))
+            .map(|s| (s.id, s.viewport_placement))
             .collect();
         let new_tree = WorkspaceTree::from_layout_with_counters(
             layout,
             self.tree.next_id(),
             self.tree.next_item_gen(),
         )?;
-        let new_popouts: Vec<(SurfaceId, Option<PhysicalRect>, Option<String>)> = new_tree
+        let new_popouts: Vec<(SurfaceId, Option<ViewportPlacement>, Option<String>)> = new_tree
             .surfaces
             .values()
             .filter(|s| s.kind == SurfaceKind::PopOut)
@@ -180,7 +181,7 @@ impl Dockspace {
                     .main_root
                     .and_then(|rid| new_tree.roots.get(&rid))
                     .and_then(|r| r.title.clone());
-                (s.id, s.viewport_hint, title)
+                (s.id, s.viewport_placement, title)
             })
             .collect();
         let new_popout_ids: BTreeSet<SurfaceId> =
@@ -201,25 +202,52 @@ impl Dockspace {
                 self.effects.push(DockEffect::CloseSurface { surface: sid });
             }
         }
-        for (sid, bounds, title) in new_popouts {
-            if let Some(&prev_bounds) = old_popouts.get(&sid) {
-                if let Some(next_bounds) = bounds
-                    && prev_bounds != Some(next_bounds)
+        for (sid, placement, title) in new_popouts {
+            if let Some(&prev_placement) = old_popouts.get(&sid) {
+                if let Some(next_placement) = placement
+                    && prev_placement != Some(next_placement)
                 {
-                    self.effects.push(DockEffect::MoveSurface {
+                    self.effects.push(DockEffect::UpdateSurfacePlacement {
                         surface: sid,
-                        bounds: next_bounds,
+                        placement: next_placement,
                     });
                 }
             } else {
                 self.effects.push(DockEffect::OpenSurface {
                     surface: sid,
-                    bounds,
+                    placement,
                     title,
                 });
             }
         }
         Ok(())
+    }
+
+    /// Emits [`DockEffect::OpenSurface`] for every durable pop-out surface currently in the workspace.
+    ///
+    /// Useful right after constructing [`Dockspace::from_layout`] from a persisted multi-window
+    /// layout so host adapters open all restored pop-out OS windows cleanly.
+    pub fn emit_open_pop_out_effects(&mut self) {
+        let popouts: Vec<(SurfaceId, Option<ViewportPlacement>, Option<String>)> = self
+            .tree
+            .surfaces
+            .values()
+            .filter(|s| s.kind == SurfaceKind::PopOut)
+            .map(|s| {
+                let title = s
+                    .main_root
+                    .and_then(|rid| self.tree.roots.get(&rid))
+                    .and_then(|r| r.title.clone());
+                (s.id, s.viewport_placement, title)
+            })
+            .collect();
+        for (surface, placement, title) in popouts {
+            self.effects.push(DockEffect::OpenSurface {
+                surface,
+                placement,
+                title,
+            });
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1217,6 +1245,24 @@ impl Dockspace {
         preferred_bounds: Option<PhysicalRect>,
         window_title: Option<String>,
     ) -> Result<SurfaceId, DockError> {
+        self.pop_out_with_placement(
+            source,
+            preferred_bounds.map(ViewportPlacement::physical),
+            window_title,
+        )
+    }
+
+    /// Moves `source` into a brand-new managed pop-out OS surface using a full DPI-aware
+    /// [`ViewportPlacement`] and emits [`DockEffect::OpenSurface`].
+    pub fn pop_out_with_placement(
+        &mut self,
+        source: DragSource,
+        preferred_placement: Option<ViewportPlacement>,
+        window_title: Option<String>,
+    ) -> Result<SurfaceId, DockError> {
+        if let Some(placement) = preferred_placement {
+            placement.validate()?;
+        }
         if self.policy.locked || !self.policy.allow_multiview {
             return Err(DockError::PolicyRejected("multiview pop-out is disabled"));
         }
@@ -1254,7 +1300,7 @@ impl Dockspace {
                 edge_docks: BTreeMap::new(),
                 contained: Vec::new(),
                 zoomed: None,
-                viewport_hint: preferred_bounds,
+                viewport_placement: preferred_placement,
             },
         );
         let report = staged.normalize();
@@ -1265,7 +1311,7 @@ impl Dockspace {
         });
         self.effects.push(DockEffect::OpenSurface {
             surface: surface_id,
-            bounds: preferred_bounds,
+            placement: preferred_placement,
             title,
         });
         self.bump_layout_version();
@@ -1490,7 +1536,8 @@ impl Dockspace {
         Ok(())
     }
 
-    /// Updates a pop-out surface's persisted desktop physical placement hint (e.g. when OS window moves).
+    /// Updates a pop-out surface's persisted desktop bounds, preserving existing coordinate space,
+    /// scale factor, and presentation state when already recorded.
     pub fn record_viewport_bounds(
         &mut self,
         surface: SurfaceId,
@@ -1500,8 +1547,39 @@ impl Dockspace {
         let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
             return Err(DockError::UnknownSurface(surface));
         };
-        surf.viewport_hint = Some(outer_bounds);
+        surf.viewport_placement = Some(match surf.viewport_placement {
+            Some(mut existing) => {
+                existing.bounds = outer_bounds;
+                existing
+            }
+            None => ViewportPlacement::physical(outer_bounds),
+        });
         Ok(())
+    }
+
+    /// Updates a pop-out surface's full cross-platform DPI-aware [`ViewportPlacement`].
+    pub fn record_viewport_placement(
+        &mut self,
+        surface: SurfaceId,
+        placement: ViewportPlacement,
+    ) -> Result<(), DockError> {
+        placement.validate()?;
+        self.tree.persistent_surface(surface)?;
+        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
+            return Err(DockError::UnknownSurface(surface));
+        };
+        surf.viewport_placement = Some(placement);
+        Ok(())
+    }
+
+    /// Returns the recorded [`ViewportPlacement`] for `surface`, if any.
+    #[must_use]
+    pub fn surface_viewport_placement(&self, surface: SurfaceId) -> Option<ViewportPlacement> {
+        self.tree
+            .surfaces
+            .get(&surface)
+            .filter(|s| s.kind != SurfaceKind::Provisional)
+            .and_then(|s| s.viewport_placement)
     }
 
     // -------------------------------------------------------------------------
@@ -2298,6 +2376,12 @@ impl Dockspace {
         let Some(drag) = self.active_drag.take() else {
             return Ok(DragCommitOutcome::NoOp);
         };
+        #[cfg(feature = "multiview")]
+        let provisional_placement = drag
+            .provisional
+            .as_ref()
+            .and_then(|p| self.tree.surfaces.get(&p.surface))
+            .and_then(|s| s.viewport_placement);
         self.cleanup_provisional(&drag);
         let Some(target) = drag.target else {
             return Ok(DragCommitOutcome::NoOp);
@@ -2464,7 +2548,9 @@ impl Dockspace {
             }
             #[cfg(feature = "multiview")]
             DragTarget::NativeTearOff { outer_bounds, .. } => {
-                let popped = self.pop_out(drag.source, Some(outer_bounds), None)?;
+                let placement = provisional_placement
+                    .unwrap_or_else(|| ViewportPlacement::physical(outer_bounds));
+                let popped = self.pop_out_with_placement(drag.source, Some(placement), None)?;
                 self.effects
                     .push(DockEffect::ActivateSurface { surface: popped });
                 Ok(DragCommitOutcome::PoppedOut(popped))

@@ -1,14 +1,16 @@
 //! Mountable GPUI surface views (`DockSurfaceView` for main/pop-out windows,
 //! and `ProvisionalDragView` for translucent live tear-off previews).
 
-use dockspace::{DragSource, PhysicalRect, SurfaceId, SurfaceKind};
+use dockspace::{
+    DragSource, PhysicalRect, SurfaceId, SurfaceKind, ViewportPlacement, ViewportWindowState,
+};
 use gpui::{
     Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, WindowId, div,
 };
 
 use crate::element::DockspaceElement;
-use crate::multiview_bridge::viewport_bounds;
+use crate::multiview_bridge::viewport_placement;
 #[cfg(feature = "native-multiview")]
 use crate::multiview_bridge::{configure_provisional_window, move_window, set_window_visible};
 use crate::panel::DockPanelHandle;
@@ -27,7 +29,7 @@ pub struct DockSurfaceView {
     focus_handle: FocusHandle,
     _subscription: Subscription,
     window_subscriptions: Option<(WindowId, Subscription, Subscription)>,
-    last_viewport_bounds: Option<PhysicalRect>,
+    last_viewport_placement: Option<ViewportPlacement>,
 }
 
 impl DockSurfaceView {
@@ -47,7 +49,7 @@ impl DockSurfaceView {
             focus_handle: cx.focus_handle().tab_stop(false),
             _subscription: subscription,
             window_subscriptions: None,
-            last_viewport_bounds: None,
+            last_viewport_placement: None,
         }
     }
 
@@ -61,16 +63,30 @@ impl DockSurfaceView {
         {
             return;
         }
-        let Some(bounds) = viewport_bounds(window) else {
+        let Some(placement) = viewport_placement(window) else {
+            // Minimized / iconified window: keep the previously recorded normal placement untouched.
             return;
         };
-        if self.last_viewport_bounds != Some(bounds) {
+        #[cfg(not(feature = "native-multiview"))]
+        let placement = {
+            let mut p = placement;
+            if p.state == ViewportWindowState::Maximized
+                && let Some(prev) = self.last_viewport_placement
+                && prev.state == ViewportWindowState::Normal
+            {
+                p.bounds = prev.bounds;
+            }
+            p
+        };
+        #[cfg(feature = "native-multiview")]
+        let _ = ViewportWindowState::Normal;
+        if self.last_viewport_placement != Some(placement) {
             let result = self.workspace.update(cx, |ws, _| {
                 ws.dockspace_mut()
-                    .record_viewport_bounds(self.surface, bounds)
+                    .record_viewport_placement(self.surface, placement)
             });
             if result.is_ok() {
-                self.last_viewport_bounds = Some(bounds);
+                self.last_viewport_placement = Some(placement);
             }
         }
     }
@@ -107,7 +123,7 @@ impl Render for DockSurfaceView {
             });
             let bounds = cx.observe_window_bounds(window, Self::record_viewport_bounds);
             self.window_subscriptions = Some((window_id, activation, bounds));
-            self.last_viewport_bounds = None;
+            self.last_viewport_placement = None;
             self.record_viewport_bounds(window, cx);
         }
 

@@ -13,7 +13,7 @@ use dockspace::{
     FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection,
     LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, ResizeEdge, RootId,
     SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot,
-    TabKey, ZoomTarget,
+    TabKey, ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -25,12 +25,13 @@ use gpui::{
     Window, WindowId, WindowOptions, point, px,
 };
 
-use crate::multiview_bridge::{
-    SurfaceWindowRegistry, logical_to_bounds, point_to_logical, pop_out_window_options,
-    programmatic_pop_out_bounds, provisional_window_options,
-};
 #[cfg(feature = "native-multiview")]
-use crate::multiview_bridge::{move_window, sample_desktop_drag};
+use crate::multiview_bridge::sample_desktop_drag;
+use crate::multiview_bridge::{
+    SurfaceWindowRegistry, apply_window_placement, invalidate_monitor_cache, logical_to_bounds,
+    point_to_logical, pop_out_window_options, programmatic_pop_out_placement,
+    provisional_window_options,
+};
 use crate::panel::{DockPanel, DockPanelHandle};
 use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
 use crate::view::{DockSurfaceView, ProvisionalDragView};
@@ -298,13 +299,24 @@ impl EventEmitter<DockEvent> for DockWorkspace {}
 
 impl DockWorkspace {
     /// Creates a new [`DockWorkspace`] entity initialized with `layout` and `policy`.
+    ///
+    /// If `layout` already contains durable pop-out surfaces (for example after restoring a
+    /// multi-window [`DockDocument`]), their OS windows are automatically opened on the next
+    /// deferred GPUI tick.
     pub fn new(
         layout: DockLayout,
         policy: DockPolicy,
         cx: &mut App,
     ) -> Result<Entity<Self>, DockError> {
-        let dockspace = Dockspace::from_layout(layout, policy)?;
-        Ok(cx.new(|cx| {
+        let mut dockspace = Dockspace::from_layout(layout, policy)?;
+        let has_initial_pop_outs = dockspace
+            .surfaces()
+            .into_iter()
+            .any(|s| dockspace.surface_kind(s) == Some(SurfaceKind::PopOut));
+        if has_initial_pop_outs {
+            dockspace.emit_open_pop_out_effects();
+        }
+        let entity = cx.new(|cx| {
             let weak_closed = cx.weak_entity();
             let window_closed_sub = cx.on_window_closed(move |cx, window_id| {
                 if let Some(ws) = weak_closed.upgrade() {
@@ -391,7 +403,16 @@ impl DockWorkspace {
                 surface_open_error_handler: None,
                 _subscriptions: vec![window_closed_sub, keystroke_sub],
             }
-        }))
+        });
+        if has_initial_pop_outs {
+            let weak = entity.downgrade();
+            cx.defer(move |cx| {
+                if let Some(ws) = weak.upgrade() {
+                    ws.update(cx, Self::sync_and_notify);
+                }
+            });
+        }
+        Ok(entity)
     }
 
     /// Replaces the chrome skin used across all surfaces of this workspace.
@@ -554,6 +575,16 @@ impl DockWorkspace {
             let (visible, passthrough) = view.read(cx).requested_state();
             Some((record.handle, visible, passthrough))
         })
+    }
+
+    /// Returns the most recent [`ViewportPlacement`] applied programmatically to a live window
+    /// hosting `surface` (via `OpenSurface`, `UpdateSurfacePlacement`, or `MoveSurface`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn last_applied_surface_placement(&self, surface: SurfaceId) -> Option<ViewportPlacement> {
+        self.windows
+            .get(surface)
+            .and_then(|record| record.last_applied_placement)
     }
 
     /// Registers a concrete GPUI panel entity under `item`.
@@ -1034,6 +1065,38 @@ impl DockWorkspace {
         Ok(id)
     }
 
+    fn preferred_pop_out_logical_rect(
+        source_bounds: Option<LogicalRect>,
+        min_sizing: Option<PaneSizing>,
+        origin: (f64, f64),
+        fallback: (f64, f64),
+    ) -> LogicalRect {
+        let min_w = min_sizing
+            .map_or(360.0_f64, |s| {
+                s.width()
+                    .preferred()
+                    .unwrap_or_else(|| s.width().minimum())
+                    .max(360.0)
+            })
+            .min(960.0);
+        let min_h = min_sizing
+            .map_or(260.0_f64, |s| {
+                s.height()
+                    .preferred()
+                    .unwrap_or_else(|| s.height().minimum())
+                    .max(260.0)
+            })
+            .min(720.0);
+        let (w, h) = source_bounds.map_or(fallback, |r| {
+            (
+                r.width().clamp(min_w, 960.0),
+                r.height().clamp(min_h, 720.0),
+            )
+        });
+        LogicalRect::new(origin.0, origin.1, w.max(min_w), h.max(min_h))
+            .unwrap_or_else(|_| LogicalRect::new(140.0, 120.0, 560.0, 420.0).expect("valid bounds"))
+    }
+
     /// Pops one tab out into a new OS window (emits [`DockEffect::OpenSurface`]).
     pub fn pop_out_tab(
         &mut self,
@@ -1043,12 +1106,14 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<SurfaceId, DockError> {
         let title = self.title_for_tab_key(key, cx);
-        let preferred = programmatic_pop_out_bounds(
-            LogicalRect::new(140.0, 120.0, 560.0, 420.0).expect("valid pop-out bounds"),
-            window,
-            cx,
-        );
-        let surface = self.dockspace.pop_out(
+        let min_sizing = key
+            .item()
+            .and_then(|id| self.panels.get(&id))
+            .map(|h| h.sizing(cx));
+        let logical =
+            Self::preferred_pop_out_logical_rect(None, min_sizing, (140.0, 120.0), (560.0, 420.0));
+        let preferred = programmatic_pop_out_placement(logical, window, cx);
+        let surface = self.dockspace.pop_out_with_placement(
             DragSource::Tab {
                 tabs: tabs_node,
                 key,
@@ -1068,12 +1133,20 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<SurfaceId, DockError> {
         let title = self.title_for_floating(floating, cx);
-        let preferred = programmatic_pop_out_bounds(
-            LogicalRect::new(160.0, 140.0, 580.0, 440.0).expect("valid pop-out bounds"),
-            window,
-            cx,
+        let source_bounds = self
+            .last_layouts
+            .values()
+            .flat_map(|l| l.contained.iter())
+            .find(|f| f.id == floating)
+            .map(|f| f.outer_bounds);
+        let logical = Self::preferred_pop_out_logical_rect(
+            source_bounds,
+            None,
+            (160.0, 140.0),
+            (580.0, 440.0),
         );
-        let surface = self.dockspace.pop_out(
+        let preferred = programmatic_pop_out_placement(logical, window, cx);
+        let surface = self.dockspace.pop_out_with_placement(
             DragSource::Floating(floating),
             preferred,
             Some(title.to_string()),
@@ -1427,6 +1500,7 @@ impl DockWorkspace {
             start_pos,
             title,
         });
+        invalidate_monitor_cache();
         self.active_gesture_surface = Some(surface);
         self.last_pointer_state = Some((surface, start_pos, true));
     }
@@ -1520,6 +1594,7 @@ impl DockWorkspace {
         if self.dockspace.cancel_drag() {
             cancelled = true;
         }
+        invalidate_monitor_cache();
         self.active_gesture_surface = None;
         self.active_floating_move = None;
         self.active_resize_cursor = None;
@@ -1702,9 +1777,35 @@ impl DockWorkspace {
         }
     }
 
+    /// Closes all open pop-out and provisional OS windows owned by this workspace (for example
+    /// from a main-window `on_window_should_close` hook in single-main-window desktop apps).
+    ///
+    /// Durable pop-out surfaces remain alive when only the main window closes unless the host
+    /// explicitly invokes this method.
+    pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        let _ = self.cancel_active_gestures(cx);
+        let primary = self.dockspace.primary_surface();
+        let handles = self.windows.drain_non_primary_handles(primary);
+        self.last_layouts.retain(|&s, _| s == primary);
+        self.surface_geometries.retain(|&s, _| s == primary);
+        self.measured_tab_bars.retain(|&s, _| s == primary);
+        if !handles.is_empty() {
+            cx.defer(move |cx| {
+                for handle in handles {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            });
+        }
+    }
+
     fn handle_window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
         let removed_surfaces = self.windows.remove_by_window_id(window_id);
+        let primary = self.dockspace.primary_surface();
+        let primary_open = self.windows.get(primary).is_some();
         let mut cancel_needed = false;
+        let mut recovered_orphan = false;
         for surface in removed_surfaces {
             self.last_layouts.remove(&surface);
             self.surface_geometries.remove(&surface);
@@ -1717,9 +1818,23 @@ impl DockWorkspace {
             {
                 cancel_needed = true;
             }
+            if surface != primary
+                && primary_open
+                && self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut)
+            {
+                // The OS pop-out window disappeared without `dockspace` closing the surface
+                // (e.g., WM force-close or custom `PopOutWindowFactory` omitting `on_window_should_close`).
+                // Recover its panels back to the open primary surface so no items are ever orphaned.
+                if self.dockspace.recover_surface_to_primary(surface).is_ok() {
+                    recovered_orphan = true;
+                }
+            }
         }
         if cancel_needed {
             let _ = self.cancel_active_gestures(cx);
+        }
+        if recovered_orphan {
+            self.sync_and_notify(cx);
         }
     }
 
@@ -2158,6 +2273,7 @@ impl DockWorkspace {
             }
             self.drag_pointer = None;
             self.active_drag_modifiers = DragModifiers::default();
+            invalidate_monitor_cache();
             self.sync_and_notify(cx);
             self.active_drag_title = SharedString::default();
         }
@@ -2491,7 +2607,7 @@ fn execute_deferred_effects(
         match effect {
             DockEffect::OpenSurface {
                 surface,
-                bounds,
+                placement,
                 title,
             } => {
                 // Idempotency: if a live GPUI window already hosts `surface`, reuse & sync it
@@ -2499,15 +2615,19 @@ fn execute_deferred_effects(
                 if let Some(existing) = workspace.read(cx).windows.get(surface).cloned() {
                     let still_alive = existing
                         .handle
-                        .update(cx, |_, window, _| {
+                        .update(cx, |_, window, cx| {
                             window.activate_window();
-                            #[cfg(feature = "native-multiview")]
-                            if let Some(bounds) = bounds {
-                                move_window(window, bounds);
+                            if let Some(placement) = placement {
+                                apply_window_placement(window, placement, cx);
                             }
                         })
                         .is_ok();
                     if still_alive {
+                        if let Some(placement) = placement {
+                            workspace.update(cx, |ws, _| {
+                                ws.windows.set_last_applied_placement(surface, placement);
+                            });
+                        }
                         continue;
                     }
                     workspace.update(cx, |ws, _| {
@@ -2515,7 +2635,7 @@ fn execute_deferred_effects(
                     });
                 }
 
-                let options = pop_out_window_options(bounds, title.as_deref(), cx);
+                let options = pop_out_window_options(placement, title.as_deref(), cx);
                 let custom_factory = workspace.read(cx).pop_out_window_factory.clone();
                 let open_result: Result<AnyWindowHandle, String> = if let Some(factory) =
                     custom_factory
@@ -2541,6 +2661,9 @@ fn execute_deferred_effects(
                     Ok(handle) => {
                         workspace.update(cx, |ws, cx| {
                             ws.windows.insert_opened(surface, handle, None, cx);
+                            if let Some(placement) = placement {
+                                ws.windows.set_last_applied_placement(surface, placement);
+                            }
                         });
                     }
                     Err(err_msg) => {
@@ -2606,9 +2729,37 @@ fn execute_deferred_effects(
                 }
             }
             DockEffect::MoveSurface { surface, bounds } => {
-                update_provisional(&workspace, surface, cx, |view, window, _| {
+                if !update_provisional(&workspace, surface, cx, |view, window, _| {
                     view.move_to(bounds, window);
-                });
+                }) && let Some(rec) = workspace.read(cx).windows.get(surface).cloned()
+                {
+                    let placement = ViewportPlacement::physical(bounds);
+                    if rec
+                        .handle
+                        .update(cx, |_, window, cx| {
+                            apply_window_placement(window, placement, cx);
+                        })
+                        .is_ok()
+                    {
+                        workspace.update(cx, |ws, _| {
+                            ws.windows.set_last_applied_placement(surface, placement);
+                        });
+                    }
+                }
+            }
+            DockEffect::UpdateSurfacePlacement { surface, placement } => {
+                if let Some(rec) = workspace.read(cx).windows.get(surface).cloned()
+                    && rec
+                        .handle
+                        .update(cx, |_, window, cx| {
+                            apply_window_placement(window, placement, cx);
+                        })
+                        .is_ok()
+                {
+                    workspace.update(cx, |ws, _| {
+                        ws.windows.set_last_applied_placement(surface, placement);
+                    });
+                }
             }
             DockEffect::SetSurfaceVisible { surface, visible } => {
                 update_provisional(&workspace, surface, cx, |view, window, cx| {

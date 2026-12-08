@@ -171,7 +171,57 @@ pub fn desktop_cursor_position() -> Option<PhysicalPoint> {
     }
 }
 
-/// Returns the borrowed window's outer frame bounds in desktop coordinates.
+/// Current native OS window presentation state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NativeWindowState {
+    /// Standard floating/windowed state.
+    #[default]
+    Normal,
+    /// Minimized / iconified / hidden from the desktop.
+    Minimized,
+    /// Maximized / zoomed to the monitor work area.
+    Maximized,
+}
+
+/// Durable desktop placement snapshot of a native OS window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeWindowPlacement {
+    /// Restored (normal, non-minimized, non-maximized) outer window bounds in desktop coordinates.
+    pub normal_bounds: PhysicalRect,
+    /// Current OS presentation state (`Normal`, `Minimized`, or `Maximized`).
+    pub state: NativeWindowState,
+    /// `true` when `normal_bounds` uses logical points (`AppKit`), `false` when physical pixels (Win32/X11).
+    pub desktop_coordinates_are_logical: bool,
+}
+
+/// Returns the borrowed window's durable desktop placement and presentation state.
+#[must_use]
+pub fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::window_placement(handle)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::window_placement(handle)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::window_placement(handle)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// Returns the borrowed window's visible outer frame bounds in desktop coordinates,
+/// returning `None` when the window is minimized/iconified.
 #[must_use]
 pub fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
     #[cfg(target_os = "windows")]
@@ -298,6 +348,38 @@ pub fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
     )))]
     {
         let _ = (handle, visible);
+        false
+    }
+}
+
+/// Configures a provisional live tear-off preview window as click-through, non-activating,
+/// elevated above sibling windows (and visible across macOS Spaces / fullscreen), positioned at
+/// `(outer_origin, outer_size)`, and shown or hidden without stealing activation focus.
+pub fn configure_provisional_window(
+    handle: WindowHandle<'_>,
+    outer_origin: PhysicalPoint,
+    outer_size: PhysicalSize,
+    visible: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::configure_provisional_window(handle, outer_origin, outer_size, visible)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::configure_provisional_window(handle, outer_origin, outer_size, visible)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::configure_provisional_window(handle, outer_origin, outer_size, visible)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (handle, outer_origin, outer_size, visible);
         false
     }
 }

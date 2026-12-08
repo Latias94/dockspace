@@ -1280,11 +1280,12 @@ proptest! {
     #[cfg(feature = "serde")]
     #[test]
     fn adversarial_dock_document_json_never_panics_and_preserves_state_on_error(
-        mutation in 0u8..6,
-        invalid_schema in prop_oneof![Just(0u32), Just(1), Just(2), Just(4), Just(999)],
+        mutation in 0u8..9,
+        invalid_schema in prop_oneof![Just(0u32), Just(1), Just(2), Just(3), Just(5), Just(999)],
         bad_weight in -10.0f64..=0.0,
         policy_idx in 0u8..3,
     ) {
+        use dockspace::PersistenceError;
         use serde_json::json;
 
         let baseline = DockLayout::single(DockNode::equal_split(
@@ -1300,28 +1301,34 @@ proptest! {
         )).unwrap();
         let original = ds.save_document(&keys, None).unwrap();
         let mut json = serde_json::to_value(&original).unwrap();
+        let main_root_idx = json["surfaces"][0]["main"]["root"].as_u64().unwrap() as usize;
+        let drawer_root_idx = json["surfaces"][0]["edge_docks"][0]["root"]["root"].as_u64().unwrap() as usize;
+        let second_child_idx = json["nodes"][main_root_idx]["children"][1].as_u64().unwrap() as usize;
+        let first_child_idx = json["nodes"][main_root_idx]["children"][0].as_u64().unwrap() as usize;
         // The known but unbound key would allocate a new ID during several failed restores.
-        json["surfaces"][0]["edge_docks"][0]["root"]["node"]["Pane"] = json!("unbound");
+        json["nodes"][drawer_root_idx]["item"] = json!("unbound");
         let expected = match mutation {
             0 => {
                 json["schema_version"] = json!(invalid_schema);
-                DockError::UnsupportedSchemaVersion {
+                DockError::Persistence(PersistenceError::UnsupportedVersion {
                     found: invalid_schema,
-                    max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
-                }
+                    supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+                })
             }
             1 => {
-                json["surfaces"][0]["main"]["node"]["Split"]["children"][0][1] = json!(bad_weight);
+                json["nodes"][main_root_idx]["weights"] = json!([bad_weight, 1.0]);
                 DockError::InvalidWeights
             }
             2 => {
-                json["surfaces"][0]["main"]["node"]["Split"]["children"][1][0]["Pane"] = json!("a");
+                json["nodes"][second_child_idx]["item"] = json!("a");
                 DockError::DuplicateItem(ItemId::new(1))
             }
             3 => {
+                let extra_idx = json["nodes"].as_array().unwrap().len();
+                json["nodes"].as_array_mut().unwrap().push(json!({ "k": "pane", "item": "second-drawer" }));
                 let mut duplicate = json["surfaces"][0]["edge_docks"][0].clone();
                 duplicate["root"]["id"] = json!(11);
-                duplicate["root"]["node"]["Pane"] = json!("second-drawer");
+                duplicate["root"]["root"] = json!(extra_idx);
                 json["surfaces"][0]["edge_docks"].as_array_mut().unwrap().push(duplicate);
                 DockError::InvalidLayout("duplicate edge dock side on surface")
             }
@@ -1329,14 +1336,29 @@ proptest! {
                 json["surfaces"][0]["edge_docks"][0]["size"] = json!(-20.0);
                 DockError::InvalidLayout("invalid edge dock size limits")
             }
-            _ => {
-                json["surfaces"][0]["main"]["node"] = json!({
-                    "Grid": {
-                        "shape": { "Fixed": { "rows": 1, "columns": 1 } },
-                        "children": [{ "Pane": "a" }, { "Pane": "b" }]
-                    }
+            5 => {
+                json["nodes"][main_root_idx] = json!({
+                    "k": "grid",
+                    "shape": { "Fixed": { "rows": 1, "columns": 1 } },
+                    "children": [first_child_idx, second_child_idx]
                 });
                 DockError::InvalidLayout("grid children exceed fixed grid capacity")
+            }
+            6 => {
+                json["nodes"][main_root_idx]["children"] = json!([first_child_idx, main_root_idx]);
+                DockError::Persistence(PersistenceError::CycleDetected { index: main_root_idx })
+            }
+            7 => {
+                json["nodes"][main_root_idx]["children"] = json!([first_child_idx, first_child_idx]);
+                DockError::Persistence(PersistenceError::AliasedNodeRef { index: first_child_idx })
+            }
+            _ => {
+                let oob = json["nodes"].as_array().unwrap().len() + 7;
+                json["nodes"][main_root_idx]["children"] = json!([first_child_idx, oob]);
+                DockError::Persistence(PersistenceError::InvalidNodeRef {
+                    index: oob,
+                    node_count: json["nodes"].as_array().unwrap().len(),
+                })
             }
         };
         let doc: DockDocument = serde_json::from_str(&json.to_string()).expect("valid document JSON");

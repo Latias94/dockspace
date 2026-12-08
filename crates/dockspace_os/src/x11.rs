@@ -12,12 +12,14 @@ use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, GetGeometryReply,
-    GetPropertyReply, MapState, Rectangle, Timestamp, Window,
+    GetPropertyReply, MapState, Rectangle, StackMode, Timestamp, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
 
-use crate::{NativeMonitor, NativeWindowKey, PlatformCapabilities};
+use crate::{
+    NativeMonitor, NativeWindowKey, NativeWindowPlacement, NativeWindowState, PlatformCapabilities,
+};
 
 struct X11Connection {
     conn: RustConnection,
@@ -168,23 +170,79 @@ fn frame_extents(conn: &RustConnection, window: Window) -> Result<Option<[u32; 4
     }))
 }
 
+fn parse_net_wm_state(
+    states: &[Atom],
+    hidden: Option<Atom>,
+    max_h: Option<Atom>,
+    max_v: Option<Atom>,
+) -> NativeWindowState {
+    if hidden.is_some_and(|atom| states.contains(&atom)) {
+        return NativeWindowState::Minimized;
+    }
+    if max_h.is_some_and(|atom| states.contains(&atom))
+        && max_v.is_some_and(|atom| states.contains(&atom))
+    {
+        return NativeWindowState::Maximized;
+    }
+    NativeWindowState::Normal
+}
+
+fn net_wm_state(conn: &RustConnection, window: Window) -> Result<NativeWindowState, ReplyError> {
+    let Some(prop) = named_property(conn, window, b"_NET_WM_STATE", AtomEnum::ATOM, 0, 32)? else {
+        return Ok(NativeWindowState::Normal);
+    };
+    let states: Vec<Atom> = prop.value32().map(Iterator::collect).unwrap_or_default();
+    if states.is_empty() {
+        return Ok(NativeWindowState::Normal);
+    }
+    let hidden = named_atom(conn, b"_NET_WM_STATE_HIDDEN")?;
+    let max_h = named_atom(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+    let max_v = named_atom(conn, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+    Ok(parse_net_wm_state(&states, hidden, max_h, max_v))
+}
+
+fn raw_outer_bounds(
+    conn: &RustConnection,
+    window: Window,
+) -> Result<Option<PhysicalRect>, ReplyError> {
+    let Some((origin, geom)) = client_geometry(conn, window)? else {
+        return Ok(None);
+    };
+    let client = PhysicalRect::new(
+        origin.x(),
+        origin.y(),
+        f64::from(geom.width),
+        f64::from(geom.height),
+    );
+    let extents = frame_extents(conn, window)?.unwrap_or([u32::from(geom.border_width); 4]);
+    Ok(client
+        .ok()
+        .and_then(|client| expand_client_bounds(client, extents)))
+}
+
 pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
     let window = extract_x11_window(handle)?;
     with_connection(|x11| {
-        let Some((origin, geom)) = client_geometry(&x11.conn, window)? else {
+        if net_wm_state(&x11.conn, window)? == NativeWindowState::Minimized {
+            return Ok(None);
+        }
+        raw_outer_bounds(&x11.conn, window)
+    })
+    .flatten()
+}
+
+pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+    let window = extract_x11_window(handle)?;
+    with_connection(|x11| {
+        let state = net_wm_state(&x11.conn, window)?;
+        let Some(normal_bounds) = raw_outer_bounds(&x11.conn, window)? else {
             return Ok(None);
         };
-        let client = PhysicalRect::new(
-            origin.x(),
-            origin.y(),
-            f64::from(geom.width),
-            f64::from(geom.height),
-        );
-        let extents =
-            frame_extents(&x11.conn, window)?.unwrap_or([u32::from(geom.border_width); 4]);
-        Ok(client
-            .ok()
-            .and_then(|client| expand_client_bounds(client, extents)))
+        Ok(Some(NativeWindowPlacement {
+            normal_bounds,
+            state,
+            desktop_coordinates_are_logical: false,
+        }))
     })
     .flatten()
 }
@@ -254,6 +312,36 @@ pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> boo
             x11.conn.unmap_window(win)
         };
         request?.check()
+    })
+    .is_some()
+}
+
+pub(crate) fn configure_provisional_window(
+    handle: WindowHandle<'_>,
+    outer_origin: PhysicalPoint,
+    outer_size: PhysicalSize,
+    visible: bool,
+) -> bool {
+    if !set_hit_test_passthrough(handle, true) {
+        return false;
+    }
+    let Some(win) = extract_x11_window(handle) else {
+        return false;
+    };
+    let aux = ConfigureWindowAux::new()
+        .x(outer_origin.x().round() as i32)
+        .y(outer_origin.y().round() as i32)
+        .width(outer_size.width().round().max(1.0) as u32)
+        .height(outer_size.height().round().max(1.0) as u32)
+        .stack_mode(StackMode::ABOVE);
+    with_connection(|x11| {
+        x11.conn.configure_window(win, &aux)?.check()?;
+        let vis = if visible {
+            x11.conn.map_window(win)
+        } else {
+            x11.conn.unmap_window(win)
+        };
+        vis?.check()
     })
     .is_some()
 }
@@ -713,6 +801,26 @@ mod tests {
         assert_eq!(
             find_frame_client(10, &no_clients, no_wm_state, children).unwrap(),
             10
+        );
+    }
+
+    #[test]
+    fn net_wm_state_parsing_distinguishes_hidden_maximized_and_normal() {
+        assert_eq!(
+            parse_net_wm_state(&[1, 2, 3], Some(1), Some(2), Some(3)),
+            NativeWindowState::Minimized
+        );
+        assert_eq!(
+            parse_net_wm_state(&[2, 3], Some(1), Some(2), Some(3)),
+            NativeWindowState::Maximized
+        );
+        assert_eq!(
+            parse_net_wm_state(&[2], Some(1), Some(2), Some(3)),
+            NativeWindowState::Normal
+        );
+        assert_eq!(
+            parse_net_wm_state(&[], Some(1), Some(2), Some(3)),
+            NativeWindowState::Normal
         );
     }
 }

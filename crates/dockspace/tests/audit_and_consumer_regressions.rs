@@ -3251,10 +3251,10 @@ fn persistence_typed_schema_version_error_json_slice_and_unbind() {
     let err = doc.migrate_to_current().unwrap_err();
     assert_eq!(
         err,
-        DockError::UnsupportedSchemaVersion {
+        DockError::Persistence(dockspace::PersistenceError::UnsupportedVersion {
             found: DOCK_DOCUMENT_SCHEMA_VERSION + 99,
-            max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
-        }
+            supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+        })
     );
 }
 
@@ -3662,4 +3662,248 @@ fn local_five_way_compass_polar_quadrant_eliminates_diagonal_gap_flicker() {
         st_t.target
     );
     ds.cancel_drag();
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn persistence_v4_flat_arena_handles_200_deep_splits_and_50_pane_size_budget() {
+    use dockspace::{DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, ItemKeyMap};
+
+    fn build_balanced(start: u64, count: u64, depth: usize, keys: &mut ItemKeyMap) -> DockNode {
+        if count == 1 {
+            keys.bind(item(start), format!("pane/{start}")).unwrap();
+            return DockNode::tabs([item(start)]);
+        }
+        let left = count / 2;
+        let axis = if depth.is_multiple_of(2) {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        };
+        DockNode::equal_split(
+            axis,
+            [
+                build_balanced(start, left, depth + 1, keys),
+                build_balanced(start + left, count - left, depth + 1, keys),
+            ],
+        )
+        .unwrap()
+    }
+
+    // 1. 200-level deep linear split chain (nested JSON would hit serde_json's 128 recursion limit at ~31 splits!).
+    let mut keys = ItemKeyMap::new();
+    let mut deep = DockNode::pane(item(1));
+    keys.bind(item(1), "deep/1").unwrap();
+    for i in 2..=201u64 {
+        keys.bind(item(i), format!("deep/{i}")).unwrap();
+        let axis = if i % 2 == 0 {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        };
+        deep = DockNode::split(axis, [(deep, 0.4), (DockNode::pane(item(i)), 0.6)]).unwrap();
+    }
+    let deep_ds = Dockspace::from_layout(DockLayout::single(deep), DockPolicy::new()).unwrap();
+    let deep_doc = deep_ds.save_document(&keys, Some(1)).unwrap();
+    assert_eq!(deep_doc.schema_version, DOCK_DOCUMENT_SCHEMA_VERSION);
+    let compact = deep_doc.to_json().unwrap();
+    let pretty = deep_doc.to_json_pretty().unwrap();
+    let bytes = deep_doc.to_json_bytes().unwrap();
+    assert_eq!(compact.as_bytes(), bytes.as_slice());
+
+    let parsed_compact = DockDocument::from_json(&compact).unwrap();
+    let parsed_pretty = DockDocument::from_json(&pretty).unwrap();
+    let parsed_slice = DockDocument::from_json_slice(&bytes).unwrap();
+    assert_eq!(parsed_compact, deep_doc);
+    assert_eq!(parsed_pretty, deep_doc);
+    assert_eq!(parsed_slice, deep_doc);
+
+    let mut restore_keys = ItemKeyMap::new();
+    let (restored_layout, report) = parsed_compact
+        .into_layout(&mut restore_keys, |_| true)
+        .unwrap();
+    assert_eq!(report.unknown_keys, []);
+    let restored_ds = Dockspace::from_layout(restored_layout, DockPolicy::new()).unwrap();
+    assert_eq!(restored_ds.all_items().len(), 201);
+
+    // 2. 50-pane balanced split size budget gate (v3 pretty JSON bloated to 67,016 bytes!).
+    let mut keys50 = ItemKeyMap::new();
+    let tree50 = build_balanced(1, 50, 0, &mut keys50);
+    let ds50 = Dockspace::from_layout(DockLayout::single(tree50), DockPolicy::new()).unwrap();
+    let doc50 = ds50.save_document(&keys50, None).unwrap();
+    let compact50 = doc50.to_json().unwrap();
+    let pretty50 = doc50.to_json_pretty().unwrap();
+    assert!(
+        compact50.len() < 6_000,
+        "50-pane compact JSON exceeded 6 KB budget: {} bytes",
+        compact50.len()
+    );
+    assert!(
+        pretty50.len() < 16_000,
+        "50-pane pretty JSON exceeded 16 KB budget: {} bytes",
+        pretty50.len()
+    );
+    // Uniform split weights must be omitted completely from JSON.
+    assert!(
+        !compact50.contains("\"weights\""),
+        "uniform split weights should be omitted from v4 JSON"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn persistence_v4_typed_errors_edge_policy_and_cross_platform_viewport_placement() {
+    use dockspace::{
+        DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, DockSurface, EdgeDockPolicy, EdgeDockSpec,
+        ItemKeyMap, PersistenceError, ViewportCoordinateSpace, ViewportPlacement,
+        ViewportWindowState,
+    };
+
+    // 1. Default edge dock omits policy fields; custom edge dock preserves overrides; apply_edge_dock_policy updates cleanly.
+    let mut keys = ItemKeyMap::new();
+    keys.bind(item(1), "main/editor").unwrap();
+    keys.bind(item(2), "drawer/left").unwrap();
+    keys.bind(item(3), "pop/inspector").unwrap();
+
+    let pop_placement = ViewportPlacement::new(
+        PhysicalRect::new(140.0, 120.0, 560.0, 420.0).unwrap(),
+        ViewportCoordinateSpace::Logical,
+        2.0,
+        ViewportWindowState::Maximized,
+    )
+    .unwrap();
+    let mut layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1)])),
+        )
+        .with_edge_dock(EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+            260.0,
+        )),
+        DockSurface::new(
+            SurfaceId::new(2),
+            DockRoot::new(RootId::new(20), DockNode::pane(item(3))).with_title("Inspector"),
+        )
+        .with_viewport_placement(pop_placement),
+    ])
+    .unwrap();
+
+    let doc = DockDocument::from_layout(&layout, &keys, Some(7)).unwrap();
+    let json = doc.to_json().unwrap();
+    // Default EdgeDockPolicy fields must be omitted when unchanged!
+    assert!(!json.contains("\"collapsible\""));
+    assert!(!json.contains("\"min_size\""));
+    assert!(!json.contains("\"max_size\""));
+    assert!(!json.contains("\"collapsed_strip_extent\""));
+    assert!(!json.contains("\"auto_collapse_below_main_min\""));
+    assert!(json.contains("\"space\":\"logical\""));
+    assert!(json.contains("\"scale\":2.0"));
+    assert!(json.contains("\"state\":\"maximized\""));
+
+    let restored_doc = DockDocument::from_json(&json).unwrap();
+    let (mut restored_layout, _) = restored_doc.into_layout(&mut keys, |_| true).unwrap();
+    assert_eq!(
+        restored_layout.surfaces[1].viewport_placement,
+        Some(pop_placement)
+    );
+
+    // Host ships a new app constraint: min_size = 280, max_size = Some(400), non-collapsible.
+    // Applying policy clamps saved size (260 -> 280) and forces open without touching drawer root.
+    let updated = restored_layout
+        .apply_edge_dock_policy(
+            MAIN_SURFACE,
+            DockSide::Left,
+            EdgeDockPolicy {
+                collapsible: false,
+                min_size: 280.0,
+                max_size: Some(400.0),
+                collapsed_strip_extent: 0.0,
+                auto_collapse_below_main_min: true,
+            },
+        )
+        .unwrap();
+    assert!(updated);
+    let edge = &restored_layout.surfaces[0].edge_docks[0];
+    assert_eq!(edge.size, 280.0);
+    assert_eq!(edge.min_size, 280.0);
+    assert_eq!(edge.max_size, Some(400.0));
+    assert!(!edge.collapsible);
+    assert!(edge.auto_collapse_below_main_min);
+
+    // 2. Startup emit_open_pop_out_effects + reset_layout UpdateSurfacePlacement.
+    let mut ds = Dockspace::from_layout(layout.clone(), DockPolicy::new()).unwrap();
+    assert_eq!(ds.drain_effects(), []);
+    ds.emit_open_pop_out_effects();
+    let startup_effects = ds.drain_effects();
+    assert_eq!(startup_effects.len(), 1);
+    assert_eq!(
+        startup_effects[0],
+        DockEffect::OpenSurface {
+            surface: SurfaceId::new(2),
+            placement: Some(pop_placement),
+            title: Some("Inspector".into()),
+        }
+    );
+
+    let moved_placement = ViewportPlacement::new(
+        PhysicalRect::new(300.0, 220.0, 640.0, 480.0).unwrap(),
+        ViewportCoordinateSpace::Physical,
+        1.5,
+        ViewportWindowState::Normal,
+    )
+    .unwrap();
+    layout.surfaces[1].viewport_placement = Some(moved_placement);
+    ds.reset_layout(layout).unwrap();
+    let reset_effects = ds.drain_effects();
+    assert!(
+        reset_effects.contains(&DockEffect::UpdateSurfacePlacement {
+            surface: SurfaceId::new(2),
+            placement: moved_placement,
+        }),
+        "reset_layout must emit UpdateSurfacePlacement for repositioned retained pop-out: {reset_effects:?}"
+    );
+
+    // 3. Direct typed PersistenceError cases: InvalidJson, MissingExternalKey, KeyBindingConflict, invalid scale, mismatched split weights.
+    assert!(matches!(
+        DockDocument::from_json("{not valid json"),
+        Err(DockError::Persistence(PersistenceError::InvalidJson(_)))
+    ));
+    let mut conflict_keys = ItemKeyMap::new();
+    conflict_keys.bind(item(1), "k1").unwrap();
+    assert!(matches!(
+        conflict_keys.bind(item(1), "k2"),
+        Err(DockError::Persistence(
+            PersistenceError::KeyBindingConflict(_)
+        ))
+    ));
+    assert!(matches!(
+        DockDocument::from_layout(
+            &DockLayout::single(DockNode::pane(item(99))),
+            &conflict_keys,
+            None
+        ),
+        Err(DockError::Persistence(PersistenceError::MissingExternalKey(id))) if id == item(99)
+    ));
+    let bad_scale_json = format!(
+        r#"{{"schema_version":{DOCK_DOCUMENT_SCHEMA_VERSION},"surfaces":[{{"id":1,"main":{{"id":1,"root":0}},"viewport":{{"bounds":[0,0,400,300],"scale":0.0}}}}],"nodes":[{{"k":"pane","item":"a"}}]}}"#
+    );
+    let bad_scale_doc = DockDocument::from_json(&bad_scale_json).unwrap();
+    assert!(matches!(
+        bad_scale_doc.into_layout(&mut ItemKeyMap::new(), |_| true),
+        Err(DockError::Persistence(PersistenceError::InvalidStructure(
+            _
+        )))
+    ));
+    let bad_weights_json = format!(
+        r#"{{"schema_version":{DOCK_DOCUMENT_SCHEMA_VERSION},"surfaces":[{{"id":1,"main":{{"id":1,"root":0}}}}],"nodes":[{{"k":"split","axis":"Horizontal","children":[1,2],"weights":[0.5]}},{{"k":"pane","item":"a"}},{{"k":"pane","item":"b"}}]}}"#
+    );
+    let bad_weights_doc = DockDocument::from_json(&bad_weights_json).unwrap();
+    assert!(matches!(
+        bad_weights_doc.into_layout(&mut ItemKeyMap::new(), |_| true),
+        Err(DockError::Persistence(PersistenceError::InvalidStructure(
+            _
+        )))
+    ));
 }

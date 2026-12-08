@@ -381,6 +381,159 @@ impl EdgeDockSpec {
     }
 }
 
+/// Application-level policy constraints for an edge drawer (separate from persisted user `open` / `size`).
+///
+/// Hosts can apply an [`EdgeDockPolicy`] via [`DockLayout::apply_edge_dock_policy`] right after
+/// restoring a persisted document so new app releases update drawer constraints without clobbering
+/// the user's open state or resized width/height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDockPolicy {
+    /// Whether the user may collapse this drawer.
+    pub collapsible: bool,
+    /// Minimum open extent in logical points.
+    pub min_size: f64,
+    /// Optional maximum open extent in logical points.
+    pub max_size: Option<f64>,
+    /// Strip extent shown when collapsed (`0.0` hides the collapsed strip completely).
+    pub collapsed_strip_extent: f64,
+    /// Automatically collapse temporarily when the surface cannot fit both main min size and drawer min size.
+    pub auto_collapse_below_main_min: bool,
+}
+
+impl EdgeDockPolicy {
+    /// Returns the default edge dock constraints matching [`EdgeDockSpec::new`] for `side`.
+    #[must_use]
+    pub const fn default_for(side: DockSide) -> Self {
+        Self {
+            collapsible: true,
+            min_size: 140.0,
+            max_size: None,
+            collapsed_strip_extent: if matches!(side, DockSide::Bottom) {
+                28.0
+            } else {
+                0.0
+            },
+            auto_collapse_below_main_min: false,
+        }
+    }
+
+    /// Validates numeric limits on this policy.
+    pub fn validate(&self) -> Result<(), DockError> {
+        if !self.min_size.is_finite()
+            || self.min_size < 0.0
+            || self
+                .max_size
+                .is_some_and(|m| !m.is_finite() || m < self.min_size)
+            || !self.collapsed_strip_extent.is_finite()
+            || self.collapsed_strip_extent < 0.0
+        {
+            return Err(DockError::InvalidLayout("invalid edge dock policy limits"));
+        }
+        Ok(())
+    }
+}
+
+/// Coordinate system used to store a pop-out OS window's desktop bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ViewportCoordinateSpace {
+    /// Global top-left physical desktop pixels (Windows Win32, Linux X11).
+    #[default]
+    Physical,
+    /// Global top-left logical desktop points (macOS `AppKit`).
+    Logical,
+}
+
+/// Durable presentation state of a pop-out OS window (minimized state is never persisted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ViewportWindowState {
+    /// Standard floating/windowed OS window.
+    #[default]
+    Normal,
+    /// Maximized / zoomed to the display work area (normal restored bounds remain stored in [`ViewportPlacement::bounds`]).
+    Maximized,
+}
+
+/// Cross-platform, DPI-aware placement descriptor for a pop-out OS window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportPlacement {
+    /// Normal (restored, non-minimized, non-maximized) outer window bounds in [`Self::coordinate_space`].
+    pub bounds: PhysicalRect,
+    /// Coordinate unit used by [`Self::bounds`].
+    pub coordinate_space: ViewportCoordinateSpace,
+    /// Display backing DPI scale factor active when [`Self::bounds`] was recorded (`1.0` = 96 DPI, `2.0` = 200%/Retina).
+    pub scale_factor: f64,
+    /// Durable presentation state (`Normal` or `Maximized`).
+    pub state: ViewportWindowState,
+}
+
+impl ViewportPlacement {
+    /// Creates and validates a [`ViewportPlacement`].
+    pub fn new(
+        bounds: PhysicalRect,
+        coordinate_space: ViewportCoordinateSpace,
+        scale_factor: f64,
+        state: ViewportWindowState,
+    ) -> Result<Self, DockError> {
+        let placement = Self {
+            bounds,
+            coordinate_space,
+            scale_factor,
+            state,
+        };
+        placement.validate()?;
+        Ok(placement)
+    }
+
+    /// Creates a normal physical-pixel placement at `scale_factor = 1.0`.
+    #[must_use]
+    pub const fn physical(bounds: PhysicalRect) -> Self {
+        Self {
+            bounds,
+            coordinate_space: ViewportCoordinateSpace::Physical,
+            scale_factor: 1.0,
+            state: ViewportWindowState::Normal,
+        }
+    }
+
+    /// Creates a normal logical-point placement (e.g. macOS `AppKit`) with explicit backing `scale_factor`.
+    pub fn logical(bounds: PhysicalRect, scale_factor: f64) -> Result<Self, DockError> {
+        Self::new(
+            bounds,
+            ViewportCoordinateSpace::Logical,
+            scale_factor,
+            ViewportWindowState::Normal,
+        )
+    }
+
+    /// Sets the durable presentation state (`Normal` or `Maximized`).
+    #[must_use]
+    pub const fn with_state(mut self, state: ViewportWindowState) -> Self {
+        self.state = state;
+        self
+    }
+
+    /// Sets and validates the recorded display DPI `scale_factor`.
+    pub fn with_scale_factor(mut self, scale_factor: f64) -> Result<Self, DockError> {
+        self.scale_factor = scale_factor;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validates that `scale_factor` is finite and strictly positive.
+    pub fn validate(&self) -> Result<(), DockError> {
+        if !self.scale_factor.is_finite() || self.scale_factor <= 0.0 {
+            return Err(DockError::InvalidLayout(
+                "viewport placement scale_factor must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Declarative specification for one contained floating root inside a surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FloatingSpec {
@@ -411,8 +564,8 @@ pub struct DockSurface {
     pub edge_docks: Vec<EdgeDockSpec>,
     /// Contained floating roots in back-to-front Z-order.
     pub floating: Vec<FloatingSpec>,
-    /// Optional desktop physical placement hint for pop-out OS windows.
-    pub viewport_hint: Option<PhysicalRect>,
+    /// Optional cross-platform DPI-aware OS placement descriptor for pop-out windows.
+    pub viewport_placement: Option<ViewportPlacement>,
 }
 
 impl DockSurface {
@@ -424,7 +577,7 @@ impl DockSurface {
             main: Some(main),
             edge_docks: Vec::new(),
             floating: Vec::new(),
-            viewport_hint: None,
+            viewport_placement: None,
         }
     }
 
@@ -442,10 +595,17 @@ impl DockSurface {
         self
     }
 
-    /// Attaches a physical desktop bounds hint (used when opening a pop-out OS window).
+    /// Attaches a physical desktop bounds hint (convenience wrapper over [`Self::with_viewport_placement`]).
     #[must_use]
     pub const fn with_viewport_hint(mut self, hint: PhysicalRect) -> Self {
-        self.viewport_hint = Some(hint);
+        self.viewport_placement = Some(ViewportPlacement::physical(hint));
+        self
+    }
+
+    /// Attaches a full DPI-aware [`ViewportPlacement`] descriptor for a pop-out OS window.
+    #[must_use]
+    pub const fn with_viewport_placement(mut self, placement: ViewportPlacement) -> Self {
+        self.viewport_placement = Some(placement);
         self
     }
 }
@@ -491,6 +651,39 @@ impl DockLayout {
     pub fn with_hidden_items(mut self, items: impl IntoIterator<Item = ItemId>) -> Self {
         self.hidden_items.extend(items);
         self
+    }
+
+    /// Applies application-level edge dock constraints to an existing drawer on `(surface, side)`,
+    /// preserving the user's persisted `open` flag and `size` (clamped into `[min_size, max_size]`).
+    ///
+    /// Returns `Ok(true)` if the matching drawer was found and updated, or `Ok(false)` if no such
+    /// surface/side existed in this layout.
+    pub fn apply_edge_dock_policy(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        policy: EdgeDockPolicy,
+    ) -> Result<bool, DockError> {
+        policy.validate()?;
+        let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == surface) else {
+            return Ok(false);
+        };
+        let Some(dock) = surf.edge_docks.iter_mut().find(|d| d.side == side) else {
+            return Ok(false);
+        };
+        dock.collapsible = policy.collapsible;
+        dock.min_size = policy.min_size;
+        dock.max_size = policy.max_size;
+        dock.collapsed_strip_extent = policy.collapsed_strip_extent;
+        dock.auto_collapse_below_main_min = policy.auto_collapse_below_main_min;
+        dock.size = dock.size.max(policy.min_size);
+        if let Some(max_size) = policy.max_size {
+            dock.size = dock.size.min(max_size);
+        }
+        if !policy.collapsible {
+            dock.open = true;
+        }
+        Ok(true)
     }
 }
 

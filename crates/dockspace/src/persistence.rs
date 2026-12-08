@@ -1,19 +1,21 @@
-//! Versioned, external-key decoupled layout persistence with unknown-item placeholder retention.
+//! Versioned, external-key decoupled flat-arena layout persistence (`schema_version = 4`)
+//! with unknown-item placeholder retention and zero JSON recursion-depth blowup.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::error::DockError;
+use crate::error::{DockError, PersistenceError};
 use crate::geometry::{Axis, DockSide, LogicalRect, PhysicalRect};
 use crate::ids::{FloatingId, ItemId, RootId, SurfaceId};
 use crate::model::{
-    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
-    RootAllocation, TabDecl,
+    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
+    GridShape, RootAllocation, TabDecl, ViewportCoordinateSpace, ViewportPlacement,
+    ViewportWindowState,
 };
 
-/// Current persistence document schema version emitted by `dockspace` 0.3.x.
-pub const DOCK_DOCUMENT_SCHEMA_VERSION: u32 = 3;
+/// Current persistence document schema version emitted by `dockspace` (flat node arena v4).
+pub const DOCK_DOCUMENT_SCHEMA_VERSION: u32 = 4;
 
 /// Stable application-defined external string key identifying a pane across sessions.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,18 +73,20 @@ impl ItemKeyMap {
         if let Some(existing_key) = self.id_to_key.get(&id)
             && *existing_key != key
         {
-            return Err(DockError::Persistence(format!(
+            return Err(PersistenceError::KeyBindingConflict(format!(
                 "item {id:?} already bound to key {:?}",
                 existing_key.0
-            )));
+            ))
+            .into());
         }
         if let Some(existing_id) = self.key_to_id.get(&key)
             && *existing_id != id
         {
-            return Err(DockError::Persistence(format!(
+            return Err(PersistenceError::KeyBindingConflict(format!(
                 "external key {:?} already bound to item {existing_id:?}",
                 key.0
-            )));
+            ))
+            .into());
         }
         self.id_to_key.insert(id, key.clone());
         self.key_to_id.insert(key, id);
@@ -150,56 +154,133 @@ impl ItemKeyMap {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_allocation(v: &RootAllocation) -> bool {
+    *v == RootAllocation::default()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_space(v: &ViewportCoordinateSpace) -> bool {
+    *v == ViewportCoordinateSpace::Physical
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_window_state(v: &ViewportWindowState) -> bool {
+    *v == ViewportWindowState::Normal
+}
+
+const fn default_scale() -> f64 {
+    1.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_scale(v: &f64) -> bool {
+    (*v - 1.0).abs() < 1e-9
+}
+
+mod compact_logical_rect {
+    use super::{Deserializer, LogicalRect, Serialize, Serializer};
+    use serde::Deserialize as _;
+
+    pub fn serialize<S: Serializer>(rect: &LogicalRect, serializer: S) -> Result<S::Ok, S::Error> {
+        [rect.x(), rect.y(), rect.width(), rect.height()].serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LogicalRect, D::Error> {
+        let [x, y, w, h] = <[f64; 4]>::deserialize(deserializer)?;
+        LogicalRect::new(x, y, w, h).map_err(serde::de::Error::custom)
+    }
+}
+
+mod compact_physical_rect {
+    use super::{Deserializer, PhysicalRect, Serialize, Serializer};
+    use serde::Deserialize as _;
+
+    pub fn serialize<S: Serializer>(rect: &PhysicalRect, serializer: S) -> Result<S::Ok, S::Error> {
+        [rect.x(), rect.y(), rect.width(), rect.height()].serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PhysicalRect, D::Error> {
+        let [x, y, w, h] = <[f64; 4]>::deserialize(deserializer)?;
+        PhysicalRect::new(x, y, w, h).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Serialized tab member inside [`SavedNode::Tabs`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Direct items serialize as bare JSON strings (`"editor/main"`), while nested layout tabs
+/// serialize as `{"title":"...","node":<index>}` referencing [`DockDocument::nodes`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum SavedTab {
     /// Direct item referenced by its durable [`ExternalKey`].
     Item(ExternalKey),
-    /// Named nested layout subtree.
+    /// Named nested layout subtree referencing a node index in [`DockDocument::nodes`].
     Layout {
         /// Display title of the nested layout tab.
         title: String,
-        /// Nested layout subtree.
-        node: Box<SavedNode>,
+        /// Index into [`DockDocument::nodes`].
+        node: usize,
     },
 }
 
-/// Serialized layout tree node (completely decoupled from runtime IDs and UI widgets).
+/// Flat-arena serialized layout node stored inside [`DockDocument::nodes`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
 pub enum SavedNode {
-    /// Bare pane.
-    Pane(ExternalKey),
+    /// Bare pane referencing one durable [`ExternalKey`].
+    Pane {
+        /// Durable external key.
+        item: ExternalKey,
+    },
     /// Tabbed container.
     Tabs {
         /// Ordered tab entries.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tabs: Vec<SavedTab>,
-        /// Selected tab index.
-        #[serde(default)]
+        /// Selected tab index (omitted when `0`).
+        #[serde(default, skip_serializing_if = "is_zero")]
         selected: usize,
-        /// Persistent central anchor flag.
-        #[serde(default)]
+        /// Persistent central anchor flag (omitted when `false`).
+        #[serde(default, skip_serializing_if = "is_false")]
         central: bool,
     },
-    /// Weighted N-ary split.
+    /// Weighted N-ary split referencing child indices in [`DockDocument::nodes`].
     Split {
         /// Split axis.
         axis: Axis,
-        /// Ordered `(child, weight)` pairs.
-        children: Vec<(SavedNode, f64)>,
+        /// Ordered child node indices in [`DockDocument::nodes`].
+        children: Vec<usize>,
+        /// Optional normalized child weights (omitted when all children have equal weight).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        weights: Vec<f64>,
     },
-    /// Shared-track grid.
+    /// Shared-track grid referencing row-major child indices in [`DockDocument::nodes`].
     Grid {
-        /// Fixed or automatic dimensions.
+        /// Fixed or automatic grid dimensions.
         shape: GridShape,
-        /// Row track shares.
-        #[serde(default)]
+        /// Row-major child node indices in [`DockDocument::nodes`].
+        children: Vec<usize>,
+        /// Optional normalized row track shares (omitted when uniform).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         row_weights: Vec<f64>,
-        /// Column track shares.
-        #[serde(default)]
+        /// Optional normalized column track shares (omitted when uniform).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         col_weights: Vec<f64>,
-        /// Row-major children.
-        children: Vec<SavedNode>,
     },
 }
 
@@ -216,47 +297,54 @@ pub enum UnknownKeyPolicy {
     Prune,
 }
 
-/// Serialized docking root.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Serialized docking root referencing its root entry in [`DockDocument::nodes`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedRoot {
     /// Stable root ID.
     pub id: RootId,
-    /// Root tree.
-    pub node: SavedNode,
-    /// Allocation strategy.
-    #[serde(default)]
+    /// Root node index inside [`DockDocument::nodes`].
+    pub root: usize,
+    /// Allocation strategy (omitted when [`RootAllocation::Weighted`]).
+    #[serde(default, skip_serializing_if = "is_default_allocation")]
     pub allocation: RootAllocation,
     /// Optional root title.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
 /// Serialized collapsible edge drawer.
+///
+/// Application-level policy fields (`collapsible`, `min_size`, `max_size`,
+/// `collapsed_strip_extent`, `auto_collapse_below_main_min`) are omitted whenever they match
+/// [`EdgeDockPolicy::default_for`], keeping JSON minimal while preserving custom overrides across
+/// lossless round-trips. Hosts may call [`DockLayout::apply_edge_dock_policy`] after loading to
+/// enforce updated application constraints while retaining the user's `open` and `size`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedEdgeDock {
     /// Logical side.
     pub side: DockSide,
-    /// Drawer root layout.
+    /// Drawer root layout reference.
     pub root: SavedRoot,
-    /// Open or collapsed flag.
-    #[serde(default)]
+    /// Open or collapsed flag (omitted when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
     pub open: bool,
-    /// Whether collapsible.
-    #[serde(default)]
-    pub collapsible: bool,
     /// Open extent in logical points.
     pub size: f64,
-    /// Minimum open extent.
-    pub min_size: f64,
-    /// Optional maximum open extent.
-    #[serde(default)]
+    /// Optional override for whether this drawer is collapsible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsible: Option<bool>,
+    /// Optional override for minimum open extent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<f64>,
+    /// Optional override for maximum open extent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size: Option<f64>,
-    /// Collapsed strip thickness.
-    #[serde(default)]
-    pub collapsed_strip_extent: f64,
-    /// Automatic narrow-window collapse flag.
-    #[serde(default)]
-    pub auto_collapse_below_main_min: bool,
+    /// Optional override for collapsed strip thickness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_strip_extent: Option<f64>,
+    /// Optional override for automatic narrow-window collapse behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_collapse_below_main_min: Option<bool>,
 }
 
 /// Serialized contained floating root.
@@ -266,8 +354,56 @@ pub struct SavedFloating {
     pub id: FloatingId,
     /// Root layout inside the floating frame.
     pub root: SavedRoot,
-    /// Surface-local logical outer bounds.
+    /// Surface-local logical outer bounds serialized compactly as `[x, y, w, h]`.
+    #[serde(with = "compact_logical_rect")]
     pub bounds: LogicalRect,
+}
+
+/// Cross-platform DPI-aware serialized viewport placement for a pop-out OS window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedViewport {
+    /// Restored (normal, non-minimized, non-maximized) outer window bounds `[x, y, w, h]`.
+    #[serde(with = "compact_physical_rect")]
+    pub bounds: PhysicalRect,
+    /// Coordinate unit used by `bounds` (omitted when `physical`).
+    #[serde(default, skip_serializing_if = "is_default_space")]
+    pub space: ViewportCoordinateSpace,
+    /// Backing DPI scale factor at capture time (omitted when `1.0`).
+    #[serde(default = "default_scale", skip_serializing_if = "is_default_scale")]
+    pub scale: f64,
+    /// Presentation state (omitted when `normal`).
+    #[serde(default, skip_serializing_if = "is_default_window_state")]
+    pub state: ViewportWindowState,
+}
+
+impl From<ViewportPlacement> for SavedViewport {
+    fn from(p: ViewportPlacement) -> Self {
+        Self {
+            bounds: p.bounds,
+            space: p.coordinate_space,
+            scale: p.scale_factor,
+            state: p.state,
+        }
+    }
+}
+
+impl TryFrom<SavedViewport> for ViewportPlacement {
+    type Error = DockError;
+
+    fn try_from(v: SavedViewport) -> Result<Self, Self::Error> {
+        if !v.scale.is_finite() || v.scale <= 0.0 {
+            return Err(PersistenceError::InvalidStructure(
+                "viewport scale must be finite and positive",
+            )
+            .into());
+        }
+        Ok(Self {
+            bounds: v.bounds,
+            coordinate_space: v.space,
+            scale_factor: v.scale,
+            state: v.state,
+        })
+    }
 }
 
 /// Serialized logical surface.
@@ -276,35 +412,40 @@ pub struct SavedSurface {
     /// Stable surface ID.
     pub id: SurfaceId,
     /// Optional main root.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<SavedRoot>,
     /// Collapsible edge drawers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_docks: Vec<SavedEdgeDock>,
     /// Contained floating frames in Z-order.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floating: Vec<SavedFloating>,
-    /// Optional desktop physical placement hint for pop-out windows.
-    #[serde(default)]
-    pub viewport_hint: Option<PhysicalRect>,
+    /// Optional cross-platform DPI-aware placement descriptor for pop-out windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<SavedViewport>,
 }
 
-/// Versioned durable persistence document for [`crate::Dockspace`].
+/// Versioned flat-arena durable persistence document for [`crate::Dockspace`] (`schema_version = 4`).
 ///
-/// Transient UI states (zoom, active drag/resize gestures, pending close plans,
-/// and motion velocities) are intentionally excluded.
+/// All layout nodes live in the flat [`Self::nodes`] arena and reference children by integer index,
+/// keeping JSON nesting depth bounded regardless of tree depth. Transient UI states (zoom, active
+/// drag/resize gestures, pending close plans, and motion velocities) are intentionally excluded.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockDocument {
-    /// Schema version (`DOCK_DOCUMENT_SCHEMA_VERSION`).
+    /// Schema version ([`DOCK_DOCUMENT_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Application-defined layout revision (optional migration hook for hosts).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<u32>,
-    /// Durable surfaces in order.
-    #[serde(default)]
+    /// Durable surfaces in order (primary surface first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfaces: Vec<SavedSurface>,
+    /// Flat node table referenced by [`SavedRoot::root`], [`SavedNode::Split::children`],
+    /// [`SavedNode::Grid::children`], and [`SavedTab::Layout::node`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<SavedNode>,
     /// Hidden items recorded by durable [`ExternalKey`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden_keys: BTreeSet<ExternalKey>,
 }
 
@@ -327,28 +468,42 @@ impl DockDocument {
         keys: &ItemKeyMap,
         app_version: Option<u32>,
     ) -> Result<Self, DockError> {
+        let mut nodes = Vec::new();
         let mut surfaces = Vec::with_capacity(layout.surfaces.len());
         for surf in &layout.surfaces {
-            let main = surf.main.as_ref().map(|r| save_root(r, keys)).transpose()?;
+            let main = surf
+                .main
+                .as_ref()
+                .map(|r| save_root(r, keys, &mut nodes))
+                .transpose()?;
             let mut edge_docks = Vec::with_capacity(surf.edge_docks.len());
             for dock in &surf.edge_docks {
+                let defaults = EdgeDockPolicy::default_for(dock.side);
                 edge_docks.push(SavedEdgeDock {
                     side: dock.side,
-                    root: save_root(&dock.root, keys)?,
+                    root: save_root(&dock.root, keys, &mut nodes)?,
                     open: dock.open,
-                    collapsible: dock.collapsible,
                     size: dock.size,
-                    min_size: dock.min_size,
+                    collapsible: (dock.collapsible != defaults.collapsible)
+                        .then_some(dock.collapsible),
+                    min_size: ((dock.min_size - defaults.min_size).abs() >= 1e-9)
+                        .then_some(dock.min_size),
                     max_size: dock.max_size,
-                    collapsed_strip_extent: dock.collapsed_strip_extent,
-                    auto_collapse_below_main_min: dock.auto_collapse_below_main_min,
+                    collapsed_strip_extent: ((dock.collapsed_strip_extent
+                        - defaults.collapsed_strip_extent)
+                        .abs()
+                        >= 1e-9)
+                        .then_some(dock.collapsed_strip_extent),
+                    auto_collapse_below_main_min: (dock.auto_collapse_below_main_min
+                        != defaults.auto_collapse_below_main_min)
+                        .then_some(dock.auto_collapse_below_main_min),
                 });
             }
             let mut floating = Vec::with_capacity(surf.floating.len());
             for fl in &surf.floating {
                 floating.push(SavedFloating {
                     id: fl.id,
-                    root: save_root(&fl.root, keys)?,
+                    root: save_root(&fl.root, keys, &mut nodes)?,
                     bounds: fl.bounds,
                 });
             }
@@ -357,16 +512,14 @@ impl DockDocument {
                 main,
                 edge_docks,
                 floating,
-                viewport_hint: surf.viewport_hint,
+                viewport: surf.viewport_placement.map(SavedViewport::from),
             });
         }
         let mut hidden_keys = BTreeSet::new();
         for &item in &layout.hidden_items {
             let key = keys
                 .key_of(item)
-                .ok_or_else(|| {
-                    DockError::Persistence(format!("missing external key for hidden item {item:?}"))
-                })?
+                .ok_or(PersistenceError::MissingExternalKey(item))?
                 .clone();
             hidden_keys.insert(key);
         }
@@ -374,6 +527,7 @@ impl DockDocument {
             schema_version: DOCK_DOCUMENT_SCHEMA_VERSION,
             app_version,
             surfaces,
+            nodes,
             hidden_keys,
         })
     }
@@ -383,10 +537,11 @@ impl DockDocument {
         if self.schema_version == DOCK_DOCUMENT_SCHEMA_VERSION {
             return Ok(self);
         }
-        Err(DockError::UnsupportedSchemaVersion {
+        Err(PersistenceError::UnsupportedVersion {
             found: self.schema_version,
-            max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
-        })
+            supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+        }
+        .into())
     }
 
     /// Restores a [`DockLayout`] and updates `keys`, tracking any keys not recognized by `is_known`.
@@ -403,7 +558,8 @@ impl DockDocument {
 
     /// Restores a [`DockLayout`] using an explicit [`UnknownKeyPolicy`] for unrecognized external keys.
     ///
-    /// On error, `keys` is left completely unmodified.
+    /// Validates node references, acyclicity, non-aliasing, weights, and viewport metadata iteratively
+    /// without call-stack recursion. On error, `keys` is left completely unmodified.
     pub fn into_layout_with_policy(
         self,
         keys: &mut ItemKeyMap,
@@ -414,13 +570,19 @@ impl DockDocument {
         let mut staged_keys = keys.clone();
         let mut report = RestoreReport::default();
         let mut auto_hide = BTreeSet::new();
+        let mut visit_state = vec![0_u8; doc.nodes.len()];
+        let mut built_nodes: Vec<Option<DockNode>> = vec![None; doc.nodes.len()];
         let mut surfaces = Vec::with_capacity(doc.surfaces.len());
+
         for surf in doc.surfaces {
             let main = surf
                 .main
                 .map(|r| {
                     load_root(
                         r,
+                        &doc.nodes,
+                        &mut visit_state,
+                        &mut built_nodes,
                         &mut staged_keys,
                         unknown_policy,
                         &mut is_known,
@@ -430,10 +592,39 @@ impl DockDocument {
                 })
                 .transpose()?
                 .flatten();
+
             let mut edge_docks = Vec::with_capacity(surf.edge_docks.len());
             for dock in surf.edge_docks {
+                let defaults = EdgeDockPolicy::default_for(dock.side);
+                let collapsible = dock.collapsible.unwrap_or(defaults.collapsible);
+                let min_size = dock.min_size.unwrap_or(defaults.min_size);
+                let max_size = dock.max_size;
+                let collapsed_strip_extent = dock
+                    .collapsed_strip_extent
+                    .unwrap_or(defaults.collapsed_strip_extent);
+                let auto_collapse_below_main_min = dock
+                    .auto_collapse_below_main_min
+                    .unwrap_or(defaults.auto_collapse_below_main_min);
+
+                // Validate drawer numeric limits even if its root ends up pruned.
+                let probe_spec = EdgeDockSpec {
+                    side: dock.side,
+                    root: DockRoot::new(dock.root.id, DockNode::Pane(ItemId::new(1))),
+                    open: dock.open,
+                    collapsible,
+                    size: dock.size,
+                    min_size,
+                    max_size,
+                    collapsed_strip_extent,
+                    auto_collapse_below_main_min,
+                };
+                probe_spec.validate()?;
+
                 if let Some(root) = load_root(
                     dock.root,
+                    &doc.nodes,
+                    &mut visit_state,
+                    &mut built_nodes,
                     &mut staged_keys,
                     unknown_policy,
                     &mut is_known,
@@ -444,19 +635,23 @@ impl DockDocument {
                         side: dock.side,
                         root,
                         open: dock.open,
-                        collapsible: dock.collapsible,
+                        collapsible,
                         size: dock.size,
-                        min_size: dock.min_size,
-                        max_size: dock.max_size,
-                        collapsed_strip_extent: dock.collapsed_strip_extent,
-                        auto_collapse_below_main_min: dock.auto_collapse_below_main_min,
+                        min_size,
+                        max_size,
+                        collapsed_strip_extent,
+                        auto_collapse_below_main_min,
                     });
                 }
             }
+
             let mut floating = Vec::with_capacity(surf.floating.len());
             for fl in surf.floating {
                 if let Some(root) = load_root(
                     fl.root,
+                    &doc.nodes,
+                    &mut visit_state,
+                    &mut built_nodes,
                     &mut staged_keys,
                     unknown_policy,
                     &mut is_known,
@@ -470,14 +665,18 @@ impl DockDocument {
                     });
                 }
             }
+
+            let viewport_placement = surf.viewport.map(ViewportPlacement::try_from).transpose()?;
+
             surfaces.push(DockSurface {
                 id: surf.id,
                 main,
                 edge_docks,
                 floating,
-                viewport_hint: surf.viewport_hint,
+                viewport_placement,
             });
         }
+
         let retained = (unknown_policy == UnknownKeyPolicy::Prune).then(|| {
             let mut items = BTreeSet::new();
             for surface in &surfaces {
@@ -492,6 +691,7 @@ impl DockDocument {
             }
             items
         });
+
         let mut hidden_items = auto_hide;
         for hk in doc.hidden_keys {
             if let Some(id) = staged_keys.id_of(&hk)
@@ -508,142 +708,243 @@ impl DockDocument {
         Ok((layout, report))
     }
 
-    /// Serializes this document to pretty JSON.
+    /// Serializes this document to compact JSON (recommended for production persistence).
+    pub fn to_json(&self) -> Result<String, DockError> {
+        serde_json::to_string(self).map_err(|e| PersistenceError::InvalidJson(e.to_string()).into())
+    }
+
+    /// Serializes this document to human-readable indented JSON (useful for debugging and diffs).
     pub fn to_json_pretty(&self) -> Result<String, DockError> {
-        serde_json::to_string_pretty(self).map_err(|e| DockError::Persistence(e.to_string()))
+        serde_json::to_string_pretty(self)
+            .map_err(|e| PersistenceError::InvalidJson(e.to_string()).into())
+    }
+
+    /// Serializes this document to compact UTF-8 JSON bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, DockError> {
+        serde_json::to_vec(self).map_err(|e| PersistenceError::InvalidJson(e.to_string()).into())
     }
 
     /// Deserializes a document from a JSON string.
     pub fn from_json(json: &str) -> Result<Self, DockError> {
-        serde_json::from_str(json).map_err(|e| DockError::Persistence(e.to_string()))
+        serde_json::from_str(json).map_err(|e| PersistenceError::InvalidJson(e.to_string()).into())
     }
 
     /// Deserializes a document from UTF-8 JSON bytes.
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, DockError> {
-        serde_json::from_slice(bytes).map_err(|e| DockError::Persistence(e.to_string()))
+        serde_json::from_slice(bytes)
+            .map_err(|e| PersistenceError::InvalidJson(e.to_string()).into())
     }
 }
 
-fn collect_retained_items(node: &DockNode, items: &mut BTreeSet<ItemId>) {
-    match node {
-        DockNode::Pane(item) => {
-            items.insert(*item);
-        }
-        DockNode::Tabs { tabs, .. } => {
-            for tab in tabs {
-                match tab {
-                    TabDecl::Item(item) => {
-                        items.insert(*item);
+/// Normalizes positive finite track weights to sum to `1.0` rounded to 6 decimal places,
+/// returning an empty `Vec` (omitted in JSON) when all weights are uniform.
+fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
+    if weights.len() <= 1 {
+        return Vec::new();
+    }
+    if weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return weights.to_vec();
+    }
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Vec::new();
+    }
+    let mean = sum / (weights.len() as f64);
+    if weights
+        .iter()
+        .all(|w| (*w - mean).abs() <= mean * 1e-9 + 1e-12)
+    {
+        return Vec::new();
+    }
+    weights
+        .iter()
+        .map(|w| ((w / sum) * 1_000_000.0).round().max(1.0) / 1_000_000.0)
+        .collect()
+}
+
+fn validate_positive_weights(weights: &[f64]) -> Result<(), DockError> {
+    if weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Err(DockError::InvalidWeights);
+    }
+    Ok(())
+}
+
+fn collect_retained_items(root: &DockNode, items: &mut BTreeSet<ItemId>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            DockNode::Pane(item) => {
+                items.insert(*item);
+            }
+            DockNode::Tabs { tabs, .. } => {
+                for tab in tabs {
+                    match tab {
+                        TabDecl::Item(item) => {
+                            items.insert(*item);
+                        }
+                        TabDecl::Layout { node, .. } => stack.push(node),
                     }
-                    TabDecl::Layout { node, .. } => collect_retained_items(node, items),
+                }
+            }
+            DockNode::Split { children, .. } => {
+                for (child, _) in children {
+                    stack.push(child);
+                }
+            }
+            DockNode::Grid { children, .. } => {
+                for child in children {
+                    stack.push(child);
                 }
             }
         }
-        DockNode::Split { children, .. } => {
-            for (child, _) in children {
-                collect_retained_items(child, items);
-            }
-        }
-        DockNode::Grid { children, .. } => {
-            for child in children {
-                collect_retained_items(child, items);
-            }
-        }
     }
 }
 
-fn save_root(root: &DockRoot, keys: &ItemKeyMap) -> Result<SavedRoot, DockError> {
+fn save_root(
+    root: &DockRoot,
+    keys: &ItemKeyMap,
+    out: &mut Vec<SavedNode>,
+) -> Result<SavedRoot, DockError> {
+    let root_idx = save_node(&root.node, keys, out)?;
     Ok(SavedRoot {
         id: root.id,
-        node: save_node(&root.node, keys)?,
+        root: root_idx,
         allocation: root.allocation,
         title: root.title.clone(),
     })
 }
 
-fn save_node(node: &DockNode, keys: &ItemKeyMap) -> Result<SavedNode, DockError> {
-    Ok(match node {
-        DockNode::Pane(item) => {
-            let key = keys
-                .key_of(*item)
-                .ok_or_else(|| {
-                    DockError::Persistence(format!("missing external key for item {item:?}"))
-                })?
-                .clone();
-            SavedNode::Pane(key)
-        }
-        DockNode::Tabs {
-            tabs,
-            selected,
-            central,
-        } => {
-            let mut saved_tabs = Vec::with_capacity(tabs.len());
-            for t in tabs {
-                match t {
-                    TabDecl::Item(item) => {
-                        let key = keys
-                            .key_of(*item)
-                            .ok_or_else(|| {
-                                DockError::Persistence(format!(
-                                    "missing external key for item {item:?}"
-                                ))
-                            })?
-                            .clone();
-                        saved_tabs.push(SavedTab::Item(key));
-                    }
-                    TabDecl::Layout { title, node } => {
-                        saved_tabs.push(SavedTab::Layout {
-                            title: title.clone(),
-                            node: Box::new(save_node(node, keys)?),
-                        });
+fn save_node(
+    root_node: &DockNode,
+    keys: &ItemKeyMap,
+    out: &mut Vec<SavedNode>,
+) -> Result<usize, DockError> {
+    let placeholder = || SavedNode::Pane {
+        item: ExternalKey(String::new()),
+    };
+    let root_idx = out.len();
+    out.push(placeholder());
+    let mut stack: Vec<(usize, &DockNode)> = vec![(root_idx, root_node)];
+
+    while let Some((slot, node)) = stack.pop() {
+        let saved = match node {
+            DockNode::Pane(item) => {
+                let key = keys
+                    .key_of(*item)
+                    .ok_or(PersistenceError::MissingExternalKey(*item))?
+                    .clone();
+                SavedNode::Pane { item: key }
+            }
+            DockNode::Tabs {
+                tabs,
+                selected,
+                central,
+            } => {
+                let mut saved_tabs = Vec::with_capacity(tabs.len());
+                let mut pending = Vec::new();
+                for tab in tabs {
+                    match tab {
+                        TabDecl::Item(item) => {
+                            let key = keys
+                                .key_of(*item)
+                                .ok_or(PersistenceError::MissingExternalKey(*item))?
+                                .clone();
+                            saved_tabs.push(SavedTab::Item(key));
+                        }
+                        TabDecl::Layout { title, node: sub } => {
+                            let child_idx = out.len();
+                            out.push(placeholder());
+                            saved_tabs.push(SavedTab::Layout {
+                                title: title.clone(),
+                                node: child_idx,
+                            });
+                            pending.push((child_idx, sub.as_ref()));
+                        }
                     }
                 }
+                for item in pending.into_iter().rev() {
+                    stack.push(item);
+                }
+                SavedNode::Tabs {
+                    tabs: saved_tabs,
+                    selected: *selected,
+                    central: *central,
+                }
             }
-            SavedNode::Tabs {
-                tabs: saved_tabs,
-                selected: *selected,
-                central: *central,
+            DockNode::Split { axis, children } => {
+                let mut child_indices = Vec::with_capacity(children.len());
+                let mut raw_weights = Vec::with_capacity(children.len());
+                let mut pending = Vec::with_capacity(children.len());
+                for (child, weight) in children {
+                    let child_idx = out.len();
+                    out.push(placeholder());
+                    child_indices.push(child_idx);
+                    raw_weights.push(*weight);
+                    pending.push((child_idx, child));
+                }
+                for item in pending.into_iter().rev() {
+                    stack.push(item);
+                }
+                SavedNode::Split {
+                    axis: *axis,
+                    children: child_indices,
+                    weights: normalize_saved_weights(&raw_weights),
+                }
             }
-        }
-        DockNode::Split { axis, children } => {
-            let mut saved = Vec::with_capacity(children.len());
-            for (child, weight) in children {
-                saved.push((save_node(child, keys)?, *weight));
+            DockNode::Grid {
+                shape,
+                row_weights,
+                col_weights,
+                children,
+            } => {
+                let mut child_indices = Vec::with_capacity(children.len());
+                let mut pending = Vec::with_capacity(children.len());
+                for child in children {
+                    let child_idx = out.len();
+                    out.push(placeholder());
+                    child_indices.push(child_idx);
+                    pending.push((child_idx, child));
+                }
+                for item in pending.into_iter().rev() {
+                    stack.push(item);
+                }
+                SavedNode::Grid {
+                    shape: *shape,
+                    children: child_indices,
+                    row_weights: normalize_saved_weights(row_weights),
+                    col_weights: normalize_saved_weights(col_weights),
+                }
             }
-            SavedNode::Split {
-                axis: *axis,
-                children: saved,
-            }
-        }
-        DockNode::Grid {
-            shape,
-            row_weights,
-            col_weights,
-            children,
-        } => {
-            let mut saved = Vec::with_capacity(children.len());
-            for child in children {
-                saved.push(save_node(child, keys)?);
-            }
-            SavedNode::Grid {
-                shape: *shape,
-                row_weights: row_weights.clone(),
-                col_weights: col_weights.clone(),
-                children: saved,
-            }
-        }
-    })
+        };
+        out[slot] = saved;
+    }
+
+    Ok(root_idx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_root(
     root: SavedRoot,
+    nodes: &[SavedNode],
+    visit_state: &mut [u8],
+    built_nodes: &mut [Option<DockNode>],
     keys: &mut ItemKeyMap,
     unknown_policy: UnknownKeyPolicy,
     is_known: &mut impl FnMut(&ExternalKey) -> bool,
     report: &mut RestoreReport,
     auto_hide: &mut BTreeSet<ItemId>,
 ) -> Result<Option<DockRoot>, DockError> {
-    let Some(node) = load_node(root.node, keys, unknown_policy, is_known, report, auto_hide)?
+    let Some(node) = load_node_iterative(
+        root.root,
+        nodes,
+        visit_state,
+        built_nodes,
+        keys,
+        unknown_policy,
+        is_known,
+        report,
+        auto_hide,
+    )?
     else {
         return Ok(None);
     };
@@ -655,102 +956,191 @@ fn load_root(
     }))
 }
 
-fn load_node(
-    node: SavedNode,
+#[derive(Clone, Copy)]
+enum LoadFrame {
+    Enter(usize),
+    Exit(usize),
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn load_node_iterative(
+    root_idx: usize,
+    nodes: &[SavedNode],
+    visit_state: &mut [u8],
+    built_nodes: &mut [Option<DockNode>],
     keys: &mut ItemKeyMap,
     unknown_policy: UnknownKeyPolicy,
     is_known: &mut impl FnMut(&ExternalKey) -> bool,
     report: &mut RestoreReport,
     auto_hide: &mut BTreeSet<ItemId>,
 ) -> Result<Option<DockNode>, DockError> {
-    Ok(match node {
-        SavedNode::Pane(key) => {
-            resolve_key(key, keys, unknown_policy, is_known, report, auto_hide).map(DockNode::Pane)
-        }
-        SavedNode::Tabs {
-            tabs,
-            selected,
-            central,
-        } => {
-            let mut loaded = Vec::with_capacity(tabs.len());
-            let mut adjusted_selected = 0usize;
-            for (orig_idx, t) in tabs.into_iter().enumerate() {
-                let maybe_decl = match t {
-                    SavedTab::Item(key) => {
-                        resolve_key(key, keys, unknown_policy, is_known, report, auto_hide)
-                            .map(TabDecl::Item)
+    let mut stack = vec![LoadFrame::Enter(root_idx)];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            LoadFrame::Enter(idx) => {
+                if idx >= nodes.len() {
+                    return Err(PersistenceError::InvalidNodeRef {
+                        index: idx,
+                        node_count: nodes.len(),
                     }
-                    SavedTab::Layout { title, node } => {
-                        load_node(*node, keys, unknown_policy, is_known, report, auto_hide)?.map(
-                            |n| TabDecl::Layout {
-                                title,
-                                node: Box::new(n),
-                            },
-                        )
+                    .into());
+                }
+                match visit_state[idx] {
+                    0 => {
+                        visit_state[idx] = 1;
+                    }
+                    1 => {
+                        return Err(PersistenceError::CycleDetected { index: idx }.into());
+                    }
+                    _ => {
+                        return Err(PersistenceError::AliasedNodeRef { index: idx }.into());
+                    }
+                }
+                stack.push(LoadFrame::Exit(idx));
+                match &nodes[idx] {
+                    SavedNode::Pane { .. } => {}
+                    SavedNode::Tabs { tabs, .. } => {
+                        for tab in tabs.iter().rev() {
+                            if let SavedTab::Layout { node, .. } = tab {
+                                stack.push(LoadFrame::Enter(*node));
+                            }
+                        }
+                    }
+                    SavedNode::Split {
+                        children, weights, ..
+                    } => {
+                        if !weights.is_empty() && weights.len() != children.len() {
+                            return Err(PersistenceError::InvalidStructure(
+                                "split weights length must match children",
+                            )
+                            .into());
+                        }
+                        validate_positive_weights(weights)?;
+                        for &child in children.iter().rev() {
+                            stack.push(LoadFrame::Enter(child));
+                        }
+                    }
+                    SavedNode::Grid {
+                        children,
+                        row_weights,
+                        col_weights,
+                        ..
+                    } => {
+                        validate_positive_weights(row_weights)?;
+                        validate_positive_weights(col_weights)?;
+                        for &child in children.iter().rev() {
+                            stack.push(LoadFrame::Enter(child));
+                        }
+                    }
+                }
+            }
+            LoadFrame::Exit(idx) => {
+                visit_state[idx] = 2;
+                let built = match &nodes[idx] {
+                    SavedNode::Pane { item } => resolve_key(
+                        item.clone(),
+                        keys,
+                        unknown_policy,
+                        is_known,
+                        report,
+                        auto_hide,
+                    )
+                    .map(DockNode::Pane),
+                    SavedNode::Tabs {
+                        tabs,
+                        selected,
+                        central,
+                    } => {
+                        let mut loaded = Vec::with_capacity(tabs.len());
+                        let mut adjusted_selected = 0usize;
+                        for (orig_idx, tab) in tabs.iter().enumerate() {
+                            let maybe_decl = match tab {
+                                SavedTab::Item(key) => resolve_key(
+                                    key.clone(),
+                                    keys,
+                                    unknown_policy,
+                                    is_known,
+                                    report,
+                                    auto_hide,
+                                )
+                                .map(TabDecl::Item),
+                                SavedTab::Layout { title, node } => {
+                                    built_nodes[*node].take().map(|n| TabDecl::Layout {
+                                        title: title.clone(),
+                                        node: Box::new(n),
+                                    })
+                                }
+                            };
+                            if let Some(decl) = maybe_decl {
+                                if orig_idx == *selected {
+                                    adjusted_selected = loaded.len();
+                                }
+                                loaded.push(decl);
+                            }
+                        }
+                        if loaded.is_empty() && !*central {
+                            None
+                        } else {
+                            Some(DockNode::Tabs {
+                                selected: if loaded.is_empty() {
+                                    0
+                                } else {
+                                    adjusted_selected.min(loaded.len() - 1)
+                                },
+                                tabs: loaded,
+                                central: *central,
+                            })
+                        }
+                    }
+                    SavedNode::Split {
+                        axis,
+                        children,
+                        weights,
+                    } => {
+                        let mut loaded = Vec::with_capacity(children.len());
+                        for (i, &child_idx) in children.iter().enumerate() {
+                            let weight = weights.get(i).copied().unwrap_or(1.0);
+                            if let Some(child_node) = built_nodes[child_idx].take() {
+                                loaded.push((child_node, weight));
+                            }
+                        }
+                        if loaded.is_empty() {
+                            None
+                        } else {
+                            Some(DockNode::split(*axis, loaded)?)
+                        }
+                    }
+                    SavedNode::Grid {
+                        shape,
+                        children,
+                        row_weights,
+                        col_weights,
+                    } => {
+                        let mut loaded = Vec::with_capacity(children.len());
+                        for &child_idx in children {
+                            if let Some(child_node) = built_nodes[child_idx].take() {
+                                loaded.push(child_node);
+                            }
+                        }
+                        if loaded.is_empty() {
+                            None
+                        } else {
+                            Some(DockNode::grid_with_weights(
+                                *shape,
+                                row_weights.clone(),
+                                col_weights.clone(),
+                                loaded,
+                            )?)
+                        }
                     }
                 };
-                if let Some(decl) = maybe_decl {
-                    if orig_idx == selected {
-                        adjusted_selected = loaded.len();
-                    }
-                    loaded.push(decl);
-                }
-            }
-            if loaded.is_empty() && !central {
-                None
-            } else {
-                Some(DockNode::Tabs {
-                    selected: if loaded.is_empty() {
-                        0
-                    } else {
-                        adjusted_selected.min(loaded.len() - 1)
-                    },
-                    tabs: loaded,
-                    central,
-                })
+                built_nodes[idx] = built;
             }
         }
-        SavedNode::Split { axis, children } => {
-            let mut loaded = Vec::with_capacity(children.len());
-            for (child, weight) in children {
-                if let Some(c) =
-                    load_node(child, keys, unknown_policy, is_known, report, auto_hide)?
-                {
-                    loaded.push((c, weight));
-                }
-            }
-            if loaded.is_empty() {
-                None
-            } else {
-                Some(DockNode::split(axis, loaded)?)
-            }
-        }
-        SavedNode::Grid {
-            shape,
-            row_weights,
-            col_weights,
-            children,
-        } => {
-            let mut loaded = Vec::with_capacity(children.len());
-            for child in children {
-                if let Some(c) =
-                    load_node(child, keys, unknown_policy, is_known, report, auto_hide)?
-                {
-                    loaded.push(c);
-                }
-            }
-            if loaded.is_empty() {
-                None
-            } else {
-                Some(DockNode::grid_with_weights(
-                    shape,
-                    row_weights,
-                    col_weights,
-                    loaded,
-                )?)
-            }
-        }
-    })
+    }
+
+    Ok(built_nodes[root_idx].take())
 }
 
 fn resolve_key(

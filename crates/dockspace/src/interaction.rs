@@ -995,10 +995,31 @@ fn step_desktop_tear_off(
 ) -> Result<DragStatus, DockError> {
     let mut effects = Vec::new();
     if policy.allow_multiview && can_float_source(tree, policy, drag.source) {
-        let bounds =
-            propose_tear_off_bounds(desktop.cursor, drag.floating_size, desktop.target_monitor());
+        let monitor = desktop.target_monitor();
+        let bounds = propose_tear_off_bounds(desktop.cursor, drag.floating_size, monitor);
+        let placement = monitor.map_or_else(
+            || crate::model::ViewportPlacement::physical(bounds),
+            |m| {
+                let is_logical = (m.desktop_unit_scale.get() - 1.0).abs() < 1e-6
+                    && (m.scale_factor.get() - 1.0).abs() > 1e-6;
+                let space = if is_logical {
+                    crate::model::ViewportCoordinateSpace::Logical
+                } else {
+                    crate::model::ViewportCoordinateSpace::Physical
+                };
+                crate::model::ViewportPlacement {
+                    bounds,
+                    coordinate_space: space,
+                    scale_factor: m.scale_factor.get(),
+                    state: crate::model::ViewportWindowState::Normal,
+                }
+            },
+        );
         let surface = if let Some(preview) = &mut drag.provisional {
             preview.outer_bounds = bounds;
+            if let Some(surf) = tree.surfaces.get_mut(&preview.surface) {
+                surf.viewport_placement = Some(placement);
+            }
             if !preview.visible {
                 preview.visible = true;
                 effects.push(DockEffect::SetSurfaceVisible {
@@ -1022,7 +1043,7 @@ fn step_desktop_tear_off(
                     edge_docks: BTreeMap::new(),
                     contained: Vec::new(),
                     zoomed: None,
-                    viewport_hint: Some(bounds),
+                    viewport_placement: Some(placement),
                 },
             );
             drag.provisional = Some(ProvisionalTearOff {

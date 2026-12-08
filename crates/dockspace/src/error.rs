@@ -5,6 +5,58 @@ use thiserror::Error;
 use crate::geometry::{GeometryError, PaneSizingError};
 use crate::ids::{CloseToken, FloatingId, ItemId, NodeId, RootId, SplitterId, SurfaceId};
 
+/// Typed persistence, serialization, and schema validation errors for [`crate::DockDocument`].
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum PersistenceError {
+    /// Persistence document declared a `schema_version` unsupported by this build.
+    #[error("unsupported dock document schema version {found} (supported: {supported})")]
+    UnsupportedVersion {
+        /// Schema version found in the document.
+        found: u32,
+        /// Schema version supported by this build of `dockspace`.
+        supported: u32,
+    },
+
+    /// JSON encoding or decoding failed.
+    #[error("invalid JSON: {0}")]
+    InvalidJson(String),
+
+    /// An item in the layout had no external key registered in [`crate::ItemKeyMap`].
+    #[error("missing external key for item {0:?}")]
+    MissingExternalKey(ItemId),
+
+    /// Binding an `(ItemId, ExternalKey)` pair conflicted with an existing binding.
+    #[error("external key conflict: {0}")]
+    KeyBindingConflict(String),
+
+    /// A saved node index referenced an entry outside `DockDocument::nodes`.
+    #[error("invalid node reference {index} (node table length: {node_count})")]
+    InvalidNodeRef {
+        /// Out-of-bounds node table index.
+        index: usize,
+        /// Total length of `DockDocument::nodes`.
+        node_count: usize,
+    },
+
+    /// A saved node chain formed a cycle in `DockDocument::nodes`.
+    #[error("cycle detected in saved node table at index {index}")]
+    CycleDetected {
+        /// Node table index where the cycle was detected.
+        index: usize,
+    },
+
+    /// A saved node table entry was referenced more than once across the document.
+    #[error("node index {index} is referenced more than once")]
+    AliasedNodeRef {
+        /// Node table index referenced multiple times.
+        index: usize,
+    },
+
+    /// Document fields violated structural or numeric invariants.
+    #[error("invalid document structure: {0}")]
+    InvalidStructure(&'static str),
+}
+
 /// Errors returned by [`crate::Dockspace`] validation, mutation, layout, and persistence operations.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum DockError {
@@ -84,18 +136,7 @@ pub enum DockError {
     #[error("invalid move target: {0}")]
     InvalidMove(&'static str),
 
-    /// Persistence document failed schema, key, or deserialization validation.
-    #[error("persistence error: {0}")]
-    Persistence(String),
-
-    /// Persistence document declared an unsupported `schema_version`.
-    #[error(
-        "unsupported dock document schema version {found} (maximum supported: {max_supported})"
-    )]
-    UnsupportedSchemaVersion {
-        /// Schema version found in the document.
-        found: u32,
-        /// Maximum schema version supported by this build of `dockspace`.
-        max_supported: u32,
-    },
+    /// Persistence document failed schema, key, graph, or JSON validation.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
 }

@@ -17,26 +17,32 @@ Two reference adapters live in this repository:
 | Tab-bar geometry | `TabDropSlot` (surface, target container, model index, `hovered_tab`) | Real prepainted tab bounds (or `dockspace_chrome::SolvedTabStrip`), suffix exclusion, exact insertion bar alignment, and `hovered_tab` dwell updates |
 | Gesture safety | `begin_*` / `update_*` / `commit_*` / `cancel_*` & `poll_timers` / `next_timer_deadline` | Window-blur cancellation, Escape preemption ahead of text inputs, non-left release cancellation, lost-capture cancellation (`pressed_button != Left`), and Capture-phase `ScrollEvent`/`PinchEvent` blocking during drag/resize |
 | Focus & close | `DockEffect::FocusItem`, `ClosePlan` / `CloseToken` with per-item generation checks | Focus the target panel's focus handle, execute confirmation hooks outside workspace borrows (zero re-entrancy), and respect merged panel + policy capabilities |
-| Multi-window | `DockEffect::{OpenSurface, CloseSurface, CreateProvisionalSurface, MoveSurface, SetSurfaceVisible, SetSurfacePassthrough}` | Idempotent `OpenSurface` per `SurfaceId`, failure recovery back to the primary surface if OS window creation fails, live-borrowed `WindowHandle<'_>` calls, and cleanup on actual window destruction (`on_window_closed`) |
+| Multi-window | `DockEffect::{OpenSurface, CloseSurface, CreateProvisionalSurface, MoveSurface, UpdateSurfacePlacement, SetSurfaceVisible, SetSurfacePassthrough}` | Idempotent `OpenSurface` per `SurfaceId`, startup opening of restored pop-out surfaces, `UpdateSurfacePlacement`/`MoveSurface` repositioning of live pop-outs with off-screen monitor work-area clamping, failure & unexpected-close recovery back to the primary surface (zero orphaned surfaces), live-borrowed `WindowHandle<'_>` calls, and cleanup on actual window destruction (`on_window_closed`) |
 
 ## Required verification journeys
 
 Every production adapter should verify the following end-to-end journeys using real toolkit event dispatch (not only model-only assertions):
 
-1. **Multi-window lifecycle & idempotency**:
-   - Assert actual toolkit window count and `WindowId` identity when popping out, reloading saved documents with existing pop-outs (idempotent reuse, zero duplicate windows), docking back, and closing via the OS window close button (both veto and approve paths).
-   - Inject an OS window creation error and verify popped-out items are automatically recovered back to the primary surface rather than stranded.
-2. **Re-entrancy safety**:
+1. **Multi-window lifecycle, placement & idempotency**:
+   - Assert actual toolkit window count and `WindowId` identity when constructing from a layout with initial pop-outs, popping out, reloading saved documents with existing pop-outs (idempotent reuse + `UpdateSurfacePlacement` delivered to the live window, zero duplicate windows), docking back, and closing via the OS window close button (both veto and approve paths).
+   - Inject an OS window creation error **and** a forced `remove_window()` bypassing `on_window_should_close`, verifying popped-out items are automatically recovered back to the open primary surface rather than stranded in an orphaned surface.
+   - Verify off-screen saved `ViewportPlacement` coordinates (disconnected secondary monitors) clamp back into an active display work area, cross-OS/DPI conversions preserve logical size and `Maximized` state, and minimized windows never persist iconic coordinates (e.g. Win32 `-32000, -32000`).
+2. **Effect producer-consumer closure & OS primitives**:
+   - Every `DockEffect` variant emitted by `dockspace` must have an end-to-end adapter integration test asserting actual window/view state changes (never relying solely on unit tests on each side of the boundary).
+   - Any platform addition in `dockspace_os` must explicitly verify minimized-window filtering, Win32 DWM extended frame bounds / invisible shadow compensation, provisional overlay elevation (`WS_EX_TOOLWINDOW | HWND_TOPMOST` on Win32, `NSPopUpMenuWindowLevel` + Spaces/fullscreen behavior on macOS, `StackMode::ABOVE` on X11), and drag-session monitor caching.
+3. **Persistence topology, budget & typed-error gates**:
+   - Any change to `DockDocument` (Schema v4 flat arena) must keep 200-level deep split round-trips passing without hitting JSON recursion limits or Rust stack overflow, enforce the 50-pane serialized size budget (`< 6 KB` compact / `< 16 KB` pretty), and verify typed `PersistenceError` rejections (`UnsupportedVersion`, `InvalidJson`, `InvalidNodeRef`, `CycleDetected`, `AliasedNodeRef`, `MissingExternalKey`, `KeyBindingConflict`, `InvalidStructure`) with atomic state rollback.
+4. **Re-entrancy safety**:
    - Invoke `workspace.update(...)` synchronously inside `on_close_plan` (to call `resolve_close`) and `on_external_drop` (to call `add_item`), confirming zero entity-borrow panics.
-3. **Contained floating Z-order & internal controls**:
+5. **Contained floating Z-order & internal controls**:
    - Place a split/grid layout inside a contained floating frame overlapping main panes.
    - Verify real mouse drags resize internal floating splitters, floating titlebar action buttons (`Pop Out` / `Close`) click reliably without initiating move drags, and overlapping regions occlude lower panes and tab strips.
-4. **Gesture guardrails**:
+6. **Gesture guardrails**:
    - During active drag/resize, dispatch `ScrollEvent` and `PinchEvent` and assert underlying pane canvases receive zero scroll/zoom events.
    - Verify active gestures cancel cleanly on: `Escape` keystroke (even with a focused child view), window deactivation/blur, right-click `MouseUp`, `MouseMove` with `pressed_button == None`, and modal open/release-inside-modal.
-5. **Measured tab slots & hover-tab dwell**:
+7. **Measured tab slots & hover-tab dwell**:
    - Verify variable-width / overflowing tab strips compute insertion indices and render gap indicators from real measured tab rects rather than fixed pixel heuristics, clear targets over toolbar suffixes or occluded areas, and populate `TabDropSlot::hovered_tab` so `poll_timers` activates inactive tabs after `hover_tab_dwell`.
-6. **Focus isolation, custom skins & plugin revocation**:
+8. **Focus isolation, custom skins & plugin revocation**:
    - Verify `DockEffect::FocusItem` focuses the target panel's `FocusHandle`.
    - Verify per-node `tab_bar_height_for` (`0px` frameless reader alongside `34px` tabbed tool panes), `arm_pane_drag` on bare `DockNode::Pane`, `swap_nodes`, `set_item_visibility`, and `UnknownKeyPolicy::HidePlaceholder` on document restore.
 

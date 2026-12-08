@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSPopUpMenuWindowLevel, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
+};
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, ns_string};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
@@ -14,7 +16,9 @@ use crate::coords::{
     appkit_to_top_left_point, appkit_to_top_left_rect, top_left_to_appkit_point,
     top_left_to_appkit_rect,
 };
-use crate::{NativeMonitor, NativeWindowKey, PlatformCapabilities};
+use crate::{
+    NativeMonitor, NativeWindowKey, NativeWindowPlacement, NativeWindowState, PlatformCapabilities,
+};
 
 fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
     Some(screens.firstObject()?.frame().size.height)
@@ -75,7 +79,29 @@ pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRe
     let mtm = MainThreadMarker::new()?;
     let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
     let window = extract_ns_window(handle, mtm)?;
+    if window.isMiniaturized() {
+        return None;
+    }
     desktop_rect(window.frame(), primary_height)
+}
+
+pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+    let mtm = MainThreadMarker::new()?;
+    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
+    let window = extract_ns_window(handle, mtm)?;
+    let state = if window.isMiniaturized() {
+        NativeWindowState::Minimized
+    } else if window.isZoomed() {
+        NativeWindowState::Maximized
+    } else {
+        NativeWindowState::Normal
+    };
+    let normal_bounds = desktop_rect(window.frame(), primary_height)?;
+    Some(NativeWindowPlacement {
+        normal_bounds,
+        state,
+        desktop_coordinates_are_logical: true,
+    })
 }
 
 pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
@@ -136,6 +162,44 @@ pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> boo
     let Some(window) = extract_ns_window(handle, mtm) else {
         return false;
     };
+    if visible {
+        window.orderFrontRegardless();
+    } else {
+        window.orderOut(None);
+    }
+    true
+}
+
+pub(crate) fn configure_provisional_window(
+    handle: WindowHandle<'_>,
+    outer_origin: PhysicalPoint,
+    outer_size: PhysicalSize,
+    visible: bool,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = extract_ns_window(handle, mtm) else {
+        return false;
+    };
+    let Some(primary_height) = primary_screen_height(&NSScreen::screens(mtm)) else {
+        return false;
+    };
+    window.setIgnoresMouseEvents(true);
+    // Keep the drag preview floating above sibling pop-out windows and across Spaces/fullscreen.
+    window.setLevel(NSPopUpMenuWindowLevel);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient,
+    );
+    let (x, y, width, height) = top_left_to_appkit_rect(
+        outer_origin,
+        (outer_size.width().max(1.0), outer_size.height().max(1.0)),
+        primary_height,
+    );
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    window.setFrame_display(frame, true);
     if visible {
         window.orderFrontRegardless();
     } else {

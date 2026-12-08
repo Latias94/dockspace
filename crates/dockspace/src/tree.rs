@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, DropZone, LogicalRect, PhysicalRect};
+use crate::geometry::{Axis, DockSide, DropZone, LogicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
-    ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo, ZoomTarget,
+    ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo, ViewportPlacement,
+    ZoomTarget,
 };
 
 /// One direct tab entry stored inside a [`NodeKind::Tabs`] container.
@@ -95,7 +96,7 @@ pub(crate) struct Surface {
     pub(crate) edge_docks: BTreeMap<DockSide, EdgeDock>,
     pub(crate) contained: Vec<ContainedFloating>,
     pub(crate) zoomed: Option<ZoomTarget>,
-    pub(crate) viewport_hint: Option<PhysicalRect>,
+    pub(crate) viewport_placement: Option<ViewportPlacement>,
 }
 
 /// Summary of cleanup performed during [`WorkspaceTree::normalize`].
@@ -208,6 +209,9 @@ impl WorkspaceTree {
                 });
             }
 
+            if let Some(placement) = surf_decl.viewport_placement {
+                placement.validate()?;
+            }
             let kind = if idx == 0 {
                 SurfaceKind::Main
             } else {
@@ -222,7 +226,7 @@ impl WorkspaceTree {
                     edge_docks,
                     contained,
                     zoomed: None,
-                    viewport_hint: surf_decl.viewport_hint,
+                    viewport_placement: surf_decl.viewport_placement,
                 },
             );
         }
@@ -294,7 +298,7 @@ impl WorkspaceTree {
                 main,
                 edge_docks,
                 floating,
-                viewport_hint: surface.viewport_hint,
+                viewport_placement: surface.viewport_placement,
             });
         }
         DockLayout {

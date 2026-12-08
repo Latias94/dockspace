@@ -36,7 +36,7 @@ pub use close::{
     CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope,
 };
 pub use dockspace::Dockspace;
-pub use error::DockError;
+pub use error::{DockError, PersistenceError};
 pub use events::{DockEffect, DockEvent};
 pub use geometry::{
     Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, GeometryError,
@@ -58,8 +58,9 @@ pub use layout::{
     SolvedTabs, SolvedTree, SurfaceLayout, TabGapIndicator, resolve_grid_shape,
 };
 pub use model::{
-    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
-    ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo, ZoomTarget,
+    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
+    GridShape, ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo,
+    ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState, ZoomTarget,
 };
 #[cfg(feature = "motion")]
 pub use motion::{
@@ -71,7 +72,7 @@ pub use multiview::{DesktopDragInput, MonitorWorkArea, ViewportSnapshot};
 #[cfg(feature = "serde")]
 pub use persistence::{
     DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, ExternalKey, ItemKeyMap, RestoreReport,
-    UnknownKeyPolicy,
+    SavedViewport, UnknownKeyPolicy,
 };
 pub use policy::{
     ClosePolicy, DockClassId, DockPolicy, ItemPolicyRule, LayoutConfig, PaneOverflowPolicy,

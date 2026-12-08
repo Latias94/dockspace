@@ -2,7 +2,7 @@
 
 use crate::geometry::{DockSide, LogicalRect, PhysicalRect};
 use crate::ids::{CloseRequestId, FloatingId, ItemId, NodeId, SurfaceId, TabKey};
-use crate::model::ZoomTarget;
+use crate::model::{ViewportPlacement, ZoomTarget};
 
 /// Observable semantic state change emitted after an accepted workspace edit.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,12 +95,12 @@ pub enum DockEvent {
 /// Typed platform/UI side-effect requested by [`crate::Dockspace`] for the host adapter to execute.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockEffect {
-    /// Open a real OS window hosting `surface` (programmatic Pop-out or promoted tear-off).
+    /// Open a real OS window hosting `surface` (programmatic Pop-out, startup restore, or promoted tear-off).
     OpenSurface {
         /// Logical surface identity to mount.
         surface: SurfaceId,
-        /// Optional preferred desktop physical outer bounds.
-        bounds: Option<PhysicalRect>,
+        /// Optional preferred DPI-aware desktop placement descriptor.
+        placement: Option<ViewportPlacement>,
         /// Suggested window title.
         title: Option<String>,
     },
@@ -118,12 +118,19 @@ pub enum DockEffect {
         /// Preview title label.
         title: Option<String>,
     },
-    /// Move (and optionally resize) an existing provisional or managed OS window in desktop physical coordinates.
+    /// Move (and optionally resize) an existing provisional or managed OS window in live desktop coordinates.
     MoveSurface {
         /// Target surface identity.
         surface: SurfaceId,
-        /// New desktop physical outer bounds.
+        /// New desktop outer bounds.
         bounds: PhysicalRect,
+    },
+    /// Update an already-open durable pop-out OS window's placement (e.g., after [`crate::Dockspace::reset_layout`]).
+    UpdateSurfacePlacement {
+        /// Target durable pop-out surface identity.
+        surface: SurfaceId,
+        /// Desired cross-platform DPI-aware placement descriptor.
+        placement: ViewportPlacement,
     },
     /// Show or hide a provisional OS preview window without destroying it (e.g., when re-entering a dock target).
     SetSurfaceVisible {

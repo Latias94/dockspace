@@ -250,8 +250,9 @@ fn workspace_mounts_verifies_real_windows_idempotency_and_system_close(cx: &mut 
             .iter()
             .find(|surface| surface.id == pop_surface)
             .unwrap()
-            .viewport_hint
-            .unwrap();
+            .viewport_placement
+            .unwrap()
+            .bounds;
         assert!((bounds.width() - 608.0).abs() < f64::EPSILON);
         assert!((bounds.height() - 456.0).abs() < f64::EPSILON);
     });
@@ -2935,4 +2936,159 @@ fn docking_with_shift_polarity_and_container_tab_bar_trailing_slot(cx: &mut Test
 
     vcx.simulate_mouse_up(left_center, MouseButton::Left, Modifiers::none());
     vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop_outs(
+    cx: &mut TestAppContext,
+) {
+    use dockspace::{
+        DockSurface, PhysicalRect, ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
+    };
+
+    cx.update(gpui_kit::init);
+
+    let main_item = ItemId::new(1);
+    let pop_item = ItemId::new(2);
+    let pop_surface = SurfaceId::new(7);
+    let initial_placement = ViewportPlacement::new(
+        PhysicalRect::new(180.0, 140.0, 540.0, 380.0).unwrap(),
+        ViewportCoordinateSpace::Physical,
+        1.0,
+        ViewportWindowState::Normal,
+    )
+    .unwrap();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([main_item])),
+        ),
+        DockSurface::new(
+            pop_surface,
+            DockRoot::new(RootId::new(20), DockNode::tabs([pop_item])).with_title("Popped Panel"),
+        )
+        .with_viewport_placement(initial_placement),
+    ])
+    .unwrap();
+
+    // 1. Constructing DockWorkspace from a layout with an existing PopOut surface MUST auto-open
+    //    the pop-out GPUI window on startup without requiring a manual load_document/flush!
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p1 = cx.new(|cx| DemoPanel::new("Main", "Main content", cx));
+        let p2 = cx.new(|cx| DemoPanel::new("Popped", "Popped content", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(main_item, p1, cx);
+            ws.register_panel(pop_item, p2, cx);
+        });
+        ws
+    });
+    let main_window =
+        cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.windows().len(),
+        2,
+        "startup DockWorkspace::new with an initial PopOut surface must open its OS window"
+    );
+    let pop_handle = cx
+        .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+        .expect("pop-out window registered");
+    assert_eq!(
+        cx.update(|cx| workspace
+            .read(cx)
+            .last_applied_surface_placement(pop_surface)),
+        Some(initial_placement)
+    );
+
+    // 2. Updating the retained pop-out's ViewportPlacement via reset_layout / load_document MUST
+    //    apply UpdateSurfacePlacement to the live pop-out window (never silently dropped!).
+    let moved_placement = ViewportPlacement::new(
+        PhysicalRect::new(260.0, 190.0, 660.0, 440.0).unwrap(),
+        ViewportCoordinateSpace::Logical,
+        2.0,
+        ViewportWindowState::Maximized,
+    )
+    .unwrap();
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let mut updated = ws.dockspace().to_layout();
+            updated
+                .surfaces
+                .iter_mut()
+                .find(|s| s.id == pop_surface)
+                .unwrap()
+                .viewport_placement = Some(moved_placement);
+            ws.dockspace_mut().reset_layout(updated).unwrap();
+            ws.flush_effects(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        2,
+        "repositioning a retained pop-out must reuse the existing window"
+    );
+    assert_eq!(
+        cx.update(|cx| workspace
+            .read(cx)
+            .last_applied_surface_placement(pop_surface)),
+        Some(moved_placement),
+        "UpdateSurfacePlacement must reach the live pop-out window"
+    );
+
+    // 3. Force-closing a pop-out window via `remove_window()` bypassing `on_window_should_close`
+    //    MUST recover its panel back to MAIN_SURFACE instead of leaving an orphaned ghost surface!
+    cx.update(|cx| {
+        let _ = pop_handle.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.dockspace().surface_kind(pop_surface),
+            None,
+            "unexpectedly closed pop-out surface must not linger as an orphan"
+        );
+        let loc = ws
+            .dockspace()
+            .item_location(pop_item)
+            .expect("panel from force-closed pop-out must be recovered, never lost");
+        assert_eq!(loc.surface, MAIN_SURFACE);
+    });
+
+    // 4. Pop the panel out again, then call `close_all_pop_out_windows` -> pop-out closes cleanly
+    //    while the main window stays open.
+    let popped_again = main_window
+        .update(cx, |_, window, cx| {
+            let loc = workspace
+                .read(cx)
+                .dockspace()
+                .item_location(pop_item)
+                .unwrap();
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(loc.node, TabKey::Item(pop_item), window, cx)
+                    .unwrap()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert!(cx.update(|cx| {
+        workspace
+            .read(cx)
+            .surface_window_handle(popped_again)
+            .is_some()
+    }));
+
+    cx.update(|cx| {
+        workspace.update(cx, DockWorkspace::close_all_pop_out_windows);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "close_all_pop_out_windows must close all pop-out OS windows cleanly"
+    );
 }
