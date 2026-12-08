@@ -15,7 +15,7 @@
 //!
 //! # Platform support
 //!
-//! - **Windows (Win32)**: full support (`GetCursorPos`, `SetWindowPos`, `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`,
+//! - **Windows (Win32)**: full support (`GetCursorPos`, `SetWindowPos`, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`,
 //!   `EnumWindows` Z-order hit-testing, `EnumDisplayMonitors` + `GetDpiForMonitor`).
 //! - **macOS (`AppKit`)**: full support (`NSEvent::mouseLocation`, `NSWindow::setFrameOrigin`,
 //!   `setIgnoresMouseEvents`, `windowNumberAtPoint:belowWindowWithWindowNumber:`, `NSScreen`).
@@ -334,20 +334,35 @@ pub fn window_at_desktop_point(
     }
 }
 
-/// Enumerates active displays with their bounds and work areas in desktop units, and backing DPI scales.
+/// An active display with its platform identity and desktop geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeMonitor {
+    /// Display identity from Win32 `HMONITOR`, macOS `CGDirectDisplayID`, or an X11 `RandR` output.
+    ///
+    /// macOS falls back to the screen index when its display ID is unavailable. X11 uses the
+    /// root window XID when `RandR` outputs are unavailable. IDs can change with the display setup.
+    pub id: u64,
+    /// Usable area, full bounds, and scale factors in the platform's desktop coordinate space.
+    pub work_area: MonitorWorkArea,
+}
+
+/// Enumerates active displays with native IDs, bounds, work areas, and backing DPI scales.
+///
+/// Returns an empty list when display enumeration is unavailable, including off the main thread
+/// on macOS.
 #[must_use]
-pub fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+pub fn native_monitors() -> Vec<NativeMonitor> {
     #[cfg(target_os = "windows")]
     {
-        win32::monitor_work_areas()
+        win32::native_monitors()
     }
     #[cfg(target_os = "macos")]
     {
-        macos::monitor_work_areas()
+        macos::native_monitors()
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::monitor_work_areas()
+        x11::native_monitors()
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -357,4 +372,13 @@ pub fn monitor_work_areas() -> Vec<MonitorWorkArea> {
     {
         Vec::new()
     }
+}
+
+/// Enumerates active displays with their bounds and work areas in desktop units, and backing DPI scales.
+#[must_use]
+pub fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+    native_monitors()
+        .into_iter()
+        .map(|monitor| monitor.work_area)
+        .collect()
 }

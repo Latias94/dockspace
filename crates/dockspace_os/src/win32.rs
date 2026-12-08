@@ -8,7 +8,9 @@ use std::ptr::null_mut;
 
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
-use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, POINT, RECT, TRUE};
+use windows_sys::Win32::Foundation::{
+    FALSE, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
+};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, ERROR, EnumDisplayMonitors, GetMonitorInfoW,
@@ -23,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use crate::{NativeWindowKey, PlatformCapabilities};
+use crate::{NativeMonitor, NativeWindowKey, PlatformCapabilities};
 
 fn extract_hwnd(handle: WindowHandle<'_>) -> Option<HWND> {
     match handle.as_raw() {
@@ -111,29 +113,37 @@ pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bo
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    let mask = (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
-    // SAFETY: Reading and updating `GWL_EXSTYLE` on a caller-supplied `HWND` is standard Win32 usage.
+    let passthrough_style = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    // SAFETY: Reading and updating `GWL_EXSTYLE` on a borrowed `HWND` is standard Win32 usage.
     unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = if passthrough {
-            current | mask
-        } else {
-            current & !mask
-        };
-        if next == current {
-            true
-        } else {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ) != 0
+        SetLastError(0);
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if current == 0 && GetLastError() != 0 {
+            return false;
         }
+        let next = if passthrough {
+            // Layered transparency also applies to DirectComposition popups with no
+            // redirection bitmap, without supplying a layered bitmap.
+            current | passthrough_style | WS_EX_LAYERED
+        } else {
+            current & !passthrough_style
+        };
+        if next != current {
+            SetLastError(0);
+            let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
+            if previous == 0 && GetLastError() != 0 {
+                return false;
+            }
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) != 0
     }
 }
 
@@ -259,9 +269,9 @@ unsafe extern "system" fn enum_monitor_cb(
     _rect: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
-    // SAFETY: `lparam` points to the `Vec<MonitorWorkArea>` on the caller's stack for the
+    // SAFETY: `lparam` points to the `Vec<NativeMonitor>` on the caller's stack for the
     // synchronous duration of `EnumDisplayMonitors`.
-    let out = unsafe { &mut *(lparam as *mut Vec<MonitorWorkArea>) };
+    let out = unsafe { &mut *(lparam as *mut Vec<NativeMonitor>) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT {
@@ -300,17 +310,20 @@ unsafe extern "system" fn enum_monitor_cb(
         rect_to_physical(info.rcMonitor),
         rect_to_physical(info.rcWork),
     ) {
-        out.push(MonitorWorkArea::physical(
-            work_area,
-            bounds,
-            scale_factor,
-            (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
-        ));
+        out.push(NativeMonitor {
+            id: hmonitor as usize as u64,
+            work_area: MonitorWorkArea::physical(
+                work_area,
+                bounds,
+                scale_factor,
+                (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            ),
+        });
     }
     TRUE
 }
 
-pub(crate) fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+pub(crate) fn native_monitors() -> Vec<NativeMonitor> {
     let mut out = Vec::new();
     // SAFETY: `EnumDisplayMonitors` invokes `enum_monitor_cb` synchronously while `out` lives on stack.
     unsafe {
@@ -334,25 +347,88 @@ fn rect_to_physical(rect: RECT) -> Option<PhysicalRect> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroIsize;
     use std::ptr::null;
 
+    use raw_window_handle::Win32WindowHandle;
     use windows_sys::Win32::Graphics::Gdi::{CombineRgn, RGN_DIFF, SetWindowRgn};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_SHOWWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    };
 
     use super::*;
+    use crate::monitor_work_areas;
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new(ex_style: u32, x: i32, y: i32) -> Option<Self> {
+            // SAFETY: `BUTTON` is a built-in class and the popup has no parent or creation data.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    windows_sys::w!("BUTTON"),
+                    null(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    100,
+                    100,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            (!hwnd.is_null()).then(|| Self(hwnd))
+        }
+
+        fn handle(&self) -> WindowHandle<'_> {
+            let hwnd = NonZeroIsize::new(self.0 as isize).unwrap();
+            let raw = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+            // SAFETY: `self` owns the window for the lifetime of this borrow.
+            unsafe { WindowHandle::borrow_raw(raw) }
+        }
+
+        fn show_topmost(&self) {
+            // SAFETY: This guard owns the window and the call runs on its creating thread.
+            let ok = unsafe {
+                SetWindowPos(
+                    self.0,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            };
+            assert_ne!(ok, 0);
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: The window was created and is being dropped on this thread.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
 
     #[test]
     fn win32_capabilities_and_monitors_work() {
         let caps = capabilities();
         assert!(caps.supports_live_tear_off());
         assert!(!caps.desktop_coordinates_are_logical);
-        let monitors = monitor_work_areas();
+        let monitors = native_monitors();
         assert!(!monitors.is_empty(), "expected at least one OS monitor");
-        assert!(monitors.iter().any(|m| m.is_primary));
-        for m in &monitors {
-            assert!(m.bounds.width() > 0.0 && m.bounds.height() > 0.0);
-            assert!(m.scale_factor.get() > 0.0);
-            assert_eq!(m.desktop_unit_scale, m.scale_factor);
+        assert!(monitors.iter().any(|m| m.work_area.is_primary));
+        for monitor in monitors {
+            assert_ne!(monitor.id, 0);
+            let area = monitor.work_area;
+            assert!(area.bounds.width() > 0.0 && area.bounds.height() > 0.0);
+            assert!(area.scale_factor.get() > 0.0);
+            assert_eq!(area.desktop_unit_scale, area.scale_factor);
         }
         if let Some(pt) = desktop_cursor_position() {
             assert!(pt.x().is_finite() && pt.y().is_finite());
@@ -366,6 +442,53 @@ mod tests {
         assert!(!is_click_through(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE));
         assert!(!is_click_through(WS_EX_LAYERED));
         assert!(is_click_through(WS_EX_LAYERED | WS_EX_TRANSPARENT));
+    }
+
+    #[test]
+    fn overlapping_popups_respect_passthrough_and_exclusions() {
+        let Some(monitor) = monitor_work_areas().into_iter().find(|m| m.is_primary) else {
+            eprintln!("Skipping popup hit test: no primary monitor");
+            return;
+        };
+        let area = monitor.work_area;
+        let x = (area.x() + area.width() / 2.0) as i32;
+        let y = (area.y() + area.height() / 2.0) as i32;
+        let Some(bottom) = TestWindow::new(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x - 50, y - 50) else {
+            eprintln!("Skipping popup hit test: cannot create the lower window");
+            return;
+        };
+        let Some(top) = TestWindow::new(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            x - 50,
+            y - 50,
+        ) else {
+            eprintln!("Skipping popup hit test: cannot create the upper window");
+            return;
+        };
+
+        bottom.show_topmost();
+        top.show_topmost();
+        let point = PhysicalPoint::new(f64::from(x), f64::from(y)).unwrap();
+        let top_key = window_key(top.handle()).unwrap();
+        let bottom_key = window_key(bottom.handle()).unwrap();
+        assert_eq!(window_at_desktop_point(point, &[]), Some(top_key));
+        assert_eq!(window_at_desktop_point(point, &[top_key]), Some(bottom_key));
+        // SAFETY: `WindowFromPoint` queries the desktop at the supplied coordinates.
+        assert_eq!(unsafe { WindowFromPoint(POINT { x, y }) }, top.0);
+
+        assert!(set_hit_test_passthrough(top.handle(), true));
+        assert_eq!(window_at_desktop_point(point, &[]), Some(bottom_key));
+        // SAFETY: `WindowFromPoint` queries the desktop at the supplied coordinates.
+        assert_eq!(unsafe { WindowFromPoint(POINT { x, y }) }, bottom.0);
+
+        assert!(set_hit_test_passthrough(top.handle(), false));
+        assert_eq!(window_at_desktop_point(point, &[]), Some(top_key));
+        // SAFETY: The guard keeps the queried window alive.
+        let style = unsafe { GetWindowLongPtrW(top.0, GWL_EXSTYLE) } as u32;
+        assert_ne!(style & WS_EX_LAYERED, 0);
+        assert_eq!(style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE), 0);
+        // SAFETY: `WindowFromPoint` queries the desktop at the supplied coordinates.
+        assert_eq!(unsafe { WindowFromPoint(POINT { x, y }) }, top.0);
     }
 
     #[test]
@@ -389,24 +512,11 @@ mod tests {
 
     #[test]
     fn window_region_rejects_a_cutout() {
-        // SAFETY: `STATIC` is a built-in window class and this popup is created hidden.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                windows_sys::w!("STATIC"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                100,
-                100,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null(),
-            )
+        let Some(window) = TestWindow::new(0, 0, 0) else {
+            eprintln!("Skipping region hit test: cannot create a window");
+            return;
         };
-        assert!(!hwnd.is_null());
+        let hwnd = window.0;
         let unshaped_hit = window_region_contains_point(hwnd, 50, 50);
         // SAFETY: Both regions are owned by this test. `SetWindowRgn` takes ownership of
         // `region` on success, and `DestroyWindow` releases the window and its region.
@@ -425,7 +535,6 @@ mod tests {
             }
             let solid_hit = window_region_contains_point(hwnd, 10, 10);
             let cutout_hit = window_region_contains_point(hwnd, 50, 50);
-            DestroyWindow(hwnd);
             (installed, solid_hit, cutout_hit)
         };
         assert!(unshaped_hit);
