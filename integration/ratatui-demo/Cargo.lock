@@ -297,18 +297,25 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
- "slotmap",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "dockspace-ratatui-demo"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "dockspace",
+ "dockspace_chrome",
  "ratatui",
+]
+
+[[package]]
+name = "dockspace_chrome"
+version = "0.3.0"
+dependencies = [
+ "dockspace",
 ]
 
 [[package]]
@@ -1261,15 +1268,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-
-[[package]]
-name = "slotmap"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
-dependencies = [
- "version_check",
-]
 
 [[package]]
 name = "smallvec"

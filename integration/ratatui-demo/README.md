@@ -1,26 +1,25 @@
-# `dockspace-ratatui-demo`
+# `dockspace-ratatui-demo` (`v0.3.0`)
 
-Standalone third-party UI framework integration built exclusively on `dockspace::host`
-(`LogicalHost`, `SurfaceMetrics`, `SurfaceDisplayList`, `PointerClearance`, and
-`LogicalPresentationToken`) with [`ratatui`](https://ratatui.rs/).
+Standalone `#![forbid(unsafe_code)]` third-party UI framework integration built on `dockspace` (`Dockspace`, `SurfaceLayout`, `LayoutMetrics`) and `dockspace_chrome` (`SolvedTabStrip`, `SolvedPopupMenu`) with [`ratatui`](https://ratatui.rs/).
 
 ## Run interactively in a terminal
 
-```bash
+```sh
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml
 ```
 
 Controls:
-- Click tabs to switch active panes.
-- Drag a tab into a pane to show docking drop guides (`[←] [→] [↑] [↓] [●]`) and release to split or merge.
+- Click tabs to switch active panes, or click `×` to close tabs.
+- Drag a tab into a pane to show docking drop guides (`[←] [→] [↑] [↓] [●]`) and release to split or merge (hover over an inactive tab to dwell-activate; hold `Shift` to float).
 - Drag any splitter (`│` / `─`) to resize panes.
-- Scroll the mouse wheel over an overflowing tab strip, or click `▼` to open the tab-list popup menu.
-- Press `m` to toggle a framework modal overlay demonstrating fail-closed `PointerClearance::Blocked`.
+- Scroll the mouse wheel over an overflowing tab strip, click `◀` / `▶`, or click `▼` to open the `SolvedPopupMenu` tab-list popup.
+- Press `b` to toggle the collapsible bottom `EdgeDock` drawer.
+- Press `m` to toggle a fail-closed modal overlay (occluding hits and terminating active gestures cleanly on open or release inside the modal).
 - Press `r` to reset the workspace layout, or `q` to quit.
 
-## Run headless smoke & visual integration tests
+## Run headless smoke & integration tests
 
-```bash
+```sh
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
-cargo test --manifest-path integration/ratatui-demo/Cargo.toml
+cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
 ```

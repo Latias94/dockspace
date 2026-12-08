@@ -1,0 +1,1355 @@
+//! Regression tests covering core engine audit counterexamples and rich desktop shell requirements.
+
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use dockspace::*;
+
+fn item(n: u64) -> ItemId {
+    ItemId::new(n)
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> LogicalRect {
+    LogicalRect::new(x, y, w, h).expect("valid rect")
+}
+
+fn pt(x: f64, y: f64) -> LogicalPoint {
+    LogicalPoint::new(x, y).expect("valid point")
+}
+
+#[derive(Default)]
+struct CustomMetrics {
+    sizings: std::collections::BTreeMap<ItemId, PaneSizing>,
+    item_header_heights: std::collections::BTreeMap<ItemId, f64>,
+}
+
+impl LayoutMetrics for CustomMetrics {
+    fn pane_sizing(&self, id: ItemId) -> PaneSizing {
+        self.sizings.get(&id).copied().unwrap_or_default()
+    }
+
+    fn chrome_insets(&self, query: ContainerChromeQuery, config: &LayoutConfig) -> ChromeInsets {
+        if let Some(active) = query.active_item
+            && let Some(&h) = self.item_header_heights.get(&active)
+        {
+            return ChromeInsets::header(h);
+        }
+        match query.kind {
+            ContainerChromeKind::TabsWithBar => config.tabs_chrome,
+            ContainerChromeKind::Pane | ContainerChromeKind::TabsWithoutBar => ChromeInsets::ZERO,
+        }
+    }
+}
+
+// [Audit A P0] Approving a stale `CloseScope::Surface` plan after a `Disabled` item was added
+// must invalidate the plan and MUST NOT delete the new item or retire the surface.
+#[test]
+fn p0_surface_close_plan_invalidates_when_new_disabled_item_enters_surface() {
+    let mut policy = DockPolicy::new();
+    policy.item_rules.insert(
+        item(1),
+        ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+    );
+    policy.item_rules.insert(
+        item(3),
+        ItemPolicyRule::default().with_close(ClosePolicy::Disabled),
+    );
+
+    let layout = DockLayout::single(DockNode::tabs([item(1), item(2)]));
+    let mut ds = Dockspace::from_layout(layout, policy).expect("valid");
+    let loc1 = ds.item_location(item(1)).expect("loc1");
+    let pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs: loc1.node,
+                key: TabKey::Item(item(1)),
+            },
+            None,
+            Some("Pop".into()),
+        )
+        .expect("pop");
+    let _ = ds.drain_events();
+    let _ = ds.drain_effects();
+
+    // Request closing pop-out surface `pop` (only contains Confirm item 1).
+    let outcome = ds.request_close(CloseScope::Surface(pop)).expect("req");
+    let CloseOutcome::Pending(plan) = outcome else {
+        panic!("expected Pending close plan");
+    };
+    assert_eq!(plan.pending_items.len(), 1);
+    let token = plan.pending_items[0].token;
+
+    // While confirmation dialog is open, add Disabled item 3 into `pop`!
+    let pop_node = ds.item_location(item(1)).expect("loc1 in pop").node;
+    ds.add_item(item(3), pop_node, DropZone::Center, None)
+        .expect("add item 3");
+
+    // Approving the old token must return Stale and leave BOTH items and `pop` completely intact!
+    let res = ds.resolve_close(token, CloseDecision::Approve);
+    assert_eq!(res, CloseResolution::Stale);
+    assert!(ds.item_location(item(1)).is_some());
+    assert!(ds.item_location(item(3)).is_some());
+    assert!(ds.surfaces().contains(&pop));
+    assert!(ds.all_items().contains(&item(3)));
+}
+
+// [Audit A P1-1] Failed `dock_back` or `commit_drag` against a retired target must be 100% atomic.
+#[test]
+fn p1_failed_dock_back_and_commit_drag_never_orphan_source_items() {
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::tabs([item(1), item(2)]),
+                DockNode::tabs([item(3)]),
+            ],
+        )
+        .expect("split"),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).expect("valid");
+    let loc1 = ds.item_location(item(1)).expect("loc1");
+    let loc3 = ds.item_location(item(3)).expect("loc3");
+
+    // Start dragging item 1 to right pane [item 3] header, then close item 3 before commit!
+    let bounds = rect(0.0, 0.0, 1000.0, 600.0);
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: loc1.node,
+            key: TabKey::Item(item(1)),
+        },
+        MAIN_SURFACE,
+        pt(10.0, 10.0),
+        None,
+    )
+    .expect("begin drag");
+    let _ = ds
+        .update_drag(
+            &DragUpdate {
+                surface: Some(MAIN_SURFACE),
+                local_pos: Some(pt(750.0, 300.0)),
+                surface_bounds: Some(bounds),
+                direction: LayoutDirection::Ltr,
+                tab_slot: None,
+                modifiers: DragModifiers::default(),
+                now: Duration::ZERO,
+                #[cfg(feature = "multiview")]
+                desktop: None,
+            },
+            &DefaultMetrics,
+        )
+        .expect("update");
+    assert_eq!(
+        ds.request_close(CloseScope::Item(item(3)))
+            .expect("close 3"),
+        CloseOutcome::Closed {
+            items: vec![item(3)]
+        }
+    );
+
+    let before_layout = ds.to_layout();
+    let before_ver = ds.version();
+    let _ = ds.drain_events();
+    let err = ds.commit_drag();
+    assert!(err.is_err());
+    assert_eq!(ds.to_layout(), before_layout);
+    assert_eq!(ds.version(), before_ver);
+    assert!(ds.item_location(item(1)).is_some());
+    assert_eq!(ds.drain_events(), Vec::new());
+
+    // Also verify `dock_back` to a retired NodeId leaves pop-out completely untouched.
+    let loc2 = ds.item_location(item(2)).expect("loc2");
+    let pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs: loc2.node,
+                key: TabKey::Item(item(2)),
+            },
+            None,
+            None,
+        )
+        .expect("pop");
+    let before_pop_layout = ds.to_layout();
+    let before_pop_ver = ds.version();
+    assert!(
+        ds.dock_back(pop, loc3.node, DropZone::Right).is_err(),
+        "dock_back to retired node must error"
+    );
+    assert_eq!(ds.to_layout(), before_pop_layout);
+    assert_eq!(ds.version(), before_pop_ver);
+    assert_eq!(ds.item_location(item(2)).expect("loc2").surface, pop);
+}
+
+// [Audit A P1-2 & P1-6] Edge dock validation: rejects MAIN_ROOT collision, duplicate sides, invalid min>max,
+// retires replaced root, and advances `next_id`.
+#[test]
+fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
+    let layout = DockLayout::single(DockNode::tabs([item(1)]));
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).expect("valid");
+
+    // Attempt to overwrite MAIN_ROOT via set_edge_dock -> rejected!
+    let bad_root_spec = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(item(2))),
+        220.0,
+    );
+    assert!(matches!(
+        ds.set_edge_dock(MAIN_SURFACE, bad_root_spec),
+        Err(DockError::DuplicateRoot(MAIN_ROOT))
+    ));
+    assert!(ds.item_location(item(1)).is_some());
+
+    // Attempt invalid limits (min > max) -> rejected!
+    let bad_limits = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+        200.0,
+    )
+    .with_limits(140.0, Some(100.0));
+    assert!(ds.set_edge_dock(MAIN_SURFACE, bad_limits).is_err());
+
+    // Duplicate DockSide in declarative layout -> rejected!
+    let dup_side_surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
+    )
+    .with_edge_dock(EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+        200.0,
+    ))
+    .with_edge_dock(EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(11), DockNode::pane(item(3))),
+        200.0,
+    ));
+    assert!(
+        Dockspace::from_layout(
+            DockLayout::new([dup_side_surf]).expect("l"),
+            DockPolicy::new()
+        )
+        .is_err()
+    );
+
+    // Replace Left edge dock with a new RootId -> old root & item retired cleanly, explicit RootId reserved!
+    ds.set_edge_dock(
+        MAIN_SURFACE,
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::new(50), DockNode::pane(item(2))),
+            220.0,
+        ),
+    )
+    .expect("install 50");
+    ds.set_edge_dock(
+        MAIN_SURFACE,
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::new(51), DockNode::pane(item(3))),
+            220.0,
+        ),
+    )
+    .expect("replace with 51");
+    assert!(ds.item_location(item(2)).is_none());
+    assert!(ds.item_location(item(3)).is_some());
+    // Subsequent floating root must never collide with RootId(51).
+    let fl = ds
+        .add_floating_item(item(4), MAIN_SURFACE, rect(20.0, 20.0, 260.0, 180.0), None)
+        .expect("float");
+    assert_ne!(
+        ds.item_location(item(4)).expect("loc4").root,
+        RootId::new(51)
+    );
+    assert!(fl.get() > 51);
+}
+
+// [Audit A P1-3] Stale CloseToken cannot close a re-opened item or an item moved out of scope.
+#[test]
+fn p1_stale_close_token_cannot_close_reopened_or_moved_item() {
+    let mut policy = DockPolicy::new();
+    policy.close = ClosePolicy::Confirm;
+    let layout = DockLayout::single(DockNode::tabs([item(1), item(2)]));
+    let mut ds = Dockspace::from_layout(layout, policy).expect("valid");
+
+    let CloseOutcome::Pending(plan1) = ds.request_close(CloseScope::Item(item(1))).expect("p1")
+    else {
+        panic!("expected pending");
+    };
+    let CloseOutcome::Pending(plan2) = ds.request_close(CloseScope::Item(item(1))).expect("p2")
+    else {
+        panic!("expected pending");
+    };
+
+    // Approve plan1 -> item 1 closed.
+    assert!(matches!(
+        ds.resolve_close(plan1.pending_items[0].token, CloseDecision::Approve),
+        CloseResolution::Completed { .. }
+    ));
+    assert!(ds.item_location(item(1)).is_none());
+
+    // Re-open item 1 with the SAME ItemId.
+    let node2 = ds.item_location(item(2)).expect("loc2").node;
+    ds.add_item(item(1), node2, DropZone::Center, None)
+        .expect("reopen 1");
+
+    // Approving old token from plan2 MUST return Stale and leave re-opened item 1 alive!
+    assert_eq!(
+        ds.resolve_close(plan2.pending_items[0].token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.item_location(item(1)).is_some());
+
+    // Request close for Node scope, move item 1 out to a pop-out, then approve -> Stale!
+    let tabs_node = ds.item_location(item(1)).expect("loc1").node;
+    let CloseOutcome::Pending(node_plan) =
+        ds.request_close(CloseScope::Node(tabs_node)).expect("np")
+    else {
+        panic!("expected pending");
+    };
+    let _pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs: tabs_node,
+                key: TabKey::Item(item(1)),
+            },
+            None,
+            None,
+        )
+        .expect("pop 1");
+    let tok1 = node_plan
+        .pending_items
+        .iter()
+        .find(|p| p.item == item(1))
+        .expect("tok1")
+        .token;
+    assert_eq!(
+        ds.resolve_close(tok1, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.item_location(item(1)).is_some());
+}
+
+// [Audit A P1-4] `reset_layout` preserves monotonic NodeId allocation so stale NodeIds never hit new layouts.
+#[test]
+fn p1_reset_layout_does_not_reuse_node_ids() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::pane(item(1))),
+        DockPolicy::new(),
+    )
+    .expect("valid");
+    let old_node = ds.item_location(item(1)).expect("loc1").node;
+    ds.reset_layout(DockLayout::single(DockNode::pane(item(2))))
+        .expect("reset");
+    let new_node = ds.item_location(item(2)).expect("loc2").node;
+    assert_ne!(old_node, new_node);
+    assert!(matches!(
+        ds.request_close(CloseScope::Node(old_node)),
+        Err(DockError::UnknownNode(id)) if id == old_node
+    ));
+    assert!(ds.item_location(item(2)).is_some());
+}
+
+// [Audit A P1-5] Multi-surface layouts with custom non-ascending IDs `[10, 2]` preserve primary surface across round-trips.
+#[test]
+fn p1_custom_non_ascending_surface_ids_preserve_primary_surface_across_round_trips() {
+    let s10 = DockSurface::new(
+        SurfaceId::new(10),
+        DockRoot::new(RootId::new(100), DockNode::pane(item(1))),
+    );
+    let s2 = DockSurface::new(
+        SurfaceId::new(2),
+        DockRoot::new(RootId::new(200), DockNode::pane(item(2))),
+    );
+    let ds1 = Dockspace::from_layout(DockLayout::new([s10, s2]).expect("l"), DockPolicy::new())
+        .expect("valid");
+    assert_eq!(ds1.primary_surface(), SurfaceId::new(10));
+    assert_eq!(
+        ds1.surface_kind(SurfaceId::new(10)),
+        Some(SurfaceKind::Main)
+    );
+    assert_eq!(
+        ds1.surface_kind(SurfaceId::new(2)),
+        Some(SurfaceKind::PopOut)
+    );
+
+    let exported1 = ds1.to_layout();
+    assert_eq!(exported1.surfaces[0].id, SurfaceId::new(10));
+    let ds2 = Dockspace::from_layout(exported1, DockPolicy::new()).expect("rt1");
+    assert_eq!(ds2.primary_surface(), SurfaceId::new(10));
+    assert_eq!(
+        ds2.surface_kind(SurfaceId::new(10)),
+        Some(SurfaceKind::Main)
+    );
+    assert_eq!(
+        ds2.surface_kind(SurfaceId::new(2)),
+        Some(SurfaceKind::PopOut)
+    );
+
+    // Even if second surface happens to use `MAIN_SURFACE`, only the first surface is `Main`.
+    let s20 = DockSurface::new(
+        SurfaceId::new(20),
+        DockRoot::new(RootId::new(201), DockNode::pane(item(3))),
+    );
+    let s1 = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(RootId::new(202), DockNode::pane(item(4))),
+    );
+    let ds3 = Dockspace::from_layout(DockLayout::new([s20, s1]).expect("l3"), DockPolicy::new())
+        .expect("valid3");
+    assert_eq!(ds3.primary_surface(), SurfaceId::new(20));
+    assert_eq!(
+        ds3.surface_kind(SurfaceId::new(20)),
+        Some(SurfaceKind::Main)
+    );
+    assert_eq!(ds3.surface_kind(MAIN_SURFACE), Some(SurfaceKind::PopOut));
+}
+
+// [Audit A P1-7 & P1-8 & P1-9 & P1-10 & P1-11 & P2-14] Solver precision:
+// direction-aware track redistribution, single fixed leaf width, Grid envelope maxima independent of row order,
+// Fixed Grid capacity rejection, nested Auto Grid single-shape solve, EdgeDock Clip isolation, f64::MAX Compress.
+#[test]
+fn p1_solver_constraints_envelope_auto_grid_and_clip_isolation() {
+    // 1. Direction-aware track redistribution: available=600, A min=350 max=None, B max=100 -> 500/100 (zero lost space!).
+    let cfg = LayoutConfig {
+        splitter_thickness: 0.0,
+        minimum_pane_size: LogicalSize::new(10.0, 10.0).expect("s"),
+        ..LayoutConfig::default()
+    };
+    let mut m = CustomMetrics::default();
+    m.sizings.insert(
+        item(1),
+        PaneSizing::builder().min_width(350.0).build().expect("s"),
+    );
+    m.sizings.insert(
+        item(2),
+        PaneSizing::builder().max_width(100.0).build().expect("s"),
+    );
+    let ds = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("s"),
+        ),
+        DockPolicy::new(),
+        cfg.clone(),
+    )
+    .expect("valid");
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &m,
+        )
+        .expect("solve");
+    let panes = &solved.main.as_ref().expect("main").panes;
+    assert!((panes[0].layout_bounds.width() - 500.0).abs() < 1e-4);
+    assert!((panes[1].layout_bounds.width() - 100.0).abs() < 1e-4);
+
+    // 2. Single fixed-width leaf (200px) inside 600px root honors max_width == 200 (ADR-0007).
+    let mut m_fixed = CustomMetrics::default();
+    m_fixed.sizings.insert(
+        item(1),
+        PaneSizing::builder().fixed_width(200.0).build().expect("s"),
+    );
+    let ds_fixed = Dockspace::from_layout_with_config(
+        DockLayout::single(DockNode::pane(item(1))),
+        DockPolicy::new(),
+        cfg.clone(),
+    )
+    .expect("valid");
+    let sf = ds_fixed
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &m_fixed,
+        )
+        .expect("solve");
+    assert!((sf.main.as_ref().expect("m").panes[0].layout_bounds.width() - 200.0).abs() < 1e-4);
+
+    // 3. Grid shared column envelope: top cell fixed 120, bottom cell min 300 unbounded -> row order invariant!
+    let mut m_grid = CustomMetrics::default();
+    m_grid.sizings.insert(
+        item(1),
+        PaneSizing::builder().fixed_width(120.0).build().expect("s"),
+    );
+    m_grid.sizings.insert(
+        item(2),
+        PaneSizing::builder().min_width(300.0).build().expect("s"),
+    );
+    let shape_2x1 = GridShape::Fixed {
+        rows: NonZeroUsize::new(2).expect("2"),
+        columns: NonZeroUsize::new(1).expect("1"),
+    };
+    let g_ab = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::grid(
+                shape_2x1,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("g"),
+        ),
+        DockPolicy::new(),
+        cfg.clone(),
+    )
+    .expect("ab");
+    let g_ba = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::grid(
+                shape_2x1,
+                [DockNode::pane(item(2)), DockNode::pane(item(1))],
+            )
+            .expect("g"),
+        ),
+        DockPolicy::new(),
+        cfg.clone(),
+    )
+    .expect("ba");
+    let sab = g_ab
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &m_grid,
+        )
+        .expect("s");
+    let sba = g_ba
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &m_grid,
+        )
+        .expect("s");
+    let p2_ab = sab.all_panes().find(|p| p.item == item(2)).expect("p2");
+    let p2_ba = sba.all_panes().find(|p| p.item == item(2)).expect("p2");
+    assert!(p2_ab.layout_bounds.width() >= 300.0 - 1e-4);
+    assert!((p2_ab.layout_bounds.width() - p2_ba.layout_bounds.width()).abs() < 1e-4);
+
+    // 4. Fixed 1x1 Grid with 2 children MUST be rejected.
+    let shape_1x1 = GridShape::Fixed {
+        rows: NonZeroUsize::new(1).expect("1"),
+        columns: NonZeroUsize::new(1).expect("1"),
+    };
+    assert!(
+        DockNode::grid(
+            shape_1x1,
+            [DockNode::pane(item(1)), DockNode::pane(item(2))]
+        )
+        .is_err()
+    );
+
+    // 5. Nested Auto Grid precomputes shape once per solve (800x200 split: left 4-pane Auto Grid, right fixed 500).
+    let cfg_auto = LayoutConfig {
+        splitter_thickness: 0.0,
+        ..LayoutConfig::default()
+    };
+    let mut m_auto = CustomMetrics::default();
+    m_auto.sizings.insert(
+        item(5),
+        PaneSizing::builder().fixed_width(500.0).build().expect("s"),
+    );
+    let auto_grid = DockNode::grid(
+        GridShape::Auto,
+        [
+            DockNode::pane(item(1)),
+            DockNode::pane(item(2)),
+            DockNode::pane(item(3)),
+            DockNode::pane(item(4)),
+        ],
+    )
+    .expect("ag");
+    let ds_auto = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::equal_split(Axis::Horizontal, [auto_grid, DockNode::pane(item(5))])
+                .expect("sp"),
+        ),
+        DockPolicy::new(),
+        cfg_auto,
+    )
+    .expect("valid");
+    let s_auto = ds_auto
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 800.0, 200.0),
+            LayoutDirection::Ltr,
+            &m_auto,
+        )
+        .expect("solve");
+    let right_p = s_auto.all_panes().find(|p| p.item == item(5)).expect("p5");
+    assert!((right_p.clip_bounds.width() - 500.0).abs() < 1e-4);
+    assert!(!s_auto.overflowed);
+
+    // 6. EdgeDock Clip overflow never bleeds into main area, and overflowed splitters report operable=false.
+    let cfg_clip = LayoutConfig {
+        splitter_thickness: 0.0,
+        ..LayoutConfig::default()
+    };
+    let edge_root = DockRoot::new(
+        RootId::new(2),
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::pane(item(2)), DockNode::pane(item(3))],
+        )
+        .expect("s"),
+    );
+    let surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
+    )
+    .with_edge_dock(EdgeDockSpec::new(DockSide::Left, edge_root, 100.0).with_limits(80.0, None));
+    let ds_clip = Dockspace::from_layout_with_config(
+        DockLayout::new([surf]).expect("l"),
+        DockPolicy::new(),
+        cfg_clip,
+    )
+    .expect("valid");
+    let s_clip = ds_clip
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .expect("solve");
+    let dock = &s_clip.edge_docks[0];
+    for p in &dock.tree.as_ref().expect("dt").panes {
+        assert!(
+            p.clip_bounds.max().x() <= dock.bounds.max().x() + 1e-4,
+            "drawer pane clipped outside drawer into main area: {:?}",
+            p.clip_bounds
+        );
+    }
+    assert!(
+        dock.tree
+            .as_ref()
+            .expect("dt")
+            .splitters
+            .iter()
+            .all(|sp| !sp.operable)
+    );
+
+    // 7. Overflow-safe Compress scaling when two panes declare min_width = f64::MAX.
+    let cfg_comp = LayoutConfig {
+        splitter_thickness: 0.0,
+        overflow_policy: PaneOverflowPolicy::Compress,
+        ..LayoutConfig::default()
+    };
+    let mut m_huge = CustomMetrics::default();
+    m_huge.sizings.insert(
+        item(1),
+        PaneSizing::builder()
+            .min_width(f64::MAX)
+            .build()
+            .expect("s"),
+    );
+    m_huge.sizings.insert(
+        item(2),
+        PaneSizing::builder()
+            .min_width(f64::MAX)
+            .build()
+            .expect("s"),
+    );
+    let ds_huge = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("s"),
+        ),
+        DockPolicy::new(),
+        cfg_comp,
+    )
+    .expect("valid");
+    let s_huge = ds_huge
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 400.0),
+            LayoutDirection::Ltr,
+            &m_huge,
+        )
+        .expect("solve");
+    let hp = &s_huge.main.as_ref().expect("m").panes;
+    assert!((hp[0].layout_bounds.width() - 300.0).abs() < 1e-4);
+    assert!((hp[1].layout_bounds.width() - 300.0).abs() < 1e-4);
+    assert!(s_huge.overflowed);
+}
+
+// [Audit A P1-12, P1-13, P1-14, P1-15, P2-4, P2-5, P2-6] Resize safety & precision:
+// Preferred under Compress never panics; scoped ActiveResize never clobbers unrelated float edits;
+// multi-arm Junction stays collinear; Grid touching-frontier preserves distant track width;
+// hidden-sibling Equalize/Preferred; RTL & Outward splitter_range; close parallel grid junctions stay distinct.
+#[test]
+fn p1_resize_preferred_scoped_snapshot_atomic_junction_and_touching_grid() {
+    // 1. Preferred under Compress does not panic.
+    let cfg = LayoutConfig {
+        overflow_policy: PaneOverflowPolicy::Compress,
+        ..LayoutConfig::default()
+    };
+    let mut m = CustomMetrics::default();
+    m.sizings.insert(
+        item(1),
+        PaneSizing::builder()
+            .preferred_width(120.0)
+            .build()
+            .expect("s"),
+    );
+    let mut ds_comp = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("s"),
+        ),
+        DockPolicy::new(),
+        cfg,
+    )
+    .expect("valid");
+    let narrow = rect(0.0, 0.0, 81.0, 400.0);
+    let sp = ds_comp
+        .solve(MAIN_SURFACE, narrow, LayoutDirection::Ltr, &m)
+        .expect("s")
+        .all_splitters()
+        .next()
+        .expect("sp")
+        .id;
+    assert!(
+        !ds_comp
+            .adjust_splitter(
+                MAIN_SURFACE,
+                sp,
+                SplitterAdjustment::Preferred,
+                narrow,
+                LayoutDirection::Ltr,
+                &m
+            )
+            .expect("no panic")
+    );
+
+    // 2. Scoped ActiveResize: dragging main splitter A then committing adjust_splitter on float B,
+    //    then cancelling A must NOT revert B!
+    let surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("s"),
+        ),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::new(10),
+        DockRoot::new(
+            RootId::new(10),
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(3)), DockNode::pane(item(4))],
+            )
+            .expect("s"),
+        ),
+        rect(40.0, 40.0, 400.0, 300.0),
+    ));
+    let mut ds_sc = Dockspace::from_layout(DockLayout::new([surf]).expect("l"), DockPolicy::new())
+        .expect("valid");
+    let b = rect(0.0, 0.0, 1000.0, 600.0);
+    let s0 = ds_sc
+        .solve(MAIN_SURFACE, b, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("s0");
+    let sp_main = s0.main.as_ref().expect("m").splitters[0].id;
+    let sp_float = s0.contained[0].tree.splitters[0].id;
+    let sp_main_pt = s0.main.as_ref().expect("m").splitters[0]
+        .draw_bounds
+        .center();
+
+    ds_sc
+        .begin_splitter_resize(
+            MAIN_SURFACE,
+            sp_main,
+            sp_main_pt,
+            b,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .expect("begin A");
+    ds_sc
+        .update_resize(pt(sp_main_pt.x() + 50.0, sp_main_pt.y()), &DefaultMetrics)
+        .expect("update A");
+    assert!(
+        ds_sc
+            .adjust_splitter(
+                MAIN_SURFACE,
+                sp_float,
+                SplitterAdjustment::Delta(30.0),
+                b,
+                LayoutDirection::Ltr,
+                &DefaultMetrics
+            )
+            .expect("adjust B")
+    );
+    let fl_w_after_b = ds_sc
+        .solve(MAIN_SURFACE, b, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("sb")
+        .contained[0]
+        .tree
+        .panes[0]
+        .layout_bounds
+        .width();
+    assert!(ds_sc.cancel_resize());
+    let fl_w_after_cancel_a = ds_sc
+        .solve(MAIN_SURFACE, b, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("sc")
+        .contained[0]
+        .tree
+        .panes[0]
+        .layout_bounds
+        .width();
+    assert!((fl_w_after_b - fl_w_after_cancel_a).abs() < 1e-4);
+
+    // 3. Atomic multi-arm Junction: top-left capped at max_width=200 prevents BOTH horizontal arms from moving right!
+    let top_row = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(item(1)), DockNode::pane(item(2))],
+    )
+    .expect("t");
+    let bot_row = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(item(3)), DockNode::pane(item(4))],
+    )
+    .expect("b");
+    let mut m_j = CustomMetrics::default();
+    m_j.sizings.insert(
+        item(1),
+        PaneSizing::builder().max_width(200.0).build().expect("s"),
+    );
+    let mut ds_j = Dockspace::from_layout(
+        DockLayout::single(DockNode::equal_split(Axis::Vertical, [top_row, bot_row]).expect("v")),
+        DockPolicy::new(),
+    )
+    .expect("valid");
+    let jb = rect(0.0, 0.0, 401.0, 401.0);
+    let sj0 = ds_j
+        .solve(MAIN_SURFACE, jb, LayoutDirection::Ltr, &m_j)
+        .expect("sj0");
+    let junc = sj0.all_junctions().next().expect("junction").clone();
+    let j_origin = junc.hit_bounds.center();
+    ds_j.begin_junction_resize(
+        MAIN_SURFACE,
+        junc.id.clone(),
+        j_origin,
+        jb,
+        LayoutDirection::Ltr,
+        &m_j,
+    )
+    .expect("begin j");
+    let moved = ds_j
+        .update_resize(pt(j_origin.x() + 20.0, j_origin.y()), &m_j)
+        .expect("update j");
+    assert!(
+        !moved,
+        "collinear junction must not split when one arm is at max_width"
+    );
+    let sj1 = ds_j
+        .solve(MAIN_SURFACE, jb, LayoutDirection::Ltr, &m_j)
+        .expect("sj1");
+    let p1w = sj1
+        .all_panes()
+        .find(|p| p.item == item(1))
+        .expect("p1")
+        .layout_bounds
+        .width();
+    let p3w = sj1
+        .all_panes()
+        .find(|p| p.item == item(3))
+        .expect("p3")
+        .layout_bounds
+        .width();
+    assert!(
+        (p1w - p3w).abs() < 1e-4,
+        "top and bottom arms must remain collinear"
+    );
+
+    // 4. Touching-frontier nested Grid preservation: outer Split([Grid(1x2: A,B), C]) dragged +40 -> A keeps pixel width!
+    let grid_ab = DockNode::grid(
+        GridShape::Fixed {
+            rows: NonZeroUsize::new(1).expect("1"),
+            columns: NonZeroUsize::new(2).expect("2"),
+        },
+        [DockNode::pane(item(1)), DockNode::pane(item(2))],
+    )
+    .expect("grid");
+    let mut ds_tf = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(Axis::Horizontal, [grid_ab, DockNode::pane(item(3))]).expect("s"),
+        ),
+        DockPolicy::new(),
+    )
+    .expect("valid");
+    let tb = rect(0.0, 0.0, 1201.0, 400.0);
+    let st0 = ds_tf
+        .solve(MAIN_SURFACE, tb, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("st0");
+    let a_before = st0
+        .all_panes()
+        .find(|p| p.item == item(1))
+        .expect("a")
+        .layout_bounds
+        .width();
+    let outer_sp = st0
+        .all_splitters()
+        .find(|s| matches!(s.id, SplitterId::Split { .. }))
+        .expect("outer sp")
+        .id;
+    ds_tf
+        .adjust_splitter(
+            MAIN_SURFACE,
+            outer_sp,
+            SplitterAdjustment::Delta(40.0),
+            tb,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .expect("drag");
+    let st1 = ds_tf
+        .solve(MAIN_SURFACE, tb, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("st1");
+    let a_after = st1
+        .all_panes()
+        .find(|p| p.item == item(1))
+        .expect("a")
+        .layout_bounds
+        .width();
+    assert!(
+        (a_before - a_after).abs() < 1.0,
+        "far-side Grid column A moved from {a_before} to {a_after}"
+    );
+
+    // 5. RTL & Outward splitter_range obeys min <= current <= max and matches logical order.
+    let cfg_out = LayoutConfig {
+        resize_propagation: ResizePropagation::Outward,
+        ..LayoutConfig::default()
+    };
+    let ds_rtl = Dockspace::from_layout_with_config(
+        DockLayout::single(
+            DockNode::split(
+                Axis::Horizontal,
+                [
+                    (DockNode::pane(item(1)), 180.0),
+                    (DockNode::pane(item(2)), 120.0),
+                    (DockNode::pane(item(3)), 300.0),
+                ],
+            )
+            .expect("s"),
+        ),
+        DockPolicy::new(),
+        cfg_out,
+    )
+    .expect("valid");
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let rb = rect(0.0, 0.0, 602.0, 300.0);
+        let sr = ds_rtl
+            .solve(MAIN_SURFACE, rb, dir, &DefaultMetrics)
+            .expect("s");
+        for sp in sr.all_splitters() {
+            let range = ds_rtl
+                .splitter_range(MAIN_SURFACE, sp.id, rb, dir, &DefaultMetrics)
+                .expect("range");
+            assert!(
+                range.min <= range.current + 1e-6 && range.current <= range.max + 1e-6,
+                "invalid range under {dir:?}: {range:?}"
+            );
+        }
+    }
+}
+
+// [Audit A P1-16, P2-1, P2-2, P2-3, P2-7, P2-8, P2-9, P2-10, P2-11, P2-12, P2-16]
+// Per-item floatable, empty floating central retirement, zoom item_location().active agreement,
+// background tab close preserves selected tab, same-container right-shift TabGap, floating occlusion,
+// over_foreign_window non-fallback, reset_layout diff effects, load_document atomicity.
+#[test]
+fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
+    // 1. floatable=false blocks float_source, pop_out, and Shift drag.
+    let mut policy = DockPolicy::new();
+    policy
+        .item_rules
+        .insert(item(1), ItemPolicyRule::default().with_floatable(false));
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([item(1), item(2), item(3)])),
+        policy,
+    )
+    .expect("valid");
+    let tabs_node = ds.item_location(item(1)).expect("l1").node;
+    assert!(
+        ds.pop_out(
+            DragSource::Tab {
+                tabs: tabs_node,
+                key: TabKey::Item(item(1)),
+            },
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        ds.float_source(
+            DragSource::Tab {
+                tabs: tabs_node,
+                key: TabKey::Item(item(1)),
+            },
+            MAIN_SURFACE,
+            rect(20.0, 20.0, 260.0, 180.0),
+            None,
+        )
+        .is_err()
+    );
+
+    // 2. Same-container right-shift TabGap: [1, 2, 3], drag 1 to gap 2 (between 2 and 3) -> [2, 1, 3]!
+    let bounds = rect(0.0, 0.0, 800.0, 500.0);
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: tabs_node,
+            key: TabKey::Item(item(1)),
+        },
+        MAIN_SURFACE,
+        pt(10.0, 10.0),
+        None,
+    )
+    .expect("begin");
+    let _ = ds
+        .update_drag(
+            &DragUpdate {
+                surface: Some(MAIN_SURFACE),
+                local_pos: Some(pt(120.0, 15.0)),
+                surface_bounds: Some(bounds),
+                direction: LayoutDirection::Ltr,
+                tab_slot: Some(TabDropSlot {
+                    surface: MAIN_SURFACE,
+                    tabs_node,
+                    index: 2,
+                    hovered_tab: None,
+                }),
+                modifiers: DragModifiers::default(),
+                now: Duration::ZERO,
+                #[cfg(feature = "multiview")]
+                desktop: None,
+            },
+            &DefaultMetrics,
+        )
+        .expect("update");
+    assert_eq!(ds.commit_drag().expect("commit"), DragCommitOutcome::Docked);
+    let order: Vec<Option<ItemId>> = ds
+        .tabs_members(tabs_node)
+        .expect("members")
+        .into_iter()
+        .map(|m| m.item)
+        .collect();
+    assert_eq!(order, vec![Some(item(2)), Some(item(1)), Some(item(3))]);
+
+    // 3. Closing background tab preserves selected tab (select item 1 at index 1, close item 2 at index 0 -> item 1 stays selected!).
+    ds.select_tab(tabs_node, TabKey::Item(item(1)))
+        .expect("sel 1");
+    let _ = ds
+        .request_close(CloseScope::Item(item(2)))
+        .expect("close 2");
+    let members = ds.tabs_members(tabs_node).expect("members");
+    let selected_item = members.iter().find(|m| m.selected).and_then(|m| m.item);
+    assert_eq!(selected_item, Some(item(1)));
+
+    // 4. Zoomed floating central anchor retires & unzooms cleanly when its last item closes.
+    let fl_surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::new(9),
+        DockRoot::new(RootId::new(9), DockNode::central_tabs([item(2)])),
+        rect(40.0, 40.0, 300.0, 200.0),
+    ));
+    let mut ds_zf =
+        Dockspace::from_layout(DockLayout::new([fl_surf]).expect("l"), DockPolicy::new())
+            .expect("v");
+    ds_zf
+        .zoom(MAIN_SURFACE, ZoomTarget::Root(RootId::new(9)))
+        .expect("zoom float");
+    // Zoom item_location().active must agree with active_items()!
+    assert!(ds_zf.item_location(item(2)).expect("l2").active);
+    assert!(!ds_zf.item_location(item(1)).expect("l1").active);
+    assert_eq!(ds_zf.active_items(MAIN_SURFACE), vec![item(2)]);
+    let _ = ds_zf
+        .request_close(CloseScope::Item(item(2)))
+        .expect("close 2");
+    assert_eq!(ds_zf.zoomed(MAIN_SURFACE), None);
+    let s_after = ds_zf
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .expect("s");
+    assert_eq!(s_after.contained.len(), 0);
+
+    // 5. Floating window titlebar occludes underlying main panes during drag targeting.
+    let occ_surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1), item(2)])),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::new(11),
+        DockRoot::new(RootId::new(11), DockNode::pane(item(3))),
+        rect(100.0, 100.0, 300.0, 200.0),
+    ));
+    let mut ds_occ =
+        Dockspace::from_layout(DockLayout::new([occ_surf]).expect("l"), DockPolicy::new())
+            .expect("v");
+    let main_tabs = ds_occ.item_location(item(1)).expect("l1").node;
+    ds_occ.policy_mut().allow_contained_floating = false;
+    ds_occ
+        .begin_drag(
+            DragSource::Tab {
+                tabs: main_tabs,
+                key: TabKey::Item(item(1)),
+            },
+            MAIN_SURFACE,
+            pt(5.0, 5.0),
+            None,
+        )
+        .expect("begin");
+    // Point on floating window's title bar (150, 110) must NOT punch through to main_tabs!
+    let st_occ = ds_occ
+        .update_drag(
+            &DragUpdate {
+                surface: Some(MAIN_SURFACE),
+                local_pos: Some(pt(150.0, 110.0)),
+                surface_bounds: Some(bounds),
+                direction: LayoutDirection::Ltr,
+                tab_slot: None,
+                modifiers: DragModifiers::default(),
+                now: Duration::ZERO,
+                #[cfg(feature = "multiview")]
+                desktop: None,
+            },
+            &DefaultMetrics,
+        )
+        .expect("upd");
+    assert_eq!(st_occ.target, None);
+
+    // 6. reset_layout(ds.to_layout()) must NOT re-emit OpenSurface for already-open durable pop-out!
+    let mut ds_rt = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([item(1), item(2)])),
+        DockPolicy::new(),
+    )
+    .expect("v");
+    let tnode = ds_rt.item_location(item(1)).expect("l1").node;
+    let pop = ds_rt
+        .pop_out(
+            DragSource::Tab {
+                tabs: tnode,
+                key: TabKey::Item(item(2)),
+            },
+            None,
+            None,
+        )
+        .expect("pop");
+    let _ = ds_rt.drain_effects();
+    ds_rt.reset_layout(ds_rt.to_layout()).expect("reset same");
+    let effs = ds_rt.drain_effects();
+    assert!(
+        !effs
+            .iter()
+            .any(|e| matches!(e, DockEffect::OpenSurface { surface, .. } if *surface == pop)),
+        "surviving pop-out must not re-emit OpenSurface"
+    );
+}
+
+// [Desktop Shell Core Requirements]
+// EdgeDock respects main_root 520px/801px min + auto_collapse_below_main_min;
+// per-item TabBarVisibility + ContainerChromeQuery; DragSource::Pane; swap_nodes & dock_source_at_root_edge;
+// UnknownKeyPolicy::HidePlaceholder & atomic failed load_document.
+#[test]
+fn desktop_shell_core_requirements_end_to_end() {
+    // 1. EdgeDock respects main_root 520px min & auto-collapses when narrow without crushing reading pane!
+    let mut m = CustomMetrics::default();
+    m.sizings.insert(
+        item(1),
+        PaneSizing::builder()
+            .min_width(520.0)
+            .min_height(240.0)
+            .build()
+            .expect("s"),
+    );
+    m.item_header_heights.insert(item(1), 0.0); // 0px central reading stage
+    m.item_header_heights.insert(item(2), 32.0); // 32px companion header
+
+    let mut policy = DockPolicy::new();
+    policy.item_rules.insert(
+        item(1),
+        ItemPolicyRule::default().with_tab_bar_visibility(TabBarVisibility::Hidden),
+    );
+    policy.item_rules.insert(
+        item(2),
+        ItemPolicyRule::default().with_tab_bar_visibility(TabBarVisibility::Always),
+    );
+
+    let companion = EdgeDockSpec::new(
+        DockSide::Right,
+        DockRoot::new(RootId::new(2), DockNode::tabs([item(2)])),
+        380.0,
+    )
+    .with_limits(360.0, None)
+    .with_auto_collapse_below_main_min(true);
+
+    let surf = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1)])),
+    )
+    .with_edge_dock(companion);
+
+    let ds = Dockspace::from_layout(DockLayout::new([surf]).expect("l"), policy).expect("valid");
+
+    // Wide window (1200x700): both Reading (820px >= 520) and Companion (380px >= 360) open!
+    let wide = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1200.0, 700.0),
+            LayoutDirection::Ltr,
+            &m,
+        )
+        .expect("wide");
+    assert!(!wide.overflowed);
+    assert_eq!(wide.auto_collapsed_edge_docks, Vec::new());
+    assert!((wide.min_required_size.width() - 880.0).abs() < 1e-4);
+    assert!(wide.edge_docks[0].open);
+    // Reading pane has 0px header; Companion has 32px header!
+    let main_tabs = &wide.main.as_ref().expect("m").tabs[0];
+    assert!(main_tabs.header_bounds.is_none());
+    let comp_tabs = &wide.edge_docks[0].tree.as_ref().expect("dt").tabs[0];
+    assert!((comp_tabs.header_bounds.expect("h").height() - 32.0).abs() < 1e-4);
+
+    // Narrow window (760x700 < 520 + 360 = 880): Companion auto-collapses, Reading keeps full 760px (>= 520)!
+    let narrow = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 760.0, 700.0),
+            LayoutDirection::Ltr,
+            &m,
+        )
+        .expect("narrow");
+    assert_eq!(narrow.auto_collapsed_edge_docks, vec![DockSide::Right]);
+    assert!(!narrow.edge_docks[0].open);
+    assert!((narrow.main_bounds.width() - 760.0).abs() < 1e-4);
+    // Persisted user intent remains `open == true` so widening the window restores Companion automatically!
+    assert!(ds.is_edge_dock_open(MAIN_SURFACE, DockSide::Right));
+
+    // 2. DragSource::Pane + swap_nodes + dock_source_at_root_edge!
+    let mut ds_pair = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::pane(item(1)), DockNode::pane(item(2))],
+            )
+            .expect("s"),
+        ),
+        DockPolicy::new(),
+    )
+    .expect("valid");
+    let n1 = ds_pair.item_location(item(1)).expect("l1").node;
+    let n2 = ds_pair.item_location(item(2)).expect("l2").node;
+    let s_before = ds_pair
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1000.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .expect("sb");
+    assert!(
+        s_before
+            .all_panes()
+            .find(|p| p.item == item(1))
+            .expect("1")
+            .layout_bounds
+            .x()
+            < s_before
+                .all_panes()
+                .find(|p| p.item == item(2))
+                .expect("2")
+                .layout_bounds
+                .x()
+    );
+    ds_pair.swap_nodes(n1, n2).expect("swap");
+    let s_after = ds_pair
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1000.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .expect("sa");
+    assert!(
+        s_after
+            .all_panes()
+            .find(|p| p.item == item(2))
+            .expect("2")
+            .layout_bounds
+            .x()
+            < s_after
+                .all_panes()
+                .find(|p| p.item == item(1))
+                .expect("1")
+                .layout_bounds
+                .x()
+    );
+    // Re-dock bare pane 2 to bottom edge of MAIN_ROOT keeping it a bare pane (no forced TabBar)!
+    ds_pair
+        .dock_source_at_root_edge(DragSource::Pane(n2), MAIN_ROOT, DockSide::Bottom)
+        .expect("re-dock bottom");
+    assert_eq!(ds_pair.item_location(item(2)).expect("l2").tab_index, None);
+
+    // 3. Persistence: UnknownKeyPolicy::HidePlaceholder hides unloaded plugin while preserving slot across saves,
+    //    AND failed load_document leaves caller's ItemKeyMap completely unmodified!
+    #[cfg(feature = "serde")]
+    {
+        let mut keys = ItemKeyMap::new();
+        keys.bind(item(1), "reader:primary").expect("b1");
+        keys.bind(item(2), "plugin:mindmap").expect("b2");
+        let doc = ds_pair.save_document(&keys, Some(1)).expect("save");
+
+        let mut restore_keys = ItemKeyMap::new();
+        restore_keys.bind(item(10), "reader:primary").expect("r10");
+        let mut ds_r = Dockspace::from_layout(
+            DockLayout::single(DockNode::pane(item(99))),
+            DockPolicy::new(),
+        )
+        .expect("v");
+        let report = ds_r
+            .load_document_with_policy(
+                doc,
+                &mut restore_keys,
+                UnknownKeyPolicy::HidePlaceholder,
+                |k| k.as_str() != "plugin:mindmap",
+            )
+            .expect("load hidden");
+        assert_eq!(report.unknown_keys.len(), 1);
+        let hidden_id = report.unknown_keys[0].0;
+        let loc_hidden = ds_r.item_location(hidden_id).expect("placeholder exists");
+        assert!(!loc_hidden.visible, "unloaded plugin must be auto-hidden");
+        assert!(!ds_r.active_items(MAIN_SURFACE).contains(&hidden_id));
+
+        // Saving again retains the hidden plugin key cleanly!
+        let doc2 = ds_r.save_document(&restore_keys, Some(1)).expect("save2");
+        let json2 = doc2.to_json_pretty().expect("json");
+        assert!(json2.contains("plugin:mindmap"));
+
+        // Failed load_document (duplicate RootId) must NOT mutate caller's ItemKeyMap!
+        let mut bad_doc = doc2.clone();
+        bad_doc.surfaces.push(bad_doc.surfaces[0].clone()); // duplicate SurfaceId
+        let mut clean_keys = ItemKeyMap::new();
+        let snapshot_keys = clean_keys.clone();
+        assert!(
+            ds_r.load_document(bad_doc, &mut clean_keys, |_| true)
+                .is_err()
+        );
+        assert_eq!(clean_keys, snapshot_keys);
+    }
+}

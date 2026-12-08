@@ -2,48 +2,31 @@
 
 ## Start here
 
-- [Project overview](../README.md): what Dockspace does and which integration to use.
-- [Examples](EXAMPLES.md): runnable core, egui and native starting points.
-- [Core overview](../crates/dockspace/README.md): stable identities, layout and host responsibilities.
-- [egui overview](../crates/egui_dockspace/README.md): host choices and pane rendering.
-- [Browser workbench](../integration/egui-web-demo/README.md): local docking,
-  configurable motion, static site builds and browser tests.
-- [winit helpers](../crates/dockspace_winit/README.md): shared mouse input, coordinates and repaint scheduling.
-- [Ratatui terminal workbench](../integration/ratatui-demo/README.md): standalone third-party TUI adapter built exclusively on `dockspace::host`.
-- [Native overview](../crates/egui_dockspace_native/README.md): experimental window integration.
-- [GPUI workbench](../integration/gpui-harness/README.md): retained views and single-window docking with a local Open GPUI checkout.
+- [Project overview](../README.md): what Dockspace `v0.3.0` does, the 4-crate architecture, and quickstart snippets.
+- [Examples](EXAMPLES.md): runnable `gpui_kit_dockspace` desktop workbench (`gpui-pre` & `gpui-fast`) and `ratatui` terminal workbench commands.
+- [Core crate (`dockspace`)](../crates/dockspace/README.md): renderer-neutral layout solver, gesture engine, policies, deferred close plans, motion, and persistence.
+- [GPUI adapter (`gpui_kit_dockspace`)](../crates/gpui_kit_dockspace/README.md): flagship dual-backend (`gpui-pre` / `gpui-fast`) adapter with `gpui-component` chrome, custom skinning, and zero-fork multiview.
+- [Chrome solver (`dockspace_chrome`)](../crates/dockspace_chrome/README.md): opt-in horizontal tab-strip and overflow-menu geometry solver for non-native tab bar toolkits.
+- [OS bridge (`dockspace_os`)](../crates/dockspace_os/README.md): minimal lifetime-bound `raw-window-handle` desktop probing and window control for live OS tear-off.
+- [Ratatui terminal workbench](../integration/ratatui-demo/README.md): standalone `#![forbid(unsafe_code)]` third-party TUI adapter built on `dockspace` + `dockspace_chrome`.
 
-## Integration guides
+## Integration and platform contracts
 
-- [Engine host guide](../crates/dockspace/docs/guide.md): frame orchestration,
-  measurements, ordered input, output settlement, close decisions and persistence.
-- [egui guide](../crates/egui_dockspace/docs/guide.md): complete-output and callback
-  integration, focus, background work, style and configuration.
-- [Adapter testing](ADAPTER_TESTING.md): host responsibilities and reusable
-  framework-neutral scenarios.
-- [Platform support](PLATFORM_SUPPORT.md): capabilities and native testing limits.
+- [Adapter testing](ADAPTER_TESTING.md): adapter responsibilities, gesture safety invariants, occlusion contracts, and dual-backend verification checklists.
+- [Platform support](PLATFORM_SUPPORT.md): OS capability matrix (`Win32`, `AppKit`, `X11`, `Wayland`, `WASM`), coordinate conventions, and graceful fallback guarantees.
 
 ## Development
 
-- [Contributing](../CONTRIBUTING.md): repository layout and local checks.
-- [Maintaining](MAINTAINING.md): repository structure and package/release order.
-- [egui chrome design](../crates/egui_dockspace/docs/chrome-design.md): target
-  component scopes, density, visual states and implementation acceptance.
-- [Native qualification](../integration/egui-native-smoke/README.md): real-window
-  and physical-input checks.
-- [Host-update sampling](../integration/dockspace-host-harness/BENCHMARKING.md)
-  and [product comparisons](../integration/product-comparison/README.md):
-  reproducible workloads and interpretation limits.
-- [Changelog](../CHANGELOG.md): release notes, license scope and fork compatibility.
-- [Third-party sources](../THIRD_PARTY.md): prior art and fixture attribution.
+- [Contributing](../CONTRIBUTING.md): repository layout and local verification commands.
+- [Maintaining](MAINTAINING.md): crate boundaries, dependency rules, and v0.3.0 release workflow.
+- [Changelog](../CHANGELOG.md): release history and breaking changes for `v0.3.0`.
+- [Third-party sources](../THIRD_PARTY.md): prior art and attribution.
 
 ## Architecture decisions
 
-- [Renderer-neutral synchronous core](adr/0001-renderer-neutral-core.md)
-- [Atomic frames and presentation authority](adr/0002-atomic-frames-and-presentation.md)
-- [Native window composition](adr/0003-native-window-composition.md)
-- [Separate official and fork workspaces](adr/0004-isolate-native-forks.md)
-- [Motion and presentation geometry](adr/0005-motion-and-presentation-geometry.md)
-- [Complete source-root lifecycle](adr/0006-complete-root-lifecycle.md)
-- [Pane sizing and explicit preferences](adr/0007-pane-sizing-and-explicit-preferences.md)
-- [Composable content and shared Grid tracks](adr/0008-composable-layout-and-shared-grid-tracks.md)
+- [ADR-0001: Renderer-neutral synchronous core](adr/0001-renderer-neutral-core.md)
+- [ADR-0005: Motion and presentation geometry](adr/0005-motion-and-presentation-geometry.md)
+- [ADR-0006: Complete source-root lifecycle](adr/0006-complete-root-lifecycle.md)
+- [ADR-0007: Pane sizing and explicit preferences](adr/0007-pane-sizing-and-explicit-preferences.md)
+- [ADR-0008: Composable content and shared Grid tracks](adr/0008-composable-layout-and-shared-grid-tracks.md)
+- [ADR-0009: v0.3.0 fearless architecture & zero-fork GPUI adapter](adr/0009-v030-architecture.md)

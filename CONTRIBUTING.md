@@ -1,135 +1,47 @@
 # Contributing
 
-Use the pinned Rust toolchain with rustfmt and Clippy, Python 3.10+ for repository scripts, and
-[cargo-nextest](https://nexte.st/) for tests. Start with the [examples](docs/EXAMPLES.md)
-to reproduce behavior in the appropriate host. Public crates retain Rust 1.95 as their MSRV.
+Use Rust `1.88+` (Edition 2024) with `rustfmt` and `clippy`, Python `3.9+` for repository scripts, and [cargo-nextest](https://nexte.st/) for tests. Start with [docs/EXAMPLES.md](docs/EXAMPLES.md) to run the flagship `gpui_kit_dockspace` desktop workbench or the `ratatui` terminal workbench.
 
 ## Repository layout
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/dockspace` | Renderer-neutral public model, policy and session runtime |
-| `crates/dockspace_winit` | Shared input/repaint helpers and optional native window integration for winit hosts |
-| `crates/egui_dockspace` | Official egui adapter and packaged application examples |
-| `crates/egui_dockspace_native` | Unpublished adapter for the pinned native forks |
-| `crates/dockspace_host_conformance` | Shared semantic test scenarios |
-| `integration/dockspace-host-harness` | Independent public core consumer |
-| `integration/egui-official-harness` | Official egui compatibility and complete-output editor |
-| `integration/egui-product-harness` | Official egui behavior tests |
-| `integration/egui-fork-workspace` | Separate native adapter/test workspace |
-| `integration/egui-native-smoke` | Native applications and physical-input drivers |
-| `integration/egui-web-demo` | Wasm workbench and real-browser interaction tests |
-| `site` | Static GitHub Pages homepage and demo route |
-| `integration/gpui-harness` | Local Open GPUI retained adapter and interaction tests |
-| `integration/ratatui-demo` | Standalone third-party TUI adapter built on `dockspace::host` with `TestBackend` visual tests |
-| `docs` | Integration guides, platform limits and architecture decisions |
-| `scripts` | Core dependency boundary and opt-in performance comparisons |
+| `crates/dockspace` | Renderer-neutral core layout solver, gesture engine, policy/close plans, analytic `motion`, `serde` persistence, and `multiview` protocol (`#![forbid(unsafe_code)]`) |
+| `crates/dockspace_chrome` | Opt-in horizontal tab-strip and overflow-menu geometry solver (`#![forbid(unsafe_code)]`) |
+| `crates/dockspace_os` | Thin zero-fork OS desktop probing & window-control bridge over lifetime-bound `raw-window-handle` |
+| `crates/gpui_kit_dockspace` | Flagship dual-backend (`gpui-pre` / `gpui-fast`) GPUI + `gpui-component` adapter (`#![forbid(unsafe_code)]`) |
+| `integration/ratatui-demo` | Standalone third-party TUI adapter built on `dockspace` + `dockspace_chrome` with `TestBackend` integration tests |
+| `docs` | Integration guides, platform support matrix, maintenance docs, and architecture decision records |
+| `scripts` | Core dependency boundary verification (`check_core_dependencies.py`) |
 
-Keep the renderer-neutral core independent of egui, an async executor and an OS
-event loop. Pane data belongs to the application. Add behavior behind existing
-owners before introducing another state owner or protocol.
-
-Keep physical paths aligned with Rust module names. Put public-interface tests for `dockspace` and `egui_dockspace` in `integration/dockspace-host-harness/tests/` and `integration/egui-official-harness/tests/`, respectively. Put private protocol regressions in `src/<owner>/tests.rs` or core `src/behavior_tests/`.
-
-The egui adapter's `facade/`
-owns construction, application actions, persistence and host-frame coordination;
-`render/` owns widgets and painting, while `focus/` and `pointer/` bridge input.
-Split modules at these responsibilities rather than introducing wrapper state
-or an additional trait only to reduce file length.
-The core's [module ownership map](docs/MAINTAINING.md#source-modules) identifies
-where input, presentation, topology and platform changes belong.
+Keep `crates/dockspace` completely independent of any GUI toolkit, async runtime, or OS API. Keep `#![forbid(unsafe_code)]` on `dockspace`, `dockspace_chrome`, `gpui_kit_dockspace`, and `integration/ratatui-demo`, isolating FFI strictly inside `crates/dockspace_os` with explicit `// SAFETY:` comments.
 
 ## Local checks
 
-Reuse the existing target directories. Run build/test commands sequentially and
-choose a small job count when the machine is busy. Set `CARGO_BUILD_JOBS=2`
-in the environment to bound compilation; nextest's `-j2` limits test concurrency.
-
 ```sh
-cargo fmt --all --check
-python3 scripts/check_core_dependencies.py
-cargo nextest run --workspace --all-features --all-targets --locked -j2
-cargo clippy --workspace --all-features --all-targets --locked -j2 -- -A warnings -D clippy::correctness -D clippy::suspicious
-cargo test --doc --workspace --all-features --locked -j2
+cargo fmt --all -- --check
+python scripts/check_core_dependencies.py
+
+# Core, chrome solver, and OS bridge
+cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+cargo clippy -p dockspace -p dockspace_chrome -p dockspace_os --all-features --all-targets -- -D warnings
+
+# Flagship GPUI adapter on BOTH gpui-pre and gpui-fast
+cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support
+cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
+cargo clippy -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support --all-targets -- -D warnings
+cargo clippy -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets -- -D warnings
+
+# Documentation (zero rustdoc warnings)
+RUSTDOCFLAGS="-D warnings" cargo doc -p dockspace -p dockspace_chrome -p dockspace_os --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --no-deps
+
+# Standalone Ratatui integration workspace
+cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
+cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets -- -D warnings
+cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```
 
-For a targeted change, run its affected tests first. Core changes also need the
-minimal feature configuration and independent public consumer:
+## Bug reports & pull requests
 
-```sh
-cargo nextest run -p dockspace --no-default-features --all-targets --locked -j2
-cargo nextest run --manifest-path integration/dockspace-host-harness/Cargo.toml --locked -j2
-cargo nextest run --manifest-path integration/dockspace-host-harness/Cargo.toml --features serde --locked -j2
-```
-
-Adapter changes need the corresponding official consumers. Native changes use
-the separate fork workspace; do not add fork patches to the official one.
-
-```sh
-cargo nextest run --manifest-path integration/egui-product-harness/Cargo.toml --all-targets --locked -j2
-cargo nextest run --manifest-path integration/egui-product-harness/Cargo.toml --features serde --all-targets --locked -j2
-cargo nextest run --manifest-path integration/egui-official-harness/Cargo.toml --all-features --all-targets --locked -j2
-cargo fmt --manifest-path crates/egui_dockspace_native/Cargo.toml -p egui_dockspace_native --check
-cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml --workspace --all-features --all-targets --locked -j2
-```
-
-Headless tests do not qualify actual OS input or GPU presentation. Native
-physical checks require the isolated environments documented in
-[platform support](docs/PLATFORM_SUPPORT.md) and the
-[native qualification guide](integration/egui-native-smoke/README.md).
-`.github/workflows/ci.yml` owns the default gates. The separate
-`.github/workflows/native-qualification.yml` runs the complete Linux X11
-real-window and physical-input checks on demand. Run it before a release and
-when changing native input, presentation, lifecycle or dependency pins.
-
-The workbench's seeded input journey exercises docking, cancellation and recovery
-after an outside release. Failures include the seed and the full ordered input
-trace. Replay one seed through the official harness's `workbench` binary.
-
-```sh
-DOCKSPACE_TEST_SEED=0x5eed cargo nextest run \
-  --manifest-path integration/egui-official-harness/Cargo.toml \
-  --all-features --bin workbench --locked -E 'test(seeded_input_journeys)' -j2
-```
-
-The native adapter's headless tests cover splitter hit padding, replacement
-presses after missing releases, and device lookup after removal. The public core
-harness covers cross-window pointer handoff and recovery from rejected handoffs.
-
-```sh
-cargo nextest run --manifest-path integration/egui-fork-workspace/Cargo.toml \
-  -p egui_dockspace_native --all-features --lib --locked \
-  -E 'test(real_splitter_hit_padding) | test(reseeds_activation_after_a_missing_release) | test(mouse_device_lookup_invalidates_retired_and_removed_mouse)' -j2
-cargo nextest run --manifest-path integration/dockspace-host-harness/Cargo.toml \
-  --test native_pointer_handoff --locked -j2
-```
-
-The [X11 editor checks](integration/egui-native-smoke/README.md#run-against-a-built-editor)
-exercise contained-window drain with held-button re-entry and nested divider
-resizing using physical input.
-
-## Reports and changes
-
-For browser-host changes, build the site and run the single-worker Chromium
-journeys in [the Web demo](integration/egui-web-demo/README.md). The independent
-Pages workflow owns that build and its deployable artifact. Its local build
-script requires Python 3.11+ to read Cargo's lockfile with `tomllib`.
-
-For a bug report, include the source revision, example/host, OS/backend, enabled
-features, reproduction steps and observed result. Distinguish a committed text
-value or final layout from a visual artifact or platform log line. Chinese IME
-reports should say whether composition, candidate placement or committed text
-is affected, and name the input method.
-
-Keep changes scoped and describe the user-visible behavior and relevant checks.
-Use English code, API documentation and Conventional Commit messages. Update
-the example or guide when an interface changes. Keep raw benchmark results and
-qualification logs in CI artifacts or release attachments with their source and
-environment. Record durable architectural trade-offs in short ADRs; temporary
-plans and session logs do not belong in the maintained documentation.
-
-Release and repository maintenance are documented in
-[Maintaining](docs/MAINTAINING.md#registry-releases). The manual Release workflow
-defaults to verification only: it reuses CI and builds the three registry
-packages without publishing. Ordinary CI runs remain the development gate;
-package verification belongs to release rehearsals.
+Include the revision, crate/example, OS/backend (`gpui-pre` vs `gpui-fast`, Windows/macOS/Linux X11/Wayland), enabled Cargo features, reproduction steps, and observed vs expected behavior. See [docs/ADAPTER_TESTING.md](docs/ADAPTER_TESTING.md) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md) for testing contracts and platform limits.

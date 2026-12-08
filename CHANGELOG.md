@@ -1,10 +1,31 @@
 # Changelog
 
-This changelog covers the public Dockspace crates (`dockspace`, `dockspace_winit`, and `egui_dockspace`) and the experimental `egui_dockspace_native` adapter.
+This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.2.x` releases).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During `0.x`, breaking changes may occur on minor versions.
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-08
+
+Fearless breaking architectural reset focusing `dockspace` as a lean, renderer-neutral docking layout/interaction/multiview engine paired with a flagship zero-fork **`gpui_kit_dockspace`** adapter (`gpui-pre` & `gpui-fast`). See [ADR-0009](docs/adr/0009-v030-architecture.md).
+
+### Added
+
+- **Flagship `gpui_kit_dockspace` adapter (`#![forbid(unsafe_code)]`)**: Dual-backend GPUI adapter supporting both `gpui-pre` (default) and `gpui-fast` via `gpui-kit 0.12`, solving layouts inside `Element::prepaint` with 0-frame resize lag, rendering native `gpui-component` `TabBar`/`Tab`/`Button`/`PopupMenu`/`Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin`), clipping panes with `Window::with_content_mask`, honoring `gpui_base::Root` modal occlusion via `Hitbox::is_hovered_at`, and driving multi-window Pop-Out, Dock-Back, and live desktop tear-off with zero GPUI forks.
+- **Thin zero-fork OS helper `dockspace_os`**: Isolates minimal `raw-window-handle` desktop cursor, monitor work-area/DPI, Z-order hit-testing, window positioning, and hit-test-passthrough primitives (`Win32`, `AppKit`, optional `X11`, with safe fallback on Wayland/WASM).
+- **Opt-in pure-math chrome solver `dockspace_chrome`**: Extracted `SolvedTabStrip` and `SolvedPopupMenu` for host frameworks without native tab bars (such as `ratatui` or custom GPU UIs).
+- **First-class collapsible `EdgeDock` drawers & external data drag (`AnyDrag`)**: Added `EdgeDockSpec`, `SolvedEdgeDock`, drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and non-mutating `update_external_drag` / `clear_external_drag` with dwell-to-activate-tab.
+- **Unified `Dockspace` controller & streamlined `v0.3.0` core**: Consolidates layout solving, sizing constraints (`PaneSizing`, `PreferCentral`, `Adjacent`/`Outward`, `Clip`/`Compress`), N-ary `Split`, Fixed & Auto shared-track `Grid`, multi-arm `SplitterJunction`s, bare `Pane`s, nested `Layout` tabs, contained floating frames, deferred async `ClosePlan`/`CloseToken` approval, analytic spring/bezier `motion`, external-key `DockDocument` persistence (`schema_version = 3`), and `DockEffect` multiview lifecycles behind one cohesive API with only `thiserror` (+ optional `serde`/`serde_json`).
+
+### Removed
+
+- Removed the abandoned `open-gpui` harness (`integration/gpui-harness`) and legacy `egui` / forked-`winit` crates (`egui_dockspace`, `egui_dockspace_native`, `dockspace_winit`, `dockspace_host_conformance`, and associated `integration/egui-*` harnesses).
+- Removed core-owned tab text measurement, popup menu chrome, and multi-phase immediate-mode presentation-settlement ceremony (`LogicalHost`, `LogicalPresentationToken`, `SurfacePresentationResult`).
+
+### Changed
+
+- Migrated `integration/ratatui-demo` onto `dockspace v0.3.0` + `dockspace_chrome`.
 
 ## [0.2.1] - 2026-12-01
 

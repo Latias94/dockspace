@@ -138,6 +138,7 @@ impl CubicBezier {
         }
         let start_slope = endpoint_slope(x1, y1, x2, y2)?;
         let end_slope = endpoint_slope(1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1)?;
+        #[allow(clippy::float_cmp)]
         if x1 == 1.0 && x2 == 0.0 && (y1 != 1.0 || y2 != 0.0) {
             return Err(CurveError::NonFiniteSlope);
         }
@@ -151,6 +152,7 @@ impl CubicBezier {
         })
     }
 
+    #[allow(clippy::float_cmp)]
     fn value_and_slope(self, progress: f64) -> (f64, f64) {
         if self.x1 == self.y1 && self.x2 == self.y2 {
             return (progress, 1.0);
@@ -165,7 +167,7 @@ impl CubicBezier {
         let mut upper = 1.0;
         let mut parameter = progress;
         for _ in 0..48 {
-            parameter = (lower + upper) * 0.5;
+            parameter = f64::midpoint(lower, upper);
             let x = cubic(self.x1, self.x2, parameter);
             if x < progress {
                 lower = parameter;

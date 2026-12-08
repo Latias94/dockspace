@@ -1,0 +1,1131 @@
+//! Headless GPUI integration tests for `gpui_kit_dockspace`.
+//!
+//! Verified on BOTH `gpui-pre` and `gpui-fast` backends!
+
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use dockspace::{
+    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken,
+    ContainerChromeQuery, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface,
+    DropZone, EdgeDockSpec, FloatingId, FloatingSpec, ItemId, ItemPolicyRule, LogicalRect,
+    MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootId, TabKey, ZoomTarget,
+};
+#[cfg(feature = "serde")]
+use dockspace::{ExternalKey, ItemKeyMap, UnknownKeyPolicy};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
+    Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+};
+use gpui_kit_dockspace::{
+    DockChromeSkin, DockPanel, DockSurfaceView, DockWorkspace, FloatingChromeContext,
+    GpuiKitDockSkin, OverlayRenderContext, TabBarRenderContext,
+};
+
+struct DemoPanel {
+    title: SharedString,
+    body: SharedString,
+    focus_handle: FocusHandle,
+    closable: bool,
+    zoomable: bool,
+    defer_close: bool,
+    last_token: Rc<Cell<Option<CloseToken>>>,
+    scroll_hits: Rc<Cell<usize>>,
+}
+
+impl DemoPanel {
+    fn new(title: &'static str, body: &'static str, cx: &mut Context<Self>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            focus_handle: cx.focus_handle(),
+            closable: true,
+            zoomable: true,
+            defer_close: false,
+            last_token: Rc::new(Cell::new(None)),
+            scroll_hits: Rc::new(Cell::new(0)),
+        }
+    }
+}
+
+impl Render for DemoPanel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = Rc::clone(&self.scroll_hits);
+        div()
+            .id(self.title.clone())
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .on_scroll(move |_ev, _window, _cx| {
+                hits.set(hits.get() + 1);
+            })
+            .child(self.body.clone())
+    }
+}
+
+impl DockPanel for DemoPanel {
+    fn title_text(&self, _cx: &App) -> SharedString {
+        self.title.clone()
+    }
+
+    fn sizing(&self, _cx: &App) -> PaneSizing {
+        PaneSizing::builder()
+            .min_width(120.0)
+            .min_height(80.0)
+            .build()
+            .expect("sizing")
+    }
+
+    fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus_handle.clone())
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        self.closable
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        self.zoomable
+    }
+
+    fn on_close_request(
+        &mut self,
+        token: CloseToken,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<CloseDecision> {
+        if self.defer_close {
+            self.last_token.set(Some(token));
+            None
+        } else {
+            Some(CloseDecision::Approve)
+        }
+    }
+}
+
+fn logical_center(rect: LogicalRect, origin: Point<Pixels>) -> Point<Pixels> {
+    let c = rect.center();
+    point(origin.x + px(c.x() as f32), origin.y + px(c.y() as f32))
+}
+
+#[gpui_kit::test]
+fn workspace_mounts_verifies_real_windows_idempotency_and_system_close(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+
+    let editor = ItemId::new(1);
+    let docs = ItemId::new(2);
+    let terminal = ItemId::new(3);
+    let sidebar = ItemId::new(4);
+
+    let root = DockRoot::new(
+        MAIN_ROOT,
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs([editor, docs]),
+                DockNode::tabs([terminal]),
+            ],
+        )
+        .expect("split"),
+    );
+    let surface = DockSurface::new(MAIN_SURFACE, root).with_edge_dock(EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(10), DockNode::pane(sidebar)),
+        220.0,
+    ));
+    let layout = DockLayout::new([surface]).expect("layout");
+    let policy = DockPolicy::default().with_item_rule(
+        editor,
+        ItemPolicyRule {
+            close: Some(ClosePolicy::Confirm),
+            ..ItemPolicyRule::default()
+        },
+    );
+
+    let deferred_token = Rc::new(Cell::new(None));
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, policy, cx).expect("workspace");
+        let p_editor = cx.new(|cx| {
+            let mut p = DemoPanel::new("main.rs", "fn main() {}", cx);
+            p.defer_close = true;
+            p.last_token = Rc::clone(&deferred_token);
+            p
+        });
+        let p_docs = cx.new(|cx| DemoPanel::new("README.md", "# Dockspace", cx));
+        let p_term = cx.new(|cx| DemoPanel::new("Terminal", "$ cargo nextest run", cx));
+        let p_side = cx.new(|cx| DemoPanel::new("Explorer", "src/", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(editor, p_editor, cx);
+            ws.register_panel(docs, p_docs, cx);
+            ws.register_panel(terminal, p_term, cx);
+            ws.register_panel(sidebar, p_side, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let surface_view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(surface_view, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "initially only main window is open");
+
+    // 1. Toggle edge dock closed and zoom/unzoom.
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(
+                !ws.toggle_edge_dock(MAIN_SURFACE, DockSide::Left, window, cx)
+                    .expect("toggle")
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let editor_node = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(editor)
+            .expect("editor loc")
+            .node
+    });
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(
+                ws.toggle_zoom(MAIN_SURFACE, ZoomTarget::Node(editor_node), window, cx)
+                    .expect("zoom")
+            );
+            assert!(
+                !ws.toggle_zoom(MAIN_SURFACE, ZoomTarget::Node(editor_node), window, cx)
+                    .expect("unzoom")
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    // 2. Pop out Terminal to a REAL second GPUI OS window and assert real window count & identity!
+    let term_node = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(terminal)
+            .expect("term loc")
+            .node
+    });
+    let pop_surface = window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(term_node, TabKey::Item(terminal), window, cx)
+                    .expect("pop out")
+            })
+        })
+        .expect("window update");
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.windows().len(),
+        2,
+        "pop-out MUST open a real second GPUI window"
+    );
+    let pop_handle = cx
+        .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+        .expect("pop-out window registered");
+    assert_ne!(pop_handle.window_id(), window.window_id());
+
+    // 3. Reloading a saved document while pop-out is already open MUST be idempotent (NO duplicate window!).
+    #[cfg(feature = "serde")]
+    {
+        let mut keys = ItemKeyMap::new();
+        for (id, key) in [
+            (editor, "editor"),
+            (docs, "docs"),
+            (terminal, "terminal"),
+            (sidebar, "sidebar"),
+        ] {
+            keys.bind(id, ExternalKey::new(key)).expect("bind");
+        }
+        let doc = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .save_document(&keys, Some(1))
+                .expect("save doc")
+        });
+        cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.load_document(doc, &mut keys, |_| true, cx)
+                    .expect("reload doc");
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.windows().len(),
+            2,
+            "reloading layout with existing pop-out MUST NOT spawn a duplicate OS window"
+        );
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+                .expect("pop-out still registered")
+                .window_id(),
+            pop_handle.window_id()
+        );
+    }
+
+    // 4. Dock pop-out back into main surface and confirm the OS window actually closes!
+    // Re-query editor's container NodeId because `load_document` allocates monotonic fresh IDs.
+    let editor_node_after_reload = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(editor)
+            .expect("editor loc")
+            .node
+    });
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.dock_surface_back(pop_surface, editor_node_after_reload, DropZone::Right, cx)
+                .expect("dock back");
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "docking pop-out back MUST close its OS window"
+    );
+    assert!(
+        cx.update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+            .is_none()
+    );
+
+    // 5. Pop out `editor` (`ClosePolicy::Confirm`) and exercise system-close veto + approve!
+    let editor_node_now = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(editor)
+            .expect("editor loc")
+            .node
+    });
+    let editor_pop = window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(editor_node_now, TabKey::Item(editor), window, cx)
+                    .expect("pop out editor")
+            })
+        })
+        .expect("window update");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    let editor_pop_handle = cx
+        .update(|cx| workspace.read(cx).surface_window_handle(editor_pop))
+        .expect("editor pop handle");
+
+    // Simulate OS window close button -> returns false (pending confirmation) and keeps window open!
+    let closed_immediately = editor_pop_handle
+        .update(cx, |_, pop_win, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.request_close_surface(editor_pop, pop_win, cx)
+            })
+        })
+        .expect("pop update");
+    assert!(!closed_immediately);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        2,
+        "pending confirmation MUST keep pop-out window open"
+    );
+    let veto_token = deferred_token.get().expect("panel received close token");
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let res = ws.resolve_close(veto_token, CloseDecision::Veto, cx);
+            assert!(matches!(res, CloseResolution::Cancelled { .. }));
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2, "vetoed close MUST keep window open");
+
+    // Request close again and APPROVE -> pop-out OS window closes automatically!
+    deferred_token.set(None);
+    let _ = editor_pop_handle.update(cx, |_, pop_win, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(!ws.request_close_surface(editor_pop, pop_win, cx));
+        });
+    });
+    cx.run_until_parked();
+    let approve_token = deferred_token.get().expect("second close token");
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let res = ws.resolve_close(approve_token, CloseDecision::Approve, cx);
+            assert!(matches!(res, CloseResolution::Completed { .. }));
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "approved close of pop-out MUST close the pop-out OS window"
+    );
+    assert!(cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(editor)
+            .is_none()
+    }));
+}
+
+#[gpui_kit::test]
+fn pop_out_open_window_failure_recovers_panels_back_to_primary_surface(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let a = ItemId::new(1);
+    let b = ItemId::new(2);
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a, b])),
+    )])
+    .expect("layout");
+
+    let reported_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let errors_clone = Rc::clone(&reported_errors);
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let pa = cx.new(|cx| DemoPanel::new("A", "alpha", cx));
+        let pb = cx.new(|cx| DemoPanel::new("B", "beta", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(a, pa, cx);
+            ws.register_panel(b, pb, cx);
+            ws.set_pop_out_window_factory(|_surface, _opts, _ws, _cx| {
+                Err("simulated window creation failure".into())
+            });
+            ws.on_surface_open_error(move |_surface, msg, _cx| {
+                errors_clone.borrow_mut().push(msg);
+            });
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+
+    let tabs_node = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(b)
+            .expect("loc")
+            .node
+    });
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.pop_out_tab(tabs_node, TabKey::Item(b), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(reported_errors.borrow().len(), 1);
+    let b_loc = cx
+        .update(|cx| workspace.read(cx).dockspace().item_location(b))
+        .expect("panel B MUST NOT vanish after failed OS window creation");
+    assert_eq!(
+        b_loc.surface, MAIN_SURFACE,
+        "panel B MUST be recovered back onto MAIN_SURFACE"
+    );
+}
+
+#[gpui_kit::test]
+fn reentrant_close_plan_and_external_drop_handlers_never_panic(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let a = ItemId::new(1);
+    let b = ItemId::new(2);
+    let c = ItemId::new(3);
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a, b])),
+    )])
+    .expect("layout");
+    let policy = DockPolicy::default().with_item_rule(
+        b,
+        ItemPolicyRule {
+            close: Some(ClosePolicy::Confirm),
+            ..ItemPolicyRule::default()
+        },
+    );
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, policy, cx).expect("ws");
+        let pa = cx.new(|cx| DemoPanel::new("A", "alpha", cx));
+        let pb = cx.new(|cx| {
+            let mut p = DemoPanel::new("B", "beta", cx);
+            p.defer_close = true;
+            p
+        });
+        let pc = cx.new(|cx| DemoPanel::new("C", "gamma", cx));
+        let ws_for_close = ws.clone();
+        let ws_for_drop = ws.clone();
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(a, pa, cx);
+            ws.register_panel(b, pb, cx);
+            ws.register_panel(c, pc, cx);
+            // Synchronously update `workspace` inside BOTH handlers (previously panicked on re-entrancy!).
+            ws.on_close_plan(move |plan, _window, cx| {
+                for pending in plan.pending_items {
+                    ws_for_close.update(cx, |ws, cx| {
+                        let _ = ws.resolve_close(pending.token, CloseDecision::Approve, cx);
+                    });
+                }
+            });
+            ws.on_external_drop(move |target, _window, cx| {
+                ws_for_drop.update(cx, |ws, cx| {
+                    if let Some(node) = ws.dockspace().item_location(a).map(|l| l.node) {
+                        let _ = ws.add_item(c, node, DropZone::Right, None, cx);
+                    }
+                    let _ = target;
+                });
+            });
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+
+    // Trigger deferred close -> handler synchronously resolves close inside `window.defer`.
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.request_close(CloseScope::Item(b), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| workspace.read(cx).dockspace().item_location(b).is_none()),
+        "re-entrant on_close_plan handler must resolve close without panicking"
+    );
+
+    // Trigger external drop -> handler synchronously adds item `c` inside `window.defer`.
+    let origin = cx
+        .update(|cx| workspace.read(cx).surface_origin(MAIN_SURFACE))
+        .unwrap_or_default();
+    let drop_pt = point(origin.x + px(220.0), origin.y + px(180.0));
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.update_external_drag(MAIN_SURFACE, drop_pt, None, cx);
+            let _ = ws.finish_external_drag(true, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| workspace.read(cx).dockspace().item_location(c).is_some()),
+        "re-entrant on_external_drop handler must insert item without panicking"
+    );
+}
+
+#[gpui_kit::test]
+fn floating_internal_splitter_and_title_buttons_work_via_real_mouse_events(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let main_item = ItemId::new(1);
+    let fl_left = ItemId::new(2);
+    let fl_right = ItemId::new(3);
+
+    let float_tree = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::tabs([fl_left]), DockNode::tabs([fl_right])],
+    )
+    .expect("float split");
+    let floating = FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(20), float_tree).with_title("Inspector Float"),
+        LogicalRect::new(40.0, 40.0, 520.0, 320.0).expect("float bounds"),
+    );
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+    )
+    .with_floating(floating);
+    let layout = DockLayout::new([surface]).expect("layout");
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p1 = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+        let p2 = cx.new(|cx| DemoPanel::new("Left", "left", cx));
+        let p3 = cx.new(|cx| DemoPanel::new("Right", "right", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(main_item, p1, cx);
+            ws.register_panel(fl_left, p2, cx);
+            ws.register_panel(fl_right, p3, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (origin, splitter_pt, left_width_before, close_btn_pt) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap_or_default();
+        let solved = ws.last_layout(MAIN_SURFACE).expect("solved");
+        let fl = solved.contained.first().expect("floating window");
+        let sp = fl
+            .tree
+            .splitters
+            .first()
+            .expect("internal floating splitter");
+        let left_pane = fl
+            .tree
+            .panes
+            .iter()
+            .find(|p| p.item == fl_left)
+            .expect("left pane");
+        // Close button sits at the far right edge of `fl.title_bounds` (inside `px_2p5` padding = 10px).
+        let close_pt = point(
+            origin.x + px((fl.title_bounds.max().x() - 18.0) as f32),
+            origin.y + px(fl.title_bounds.center().y() as f32),
+        );
+        (
+            origin,
+            logical_center(sp.hit_bounds, origin),
+            left_pane.layout_bounds.width(),
+            close_pt,
+        )
+    });
+
+    // 1. Drag the internal floating splitter right by 60px using REAL mouse events!
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(
+        vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()),
+        "pressing splitter INSIDE contained floating window MUST start resizing"
+    );
+    let drag_target = point(splitter_pt.x + px(60.0), splitter_pt.y);
+    vcx.simulate_mouse_move(drag_target, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(drag_target, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let left_width_after = vcx.update(|_, cx| {
+        let solved = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .expect("solved");
+        let fl = solved.contained.first().expect("float");
+        fl.tree
+            .panes
+            .iter()
+            .find(|p| p.item == fl_left)
+            .expect("left pane")
+            .layout_bounds
+            .width()
+    });
+    assert!(
+        left_width_after > left_width_before + 30.0,
+        "dragging internal floating splitter must widen left pane ({left_width_before} -> {left_width_after})"
+    );
+    let _ = origin;
+
+    // 2. Click the floating titlebar Close button (`×`) via real mouse events (NOT swallowed by titlebar drag!).
+    vcx.simulate_click(close_btn_pt, Modifiers::none());
+    vcx.run_until_parked();
+    let floats_remaining = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .expect("solved")
+            .contained
+            .len()
+    });
+    assert_eq!(
+        floats_remaining, 0,
+        "clicking floating titlebar Close button must close the floating window"
+    );
+}
+
+#[gpui_kit::test]
+fn gesture_guardrails_block_scroll_and_cancel_on_escape_right_click_lost_button_and_blur(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let left_id = ItemId::new(1);
+    let right_id = ItemId::new(2);
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::central_tabs([left_id]),
+                    DockNode::tabs([right_id]),
+                ],
+            )
+            .expect("split"),
+        ),
+    )])
+    .expect("layout");
+
+    let scroll_hits = Rc::new(Cell::new(0));
+    let scroll_hits_clone = Rc::clone(&scroll_hits);
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_left = cx.new(|cx| {
+            let mut p = DemoPanel::new("Left", "left", cx);
+            p.scroll_hits = Rc::clone(&scroll_hits_clone);
+            p
+        });
+        let p_right = cx.new(|cx| DemoPanel::new("Right", "right", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(left_id, p_left, cx);
+            ws.register_panel(right_id, p_right, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (splitter_pt, left_pane_pt, left_tabs_node) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap_or_default();
+        let solved = ws.last_layout(MAIN_SURFACE).expect("solved");
+        let main = solved.main.as_ref().expect("main");
+        let sp = main.splitters.first().expect("splitter");
+        let pane = main
+            .panes
+            .iter()
+            .find(|p| p.item == left_id)
+            .expect("left pane");
+        let tabs_node = ws.dockspace().item_location(left_id).expect("loc").node;
+        (
+            logical_center(sp.hit_bounds, origin),
+            logical_center(pane.clip_bounds, origin),
+            tabs_node,
+        )
+    });
+
+    // 1. Start splitter resize -> ScrollEvent MUST be blocked in Capture phase!
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()));
+    vcx.simulate_event(ScrollEvent {
+        position: left_pane_pt,
+        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+        ..ScrollEvent::default()
+    });
+    assert_eq!(
+        scroll_hits.get(),
+        0,
+        "ScrollEvent MUST be blocked during active resize/drag"
+    );
+
+    // 2. MouseMove without Left button held MUST cancel active resize (lost capture guardrail)!
+    vcx.simulate_mouse_move(
+        point(splitter_pt.x + px(25.0), splitter_pt.y),
+        None,
+        Modifiers::none(),
+    );
+    assert!(
+        !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
+        "MouseMove with pressed_button=None MUST cancel stuck resize"
+    );
+
+    // 3. Armed tab drag -> move past threshold -> Escape keystroke MUST cancel drag via interceptor!
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.arm_tab_drag(
+                MAIN_SURFACE,
+                left_tabs_node,
+                TabKey::Item(left_id),
+                left_pane_pt,
+                "Left".into(),
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.simulate_mouse_move(
+        point(left_pane_pt.x + px(20.0), left_pane_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(vcx.update(|_, cx| workspace.read(cx).dockspace().is_dragging()));
+    vcx.simulate_keystrokes("escape");
+    assert!(
+        !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
+        "Escape MUST cancel active docking drag"
+    );
+
+    // 4. Right-click MouseUp during drag MUST cancel drag!
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()));
+    vcx.simulate_mouse_up(splitter_pt, MouseButton::Right, Modifiers::none());
+    assert!(
+        !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
+        "non-left MouseUp MUST cancel active gesture"
+    );
+
+    // 5. Window deactivation (blur) MUST cancel active gesture!
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()));
+    vcx.deactivate_window();
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
+        "window blur MUST cancel active gesture"
+    );
+}
+
+struct PerNodeHeaderSkin {
+    inner: GpuiKitDockSkin,
+    frameless_item: ItemId,
+}
+
+impl DockChromeSkin for PerNodeHeaderSkin {
+    fn tab_bar_height_for(&self, query: ContainerChromeQuery, cx: &App) -> Pixels {
+        if query.active_item == Some(self.frameless_item) {
+            px(0.0)
+        } else {
+            self.inner.tab_bar_height(cx)
+        }
+    }
+
+    fn render_tab_bar(
+        &self,
+        ctx: TabBarRenderContext<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_tab_bar(ctx, window, cx)
+    }
+
+    fn render_floating_title_bar(
+        &self,
+        ctx: FloatingChromeContext<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_floating_title_bar(ctx, window, cx)
+    }
+
+    fn render_splitter(
+        &self,
+        splitter: &dockspace::SolvedSplitter,
+        hovered: bool,
+        active: bool,
+        cx: &App,
+    ) -> AnyElement {
+        self.inner.render_splitter(splitter, hovered, active, cx)
+    }
+
+    fn render_junction(
+        &self,
+        junction: &dockspace::SolvedJunction,
+        hovered: bool,
+        active: bool,
+        cx: &App,
+    ) -> AnyElement {
+        self.inner.render_junction(junction, hovered, active, cx)
+    }
+
+    fn render_edge_dock_strip(
+        &self,
+        workspace: gpui_kit::Entity<DockWorkspace>,
+        surface: dockspace::SurfaceId,
+        dock: &dockspace::SolvedEdgeDock,
+        cx: &App,
+    ) -> AnyElement {
+        self.inner
+            .render_edge_dock_strip(workspace, surface, dock, cx)
+    }
+
+    fn render_overlay(&self, overlay: &dockspace::SolvedOverlay, cx: &App) -> AnyElement {
+        self.inner.render_overlay(overlay, cx)
+    }
+
+    fn render_overlay_with_context(&self, ctx: OverlayRenderContext<'_>, cx: &App) -> AnyElement {
+        self.inner.render_overlay_with_context(ctx, cx)
+    }
+
+    fn render_provisional_ghost(&self, title: &str, cx: &App) -> AnyElement {
+        self.inner.render_provisional_ghost(title, cx)
+    }
+}
+
+#[gpui_kit::test]
+fn focus_item_occlusion_bounds_custom_skin_swap_nodes_and_plugin_hiding(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let reader = ItemId::new(1);
+    let companion = ItemId::new(2);
+    let plugin = ItemId::new(3);
+    let bare = ItemId::new(4);
+
+    let main_root = DockRoot::new(
+        MAIN_ROOT,
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs([reader]),
+                DockNode::tabs([companion, plugin]),
+                DockNode::pane(bare),
+            ],
+        )
+        .expect("split"),
+    );
+    let layout = DockLayout::new([DockSurface::new(MAIN_SURFACE, main_root)]).expect("layout");
+
+    let solved_notifications = Rc::new(Cell::new(0usize));
+    let solved_clone = Rc::clone(&solved_notifications);
+
+    let (workspace, fh_companion) = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_reader = cx.new(|cx| {
+            let mut p = DemoPanel::new("Reader", "PDF Canvas", cx);
+            p.closable = false;
+            p.zoomable = false;
+            p
+        });
+        let p_companion = cx.new(|cx| DemoPanel::new("Study Map", "Mindmap", cx));
+        let fh_companion = p_companion.read(cx).focus_handle.clone();
+        let p_plugin = cx.new(|cx| DemoPanel::new("Plugin Tool", "Ext", cx));
+        let p_bare = cx.new(|cx| DemoPanel::new("Bare Pane", "Frameless", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(reader, p_reader, cx);
+            ws.register_panel(companion, p_companion, cx);
+            ws.register_panel(plugin, p_plugin, cx);
+            ws.register_panel(bare, p_bare, cx);
+            ws.set_skin(
+                PerNodeHeaderSkin {
+                    inner: GpuiKitDockSkin::default(),
+                    frameless_item: reader,
+                },
+                cx,
+            );
+            ws.on_layout_solved(move |_surface, _layout, _bounds| {
+                solved_clone.set(solved_clone.get() + 1);
+            });
+        });
+        (ws, fh_companion)
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    assert!(solved_notifications.get() >= 1);
+
+    // 1. Custom `tab_bar_height_for`: `reader` gets 0px header, `companion` keeps 34px header!
+    vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let solved = ws.last_layout(MAIN_SURFACE).expect("solved");
+        let main = solved.main.as_ref().expect("main");
+        let reader_tabs = main
+            .tabs
+            .iter()
+            .find(|t| t.selected == Some(TabKey::Item(reader)))
+            .expect("reader tabs");
+        let companion_tabs = main
+            .tabs
+            .iter()
+            .find(|t| t.selected == Some(TabKey::Item(companion)))
+            .expect("companion tabs");
+        assert!(
+            reader_tabs.header_bounds.is_none(),
+            "tab_bar_height_for returning 0px must produce frameless container"
+        );
+        assert!(companion_tabs.header_bounds.is_some());
+
+        // Merged capability checks (`closable = false`, `zoomable = false`).
+        assert!(!ws.can_close_tab_key(TabKey::Item(reader), cx));
+        assert!(ws.can_close_tab_key(TabKey::Item(companion), cx));
+        assert!(!ws.can_zoom_tabs(reader_tabs, cx));
+        assert!(ws.can_zoom_tabs(companion_tabs, cx));
+
+        // Occlusion bounds exported in window coords (at least 2 operable splitters).
+        assert!(ws.occlusion_bounds(MAIN_SURFACE).len() >= 2);
+    });
+
+    // 2. `activate_item(companion)` emits `FocusItem` and focuses `fh_companion`!
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.activate_item(companion, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|window, _| fh_companion.is_focused(window)),
+        "DockEffect::FocusItem MUST focus the target panel's FocusHandle"
+    );
+
+    // 3. `swap_nodes` swaps reader & companion containers in place (use Reduced motion for immediate settle).
+    #[cfg(feature = "motion")]
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+        });
+    });
+    let (reader_node, comp_node, reader_x_before) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let rn = ws.dockspace().item_location(reader).expect("r").node;
+        let cn = ws.dockspace().item_location(companion).expect("c").node;
+        let rx = ws
+            .last_layout(MAIN_SURFACE)
+            .expect("solved")
+            .all_panes()
+            .find(|p| p.item == reader)
+            .expect("r pane")
+            .layout_bounds
+            .x();
+        (rn, cn, rx)
+    });
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.swap_nodes(reader_node, comp_node, cx).expect("swap");
+        });
+    });
+    vcx.run_until_parked();
+    let reader_x_after = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .expect("solved")
+            .all_panes()
+            .find(|p| p.item == reader)
+            .expect("r pane")
+            .layout_bounds
+            .x()
+    });
+    assert!(
+        reader_x_after > reader_x_before + 50.0,
+        "swap_nodes must move reader to companion's right-hand slot"
+    );
+
+    // 4. Bare `DockNode::Pane` drag initiation via public `arm_pane_drag`!
+    let bare_node = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(bare)
+            .expect("bare loc")
+            .node
+    });
+    let start_pt = point(px(300.0), px(200.0));
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.arm_pane_drag(MAIN_SURFACE, bare_node, start_pt, "Bare".into(), window, cx);
+        });
+    });
+    vcx.simulate_mouse_move(
+        point(start_pt.x + px(24.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(
+        vcx.update(|_, cx| workspace.read(cx).dockspace().is_dragging()),
+        "arm_pane_drag on a bare DockNode::Pane must enter active drag"
+    );
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(ws.cancel_active_gestures(cx));
+        });
+    });
+
+    // 5. Plugin revocation / unknown key hiding (`set_item_visibility` & `UnknownKeyPolicy::HidePlaceholder`).
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(ws.set_item_visibility(plugin, false, cx).expect("hide"));
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(plugin)
+            .expect("plugin loc")
+            .visible
+    }));
+
+    #[cfg(feature = "serde")]
+    {
+        let mut keys = ItemKeyMap::new();
+        for (id, name) in [
+            (reader, "reader"),
+            (companion, "companion"),
+            (plugin, "plugin"),
+            (bare, "bare"),
+        ] {
+            keys.bind(id, ExternalKey::new(name)).expect("bind");
+        }
+        let doc = vcx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .save_document(&keys, Some(1))
+                .expect("save")
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let report = ws
+                    .load_document_with_policy(
+                        doc,
+                        &mut keys,
+                        UnknownKeyPolicy::HidePlaceholder,
+                        |k| k.as_str() != "plugin",
+                        cx,
+                    )
+                    .expect("load with HidePlaceholder");
+                assert_eq!(report.unknown_keys.len(), 1);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            !vcx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .dockspace()
+                    .item_location(plugin)
+                    .expect("hidden plugin")
+                    .visible
+            }),
+            "UnknownKeyPolicy::HidePlaceholder must hide unknown plugin keys automatically"
+        );
+    }
+}

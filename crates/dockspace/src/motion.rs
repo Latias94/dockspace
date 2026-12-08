@@ -343,9 +343,7 @@ impl RectMotion {
                         end[index] / seconds - start[index] / seconds
                     }
                 });
-                if !all_finite(per_second) {
-                    MotionState::Settled { constrained: true }
-                } else {
+                if all_finite(per_second) {
                     MotionState::Tween {
                         start,
                         per_second,
@@ -353,6 +351,8 @@ impl RectMotion {
                         duration,
                         curve,
                     }
+                } else {
+                    MotionState::Settled { constrained: true }
                 }
             }
             Transition::CriticalSpring { response } => {
@@ -401,7 +401,7 @@ impl RectMotion {
                 duration,
                 curve,
             } => {
-                let elapsed = now - started;
+                let elapsed = now.saturating_sub(started);
                 if elapsed >= duration {
                     return RectMotionSample::settled(self.target, false);
                 }
@@ -421,7 +421,7 @@ impl RectMotion {
                 started,
                 ..
             } => {
-                let elapsed = (now - started).as_secs_f64();
+                let elapsed = now.saturating_sub(started).as_secs_f64();
                 if elapsed == 0.0 {
                     return project_sample(start, velocity, self.target);
                 }
@@ -561,7 +561,7 @@ mod clock_tests {
     #[test]
     fn saturated_sample_settles_motion() {
         let target = rect(100.0);
-        let started = Duration::MAX - Duration::from_millis(1);
+        let started = Duration::MAX.saturating_sub(Duration::from_millis(1));
         for transition in TRANSITIONS {
             let mut motion = RectMotion::new(rect(0.0));
             motion.retarget(target, transition, started);
@@ -586,7 +586,7 @@ mod clock_tests {
     fn backward_retarget_discards_the_trajectory() {
         let target = rect(100.0);
         let started = Duration::from_secs(2);
-        let rewind = started - Duration::from_millis(1);
+        let rewind = started.saturating_sub(Duration::from_millis(1));
         for transition in TRANSITIONS {
             let mut motion = RectMotion::new(rect(0.0));
             motion.retarget(target, transition, started);

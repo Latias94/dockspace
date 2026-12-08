@@ -103,7 +103,7 @@ fn tween_velocity_matches_the_derivative_of_the_time_mapped_curve() {
     );
     let now = Duration::from_millis(123);
     let epsilon = Duration::from_micros(1);
-    let left = motion.sample(now - epsilon).rect();
+    let left = motion.sample(now.saturating_sub(epsilon)).rect();
     let right = motion.sample(now + epsilon).rect();
     let expected = (right.x() - left.x()) / (2.0 * epsilon.as_secs_f64());
     assert_close(motion.sample(now).velocity().x, expected, 1.0e-4);
@@ -280,7 +280,7 @@ fn default_layout_and_drop_motion_finish_at_their_documented_deadlines() {
         let mut motion = RectMotion::new(start);
         motion.retarget(target, transition, started);
         assert_eq!(motion.sample(started).rect(), start);
-        let before_deadline = started + duration - Duration::from_millis(1);
+        let before_deadline = (started + duration).saturating_sub(Duration::from_millis(1));
         motion.retarget(target, transition, before_deadline);
         let before = motion.sample(before_deadline);
         assert!(before.is_active());

@@ -1,0 +1,154 @@
+//! Committed layout notifications ([`DockEvent`]) and typed host side-effects ([`DockEffect`]).
+
+use crate::geometry::{DockSide, LogicalRect, PhysicalRect};
+use crate::ids::{CloseRequestId, FloatingId, ItemId, NodeId, SurfaceId, TabKey};
+use crate::model::ZoomTarget;
+
+/// Observable semantic state change emitted after an accepted workspace edit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DockEvent {
+    /// Durable layout topology, split weights, or floating geometry changed (suitable for debounced persistence).
+    LayoutChanged {
+        /// New monotonic workspace version.
+        version: u64,
+    },
+    /// Active tab changed inside a `Tabs` container.
+    TabSelected {
+        /// Container node whose selection changed.
+        node: NodeId,
+        /// Newly selected tab key.
+        tab: TabKey,
+    },
+    /// Application item was activated (all ancestor layout tabs selected).
+    ItemActivated {
+        /// Activated item.
+        item: ItemId,
+    },
+    /// Item visibility toggled without removing its slot.
+    ItemVisibilityChanged {
+        /// Affected item.
+        item: ItemId,
+        /// New visibility flag.
+        visible: bool,
+    },
+    /// One or more items were permanently closed and removed from the layout.
+    ItemsClosed {
+        /// Closed items in removal order.
+        items: Vec<ItemId>,
+    },
+    /// A deferred close request was created and awaits [`crate::CloseToken`] resolution.
+    ClosePending {
+        /// Identifier of the pending close plan.
+        request: CloseRequestId,
+        /// Items awaiting confirmation.
+        items: Vec<ItemId>,
+    },
+    /// A pending close request was vetoed/cancelled.
+    CloseCancelled {
+        /// Identifier of the cancelled close plan.
+        request: CloseRequestId,
+    },
+    /// Collapsible edge dock opened or collapsed.
+    EdgeDockToggled {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Edge dock side.
+        side: DockSide,
+        /// New open state.
+        open: bool,
+    },
+    /// Temporary zoom target changed on a surface.
+    ZoomChanged {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// New zoom target, or `None` when restored.
+        target: Option<ZoomTarget>,
+    },
+    /// A contained floating frame was created, moved, resized, or raised.
+    FloatingUpdated {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Affected floating presentation.
+        floating: FloatingId,
+        /// Current surface-local logical bounds.
+        bounds: LogicalRect,
+    },
+    /// A contained floating frame was closed or docked back into a split/tabs container.
+    FloatingRetired {
+        /// Former owning surface.
+        surface: SurfaceId,
+        /// Retired floating presentation.
+        floating: FloatingId,
+    },
+    /// A pop-out surface was opened.
+    SurfaceOpened {
+        /// Newly created pop-out surface.
+        surface: SurfaceId,
+    },
+    /// A pop-out surface was closed/retired.
+    SurfaceClosed {
+        /// Retired surface.
+        surface: SurfaceId,
+    },
+}
+
+/// Typed platform/UI side-effect requested by [`crate::Dockspace`] for the host adapter to execute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DockEffect {
+    /// Open a real OS window hosting `surface` (programmatic Pop-out or promoted tear-off).
+    OpenSurface {
+        /// Logical surface identity to mount.
+        surface: SurfaceId,
+        /// Optional preferred desktop physical outer bounds.
+        bounds: Option<PhysicalRect>,
+        /// Suggested window title.
+        title: Option<String>,
+    },
+    /// Close and destroy the OS window hosting `surface`.
+    CloseSurface {
+        /// Logical surface identity to destroy.
+        surface: SurfaceId,
+    },
+    /// Create a lightweight, non-activating, hit-test-passthrough provisional preview OS window during live tear-off.
+    CreateProvisionalSurface {
+        /// Transient surface identity for this tear-off preview.
+        surface: SurfaceId,
+        /// Initial desktop physical outer bounds.
+        bounds: PhysicalRect,
+        /// Preview title label.
+        title: Option<String>,
+    },
+    /// Move (and optionally resize) an existing provisional or managed OS window in desktop physical coordinates.
+    MoveSurface {
+        /// Target surface identity.
+        surface: SurfaceId,
+        /// New desktop physical outer bounds.
+        bounds: PhysicalRect,
+    },
+    /// Show or hide a provisional OS preview window without destroying it (e.g., when re-entering a dock target).
+    SetSurfaceVisible {
+        /// Target surface identity.
+        surface: SurfaceId,
+        /// Whether the preview window should be visible.
+        visible: bool,
+    },
+    /// Toggle pointer hit-test passthrough on a surface's OS window (true during live tear-off drag).
+    SetSurfacePassthrough {
+        /// Target surface identity.
+        surface: SurfaceId,
+        /// Whether OS mouse hit-testing should pass through to windows underneath.
+        passthrough: bool,
+    },
+    /// Activate / raise an OS window hosting `surface`.
+    ActivateSurface {
+        /// Target surface identity.
+        surface: SurfaceId,
+    },
+    /// Request keyboard focus for an application pane item.
+    FocusItem {
+        /// Surface hosting the item.
+        surface: SurfaceId,
+        /// Item to focus.
+        item: ItemId,
+    },
+}

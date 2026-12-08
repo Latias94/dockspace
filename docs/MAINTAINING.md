@@ -1,107 +1,61 @@
-# Maintaining Dockspace
+# Maintaining Dockspace (`v0.3.0`)
 
-## Names and repository structure
+## Workspace layout and crate ownership
 
-The product and GitHub repository are **Dockspace** ([`Latias94/dockspace`](https://github.com/Latias94/dockspace)). The primary library is UI-framework-neutral; egui is an adapter.
+Dockspace lives in a single Rust 2024 workspace (`rust-version = "1.88"`, dual-licensed `MIT OR Apache-2.0`) with four focused crates plus one standalone third-party verification workspace:
 
-Keep these names distinct:
+| Crate | Path | Safety & Dependency Boundary | Role |
+| --- | --- | --- | --- |
+| `dockspace` | `crates/dockspace` | `#![forbid(unsafe_code)]`; only `thiserror` (+ optional `serde`/`serde_json`) | Renderer-neutral layout solver, gesture engine, policy/close plans, analytic `motion`, `serde` persistence, and `multiview` protocol |
+| `dockspace_chrome` | `crates/dockspace_chrome` | `#![forbid(unsafe_code)]`; only `dockspace` | Pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver |
+| `dockspace_os` | `crates/dockspace_os` | Isolated FFI leaf (`unsafe_code = "warn"`, every `unsafe` block justified with `// SAFETY:` and lifetime-bound `WindowHandle<'_>`) | Minimal zero-fork OS desktop cursor, monitor DPI, Z-order hit-test, and passthrough window control (`Win32`, `AppKit`, optional `X11`) |
+| `gpui_kit_dockspace` | `crates/gpui_kit_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `gpui-kit`, `raw-window-handle`, optional `dockspace_os` / `serde` | Flagship dual-backend (`gpui-pre` / `gpui-fast`) GPUI + `gpui-component` adapter |
+| `dockspace-ratatui-demo` | `integration/ratatui-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Independent third-party TUI integration proof |
 
-| Name | Role |
-| --- | --- |
-| `dockspace` | Core crate and repository slug |
-| `dockspace_winit` | Window input, per-window repaint scheduling, and optional native lifecycle helpers for winit hosts |
-| `egui_dockspace` | Official egui adapter crate |
-| `egui_dockspace_native` | Experimental unpublished native adapter with a synchronous winit runner |
-| `dockspace_host_conformance` | Shared test-scenario crate |
+## Core architecture invariants
 
-Keep one repository. Core, adapters and conformance scenarios currently evolve together, and independent consumer workspaces already test their separation. Splitting repositories would add release coordination before it has a concrete benefit. Keep the official and fork-backed Cargo workspaces separate.
+1. **Zero UI/OS leakage into core**: `python scripts/check_core_dependencies.py` enforces that `crates/dockspace` never depends on GUI toolkits, OS crates, or heavy runtime dependencies.
+2. **Single writer & atomic staging**: `dockspace::Dockspace` owns the authoritative `WorkspaceTree`; fallible mutations (`add_item`, `swap_nodes`, `float_source`, `pop_out`, `dock_back`, `commit_drag`, `set_edge_dock`, `load_document_with_policy`) stage changes on a clone and commit atomically on success.
+3. **Zero cached raw OS handles**: `gpui_kit_dockspace` never stores `RawWindowHandle` across frames; it stores GPUI `AnyWindowHandle` + `WindowId`, cleans up via `cx.on_window_closed`, and borrows `WindowHandle<'_>` on demand from live windows.
+4. **Dual GPUI backend parity**: Every feature and integration test in `gpui_kit_dockspace` must compile cleanly and pass on both `gpui-pre` and `--no-default-features --features gpui-fast,...` without leaking `gpui-pre` into `gpui-fast` dependency trees.
 
-Use a concrete GitHub About description, such as "Renderer-neutral docking for Rust editor UIs, with egui adapters." Suggested topics are `rust`, `docking`, `egui`, `gui` and `editor`. Point the homepage at a maintained user guide or demo once one is hosted; avoid linking an internal plan as the product homepage.
+## Pre-release verification checklist
 
-## Source modules
+Run all gates before tagging or publishing:
 
-Keep state and the operations which advance it together. A file's length alone does not justify another layer: inspect production code separately from tests. Use Rust's ordinary `module.rs` and `module/` layout so source navigation follows module ownership without `#[path]` aliases.
+```sh
+# 1. Dependency boundary & formatting
+python scripts/check_core_dependencies.py
+cargo fmt --all -- --check
 
-The core public entry points are `geometry`, `model`, `policy`, `close`, `host`, `runtime`, and optional `motion`. The runtime keeps session, frame, and report entry points at `dockspace::runtime`, with protocol types in `pointer`, `paint`, `native`, `close`, and `persistence` (`serde`). Keep internal protocols and their tests in the modules that own them.
+# 2. Core, chrome, and OS bridge tests + feature matrix
+cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+cargo check -p dockspace --no-default-features
+cargo check -p dockspace --no-default-features --features motion
+cargo check -p dockspace --no-default-features --features serde
+cargo check -p dockspace --no-default-features --features multiview
 
-| Area | Owner | Responsibilities |
-| --- | --- | --- |
-| Durable topology | `dockspace/src/graph/` | Graph storage, commands, checked transactions, canonicalization, validation and read-only queries |
-| Ordered input | `dockspace/src/input/` | Provider ingress, pointer journals, receiver receipts and frozen output evidence for one journal reduction |
-| Gestures and targeting | `dockspace/src/interaction/` | Gesture state, deadlines, target acquisition and immutable drop geometry/resolution |
-| Presentation | `dockspace/src/presentation/` | Layout projection, measurement manifests, compiled scenes, tab strips, exact hit geometry and output observation |
-| Platform lifecycle | `dockspace/src/platform/` | Provider authority, effects, observed coordinates, window bindings, focus and viewport coordination |
-| Atomic publication | `dockspace/src/engine/` | Reducer transactions, pending mutation progress, logical surface recovery, commit events and resource retention |
-| Host integration kit | `dockspace/src/host/` | Three-tier framework-neutral display lists, paint visitors, logical host driver and native multiview helpers |
-| Persistence | `dockspace/src/persistence/` | Workspace snapshots, item-key mapping, documents and window placement preferences |
-| Shared window resources | `dockspace_winit/src/native/host.rs` | Exact native window bindings, initial placement retries, observations, and retirement |
-| Shared egui GPU resources | `egui_dockspace/src/winit/renderer.rs` | Shared WGPU device and textures, with per-window surfaces and presentation recovery |
-| Native event loop | `egui_dockspace_native/src/runner.rs` and `runner/` | Root and child composition, provisional window lifecycle, and synchronous renderer settlement |
-| Native pointer normalization | `egui_dockspace_native/src/pointer_event/` | Device enrollment, mouse button tails and scroll phases before core ingress |
-| Framework hit translation | `egui_dockspace_native/src/receiver.rs` | Match exact presented egui artifacts and independently resolve delivery/hover lanes |
+# 3. Dual-backend GPUI adapter tests & strict Clippy
+cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support
+cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
+cargo clippy -p dockspace -p dockspace_chrome -p dockspace_os --all-features --all-targets -- -D warnings
+cargo clippy -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support --all-targets -- -D warnings
+cargo clippy -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets -- -D warnings
 
-Directory grouping does not create another state owner. `DockEngine` remains the single writer; its presentation authority, pending mutations and platform coordinator keep their existing publication and cancellation responsibilities. Shared geometry and stable identities remain small root modules. Public policy and close modules explicitly export application-facing types while their rule and plan implementations remain private to the crate.
+# 4. Documentation (zero rustdoc warnings)
+RUSTDOCFLAGS="-D warnings" cargo doc -p dockspace -p dockspace_chrome -p dockspace_os --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --no-deps
 
-Keep private tests in the matching `module/tests.rs` or narrowly named child modules. Test helpers stay private to their module unless multiple production consumers justify a shared interface. Moving a test must preserve its behavior and must not widen production visibility just to keep it compiling.
+# 5. Standalone Ratatui integration workspace
+cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
+cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets -- -D warnings
+cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
+```
 
-## Documentation ownership
+## Release order
 
-- The root README answers what the project does, how to try it and which host to choose. Keep it short and avoid dated implementation history.
-- Crate READMEs describe installation, first use and customization. Packaged guides retain the complete host contracts.
-- `docs/EXAMPLES.md` owns the run-command catalog and explains example limits.
-- `CONTRIBUTING.md` owns development commands; CI owns the executable gates.
-- `docs/adr/` records the few architectural decisions whose trade-offs are hard to recover from code. Keep current contracts in guides, not in old plans.
-- Keep build outputs, benchmark samples and dated qualification logs outside the source tree. Attach relevant source/environment details to CI artifacts or releases. Results do not silently expand platform or performance claims.
+Publish crates to crates.io in dependency order:
 
-## Registry releases
-
-Registry releases publish `dockspace`, `dockspace_winit`, and `egui_dockspace` in dependency order. Their versions follow `[workspace.package].version`, and project dependencies declare a local path and the matching registry version. Confirm crate and generated documentation availability before announcing a release.
-
-Use the pinned Rust 1.100 toolchain for release packaging. Cargo can verify and publish multiple workspace packages in dependency order, including dependencies not yet published to the registry. Do not maintain a separate temporary registry or bypass package verification.
-
-### Prepare and verify
-
-1. Finalize package metadata, check declared license texts and third-party notices, and prepare release notes for the selected revision.
-2. Pass the normal CI gates and the applicable native qualification, including default and persistence consumers. For changes to the native runner or fork pins, verify the eight live scenarios on a macOS desktop and in the X11 profile with Xvfb, Openbox, and software WGPU. Check Wayland with its separate client-local profile. See [platform support](PLATFORM_SUPPORT.md#verification-and-limits).
-3. Inspect archive contents with `cargo package -p <crate> --all-features --locked --list`. Include the core example, the winit host README, and the egui application examples. The READMEs link to the guides in this repository.
-4. Run the joint dry run from a clean checkout:
-
-   ```sh
-   cargo publish --dry-run --locked --all-features \
-     -p dockspace -p dockspace_winit -p egui_dockspace
-   ```
-
-   Cargo prints `warning: aborting upload due to dry run` for each package because verification ends before upload. The archives and their build verification must produce zero warnings.
-5. Get the maintainer's explicit approval for the verified revision before pushing its release tag, publishing packages, publishing the GitHub Release, or deploying the release to production.
-
-The [Release workflow](../.github/workflows/release.yml) verifies the same three packages with `cargo package`, uploads the verified `.crate` archives from `target/package`, and reuses the full CI workflow. Using the package command keeps artifact collection on Cargo's documented archive path; publication dry runs use temporary archives. Dispatch it on `main` with `publish=false` for a release rehearsal. This default mode does not request a registry token or upload packages to crates.io.
-
-### First publication and Trusted Publishing
-
-[crates.io currently requires an initial API-token publication](https://crates.io/docs/trusted-publishing) before a crate owner can configure Trusted Publishing. For the first release, use a short-lived token with the required publication permissions locally and run the joint command above without `--dry-run`. Do not commit or log the token. Verify all three registry packages and their generated documentation before announcing the release or adding installation links.
-
-After the first publication, configure a trusted publisher for **each** crate:
-
-| crates.io setting | Value |
-| --- | --- |
-| Repository owner | `Latias94` |
-| Repository name | `dockspace` |
-| Workflow filename | `release.yml` |
-| Environment | `crates-io` |
-
-Create the matching GitHub environment with the desired reviewer and deployment rules. The workflow grants `id-token: write` only to the publication job and exchanges its OIDC identity through the pinned official [`rust-lang/crates-io-auth-action`](https://github.com/rust-lang/crates-io-auth-action). The action revokes the short-lived token when the job finishes. No long-lived registry secret is required for subsequent releases.
-
-To publish a subsequent version, update the shared version and matching project dependency versions, commit, and create `v<version>` on the verified revision. Dispatch Release at that tag with `publish=true`. The workflow requires the tag to match the manifest version and its commit to belong to `main` history, then passes CI and package verification before entering the `crates-io` environment. Only the three public crates are selected for publication. Tag creation alone does not publish anything.
-
-### Experimental native adapter and fork distribution policy
-
-`egui_dockspace_native` uses `publish = false`. The native forks supply completed-pass hit-test authority, native pointer facts, capture loss, and platform window controls. The native adapter now runs directly on synchronous winit with the shared `WgpuRenderer` and registry `egui-wgpu`. Official `egui_dockspace` examples still use crates.io `eframe` as a development dependency in the official workspace.
-
-The `0.2.1` compatibility triplet is Dockspace `v0.2.1`, `Latias94/egui` `v0.37.0-dockspace.3`, and `Latias94/winit` `v0.30.13-dockspace.2`. The `.3` egui tag restores viewport-local egui cancellation when the platform revokes pointer capture. The native workspace patches exactly `egui`, `egui-winit`, and `winit`. See the [native manifest](../integration/egui-fork-workspace/Cargo.toml), [lockfile](../integration/egui-fork-workspace/Cargo.lock), and [downstream patch snippet](../crates/egui_dockspace_native/README.md#fork-patches).
-
-1. Keep the original crate names and distribute forks through immutable Git release tags. The consuming application adds `[patch.crates-io]` at its workspace root so this adapter and crates.io widgets resolve the same egui types. Cargo applies patches from that root for the whole workspace.
-2. Maintain a release branch for each supported upstream minor line. Keep required native changes separate from performance experiments and update the native manifest and lockfile together. Record the matching Dockspace, egui, and winit tags and the patch snippet in each native release note and the native README.
-3. Sync on stable upstream minor releases and rerun native qualification on the candidate pins before tagging a new triplet. Keep the official workspace on registry dependencies and verify it independently.
-4. Prefer small, self-contained upstream changes for egui hit-test observations and winit pointer, capture, and window behavior. Remove the corresponding fork changes once upstream versions provide the required behavior.
-
-Registry publication of the native adapter requires its dependency graph to resolve from crates.io in a clean external consumer and pass native qualification. Keep the separate locked workspace for the fork-backed adapter until then.
+1. `dockspace`
+2. `dockspace_chrome` & `dockspace_os`
+3. `gpui_kit_dockspace`

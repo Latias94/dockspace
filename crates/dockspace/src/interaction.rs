@@ -1,918 +1,986 @@
-//! Explicit drag and resize session state.
+//! Intent-driven drag sessions, 5-way drop-guide targeting with hysteresis, dwell-to-switch-tab,
+//! and external data drag (`AnyDrag`) queries.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::time::Duration;
 
-mod native_tear_off;
-pub(crate) mod targeting;
-mod timed;
-pub use native_tear_off::NativeDragTearOff;
-use targeting::{TargetAcquisition, TargetLatchDecision, TargetObservation, reconcile_target};
-pub use timed::PointerContinuationToken;
-pub(crate) use timed::{
-    DragTimedContinuation, HoverSelectionState, PointerContinuationRequest,
-    PointerContinuationSession, TabStripEdgeDirection, TabStripEdgeScrollState, TouchPressState,
+use crate::error::DockError;
+use crate::events::DockEffect;
+#[cfg(feature = "multiview")]
+use crate::geometry::PhysicalRect;
+use crate::geometry::{DockSide, DropZone, LayoutDirection, LogicalPoint, LogicalRect};
+use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
+use crate::layout::{
+    DropGuideCluster, GuideClusterScope, LayoutMetrics, SolvedOverlay, SurfaceLayout,
+    TabGapIndicator, build_local_drop_guides, build_outer_root_guides, solve_surface,
 };
+#[cfg(feature = "multiview")]
+use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
+use crate::policy::{DockPolicy, LayoutConfig};
+#[cfg(feature = "multiview")]
+use crate::tree::Surface;
+use crate::tree::{NodeKind, WorkspaceTree};
 
-use thiserror::Error;
-
-use crate::close::plan::ContentCloseScope;
-use crate::close::plan::{CloseItemRequirement, ClosePlan, ClosePlanTarget};
-use crate::engine::event::{PendingReductionCause, ReductionCause};
-use crate::engine::transition::WorkspaceVersion;
-use crate::geometry::{
-    Constraints, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, ScaleFactor,
-};
-use crate::graph::command::{
-    CommandOutcome, ContainedRosterSource, MovePayload, NodeSource, TrackResize, WorkspaceCommand,
-};
-use crate::graph::{Axis, SplitWeight};
-use crate::ids::{
-    FloatingPresentationId, InputSequence, RootId, SurfaceId, TabKey, WorkspaceEpoch,
-};
-use crate::input::intent::{
-    Authority, CloseSceneTarget, ContainedGestureKind, ContainedPresentationOffer,
-    ContainedResizeEdges, ContainedTearOffProposal, ContainedTransformKind,
-    NativePresentationOffer, PointerButton, PointerId, SurfaceBackgroundRootOffer, SurfacePointer,
-    TabGestureSource,
-};
-use crate::input::journal::{
-    DesktopRouteValidation, HostLocalPointerRoute, PointerCaptureOwner, PointerEventDeliveryOwner,
-    PointerInputLease, PointerProviderScope, PointerStreamId, ScrollCancelReason, ScrollEdgePhase,
-    ScrollSequenceId,
-};
-use crate::interaction::targeting::resolver::DropAffordance;
-use crate::interaction::targeting::targets::DropTargetId;
-use crate::model::{DockspaceActionOutcome, DockspaceActionRejection};
-use crate::platform::frame::NativeCreateRequest;
-use crate::platform::viewport::{CoordinateGeneration, ViewportBinding};
-use crate::policy::PolicyRevision;
-use crate::presentation::config::PresentationConfigRevision;
-use crate::presentation::hit::PresentationHitRegionId;
-use crate::presentation::manifest::{RequirementRevision, SurfaceMeasurementTicket};
-use crate::presentation::observation::{
-    PresentedSurfaceAuthority, SurfacePresentationOutputTicket,
-};
-use crate::presentation::scene::{
-    PresentationLayoutFacts, SplitterResizeTarget, SurfaceCoordinateCapture, SurfaceSceneStamp,
-    TabBarSceneId, TabListMenuBackdropRecord, TabListMenuRecord, TabListMenuRowRecord, TabSceneId,
-    TabStripControlRecord,
-};
-use crate::presentation::tab_strip::{
-    PopupRoutingRevision, TabListMenuSessionId, TabStripControlId, TabStripStateKey,
-};
-
-mod contained;
-mod drag;
-mod outcome;
-mod preview;
-mod resize;
-mod session;
-#[cfg(test)]
-mod tests;
-
-pub(crate) use contained::{
-    ActiveContainedTransform, ContainedTransformPlacement, ContainedTransformStart,
-    PublishedContainedTransformPreview,
-};
-pub use contained::{ContainedTransformPreview, ContainedTransformPreviewToken};
-pub(crate) use drag::{
-    ActiveDrag, ArmedDrag, ContainedDragIntent, DragArmStart, FrozenContainedDragOrigin,
-    FrozenDragOrigin, JournalDragSourceGeometry, JournalDragThresholdOrigin,
-};
-pub use outcome::{
-    InteractionCancelReason, InteractionCounterError, InteractionDelivery, InteractionEvent,
-    InteractionEventKind, InteractionOutcome, InteractionRejection, ManipulationRejection,
-    PreviewResolutionStatus, ScrollApplication, ScrollReductionOutcome, ScrollSuppressionReason,
-    ScrollTerminationReason, WorkspaceDeliveryKind,
-};
-#[cfg(test)]
-use preview::DragPreviewState;
-pub(crate) use preview::{
-    DragTargetState, ManipulationPositionKey, PreviewProof, PublishedPreview,
-};
-pub use preview::{InteractionPreview, PreviewToken, PreviewVisual};
-use preview::{MagneticSourceGate, preview_acquisition_matches};
-pub(crate) use resize::{
-    ActiveResize, FrozenResizeAxisGroup, FrozenResizeSplit, ResizeAdjustment, ResizeDeltaInterval,
-    ResizeStart,
-};
-pub(crate) use session::{ClickGeneration, GestureLane, GestureOwner};
-pub use session::{
-    ClickSessionId, ContainedTransformGeneration, ContainedTransformSessionId, DragGeneration,
-    DragSessionId, PreviewSequence, ResizeGeneration, ResizeSessionId, ScrollSessionId,
-};
-
-/// Stable public summary of the currently active gesture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InteractionStatus {
-    /// No gesture is active.
-    Idle,
-    /// A Click-lane receiver was pressed and awaits its matching release.
-    Pressed { session: ClickSessionId },
-    /// A source was pressed but the renderer has not begun dragging.
-    Armed { session: DragSessionId },
-    /// An explicit drag is active.
-    Dragging { session: DragSessionId },
-    /// A splitter resize is active.
-    Resizing { session: ResizeSessionId },
-    /// A contained floating is being moved or resized.
-    ContainedTransforming {
-        session: ContainedTransformSessionId,
+/// What entity is being dragged in an internal docking gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DragSource {
+    /// A bare frameless [`crate::DockNode::Pane`] (e.g. dragged via an application-rendered custom header).
+    Pane(NodeId),
+    /// A single direct tab (either an item or a nested layout tab).
+    Tab {
+        /// Owning `Tabs` container.
+        tabs: NodeId,
+        /// Direct tab key being dragged.
+        key: TabKey,
     },
+    /// An entire `Tabs` container (all of its tabs move together).
+    Tabs(NodeId),
+    /// A complete docking root (e.g. from a contained floating frame's title bar).
+    Root(RootId),
+    /// A contained floating presentation (drags the whole floating root; can dock into splits/tabs or keep floating).
+    Floating(FloatingId),
 }
 
-/// Authoritative endpoint which requested explicit gesture cancellation.
-///
-/// Surface-local immediate-mode adapters may only cancel a gesture from its
-/// frozen source surface. Native event loops instead name the exact current
-/// window binding which requested cancellation, allowing a target window to
-/// cancel a cross-window docking gesture without guessing its source callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GestureCancelDelivery {
-    /// Cancellation was requested by one logical surface callback.
-    Surface(SurfaceId),
-    /// Cancellation was requested by one exact native window incarnation.
-    NativeBinding(ViewportBinding),
-}
-
-/// Core-private close action frozen by an authoritative Click-lane press.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FrozenCloseClick {
-    pub(crate) target: ClosePlanTarget,
-    pub(crate) requirements: Vec<CloseItemRequirement>,
-    pub(crate) prepared: ContentCloseScope,
-}
-
-/// Exact tab-strip control action frozen by an authoritative Click-lane press.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FrozenTabStripControlClick {
-    pub(crate) key: TabStripStateKey,
-    pub(crate) record: TabStripControlRecord,
-    pub(crate) output: Option<SurfacePresentationOutputTicket>,
-}
-
-/// Exact menu-row action frozen by an authoritative Click-lane press.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FrozenTabListMenuRowClick {
-    pub(crate) session: TabListMenuSessionId,
-    pub(crate) record: TabListMenuRowRecord,
-    pub(crate) revision: PopupRoutingRevision,
-}
-
-/// Exact menu-frame blocker action frozen by an authoritative Click-lane press.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FrozenTabListMenuBlockerClick {
-    pub(crate) session: TabListMenuSessionId,
-    pub(crate) record: TabListMenuRecord,
-    pub(crate) revision: PopupRoutingRevision,
-}
-
-/// Exact popup-backdrop dismissal frozen by an authoritative Click-lane press.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FrozenTabListMenuBackdropClick {
-    pub(crate) session: TabListMenuSessionId,
-    pub(crate) record: TabListMenuBackdropRecord,
-    pub(crate) revision: PopupRoutingRevision,
-}
-
-/// Immutable semantic action owned by one press/release click session.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum FrozenClickAction {
-    Touch,
-    Close(FrozenCloseClick),
-    TabStripControl(FrozenTabStripControlClick),
-    TabListMenuRow(FrozenTabListMenuRowClick),
-    TabListMenuBlocker(FrozenTabListMenuBlockerClick),
-    TabListMenuBackdrop(FrozenTabListMenuBackdropClick),
-}
-
-/// Exact global presentation epoch and surface proof which authorized a gesture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FrozenPresentationAuthority {
-    pub(crate) presented: PresentedSurfaceAuthority,
-    pub(crate) popup_revision: PopupRoutingRevision,
-}
-
-impl FrozenPresentationAuthority {
-    pub(crate) const fn new(
-        presented: PresentedSurfaceAuthority,
-        popup_revision: PopupRoutingRevision,
-    ) -> Self {
-        Self {
-            presented,
-            popup_revision,
+/// Collects every [`ItemId`] owned by `source`.
+pub(crate) fn collect_source_items(tree: &WorkspaceTree, source: DragSource) -> Vec<ItemId> {
+    let mut items = Vec::new();
+    match source {
+        DragSource::Pane(node) | DragSource::Tabs(node) => {
+            tree.collect_node_items(node, &mut items);
+        }
+        DragSource::Tab { key, .. } => match key {
+            TabKey::Item(item) => items.push(item),
+            TabKey::Layout(sub) => tree.collect_node_items(sub, &mut items),
+        },
+        DragSource::Root(rid) => {
+            if let Some(root) = tree.roots.get(&rid) {
+                tree.collect_node_items(root.node, &mut items);
+            }
+        }
+        DragSource::Floating(fid) => {
+            if let Some(fl) = tree
+                .surfaces
+                .values()
+                .flat_map(|s| s.contained.iter())
+                .find(|f| f.id == fid)
+                && let Some(root) = tree.roots.get(&fl.root)
+            {
+                tree.collect_node_items(root.node, &mut items);
+            }
         }
     }
-
-    pub(crate) const fn surface(self) -> SurfaceId {
-        self.presented.surface()
-    }
+    items
 }
 
-/// Exact source facts retained across a presentation invalidation caused by
-/// activating the same gesture.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum SceneGestureContinuationSource {
-    Drag {
-        payload: MovePayload,
-        source_surface: SurfaceId,
-        complete_root: Option<NodeSource>,
-        origin: FrozenDragOrigin,
-        coordinates: SurfaceCoordinateCapture,
-    },
-    ContainedTransform {
-        source: NodeSource,
+/// Returns whether policy permits floating or popping out every item inside `source`.
+pub(crate) fn can_float_source(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: DragSource,
+) -> bool {
+    let items = collect_source_items(tree, source);
+    !items.is_empty() && items.iter().all(|&item| policy.can_float_item(item))
+}
+
+/// Returns whether policy permits dragging every item inside `source`.
+pub(crate) fn can_drag_source(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: DragSource,
+) -> bool {
+    let items = collect_source_items(tree, source);
+    !items.is_empty() && items.iter().all(|&item| policy.can_drag_item(item))
+}
+
+/// Modifier flags relevant to live docking gestures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DragModifiers {
+    /// When `true` (e.g. Shift held), suppresses all docking targets & guides so the drag stays floating.
+    pub suppress_docking: bool,
+    /// When `true`, dropping a `Tabs` group onto another `Tabs` center nests it as one layout tab rather than merging individual tabs.
+    pub preserve_group_as_layout_tab: bool,
+}
+
+/// Host-reported tab-bar insertion slot when dragging over a native `TabBar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabDropSlot {
+    /// Target surface hosting `tabs_node`.
+    pub surface: SurfaceId,
+    /// Target `Tabs` container.
+    pub tabs_node: NodeId,
+    /// Exact insertion index (`0..=tabs.len()`) computed by the host's native `TabBar`.
+    pub index: usize,
+    /// Optional inactive tab key currently hovered (drives dwell-to-activate-tab timer).
+    pub hovered_tab: Option<TabKey>,
+}
+
+/// Per-event drag update supplied by the host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragUpdate {
+    /// Logical surface currently under the pointer (for single-window/local drags).
+    pub surface: Option<SurfaceId>,
+    /// Pointer coordinates in `surface`'s logical coordinate space.
+    pub local_pos: Option<LogicalPoint>,
+    /// Current logical bounds of `surface` (needed for accurate guide targeting).
+    pub surface_bounds: Option<LogicalRect>,
+    /// Current layout direction.
+    pub direction: LayoutDirection,
+    /// Optional tab-bar slot reported by a native host `TabBar`.
+    pub tab_slot: Option<TabDropSlot>,
+    /// Active drag modifiers (e.g. Shift-to-float).
+    pub modifiers: DragModifiers,
+    /// Host monotonic timestamp (used for dwell-to-activate-tab timers).
+    pub now: Duration,
+    /// Optional desktop-wide multiview observation (`feature = "multiview"`).
+    #[cfg(feature = "multiview")]
+    pub desktop: Option<DesktopDragInput>,
+}
+
+/// Resolved drop target for an active internal drag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragTarget {
+    /// Insert into `tabs_node` at `index`.
+    TabGap {
+        /// Target surface.
         surface: SurfaceId,
+        /// Target `Tabs` container.
+        tabs_node: NodeId,
+        /// Insertion index.
+        index: usize,
+    },
+    /// Dock relative to a specific container node (`Center` merges, directional zones split).
+    Node {
+        /// Target surface.
+        surface: SurfaceId,
+        /// Target container node (`Tabs` or `Pane`).
+        node: NodeId,
+        /// Drop direction.
+        zone: DropZone,
+    },
+    /// Split the outer edge of a docking root.
+    RootEdge {
+        /// Target surface.
+        surface: SurfaceId,
+        /// Target root.
         root: RootId,
-        floating: FloatingPresentationId,
-        source_rect: LogicalRect,
-        expected_roster: ContainedRosterSource,
-        coordinates: SurfaceCoordinateCapture,
+        /// Outer edge side.
+        side: DockSide,
+    },
+    /// Install into an empty surface (no main root).
+    EmptySurface {
+        /// Target surface.
+        surface: SurfaceId,
+    },
+    /// Convert into or keep as a contained floating frame inside `surface`.
+    ContainedFloat {
+        /// Target surface.
+        surface: SurfaceId,
+        /// Proposed surface-local outer rectangle.
+        bounds: LogicalRect,
+    },
+    /// Tear off into a dedicated OS pop-out window (`feature = "multiview"`).
+    #[cfg(feature = "multiview")]
+    NativeTearOff {
+        /// Reserved pop-out surface identity.
+        surface: SurfaceId,
+        /// Proposed desktop physical outer rectangle.
+        outer_bounds: PhysicalRect,
     },
 }
 
-/// Core-owned continuation facts captured after an activation mutation and
-/// bound to the newly minted gesture session by [`InteractionState`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SceneGestureContinuationDraft {
-    pub(crate) activation: ReductionCause,
-    pub(crate) owner: GestureOwner,
-    pub(crate) origin: FrozenPresentationAuthority,
-    pub(crate) workspace: WorkspaceVersion,
-    pub(crate) policy: PolicyRevision,
-    pub(crate) config: PresentationConfigRevision,
-    pub(crate) requirements: RequirementRevision,
-    pub(crate) popup_routing: PopupRoutingRevision,
-    pub(crate) source: SceneGestureContinuationSource,
+/// Summary returned by [`crate::Dockspace::update_drag`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragStatus {
+    /// Current resolved drop target, if any.
+    pub target: Option<DragTarget>,
+    /// Next monotonic timer deadline (for dwell-to-activate-tab), if armed.
+    pub next_timer: Option<Duration>,
+    /// Platform/UI effects produced during this update (e.g. provisional tear-off window updates).
+    pub effects: Vec<DockEffect>,
 }
 
-/// Exact active session to which one continuation belongs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SceneGestureSession {
-    Drag(DragSessionId),
-    ContainedTransform(ContainedTransformSessionId),
+/// Semantic result of committing an active drag via [`crate::Dockspace::commit_drag`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragCommitOutcome {
+    /// Dragged payload moved or split into a docked location.
+    Docked,
+    /// Dragged payload floated inside a logical surface.
+    Floated(FloatingId),
+    /// Dragged payload popped out into a new OS surface.
+    PoppedOut(SurfaceId),
+    /// Drag ended with no valid target (original layout preserved).
+    NoOp,
 }
 
-/// Unforgeable core-owned capability permitting only the source gesture to
-/// survive a transient global presentation-gate loss while its own semantic
-/// source and coordinate facts remain current.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SceneGestureContinuation {
-    pub(crate) session: SceneGestureSession,
-    pub(crate) draft: SceneGestureContinuationDraft,
+/// Semantic drop target computed for an external data drag (e.g., dragging a file from a tree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalDropTarget {
+    /// Target surface.
+    pub surface: SurfaceId,
+    /// Target container node (`Tabs` or `Pane`), if targeting a node.
+    pub node: Option<NodeId>,
+    /// Target root, if targeting a root outer edge.
+    pub root: Option<RootId>,
+    /// Drop direction (`Center` = open/insert inside container; directional = split).
+    pub zone: DropZone,
+    /// Specific tab insertion index when hovering a native `TabBar`.
+    pub tab_index: Option<usize>,
 }
 
-impl SceneGestureContinuationDraft {
-    pub(crate) fn bind(self, session: SceneGestureSession) -> SceneGestureContinuation {
-        SceneGestureContinuation {
-            session,
-            draft: self,
+/// Live preview state returned by [`crate::Dockspace::update_external_drag`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalDragPreview {
+    /// Current resolved semantic drop target, if any.
+    pub target: Option<ExternalDropTarget>,
+    /// Visual overlay ready to render on the hovered surface.
+    pub overlay: SolvedOverlay,
+    /// Next dwell timer deadline (if hovering an inactive tab to auto-switch).
+    pub next_timer: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DwellTimer {
+    pub(crate) tabs_node: NodeId,
+    pub(crate) tab: TabKey,
+    pub(crate) deadline: Duration,
+}
+
+/// Internal state of an active internal drag session.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveDrag {
+    pub(crate) source: DragSource,
+    pub(crate) grab_offset: LogicalPoint,
+    pub(crate) floating_size: (f64, f64),
+    pub(crate) hovered_surface: Option<SurfaceId>,
+    pub(crate) hovered_pos: Option<LogicalPoint>,
+    pub(crate) direction: LayoutDirection,
+    pub(crate) modifiers: DragModifiers,
+    pub(crate) target: Option<DragTarget>,
+    pub(crate) preview_rect: Option<LogicalRect>,
+    pub(crate) active_guides: Vec<DropGuideCluster>,
+    pub(crate) tab_gap: Option<TabGapIndicator>,
+    pub(crate) dwell: Option<DwellTimer>,
+    #[cfg(feature = "multiview")]
+    pub(crate) provisional: Option<ProvisionalTearOff>,
+}
+
+/// Internal state of an active external data drag (`AnyDrag`).
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalDragState {
+    pub(crate) surface: SurfaceId,
+    pub(crate) target: Option<ExternalDropTarget>,
+    pub(crate) overlay: SolvedOverlay,
+    pub(crate) dwell: Option<DwellTimer>,
+}
+
+/// Resolves hovered drop-guide clusters, active drop target, preview rect, and tab-gap indicator for `point` on `surface`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_surface_drop(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    layout: &SurfaceLayout,
+    point: LogicalPoint,
+    tab_slot: Option<TabDropSlot>,
+    previous_target: Option<DragTarget>,
+    excluded_source: Option<DragSource>,
+    allow_docking: bool,
+) -> (
+    Option<DragTarget>,
+    Option<LogicalRect>,
+    Vec<DropGuideCluster>,
+    Option<TabGapIndicator>,
+) {
+    if !allow_docking || policy.locked || !policy.allow_docking {
+        return (None, None, Vec::new(), None);
+    }
+
+    // 1. Explicit native TabBar drop slot wins immediately (allows exact tab reorder / tab-bar merge).
+    if let Some(slot) = tab_slot
+        && slot.surface == layout.surface
+        && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
+        && !is_self_drop_node(tree, excluded_source, tabs.node)
+        && let Some(header_bounds) = tabs.header_bounds
+    {
+        return (
+            Some(DragTarget::TabGap {
+                surface: layout.surface,
+                tabs_node: tabs.node,
+                index: slot.index,
+            }),
+            Some(header_bounds),
+            Vec::new(),
+            Some(TabGapIndicator {
+                tabs_node: tabs.node,
+                index: slot.index,
+                header_bounds,
+            }),
+        );
+    }
+
+    // 2. Find topmost hovered leaf container respecting Z-order: contained floats (front-to-back) -> main -> edge docks.
+    let hovered_container = find_topmost_drop_container(tree, layout, point, excluded_source);
+
+    let mut clusters = Vec::new();
+    let mut best_target: Option<DragTarget> = None;
+    let mut best_preview: Option<LogicalRect> = None;
+
+    // Build local 5-way cluster on the hovered container.
+    if let Some((root_id, node_id, node_bounds, allow_center)) = hovered_container {
+        let mut local = build_local_drop_guides(
+            node_id,
+            root_id,
+            node_bounds,
+            config,
+            layout.direction,
+            true,
+            allow_center,
+        );
+        // Check guide button hit (with hysteresis for previous button).
+        for btn in &mut local.buttons {
+            if !btn.enabled {
+                continue;
+            }
+            let was_active = matches!(
+                previous_target,
+                Some(DragTarget::Node { node, zone, .. }) if node == node_id && zone == btn.zone
+            );
+            let hit = if was_active {
+                btn.bounds.distance_to_point(point) <= config.guide_hysteresis
+            } else {
+                btn.bounds.contains(point)
+            };
+            if hit && best_target.is_none() {
+                btn.active = true;
+                best_target = Some(DragTarget::Node {
+                    surface: layout.surface,
+                    node: node_id,
+                    zone: btn.zone,
+                });
+                best_preview = Some(btn.preview_bounds);
+            }
+        }
+        clusters.push(local);
+
+        // Also build outer 4-way root-edge cluster for the main root when hovering over main area.
+        if let Some(surface) = tree.surfaces.get(&layout.surface)
+            && surface.main_root == Some(root_id)
+            && !is_self_drop_root(tree, excluded_source, root_id)
+        {
+            let mut outer = build_outer_root_guides(
+                root_id,
+                layout.main_bounds,
+                config,
+                layout.direction,
+                true,
+            );
+            for btn in &mut outer.buttons {
+                if !btn.enabled {
+                    continue;
+                }
+                let Some(side) = btn.zone.side() else {
+                    continue;
+                };
+                let was_active = matches!(
+                    previous_target,
+                    Some(DragTarget::RootEdge { root, side: ps, .. }) if root == root_id && ps == side
+                );
+                let hit = if was_active {
+                    btn.bounds.distance_to_point(point) <= config.guide_hysteresis
+                } else {
+                    btn.bounds.contains(point)
+                };
+                if hit {
+                    // Clear any local button active flag if outer edge wins.
+                    for c in &mut clusters {
+                        for b in &mut c.buttons {
+                            b.active = false;
+                        }
+                    }
+                    btn.active = true;
+                    best_target = Some(DragTarget::RootEdge {
+                        surface: layout.surface,
+                        root: root_id,
+                        side,
+                    });
+                    best_preview = Some(btn.preview_bounds);
+                }
+            }
+            clusters.push(outer);
+        }
+
+        // If no explicit guide button is hovered, apply gentle magnetic edge/center targeting
+        // when pointer is directly over the container (gives instant intuitive feedback like Dear ImGui / Zed!).
+        if best_target.is_none() && node_bounds.contains(point) {
+            let zone = magnetic_zone(
+                node_bounds,
+                point,
+                layout.direction,
+                config.edge_drop_fraction,
+                allow_center,
+            );
+            if let Some(z) = zone
+                && let Some(first_cluster) = clusters.first_mut()
+            {
+                for btn in &mut first_cluster.buttons {
+                    if btn.zone == z && btn.enabled {
+                        btn.active = true;
+                        best_target = Some(DragTarget::Node {
+                            surface: layout.surface,
+                            node: node_id,
+                            zone: z,
+                        });
+                        best_preview = Some(btn.preview_bounds);
+                        break;
+                    }
+                }
+            }
+        }
+    } else if layout.main.is_none() && layout.main_bounds.contains(point) {
+        // Empty surface: offer center drop across the entire surface.
+        best_target = Some(DragTarget::EmptySurface {
+            surface: layout.surface,
+        });
+        best_preview = Some(layout.main_bounds);
+        clusters.push(DropGuideCluster {
+            scope: GuideClusterScope::EmptySurface(layout.surface),
+            root: None,
+            buttons: vec![crate::layout::DropGuideButton {
+                zone: DropZone::Center,
+                bounds: LogicalRect::new(
+                    layout.main_bounds.center().x() - config.guide_button_extent * 0.5,
+                    layout.main_bounds.center().y() - config.guide_button_extent * 0.5,
+                    config.guide_button_extent,
+                    config.guide_button_extent,
+                )
+                .unwrap_or(layout.main_bounds),
+                preview_bounds: layout.main_bounds,
+                active: true,
+                enabled: true,
+            }],
+        });
+    }
+
+    (best_target, best_preview, clusters, None)
+}
+
+fn find_topmost_drop_container(
+    tree: &WorkspaceTree,
+    layout: &SurfaceLayout,
+    point: LogicalPoint,
+    excluded: Option<DragSource>,
+) -> Option<(RootId, NodeId, LogicalRect, bool)> {
+    // 1. Check contained floating roots from frontmost to backmost.
+    // A non-source floating window's outer/clip bounds (including its titlebar & borders)
+    // occlude all underlying floating windows and main panes — never fall through.
+    for fl in layout.contained.iter().rev() {
+        if !fl.clip_bounds.contains(point) {
+            continue;
+        }
+        if is_self_drop_root(tree, excluded, fl.root) {
+            continue;
+        }
+        return find_leaf_in_tree(tree, &fl.tree, point, excluded);
+    }
+    // 2. Check main tree.
+    if let Some(main) = &layout.main
+        && let Some(found) = find_leaf_in_tree(tree, main, point, excluded)
+    {
+        return Some(found);
+    }
+    // 3. Check open edge docks.
+    for dock in &layout.edge_docks {
+        if dock.open
+            && dock.bounds.contains(point)
+            && let Some(dt) = &dock.tree
+            && let Some(found) = find_leaf_in_tree(tree, dt, point, excluded)
+        {
+            return Some(found);
         }
     }
+    None
 }
 
-/// Exact facts required to arm one journal-owned click.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ClickStart {
-    pub(crate) epoch: WorkspaceEpoch,
-    pub(crate) owner: GestureOwner,
-    pub(crate) capture_authority: Authority<PointerCaptureOwner>,
-    pub(crate) button: PointerButton,
-    pub(crate) region: PresentationHitRegionId,
-    pub(crate) measurement: SurfaceMeasurementTicket,
-    pub(crate) coordinates: SurfaceCoordinateCapture,
-    pub(crate) presentation: FrozenPresentationAuthority,
-    pub(crate) action: Arc<FrozenClickAction>,
-}
-
-/// Core-private active press/release click state.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ActiveClick {
-    pub(crate) session: ClickSessionId,
-    pub(crate) owner: GestureOwner,
-    pub(crate) capture_authority: Authority<PointerCaptureOwner>,
-    pub(crate) button: PointerButton,
-    pub(crate) region: PresentationHitRegionId,
-    pub(crate) measurement: SurfaceMeasurementTicket,
-    pub(crate) coordinates: SurfaceCoordinateCapture,
-    pub(crate) presentation: FrozenPresentationAuthority,
-    pub(crate) action: Arc<FrozenClickAction>,
-    pub(crate) touch: Option<TouchPressState>,
-}
-
-/// Read-only view of one pressed Click-lane receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveClickView {
-    session: ClickSessionId,
-    region: PresentationHitRegionId,
-}
-
-impl ActiveClickView {
-    /// Returns the logical surface owning the pressed receiver.
-    #[must_use]
-    pub const fn surface(self) -> SurfaceId {
-        self.region.surface()
-    }
-}
-
-/// Phase of the renderer-visible drag state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DragPhase {
-    /// The source button is down, but the renderer has not crossed its drag threshold.
-    Armed,
-    /// The renderer explicitly began the drag.
-    Dragging,
-}
-
-/// Read-only view of the exact drag currently owned by the state machine.
-///
-/// The view borrows its payload and has no public constructor, so adapters can
-/// observe an active drag without forging or mutating core interaction state.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ActiveDragView<'state> {
-    phase: DragPhase,
-    session: DragSessionId,
-    owner: GestureOwner,
-    button: PointerButton,
-    payload: &'state MovePayload,
-    current_pointer: Option<LogicalPoint>,
-    origin: &'state FrozenDragOrigin,
-    contained_offer: Option<&'state ContainedPresentationOffer>,
-    surface_background_offer: Option<&'state SurfaceBackgroundRootOffer>,
-    native_offer: Option<&'state NativePresentationOffer>,
-}
-
-/// Read-only view of one scene-bound splitter resize session.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ActiveResizeView<'state> {
-    session: ResizeSessionId,
-    owner: GestureOwner,
-    button: PointerButton,
-    surface: SurfaceId,
-    scene: SurfaceSceneStamp,
-    target: SplitterResizeTarget,
-    updates: &'state [TrackResize],
-}
-
-impl<'state> ActiveResizeView<'state> {
-    /// Returns the exact resize generation.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn session(self) -> ResizeSessionId {
-        self.session
-    }
-
-    /// Returns the frozen logical owner surface.
-    #[must_use]
-    pub const fn surface(self) -> SurfaceId {
-        self.surface
-    }
-
-    pub(crate) const fn target(self) -> SplitterResizeTarget {
-        self.target
-    }
-
-    /// Returns the latest validated atomic transient updates.
-    #[must_use]
-    pub const fn updates(self) -> &'state [TrackResize] {
-        self.updates
-    }
-}
-
-impl<'state> ActiveDragView<'state> {
-    /// Returns whether the drag is armed or actively dragging.
-    #[must_use]
-    pub const fn phase(self) -> DragPhase {
-        self.phase
-    }
-
-    /// Returns the exact drag generation.
-    #[must_use]
-    pub const fn session(self) -> DragSessionId {
-        self.session
-    }
-
-    /// Returns the exact journal stream which owns this drag.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn journal_stream(self) -> PointerStreamId {
-        self.owner.stream()
-    }
-
-    /// Returns the frozen payload captured when the drag was armed.
-    #[must_use]
-    pub const fn payload(self) -> &'state MovePayload {
-        self.payload
-    }
-
-    pub(crate) fn contained_projection_rect(self) -> Option<LogicalRect> {
-        let FrozenDragOrigin::Contained(origin) = self.origin else {
-            return None;
-        };
-        let current = self.current_pointer?;
-        LogicalRect::new(
-            origin.source_rect.x() + current.x() - origin.initial_pointer.x(),
-            origin.source_rect.y() + current.y() - origin.initial_pointer.y(),
-            origin.source_rect.width(),
-            origin.source_rect.height(),
-        )
-        .ok()
-    }
-
-    /// Returns the first contained-presentation offer frozen for this session.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn contained_offer(self) -> Option<&'state ContainedPresentationOffer> {
-        self.contained_offer
-    }
-}
-
-/// Read-only view of the exact contained transform owned by the core.
-///
-/// Adapters can render and route the gesture from this view without keeping a
-/// second copy of the frozen rectangle, pointer origin, or current preview.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ActiveContainedTransformView<'state> {
-    session: ContainedTransformSessionId,
-    owner: GestureOwner,
-    button: PointerButton,
-    surface: SurfaceId,
-    root: RootId,
-    floating: FloatingPresentationId,
-    source_rect: LogicalRect,
-    initial_pointer: LogicalPoint,
-    current_pointer: LogicalPoint,
-    kind: ContainedTransformKind,
-    minimum_size: LogicalSize,
-    preview: Option<&'state ContainedTransformPreview>,
-}
-
-impl<'state> ActiveContainedTransformView<'state> {
-    /// Returns the frozen host surface.
-    #[must_use]
-    pub const fn surface(self) -> SurfaceId {
-        self.surface
-    }
-
-    pub(crate) const fn resize_edges(self) -> Option<ContainedResizeEdges> {
-        match self.kind {
-            ContainedTransformKind::Resize(edges) => Some(edges),
-            ContainedTransformKind::Move => None,
+fn find_leaf_in_tree(
+    tree: &WorkspaceTree,
+    solved: &crate::layout::SolvedTree,
+    point: LogicalPoint,
+    excluded: Option<DragSource>,
+) -> Option<(RootId, NodeId, LogicalRect, bool)> {
+    // Collect every candidate visible container (`Tabs` or bare `Pane`) containing `point`,
+    // then choose the deepest one in the ownership tree (so a bare `Pane` inside an active
+    // `TabKey::Layout` wins over its enclosing outer `Tabs`!).
+    let mut candidates: Vec<(RootId, NodeId, LogicalRect, bool)> = Vec::new();
+    for tabs in &solved.tabs {
+        if tabs.bounds.contains(point) && !is_self_drop_node(tree, excluded, tabs.node) {
+            let allow_center = !is_sole_tab_self_center(tree, excluded, tabs.node);
+            candidates.push((tabs.root, tabs.node, tabs.bounds, allow_center));
         }
     }
-
-    /// Returns the exact current preview eligible for painting.
-    #[must_use]
-    #[cfg(test)]
-    pub const fn preview(self) -> Option<&'state ContainedTransformPreview> {
-        self.preview
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum ActiveGesture {
-    Idle,
-    Pressed(Box<ActiveClick>),
-    Armed(Box<ArmedDrag>),
-    Dragging(Box<ActiveDrag>),
-    Resizing(Box<ActiveResize>),
-    ContainedTransforming(Box<ActiveContainedTransform>),
-}
-
-/// Core-owned transient interaction state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InteractionState {
-    active: ActiveGesture,
-    docking_enabled: bool,
-    group_dock_mode: crate::model::TabGroupDockMode,
-    last_click_generation: ClickGeneration,
-    last_drag_generation: DragGeneration,
-    last_resize_generation: ResizeGeneration,
-    last_contained_transform_generation: ContainedTransformGeneration,
-    last_preview_sequence: PreviewSequence,
-    last_continuation_generation: u64,
-    last_consumed_drag: Option<DragSessionId>,
-    last_consumed_contained_transform: Option<ContainedTransformSessionId>,
-}
-
-impl InteractionState {
-    pub(crate) const fn group_dock_mode(&self) -> crate::model::TabGroupDockMode {
-        self.group_dock_mode
-    }
-
-    pub(crate) fn set_group_dock_mode(&mut self, mode: crate::model::TabGroupDockMode) -> bool {
-        std::mem::replace(&mut self.group_dock_mode, mode) != mode
-    }
-
-    pub(crate) const fn docking_enabled(&self) -> bool {
-        self.docking_enabled
-    }
-
-    pub(crate) fn set_docking_enabled(&mut self, enabled: bool) -> bool {
-        std::mem::replace(&mut self.docking_enabled, enabled) != enabled
-    }
-
-    pub(crate) const fn active_surface(&self) -> Option<SurfaceId> {
-        match &self.active {
-            ActiveGesture::Idle => None,
-            ActiveGesture::Pressed(click) => Some(click.presentation.surface()),
-            ActiveGesture::Armed(drag) => Some(drag.source_surface),
-            ActiveGesture::Dragging(drag) => Some(drag.source_surface),
-            ActiveGesture::Resizing(resize) => Some(resize.surface),
-            ActiveGesture::ContainedTransforming(transform) => Some(transform.surface),
+    for pane in &solved.panes {
+        if pane.tabs_node.is_none()
+            && pane.layout_bounds.contains(point)
+            && !is_self_drop_node(tree, excluded, pane.node)
+        {
+            candidates.push((pane.root, pane.node, pane.layout_bounds, true));
         }
     }
+    // Pick the deepest candidate: one that is not a strict ancestor of any other matching candidate.
+    for (idx, cand) in candidates.iter().enumerate().rev() {
+        let has_deeper = candidates
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != idx && tree.node_contains_node(cand.1, other.1));
+        if !has_deeper {
+            return Some(*cand);
+        }
+    }
+    candidates.pop()
+}
 
-    /// Returns the current public gesture state.
-    #[must_use]
-    pub const fn status(&self) -> InteractionStatus {
-        match &self.active {
-            ActiveGesture::Idle => InteractionStatus::Idle,
-            ActiveGesture::Pressed(click) => InteractionStatus::Pressed {
-                session: click.session,
-            },
-            ActiveGesture::Armed(drag) => InteractionStatus::Armed {
-                session: drag.session,
-            },
-            ActiveGesture::Dragging(drag) => InteractionStatus::Dragging {
-                session: drag.session,
-            },
-            ActiveGesture::Resizing(resize) => InteractionStatus::Resizing {
-                session: resize.session,
-            },
-            ActiveGesture::ContainedTransforming(transform) => {
-                InteractionStatus::ContainedTransforming {
-                    session: transform.session,
+fn is_self_drop_root(tree: &WorkspaceTree, excluded: Option<DragSource>, root_id: RootId) -> bool {
+    match excluded {
+        Some(DragSource::Root(r)) => r == root_id,
+        Some(DragSource::Floating(fid)) => tree
+            .surfaces
+            .values()
+            .flat_map(|s| s.contained.iter())
+            .find(|f| f.id == fid)
+            .is_some_and(|f| f.root == root_id),
+        _ => false,
+    }
+}
+
+fn is_self_drop_node(tree: &WorkspaceTree, excluded: Option<DragSource>, target: NodeId) -> bool {
+    match excluded {
+        None => false,
+        Some(DragSource::Pane(src) | DragSource::Tabs(src)) => tree.node_contains_node(src, target),
+        Some(DragSource::Tab { key, .. }) => match key {
+            TabKey::Item(_) => false,
+            TabKey::Layout(sub) => tree.node_contains_node(sub, target),
+        },
+        Some(DragSource::Root(rid)) => tree.root_contains_node(rid, target),
+        Some(DragSource::Floating(fid)) => tree
+            .surfaces
+            .values()
+            .flat_map(|s| s.contained.iter())
+            .find(|f| f.id == fid)
+            .is_some_and(|f| tree.root_contains_node(f.root, target)),
+    }
+}
+
+fn is_sole_tab_self_center(
+    tree: &WorkspaceTree,
+    excluded: Option<DragSource>,
+    target_tabs: NodeId,
+) -> bool {
+    if let Some(DragSource::Tab { tabs, .. }) = excluded
+        && tabs == target_tabs
+        && let Some(NodeKind::Tabs { children, .. }) = tree.nodes.get(&target_tabs).map(|n| &n.kind)
+    {
+        return children.len() <= 1;
+    }
+    false
+}
+
+fn magnetic_zone(
+    bounds: LogicalRect,
+    point: LogicalPoint,
+    direction: LayoutDirection,
+    edge_fraction: f64,
+    allow_center: bool,
+) -> Option<DropZone> {
+    let f = edge_fraction.clamp(0.05, 0.45);
+    let w = bounds.width();
+    let h = bounds.height();
+    if w <= 1e-3 || h <= 1e-3 {
+        return None;
+    }
+    let rx = (point.x() - bounds.x()) / w;
+    let ry = (point.y() - bounds.y()) / h;
+
+    if rx < f {
+        Some(DockSide::Left.physical(direction).as_drop_zone())
+    } else if rx > 1.0 - f {
+        Some(DockSide::Right.physical(direction).as_drop_zone())
+    } else if ry < f {
+        Some(DropZone::Top)
+    } else if ry > 1.0 - f {
+        Some(DropZone::Bottom)
+    } else if allow_center {
+        Some(DropZone::Center)
+    } else {
+        None
+    }
+}
+
+/// Updates dwell timer when hovering over an inactive tab during drag / external drag.
+pub(crate) fn update_dwell_timer(
+    tree: &WorkspaceTree,
+    config: &LayoutConfig,
+    current: &mut Option<DwellTimer>,
+    tab_slot: Option<TabDropSlot>,
+    now: Duration,
+) -> Option<Duration> {
+    if let Some(slot) = tab_slot
+        && let Some(hovered_key) = slot.hovered_tab
+        && let Some(NodeKind::Tabs {
+            children, selected, ..
+        }) = tree.nodes.get(&slot.tabs_node).map(|n| &n.kind)
+    {
+        let already_selected = children
+            .get(*selected)
+            .is_some_and(|e| e.key == hovered_key);
+        if !already_selected && tree.is_tab_key_visible(hovered_key) {
+            match current {
+                Some(existing)
+                    if existing.tabs_node == slot.tabs_node && existing.tab == hovered_key =>
+                {
+                    return Some(existing.deadline);
+                }
+                _ => {
+                    let deadline = now.saturating_add(config.hover_tab_dwell);
+                    *current = Some(DwellTimer {
+                        tabs_node: slot.tabs_node,
+                        tab: hovered_key,
+                        deadline,
+                    });
+                    return Some(deadline);
                 }
             }
         }
     }
-
-    /// Returns the exact owner of the current gesture, if any.
-    pub(crate) const fn active_owner(&self) -> Option<GestureOwner> {
-        match &self.active {
-            ActiveGesture::Idle => None,
-            ActiveGesture::Pressed(click) => Some(click.owner),
-            ActiveGesture::Armed(drag) => Some(drag.owner),
-            ActiveGesture::Dragging(drag) => Some(drag.owner),
-            ActiveGesture::Resizing(resize) => Some(resize.owner),
-            ActiveGesture::ContainedTransforming(transform) => Some(transform.owner),
-        }
-    }
-
-    /// Returns the current gesture's journal stream.
-    pub(crate) const fn active_stream(&self) -> Option<PointerStreamId> {
-        match self.active_owner() {
-            Some(owner) => Some(owner.stream()),
-            None => None,
-        }
-    }
-
-    pub(crate) const fn active_journal_capture_authority(
-        &self,
-    ) -> Option<Authority<PointerCaptureOwner>> {
-        match &self.active {
-            ActiveGesture::Pressed(click) => Some(click.capture_authority),
-            ActiveGesture::Armed(drag) => Some(drag.journal_capture_authority),
-            ActiveGesture::Dragging(drag) => Some(drag.journal_capture_authority),
-            ActiveGesture::Resizing(resize) => Some(resize.journal_capture_authority),
-            ActiveGesture::ContainedTransforming(transform) => {
-                Some(transform.journal_capture_authority)
-            }
-            ActiveGesture::Idle => None,
-        }
-    }
-
-    pub(crate) fn update_journal_capture_authority(
-        &mut self,
-        stream: PointerStreamId,
-        capture: Authority<PointerCaptureOwner>,
-    ) -> bool {
-        if self.active_stream() != Some(stream) {
-            return false;
-        }
-        match &mut self.active {
-            ActiveGesture::Pressed(click) => click.capture_authority = capture,
-            ActiveGesture::Armed(drag) => drag.journal_capture_authority = capture,
-            ActiveGesture::Dragging(drag) => drag.journal_capture_authority = capture,
-            ActiveGesture::Resizing(resize) => resize.journal_capture_authority = capture,
-            ActiveGesture::ContainedTransforming(transform) => {
-                transform.journal_capture_authority = capture;
-            }
-            ActiveGesture::Idle => return false,
-        }
-        true
-    }
-
-    /// Returns the exact presentation proof frozen by the active gesture.
-    pub(crate) const fn active_presentation_authority(
-        &self,
-    ) -> Option<FrozenPresentationAuthority> {
-        match &self.active {
-            ActiveGesture::Idle => None,
-            ActiveGesture::Pressed(click) => Some(click.presentation),
-            ActiveGesture::Armed(drag) => Some(drag.presentation),
-            ActiveGesture::Dragging(drag) => Some(drag.presentation),
-            ActiveGesture::Resizing(resize) => Some(resize.authority),
-            ActiveGesture::ContainedTransforming(transform) => Some(transform.presentation),
-        }
-    }
-
-    /// Returns the exact self-invalidation continuation held by the active
-    /// source gesture, if one was minted during activation.
-    pub(crate) const fn active_scene_gesture_continuation(
-        &self,
-    ) -> Option<&SceneGestureContinuation> {
-        match &self.active {
-            ActiveGesture::Armed(drag) => drag.continuation.as_ref(),
-            ActiveGesture::Dragging(drag) => drag.continuation.as_ref(),
-            ActiveGesture::ContainedTransforming(transform) => transform.continuation.as_ref(),
-            ActiveGesture::Idle | ActiveGesture::Pressed(_) | ActiveGesture::Resizing(_) => None,
-        }
-    }
-
-    /// Returns the public stable identity of the active click, if one is pressed.
-    #[must_use]
-    pub const fn active_click_view(&self) -> Option<ActiveClickView> {
-        match &self.active {
-            ActiveGesture::Pressed(click) => Some(ActiveClickView {
-                session: click.session,
-                region: click.region,
-            }),
-            ActiveGesture::Idle
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Dragging(_)
-            | ActiveGesture::Resizing(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    pub(crate) fn begin_click(
-        &mut self,
-        start: ClickStart,
-    ) -> Result<(ClickSessionId, Option<InteractionStatus>), InteractionCounterError> {
-        if start.button != PointerButton::Primary {
-            return Err(InteractionCounterError::StateInvariant);
-        }
-        let generation = self
-            .last_click_generation
-            .checked_next()
-            .ok_or(InteractionCounterError::ClickGenerationExhausted)?;
-        self.last_click_generation = generation;
-        let session = ClickSessionId::new(start.epoch, generation);
-        let replaced = (self.status() != InteractionStatus::Idle).then_some(self.status());
-        self.active = ActiveGesture::Pressed(Box::new(ActiveClick {
-            session,
-            owner: start.owner,
-            capture_authority: start.capture_authority,
-            button: start.button,
-            region: start.region,
-            measurement: start.measurement,
-            coordinates: start.coordinates,
-            presentation: start.presentation,
-            action: start.action,
-            touch: None,
-        }));
-        Ok((session, replaced))
-    }
-
-    pub(crate) fn active_click(
-        &self,
-        session: ClickSessionId,
-    ) -> Result<&ActiveClick, InteractionRejection> {
-        match &self.active {
-            ActiveGesture::Pressed(click) if click.session == session => Ok(click),
-            ActiveGesture::Idle => Err(InteractionRejection::NoActiveGesture),
-            _ => Err(InteractionRejection::SessionMismatch),
-        }
-    }
-
-    pub(crate) fn active_click_mut(
-        &mut self,
-        session: ClickSessionId,
-    ) -> Result<&mut ActiveClick, InteractionRejection> {
-        match &mut self.active {
-            ActiveGesture::Pressed(click) if click.session == session => Ok(click),
-            ActiveGesture::Idle => Err(InteractionRejection::NoActiveGesture),
-            _ => Err(InteractionRejection::SessionMismatch),
-        }
-    }
-
-    pub(crate) fn take_click_for_release(
-        &mut self,
-        session: ClickSessionId,
-        owner: GestureOwner,
-        button: PointerButton,
-    ) -> Result<ActiveClick, InteractionRejection> {
-        let click = self.active_click(session)?;
-        if click.owner != owner {
-            return Err(InteractionRejection::owner_mismatch(click.owner, owner));
-        }
-        if click.button != button {
-            return Err(InteractionRejection::ButtonMismatch);
-        }
-        let ActiveGesture::Pressed(click) =
-            std::mem::replace(&mut self.active, ActiveGesture::Idle)
-        else {
-            return Err(InteractionRejection::NoActiveGesture);
-        };
-        Ok(*click)
-    }
-
-    /// Returns a read-only view of the current armed or active drag.
-    #[must_use]
-    pub const fn active_drag_view(&self) -> Option<ActiveDragView<'_>> {
-        match &self.active {
-            ActiveGesture::Armed(drag) => Some(ActiveDragView {
-                phase: DragPhase::Armed,
-                session: drag.session,
-                owner: drag.owner,
-                button: drag.button,
-                payload: &drag.payload,
-                current_pointer: drag.initial_pointer,
-                origin: &drag.origin,
-                contained_offer: None,
-                surface_background_offer: None,
-                native_offer: None,
-            }),
-            ActiveGesture::Dragging(drag) => Some(ActiveDragView {
-                phase: DragPhase::Dragging,
-                session: drag.session,
-                owner: drag.owner,
-                button: drag.button,
-                payload: &drag.payload,
-                current_pointer: drag.current_pointer(),
-                origin: &drag.origin,
-                contained_offer: drag.contained_offer.as_ref(),
-                surface_background_offer: drag.surface_background_offer.as_ref(),
-                native_offer: drag.native_offer.as_ref(),
-            }),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Resizing(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    /// Returns a read-only view of the core-owned contained transform.
-    #[must_use]
-    pub fn active_contained_transform_view(&self) -> Option<ActiveContainedTransformView<'_>> {
-        match &self.active {
-            ActiveGesture::ContainedTransforming(transform) => Some(ActiveContainedTransformView {
-                session: transform.session,
-                owner: transform.owner,
-                button: transform.button,
-                surface: transform.surface,
-                root: transform.root,
-                floating: transform.floating,
-                source_rect: transform.source_rect,
-                initial_pointer: transform.initial_pointer,
-                current_pointer: transform.current_pointer,
-                kind: transform.kind,
-                minimum_size: transform.minimum_size,
-                preview: transform
-                    .preview
-                    .as_ref()
-                    .map(PublishedContainedTransformPreview::public),
-            }),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Dragging(_)
-            | ActiveGesture::Resizing(_) => None,
-        }
-    }
-
-    /// Returns a read-only view of the active splitter resize.
-    #[must_use]
-    pub fn active_resize_view(&self) -> Option<ActiveResizeView<'_>> {
-        match &self.active {
-            ActiveGesture::Resizing(resize) => Some(ActiveResizeView {
-                session: resize.session,
-                owner: resize.owner,
-                button: resize.button,
-                surface: resize.surface,
-                scene: resize.scene,
-                target: resize.target,
-                updates: &resize.updates,
-            }),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Dragging(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    /// Returns the exact contained transform preview eligible for painting.
-    #[must_use]
-    pub fn contained_transform_preview(&self) -> Option<&ContainedTransformPreview> {
-        match &self.active {
-            ActiveGesture::ContainedTransforming(transform) => transform
-                .preview
-                .as_ref()
-                .map(PublishedContainedTransformPreview::public),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Dragging(_)
-            | ActiveGesture::Resizing(_) => None,
-        }
-    }
-
-    /// Returns the exact preview currently eligible for painting.
-    #[must_use]
-    pub fn preview(&self) -> Option<&InteractionPreview> {
-        match &self.active {
-            ActiveGesture::Dragging(drag) => drag.preview().map(PublishedPreview::public),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Resizing(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    /// Returns the complete docking-guide affordance for the active drag.
-    ///
-    /// Affordance is independent from [`Self::preview`]: it remains available
-    /// while a guide cluster is visible but no exact deliverable button is hit.
-    /// It never acts as paint acknowledgement or delivery proof.
-    #[must_use]
-    #[cfg(test)]
-    pub fn drop_affordance(&self) -> Option<&DropAffordance> {
-        match &self.active {
-            ActiveGesture::Dragging(drag) => drag.drop_affordance(),
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Resizing(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    /// Returns the validated resize override eligible for transient projection.
-    #[must_use]
-    pub fn resize_overrides(&self) -> Option<(ResizeSessionId, &[TrackResize])> {
-        match &self.active {
-            ActiveGesture::Resizing(resize) if !resize.updates.is_empty() => {
-                Some((resize.session, &resize.updates))
-            }
-            ActiveGesture::Idle
-            | ActiveGesture::Pressed(_)
-            | ActiveGesture::Armed(_)
-            | ActiveGesture::Dragging(_)
-            | ActiveGesture::Resizing(_)
-            | ActiveGesture::ContainedTransforming(_) => None,
-        }
-    }
-
-    pub(crate) fn cancel_click(
-        &mut self,
-        session: ClickSessionId,
-    ) -> Result<InteractionStatus, InteractionRejection> {
-        self.active_click(session)?;
-        let status = self.status();
-        self.active = ActiveGesture::Idle;
-        Ok(status)
-    }
-
-    pub(crate) fn cancel_active(&mut self) -> Option<InteractionStatus> {
-        let status = self.status();
-        if status == InteractionStatus::Idle {
-            None
-        } else {
-            self.active = ActiveGesture::Idle;
-            Some(status)
-        }
-    }
-
-    /// Cancels the active gesture only when it is owned by `owner`.
-    ///
-    /// Journal cancellation and capture-loss edges must not affect a later
-    /// stream incarnation that reused the same physical pointer id.
-    pub(crate) fn cancel_owner(&mut self, owner: GestureOwner) -> Option<InteractionStatus> {
-        if self.active_owner() != Some(owner) {
-            return None;
-        }
-        self.cancel_active()
-    }
+    *current = None;
+    None
 }
 
-impl Default for InteractionState {
-    fn default() -> Self {
-        Self {
-            active: ActiveGesture::Idle,
-            docking_enabled: true,
-            group_dock_mode: crate::model::TabGroupDockMode::MergeTabs,
-            last_click_generation: ClickGeneration::default(),
-            last_drag_generation: DragGeneration::default(),
-            last_resize_generation: ResizeGeneration::default(),
-            last_contained_transform_generation: ContainedTransformGeneration::default(),
-            last_preview_sequence: PreviewSequence::default(),
-            last_continuation_generation: 0,
-            last_consumed_drag: None,
-            last_consumed_contained_transform: None,
+/// Updates an active internal drag with new pointer / desktop observations, producing updated target,
+/// guides, preview rect, dwell deadline, and multiview effects.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_active_drag(
+    tree: &mut WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    drag: &mut ActiveDrag,
+    update: &DragUpdate,
+    metrics: &dyn LayoutMetrics,
+) -> Result<DragStatus, DockError> {
+    drag.direction = update.direction;
+    drag.modifiers = update.modifiers;
+    #[cfg_attr(not(feature = "multiview"), allow(unused_mut))]
+    let mut effects = Vec::new();
+    let empty_frozen = BTreeMap::new();
+    let float_allowed = can_float_source(tree, policy, drag.source);
+
+    // 1. Desktop-wide multiview path (live OS tear-off & cross-window docking).
+    // When a desktop observation is provided, it is authoritative for hovered surface & occlusion
+    // (never fall through to potentially occluded local coordinates when `over_foreign_window` is true).
+    #[cfg(feature = "multiview")]
+    if let Some(desktop) = &update.desktop {
+        let hovered_surface = if desktop.over_foreign_window {
+            None
+        } else {
+            desktop.hovered_surface
+        };
+
+        if let Some(target_surface) = hovered_surface
+            && let Some(local_pos) = desktop.hovered_local_pos
+            && let Some(vp) = desktop.viewport(target_surface)
+        {
+            let effective_slot = update
+                .tab_slot
+                .filter(|slot| slot.surface == target_surface);
+            let next_timer =
+                update_dwell_timer(tree, config, &mut drag.dwell, effective_slot, update.now);
+
+            // Hide provisional tear-off preview while over a host window!
+            if let Some(prov) = drag.provisional.as_mut()
+                && prov.visible
+            {
+                prov.visible = false;
+                effects.push(DockEffect::SetSurfaceVisible {
+                    surface: prov.surface,
+                    visible: false,
+                });
+            }
+
+            drag.hovered_surface = Some(target_surface);
+            drag.hovered_pos = Some(local_pos);
+            let layout = solve_surface(
+                tree,
+                policy,
+                config,
+                target_surface,
+                vp.logical_bounds,
+                update.direction,
+                metrics,
+                &empty_frozen,
+            )?;
+            let (target, preview, guides, tab_gap) = resolve_surface_drop(
+                tree,
+                policy,
+                config,
+                &layout,
+                local_pos,
+                effective_slot,
+                drag.target,
+                Some(drag.source),
+                !update.modifiers.suppress_docking,
+            );
+            if target.is_some() {
+                drag.target = target;
+                drag.preview_rect = preview;
+                drag.active_guides = guides;
+                drag.tab_gap = tab_gap;
+            } else if policy.allow_contained_floating && !policy.locked && float_allowed {
+                let float_rect = compute_contained_float_rect(
+                    local_pos,
+                    drag.grab_offset,
+                    drag.floating_size,
+                    vp.logical_bounds,
+                    config,
+                );
+                drag.target = Some(DragTarget::ContainedFloat {
+                    surface: target_surface,
+                    bounds: float_rect,
+                });
+                drag.preview_rect = Some(float_rect);
+                drag.active_guides = guides;
+                drag.tab_gap = None;
+            } else {
+                drag.target = None;
+                drag.preview_rect = None;
+                drag.active_guides = guides;
+                drag.tab_gap = None;
+            }
+            return Ok(DragStatus {
+                target: drag.target,
+                next_timer,
+                effects,
+            });
         }
+
+        // Not over any unoccluded host surface: either live OS tear-off or empty target.
+        drag.dwell = None;
+        drag.hovered_surface = None;
+        drag.hovered_pos = None;
+        drag.active_guides.clear();
+        drag.tab_gap = None;
+        drag.preview_rect = None;
+
+        if policy.allow_multiview && !policy.locked && float_allowed {
+            let proposed = propose_tear_off_bounds(
+                desktop.cursor,
+                drag.floating_size,
+                desktop.target_monitor(),
+            );
+            let prov_surface = if let Some(prov) = drag.provisional.as_mut() {
+                prov.outer_bounds = proposed;
+                if !prov.visible {
+                    prov.visible = true;
+                    effects.push(DockEffect::SetSurfaceVisible {
+                        surface: prov.surface,
+                        visible: true,
+                    });
+                }
+                effects.push(DockEffect::MoveSurface {
+                    surface: prov.surface,
+                    bounds: proposed,
+                });
+                prov.surface
+            } else {
+                let sid = tree.alloc_surface_id();
+                tree.surfaces.insert(
+                    sid,
+                    Surface {
+                        id: sid,
+                        kind: crate::model::SurfaceKind::Provisional,
+                        main_root: None,
+                        edge_docks: BTreeMap::new(),
+                        contained: Vec::new(),
+                        zoomed: None,
+                        viewport_hint: Some(proposed),
+                    },
+                );
+                drag.provisional = Some(ProvisionalTearOff {
+                    surface: sid,
+                    outer_bounds: proposed,
+                    created: true,
+                    visible: true,
+                });
+                effects.push(DockEffect::CreateProvisionalSurface {
+                    surface: sid,
+                    bounds: proposed,
+                    title: None,
+                });
+                effects.push(DockEffect::SetSurfacePassthrough {
+                    surface: sid,
+                    passthrough: true,
+                });
+                sid
+            };
+            drag.target = Some(DragTarget::NativeTearOff {
+                surface: prov_surface,
+                outer_bounds: proposed,
+            });
+        } else {
+            if let Some(prov) = drag.provisional.as_mut()
+                && prov.visible
+            {
+                prov.visible = false;
+                effects.push(DockEffect::SetSurfaceVisible {
+                    surface: prov.surface,
+                    visible: false,
+                });
+            }
+            drag.target = None;
+        }
+        return Ok(DragStatus {
+            target: drag.target,
+            next_timer: None,
+            effects,
+        });
+    }
+
+    // 2. Single-window / logical surface drag path.
+    let effective_slot = update
+        .tab_slot
+        .filter(|slot| Some(slot.surface) == update.surface);
+    let next_timer = update_dwell_timer(tree, config, &mut drag.dwell, effective_slot, update.now);
+
+    if let (Some(surface_id), Some(local_pos), Some(surface_bounds)) =
+        (update.surface, update.local_pos, update.surface_bounds)
+    {
+        drag.hovered_surface = Some(surface_id);
+        drag.hovered_pos = Some(local_pos);
+        let layout = solve_surface(
+            tree,
+            policy,
+            config,
+            surface_id,
+            surface_bounds,
+            update.direction,
+            metrics,
+            &empty_frozen,
+        )?;
+        let (target, preview, guides, tab_gap) = resolve_surface_drop(
+            tree,
+            policy,
+            config,
+            &layout,
+            local_pos,
+            effective_slot,
+            drag.target,
+            Some(drag.source),
+            !update.modifiers.suppress_docking,
+        );
+        if target.is_some() {
+            drag.target = target;
+            drag.preview_rect = preview;
+            drag.active_guides = guides;
+            drag.tab_gap = tab_gap;
+        } else if policy.allow_contained_floating && !policy.locked && float_allowed {
+            let float_rect = compute_contained_float_rect(
+                local_pos,
+                drag.grab_offset,
+                drag.floating_size,
+                surface_bounds,
+                config,
+            );
+            drag.target = Some(DragTarget::ContainedFloat {
+                surface: surface_id,
+                bounds: float_rect,
+            });
+            drag.preview_rect = Some(float_rect);
+            drag.active_guides = guides;
+            drag.tab_gap = None;
+        } else {
+            drag.target = None;
+            drag.preview_rect = None;
+            drag.active_guides = guides;
+            drag.tab_gap = None;
+        }
+    } else {
+        drag.hovered_surface = None;
+        drag.hovered_pos = None;
+        drag.target = None;
+        drag.preview_rect = None;
+        drag.active_guides.clear();
+        drag.tab_gap = None;
+    }
+
+    Ok(DragStatus {
+        target: drag.target,
+        next_timer,
+        effects,
+    })
+}
+
+fn compute_contained_float_rect(
+    cursor: LogicalPoint,
+    grab_offset: LogicalPoint,
+    size: (f64, f64),
+    surface_bounds: LogicalRect,
+    config: &LayoutConfig,
+) -> LogicalRect {
+    let w = size.0.max(config.minimum_floating_size.width());
+    let h = size.1.max(config.minimum_floating_size.height());
+    let x = (cursor.x() - grab_offset.x()).clamp(
+        surface_bounds.x() - w + 48.0,
+        (surface_bounds.max().x() - 48.0).max(surface_bounds.x()),
+    );
+    let y = (cursor.y() - grab_offset.y()).clamp(
+        surface_bounds.y(),
+        (surface_bounds.max().y() - config.floating_title_height).max(surface_bounds.y()),
+    );
+    LogicalRect::new(x, y, w, h).unwrap_or(surface_bounds)
+}
+
+/// Converts an internal [`DragTarget`] from an external drag query into [`ExternalDropTarget`].
+pub(crate) fn to_external_target(target: DragTarget) -> Option<ExternalDropTarget> {
+    match target {
+        DragTarget::TabGap {
+            surface,
+            tabs_node,
+            index,
+        } => Some(ExternalDropTarget {
+            surface,
+            node: Some(tabs_node),
+            root: None,
+            zone: DropZone::Center,
+            tab_index: Some(index),
+        }),
+        DragTarget::Node {
+            surface,
+            node,
+            zone,
+        } => Some(ExternalDropTarget {
+            surface,
+            node: Some(node),
+            root: None,
+            zone,
+            tab_index: None,
+        }),
+        DragTarget::RootEdge {
+            surface,
+            root,
+            side,
+        } => Some(ExternalDropTarget {
+            surface,
+            node: None,
+            root: Some(root),
+            zone: side.as_drop_zone(),
+            tab_index: None,
+        }),
+        DragTarget::EmptySurface { surface } => Some(ExternalDropTarget {
+            surface,
+            node: None,
+            root: None,
+            zone: DropZone::Center,
+            tab_index: None,
+        }),
+        DragTarget::ContainedFloat { .. } => None,
+        #[cfg(feature = "multiview")]
+        DragTarget::NativeTearOff { .. } => None,
     }
 }

@@ -1,43 +1,36 @@
 [package]
 name = "dockspace"
-description = "Renderer-neutral docking workspace, layout, interaction, and viewport state engine"
+description = "Renderer-neutral docking layout, constraint solver, gesture, and multiview engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license = "Apache-2.0"
+license.workspace = true
 repository.workspace = true
 homepage = "https://frankorz.com/dockspace/"
 readme = "README.md"
 keywords = ["docking", "layout", "gui", "tabs", "editor"]
 categories = ["gui"]
-exclude = ["tests/", "docs/", "proptest-regressions/", "**/*.proptest-regressions"]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["motion"]
+default = ["motion", "multiview"]
 motion = []
-serde = ["dep:blake3", "dep:serde", "dep:serde_json"]
+multiview = []
+serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
-blake3 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
-slotmap.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[[example]]
-name = "persistence"
-required-features = ["serde"]
-test = true
 
 [lints]
 workspace = true

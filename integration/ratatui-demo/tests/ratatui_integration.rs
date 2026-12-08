@@ -1,61 +1,48 @@
-//! Headless visual & mouse-driven integration tests for `dockspace-ratatui-demo`
-//! running on `ratatui::backend::TestBackend`.
+//! Headless visual & mouse-driven integration tests for `dockspace-ratatui-demo` v0.3.0.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
+use std::time::Duration;
 
-use dockspace::close::ClosePlanTarget;
-use dockspace::geometry::{LogicalPoint, LogicalRect};
-use dockspace::host::{DEFAULT_MOUSE_POINTER, SurfaceDisplayList};
-use dockspace::model::{
-    DockspaceAxis, DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
-    DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId,
-};
-use dockspace::runtime::paint::{
-    DockspaceDropDirection, SurfacePresentationResult, TabStripControlKind,
+use dockspace::{
+    DockLayout, DockNode, DockRoot, DockSurface, DragSource, FloatingId, FloatingSpec, ItemId,
+    LogicalPoint, LogicalRect, MAIN_ROOT, MAIN_SURFACE, RootId, TabKey,
 };
 use dockspace_ratatui_demo::{
-    CELL_WIDTH, DemoPane, MAIN_SURFACE, RatatuiDockApp, cell_to_logical_point,
-    logical_point_to_cell, split_status_bar,
+    CELL_HEIGHT, CELL_WIDTH, DemoPane, RatatuiDockApp, cell_to_logical_point,
+    logical_point_to_cell, logical_to_rect, split_status_bar,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-fn rect_center(rect: LogicalRect) -> LogicalPoint {
-    LogicalPoint::new(
-        rect.x() + rect.width() * 0.5,
-        rect.y() + rect.height() * 0.5,
-    )
-    .unwrap()
-}
-
-fn mouse(kind: MouseEventKind, point: LogicalPoint, modifiers: KeyModifiers) -> MouseEvent {
+fn mouse(kind: MouseEventKind, point: LogicalPoint) -> MouseEvent {
     let (column, row) = logical_point_to_cell(point);
     MouseEvent {
         kind,
         column,
         row,
-        modifiers,
+        modifiers: KeyModifiers::NONE,
     }
 }
 
-fn render_and_settle(
-    terminal: &mut Terminal<TestBackend>,
-    app: &mut RatatuiDockApp,
-) -> (SurfaceDisplayList, String) {
+fn mouse_cell(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn render(terminal: &mut Terminal<TestBackend>, app: &mut RatatuiDockApp) -> String {
     let area = terminal.get_frame().area();
     let (dock_area, _) = split_status_bar(area);
-    let (display_list, token) = app
-        .prepare_frame(dock_area)
-        .unwrap()
-        .expect("surface is paintable");
+    let layout = app.solve(dock_area).expect("solve");
     terminal
-        .draw(|frame| app.draw(frame, &display_list))
-        .unwrap();
-    app.finish_frame(token, SurfacePresentationResult::Presented)
-        .unwrap();
+        .draw(|frame| app.draw(frame, &layout))
+        .expect("draw");
     let buf = terminal.backend().buffer();
     let mut text = String::new();
     for y in 0..buf.area.height {
@@ -64,602 +51,378 @@ fn render_and_settle(
         }
         text.push('\n');
     }
-    (display_list, text)
+    text
+}
+
+fn center(rect: LogicalRect) -> LogicalPoint {
+    rect.center()
 }
 
 #[test]
-fn ratatui_renders_workspace_switches_tabs_and_blocks_modal_clicks() {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let mut app = RatatuiDockApp::demo().unwrap();
+fn ratatui_v030_renders_switches_tabs_toggles_edge_dock_and_blocks_modal() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let mut app = RatatuiDockApp::demo().expect("demo");
 
-    let (dl, screen) = render_and_settle(&mut terminal, &mut app);
+    let screen = render(&mut terminal, &mut app);
     assert!(screen.contains("editor.rs"));
     assert!(screen.contains("Cargo.toml"));
     assert!(screen.contains("Terminal"));
-    assert!(
-        screen.contains('│'),
-        "horizontal splitter draws vertical bar"
-    );
-    assert!(screen.contains("dockspace + ratatui"));
-    assert!(
-        !screen.contains("[↓]") && !screen.contains("[●]"),
-        "idle screen must not render drop guides until an active drag begins"
-    );
+    assert!(screen.contains("dockspace v0.3.0 + ratatui"));
+    assert!(!screen.contains("EdgeDock drawer opened"));
 
-    // Locate Cargo.toml tab from the owned display list.
-    let manifest_tab = dl
-        .tabs()
-        .find(|tab| tab.item == Some(ItemId::new(2)))
+    // Locate Cargo.toml tab via `dockspace_chrome::SolvedTabStrip`.
+    let manifest_tab_pt = app
+        .last_strips()
+        .values()
+        .flat_map(|s| s.tabs.iter())
+        .find(|t| t.key == TabKey::Item(ItemId::new(2)))
+        .map(|t| center(t.visible_bounds))
         .expect("Cargo.toml tab visible");
-    let tab_pt = rect_center(manifest_tab.visible_bounds);
 
-    // Open modal overlay covering top-center; a click inside modal must fail closed.
+    // Modal blocks clicks inside its area.
     app.toggle_modal();
-    let (_, modal_screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(modal_screen.contains("Modal (PointerClearance::Blocked)"));
-
-    // Click inside modal region: dockspace must ignore it.
+    let modal_screen = render(&mut terminal, &mut app);
+    assert!(modal_screen.contains("Modal Overlay"));
     let modal_rect = app
         .modal_rect(split_status_bar(terminal.get_frame().area()).0)
-        .unwrap();
-    let covered_pt = dockspace_ratatui_demo::cell_to_logical_point(modal_rect.x + 2, modal_rect.y);
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        covered_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        covered_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    assert!(app.host().view().item(ItemId::new(1)).unwrap().is_active());
-
-    // Close modal and click Cargo.toml tab via real crossterm MouseEvent.
-    app.toggle_modal();
-    let _ = render_and_settle(&mut terminal, &mut app);
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        tab_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        tab_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-
-    let (_, after_screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(app.host().view().item(ItemId::new(2)).unwrap().is_active());
-    assert!(after_screen.contains("dockspace = \"0.2\""));
+        .expect("modal rect");
+    let blocked_pt = cell_to_logical_point(modal_rect.x + 2, modal_rect.y + 1);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), blocked_pt))
+        .expect("down");
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), blocked_pt))
+        .expect("up");
     assert!(
-        after_screen.contains("Zero unsafe, zero egui/gpui assumptions"),
-        "rendered terminal buffer must switch to Cargo.toml body"
+        app.dockspace()
+            .item_location(ItemId::new(1))
+            .expect("loc")
+            .active
     );
-}
 
-#[test]
-fn ratatui_paints_tab_close_at_the_core_visible_close_cell() {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let item = ItemId::new(1);
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::tabs([item])),
-    )])
-    .unwrap();
-    let panes = BTreeMap::from([(
-        item,
-        DemoPane {
-            title: "A".into(),
-            body: String::new(),
-            accent: Color::Cyan,
-        },
-    )]);
-    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
-    let (display_list, _) = render_and_settle(&mut terminal, &mut app);
-    let tab = display_list
-        .tabs()
-        .find(|tab| tab.item == Some(item))
-        .expect("the short tab is visible");
-    let close = tab.close_visual_bounds.expect("tab has a close control");
-    let cell = logical_point_to_cell(rect_center(close));
-    let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[cell].symbol(), "×");
-    assert_eq!(
-        (0..buffer.area.width)
-            .filter(|&column| buffer[(column, cell.1)].symbol() == "×")
-            .count(),
-        1,
-    );
-}
-
-#[test]
-fn ratatui_clicks_the_painted_close_on_a_half_cell_boundary() {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    let item = ItemId::new(2);
-    let split = DockspaceNode::split(
-        DockspaceAxis::Horizontal,
-        [
-            (DockspaceNode::pane(ItemId::new(1)), 1.0),
-            (DockspaceNode::tabs([item, ItemId::new(3)]), 1.0),
-        ],
-    )
-    .unwrap();
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(RootId::new(1), split),
-    )])
-    .unwrap();
-    let panes = BTreeMap::from([(
-        item,
-        DemoPane {
-            title: "A".into(),
-            body: String::new(),
-            accent: Color::Cyan,
-        },
-    )]);
-    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
-    let (display, _) = render_and_settle(&mut terminal, &mut app);
-    let tab = display.tabs().find(|tab| tab.item == Some(item)).unwrap();
-    let bar = display
-        .tab_bars()
-        .find(|bar| bar.visual_id == tab.tab_bar_visual_id)
-        .unwrap();
-    assert_eq!(
-        bar.bounds.x(),
-        810.0,
-        "the right node starts at column 40.5"
-    );
-    let hit = tab.close_bounds.expect("the close button is operable");
-    assert_eq!(tab.close_visual_bounds, Some(hit));
-    assert_eq!(hit.x(), cell_to_logical_point(45, 0).x());
-    assert!(hit.contains(cell_to_logical_point(45, 0)));
-    assert_eq!(hit.max().x(), cell_to_logical_point(46, 0).x());
-    assert!(!hit.contains(cell_to_logical_point(46, 0)));
-
-    let buffer = terminal.backend().buffer();
-    let column = (0..buffer.area.width)
-        .filter(|&column| {
-            tab.visible_bounds
-                .contains(cell_to_logical_point(column, 0))
-        })
-        .find(|&column| buffer[(column, 0)].symbol() == "×")
-        .expect("the tab paints a close glyph");
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        app.handle_mouse(MouseEvent {
-            kind,
-            column,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        })
-        .unwrap();
-    }
-    let mut plans = app.host().session().pending_content_close_plans();
-    assert_eq!(
-        plans.next().map(|plan| plan.target()),
-        Some(ClosePlanTarget::Item { item }),
-        "clicking the painted × at column {column} must request this tab's close",
-    );
-    assert!(plans.next().is_none());
-    assert_eq!(column, 45);
-}
-
-#[test]
-fn ratatui_measures_wide_tab_labels_in_terminal_columns() {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    let item = ItemId::new(1);
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::tabs([item])),
-    )])
-    .unwrap();
-    let panes = BTreeMap::from([(
-        item,
-        DemoPane {
-            title: "終端編輯器".into(),
-            body: String::new(),
-            accent: Color::Cyan,
-        },
-    )]);
-    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
-    let (display, _) = render_and_settle(&mut terminal, &mut app);
-    let tab = display.tabs().find(|tab| tab.item == Some(item)).unwrap();
-    assert_eq!(tab.text_bounds.width(), 10.0 * CELL_WIDTH);
-    let (x, y) = logical_point_to_cell(tab.text_bounds.min());
-    let buffer = terminal.backend().buffer();
-    for (offset, glyph) in [(0, "終"), (2, "端"), (4, "編"), (6, "輯"), (8, "器")] {
-        assert_eq!(buffer[(x + offset, y)].symbol(), glyph);
-    }
-    let close = tab.close_visual_bounds.unwrap();
-    assert_eq!(
-        buffer[logical_point_to_cell(rect_center(close))].symbol(),
-        "×"
-    );
-}
-
-#[test]
-fn ratatui_retries_deferred_frames_after_output_settlement() {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    let (dock_area, _) = split_status_bar(terminal.get_frame().area());
-    let mut app = RatatuiDockApp::demo().unwrap();
-    app.host_mut()
-        .session_mut()
-        .configure_output_capacity(NonZeroUsize::MIN)
-        .unwrap();
-    render_and_settle(&mut terminal, &mut app);
-    let presented = app
-        .host()
-        .session()
-        .presented_surface(MAIN_SURFACE)
-        .unwrap();
-    let (_, pending) = app.prepare_frame(dock_area).unwrap().unwrap();
-
+    // Close modal and click Cargo.toml tab.
     app.toggle_modal();
-    assert!(app.prepare_frame(dock_area).unwrap().is_none());
-    assert_eq!(
-        app.host().session().presented_surface(MAIN_SURFACE),
-        Some(presented)
-    );
-    assert!(app.needs_redraw(), "a deferred draw must remain requested");
+    let _ = render(&mut terminal, &mut app);
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        manifest_tab_pt,
+    ))
+    .expect("down");
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        manifest_tab_pt,
+    ))
+    .expect("up");
+    let after_tab = render(&mut terminal, &mut app);
+    assert!(after_tab.contains("dockspace_chrome = \"0.3.0\""));
 
-    app.finish_frame(pending, SurfacePresentationResult::Dropped)
-        .unwrap();
-    assert!(app.needs_redraw());
-    let (_, screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(screen.contains("Framework Modal Overlay"));
-    assert!(
-        !app.needs_redraw(),
-        "a successful retry settles back to idle"
-    );
+    // Toggle collapsible bottom edge dock open.
+    app.toggle_bottom_dock();
+    let after_dock = render(&mut terminal, &mut app);
+    assert!(after_dock.contains("EdgeDock drawer opened!"));
+
+    // Event & effect queues stay bounded (drained at unified sync points).
+    assert!(app.dockspace_mut().drain_events().is_empty());
+    assert!(app.dockspace_mut().drain_effects().is_empty());
 }
 
 #[test]
-fn ratatui_stays_idle_between_visual_changes() {
-    fn present_until_idle(
-        terminal: &mut Terminal<TestBackend>,
-        app: &mut RatatuiDockApp,
-    ) -> SurfaceDisplayList {
-        for _ in 0..3 {
-            let (display, _) = render_and_settle(terminal, app);
-            if !app.needs_redraw() {
-                return display;
-            }
+fn half_cell_rasterization_matches_cell_center_hit_testing_exactly() {
+    let clip = Rect::new(0, 0, 20, 10);
+    let half_cell = LogicalRect::new(CELL_WIDTH * 0.5, CELL_HEIGHT * 0.5, CELL_WIDTH, CELL_HEIGHT)
+        .expect("rect");
+    let drawn = logical_to_rect(half_cell, clip).expect("drawn rect");
+    assert_eq!(drawn, Rect::new(0, 0, 1, 1));
+
+    // Every drawn cell's center MUST be contained in `half_cell`, and adjacent cells MUST NOT be.
+    for row in 0..5 {
+        for col in 0..5 {
+            let pt = cell_to_logical_point(col, row);
+            let inside_rect = col >= drawn.left()
+                && col < drawn.right()
+                && row >= drawn.top()
+                && row < drawn.bottom();
+            assert_eq!(
+                half_cell.contains(pt),
+                inside_rect,
+                "mismatch at cell ({col}, {row})"
+            );
         }
-        panic!("presenting the workspace should settle its repaint requests");
     }
+}
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let mut app = RatatuiDockApp::demo().unwrap();
-    assert!(app.needs_redraw(), "the initial workspace needs a frame");
-    let display = present_until_idle(&mut terminal, &mut app);
+#[test]
+fn release_inside_modal_cancels_active_splitter_resize_and_modal_open_cancels_drag() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let mut app = RatatuiDockApp::demo().expect("demo");
+    let (dock_area, _) = split_status_bar(terminal.get_frame().area());
 
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Moved,
-        column: 0,
-        row: 29,
-        modifiers: KeyModifiers::NONE,
-    })
-    .unwrap();
-    assert!(
-        !app.needs_redraw(),
-        "moving over the status line changes no visuals"
-    );
-
-    let manifest = display
-        .tabs()
-        .find(|tab| tab.item == Some(ItemId::new(2)))
-        .unwrap();
-    let label = rect_center(manifest.text_bounds);
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        app.handle_mouse(mouse(kind, label, KeyModifiers::NONE))
-            .unwrap();
-    }
-    assert!(app.needs_redraw(), "a newly selected tab needs a frame");
-    present_until_idle(&mut terminal, &mut app);
-
+    // Open modal first, then grab the vertical splitter exposed ABOVE the centered modal.
     app.toggle_modal();
-    assert!(app.needs_redraw(), "the application overlay needs a frame");
-}
+    let layout = app.solve(dock_area).expect("solve");
+    let modal = app.modal_rect(dock_area).expect("modal");
+    let splitter = layout
+        .main
+        .as_ref()
+        .expect("main")
+        .splitters
+        .first()
+        .expect("vertical splitter");
+    let sp_rect = logical_to_rect(splitter.hit_bounds, dock_area).expect("splitter cell");
+    // Row 2 is well above centered modal (modal starts near row 11).
+    let press_row = 2;
+    assert!(press_row < modal.top());
 
-#[test]
-fn ratatui_mouse_drag_renders_drop_guides_and_splits_workspace() {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let mut app = RatatuiDockApp::demo().unwrap();
-    let (initial, _) = render_and_settle(&mut terminal, &mut app);
-    assert_eq!(initial.splitters().count(), 1);
-
-    // Drag Cargo.toml (Item 2) into the left pane and drop onto Bottom guide to create a new split.
-    let tab_2 = initial
-        .tabs()
-        .find(|tab| tab.item == Some(ItemId::new(2)))
-        .unwrap();
-    let left_pane = initial
-        .panes()
-        .find(|pane| pane.item == ItemId::new(1))
-        .unwrap();
-    let start = rect_center(tab_2.drag_bounds);
-    let pane_mid = rect_center(left_pane.content_geometry.layout_bounds());
-
-    app.handle_mouse(mouse(
+    app.handle_mouse(mouse_cell(
         MouseEventKind::Down(MouseButton::Left),
-        start,
-        KeyModifiers::NONE,
+        sp_rect.x,
+        press_row,
     ))
-    .unwrap();
-    // Like the real event loop, redraw after press settles tab selection onto the new scene.
-    let _ = render_and_settle(&mut terminal, &mut app);
-    app.handle_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        pane_mid,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    assert!(app.host().has_active_manipulation(DEFAULT_MOUSE_POINTER));
-
-    let (during_drag, drag_screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(drag_screen.contains("[DRAGGING]"));
+    .expect("press exposed splitter");
     assert!(
-        drag_screen.contains("[↓]") && drag_screen.contains("[←]") && drag_screen.contains("[→]"),
-        "active drag must render live drop guide badges into ratatui buffer\nscreen:\n{drag_screen}"
+        app.dockspace().is_resizing(),
+        "expected resize to start on exposed splitter"
     );
-    let bottom_target = during_drag
-        .drop_guides()
-        .flat_map(|guide| guide.active_targets().iter())
-        .find(|target| target.direction == DockspaceDropDirection::Bottom)
-        .expect("live Bottom drop guide affordance target");
-    let drop_pt = rect_center(bottom_target.draw_bounds);
 
-    app.handle_mouse(mouse(
+    // Move pointer into modal and release Left button inside modal.
+    app.handle_mouse(mouse_cell(
         MouseEventKind::Drag(MouseButton::Left),
-        drop_pt,
-        KeyModifiers::NONE,
+        modal.x + 2,
+        modal.y + 2,
     ))
-    .unwrap();
-    let _ = render_and_settle(&mut terminal, &mut app);
-    app.handle_mouse(mouse(
+    .expect("drag inside modal");
+    app.handle_mouse(mouse_cell(
         MouseEventKind::Up(MouseButton::Left),
-        drop_pt,
-        KeyModifiers::NONE,
+        modal.x + 2,
+        modal.y + 2,
     ))
-    .unwrap();
-    assert!(!app.host().has_active_manipulation(DEFAULT_MOUSE_POINTER));
-
-    let (after_drop, final_screen) = render_and_settle(&mut terminal, &mut app);
-    assert_eq!(after_drop.panes().count(), 3);
-    assert_eq!(after_drop.splitters().count(), 2);
+    .expect("release inside modal");
     assert!(
-        final_screen.contains('─'),
-        "vertical split draws horizontal splitter"
+        !app.dockspace().is_resizing(),
+        "releasing inside modal MUST terminate active resize"
     );
-    assert!(final_screen.contains("dockspace + ratatui"));
-    assert!(final_screen.contains("Zero unsafe, zero egui/gpui assumptions"));
-}
 
-#[test]
-fn ratatui_splitter_drag_resizes_panes_in_terminal_buffer() {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let mut app = RatatuiDockApp::demo().unwrap();
-    let (before, _) = render_and_settle(&mut terminal, &mut app);
-
-    let splitter = before.splitters().next().unwrap();
-    let left_before = before
-        .panes()
-        .find(|pane| pane.item == ItemId::new(1))
-        .unwrap()
-        .content_geometry
-        .layout_bounds()
-        .width();
-    let start = rect_center(splitter.hit_bounds);
-    let moved = LogicalPoint::new(start.x() - 200.0, start.y()).unwrap();
-
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        start,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        moved,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        moved,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-
-    let (after, _) = render_and_settle(&mut terminal, &mut app);
-    let left_after = after
-        .panes()
-        .find(|pane| pane.item == ItemId::new(1))
-        .unwrap()
-        .content_geometry
-        .layout_bounds()
-        .width();
+    // Closing modal, starting a drag, and opening modal mid-drag MUST cancel the drag.
+    app.toggle_modal();
+    let _ = app.solve(dock_area).expect("solve");
+    let tabs_node = app.last_strips().keys().copied().next().expect("tabs node");
+    app.dockspace_mut()
+        .begin_drag(
+            DragSource::Tab {
+                tabs: tabs_node,
+                key: TabKey::Item(ItemId::new(1)),
+            },
+            MAIN_SURFACE,
+            LogicalPoint::ZERO,
+            None,
+        )
+        .expect("begin drag");
+    assert!(app.dockspace().is_dragging());
+    app.toggle_modal();
     assert!(
-        left_after < left_before - 100.0,
-        "left pane must shrink after dragging splitter left ({left_after} vs {left_before})"
+        !app.dockspace().is_dragging(),
+        "opening modal MUST cancel active drag"
     );
 }
 
 #[test]
-fn ratatui_overflow_strip_wheel_scrolls_and_popup_menu_activates_hidden_tab() {
-    let items: Vec<ItemId> = (1..=8).map(ItemId::new).collect();
-    let last_item = *items.last().unwrap();
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::tabs(items.clone())),
-    )])
-    .unwrap();
+fn contained_float_z_order_occludes_background_drawing_and_clicks() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let bg_a = ItemId::new(1);
+    let bg_b = ItemId::new(2);
+    let fl_item = ItemId::new(3);
+
+    let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs([bg_a, bg_b]));
+    let float_spec = FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(20), DockNode::tabs([fl_item])).with_title("FrontFloat"),
+        LogicalRect::new(0.0, 0.0, CELL_WIDTH * 40.0, CELL_HEIGHT * 12.0).expect("float bounds"),
+    );
+    let surface = DockSurface::new(MAIN_SURFACE, main_root).with_floating(float_spec);
+    let layout = DockLayout::new([surface]).expect("layout");
+
     let mut panes = BTreeMap::new();
-    for item in items {
+    panes.insert(
+        bg_a,
+        DemoPane {
+            title: "BgAlpha".into(),
+            body: "BG_ALPHA_BODY".into(),
+            accent: Color::Cyan,
+        },
+    );
+    panes.insert(
+        bg_b,
+        DemoPane {
+            title: "BgBeta".into(),
+            body: "BG_BETA_BODY".into(),
+            accent: Color::Yellow,
+        },
+    );
+    panes.insert(
+        fl_item,
+        DemoPane {
+            title: "FloatDoc".into(),
+            body: "FLOAT_DOC_UNIQUE_TEXT".into(),
+            accent: Color::Green,
+        },
+    );
+
+    let mut app = RatatuiDockApp::from_layout(layout, panes).expect("app");
+    let screen = render(&mut terminal, &mut app);
+    assert!(
+        screen.contains("FrontFloat"),
+        "floating title must be visible above background"
+    );
+    assert!(
+        screen.contains("FLOAT_DOC_UNIQUE_TEXT"),
+        "floating pane body must not be erased by background panes"
+    );
+
+    // Clicking over the covered background tab `BgBeta` (inside floating bounds [0..40, 0..12])
+    // must be occluded by the floating window and MUST NOT switch the background tab!
+    let bg_beta_pt = app
+        .last_strips()
+        .values()
+        .flat_map(|s| s.tabs.iter())
+        .find(|t| t.key == TabKey::Item(bg_b))
+        .map(|t| center(t.visible_bounds))
+        .expect("BgBeta strip exists");
+    assert!(
+        bg_beta_pt.x() < CELL_WIDTH * 40.0 && bg_beta_pt.y() < CELL_HEIGHT * 12.0,
+        "test setup requires BgBeta to sit behind FrontFloat"
+    );
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bg_beta_pt))
+        .expect("click overlapped region");
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bg_beta_pt))
+        .expect("release");
+
+    assert!(
+        app.dockspace().item_location(bg_a).expect("bg_a").active,
+        "background tab behind floating window must NOT be clicked through"
+    );
+}
+
+#[test]
+fn narrow_terminal_overflow_menu_and_wheel_select_overflowed_last_tab() {
+    let mut terminal = Terminal::new(TestBackend::new(34, 20)).expect("narrow term");
+    let ids: Vec<ItemId> = (1..=6).map(ItemId::new).collect();
+    let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs(ids.clone()));
+    let layout = DockLayout::new([DockSurface::new(MAIN_SURFACE, main_root)]).expect("layout");
+    let mut panes = BTreeMap::new();
+    for (idx, id) in ids.iter().enumerate() {
         panes.insert(
-            item,
+            *id,
             DemoPane {
-                title: format!("file_{}.rs", item.get()),
-                body: format!("Content of file_{}.rs", item.get()),
+                title: format!("Document{idx}"),
+                body: format!("UNIQUE_BODY_FOR_TAB_{idx}"),
                 accent: Color::Cyan,
             },
         );
     }
-
-    let mut terminal = Terminal::new(TestBackend::new(48, 22)).unwrap();
-    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
-    let (initial, screen) = render_and_settle(&mut terminal, &mut app);
+    let mut app = RatatuiDockApp::from_layout(layout, panes).expect("app");
+    let screen = render(&mut terminal, &mut app);
     assert!(
         screen.contains('▼'),
-        "overflowing strip renders TabListMenu button\nscreen:\n{screen}"
+        "narrow overflowing tab strip must render overflow menu button ▼"
     );
-    assert!(initial.tab_bars().next().unwrap().maximum_scroll_offset > 0.0);
 
-    // Wheel scroll directly over the first tab advances horizontal scroll offset.
-    let first_tab_pt = rect_center(initial.tabs().next().unwrap().visible_bounds);
-    app.handle_mouse(mouse(
-        MouseEventKind::ScrollDown,
-        first_tab_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    let (scrolled, _) = render_and_settle(&mut terminal, &mut app);
-    assert!(scrolled.tab_bars().next().unwrap().scroll_offset > 0.0);
+    // Wheel scroll advances scroll offset.
+    let strip_before = app.last_strips().values().next().expect("strip").clone();
+    assert!(strip_before.max_scroll_offset > 0.0);
+    let header_pt = center(strip_before.header_bounds);
+    app.handle_mouse(mouse(MouseEventKind::ScrollDown, header_pt))
+        .expect("wheel scroll");
+    let _ = render(&mut terminal, &mut app);
+    let strip_after = app.last_strips().values().next().expect("strip").clone();
+    assert!(strip_after.scroll_offset > strip_before.scroll_offset);
 
-    // Click the ▼ button to open the tab-list popup menu in the terminal buffer.
-    let menu_btn = scrolled
-        .tab_strip_controls()
-        .find(|control| control.kind == TabStripControlKind::TabListMenu)
-        .unwrap();
-    let menu_pt = rect_center(menu_btn.hit_bounds);
+    // Click ▼ overflow menu button to open popup, then select the last tab (Document5).
+    let menu_btn = strip_after
+        .overflow_menu
+        .expect("overflow menu button bounds");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        menu_pt,
-        KeyModifiers::NONE,
+        center(menu_btn),
     ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        menu_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-
-    let (with_popup, popup_screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(popup_screen.contains("Tabs"), "popup menu border renders");
-    let menu = with_popup.popup_menus().next().expect("popup menu open");
-    let row =
-        menu.rows
-            .iter()
-            .find(|row| row.item == Some(last_item) && row.interaction_bounds.is_some())
-            .or_else(|| {
-                menu.rows.iter().rev().find(|row| {
-                    row.item != Some(ItemId::new(1)) && row.interaction_bounds.is_some()
-                })
-            })
-            .expect("clickable popup row");
-    let chosen = row.item.unwrap();
-    let row_pt = rect_center(row.interaction_bounds.unwrap());
+    .expect("open overflow popup");
+    let popup_screen = render(&mut terminal, &mut app);
+    assert!(
+        popup_screen.contains("Document5"),
+        "overflow popup must list overflowed last tab"
+    );
+    let (_, popup) = app.overflow_popup().expect("popup open");
+    let last_row = popup
+        .rows
+        .iter()
+        .find(|r| r.key == TabKey::Item(ItemId::new(6)))
+        .and_then(|r| r.visible_bounds)
+        .expect("Document5 row visible in popup");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        row_pt,
-        KeyModifiers::NONE,
+        center(last_row),
     ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        row_pt,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
+    .expect("click Document5 in popup");
 
-    let (_, after_pick) = render_and_settle(&mut terminal, &mut app);
-    assert!(app.host().view().item(chosen).unwrap().is_active());
-    assert!(after_pick.contains(&format!("Content of file_{}.rs", chosen.get())));
+    let final_screen = render(&mut terminal, &mut app);
+    assert!(final_screen.contains("UNIQUE_BODY_FOR_TAB_5"));
+    assert!(app.overflow_popup().is_none());
+    assert!(app.dockspace_mut().drain_events().is_empty());
 }
 
 #[test]
-fn ratatui_contained_floating_window_renders_and_drags_with_shift() {
-    let initial_rect = LogicalRect::new(200.0, 60.0, 520.0, 200.0).unwrap();
-    let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-        MAIN_SURFACE,
-        DockspaceRootLayout::new(RootId::new(1), DockspaceNode::pane(ItemId::new(1))),
-    )
-    .with_contained(DockspaceContainedLayout::new(
-        FloatingPresentationId::new(1),
-        DockspaceRootLayout::new(
-            RootId::new(2),
-            DockspaceNode::tabs([ItemId::new(2)]).named("暫存區"),
-        ),
-        initial_rect,
-    ))])
-    .unwrap();
-    let mut panes = BTreeMap::new();
-    panes.insert(
-        ItemId::new(1),
-        DemoPane {
-            title: "Main".into(),
-            body: "Background workspace".into(),
-            accent: Color::Cyan,
-        },
-    );
-    panes.insert(
-        ItemId::new(2),
-        DemoPane {
-            title: "Scratch".into(),
-            body: "Floating scratchpad".into(),
-            accent: Color::Yellow,
-        },
-    );
+fn hover_tab_dwell_activates_inactive_tab_when_timers_poll() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let mut app = RatatuiDockApp::demo().expect("demo");
+    let _ = render(&mut terminal, &mut app);
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    let mut app = RatatuiDockApp::from_layout(layout, panes).unwrap();
-    let (before, screen) = render_and_settle(&mut terminal, &mut app);
-    assert!(screen.contains("Scratch"));
-    assert!(screen.contains("Floating scratchpad"));
-
-    let contained = before.contained_frames().next().unwrap();
-    let (x, y) = logical_point_to_cell(contained.title_bounds.min());
-    let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[(x + 1, y)].symbol(), "暫");
-    assert_eq!(buffer[(x + 3, y)].symbol(), "存");
-    assert_eq!(buffer[(x + 5, y)].symbol(), "區");
-    let start = rect_center(contained.title_drag_bounds);
-    let moved = LogicalPoint::new(start.x() + 150.0, start.y() + 60.0).unwrap();
-
-    app.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        start,
-        KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Drag(MouseButton::Left),
-        moved,
-        KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    app.handle_mouse(mouse(
-        MouseEventKind::Up(MouseButton::Left),
-        moved,
-        KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-
-    let (after, _) = render_and_settle(&mut terminal, &mut app);
-    let moved_frame = after.contained_frames().next().unwrap();
+    // Outline (ItemId 4) is inactive in the right Tabs container (Terminal = ItemId 3 is active).
     assert!(
-        moved_frame.outer_bounds.x() > initial_rect.x() + 80.0,
-        "contained floating window must move right in terminal coordinates"
+        !app.dockspace()
+            .item_location(ItemId::new(4))
+            .expect("loc")
+            .active
+    );
+
+    let editor_pt = app
+        .last_strips()
+        .values()
+        .flat_map(|s| s.tabs.iter())
+        .find(|t| t.key == TabKey::Item(ItemId::new(1)))
+        .map(|t| center(t.visible_bounds))
+        .expect("editor.rs tab");
+    let outline_pt = app
+        .last_strips()
+        .values()
+        .flat_map(|s| s.tabs.iter())
+        .find(|t| t.key == TabKey::Item(ItemId::new(4)))
+        .map(|t| center(t.visible_bounds))
+        .expect("Outline tab");
+
+    let t0 = Duration::from_secs(1);
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), editor_pt),
+        t0,
+    )
+    .expect("press editor");
+    // Drag straight over inactive Outline tab (well past 1-cell threshold).
+    app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), outline_pt),
+        t0 + Duration::from_millis(50),
+    )
+    .expect("hover over Outline");
+    assert!(app.dockspace().is_dragging());
+    assert!(
+        app.dockspace().next_timer_deadline().is_some(),
+        "hovering an inactive tab during drag MUST arm the hover-tab dwell timer"
+    );
+
+    // Advance timer past dwell threshold without any extra mouse movement!
+    let changed = app.poll_timers_at(t0 + Duration::from_secs(2));
+    assert!(changed, "poll_timers_at must fire dwell activation");
+    assert!(
+        app.dockspace()
+            .item_location(ItemId::new(4))
+            .expect("loc")
+            .active,
+        "Outline tab must become active after hover dwell expires"
     );
 }

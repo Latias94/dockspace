@@ -1,0 +1,15 @@
+[package]
+name = "dockspace_chrome"
+description = "Optional pure-math horizontal tab strip scrolling and overflow popup solver for dockspace hosts without native tab widgets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dockspace = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

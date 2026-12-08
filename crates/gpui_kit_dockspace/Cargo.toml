@@ -1,0 +1,33 @@
+[package]
+name = "gpui_kit_dockspace"
+description = "Flagship GPUI + gpui-kit adapter for dockspace v0.3.0 (dual gpui-pre/gpui-fast backend, zero-fork native multiview)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["gpui-pre", "motion"]
+gpui-pre = ["gpui-kit/gpui-pre"]
+gpui-fast = ["gpui-kit/gpui-fast"]
+motion = ["dockspace/motion"]
+serde = ["dockspace/serde", "dep:serde", "dep:serde_json"]
+x11 = ["dockspace_os?/x11", "gpui-kit/x11"]
+native-multiview = ["dockspace/multiview", "dep:dockspace_os", "x11"]
+test-support = ["gpui-kit/test-support"]
+
+[dependencies]
+dockspace = { workspace = true, default-features = false, features = ["multiview"] }
+dockspace_os = { workspace = true, optional = true }
+gpui-kit = { workspace = true, features = ["component"] }
+raw-window-handle = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["component", "assets", "test-support"] }
+
+[lints]
+workspace = true

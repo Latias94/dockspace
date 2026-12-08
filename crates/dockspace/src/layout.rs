@@ -1,0 +1,2602 @@
+//! Pure deterministic constraint-respecting spatial layout solver.
+
+use std::collections::BTreeMap;
+
+use crate::error::DockError;
+use crate::geometry::{
+    Axis, ChromeInsets, DockSide, DropZone, LayoutDirection, LogicalPoint, LogicalRect,
+    LogicalSize, PaneSizing, ResizeEdge,
+};
+use crate::ids::{FloatingId, ItemId, JunctionId, NodeId, RootId, SplitterId, SurfaceId, TabKey};
+use crate::model::{GridShape, RootAllocation, TabMemberInfo, ZoomTarget};
+use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
+use crate::tree::{EdgeDock, NodeKind, SplitChild, WorkspaceTree};
+
+/// Classification of a container whose chrome insets are queried via [`LayoutMetrics`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContainerChromeKind {
+    /// Bare pane (normally zero chrome).
+    Pane,
+    /// `Tabs` container with a visible tab bar header.
+    TabsWithBar,
+    /// `Tabs` container whose tab bar is hidden by policy (`AutoHideSingle` / `Hidden`).
+    TabsWithoutBar,
+}
+
+/// Context passed to [`LayoutMetrics::chrome_insets`] so hosts can vary header heights
+/// per node, active item, and visible tab count (e.g. 0px central reader vs 32px companion header vs 34px multi-tab bar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContainerChromeQuery {
+    /// Target container node (`Pane` or `Tabs`).
+    pub node: NodeId,
+    /// Effective chrome classification after resolving policy visibility.
+    pub kind: ContainerChromeKind,
+    /// Active item inside the container, if it is a direct item (or bare `Pane`).
+    pub active_item: Option<ItemId>,
+    /// Number of visible tabs currently inside the container (`1` for a visible bare `Pane`).
+    pub visible_tab_count: usize,
+}
+
+/// Host-supplied pane sizing constraints and container chrome insets.
+///
+/// Hosts never need to measure font or tab-text widths in core; they only declare
+/// container chrome bands (e.g. tab bar height) and per-item [`PaneSizing`].
+pub trait LayoutMetrics {
+    /// Returns sizing constraints (`min`, `max`, `preferred`) for `item`'s content viewport.
+    fn pane_sizing(&self, _item: ItemId) -> PaneSizing {
+        PaneSizing::default()
+    }
+
+    /// Returns chrome insets for a container given [`ContainerChromeQuery`].
+    fn chrome_insets(&self, query: ContainerChromeQuery, config: &LayoutConfig) -> ChromeInsets {
+        match query.kind {
+            ContainerChromeKind::TabsWithBar => config.tabs_chrome,
+            ContainerChromeKind::Pane | ContainerChromeKind::TabsWithoutBar => ChromeInsets::ZERO,
+        }
+    }
+}
+
+/// Default [`LayoutMetrics`] using [`LayoutConfig`] defaults and unbounded pane sizing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultMetrics;
+
+impl LayoutMetrics for DefaultMetrics {}
+
+/// Resolved `(rows, columns)` dimensions of a `Grid` container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResolvedGridShape {
+    /// Number of rows (`>= 1`).
+    pub rows: usize,
+    /// Number of columns (`>= 1`).
+    pub columns: usize,
+}
+
+/// Resolves fixed or automatic grid dimensions from child count and offered bounds.
+#[must_use]
+pub fn resolve_grid_shape(
+    shape: GridShape,
+    child_count: usize,
+    bounds: LogicalRect,
+) -> ResolvedGridShape {
+    match shape {
+        GridShape::Fixed { rows, columns } => ResolvedGridShape {
+            rows: rows.get(),
+            columns: columns.get(),
+        },
+        GridShape::Auto => {
+            let n = child_count.max(1);
+            if n == 1 {
+                return ResolvedGridShape {
+                    rows: 1,
+                    columns: 1,
+                };
+            }
+            let aspect = if bounds.height() > 1e-6 {
+                (bounds.width() / bounds.height()).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let ideal_cols = ((n as f64) * aspect).sqrt().round().max(1.0) as usize;
+            let columns = ideal_cols.min(n).max(1);
+            let rows = n.div_ceil(columns).max(1);
+            ResolvedGridShape { rows, columns }
+        }
+    }
+}
+
+/// Composed bottom-up axis bounds for one subtree node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedBounds {
+    pub(crate) min_w: f64,
+    pub(crate) max_w: Option<f64>,
+    pub(crate) pref_w: Option<f64>,
+    pub(crate) min_h: f64,
+    pub(crate) max_h: Option<f64>,
+    pub(crate) pref_h: Option<f64>,
+}
+
+impl ResolvedBounds {
+    pub(crate) fn axis_min(self, axis: Axis) -> f64 {
+        match axis {
+            Axis::Horizontal => self.min_w,
+            Axis::Vertical => self.min_h,
+        }
+    }
+
+    pub(crate) fn axis_max(self, axis: Axis) -> Option<f64> {
+        match axis {
+            Axis::Horizontal => self.max_w,
+            Axis::Vertical => self.max_h,
+        }
+    }
+
+    pub(crate) fn axis_pref(self, axis: Axis) -> Option<f64> {
+        match axis {
+            Axis::Horizontal => self.pref_w,
+            Axis::Vertical => self.pref_h,
+        }
+    }
+}
+
+/// Solved layout for one visible `Tabs` container.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolvedTabs {
+    /// Container node identity.
+    pub node: NodeId,
+    /// Owning root identity.
+    pub root: RootId,
+    /// Outer container bounds (header + content).
+    pub bounds: LogicalRect,
+    /// Header band where the host mounts its native `TabBar` (`None` when hidden by policy).
+    pub header_bounds: Option<LogicalRect>,
+    /// Content slot bounds below header.
+    pub content_bounds: LogicalRect,
+    /// Visible clip bounds for content (intersected with surface bounds for contained floats).
+    pub content_clip: LogicalRect,
+    /// Ordered tab members with visibility and selection state.
+    pub members: Vec<TabMemberInfo>,
+    /// Currently selected visible tab key, if any.
+    pub selected: Option<TabKey>,
+    /// Whether this container is the root's persistent central anchor.
+    pub is_central: bool,
+    /// Whether this container is currently zoomed.
+    pub is_zoomed: bool,
+    /// Whether this container belongs to a contained floating root.
+    pub is_floating: bool,
+    /// Whether any visible active tab can be closed under policy.
+    pub can_close_active: bool,
+    /// Whether this container can be zoomed under policy.
+    pub can_zoom: bool,
+}
+
+/// Solved layout for one active application pane viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolvedPane {
+    /// Application item identity.
+    pub item: ItemId,
+    /// Immediate container node (`Pane` or `Tabs`).
+    pub node: NodeId,
+    /// Owning root identity.
+    pub root: RootId,
+    /// Enclosing `Tabs` container if inside tabs, or `None` for a bare `Pane`.
+    pub tabs_node: Option<NodeId>,
+    /// Full content allocation rectangle (preserve this size so contained floats clip rather than shrink).
+    pub layout_bounds: LogicalRect,
+    /// Visible clip rectangle in surface-local logical coordinates.
+    pub clip_bounds: LogicalRect,
+}
+
+/// Solved layout for one resizable divider between split siblings or shared grid tracks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolvedSplitter {
+    /// Structural divider identity.
+    pub id: SplitterId,
+    /// Owning root identity.
+    pub root: RootId,
+    /// Axis perpendicular to the divider (`Horizontal` = vertical bar dividing left/right).
+    pub axis: Axis,
+    /// Visual draw rectangle for the divider line.
+    pub draw_bounds: LogicalRect,
+    /// Expanded pointer hit rectangle centered on `draw_bounds`.
+    pub hit_bounds: LogicalRect,
+    /// Bounds of the child/track immediately before the divider.
+    pub before_bounds: LogicalRect,
+    /// Bounds of the child/track immediately after the divider.
+    pub after_bounds: LogicalRect,
+    /// Whether policy and overflow state permit resizing this divider.
+    pub operable: bool,
+}
+
+/// Solved layout for an atomic multi-arm junction where orthogonal splitters meet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolvedJunction {
+    /// Canonical junction identity.
+    pub id: JunctionId,
+    /// Pointer hit rectangle centered on the intersection.
+    pub hit_bounds: LogicalRect,
+    /// Whether any incident arm resizes horizontally.
+    pub has_horizontal: bool,
+    /// Whether any incident arm resizes vertically.
+    pub has_vertical: bool,
+    /// Whether every incident arm is operable.
+    pub operable: bool,
+}
+
+/// Solved geometry for one root subtree (main area, edge dock, or floating root).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SolvedTree {
+    /// Owning root bounds.
+    pub bounds: Option<LogicalRect>,
+    /// Visible `Tabs` containers in paint order.
+    pub tabs: Vec<SolvedTabs>,
+    /// Active application pane viewports in paint order.
+    pub panes: Vec<SolvedPane>,
+    /// Resizable split/grid dividers.
+    pub splitters: Vec<SolvedSplitter>,
+    /// Multi-arm orthogonal splitter junctions.
+    pub junctions: Vec<SolvedJunction>,
+    /// All solved container bounds keyed by `NodeId` (used by targeting & resize).
+    pub node_bounds: BTreeMap<NodeId, LogicalRect>,
+    /// Resolved grid shapes for every active `Grid` node.
+    pub grid_shapes: BTreeMap<NodeId, ResolvedGridShape>,
+}
+
+/// Solved layout for one collapsible edge drawer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolvedEdgeDock {
+    /// Logical edge side.
+    pub side: DockSide,
+    /// Physical edge side under the current [`LayoutDirection`].
+    pub physical_side: DockSide,
+    /// Owning root identity.
+    pub root: RootId,
+    /// Whether the drawer is currently open.
+    pub open: bool,
+    /// Whether the drawer can be collapsed.
+    pub collapsible: bool,
+    /// Outer drawer bounds (or collapsed strip bounds when closed).
+    pub bounds: LogicalRect,
+    /// Resize handle hit rectangle along the inner boundary (`None` when closed without strip).
+    pub resize_handle: Option<LogicalRect>,
+    /// Collapsed strip bounds when `!open && collapsed_strip_extent > 0`.
+    pub collapsed_strip_bounds: Option<LogicalRect>,
+    /// Solved drawer content tree when open.
+    pub tree: Option<SolvedTree>,
+}
+
+/// One resize edge hitbox along a contained floating frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResizeEdgeSlot {
+    /// Cardinal or diagonal resize edge.
+    pub edge: ResizeEdge,
+    /// Pointer hit rectangle in surface-local coordinates.
+    pub hit_bounds: LogicalRect,
+    /// Whether resizing is enabled by policy.
+    pub operable: bool,
+}
+
+/// Solved layout for one contained floating window in back-to-front Z-order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolvedFloating {
+    /// Stable floating presentation identity.
+    pub id: FloatingId,
+    /// Owning root identity.
+    pub root: RootId,
+    /// Z-order index (`0` is backmost).
+    pub z_order: usize,
+    /// Whether this floating window is currently frontmost.
+    pub is_frontmost: bool,
+    /// Optional floating frame title.
+    pub title: Option<String>,
+    /// Outer frame bounds (may extend partially outside the surface).
+    pub outer_bounds: LogicalRect,
+    /// Visible clip bounds intersected with the surface rectangle.
+    pub clip_bounds: LogicalRect,
+    /// Draggable title bar rectangle.
+    pub title_bounds: LogicalRect,
+    /// Inner content rectangle below title bar and inside borders.
+    pub content_bounds: LogicalRect,
+    /// All 8 resize edge hitboxes (corners first).
+    pub resize_edges: [ResizeEdgeSlot; 8],
+    /// Solved root tree inside `content_bounds`.
+    pub tree: SolvedTree,
+}
+
+/// Scope of a drop-guide button cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuideClusterScope {
+    /// Local 5-way cluster centered on the hovered pane/tabs container.
+    LocalNode(NodeId),
+    /// Outer 4-way edge cluster anchored to a root's perimeter.
+    OuterRoot(RootId),
+    /// Center-only cluster on an empty surface or empty central anchor.
+    EmptySurface(SurfaceId),
+}
+
+/// One interactive drop-guide button inside a [`DropGuideCluster`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropGuideButton {
+    /// Drop direction represented by this button.
+    pub zone: DropZone,
+    /// Visual draw and hit rectangle.
+    pub bounds: LogicalRect,
+    /// Resulting preview rectangle if dropped onto this button.
+    pub preview_bounds: LogicalRect,
+    /// Whether the pointer is currently targeting this button.
+    pub active: bool,
+    /// Whether policy allows dropping the current payload here.
+    pub enabled: bool,
+}
+
+/// One cluster of drop-guide buttons rendered during an internal or external drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropGuideCluster {
+    /// What region this cluster targets.
+    pub scope: GuideClusterScope,
+    /// Owning root, if any.
+    pub root: Option<RootId>,
+    /// Buttons in canonical paint order.
+    pub buttons: Vec<DropGuideButton>,
+}
+
+/// Visual insertion marker when hovering a tab bar during tab drag or external drag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabGapIndicator {
+    /// Target `Tabs` container.
+    pub tabs_node: NodeId,
+    /// Insertion index (`0..=tab_count`).
+    pub index: usize,
+    /// Header bounds of the target tab bar.
+    pub header_bounds: LogicalRect,
+}
+
+/// Active drag / external-drag feedback overlay solved for a surface.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SolvedOverlay {
+    /// Visible drop-guide clusters on this surface.
+    pub guide_clusters: Vec<DropGuideCluster>,
+    /// Translucent target drop preview rectangle (animated when `motion` is enabled).
+    pub drop_preview: Option<LogicalRect>,
+    /// Contained floating preview outline when dragging to float.
+    pub floating_preview: Option<LogicalRect>,
+    /// Active tab-bar insertion slot indicator.
+    pub tab_gap: Option<TabGapIndicator>,
+    /// Whether the current drag originates from an external data drag (`AnyDrag`).
+    pub is_external_drag: bool,
+}
+
+/// Complete solved geometry for one logical surface in a single frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceLayout {
+    /// Solved surface identifier.
+    pub surface: SurfaceId,
+    /// Offered surface bounds in logical coordinates.
+    pub bounds: LogicalRect,
+    /// Effective horizontal layout flow direction.
+    pub direction: LayoutDirection,
+    /// Remaining main area rectangle after subtracting open/collapsed edge docks.
+    pub main_bounds: LogicalRect,
+    /// Active zoom target on this surface, if any.
+    pub zoomed: Option<ZoomTarget>,
+    /// Solved collapsible edge drawers.
+    pub edge_docks: Vec<SolvedEdgeDock>,
+    /// Solved main root tree (or zoomed subtree filling `main_bounds`).
+    pub main: Option<SolvedTree>,
+    /// Solved contained floating frames in back-to-front Z-order.
+    pub contained: Vec<SolvedFloating>,
+    /// Active drag or external-drag feedback overlay, if any.
+    pub overlay: Option<SolvedOverlay>,
+    /// Whether any rectangle animation is still running (host should schedule another frame).
+    pub motion_active: bool,
+    /// `true` when minimum pane or root constraints could not fit inside `bounds` (clipped or compressed).
+    pub overflowed: bool,
+    /// Aggregated minimum logical surface size required to satisfy the main root and all user-open edge docks without degradation.
+    pub min_required_size: LogicalSize,
+    /// Edge docks that were temporarily auto-collapsed this frame because `auto_collapse_below_main_min` was enabled.
+    pub auto_collapsed_edge_docks: Vec<DockSide>,
+}
+
+impl SurfaceLayout {
+    /// Iterates every active [`SolvedPane`] across edge docks, main tree, and contained floats in paint order.
+    pub fn all_panes(&self) -> impl Iterator<Item = &SolvedPane> {
+        self.edge_docks
+            .iter()
+            .filter_map(|d| d.tree.as_ref())
+            .flat_map(|t| t.panes.iter())
+            .chain(self.main.iter().flat_map(|t| t.panes.iter()))
+            .chain(self.contained.iter().flat_map(|f| f.tree.panes.iter()))
+    }
+
+    /// Iterates every visible [`SolvedTabs`] container across edge docks, main tree, and contained floats in paint order.
+    pub fn all_tabs(&self) -> impl Iterator<Item = &SolvedTabs> {
+        self.edge_docks
+            .iter()
+            .filter_map(|d| d.tree.as_ref())
+            .flat_map(|t| t.tabs.iter())
+            .chain(self.main.iter().flat_map(|t| t.tabs.iter()))
+            .chain(self.contained.iter().flat_map(|f| f.tree.tabs.iter()))
+    }
+
+    /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.
+    pub fn all_splitters(&self) -> impl Iterator<Item = &SolvedSplitter> {
+        self.edge_docks
+            .iter()
+            .filter_map(|d| d.tree.as_ref())
+            .flat_map(|t| t.splitters.iter())
+            .chain(self.main.iter().flat_map(|t| t.splitters.iter()))
+            .chain(self.contained.iter().flat_map(|f| f.tree.splitters.iter()))
+    }
+
+    /// Iterates every [`SolvedJunction`] across edge docks, main tree, and contained floats.
+    pub fn all_junctions(&self) -> impl Iterator<Item = &SolvedJunction> {
+        self.edge_docks
+            .iter()
+            .filter_map(|d| d.tree.as_ref())
+            .flat_map(|t| t.junctions.iter())
+            .chain(self.main.iter().flat_map(|t| t.junctions.iter()))
+            .chain(self.contained.iter().flat_map(|f| f.tree.junctions.iter()))
+    }
+
+    /// Finds the solved bounds of `node` anywhere on this surface.
+    #[must_use]
+    pub fn node_bounds(&self, node: NodeId) -> Option<LogicalRect> {
+        if let Some(main) = &self.main
+            && let Some(rect) = main.node_bounds.get(&node)
+        {
+            return Some(*rect);
+        }
+        for fl in self.contained.iter().rev() {
+            if let Some(rect) = fl.tree.node_bounds.get(&node) {
+                return Some(*rect);
+            }
+        }
+        for dock in &self.edge_docks {
+            if let Some(tree) = &dock.tree
+                && let Some(rect) = tree.node_bounds.get(&node)
+            {
+                return Some(*rect);
+            }
+        }
+        None
+    }
+}
+
+/// Pre-computes `GridShape::Auto` dimensions top-down from pre-allocated node slots once per solve pass
+/// so measurement and placement always agree on the exact same grid shape (ADR-0008).
+pub(crate) fn precompute_grid_shapes(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    node_id: NodeId,
+    offered: LogicalRect,
+    metrics: &dyn LayoutMetrics,
+    shapes: &mut BTreeMap<NodeId, ResolvedGridShape>,
+) {
+    let Some(node) = tree.nodes.get(&node_id) else {
+        return;
+    };
+    match &node.kind {
+        NodeKind::Pane { .. } => {}
+        NodeKind::Tabs {
+            children, selected, ..
+        } => {
+            let visible_count = children
+                .iter()
+                .filter(|e| tree.is_tab_key_visible(e.key))
+                .count();
+            let active = children
+                .get(*selected)
+                .filter(|e| tree.is_tab_key_visible(e.key))
+                .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
+            if let Some(entry) = active
+                && let TabKey::Layout(sub) = entry.key
+            {
+                let active_item = entry.key.item();
+                let show_bar = should_show_tab_bar(
+                    policy.effective_tab_bar_visibility(active_item),
+                    visible_count,
+                );
+                let kind = if show_bar {
+                    ContainerChromeKind::TabsWithBar
+                } else {
+                    ContainerChromeKind::TabsWithoutBar
+                };
+                let insets = metrics.chrome_insets(
+                    ContainerChromeQuery {
+                        node: node_id,
+                        kind,
+                        active_item,
+                        visible_tab_count: visible_count,
+                    },
+                    config,
+                );
+                let inner = apply_content_insets(offered, insets).unwrap_or(offered);
+                precompute_grid_shapes(tree, policy, config, sub, inner, metrics, shapes);
+            }
+        }
+        NodeKind::Split { axis, children } => {
+            let visible: Vec<&SplitChild> = children
+                .iter()
+                .filter(|c| tree.is_node_visible(c.node))
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            if visible.len() == 1 {
+                precompute_grid_shapes(
+                    tree,
+                    policy,
+                    config,
+                    visible[0].node,
+                    offered,
+                    metrics,
+                    shapes,
+                );
+                return;
+            }
+            let sep = config.splitter_thickness.max(0.0);
+            let avail = (offered.axis_extent(*axis) - sep * ((visible.len() - 1) as f64)).max(0.0);
+            let w_sum: f64 = visible.iter().map(|c| c.weight.max(0.0)).sum();
+            let mut cursor = match axis {
+                Axis::Horizontal => offered.x(),
+                Axis::Vertical => offered.y(),
+            };
+            for c in visible {
+                let share = if w_sum > 0.0 {
+                    c.weight.max(0.0) / w_sum
+                } else {
+                    1.0 / (children.len().max(1) as f64)
+                };
+                let ext = (avail * share).max(0.0);
+                let slot = match axis {
+                    Axis::Horizontal => {
+                        LogicalRect::new(cursor, offered.y(), ext, offered.height())
+                            .unwrap_or(offered)
+                    }
+                    Axis::Vertical => LogicalRect::new(offered.x(), cursor, offered.width(), ext)
+                        .unwrap_or(offered),
+                };
+                precompute_grid_shapes(tree, policy, config, c.node, slot, metrics, shapes);
+                cursor += ext + sep;
+            }
+        }
+        NodeKind::Grid {
+            shape,
+            row_weights,
+            col_weights,
+            children,
+        } => {
+            let resolved = *shapes
+                .entry(node_id)
+                .or_insert_with(|| resolve_grid_shape(*shape, children.len(), offered));
+            let sep = config.splitter_thickness.max(0.0);
+            let avail_w =
+                (offered.width() - sep * (resolved.columns.saturating_sub(1) as f64)).max(0.0);
+            let avail_h =
+                (offered.height() - sep * (resolved.rows.saturating_sub(1) as f64)).max(0.0);
+            let cw = if col_weights.len() == resolved.columns {
+                col_weights.clone()
+            } else {
+                vec![1.0; resolved.columns]
+            };
+            let rw = if row_weights.len() == resolved.rows {
+                row_weights.clone()
+            } else {
+                vec![1.0; resolved.rows]
+            };
+            let cw_sum: f64 = cw.iter().copied().filter(|w| *w > 0.0).sum();
+            let rw_sum: f64 = rw.iter().copied().filter(|w| *w > 0.0).sum();
+            let col_ws: Vec<f64> = cw
+                .iter()
+                .map(|w| {
+                    if cw_sum > 0.0 {
+                        avail_w * (w.max(0.0) / cw_sum)
+                    } else {
+                        avail_w / (resolved.columns.max(1) as f64)
+                    }
+                })
+                .collect();
+            let row_hs: Vec<f64> = rw
+                .iter()
+                .map(|w| {
+                    if rw_sum > 0.0 {
+                        avail_h * (w.max(0.0) / rw_sum)
+                    } else {
+                        avail_h / (resolved.rows.max(1) as f64)
+                    }
+                })
+                .collect();
+            for (idx, cid) in children.iter().enumerate() {
+                if !tree.is_node_visible(*cid) {
+                    continue;
+                }
+                let r = idx / resolved.columns;
+                let c = idx % resolved.columns;
+                if r >= resolved.rows {
+                    break;
+                }
+                let cell = LogicalRect::new(
+                    offered.x(),
+                    offered.y(),
+                    col_ws[c].max(0.0),
+                    row_hs[r].max(0.0),
+                )
+                .unwrap_or(offered);
+                precompute_grid_shapes(tree, policy, config, *cid, cell, metrics, shapes);
+            }
+        }
+    }
+}
+
+/// Computes the minimum logical width and height required by a surface's main root.
+pub(crate) fn measure_surface_main_min(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    surface_id: SurfaceId,
+    bounds: LogicalRect,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+) -> (f64, f64) {
+    let Some(surface) = tree.surfaces.get(&surface_id) else {
+        return (
+            config.minimum_pane_size.width(),
+            config.minimum_pane_size.height(),
+        );
+    };
+    if let Some(main_rid) = surface.main_root
+        && let Some(root) = tree.roots.get(&main_rid)
+    {
+        let mut shapes = frozen_grids.clone();
+        precompute_grid_shapes(
+            tree,
+            policy,
+            config,
+            root.node,
+            bounds,
+            metrics,
+            &mut shapes,
+        );
+        let mb = measure_node_bounds(tree, policy, config, root.node, metrics, &shapes, bounds);
+        (
+            mb.min_w.max(config.minimum_pane_size.width()),
+            mb.min_h.max(config.minimum_pane_size.height()),
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Solves a complete static [`SurfaceLayout`] without mutating the workspace.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_surface(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    surface_id: SurfaceId,
+    bounds: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+) -> Result<SurfaceLayout, DockError> {
+    let surface = tree
+        .surfaces
+        .get(&surface_id)
+        .ok_or(DockError::UnknownSurface(surface_id))?;
+
+    // 0. If zoomed, render the zoomed target filling the entire surface `bounds` (hiding edge docks & floats).
+    if let Some(zoom) = surface.zoomed {
+        let mut solved_main = SolvedTree {
+            bounds: Some(bounds),
+            ..SolvedTree::default()
+        };
+        let mut overflowed = false;
+        let mut req_w = 0.0_f64;
+        let mut req_h = 0.0_f64;
+        match zoom {
+            ZoomTarget::Node(node_id) => {
+                if let Some((_, root_id)) = tree.find_surface_and_root_of_node(node_id) {
+                    let allocation = tree
+                        .roots
+                        .get(&root_id)
+                        .map_or(RootAllocation::Weighted, |r| r.allocation);
+                    let mut shapes = frozen_grids.clone();
+                    precompute_grid_shapes(
+                        tree,
+                        policy,
+                        config,
+                        node_id,
+                        bounds,
+                        metrics,
+                        &mut shapes,
+                    );
+                    let mb = measure_node_bounds(
+                        tree, policy, config, node_id, metrics, &shapes, bounds,
+                    );
+                    req_w = mb.min_w;
+                    req_h = mb.min_h;
+                    solve_node(
+                        tree,
+                        policy,
+                        config,
+                        root_id,
+                        node_id,
+                        allocation,
+                        bounds,
+                        bounds,
+                        direction,
+                        metrics,
+                        &shapes,
+                        false,
+                        Some(zoom),
+                        &mut solved_main,
+                        &mut overflowed,
+                    )?;
+                }
+            }
+            ZoomTarget::Root(root_id) => {
+                if let Some(root) = tree.roots.get(&root_id) {
+                    let mut shapes = frozen_grids.clone();
+                    precompute_grid_shapes(
+                        tree,
+                        policy,
+                        config,
+                        root.node,
+                        bounds,
+                        metrics,
+                        &mut shapes,
+                    );
+                    let mb = measure_node_bounds(
+                        tree, policy, config, root.node, metrics, &shapes, bounds,
+                    );
+                    req_w = mb.min_w;
+                    req_h = mb.min_h;
+                    solve_node(
+                        tree,
+                        policy,
+                        config,
+                        root_id,
+                        root.node,
+                        root.allocation,
+                        bounds,
+                        bounds,
+                        direction,
+                        metrics,
+                        &shapes,
+                        false,
+                        Some(zoom),
+                        &mut solved_main,
+                        &mut overflowed,
+                    )?;
+                }
+            }
+        }
+        overflowed |= bounds.width() + 1e-6 < req_w || bounds.height() + 1e-6 < req_h;
+        detect_junctions(&mut solved_main, config);
+        let min_required_size = LogicalSize::new(req_w.max(0.0), req_h.max(0.0))
+            .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
+        return Ok(SurfaceLayout {
+            surface: surface_id,
+            bounds,
+            direction,
+            main_bounds: bounds,
+            zoomed: Some(zoom),
+            edge_docks: Vec::new(),
+            main: Some(solved_main),
+            contained: Vec::new(),
+            overlay: None,
+            motion_active: false,
+            overflowed,
+            min_required_size,
+            auto_collapsed_edge_docks: Vec::new(),
+        });
+    }
+
+    // 1. Measure actual main_root minimum bounds so edge docks never crush the main stage (e.g. 520px/801px reader).
+    let (main_min_w, main_min_h) = measure_surface_main_min(
+        tree,
+        policy,
+        config,
+        surface_id,
+        bounds,
+        metrics,
+        frozen_grids,
+    );
+
+    // Compute total required size when all user-open edge docks remain open.
+    let dock_min_for = |side: DockSide, open: bool| -> f64 {
+        surface.edge_docks.get(&side).map_or(0.0, |d| {
+            if open {
+                d.min_size
+            } else {
+                d.collapsed_strip_extent.max(0.0)
+            }
+        })
+    };
+    let full_req_w = main_min_w
+        + dock_min_for(
+            DockSide::Left,
+            surface
+                .edge_docks
+                .get(&DockSide::Left)
+                .is_some_and(|d| d.open),
+        )
+        + dock_min_for(
+            DockSide::Right,
+            surface
+                .edge_docks
+                .get(&DockSide::Right)
+                .is_some_and(|d| d.open),
+        );
+    let full_req_h = main_min_h
+        + dock_min_for(
+            DockSide::Top,
+            surface
+                .edge_docks
+                .get(&DockSide::Top)
+                .is_some_and(|d| d.open),
+        )
+        + dock_min_for(
+            DockSide::Bottom,
+            surface
+                .edge_docks
+                .get(&DockSide::Bottom)
+                .is_some_and(|d| d.open),
+        );
+    let min_required_size = LogicalSize::new(full_req_w.max(0.0), full_req_h.max(0.0))
+        .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
+
+    // Narrow-window automatic degradation for edge docks opting into `auto_collapse_below_main_min`.
+    // Priority: Main Stage > Left > Right (horizontally) and Main Stage > Top > Bottom (vertically).
+    let mut effective_open: BTreeMap<DockSide, bool> = surface
+        .edge_docks
+        .iter()
+        .map(|(&s, d)| (s, d.open))
+        .collect();
+    let mut auto_collapsed_edge_docks = Vec::new();
+
+    let mut cur_req_w = full_req_w;
+    if bounds.width() + 1e-6 < cur_req_w {
+        for side in [DockSide::Right, DockSide::Left] {
+            if bounds.width() + 1e-6 >= cur_req_w {
+                break;
+            }
+            if let Some(dock) = surface.edge_docks.get(&side)
+                && dock.open
+                && dock.auto_collapse_below_main_min
+            {
+                effective_open.insert(side, false);
+                auto_collapsed_edge_docks.push(side);
+                cur_req_w -= (dock.min_size - dock.collapsed_strip_extent.max(0.0)).max(0.0);
+            }
+        }
+    }
+
+    let mut cur_req_h = full_req_h;
+    if bounds.height() + 1e-6 < cur_req_h {
+        for side in [DockSide::Bottom, DockSide::Top] {
+            if bounds.height() + 1e-6 >= cur_req_h {
+                break;
+            }
+            if let Some(dock) = surface.edge_docks.get(&side)
+                && dock.open
+                && dock.auto_collapse_below_main_min
+            {
+                effective_open.insert(side, false);
+                auto_collapsed_edge_docks.push(side);
+                cur_req_h -= (dock.min_size - dock.collapsed_strip_extent.max(0.0)).max(0.0);
+            }
+        }
+    }
+
+    // 2. Carve edge docks (Left & Right span full height; Top & Bottom sit between them).
+    let mut rem_min_x = bounds.x();
+    let mut rem_max_x = bounds.max().x();
+    let mut rem_min_y = bounds.y();
+    let mut rem_max_y = bounds.max().y();
+
+    let mut solved_edge_docks = Vec::with_capacity(surface.edge_docks.len());
+    let mut overflowed = false;
+
+    for (idx, logical_side) in [DockSide::Left, DockSide::Right].into_iter().enumerate() {
+        if let Some(dock) = surface.edge_docks.get(&logical_side) {
+            let is_open = effective_open
+                .get(&logical_side)
+                .copied()
+                .unwrap_or(dock.open);
+            let physical = logical_side.physical(direction);
+            let avail_w = (rem_max_x - rem_min_x).max(0.0);
+            let other_reserved = if idx == 0 {
+                let right_open = effective_open
+                    .get(&DockSide::Right)
+                    .copied()
+                    .unwrap_or(false);
+                dock_min_for(DockSide::Right, right_open)
+            } else {
+                0.0
+            };
+            let max_allowed = (avail_w - main_min_w - other_reserved).max(0.0);
+            let extent = edge_dock_extent(dock, is_open, max_allowed);
+            if is_open && extent + 1e-6 < dock.min_size {
+                overflowed = true;
+            }
+            let dock_rect = match physical {
+                DockSide::Left => {
+                    let x0 = rem_min_x;
+                    let x1 = (x0 + extent).min(rem_max_x);
+                    rem_min_x = x1;
+                    LogicalRect::new(
+                        x0,
+                        rem_min_y,
+                        (x1 - x0).max(0.0),
+                        (rem_max_y - rem_min_y).max(0.0),
+                    )?
+                }
+                DockSide::Right => {
+                    let x1 = rem_max_x;
+                    let x0 = (x1 - extent).max(rem_min_x);
+                    rem_max_x = x0;
+                    LogicalRect::new(
+                        x0,
+                        rem_min_y,
+                        (x1 - x0).max(0.0),
+                        (rem_max_y - rem_min_y).max(0.0),
+                    )?
+                }
+                _ => unreachable!(),
+            };
+            solved_edge_docks.push(build_solved_edge_dock(
+                tree,
+                policy,
+                config,
+                dock,
+                is_open,
+                physical,
+                dock_rect,
+                bounds,
+                direction,
+                metrics,
+                frozen_grids,
+                &mut overflowed,
+            )?);
+        }
+    }
+
+    for (idx, logical_side) in [DockSide::Top, DockSide::Bottom].into_iter().enumerate() {
+        if let Some(dock) = surface.edge_docks.get(&logical_side) {
+            let is_open = effective_open
+                .get(&logical_side)
+                .copied()
+                .unwrap_or(dock.open);
+            let avail_h = (rem_max_y - rem_min_y).max(0.0);
+            let other_reserved = if idx == 0 {
+                let bottom_open = effective_open
+                    .get(&DockSide::Bottom)
+                    .copied()
+                    .unwrap_or(false);
+                dock_min_for(DockSide::Bottom, bottom_open)
+            } else {
+                0.0
+            };
+            let max_allowed = (avail_h - main_min_h - other_reserved).max(0.0);
+            let extent = edge_dock_extent(dock, is_open, max_allowed);
+            if is_open && extent + 1e-6 < dock.min_size {
+                overflowed = true;
+            }
+            let dock_rect = match logical_side {
+                DockSide::Top => {
+                    let y0 = rem_min_y;
+                    let y1 = (y0 + extent).min(rem_max_y);
+                    rem_min_y = y1;
+                    LogicalRect::new(
+                        rem_min_x,
+                        y0,
+                        (rem_max_x - rem_min_x).max(0.0),
+                        (y1 - y0).max(0.0),
+                    )?
+                }
+                DockSide::Bottom => {
+                    let y1 = rem_max_y;
+                    let y0 = (y1 - extent).max(rem_min_y);
+                    rem_max_y = y0;
+                    LogicalRect::new(
+                        rem_min_x,
+                        y0,
+                        (rem_max_x - rem_min_x).max(0.0),
+                        (y1 - y0).max(0.0),
+                    )?
+                }
+                _ => unreachable!(),
+            };
+            solved_edge_docks.push(build_solved_edge_dock(
+                tree,
+                policy,
+                config,
+                dock,
+                is_open,
+                logical_side,
+                dock_rect,
+                bounds,
+                direction,
+                metrics,
+                frozen_grids,
+                &mut overflowed,
+            )?);
+        }
+    }
+
+    let main_bounds = LogicalRect::new(
+        rem_min_x,
+        rem_min_y,
+        (rem_max_x - rem_min_x).max(0.0),
+        (rem_max_y - rem_min_y).max(0.0),
+    )?;
+    if surface.main_root.is_some()
+        && (main_bounds.width() + 1e-6 < main_min_w || main_bounds.height() + 1e-6 < main_min_h)
+    {
+        overflowed = true;
+    }
+
+    // 3. Solve main root inside `main_bounds`.
+    let main = if let Some(main_rid) = surface.main_root
+        && let Some(root) = tree.roots.get(&main_rid)
+    {
+        let mut solved_main = SolvedTree {
+            bounds: Some(main_bounds),
+            ..SolvedTree::default()
+        };
+        let mut shapes = frozen_grids.clone();
+        precompute_grid_shapes(
+            tree,
+            policy,
+            config,
+            root.node,
+            main_bounds,
+            metrics,
+            &mut shapes,
+        );
+        solve_node(
+            tree,
+            policy,
+            config,
+            main_rid,
+            root.node,
+            root.allocation,
+            main_bounds,
+            main_bounds.clamp_to(bounds),
+            direction,
+            metrics,
+            &shapes,
+            false,
+            None,
+            &mut solved_main,
+            &mut overflowed,
+        )?;
+        detect_junctions(&mut solved_main, config);
+        Some(solved_main)
+    } else {
+        None
+    };
+
+    // 4. Solve contained floating roots in back-to-front Z-order.
+    let float_count = surface.contained.len();
+    let mut contained = Vec::with_capacity(float_count);
+    for (z_order, fl) in surface.contained.iter().enumerate() {
+        let Some(root) = tree.roots.get(&fl.root) else {
+            continue;
+        };
+        let outer = fl.bounds;
+        let clip = outer.clamp_to(bounds);
+        let border = config.floating_border_width.max(0.0);
+        let inner = LogicalRect::new(
+            outer.x() + border,
+            outer.y() + border,
+            (outer.width() - border * 2.0).max(0.0),
+            (outer.height() - border * 2.0).max(0.0),
+        )?;
+        let title_h = config.floating_title_height.min(inner.height()).max(0.0);
+        let title_bounds = LogicalRect::new(inner.x(), inner.y(), inner.width(), title_h)?;
+        let content_bounds = inner.inset_top(title_h)?;
+        let resize_edges = compute_floating_resize_edges(outer, config, policy.allow_resizing);
+
+        let mut fl_tree = SolvedTree {
+            bounds: Some(content_bounds),
+            ..SolvedTree::default()
+        };
+        let mut shapes = frozen_grids.clone();
+        precompute_grid_shapes(
+            tree,
+            policy,
+            config,
+            root.node,
+            content_bounds,
+            metrics,
+            &mut shapes,
+        );
+        let mut fl_overflow = false;
+        solve_node(
+            tree,
+            policy,
+            config,
+            fl.root,
+            root.node,
+            root.allocation,
+            content_bounds,
+            content_bounds.clamp_to(clip),
+            direction,
+            metrics,
+            &shapes,
+            true,
+            None,
+            &mut fl_tree,
+            &mut fl_overflow,
+        )?;
+        detect_junctions(&mut fl_tree, config);
+        contained.push(SolvedFloating {
+            id: fl.id,
+            root: fl.root,
+            z_order,
+            is_frontmost: z_order + 1 == float_count,
+            title: root.title.clone(),
+            outer_bounds: outer,
+            clip_bounds: clip,
+            title_bounds,
+            content_bounds,
+            resize_edges,
+            tree: fl_tree,
+        });
+    }
+
+    Ok(SurfaceLayout {
+        surface: surface_id,
+        bounds,
+        direction,
+        main_bounds,
+        zoomed: None,
+        edge_docks: solved_edge_docks,
+        main,
+        contained,
+        overlay: None,
+        motion_active: false,
+        overflowed,
+        min_required_size,
+        auto_collapsed_edge_docks,
+    })
+}
+
+fn edge_dock_extent(dock: &EdgeDock, open: bool, max_allowed: f64) -> f64 {
+    if open {
+        let clamped_max = dock.max_size.map_or(max_allowed, |m| m.min(max_allowed));
+        dock.size.clamp(dock.min_size.min(clamped_max), clamped_max)
+    } else {
+        dock.collapsed_strip_extent.min(max_allowed).max(0.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_solved_edge_dock(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    dock: &EdgeDock,
+    is_open: bool,
+    physical_side: DockSide,
+    dock_rect: LogicalRect,
+    surface_bounds: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    overflowed: &mut bool,
+) -> Result<SolvedEdgeDock, DockError> {
+    let hit = config.edge_dock_resize_hit_extent.max(2.0);
+    let half = hit * 0.5;
+    let resize_handle =
+        if !policy.allow_resizing || (!is_open && dock.collapsed_strip_extent <= 0.0) {
+            None
+        } else {
+            let handle = match physical_side {
+                DockSide::Left => LogicalRect::new(
+                    (dock_rect.max().x() - half).max(surface_bounds.x()),
+                    dock_rect.y(),
+                    hit,
+                    dock_rect.height(),
+                )?,
+                DockSide::Right => LogicalRect::new(
+                    (dock_rect.x() - half).max(surface_bounds.x()),
+                    dock_rect.y(),
+                    hit,
+                    dock_rect.height(),
+                )?,
+                DockSide::Top => LogicalRect::new(
+                    dock_rect.x(),
+                    (dock_rect.max().y() - half).max(surface_bounds.y()),
+                    dock_rect.width(),
+                    hit,
+                )?,
+                DockSide::Bottom => LogicalRect::new(
+                    dock_rect.x(),
+                    (dock_rect.y() - half).max(surface_bounds.y()),
+                    dock_rect.width(),
+                    hit,
+                )?,
+            };
+            Some(handle)
+        };
+
+    let collapsed_strip_bounds =
+        (!is_open && dock.collapsed_strip_extent > 0.0).then_some(dock_rect);
+
+    let solved_tree = if is_open {
+        if let Some(root) = tree.roots.get(&dock.root) {
+            let mut st = SolvedTree {
+                bounds: Some(dock_rect),
+                ..SolvedTree::default()
+            };
+            let mut shapes = frozen_grids.clone();
+            precompute_grid_shapes(
+                tree,
+                policy,
+                config,
+                root.node,
+                dock_rect,
+                metrics,
+                &mut shapes,
+            );
+            // Intersect drawer clip with `dock_rect` so Clip overflow never bleeds into the adjacent main area!
+            let dock_clip = dock_rect.clamp_to(surface_bounds);
+            solve_node(
+                tree,
+                policy,
+                config,
+                dock.root,
+                root.node,
+                root.allocation,
+                dock_rect,
+                dock_clip,
+                direction,
+                metrics,
+                &shapes,
+                false,
+                None,
+                &mut st,
+                overflowed,
+            )?;
+            detect_junctions(&mut st, config);
+            Some(st)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(SolvedEdgeDock {
+        side: dock.side,
+        physical_side,
+        root: dock.root,
+        open: is_open,
+        collapsible: dock.collapsible,
+        bounds: dock_rect,
+        resize_handle,
+        collapsed_strip_bounds,
+        tree: solved_tree,
+    })
+}
+
+fn compute_floating_resize_edges(
+    outer: LogicalRect,
+    config: &LayoutConfig,
+    operable: bool,
+) -> [ResizeEdgeSlot; 8] {
+    let e = config.floating_resize_extent.max(2.0);
+    let corner = (e * 1.5).min(outer.width() * 0.5).min(outer.height() * 0.5);
+    let x0 = outer.x();
+    let y0 = outer.y();
+    let x1 = outer.max().x();
+    let y1 = outer.max().y();
+    let mid_w = (outer.width() - corner * 2.0).max(0.0);
+    let mid_h = (outer.height() - corner * 2.0).max(0.0);
+    let mk = |x: f64, y: f64, w: f64, h: f64| {
+        LogicalRect::new(x, y, w.max(0.0), h.max(0.0)).unwrap_or(outer)
+    };
+
+    [
+        ResizeEdgeSlot {
+            edge: ResizeEdge::TopLeft,
+            hit_bounds: mk(
+                x0 - e * 0.5,
+                y0 - e * 0.5,
+                corner + e * 0.5,
+                corner + e * 0.5,
+            ),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::TopRight,
+            hit_bounds: mk(
+                x1 - corner,
+                y0 - e * 0.5,
+                corner + e * 0.5,
+                corner + e * 0.5,
+            ),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::BottomLeft,
+            hit_bounds: mk(
+                x0 - e * 0.5,
+                y1 - corner,
+                corner + e * 0.5,
+                corner + e * 0.5,
+            ),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::BottomRight,
+            hit_bounds: mk(x1 - corner, y1 - corner, corner + e * 0.5, corner + e * 0.5),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::Top,
+            hit_bounds: mk(x0 + corner, y0 - e * 0.5, mid_w, e),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::Bottom,
+            hit_bounds: mk(x0 + corner, y1 - e * 0.5, mid_w, e),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::Left,
+            hit_bounds: mk(x0 - e * 0.5, y0 + corner, e, mid_h),
+            operable,
+        },
+        ResizeEdgeSlot {
+            edge: ResizeEdge::Right,
+            hit_bounds: mk(x1 - e * 0.5, y0 + corner, e, mid_h),
+            operable,
+        },
+    ]
+}
+
+/// Computes bottom-up composed minimum/maximum/preferred logical bounds for `node_id`.
+pub(crate) fn measure_node_bounds(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    node_id: NodeId,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    offered_hint: LogicalRect,
+) -> ResolvedBounds {
+    let Some(node) = tree.nodes.get(&node_id) else {
+        return ResolvedBounds {
+            min_w: 0.0,
+            max_w: None,
+            pref_w: None,
+            min_h: 0.0,
+            max_h: None,
+            pref_h: None,
+        };
+    };
+    let floor_w = config.minimum_pane_size.width();
+    let floor_h = config.minimum_pane_size.height();
+    match &node.kind {
+        NodeKind::Pane { item } => {
+            let s = metrics.pane_sizing(*item);
+            let insets = metrics.chrome_insets(
+                ContainerChromeQuery {
+                    node: node_id,
+                    kind: ContainerChromeKind::Pane,
+                    active_item: Some(*item),
+                    visible_tab_count: 1,
+                },
+                config,
+            );
+            let min_w = s.width().maximum().map_or_else(
+                || s.width().minimum().max(floor_w),
+                |max| s.width().minimum().max(floor_w.min(max)),
+            ) + insets.horizontal();
+            let min_h = s.height().maximum().map_or_else(
+                || s.height().minimum().max(floor_h),
+                |max| s.height().minimum().max(floor_h.min(max)),
+            ) + insets.vertical();
+            ResolvedBounds {
+                min_w,
+                max_w: s.width().maximum().map(|m| m + insets.horizontal()),
+                pref_w: s.width().preferred().map(|p| p + insets.horizontal()),
+                min_h,
+                max_h: s.height().maximum().map(|m| m + insets.vertical()),
+                pref_h: s.height().preferred().map(|p| p + insets.vertical()),
+            }
+        }
+        NodeKind::Tabs {
+            children, selected, ..
+        } => {
+            let visible_count = children
+                .iter()
+                .filter(|e| tree.is_tab_key_visible(e.key))
+                .count();
+            let active = children
+                .get(*selected)
+                .filter(|e| tree.is_tab_key_visible(e.key))
+                .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
+            let active_item = active.and_then(|e| e.key.item());
+            let show_bar = should_show_tab_bar(
+                policy.effective_tab_bar_visibility(active_item),
+                visible_count,
+            );
+            let chrome_kind = if show_bar {
+                ContainerChromeKind::TabsWithBar
+            } else {
+                ContainerChromeKind::TabsWithoutBar
+            };
+            let insets = metrics.chrome_insets(
+                ContainerChromeQuery {
+                    node: node_id,
+                    kind: chrome_kind,
+                    active_item,
+                    visible_tab_count: visible_count,
+                },
+                config,
+            );
+            let inner = match active.map(|e| e.key) {
+                Some(TabKey::Item(item)) => {
+                    let s = metrics.pane_sizing(item);
+                    let min_w = s.width().maximum().map_or_else(
+                        || s.width().minimum().max(floor_w),
+                        |max| s.width().minimum().max(floor_w.min(max)),
+                    );
+                    let min_h = s.height().maximum().map_or_else(
+                        || s.height().minimum().max(floor_h),
+                        |max| s.height().minimum().max(floor_h.min(max)),
+                    );
+                    ResolvedBounds {
+                        min_w,
+                        max_w: s.width().maximum(),
+                        pref_w: s.width().preferred(),
+                        min_h,
+                        max_h: s.height().maximum(),
+                        pref_h: s.height().preferred(),
+                    }
+                }
+                Some(TabKey::Layout(sub)) => measure_node_bounds(
+                    tree,
+                    policy,
+                    config,
+                    sub,
+                    metrics,
+                    frozen_grids,
+                    offered_hint,
+                ),
+                None => ResolvedBounds {
+                    min_w: floor_w,
+                    max_w: None,
+                    pref_w: None,
+                    min_h: floor_h,
+                    max_h: None,
+                    pref_h: None,
+                },
+            };
+            ResolvedBounds {
+                min_w: inner.min_w + insets.horizontal(),
+                max_w: inner.max_w.map(|m| m + insets.horizontal()),
+                pref_w: inner.pref_w.map(|p| p + insets.horizontal()),
+                min_h: inner.min_h + insets.vertical(),
+                max_h: inner.max_h.map(|m| m + insets.vertical()),
+                pref_h: inner.pref_h.map(|p| p + insets.vertical()),
+            }
+        }
+        NodeKind::Split { axis, children } => {
+            let visible: Vec<&SplitChild> = children
+                .iter()
+                .filter(|c| tree.is_node_visible(c.node))
+                .collect();
+            if visible.is_empty() {
+                return ResolvedBounds {
+                    min_w: 0.0,
+                    max_w: None,
+                    pref_w: None,
+                    min_h: 0.0,
+                    max_h: None,
+                    pref_h: None,
+                };
+            }
+            let sep = config.splitter_thickness.max(0.0);
+            let total_sep = sep * (visible.len().saturating_sub(1) as f64);
+            let mut sum_main_min = total_sep;
+            let mut sum_main_max: Option<f64> = Some(total_sep);
+            let mut max_cross_min = 0.0_f64;
+            // Cross-axis maximum takes the union/envelope of visible children:
+            // unbounded (`None`) if ANY visible child is unbounded, else the max across all children.
+            let mut cross_all_bounded = true;
+            let mut max_cross_max = 0.0_f64;
+
+            for child in visible {
+                let b = measure_node_bounds(
+                    tree,
+                    policy,
+                    config,
+                    child.node,
+                    metrics,
+                    frozen_grids,
+                    offered_hint,
+                );
+                let (m_min, m_max, c_min, c_max) = match axis {
+                    Axis::Horizontal => (b.min_w, b.max_w, b.min_h, b.max_h),
+                    Axis::Vertical => (b.min_h, b.max_h, b.min_w, b.max_w),
+                };
+                sum_main_min += m_min;
+                sum_main_max = match (sum_main_max, m_max) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+                max_cross_min = max_cross_min.max(c_min);
+                match c_max {
+                    Some(cm) => max_cross_max = max_cross_max.max(cm),
+                    None => cross_all_bounded = false,
+                }
+            }
+            let cross_max = cross_all_bounded.then(|| max_cross_max.max(max_cross_min));
+            match axis {
+                Axis::Horizontal => ResolvedBounds {
+                    min_w: sum_main_min,
+                    max_w: sum_main_max,
+                    pref_w: None,
+                    min_h: max_cross_min,
+                    max_h: cross_max,
+                    pref_h: None,
+                },
+                Axis::Vertical => ResolvedBounds {
+                    min_w: max_cross_min,
+                    max_w: cross_max,
+                    pref_w: None,
+                    min_h: sum_main_min,
+                    max_h: sum_main_max,
+                    pref_h: None,
+                },
+            }
+        }
+        NodeKind::Grid {
+            shape, children, ..
+        } => {
+            let resolved = frozen_grids
+                .get(&node_id)
+                .copied()
+                .unwrap_or_else(|| resolve_grid_shape(*shape, children.len(), offered_hint));
+            let (col_mins, col_maxs, row_mins, row_maxs) = compute_grid_track_bounds(
+                tree,
+                policy,
+                config,
+                children,
+                resolved,
+                metrics,
+                frozen_grids,
+                offered_hint,
+            );
+            let sep = config.splitter_thickness.max(0.0);
+            let col_sep = sep * (resolved.columns.saturating_sub(1) as f64);
+            let row_sep = sep * (resolved.rows.saturating_sub(1) as f64);
+            let min_w: f64 = col_mins.iter().sum::<f64>() + col_sep;
+            let min_h: f64 = row_mins.iter().sum::<f64>() + row_sep;
+            let max_w = if col_maxs.iter().all(Option::is_some) {
+                Some(col_maxs.iter().flatten().sum::<f64>() + col_sep)
+            } else {
+                None
+            };
+            let max_h = if row_maxs.iter().all(Option::is_some) {
+                Some(row_maxs.iter().flatten().sum::<f64>() + row_sep)
+            } else {
+                None
+            };
+            ResolvedBounds {
+                min_w,
+                max_w,
+                pref_w: None,
+                min_h,
+                max_h,
+                pref_h: None,
+            }
+        }
+    }
+}
+
+/// Computes shared-track `(col_mins, col_maxs, row_mins, row_maxs)` for a `Grid` using envelope maxima:
+/// a shared track is unbounded (`None`) if any visible cell in it is unbounded (or it has no visible cells),
+/// otherwise its maximum is the maximum of its cells' upper bounds clamped `>= track_min`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn compute_grid_track_bounds(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    children: &[NodeId],
+    resolved: ResolvedGridShape,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    offered_hint: LogicalRect,
+) -> (Vec<f64>, Vec<Option<f64>>, Vec<f64>, Vec<Option<f64>>) {
+    let mut col_mins = vec![0.0_f64; resolved.columns];
+    let mut row_mins = vec![0.0_f64; resolved.rows];
+    let mut col_has_vis = vec![false; resolved.columns];
+    let mut row_has_vis = vec![false; resolved.rows];
+    let mut col_all_bounded = vec![true; resolved.columns];
+    let mut row_all_bounded = vec![true; resolved.rows];
+    let mut col_max_env = vec![0.0_f64; resolved.columns];
+    let mut row_max_env = vec![0.0_f64; resolved.rows];
+
+    for (idx, cid) in children.iter().enumerate() {
+        if !tree.is_node_visible(*cid) {
+            continue;
+        }
+        let r = idx / resolved.columns;
+        let c = idx % resolved.columns;
+        if r >= resolved.rows {
+            break;
+        }
+        let b = measure_node_bounds(
+            tree,
+            policy,
+            config,
+            *cid,
+            metrics,
+            frozen_grids,
+            offered_hint,
+        );
+        col_has_vis[c] = true;
+        row_has_vis[r] = true;
+        col_mins[c] = col_mins[c].max(b.min_w);
+        row_mins[r] = row_mins[r].max(b.min_h);
+        match b.max_w {
+            Some(mx) => col_max_env[c] = col_max_env[c].max(mx),
+            None => col_all_bounded[c] = false,
+        }
+        match b.max_h {
+            Some(my) => row_max_env[r] = row_max_env[r].max(my),
+            None => row_all_bounded[r] = false,
+        }
+    }
+
+    let col_maxs: Vec<Option<f64>> = (0..resolved.columns)
+        .map(|c| (col_has_vis[c] && col_all_bounded[c]).then(|| col_max_env[c].max(col_mins[c])))
+        .collect();
+    let row_maxs: Vec<Option<f64>> = (0..resolved.rows)
+        .map(|r| (row_has_vis[r] && row_all_bounded[r]).then(|| row_max_env[r].max(row_mins[r])))
+        .collect();
+    (col_mins, col_maxs, row_mins, row_maxs)
+}
+
+fn clamp_leaf_bounds(slot: LogicalRect, sizing: PaneSizing) -> Result<LogicalRect, DockError> {
+    let w = sizing
+        .width()
+        .maximum()
+        .map_or(slot.width(), |mx| slot.width().min(mx.max(0.0)));
+    let h = sizing
+        .height()
+        .maximum()
+        .map_or(slot.height(), |my| slot.height().min(my.max(0.0)));
+    Ok(LogicalRect::new(
+        slot.x(),
+        slot.y(),
+        w.max(0.0),
+        h.max(0.0),
+    )?)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn solve_node(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    root_id: RootId,
+    node_id: NodeId,
+    allocation: RootAllocation,
+    bounds: LogicalRect,
+    clip: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    is_floating: bool,
+    zoom_target: Option<ZoomTarget>,
+    out: &mut SolvedTree,
+    overflowed: &mut bool,
+) -> Result<(), DockError> {
+    out.node_bounds.insert(node_id, bounds);
+    let Some(node) = tree.nodes.get(&node_id) else {
+        return Ok(());
+    };
+    match &node.kind {
+        NodeKind::Pane { item } => {
+            if tree.hidden_items.contains(item) {
+                return Ok(());
+            }
+            let insets = metrics.chrome_insets(
+                ContainerChromeQuery {
+                    node: node_id,
+                    kind: ContainerChromeKind::Pane,
+                    active_item: Some(*item),
+                    visible_tab_count: 1,
+                },
+                config,
+            );
+            let slot = apply_content_insets(bounds, insets)?;
+            let content = clamp_leaf_bounds(slot, metrics.pane_sizing(*item))?;
+            let content_clip = content.clamp_to(clip);
+            out.panes.push(SolvedPane {
+                item: *item,
+                node: node_id,
+                root: root_id,
+                tabs_node: None,
+                layout_bounds: content,
+                clip_bounds: content_clip,
+            });
+        }
+        NodeKind::Tabs {
+            children,
+            selected,
+            central,
+            ..
+        } => {
+            let members = tree.tabs_members(node_id).unwrap_or_default();
+            let visible_count = members.iter().filter(|m| m.visible).count();
+            if visible_count == 0 && !*central {
+                return Ok(());
+            }
+            let active_entry = children
+                .get(*selected)
+                .filter(|e| tree.is_tab_key_visible(e.key))
+                .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
+            let active_key = active_entry.map(|e| e.key);
+            let active_item = active_key.and_then(TabKey::item);
+            let show_bar = should_show_tab_bar(
+                policy.effective_tab_bar_visibility(active_item),
+                visible_count,
+            ) || zoom_target == Some(ZoomTarget::Node(node_id));
+            let chrome_kind = if show_bar {
+                ContainerChromeKind::TabsWithBar
+            } else {
+                ContainerChromeKind::TabsWithoutBar
+            };
+            let insets = metrics.chrome_insets(
+                ContainerChromeQuery {
+                    node: node_id,
+                    kind: chrome_kind,
+                    active_item,
+                    visible_tab_count: visible_count,
+                },
+                config,
+            );
+            let inner = LogicalRect::new(
+                bounds.x() + insets.left.max(0.0),
+                bounds.y() + insets.top.max(0.0),
+                (bounds.width() - insets.horizontal()).max(0.0),
+                (bounds.height() - insets.top.max(0.0) - insets.bottom.max(0.0)).max(0.0),
+            )?;
+            let (header_bounds, content_bounds) = if show_bar && insets.header_height > 0.0 {
+                let hh = insets.header_height.min(inner.height());
+                let header = LogicalRect::new(inner.x(), inner.y(), inner.width(), hh)?;
+                let content = inner.inset_top(hh)?;
+                (Some(header), content)
+            } else {
+                (None, inner)
+            };
+            let content_clip = content_bounds.clamp_to(clip);
+            let can_close_active = active_key.is_some_and(|k| match k {
+                TabKey::Item(item) => {
+                    policy.effective_close(item) != crate::policy::ClosePolicy::Disabled
+                }
+                TabKey::Layout(sub) => {
+                    let mut items = Vec::new();
+                    tree.collect_node_items(sub, &mut items);
+                    !items.is_empty()
+                        && items.iter().all(|i| {
+                            policy.effective_close(*i) != crate::policy::ClosePolicy::Disabled
+                        })
+                }
+            });
+            let can_zoom = active_key.is_some_and(|k| match k {
+                TabKey::Item(item) => policy.can_zoom_item(item),
+                TabKey::Layout(_) => policy.allow_zoom,
+            });
+            out.tabs.push(SolvedTabs {
+                node: node_id,
+                root: root_id,
+                bounds,
+                header_bounds,
+                content_bounds,
+                content_clip,
+                members,
+                selected: active_key,
+                is_central: *central,
+                is_zoomed: zoom_target == Some(ZoomTarget::Node(node_id)),
+                is_floating,
+                can_close_active,
+                can_zoom,
+            });
+
+            if let Some(key) = active_key {
+                match key {
+                    TabKey::Item(item) => {
+                        let pane_bounds =
+                            clamp_leaf_bounds(content_bounds, metrics.pane_sizing(item))?;
+                        let pane_clip = pane_bounds.clamp_to(content_clip);
+                        out.panes.push(SolvedPane {
+                            item,
+                            node: node_id,
+                            root: root_id,
+                            tabs_node: Some(node_id),
+                            layout_bounds: pane_bounds,
+                            clip_bounds: pane_clip,
+                        });
+                    }
+                    TabKey::Layout(sub) => {
+                        solve_node(
+                            tree,
+                            policy,
+                            config,
+                            root_id,
+                            sub,
+                            allocation,
+                            content_bounds,
+                            content_clip,
+                            direction,
+                            metrics,
+                            frozen_grids,
+                            is_floating,
+                            zoom_target,
+                            out,
+                            overflowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        NodeKind::Split { axis, children } => {
+            let visible: Vec<(usize, &SplitChild)> = children
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| tree.is_node_visible(c.node))
+                .collect();
+            if visible.is_empty() {
+                return Ok(());
+            }
+            if visible.len() == 1 {
+                return solve_node(
+                    tree,
+                    policy,
+                    config,
+                    root_id,
+                    visible[0].1.node,
+                    allocation,
+                    bounds,
+                    clip,
+                    direction,
+                    metrics,
+                    frozen_grids,
+                    is_floating,
+                    zoom_target,
+                    out,
+                    overflowed,
+                );
+            }
+
+            let sep = config.splitter_thickness.max(0.0);
+            let total_sep = sep * ((visible.len() - 1) as f64);
+            let avail_main = (bounds.axis_extent(*axis) - total_sep).max(0.0);
+            let weights: Vec<f64> = visible.iter().map(|(_, c)| c.weight).collect();
+            let child_bounds: Vec<ResolvedBounds> = visible
+                .iter()
+                .map(|(_, c)| {
+                    measure_node_bounds(tree, policy, config, c.node, metrics, frozen_grids, bounds)
+                })
+                .collect();
+            let mins: Vec<f64> = child_bounds.iter().map(|b| b.axis_min(*axis)).collect();
+            let maxs: Vec<Option<f64>> = child_bounds.iter().map(|b| b.axis_max(*axis)).collect();
+            let central_idx = (allocation == RootAllocation::PreferCentral)
+                .then(|| {
+                    visible
+                        .iter()
+                        .position(|(_, c)| tree.node_contains_central(c.node))
+                })
+                .flatten();
+
+            let (extents, infeasible) = solve_track_extents(
+                avail_main,
+                &weights,
+                &mins,
+                &maxs,
+                central_idx,
+                config.overflow_policy,
+            );
+            *overflowed |= infeasible;
+
+            // Mirror order physically when axis == Horizontal and direction == Rtl.
+            let rtl = *axis == Axis::Horizontal && direction == LayoutDirection::Rtl;
+            let mut child_rects = vec![bounds; visible.len()];
+            let mut cursor = match axis {
+                Axis::Horizontal => bounds.x(),
+                Axis::Vertical => bounds.y(),
+            };
+            let order: Vec<usize> = if rtl {
+                (0..visible.len()).rev().collect()
+            } else {
+                (0..visible.len()).collect()
+            };
+            for (pos, &vi) in order.iter().enumerate() {
+                let ext = extents[vi].max(0.0);
+                let rect = match axis {
+                    Axis::Horizontal => LogicalRect::new(cursor, bounds.y(), ext, bounds.height())?,
+                    Axis::Vertical => LogicalRect::new(bounds.x(), cursor, bounds.width(), ext)?,
+                };
+                child_rects[vi] = rect;
+                cursor += ext;
+                if pos + 1 < order.len() {
+                    let next_vi = order[pos + 1];
+                    let divider_index = vi.min(next_vi);
+                    let draw_bounds = match axis {
+                        Axis::Horizontal => {
+                            LogicalRect::new(cursor, bounds.y(), sep, bounds.height())?
+                        }
+                        Axis::Vertical => {
+                            LogicalRect::new(bounds.x(), cursor, bounds.width(), sep)?
+                        }
+                    };
+                    let hit_ext = config.splitter_hit_extent.max(sep);
+                    let hit_pad = (hit_ext - sep) * 0.5;
+                    let hit_bounds = match axis {
+                        Axis::Horizontal => LogicalRect::new(
+                            cursor - hit_pad,
+                            bounds.y(),
+                            hit_ext,
+                            bounds.height(),
+                        )?,
+                        Axis::Vertical => {
+                            LogicalRect::new(bounds.x(), cursor - hit_pad, bounds.width(), hit_ext)?
+                        }
+                    };
+                    let before_logical = visible[divider_index].0;
+                    let splitter_id = SplitterId::Split {
+                        node: node_id,
+                        index: before_logical,
+                    };
+                    let after_rect = match axis {
+                        Axis::Horizontal => LogicalRect::new(
+                            cursor + sep,
+                            bounds.y(),
+                            extents[next_vi].max(0.0),
+                            bounds.height(),
+                        )?,
+                        Axis::Vertical => LogicalRect::new(
+                            bounds.x(),
+                            cursor + sep,
+                            bounds.width(),
+                            extents[next_vi].max(0.0),
+                        )?,
+                    };
+                    out.splitters.push(SolvedSplitter {
+                        id: splitter_id,
+                        root: root_id,
+                        axis: *axis,
+                        draw_bounds,
+                        hit_bounds,
+                        before_bounds: rect,
+                        after_bounds: after_rect,
+                        operable: policy.allow_resizing && !infeasible,
+                    });
+                    cursor += sep;
+                }
+            }
+
+            for (vi, (_, child)) in visible.iter().enumerate() {
+                solve_node(
+                    tree,
+                    policy,
+                    config,
+                    root_id,
+                    child.node,
+                    allocation,
+                    child_rects[vi],
+                    child_rects[vi].clamp_to(clip),
+                    direction,
+                    metrics,
+                    frozen_grids,
+                    is_floating,
+                    zoom_target,
+                    out,
+                    overflowed,
+                )?;
+            }
+        }
+        NodeKind::Grid {
+            shape,
+            row_weights,
+            col_weights,
+            children,
+        } => {
+            let resolved = frozen_grids
+                .get(&node_id)
+                .copied()
+                .unwrap_or_else(|| resolve_grid_shape(*shape, children.len(), bounds));
+            out.grid_shapes.insert(node_id, resolved);
+
+            let sep = config.splitter_thickness.max(0.0);
+            let avail_w = (bounds.width() - sep * ((resolved.columns - 1) as f64)).max(0.0);
+            let avail_h = (bounds.height() - sep * ((resolved.rows - 1) as f64)).max(0.0);
+
+            let cw = if col_weights.len() == resolved.columns {
+                col_weights.clone()
+            } else {
+                vec![1.0; resolved.columns]
+            };
+            let rw = if row_weights.len() == resolved.rows {
+                row_weights.clone()
+            } else {
+                vec![1.0; resolved.rows]
+            };
+
+            let (col_mins, col_maxs, row_mins, row_maxs) = compute_grid_track_bounds(
+                tree,
+                policy,
+                config,
+                children,
+                resolved,
+                metrics,
+                frozen_grids,
+                bounds,
+            );
+
+            let (col_extents, col_infeasible) = solve_track_extents(
+                avail_w,
+                &cw,
+                &col_mins,
+                &col_maxs,
+                None,
+                config.overflow_policy,
+            );
+            let (row_extents, row_infeasible) = solve_track_extents(
+                avail_h,
+                &rw,
+                &row_mins,
+                &row_maxs,
+                None,
+                config.overflow_policy,
+            );
+            *overflowed |= col_infeasible || row_infeasible;
+
+            // Compute column x positions (mirroring for RTL) and row y positions.
+            let rtl = direction == LayoutDirection::Rtl;
+            let mut col_xs = vec![bounds.x(); resolved.columns];
+            let mut cx = bounds.x();
+            let col_order: Vec<usize> = if rtl {
+                (0..resolved.columns).rev().collect()
+            } else {
+                (0..resolved.columns).collect()
+            };
+            let hit_ext = config.splitter_hit_extent.max(sep);
+            let hit_pad = (hit_ext - sep) * 0.5;
+            for (pos, &c) in col_order.iter().enumerate() {
+                col_xs[c] = cx;
+                cx += col_extents[c].max(0.0);
+                if pos + 1 < col_order.len() {
+                    let next_c = col_order[pos + 1];
+                    let div_idx = c.min(next_c);
+                    let before_bounds =
+                        LogicalRect::new(col_xs[c], bounds.y(), col_extents[c], bounds.height())?;
+                    let after_bounds = LogicalRect::new(
+                        cx + sep,
+                        bounds.y(),
+                        col_extents[next_c],
+                        bounds.height(),
+                    )?;
+                    out.splitters.push(SolvedSplitter {
+                        id: SplitterId::GridTrack {
+                            node: node_id,
+                            axis: Axis::Horizontal,
+                            index: div_idx,
+                        },
+                        root: root_id,
+                        axis: Axis::Horizontal,
+                        draw_bounds: LogicalRect::new(cx, bounds.y(), sep, bounds.height())?,
+                        hit_bounds: LogicalRect::new(
+                            cx - hit_pad,
+                            bounds.y(),
+                            hit_ext,
+                            bounds.height(),
+                        )?,
+                        before_bounds,
+                        after_bounds,
+                        operable: policy.allow_resizing && !col_infeasible,
+                    });
+                    cx += sep;
+                }
+            }
+
+            let mut row_ys = vec![bounds.y(); resolved.rows];
+            let mut ry = bounds.y();
+            for r in 0..resolved.rows {
+                row_ys[r] = ry;
+                ry += row_extents[r].max(0.0);
+                if r + 1 < resolved.rows {
+                    let before_bounds =
+                        LogicalRect::new(bounds.x(), row_ys[r], bounds.width(), row_extents[r])?;
+                    let after_bounds =
+                        LogicalRect::new(bounds.x(), ry + sep, bounds.width(), row_extents[r + 1])?;
+                    out.splitters.push(SolvedSplitter {
+                        id: SplitterId::GridTrack {
+                            node: node_id,
+                            axis: Axis::Vertical,
+                            index: r,
+                        },
+                        root: root_id,
+                        axis: Axis::Vertical,
+                        draw_bounds: LogicalRect::new(bounds.x(), ry, bounds.width(), sep)?,
+                        hit_bounds: LogicalRect::new(
+                            bounds.x(),
+                            ry - hit_pad,
+                            bounds.width(),
+                            hit_ext,
+                        )?,
+                        before_bounds,
+                        after_bounds,
+                        operable: policy.allow_resizing && !row_infeasible,
+                    });
+                    ry += sep;
+                }
+            }
+
+            for (idx, cid) in children.iter().enumerate() {
+                if !tree.is_node_visible(*cid) {
+                    continue;
+                }
+                let r = idx / resolved.columns;
+                let c = idx % resolved.columns;
+                if r >= resolved.rows {
+                    break;
+                }
+                let cell = LogicalRect::new(
+                    col_xs[c],
+                    row_ys[r],
+                    col_extents[c].max(0.0),
+                    row_extents[r].max(0.0),
+                )?;
+                solve_node(
+                    tree,
+                    policy,
+                    config,
+                    root_id,
+                    *cid,
+                    allocation,
+                    cell,
+                    cell.clamp_to(clip),
+                    direction,
+                    metrics,
+                    frozen_grids,
+                    is_floating,
+                    zoom_target,
+                    out,
+                    overflowed,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Solves N weighted tracks within `available` space subject to per-track `mins` and optional `maxs`.
+///
+/// Returns `(extents, infeasible)`, where `infeasible` is `true` whenever `sum(mins) > available`
+/// (whether under [`PaneOverflowPolicy::Clip`] or [`PaneOverflowPolicy::Compress`]).
+pub(crate) fn solve_track_extents(
+    available: f64,
+    weights: &[f64],
+    mins: &[f64],
+    maxs: &[Option<f64>],
+    prefer_central: Option<usize>,
+    overflow: PaneOverflowPolicy,
+) -> (Vec<f64>, bool) {
+    let n = weights.len();
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let available = available.max(0.0);
+    let effective_mins: Vec<f64> = (0..n)
+        .map(|i| {
+            let m = mins[i].max(0.0);
+            maxs[i].map_or(m, |mx| m.min(mx.max(0.0)))
+        })
+        .collect();
+
+    // Overflow-safe check for `sum(effective_mins) > available + 1e-6` even when inputs approach `f64::MAX`.
+    let max_min = effective_mins.iter().copied().fold(0.0_f64, f64::max);
+    let infeasible = if max_min > 0.0 {
+        let scaled_sum: f64 = effective_mins.iter().map(|m| m / max_min).sum();
+        scaled_sum > (available + 1e-6) / max_min
+    } else {
+        false
+    };
+
+    if infeasible {
+        return match overflow {
+            PaneOverflowPolicy::Clip => (effective_mins, true),
+            PaneOverflowPolicy::Compress => {
+                let scaled_sum: f64 = effective_mins.iter().map(|m| m / max_min).sum();
+                let extents = if scaled_sum > 0.0 && max_min > 0.0 {
+                    effective_mins
+                        .into_iter()
+                        .map(|m| available * ((m / max_min) / scaled_sum))
+                        .collect()
+                } else {
+                    vec![0.0; n]
+                };
+                (extents, true)
+            }
+        };
+    }
+
+    // Initial weighted allocation clamped into each track's feasible `[effective_min, max]` box.
+    let weight_sum: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+    let mut extents: Vec<f64> = (0..n)
+        .map(|i| {
+            let raw = if weight_sum > 0.0 {
+                available * (weights[i].max(0.0) / weight_sum)
+            } else {
+                available / (n as f64)
+            };
+            let hi = maxs[i].unwrap_or(f64::INFINITY);
+            raw.clamp(effective_mins[i], hi)
+        })
+        .collect();
+
+    // Direction-aware redistribution: tracks clamped at `min` remain eligible to GROW when `delta > 0`,
+    // and tracks clamped at `max` remain eligible to SHRINK when `delta < 0`.
+    for _ in 0..=(n * 2 + 2) {
+        let current_sum: f64 = extents.iter().sum();
+        let mut delta = available - current_sum;
+        if !delta.is_finite() || delta.abs() <= 1e-7 {
+            break;
+        }
+
+        let can_move = |i: usize, d: f64, exts: &[f64]| -> bool {
+            if d > 0.0 {
+                maxs[i].is_none_or(|mx| exts[i] < mx - 1e-9)
+            } else {
+                exts[i] > effective_mins[i] + 1e-9
+            }
+        };
+
+        // PreferCentral absorbs surplus or yields deficit first if it has capacity in `delta`'s direction.
+        if let Some(ci) = prefer_central
+            && can_move(ci, delta, &extents)
+        {
+            let hi = maxs[ci].unwrap_or(f64::INFINITY);
+            let next = (extents[ci] + delta).clamp(effective_mins[ci], hi);
+            let used = next - extents[ci];
+            extents[ci] = next;
+            delta -= used;
+            if delta.abs() <= 1e-7 {
+                break;
+            }
+        }
+
+        let eligible: Vec<usize> = (0..n).filter(|&i| can_move(i, delta, &extents)).collect();
+        if eligible.is_empty() {
+            break;
+        }
+        let free_weight_sum: f64 = eligible.iter().map(|&i| weights[i].max(0.0)).sum();
+        let free_count = eligible.len();
+        let mut any_progress = false;
+        for &i in &eligible {
+            let share = if free_weight_sum > 0.0 {
+                weights[i].max(0.0) / free_weight_sum
+            } else {
+                1.0 / (free_count as f64)
+            };
+            let hi = maxs[i].unwrap_or(f64::INFINITY);
+            let next = (extents[i] + delta * share).clamp(effective_mins[i], hi);
+            if (next - extents[i]).abs() > 1e-12 {
+                any_progress = true;
+            }
+            extents[i] = next;
+        }
+        if !any_progress {
+            break;
+        }
+    }
+
+    (extents, false)
+}
+
+/// Detects multi-arm orthogonal splitter junctions where horizontal and vertical dividers meet,
+/// preserving topological boundary identity so distinct close parallel tracks never merge.
+fn detect_junctions(tree: &mut SolvedTree, config: &LayoutConfig) {
+    let radius = config.junction_hit_extent.max(config.splitter_hit_extent);
+    let tol = config.splitter_thickness.max(1.0) + 2.0;
+
+    // Collect intersections between horizontal splitters (vertical bars) and vertical splitters (horizontal bars).
+    let mut points: Vec<(LogicalPoint, Vec<usize>)> = Vec::new();
+    for (hi, hs) in tree.splitters.iter().enumerate() {
+        if hs.axis != Axis::Horizontal {
+            continue;
+        }
+        let hx = hs.draw_bounds.center().x();
+        let hy0 = hs.draw_bounds.y();
+        let hy1 = hs.draw_bounds.max().y();
+        for (vi, vs) in tree.splitters.iter().enumerate() {
+            if vs.axis != Axis::Vertical || vs.root != hs.root {
+                continue;
+            }
+            let vy = vs.draw_bounds.center().y();
+            let vx0 = vs.draw_bounds.x();
+            let vx1 = vs.draw_bounds.max().x();
+            if hx >= vx0 - tol && hx <= vx1 + tol && vy >= hy0 - tol && vy <= hy1 + tol {
+                let Ok(pt) = LogicalPoint::new(hx, vy) else {
+                    continue;
+                };
+                // Only merge into an existing cluster if all same-axis arms in the cluster are collinear
+                // with `hi` / `vi` (within 1e-2) — distinct parallel grid/split boundaries keep separate JunctionIds.
+                let collinear_cluster = points.iter_mut().find(|(p, arms)| {
+                    if (p.x() - pt.x()).abs() > tol || (p.y() - pt.y()).abs() > tol {
+                        return false;
+                    }
+                    let h_ok = arms.iter().all(|&a| {
+                        let s = &tree.splitters[a];
+                        s.axis != Axis::Horizontal
+                            || s.id == hs.id
+                            || (s.draw_bounds.center().x() - hx).abs() <= 1e-2
+                    });
+                    let v_ok = arms.iter().all(|&a| {
+                        let s = &tree.splitters[a];
+                        s.axis != Axis::Vertical
+                            || s.id == vs.id
+                            || (s.draw_bounds.center().y() - vy).abs() <= 1e-2
+                    });
+                    h_ok && v_ok
+                });
+                if let Some((_, arms)) = collinear_cluster {
+                    if !arms.contains(&hi) {
+                        arms.push(hi);
+                    }
+                    if !arms.contains(&vi) {
+                        arms.push(vi);
+                    }
+                } else {
+                    points.push((pt, vec![hi, vi]));
+                }
+            }
+        }
+    }
+
+    let half = radius * 0.5;
+    for (pt, arm_indices) in points {
+        let Some(&first_idx) = arm_indices.first() else {
+            continue;
+        };
+        let root = tree.splitters[first_idx].root;
+        let has_horizontal = arm_indices
+            .iter()
+            .any(|&i| tree.splitters[i].axis == Axis::Horizontal);
+        let has_vertical = arm_indices
+            .iter()
+            .any(|&i| tree.splitters[i].axis == Axis::Vertical);
+        if !has_horizontal || !has_vertical {
+            continue;
+        }
+        let operable = arm_indices.iter().all(|&i| tree.splitters[i].operable);
+        let arms: Vec<SplitterId> = arm_indices.iter().map(|&i| tree.splitters[i].id).collect();
+        let Ok(hit_bounds) = LogicalRect::new(pt.x() - half, pt.y() - half, radius, radius) else {
+            continue;
+        };
+        tree.junctions.push(SolvedJunction {
+            id: JunctionId::new(root, arms),
+            hit_bounds,
+            has_horizontal,
+            has_vertical,
+            operable,
+        });
+    }
+}
+
+pub(crate) fn should_show_tab_bar(visibility: TabBarVisibility, visible_count: usize) -> bool {
+    match visibility {
+        TabBarVisibility::Always => true,
+        TabBarVisibility::AutoHideSingle => visible_count > 1,
+        TabBarVisibility::Hidden => false,
+    }
+}
+
+fn apply_content_insets(rect: LogicalRect, insets: ChromeInsets) -> Result<LogicalRect, DockError> {
+    Ok(LogicalRect::new(
+        rect.x() + insets.left.max(0.0),
+        rect.y() + insets.top.max(0.0) + insets.header_height.max(0.0),
+        (rect.width() - insets.horizontal()).max(0.0),
+        (rect.height() - insets.vertical()).max(0.0),
+    )?)
+}
+
+/// Computes the 5-way local drop-guide cluster centered inside `node_bounds`.
+pub(crate) fn build_local_drop_guides(
+    node: NodeId,
+    root: RootId,
+    node_bounds: LogicalRect,
+    config: &LayoutConfig,
+    direction: LayoutDirection,
+    allow_split: bool,
+    allow_center: bool,
+) -> DropGuideCluster {
+    let btn = config.guide_button_extent.max(12.0);
+    let gap = config.guide_gap.max(2.0);
+    let step = btn + gap;
+    let center = node_bounds.center();
+    let half = btn * 0.5;
+    let mk =
+        |cx: f64, cy: f64| LogicalRect::new(cx - half, cy - half, btn, btn).unwrap_or(node_bounds);
+    let preview = |zone: DropZone| compute_zone_preview(node_bounds, zone, direction);
+
+    let (left_x, right_x) = match direction {
+        LayoutDirection::Ltr => (center.x() - step, center.x() + step),
+        LayoutDirection::Rtl => (center.x() + step, center.x() - step),
+    };
+
+    let buttons = vec![
+        DropGuideButton {
+            zone: DropZone::Center,
+            bounds: mk(center.x(), center.y()),
+            preview_bounds: preview(DropZone::Center),
+            active: false,
+            enabled: allow_center,
+        },
+        DropGuideButton {
+            zone: DropZone::Left,
+            bounds: mk(left_x, center.y()),
+            preview_bounds: preview(DropZone::Left),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Right,
+            bounds: mk(right_x, center.y()),
+            preview_bounds: preview(DropZone::Right),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Top,
+            bounds: mk(center.x(), center.y() - step),
+            preview_bounds: preview(DropZone::Top),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Bottom,
+            bounds: mk(center.x(), center.y() + step),
+            preview_bounds: preview(DropZone::Bottom),
+            active: false,
+            enabled: allow_split,
+        },
+    ];
+
+    DropGuideCluster {
+        scope: GuideClusterScope::LocalNode(node),
+        root: Some(root),
+        buttons,
+    }
+}
+
+/// Computes the 4-way outer root-edge drop-guide cluster anchored to `root_bounds`.
+pub(crate) fn build_outer_root_guides(
+    root: RootId,
+    root_bounds: LogicalRect,
+    config: &LayoutConfig,
+    direction: LayoutDirection,
+    allow_split: bool,
+) -> DropGuideCluster {
+    let btn = config.guide_button_extent.max(12.0);
+    let half = btn * 0.5;
+    let inset = config.guide_outer_inset.max(half + 2.0);
+    let center = root_bounds.center();
+    let mk =
+        |cx: f64, cy: f64| LogicalRect::new(cx - half, cy - half, btn, btn).unwrap_or(root_bounds);
+    let (left_x, right_x) = match direction {
+        LayoutDirection::Ltr => (root_bounds.x() + inset, root_bounds.max().x() - inset),
+        LayoutDirection::Rtl => (root_bounds.max().x() - inset, root_bounds.x() + inset),
+    };
+
+    let buttons = vec![
+        DropGuideButton {
+            zone: DropZone::Left,
+            bounds: mk(left_x, center.y()),
+            preview_bounds: compute_outer_preview(root_bounds, DockSide::Left, direction),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Right,
+            bounds: mk(right_x, center.y()),
+            preview_bounds: compute_outer_preview(root_bounds, DockSide::Right, direction),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Top,
+            bounds: mk(center.x(), root_bounds.y() + inset),
+            preview_bounds: compute_outer_preview(root_bounds, DockSide::Top, direction),
+            active: false,
+            enabled: allow_split,
+        },
+        DropGuideButton {
+            zone: DropZone::Bottom,
+            bounds: mk(center.x(), root_bounds.max().y() - inset),
+            preview_bounds: compute_outer_preview(root_bounds, DockSide::Bottom, direction),
+            active: false,
+            enabled: allow_split,
+        },
+    ];
+
+    DropGuideCluster {
+        scope: GuideClusterScope::OuterRoot(root),
+        root: Some(root),
+        buttons,
+    }
+}
+
+/// Computes the half-rect preview for dropping into `zone` of `bounds`.
+#[must_use]
+pub(crate) fn compute_zone_preview(
+    bounds: LogicalRect,
+    zone: DropZone,
+    direction: LayoutDirection,
+) -> LogicalRect {
+    let half_w = bounds.width() * 0.5;
+    let half_h = bounds.height() * 0.5;
+    match zone {
+        DropZone::Center => bounds,
+        DropZone::Left | DropZone::Right => {
+            let physical = zone.side().expect("directional zone").physical(direction);
+            match physical {
+                DockSide::Left => LogicalRect::new(bounds.x(), bounds.y(), half_w, bounds.height())
+                    .unwrap_or(bounds),
+                _ => LogicalRect::new(bounds.x() + half_w, bounds.y(), half_w, bounds.height())
+                    .unwrap_or(bounds),
+            }
+        }
+        DropZone::Top => {
+            LogicalRect::new(bounds.x(), bounds.y(), bounds.width(), half_h).unwrap_or(bounds)
+        }
+        DropZone::Bottom => {
+            LogicalRect::new(bounds.x(), bounds.y() + half_h, bounds.width(), half_h)
+                .unwrap_or(bounds)
+        }
+    }
+}
+
+/// Computes the 25% outer-edge preview for dropping on `side` of `root_bounds`.
+#[must_use]
+pub(crate) fn compute_outer_preview(
+    bounds: LogicalRect,
+    side: DockSide,
+    direction: LayoutDirection,
+) -> LogicalRect {
+    let quarter_w = bounds.width() * 0.25;
+    let quarter_h = bounds.height() * 0.25;
+    match side.physical(direction) {
+        DockSide::Left => {
+            LogicalRect::new(bounds.x(), bounds.y(), quarter_w, bounds.height()).unwrap_or(bounds)
+        }
+        DockSide::Right => LogicalRect::new(
+            bounds.max().x() - quarter_w,
+            bounds.y(),
+            quarter_w,
+            bounds.height(),
+        )
+        .unwrap_or(bounds),
+        DockSide::Top => {
+            LogicalRect::new(bounds.x(), bounds.y(), bounds.width(), quarter_h).unwrap_or(bounds)
+        }
+        DockSide::Bottom => LogicalRect::new(
+            bounds.x(),
+            bounds.max().y() - quarter_h,
+            bounds.width(),
+            quarter_h,
+        )
+        .unwrap_or(bounds),
+    }
+}

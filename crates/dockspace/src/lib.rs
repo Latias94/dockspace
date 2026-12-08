@@ -1,122 +1,80 @@
-//! Renderer-neutral docking layouts for Rust editor UIs.
+//! Renderer-neutral docking layout, constraint solver, gesture, and multiview engine (`v0.3.0`).
 //!
-//! Compose panes, tabs, splits, shared-track grids and floating groups while keeping pane content in
-//! your application. Dockspace owns layout and interaction state; your host
-//! supplies measurements, drawing, input and presentation results.
-//!
-//! # Start with a layout
-//!
-//! ```
-//! use dockspace::model::{
-//!     DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-//!     ItemId, RootId, SurfaceId,
-//! };
-//! use dockspace::policy::DockPolicy;
-//! use dockspace::runtime::DockspaceSession;
-//!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
-//!         SurfaceId::new(1),
-//!         DockspaceRootLayout::new(
-//!             RootId::new(1),
-//!             DockspaceNode::central_tabs([ItemId::new(1), ItemId::new(2)]),
-//!         ),
-//!     )])?;
-//!     let session = DockspaceSession::from_layout(layout, DockPolicy::default())?;
-//!     assert!(session.view().item(ItemId::new(1)).is_some());
-//!     Ok(())
-//! }
-//! ```
-//!
-//! # Connect your host
-//!
-//! - [`model`] defines stable item identities, layouts and read-only views.
-//! - [`policy`] controls docking, closing and resizing permissions.
-//! - [`host`] provides the ergonomic three-tier integration kit for third-party
-//!   UI frameworks (owned `'static` display lists, typed paint visitors,
-//!   [`host::LogicalHost`], and shared native multiview helpers).
-//! - [`runtime::DockspaceSession`] exposes the complete low-level host-frame,
-//!   bounded-storage, and native-window protocol.
-//! - [`close`] supports immediate decisions and deferred approval while saving.
-//!
-//! A host executes the returned surface program, commits the frame and reports
-//! whether that exact output was presented or dropped. A logical surface need
-//! not be an OS window. Native window operations are explicit host requests.
-//! The core owns no renderer, event loop, UI framework or async runtime.
-//!
-//! The default `motion` feature provides interruptible presentation geometry;
-//! custom hosts supply its clock and schedule frames. Enable `serde` for layout
-//! documents with stable application keys. Pane data and file storage remain
-//! application-owned.
-//!
-//! Start with the [layout commands example], then follow the [engine host guide]
-//! for rendering, input, native windows and output settlement. For an existing
-//! UI integration, see [`egui_dockspace`] or [`dockspace_winit`].
-//!
-//! [layout commands example]: https://github.com/Latias94/dockspace/blob/main/crates/dockspace/examples/layout_commands.rs
-//! [engine host guide]: https://github.com/Latias94/dockspace/blob/main/crates/dockspace/docs/guide.md
-//! [`egui_dockspace`]: https://docs.rs/egui_dockspace
-//! [`dockspace_winit`]: https://docs.rs/dockspace_winit
+//! `dockspace` owns spatial topology, sizing constraints, 5-way drop-guide targeting,
+//! collapsible edge docks, temporary zoom, contained floating windows, deferred async close
+//! approval, analytic spring/tween layout motion, external-key persistence, and a clean
+//! Dear ImGui-style multi-viewport protocol — while leaving widget rendering, chrome skinning,
+//! popups, focus, and text shaping to the host UI framework (such as `gpui-kit`, `egui`, or `ratatui`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(test)]
-extern crate self as dockspace;
-
 pub mod close;
-mod engine;
+mod dockspace;
+pub mod error;
+pub mod events;
 pub mod geometry;
-mod graph;
-pub mod host;
-mod ids;
-mod input;
-mod interaction;
+pub mod ids;
+pub mod interaction;
+pub mod layout;
 pub mod model;
 #[cfg(feature = "motion")]
 #[cfg_attr(docsrs, doc(cfg(feature = "motion")))]
 pub mod motion;
-#[cfg(any(feature = "serde", test))]
-mod persistence;
-mod platform;
+#[cfg(feature = "multiview")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multiview")))]
+pub mod multiview;
+#[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+pub mod persistence;
 pub mod policy;
-mod presentation;
-pub mod runtime;
+pub mod resize;
+mod tree;
 
-#[cfg(test)]
-mod behavior_tests;
-
-#[doc(hidden)]
-mod public_boundary_contracts {
-    //! Raw reducer, scene, provider and ingress protocols remain private even
-    //! when every crate feature is enabled.
-    //!
-    //! ```compile_fail
-    //! use dockspace::engine::DockEngine;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::graph::Workspace;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::ids::NodeId;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::presentation::scene::SurfaceSceneStamp;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::platform::provider::PlatformObservationLease;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::persistence::snapshot::WorkspaceSnapshot;
-    //! ```
-    //!
-    //! ```compile_fail
-    //! use dockspace::close::plan::ClosePlanPhase;
-    //! ```
-}
+pub use close::{
+    CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope,
+};
+pub use dockspace::Dockspace;
+pub use error::DockError;
+pub use events::{DockEffect, DockEvent};
+pub use geometry::{
+    Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, GeometryError,
+    LayoutDirection, LogicalPoint, LogicalRect, LogicalSize, PaneSizing, PaneSizingBuilder,
+    PaneSizingError, PhysicalPoint, PhysicalRect, PhysicalSize, ResizeEdge, ScaleFactor,
+};
+pub use ids::{
+    CloseRequestId, CloseToken, FloatingId, ItemId, JunctionId, MAIN_ROOT, MAIN_SURFACE, NodeId,
+    RootId, SplitterId, SurfaceId, TabKey,
+};
+pub use interaction::{
+    DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
+    ExternalDragPreview, ExternalDropTarget, TabDropSlot,
+};
+pub use layout::{
+    ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
+    GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape, SolvedEdgeDock,
+    SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter, SolvedTabs,
+    SolvedTree, SurfaceLayout, TabGapIndicator, resolve_grid_shape,
+};
+pub use model::{
+    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
+    ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo, ZoomTarget,
+};
+#[cfg(feature = "motion")]
+pub use motion::{
+    CubicBezier, Curve, CurveError, MotionFrame, MotionMode, MotionPreference, MotionSettings,
+    RectMotion, RectMotionSample, RectVelocity, Transition,
+};
+#[cfg(feature = "multiview")]
+pub use multiview::{DesktopDragInput, MonitorWorkArea, ViewportSnapshot};
+#[cfg(feature = "serde")]
+pub use persistence::{
+    DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, ExternalKey, ItemKeyMap, RestoreReport,
+    UnknownKeyPolicy,
+};
+pub use policy::{
+    ClosePolicy, DockClassId, DockPolicy, ItemPolicyRule, LayoutConfig, PaneOverflowPolicy,
+    ResizePropagation, TabBarVisibility,
+};
+pub use resize::{SplitterAdjustment, SplitterRange};

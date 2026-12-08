@@ -1,362 +1,179 @@
+//! Strongly typed, monotonic session identities for docking entities.
+
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::num::NonZeroU64;
 
-slotmap::new_key_type! {
-    /// Generational identifier for a node in the live workspace graph.
-    ///
-    /// Runtime node identifiers are deliberately not persistent identities.
-    pub struct NodeId;
-}
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
-/// Process-unique authority domain of one independently constructed engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct EngineAuthorityDomainId(u64);
+use crate::geometry::Axis;
 
-impl EngineAuthorityDomainId {
-    pub(crate) fn mint() -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .ok()
-        .map(Self)
-    }
-
-    /// Returns the process-local diagnostic representation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn new_for_test(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-/// Opaque identity of one non-replayable host presentation attempt.
-///
-/// The serial is process-local and exists only to prevent tickets and adapter
-/// sidecars from being spliced across independently prepared host frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HostPresentationAttemptId {
-    authority_domain: EngineAuthorityDomainId,
-    serial: u64,
-}
-
-impl HostPresentationAttemptId {
-    pub(crate) const fn mint(authority_domain: EngineAuthorityDomainId, serial: u64) -> Self {
-        Self {
-            authority_domain,
-            serial,
-        }
-    }
-
-    /// Returns the engine authority domain which minted this attempt.
-    #[must_use]
-    pub const fn authority_domain(self) -> EngineAuthorityDomainId {
-        self.authority_domain
-    }
-
-    /// Returns the process-local diagnostic serial.
-    #[must_use]
-    pub const fn serial(self) -> u64 {
-        self.serial
-    }
-}
-
-macro_rules! stable_id {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-        #[repr(transparent)]
-        pub struct $name(u64);
+macro_rules! define_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+        #[cfg_attr(feature = "serde", serde(transparent))]
+        pub struct $name(NonZeroU64);
 
         impl $name {
-            /// Creates an identifier from its stable numeric representation.
+            /// Creates a new identifier from a nonzero integer.
+            ///
+            /// # Panics
+            ///
+            /// Panics if `raw == 0`.
             #[must_use]
-            pub const fn new(value: u64) -> Self {
-                Self(value)
+            pub const fn new(raw: u64) -> Self {
+                match NonZeroU64::new(raw) {
+                    Some(nz) => Self(nz),
+                    None => panic!("dockspace identifier must be nonzero"),
+                }
             }
 
-            /// Returns the stable numeric representation.
+            /// Creates an identifier from a nonzero value if `raw != 0`.
+            #[must_use]
+            pub const fn try_new(raw: u64) -> Option<Self> {
+                match NonZeroU64::new(raw) {
+                    Some(nz) => Some(Self(nz)),
+                    None => None,
+                }
+            }
+
+            /// Creates an identifier from a [`NonZeroU64`].
+            #[must_use]
+            pub const fn from_nonzero(raw: NonZeroU64) -> Self {
+                Self(raw)
+            }
+
+            /// Returns the underlying nonzero integer.
             #[must_use]
             pub const fn get(self) -> u64 {
-                self.0
+                self.0.get()
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.0)
             }
         }
 
         impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(formatter)
-            }
-        }
-
-        impl From<u64> for $name {
-            fn from(value: u64) -> Self {
-                Self::new(value)
-            }
-        }
-
-        impl From<$name> for u64 {
-            fn from(value: $name) -> Self {
-                value.get()
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
             }
         }
     };
 }
 
-stable_id!(ItemId, "Stable application identity for dockable content.");
+define_id!(
+    ItemId,
+    "Stable application-owned identifier for one dockable pane item."
+);
+define_id!(
+    NodeId,
+    "Session-scoped monotonic identifier for one layout tree node (Pane, Tabs, Split, or Grid)."
+);
+define_id!(
+    RootId,
+    "Stable identifier for one docking root (main area, edge dock, or floating root)."
+);
+define_id!(
+    SurfaceId,
+    "Stable identifier for one logical docking surface (main window or pop-out window)."
+);
+define_id!(
+    FloatingId,
+    "Stable identifier for one contained floating presentation inside a surface."
+);
+define_id!(
+    CloseRequestId,
+    "Monotonic identifier for a pending asynchronous close plan."
+);
+define_id!(
+    CloseToken,
+    "Single-use approval token minted for one item inside a pending close plan."
+);
 
-/// Identity of one direct child in a tab group.
-///
-/// A content tab retains its application's [`ItemId`]. A layout tab identifies
-/// its complete child layout independently of that layout's selected content.
-/// Layout keys are session-local and are not persistent application identities.
-/// A key identifies a tab; prepared actions separately prove its current owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TabKey(pub(crate) TabContent);
+/// Default main surface identifier (`SurfaceId::new(1)`).
+pub const MAIN_SURFACE: SurfaceId = SurfaceId::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum TabContent {
+/// Default main root identifier (`RootId::new(1)`).
+pub const MAIN_ROOT: RootId = RootId::new(1);
+
+/// Identifies a direct member of a `Tabs` container: either an application item
+/// or a nested structural layout tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum TabKey {
+    /// Direct application pane item.
     Item(ItemId),
+    /// Complete nested layout subtree presented as one named tab.
     Layout(NodeId),
 }
 
 impl TabKey {
-    /// Identifies a tab containing one real application item.
-    #[must_use]
-    pub const fn for_item(item: ItemId) -> Self {
-        Self(TabContent::Item(item))
-    }
-
-    /// Returns the application item when this tab directly contains one.
-    ///
-    /// A layout tab has no representative item. Its descendants remain real
-    /// application items with their own content and focus identities.
+    /// Returns the item identifier if this tab is a direct item.
     #[must_use]
     pub const fn item(self) -> Option<ItemId> {
-        match self.0 {
-            TabContent::Item(item) => Some(item),
-            TabContent::Layout(_) => None,
+        match self {
+            Self::Item(item) => Some(item),
+            Self::Layout(_) => None,
         }
     }
 
-    /// Returns whether this tab owns a complete child layout.
+    /// Returns the nested container node identifier if this tab is a layout tab.
     #[must_use]
-    pub const fn is_layout(self) -> bool {
-        matches!(self.0, TabContent::Layout(_))
-    }
-
-    pub(crate) const fn for_layout(node: NodeId) -> Self {
-        Self(TabContent::Layout(node))
-    }
-
-    pub(crate) const fn layout(self) -> Option<NodeId> {
-        match self.0 {
-            TabContent::Item(_) => None,
-            TabContent::Layout(node) => Some(node),
+    pub const fn layout_node(self) -> Option<NodeId> {
+        match self {
+            Self::Item(_) => None,
+            Self::Layout(node) => Some(node),
         }
     }
 }
 
 impl From<ItemId> for TabKey {
     fn from(item: ItemId) -> Self {
-        Self::for_item(item)
+        Self::Item(item)
     }
 }
 
-/// Opaque identity of a structural node in one live layout session.
-///
-/// A key can be read from a layout view; it grants no mutation authority. Splits,
-/// merges, restoration and replacement may retire it. Persist application item
-/// keys or layout declarations instead of retaining node keys across sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeKey(pub(crate) NodeId);
-
-stable_id!(RootId, "Stable identity for a docking graph root.");
-stable_id!(
-    SurfaceId,
-    "Stable identity for a logical presentation surface."
-);
-stable_id!(
-    FloatingPresentationId,
-    "Stable identity for a contained floating presentation."
-);
-
-/// Durable monotonic counters for core-minted presentation identities.
-///
-/// A complete dockspace document persists this state alongside its graph and
-/// external item map. Bare workspace snapshots deliberately omit it and start
-/// a new allocator lineage from their live identities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct PresentationIdentityFrontier {
-    last_surface: u64,
-    last_root: u64,
-    last_floating: u64,
+/// Structural identity of one resizable divider inside a [`crate::Dockspace`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SplitterId {
+    /// Divider between `index` and `index + 1` in a `Split` container.
+    Split {
+        /// Owning split container node.
+        node: NodeId,
+        /// Zero-based divider ordinal (`0..children.len() - 1`).
+        index: usize,
+    },
+    /// Shared row or column divider inside a `Grid` container.
+    GridTrack {
+        /// Owning grid container node.
+        node: NodeId,
+        /// Track axis (`Horizontal` = divider between columns; `Vertical` = divider between rows).
+        axis: Axis,
+        /// Zero-based divider ordinal (`0..tracks - 1`).
+        index: usize,
+    },
 }
 
-impl PresentationIdentityFrontier {
-    pub(crate) const fn empty() -> Self {
-        Self::from_counters(0, 0, 0)
-    }
+/// Canonical identity of a multi-arm splitter junction where orthogonal dividers meet.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JunctionId {
+    /// Root owning all incident arms.
+    pub root: RootId,
+    /// Sorted unique incident splitter arms (always at least one horizontal and one vertical).
+    pub arms: Vec<SplitterId>,
+}
 
-    pub(crate) const fn from_counters(
-        last_surface: u64,
-        last_root: u64,
-        last_floating: u64,
-    ) -> Self {
-        Self {
-            last_surface,
-            last_root,
-            last_floating,
-        }
-    }
-
-    /// Returns the greatest surface identity observed or retired in this lineage.
+impl JunctionId {
+    /// Creates a canonical junction identifier by sorting and deduplicating incident arms.
     #[must_use]
-    pub const fn last_surface(self) -> u64 {
-        self.last_surface
-    }
-
-    /// Returns the greatest root identity observed or retired in this lineage.
-    #[must_use]
-    pub const fn last_root(self) -> u64 {
-        self.last_root
-    }
-
-    /// Returns the greatest contained-floating identity observed or retired.
-    #[must_use]
-    pub const fn last_floating(self) -> u64 {
-        self.last_floating
-    }
-
-    pub(crate) fn observe_surface(&mut self, surface: SurfaceId) {
-        self.last_surface = self.last_surface.max(surface.get());
-    }
-
-    pub(crate) fn observe_root(&mut self, root: RootId) {
-        self.last_root = self.last_root.max(root.get());
-    }
-
-    pub(crate) fn observe_floating(&mut self, floating: FloatingPresentationId) {
-        self.last_floating = self.last_floating.max(floating.get());
-    }
-
-    pub(crate) fn merge(&mut self, other: Self) {
-        self.last_surface = self.last_surface.max(other.last_surface);
-        self.last_root = self.last_root.max(other.last_root);
-        self.last_floating = self.last_floating.max(other.last_floating);
-    }
-
-    pub(crate) fn reserve_surface(&mut self) -> Option<SurfaceId> {
-        let next = self.last_surface.checked_add(1)?;
-        self.last_surface = next;
-        Some(SurfaceId::new(next))
-    }
-
-    pub(crate) fn reserve_root(&mut self) -> Option<RootId> {
-        let next = self.last_root.checked_add(1)?;
-        self.last_root = next;
-        Some(RootId::new(next))
-    }
-
-    pub(crate) fn reserve_floating(&mut self) -> Option<FloatingPresentationId> {
-        let next = self.last_floating.checked_add(1)?;
-        self.last_floating = next;
-        Some(FloatingPresentationId::new(next))
+    pub fn new(root: RootId, mut arms: Vec<SplitterId>) -> Self {
+        arms.sort();
+        arms.dedup();
+        Self { root, arms }
     }
 }
-
-stable_id!(
-    StableInputSourceId,
-    "Stable diagnostic identity for one producer of reducer inputs."
-);
-
-macro_rules! transient_counter_id {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        #[repr(transparent)]
-        pub struct $name(u64);
-
-        impl $name {
-            /// Creates a typed counter from its runtime representation.
-            #[must_use]
-            pub const fn new(value: u64) -> Self {
-                Self(value)
-            }
-
-            /// Returns the runtime counter representation.
-            #[must_use]
-            #[allow(dead_code, reason = "Internal identity macros provide inspection for protocol tests; production uses only each domain's required operations")]
-            pub const fn get(self) -> u64 {
-                self.0
-            }
-
-            /// Advances the counter without wrapping.
-            #[must_use]
-            pub const fn checked_next(self) -> Option<Self> {
-                match self.0.checked_add(1) {
-                    Some(value) => Some(Self(value)),
-                    None => None,
-                }
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(formatter)
-            }
-        }
-    };
-}
-
-transient_counter_id!(
-    WorkspaceEpoch,
-    "Runtime epoch invalidating state derived from a replaced workspace."
-);
-transient_counter_id!(
-    WorkspaceRevision,
-    "Runtime revision invalidating inputs derived from older workspace or policy state."
-);
-transient_counter_id!(
-    InputSequence,
-    "Monotonic sequence assigned by the engine's single input writer."
-);
-transient_counter_id!(
-    ReducerTickId,
-    "Monotonic causal boundary assigned by the engine reducer."
-);
-transient_counter_id!(
-    NativeCreateSagaId,
-    "Monotonic identity of one native tear-off creation saga."
-);
-
-/// Core-minted causal position within one [`ReducerTickId`].
-///
-/// The ordinal is only meaningful together with its reducer tick. It is
-/// exposed for observation and trace comparison but is never accepted back as
-/// authority by the reducer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct ReducerCausalOrdinal(u64);
-
-impl ReducerCausalOrdinal {
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the frame-local protocol representation.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-transient_counter_id!(
-    SourceSequence,
-    "Monotonic sequence assigned by one session-owned semantic input writer."
-);

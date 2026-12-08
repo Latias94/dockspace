@@ -1,0 +1,360 @@
+//! Thin framework-agnostic OS desktop probing and window-control primitives over `raw-window-handle`.
+//!
+//! Enables Dear ImGui-parity live OS tear-off and cross-window docking for **unforked**
+//! UI frameworks (`gpui-pre`, `gpui-fast`, `winit`, etc.) by isolating the minimal platform
+//! calls behind a single tiny leaf crate while keeping `dockspace` core 100% `#![forbid(unsafe_code)]`.
+//!
+//! Borrow a [`WindowHandle`] from the live window owner with
+//! [`HasWindowHandle::window_handle`](raw_window_handle::HasWindowHandle::window_handle).
+//! Its lifetime guarantees that pointer-backed handles stay valid through each call.
+//! Native numeric window IDs can become stale independently of the borrow.
+//!
+//! Desktop coordinates are global and top-left based. [`PlatformCapabilities::desktop_coordinates_are_logical`]
+//! indicates whether their units are `AppKit` logical points (1:1 with GPUI `Pixels`) or physical
+//! pixels (Win32 and X11). Positions can be negative on displays left of or above the primary display.
+//!
+//! # Platform support
+//!
+//! - **Windows (Win32)**: full support (`GetCursorPos`, `SetWindowPos`, `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`,
+//!   `EnumWindows` Z-order hit-testing, `EnumDisplayMonitors` + `GetDpiForMonitor`).
+//! - **macOS (`AppKit`)**: full support (`NSEvent::mouseLocation`, `NSWindow::setFrameOrigin`,
+//!   `setIgnoresMouseEvents`, `windowNumberAtPoint:belowWindowWithWindowNumber:`, `NSScreen`).
+//!   `AppKit` entry points require the main thread. Off-thread queries return `None` or an
+//!   empty monitor list, and mutations return `false`.
+//! - **Linux X11 (`feature = "x11"`)**: full support (`query_pointer`, `configure_window`,
+//!   `XShape` 1.1 empty input region, `QueryTree`, `RandR`).
+//! - **Wayland / WASM / other**: reports [`PlatformCapabilities::default()`],
+//!   so hosts gracefully fall back to contained floating and programmatic pop-out windows.
+
+#![warn(missing_docs)]
+
+use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize};
+use raw_window_handle::WindowHandle;
+
+#[cfg(any(target_os = "macos", test))]
+mod coords;
+
+#[cfg(target_os = "windows")]
+mod win32;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+mod x11;
+
+/// Opaque copyable identity for a native OS window handle (HWND / `NSWindow` number / X11 XID).
+///
+/// The key holds only the platform ID, which can outlive the window and can be reused by the OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NativeWindowKey(u64);
+
+impl NativeWindowKey {
+    /// Creates a key from an opaque platform integer handle.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying opaque platform handle integer.
+    #[must_use]
+    pub const fn as_raw(self) -> u64 {
+        self.0
+    }
+
+    /// Extracts a key from a borrowed [`WindowHandle`], if supported on this OS.
+    #[must_use]
+    pub fn from_handle(handle: WindowHandle<'_>) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            win32::window_key(handle)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::window_key(handle)
+        }
+        #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+        {
+            x11::window_key(handle)
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            all(unix, not(target_os = "macos"), feature = "x11")
+        )))]
+        {
+            let _ = handle;
+            None
+        }
+    }
+}
+
+/// Capabilities actually available on the current runtime platform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PlatformCapabilities {
+    /// Can query global desktop cursor coordinates across monitors.
+    pub desktop_cursor: bool,
+    /// Can move and position OS windows programmatically in desktop coordinates.
+    pub window_move: bool,
+    /// Can toggle hit-test passthrough and non-activating mode on a provisional preview window.
+    pub passthrough: bool,
+    /// Can query the topmost OS window at a desktop coordinate while skipping excluded preview handles.
+    pub z_order_hit_test: bool,
+    /// Can enumerate monitor work areas and per-monitor DPI scales.
+    pub monitor_work_areas: bool,
+    /// Desktop coordinates use global top-left logical points, 1:1 with GPUI `Pixels`.
+    ///
+    /// This is `true` on macOS `AppKit` and `false` on Win32 and X11, which use physical pixels.
+    pub desktop_coordinates_are_logical: bool,
+}
+
+impl PlatformCapabilities {
+    /// Returns whether all 5 live OS tear-off primitives are available.
+    #[must_use]
+    pub const fn supports_live_tear_off(self) -> bool {
+        self.desktop_cursor
+            && self.window_move
+            && self.passthrough
+            && self.z_order_hit_test
+            && self.monitor_work_areas
+    }
+}
+
+/// Reports the live desktop capabilities supported on this OS / display server.
+#[must_use]
+pub fn capabilities() -> PlatformCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        win32::capabilities()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::capabilities()
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::capabilities()
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        PlatformCapabilities::default()
+    }
+}
+
+/// Queries the cursor in global top-left desktop coordinates, including negative positions.
+#[must_use]
+pub fn desktop_cursor_position() -> Option<PhysicalPoint> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::desktop_cursor_position()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::desktop_cursor_position()
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::desktop_cursor_position()
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        None
+    }
+}
+
+/// Returns the borrowed window's outer frame bounds in desktop coordinates.
+#[must_use]
+pub fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::window_outer_bounds(handle)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::window_outer_bounds(handle)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::window_outer_bounds(handle)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// Returns the borrowed window's drawable client-area origin in desktop coordinates.
+#[must_use]
+pub fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::window_client_origin(handle)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::window_client_origin(handle)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::window_client_origin(handle)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// Moves and optionally resizes a borrowed OS window in desktop units without activating it.
+pub fn move_window(
+    handle: WindowHandle<'_>,
+    outer_origin: PhysicalPoint,
+    outer_size: Option<PhysicalSize>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::move_window(handle, outer_origin, outer_size)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::move_window(handle, outer_origin, outer_size)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::move_window(handle, outer_origin, outer_size)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (handle, outer_origin, outer_size);
+        false
+    }
+}
+
+/// Toggles pointer hit-test passthrough and non-activating style on a provisional preview window.
+pub fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_hit_test_passthrough(handle, passthrough)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_hit_test_passthrough(handle, passthrough)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::set_hit_test_passthrough(handle, passthrough)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (handle, passthrough);
+        false
+    }
+}
+
+/// Shows or hides a borrowed OS window without taking activation focus.
+pub fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_window_visible(handle, visible)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_visible(handle, visible)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::set_window_visible(handle, visible)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (handle, visible);
+        false
+    }
+}
+
+/// Returns the topmost visible OS window at `point` in Z-order, skipping any handle in `exclude`.
+///
+/// Hosts match the returned [`NativeWindowKey`] against their registered `SurfaceId`s;
+/// a `Some(key)` not belonging to the host proves a foreign application window covers `point`.
+#[must_use]
+pub fn window_at_desktop_point(
+    point: PhysicalPoint,
+    exclude: &[NativeWindowKey],
+) -> Option<NativeWindowKey> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::window_at_desktop_point(point, exclude)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::window_at_desktop_point(point, exclude)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::window_at_desktop_point(point, exclude)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (point, exclude);
+        None
+    }
+}
+
+/// Enumerates active displays with their bounds and work areas in desktop units, and backing DPI scales.
+#[must_use]
+pub fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::monitor_work_areas()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::monitor_work_areas()
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::monitor_work_areas()
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        Vec::new()
+    }
+}

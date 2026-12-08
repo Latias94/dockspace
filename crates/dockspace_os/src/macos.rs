@@ -1,0 +1,196 @@
+//! macOS `AppKit` implementation of `dockspace_os` desktop probing and window control.
+
+#![allow(unsafe_code)]
+
+use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
+use raw_window_handle::{RawWindowHandle, WindowHandle};
+
+use crate::coords::{
+    appkit_to_top_left_point, appkit_to_top_left_rect, top_left_to_appkit_point,
+    top_left_to_appkit_rect,
+};
+use crate::{NativeWindowKey, PlatformCapabilities};
+
+fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
+    Some(screens.firstObject()?.frame().size.height)
+}
+
+fn desktop_rect(rect: NSRect, primary_height: f64) -> Option<PhysicalRect> {
+    appkit_to_top_left_rect(
+        (
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        ),
+        primary_height,
+    )
+}
+
+fn extract_ns_window(
+    handle: WindowHandle<'_>,
+    _mtm: MainThreadMarker,
+) -> Option<Retained<NSWindow>> {
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return None;
+    };
+    let view_ptr = h.ns_view.as_ptr().cast::<NSView>();
+    // SAFETY: The borrowed `WindowHandle` guarantees a live `NSView` for this call.
+    // The main-thread marker permits access to the view and its window on this thread.
+    let view = unsafe { view_ptr.as_ref()? };
+    view.window()
+}
+
+pub(crate) fn window_key(handle: WindowHandle<'_>) -> Option<NativeWindowKey> {
+    let mtm = MainThreadMarker::new()?;
+    let window = extract_ns_window(handle, mtm)?;
+    let num = window.windowNumber();
+    u64::try_from(num).ok().map(NativeWindowKey::from_raw)
+}
+
+pub(crate) const fn capabilities() -> PlatformCapabilities {
+    PlatformCapabilities {
+        desktop_cursor: true,
+        window_move: true,
+        passthrough: true,
+        z_order_hit_test: true,
+        monitor_work_areas: true,
+        desktop_coordinates_are_logical: true,
+    }
+}
+
+pub(crate) fn desktop_cursor_position() -> Option<PhysicalPoint> {
+    let mtm = MainThreadMarker::new()?;
+    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
+    let loc = NSEvent::mouseLocation();
+    appkit_to_top_left_point((loc.x, loc.y), primary_height)
+}
+
+pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
+    let mtm = MainThreadMarker::new()?;
+    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
+    let window = extract_ns_window(handle, mtm)?;
+    desktop_rect(window.frame(), primary_height)
+}
+
+pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
+    let mtm = MainThreadMarker::new()?;
+    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
+    let window = extract_ns_window(handle, mtm)?;
+    let content = window.contentRectForFrameRect(window.frame());
+    desktop_rect(content, primary_height).map(PhysicalRect::min)
+}
+
+pub(crate) fn move_window(
+    handle: WindowHandle<'_>,
+    outer_origin: PhysicalPoint,
+    outer_size: Option<PhysicalSize>,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = extract_ns_window(handle, mtm) else {
+        return false;
+    };
+    let Some(primary_height) = primary_screen_height(&NSScreen::screens(mtm)) else {
+        return false;
+    };
+    let size = outer_size.map_or_else(
+        || {
+            let current = window.frame().size;
+            (current.width, current.height)
+        },
+        |size| (size.width().max(1.0), size.height().max(1.0)),
+    );
+    let (x, y, width, height) = top_left_to_appkit_rect(outer_origin, size, primary_height);
+    let origin = NSPoint::new(x, y);
+    if outer_size.is_some() {
+        let frame = NSRect::new(origin, NSSize::new(width, height));
+        window.setFrame_display(frame, true);
+    } else {
+        window.setFrameOrigin(origin);
+    }
+    true
+}
+
+pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = extract_ns_window(handle, mtm) else {
+        return false;
+    };
+    window.setIgnoresMouseEvents(passthrough);
+    true
+}
+
+pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = extract_ns_window(handle, mtm) else {
+        return false;
+    };
+    if visible {
+        window.orderFrontRegardless();
+    } else {
+        window.orderOut(None);
+    }
+    true
+}
+
+pub(crate) fn window_at_desktop_point(
+    point: PhysicalPoint,
+    exclude: &[NativeWindowKey],
+) -> Option<NativeWindowKey> {
+    let mtm = MainThreadMarker::new()?;
+    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
+    let (x, y) = top_left_to_appkit_point(point, primary_height);
+    let appkit_pt = NSPoint::new(x, y);
+    let mut below: isize = 0;
+    for _ in 0..32 {
+        let num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(appkit_pt, below, mtm);
+        if num <= 0 {
+            return None;
+        }
+        let Ok(raw) = u64::try_from(num) else {
+            return None;
+        };
+        let key = NativeWindowKey::from_raw(raw);
+        if !exclude.contains(&key) {
+            return Some(key);
+        }
+        below = num;
+    }
+    None
+}
+
+pub(crate) fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(primary_height) = primary_screen_height(&screens) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, screen) in screens.iter().enumerate() {
+        let scale = ScaleFactor::new(screen.backingScaleFactor())
+            .unwrap_or_else(|_| ScaleFactor::new(1.0).expect("1.0"));
+        if let (Some(bounds), Some(work_area)) = (
+            desktop_rect(screen.frame(), primary_height),
+            desktop_rect(screen.visibleFrame(), primary_height),
+        ) {
+            out.push(MonitorWorkArea::logical_desktop(
+                work_area,
+                bounds,
+                scale,
+                idx == 0,
+            ));
+        }
+    }
+    out
+}
