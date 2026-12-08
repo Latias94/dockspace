@@ -454,6 +454,14 @@ impl WorkbenchShell {
             let _ = ws.activate_item(editor_main, cx);
         });
 
+        let ws_for_close = workspace.downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(ws) = ws_for_close.upgrade() {
+                ws.update(cx, DockWorkspace::close_all_pop_out_windows);
+            }
+            true
+        });
+
         let ws_clone = workspace.clone();
         let surface_view = cx.new(|cx| DockSurfaceView::new(ws_clone, MAIN_SURFACE, cx));
         Theme::change(
@@ -839,6 +847,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             let bounds = Bounds::centered(None, size(px(1360.0), px(820.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
