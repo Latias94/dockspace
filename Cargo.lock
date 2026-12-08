@@ -1567,6 +1567,7 @@ name = "dockspace_chrome"
 version = "0.3.0"
 dependencies = [
  "dockspace",
+ "proptest",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ use dockspace::{
     DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragCommitOutcome,
     DragModifiers, DragSource, DragUpdate, DropZone, ExternalDragPreview, ExternalDropTarget,
     FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect, ResizeEdge, RootId, SolvedTabs,
+    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, ResizeEdge, RootId, SolvedTabs,
     SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
     ZoomTarget,
 };
@@ -25,8 +25,8 @@ use gpui::{
 };
 
 use crate::multiview_bridge::{
-    SurfaceWindowRegistry, logical_to_bounds, point_to_logical, pop_out_window_options,
-    provisional_window_options,
+    SurfaceWindowRegistry, desktop_coordinates_are_logical, logical_rect_to_desktop_rect,
+    logical_to_bounds, point_to_logical, pop_out_window_options, provisional_window_options,
 };
 #[cfg(feature = "native-multiview")]
 use crate::multiview_bridge::{
@@ -273,17 +273,32 @@ impl DockWorkspace {
                 }
             });
 
-            // Intercept Escape ahead of keybindings / InputState while a dockspace gesture is active.
+            // Intercept Escape and guard non-Escape keystrokes while a dockspace gesture is active
+            // on a window belonging to this workspace (preventing hotkeys/bare keys from leaking
+            // into underlying panels mid-drag or cancelling gestures in unrelated windows).
             let weak_keys = cx.weak_entity();
-            let keystroke_sub = cx.intercept_keystrokes(move |ev, _window, cx| {
-                if ev.keystroke.key == "escape"
-                    && let Some(ws) = weak_keys.upgrade()
-                    && ws.read(cx).has_active_gesture()
-                {
-                    let cancelled = ws.update(cx, Self::cancel_active_gestures);
-                    if cancelled {
+            let keystroke_sub = cx.intercept_keystrokes(move |ev, window, cx| {
+                let Some(ws) = weak_keys.upgrade() else {
+                    return;
+                };
+                let window_id = window.window_handle().window_id();
+                let (belongs_to_workspace, has_any_gesture, is_active_drag_or_resize) = {
+                    let read = ws.read(cx);
+                    (
+                        read.windows.contains_window(window_id),
+                        read.has_active_gesture(),
+                        read.dockspace.is_dragging() || read.dockspace.is_resizing(),
+                    )
+                };
+                if !belongs_to_workspace || !has_any_gesture {
+                    return;
+                }
+                if ev.keystroke.key == "escape" {
+                    if ws.update(cx, Self::cancel_active_gestures) {
                         cx.stop_propagation();
                     }
+                } else if is_active_drag_or_resize {
+                    cx.stop_propagation();
                 }
             });
 
@@ -486,47 +501,39 @@ impl DockWorkspace {
         self.windows.get(surface).map(|r| r.handle)
     }
 
+    /// Returns the last painted window-space bounds of `key` inside `tabs_node` on `surface`,
+    /// when measured by the active [`DockChromeSkin`]'s [`crate::TabSlotRecorder`].
+    #[must_use]
+    pub fn measured_tab_bounds(
+        &self,
+        surface: SurfaceId,
+        tabs_node: NodeId,
+        key: TabKey,
+    ) -> Option<Bounds<Pixels>> {
+        let origin = self.surface_origin(surface).unwrap_or_default();
+        self.measured_tab_bars
+            .get(&surface)?
+            .iter()
+            .find(|bar| bar.node == tabs_node)?
+            .tabs
+            .iter()
+            .find(|tab| tab.key == key)
+            .map(|tab| logical_to_bounds(tab.visible_bounds, origin))
+    }
+
     /// Returns structural occlusion rectangles in window coordinates for `surface` (contained
     /// floating frames, open/collapsed edge docks, active drag overlays, and operable splitters/junctions).
     ///
     /// Designed for host canvases (e.g. PDF/ink/selection overlays) that maintain per-frame
-    /// pointer/render exclusion tables.
+    /// pointer/render exclusion tables. Inside [`Self::on_layout_solved`] callbacks, call the pure
+    /// [`compute_occlusion_bounds`] helper directly without re-borrowing [`DockWorkspace`].
     #[must_use]
     pub fn occlusion_bounds(&self, surface: SurfaceId) -> Vec<Bounds<Pixels>> {
         let Some(layout) = self.last_layouts.get(&surface) else {
             return Vec::new();
         };
         let origin = self.surface_origin(surface).unwrap_or_default();
-        let mut rects = Vec::new();
-
-        for fl in &layout.contained {
-            rects.push(logical_to_bounds(fl.clip_bounds, origin));
-        }
-        for dock in &layout.edge_docks {
-            if dock.open {
-                rects.push(logical_to_bounds(dock.bounds, origin));
-            } else if let Some(strip) = dock.collapsed_strip_bounds {
-                rects.push(logical_to_bounds(strip, origin));
-            }
-            if let Some(handle) = dock.resize_handle {
-                rects.push(logical_to_bounds(handle, origin));
-            }
-        }
-        if layout.overlay.is_some() {
-            rects.push(logical_to_bounds(layout.bounds, origin));
-        }
-        for sp in layout.all_splitters() {
-            if sp.operable {
-                rects.push(logical_to_bounds(sp.hit_bounds, origin));
-            }
-        }
-        for j in layout.all_junctions() {
-            if j.operable {
-                rects.push(logical_to_bounds(j.hit_bounds, origin));
-            }
-        }
-
-        rects
+        compute_occlusion_bounds(layout, origin)
     }
 
     /// Returns whether `key` can be closed by the user, unifying core [`ClosePolicy`] with
@@ -714,11 +721,18 @@ impl DockWorkspace {
         &mut self,
         tabs_node: NodeId,
         key: TabKey,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<SurfaceId, DockError> {
         let title = self.title_for_tab_key(key, cx);
-        let preferred = PhysicalRect::new(140.0, 120.0, 560.0, 420.0).ok();
+        let preferred = logical_rect_to_desktop_rect(
+            140.0,
+            120.0,
+            560.0,
+            420.0,
+            window.scale_factor(),
+            desktop_coordinates_are_logical(),
+        );
         let surface = self.dockspace.pop_out(
             DragSource::Tab {
                 tabs: tabs_node,
@@ -735,14 +749,22 @@ impl DockWorkspace {
     pub fn pop_out_floating(
         &mut self,
         floating: FloatingId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<SurfaceId, DockError> {
-        let preferred = PhysicalRect::new(160.0, 140.0, 580.0, 440.0).ok();
+        let title = self.title_for_floating(floating, cx);
+        let preferred = logical_rect_to_desktop_rect(
+            160.0,
+            140.0,
+            580.0,
+            440.0,
+            window.scale_factor(),
+            desktop_coordinates_are_logical(),
+        );
         let surface = self.dockspace.pop_out(
             DragSource::Floating(floating),
             preferred,
-            Some(format!("Floating #{}", floating.get())),
+            Some(title.to_string()),
         )?;
         self.sync_and_notify(cx);
         Ok(surface)
@@ -1068,7 +1090,7 @@ impl DockWorkspace {
         let (_, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         if modifiers.alt {
-            self.active_drag_title = format!("Floating #{}", floating.get()).into();
+            self.active_drag_title = self.title_for_floating(floating, cx);
             if self
                 .dockspace
                 .begin_drag(
@@ -1466,7 +1488,7 @@ impl DockWorkspace {
             sample_desktop_drag(&snapshots, window, cx)
         };
         #[cfg(not(feature = "native-multiview"))]
-        let desktop = {
+        let desktop: Option<dockspace::DesktopDragInput> = {
             let _ = window;
             None
         };
@@ -1562,6 +1584,22 @@ impl DockWorkspace {
             ),
             TabKey::Layout(node) => SharedString::from(format!("Group {}", node.get())),
         }
+    }
+
+    fn title_for_floating(&self, floating: FloatingId, cx: &App) -> SharedString {
+        for layout in self.last_layouts.values() {
+            if let Some(fl) = layout.contained.iter().find(|f| f.id == floating) {
+                if let Some(title) = fl.title.as_deref().filter(|t| !t.is_empty()) {
+                    return SharedString::from(title.to_owned());
+                }
+                if let Some(pane) = fl.tree.panes.first()
+                    && let Some(panel) = self.panels.get(&pane.item)
+                {
+                    return panel.title_text(cx);
+                }
+            }
+        }
+        SharedString::from(format!("Floating #{}", floating.get()))
     }
 
     fn recover_failed_pop_out(&mut self, failed_surface: SurfaceId, cx: &mut Context<Self>) {
@@ -1797,16 +1835,65 @@ fn execute_deferred_effects(
                         window.activate_window();
                         if let Some(fh) = opt_focus {
                             window.focus(&fh, cx);
-                            let deferred_fh = fh.clone();
-                            window.defer(cx, move |window, cx| {
-                                window.focus(&deferred_fh, cx);
-                            });
+                            // Only defer focus when the panel's view wasn't mounted yet; never
+                            // steal focus from a modal or input explicitly focused later this frame.
+                            if !fh.is_focused(window) {
+                                let deferred_fh = fh.clone();
+                                window.defer(cx, move |window, cx| {
+                                    if window.focused(cx).is_none() {
+                                        window.focus(&deferred_fh, cx);
+                                    }
+                                });
+                            }
                         }
                     });
                 }
             }
         }
     }
+}
+
+/// Computes structural occlusion rectangles in window coordinates directly from a solved
+/// [`SurfaceLayout`] and its surface `origin` (contained floating frames, open/collapsed edge
+/// docks, active drag overlays, and operable splitters/junctions).
+///
+/// Pure function safe to invoke directly inside [`DockWorkspace::on_layout_solved`] callbacks
+/// without re-borrowing [`DockWorkspace`].
+#[must_use]
+pub fn compute_occlusion_bounds(
+    layout: &SurfaceLayout,
+    origin: Point<Pixels>,
+) -> Vec<Bounds<Pixels>> {
+    let mut rects = Vec::new();
+
+    for fl in &layout.contained {
+        rects.push(logical_to_bounds(fl.clip_bounds, origin));
+    }
+    for dock in &layout.edge_docks {
+        if dock.open {
+            rects.push(logical_to_bounds(dock.bounds, origin));
+        } else if let Some(strip) = dock.collapsed_strip_bounds {
+            rects.push(logical_to_bounds(strip, origin));
+        }
+        if let Some(handle) = dock.resize_handle {
+            rects.push(logical_to_bounds(handle, origin));
+        }
+    }
+    if layout.overlay.is_some() {
+        rects.push(logical_to_bounds(layout.bounds, origin));
+    }
+    for sp in layout.all_splitters() {
+        if sp.operable {
+            rects.push(logical_to_bounds(sp.hit_bounds, origin));
+        }
+    }
+    for j in layout.all_junctions() {
+        if j.operable {
+            rects.push(logical_to_bounds(j.hit_bounds, origin));
+        }
+    }
+
+    rects
 }
 
 /// Convenience helper returning the primary surface ID ([`MAIN_SURFACE`]).

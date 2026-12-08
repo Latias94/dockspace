@@ -1353,3 +1353,237 @@ fn desktop_shell_core_requirements_end_to_end() {
         assert_eq!(clean_keys, snapshot_keys);
     }
 }
+
+#[test]
+fn select_tab_emits_focus_item_while_hover_dwell_does_not_steal_focus() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::central_tabs([item(1), item(2)]),
+                    DockNode::tabs([item(3)]),
+                ],
+            )
+            .expect("split"),
+        ),
+        DockPolicy::default(),
+    )
+    .expect("valid");
+    ds.drain_effects();
+
+    let tabs_node = ds.item_location(item(1)).expect("loc").node;
+    assert!(
+        ds.select_tab(tabs_node, TabKey::Item(item(2)))
+            .expect("select")
+    );
+    assert!(
+        ds.drain_effects().into_iter().any(|e| matches!(
+            e,
+            DockEffect::FocusItem {
+                surface: MAIN_SURFACE,
+                item: i
+            } if i == item(2)
+        )),
+        "explicit select_tab MUST emit DockEffect::FocusItem for newly selected tab"
+    );
+
+    // Clicking an already-selected tab still emits FocusItem so keyboard focus returns to it.
+    assert!(
+        !ds.select_tab(tabs_node, TabKey::Item(item(2)))
+            .expect("re-select")
+    );
+    assert!(
+        ds.drain_effects().into_iter().any(|e| matches!(
+            e,
+            DockEffect::FocusItem {
+                surface: MAIN_SURFACE,
+                item: i
+            } if i == item(2)
+        )),
+        "re-selecting the active tab MUST still emit DockEffect::FocusItem"
+    );
+
+    // Hover-dwell tab switching during drag must NOT emit mid-drag FocusItem thrash.
+    ds.config_mut().hover_tab_dwell = Duration::from_millis(20);
+    let src_node = ds.item_location(item(3)).expect("src").node;
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: src_node,
+            key: TabKey::Item(item(3)),
+        },
+        MAIN_SURFACE,
+        LogicalPoint::ZERO,
+        None,
+    )
+    .expect("begin drag");
+    let bounds = rect(0.0, 0.0, 1000.0, 600.0);
+    let update = DragUpdate {
+        surface: Some(MAIN_SURFACE),
+        local_pos: Some(LogicalPoint::new(100.0, 12.0).expect("pt")),
+        surface_bounds: Some(bounds),
+        direction: LayoutDirection::Ltr,
+        tab_slot: Some(TabDropSlot {
+            surface: MAIN_SURFACE,
+            tabs_node,
+            index: 0,
+            hovered_tab: Some(TabKey::Item(item(1))),
+        }),
+        modifiers: DragModifiers::default(),
+        now: Duration::from_millis(100),
+        #[cfg(feature = "multiview")]
+        desktop: None,
+    };
+    let _ = ds.update_drag(&update, &DefaultMetrics).expect("update");
+    ds.drain_effects();
+    assert!(ds.poll_timers(Duration::from_millis(150)));
+    assert!(ds.item_location(item(1)).expect("i1").active);
+    assert!(
+        !ds.drain_effects()
+            .into_iter()
+            .any(|e| matches!(e, DockEffect::FocusItem { .. })),
+        "hover-dwell mid-drag must not emit FocusItem"
+    );
+}
+
+#[test]
+fn auto_collapsed_edge_dock_sets_flag_and_all_hidden_edge_dock_collapses_to_zero() {
+    struct MinMainMetrics;
+    impl LayoutMetrics for MinMainMetrics {
+        fn pane_sizing(&self, id: ItemId) -> PaneSizing {
+            if id == item(1) {
+                PaneSizing::builder().min_width(520.0).build().expect("s")
+            } else {
+                PaneSizing::default()
+            }
+        }
+    }
+
+    let left_item = item(10);
+    let main_item = item(1);
+    let mut edge_spec = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(10), DockNode::tabs([left_item])),
+        240.0,
+    )
+    .with_auto_collapse_below_main_min(true);
+    edge_spec.min_size = 180.0;
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+    )
+    .with_edge_dock(edge_spec);
+    let mut ds = Dockspace::from_layout(
+        DockLayout::new([surface]).expect("layout"),
+        DockPolicy::default(),
+    )
+    .expect("valid");
+
+    // Narrow viewport (600 < 520 + 180) auto-collapses the Left dock while preserving open intent.
+    let narrow = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 600.0, 600.0),
+            LayoutDirection::Ltr,
+            &MinMainMetrics,
+        )
+        .expect("narrow solve");
+    let solved_left = narrow
+        .edge_docks
+        .iter()
+        .find(|d| d.side == DockSide::Left)
+        .expect("left dock");
+    assert!(!solved_left.open);
+    assert!(solved_left.auto_collapsed);
+    assert!(ds.is_edge_dock_open(MAIN_SURFACE, DockSide::Left));
+
+    // Widening back restores open=true, auto_collapsed=false automatically.
+    let wide = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1000.0, 600.0),
+            LayoutDirection::Ltr,
+            &MinMainMetrics,
+        )
+        .expect("wide solve");
+    let solved_left_wide = wide
+        .edge_docks
+        .iter()
+        .find(|d| d.side == DockSide::Left)
+        .expect("left dock");
+    assert!(solved_left_wide.open);
+    assert!(!solved_left_wide.auto_collapsed);
+
+    // Hiding ALL items inside the EdgeDock collapses it completely (0px carved, main gets full width!),
+    // AND works even when `policy.locked` disables user drags/resizes!
+    ds.policy_mut().locked = true;
+    assert!(
+        ds.set_item_visibility(left_item, false)
+            .expect("hide under lock")
+    );
+    let all_hidden = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1000.0, 600.0),
+            LayoutDirection::Ltr,
+            &MinMainMetrics,
+        )
+        .expect("all hidden solve");
+    assert!(
+        all_hidden.edge_docks.is_empty(),
+        "EdgeDock with all items hidden must collapse to zero space"
+    );
+    let main_pane = all_hidden
+        .all_panes()
+        .find(|p| p.item == main_item)
+        .expect("main");
+    assert!((main_pane.layout_bounds.width() - 1000.0).abs() < 1e-6);
+
+    // Re-showing the item restores the EdgeDock cleanly with preserved open state.
+    assert!(
+        ds.set_item_visibility(left_item, true)
+            .expect("show under lock")
+    );
+    let restored = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 1000.0, 600.0),
+            LayoutDirection::Ltr,
+            &MinMainMetrics,
+        )
+        .expect("restored");
+    assert_eq!(restored.edge_docks.len(), 1);
+    assert!(restored.edge_docks[0].open);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn reset_layout_and_load_document_reject_mismatched_primary_surface_id_atomically() {
+    // Regression found by libFuzzer (`fuzz_dock_document_json`): a corrupted document whose
+    // primary surface ID was mutated away from `MAIN_SURFACE` MUST be rejected atomically so the
+    // live host window bound to `MAIN_SURFACE` can never vanish.
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1), item(2)])),
+        DockPolicy::default(),
+    )
+    .expect("valid");
+    let mut keys = ItemKeyMap::new();
+    keys.bind(item(1), "a").expect("a");
+    keys.bind(item(2), "b").expect("b");
+
+    let mut doc = ds.save_document(&keys, Some(1)).expect("save");
+    doc.surfaces[0].id = SurfaceId::new(999);
+
+    let before_layout = ds.to_layout();
+    let before_version = ds.version();
+    let before_keys = keys.clone();
+
+    let err = ds
+        .load_document(doc, &mut keys, |_| true)
+        .expect_err("mismatched primary surface id MUST be rejected");
+    assert!(matches!(err, DockError::InvalidLayout(_)));
+    assert_eq!(ds.surface_kind(MAIN_SURFACE), Some(SurfaceKind::Main));
+    assert_eq!(ds.to_layout(), before_layout);
+    assert_eq!(ds.version(), before_version);
+    assert_eq!(keys, before_keys);
+}

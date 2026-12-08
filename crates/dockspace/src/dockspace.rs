@@ -146,6 +146,15 @@ impl Dockspace {
     /// Replaces the workspace layout atomically, cancelling active gestures and pending closes,
     /// preserving monotonic node IDs, and emitting minimal diff effects for durable pop-out surfaces.
     pub fn reset_layout(&mut self, layout: DockLayout) -> Result<(), DockError> {
+        if layout
+            .surfaces
+            .first()
+            .is_none_or(|s| s.id != self.tree.primary_surface)
+        {
+            return Err(DockError::InvalidLayout(
+                "primary surface id does not match workspace main surface",
+            ));
+        }
         let old_popouts: BTreeMap<SurfaceId, Option<PhysicalRect>> = self
             .tree
             .surfaces
@@ -533,9 +542,38 @@ impl Dockspace {
     // Direct Semantic Commands
     // -------------------------------------------------------------------------
 
-    /// Selects a direct tab inside `tabs_node`.
+    /// Selects a direct tab inside `tabs_node` and emits [`DockEffect::FocusItem`] for its
+    /// active item so clicking tabs cleanly transfers keyboard focus.
     pub fn select_tab(&mut self, tabs_node: NodeId, key: TabKey) -> Result<bool, DockError> {
+        self.select_tab_internal(tabs_node, key, true)
+    }
+
+    fn select_tab_internal(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        emit_focus: bool,
+    ) -> Result<bool, DockError> {
         let changed = self.tree.select_tab(tabs_node, key)?;
+        if emit_focus {
+            let focus_item = match key {
+                TabKey::Item(item) => Some(item),
+                TabKey::Layout(sub) => {
+                    let mut active = Vec::new();
+                    self.tree.collect_active_node_items(sub, &mut active);
+                    active.into_iter().next()
+                }
+            };
+            if let Some(item) = focus_item
+                && let Some(loc) = self.tree.item_location(item)
+                && loc.active
+            {
+                self.effects.push(DockEffect::FocusItem {
+                    surface: loc.surface,
+                    item,
+                });
+            }
+        }
         if changed {
             self.events.push(DockEvent::TabSelected {
                 node: tabs_node,
@@ -807,10 +845,11 @@ impl Dockspace {
     }
 
     /// Shows or hides `item` without removing its layout slot or split weights.
+    ///
+    /// Like [`Self::add_item`] and [`Self::remove_item`], this is a host-level lifecycle operation
+    /// (for example hot plugin toggling or revocation) and remains permitted when [`DockPolicy::locked`]
+    /// disables user dragging/resizing.
     pub fn set_item_visibility(&mut self, item: ItemId, visible: bool) -> Result<bool, DockError> {
-        if self.policy.locked {
-            return Err(DockError::PolicyRejected("layout is locked"));
-        }
         if self.tree.item_location(item).is_none() {
             return Err(DockError::UnknownItem(item));
         }
@@ -1986,7 +2025,11 @@ impl Dockspace {
                     .find_surface_and_root_of_node(dwell.tabs_node)
                     .is_some_and(|(s, _)| s == hs)
             });
-            if matches_surface && self.select_tab(dwell.tabs_node, dwell.tab).unwrap_or(false) {
+            if matches_surface
+                && self
+                    .select_tab_internal(dwell.tabs_node, dwell.tab, false)
+                    .unwrap_or(false)
+            {
                 fired = true;
             }
         }
@@ -2004,7 +2047,11 @@ impl Dockspace {
                 .tree
                 .find_surface_and_root_of_node(dwell.tabs_node)
                 .is_some_and(|(s, _)| s == ext_surface);
-            if matches_surface && self.select_tab(dwell.tabs_node, dwell.tab).unwrap_or(false) {
+            if matches_surface
+                && self
+                    .select_tab_internal(dwell.tabs_node, dwell.tab, false)
+                    .unwrap_or(false)
+            {
                 fired = true;
             }
         }

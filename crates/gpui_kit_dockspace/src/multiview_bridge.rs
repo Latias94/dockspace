@@ -6,9 +6,12 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(all(test, not(feature = "native-multiview")))]
+use dockspace::ScaleFactor;
+#[cfg(feature = "native-multiview")]
+use dockspace::{DesktopDragInput, PhysicalSize, ScaleFactor, ViewportSnapshot};
 use dockspace::{
-    DesktopDragInput, LogicalPoint, LogicalRect, MonitorWorkArea, PhysicalPoint, PhysicalRect,
-    PhysicalSize, ScaleFactor, SurfaceId, ViewportSnapshot,
+    LogicalPoint, LogicalRect, MonitorWorkArea, PhysicalPoint, PhysicalRect, SurfaceId,
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, DisplayId, Pixels, Window, WindowBounds, WindowId, WindowKind,
@@ -155,6 +158,10 @@ impl SurfaceWindowRegistry {
 
     pub(crate) fn len(&self) -> usize {
         self.windows.len()
+    }
+
+    pub(crate) fn contains_window(&self, window_id: WindowId) -> bool {
+        self.windows.values().any(|rec| rec.window_id == window_id)
     }
 
     pub(crate) fn all_window_handles(&self) -> Vec<AnyWindowHandle> {
@@ -549,6 +556,40 @@ pub(crate) fn provisional_window_options(outer_bounds: PhysicalRect, cx: &App) -
     }
 }
 
+/// Returns whether the active OS desktop coordinate space uses logical points (macOS) rather than
+/// physical pixels (Windows / X11).
+#[must_use]
+pub(crate) fn desktop_coordinates_are_logical() -> bool {
+    #[cfg(feature = "native-multiview")]
+    {
+        dockspace_os::capabilities().desktop_coordinates_are_logical
+    }
+    #[cfg(not(feature = "native-multiview"))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
+/// Converts a logical window rectangle in GPUI pixels into the desktop coordinate space expected by
+/// [`desktop_rect_to_window_bounds`] so programmatic pop-outs preserve exact logical size on `HiDPI`
+/// displays (e.g. 200% DPI Windows and 2x Retina macOS).
+#[must_use]
+pub(crate) fn logical_rect_to_desktop_rect(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    window_scale_factor: f32,
+    desktop_logical: bool,
+) -> Option<PhysicalRect> {
+    let scale = if desktop_logical {
+        1.0
+    } else {
+        f64::from(window_scale_factor).max(0.25)
+    };
+    PhysicalRect::new(x * scale, y * scale, width * scale, height * scale).ok()
+}
+
 /// Converts a `dockspace` [`LogicalRect`] into GPUI [`Bounds<Pixels>`] offset by `origin`.
 #[must_use]
 pub(crate) fn logical_to_bounds(rect: LogicalRect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
@@ -611,6 +652,60 @@ mod tests {
         assert_eq!(f32::from(b.origin.x), 200.0);
         assert_eq!(f32::from(b.origin.y), 100.0);
         assert_eq!(f32::from(b.size.width), 640.0);
+        assert_eq!(f32::from(b.size.height), 420.0);
+    }
+
+    #[test]
+    fn programmatic_popout_logical_rect_roundtrips_at_windows_2x_hidpi_without_shrinking() {
+        let mon_bounds = PhysicalRect::new(0.0, 0.0, 3840.0, 2160.0).unwrap();
+        let monitor =
+            MonitorWorkArea::physical(mon_bounds, mon_bounds, ScaleFactor::new(2.0).unwrap(), true);
+        let desktop_rect =
+            logical_rect_to_desktop_rect(140.0, 120.0, 560.0, 420.0, 2.0, false).unwrap();
+        let (wb, _) = resolve_window_bounds_for_displays(
+            desktop_rect,
+            320.0,
+            220.0,
+            false,
+            &[monitor],
+            &[],
+            None,
+        );
+        let WindowBounds::Windowed(b) = wb else {
+            panic!("expected windowed bounds");
+        };
+        assert_eq!(f32::from(b.origin.x), 140.0);
+        assert_eq!(f32::from(b.origin.y), 120.0);
+        assert_eq!(f32::from(b.size.width), 560.0);
+        assert_eq!(f32::from(b.size.height), 420.0);
+    }
+
+    #[test]
+    fn programmatic_popout_logical_rect_roundtrips_at_macos_2x_retina_1_to_1() {
+        let mon_bounds = PhysicalRect::new(0.0, 0.0, 1440.0, 900.0).unwrap();
+        let monitor = MonitorWorkArea::logical_desktop(
+            mon_bounds,
+            mon_bounds,
+            ScaleFactor::new(2.0).unwrap(),
+            true,
+        );
+        let desktop_rect =
+            logical_rect_to_desktop_rect(140.0, 120.0, 560.0, 420.0, 2.0, true).unwrap();
+        let (wb, _) = resolve_window_bounds_for_displays(
+            desktop_rect,
+            320.0,
+            220.0,
+            true,
+            &[monitor],
+            &[],
+            None,
+        );
+        let WindowBounds::Windowed(b) = wb else {
+            panic!("expected windowed bounds");
+        };
+        assert_eq!(f32::from(b.origin.x), 140.0);
+        assert_eq!(f32::from(b.origin.y), 120.0);
+        assert_eq!(f32::from(b.size.width), 560.0);
         assert_eq!(f32::from(b.size.height), 420.0);
     }
 }

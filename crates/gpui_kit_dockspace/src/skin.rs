@@ -16,7 +16,8 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -406,8 +407,16 @@ pub struct DockSkinLabels {
     pub open_dock_prefix: SharedString,
     /// Suffix used for edge dock open tooltips (e.g. `"Dock"`).
     pub open_dock_suffix: SharedString,
+    /// Tooltip when an edge dock is temporarily collapsed due to narrow window bounds.
+    pub auto_collapsed_dock_hint: SharedString,
     /// Prefix used for unregistered panel placeholders (`"Unregistered Panel #"`).
     pub missing_panel_prefix: SharedString,
+    /// Fallback prefix for unnamed panel tabs (`"Panel "`).
+    pub default_panel_prefix: SharedString,
+    /// Fallback prefix for unnamed nested layout tabs (`"Group "`).
+    pub default_group_prefix: SharedString,
+    /// Hint text shown inside translucent provisional tear-off ghost windows.
+    pub provisional_ghost_hint: SharedString,
 }
 
 impl Default for DockSkinLabels {
@@ -426,7 +435,11 @@ impl Default for DockSkinLabels {
             side_bottom: "Bottom".into(),
             open_dock_prefix: "Open".into(),
             open_dock_suffix: "Dock".into(),
+            auto_collapsed_dock_hint: "Temporarily collapsed while window is narrow".into(),
             missing_panel_prefix: "Unregistered Panel #".into(),
+            default_panel_prefix: "Panel ".into(),
+            default_group_prefix: "Group ".into(),
+            provisional_ghost_hint: "Release to pop out or hover any window to dock".into(),
         }
     }
 }
@@ -491,6 +504,7 @@ impl GpuiKitDockSkin {
     }
 
     fn tab_label(
+        &self,
         member: &TabMemberInfo,
         lookup_panel: &dyn Fn(ItemId) -> Option<DockPanelHandle>,
         window: &Window,
@@ -498,35 +512,47 @@ impl GpuiKitDockSkin {
     ) -> AnyElement {
         match member.key {
             TabKey::Item(item_id) => lookup_panel(item_id).map_or_else(
-                || SharedString::from(format!("Panel {}", item_id.get())).into_any_element(),
+                || {
+                    SharedString::from(format!(
+                        "{}{}",
+                        self.labels.default_panel_prefix,
+                        item_id.get()
+                    ))
+                    .into_any_element()
+                },
                 |h| h.title(window, cx),
             ),
-            TabKey::Layout(node_id) => SharedString::from(
-                member
-                    .layout_title
-                    .clone()
-                    .unwrap_or_else(|| format!("Group {}", node_id.get())),
-            )
-            .into_any_element(),
+            TabKey::Layout(node_id) => {
+                SharedString::from(member.layout_title.clone().unwrap_or_else(|| {
+                    format!("{}{}", self.labels.default_group_prefix, node_id.get())
+                }))
+                .into_any_element()
+            }
         }
     }
 
     fn tab_plain_title(
+        &self,
         member: &TabMemberInfo,
         lookup_panel: &dyn Fn(ItemId) -> Option<DockPanelHandle>,
         cx: &App,
     ) -> SharedString {
         match member.key {
             TabKey::Item(item_id) => lookup_panel(item_id).map_or_else(
-                || SharedString::from(format!("Panel {}", item_id.get())),
+                || {
+                    SharedString::from(format!(
+                        "{}{}",
+                        self.labels.default_panel_prefix,
+                        item_id.get()
+                    ))
+                },
                 |h| h.title_text(cx),
             ),
-            TabKey::Layout(node_id) => SharedString::from(
-                member
-                    .layout_title
-                    .clone()
-                    .unwrap_or_else(|| format!("Group {}", node_id.get())),
-            ),
+            TabKey::Layout(node_id) => {
+                SharedString::from(member.layout_title.clone().unwrap_or_else(|| {
+                    format!("{}{}", self.labels.default_group_prefix, node_id.get())
+                }))
+            }
         }
     }
 
@@ -675,8 +701,8 @@ impl DockChromeSkin for GpuiKitDockSkin {
         for (model_ordinal, member) in &visible_members {
             let key = member.key;
             let is_selected = Some(key) == ctx.tabs.selected;
-            let title_el = Self::tab_label(member, ctx.lookup_panel, window, cx);
-            let title_text = Self::tab_plain_title(member, ctx.lookup_panel, cx);
+            let title_el = self.tab_label(member, ctx.lookup_panel, window, cx);
+            let title_text = self.tab_plain_title(member, ctx.lookup_panel, cx);
             let ws_select = ctx.workspace.clone();
             let ws_drag = ctx.workspace.clone();
             let ws_close = ctx.workspace.clone();
@@ -1052,10 +1078,14 @@ impl DockChromeSkin for GpuiKitDockSkin {
             DockSide::Top => self.labels.side_top.clone(),
             DockSide::Bottom => self.labels.side_bottom.clone(),
         };
-        let tooltip = format!(
-            "{} {} {}",
-            self.labels.open_dock_prefix, label, self.labels.open_dock_suffix
-        );
+        let tooltip = if dock.auto_collapsed {
+            self.labels.auto_collapsed_dock_hint.to_string()
+        } else {
+            format!(
+                "{} {} {}",
+                self.labels.open_dock_prefix, label, self.labels.open_dock_suffix
+            )
+        };
         let is_horizontal = matches!(side, DockSide::Top | DockSide::Bottom);
 
         let container = if is_horizontal {
@@ -1082,6 +1112,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 .test_support()
         };
 
+        let auto_collapsed = dock.auto_collapsed;
         container
             .child(
                 Button::new(("dockspace-edge-strip", side as u64))
@@ -1090,7 +1121,12 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .icon(icon)
                     .when(is_horizontal, |b| b.label(label))
                     .tooltip(tooltip)
+                    .disabled(auto_collapsed)
                     .on_click(move |_, window, cx| {
+                        // Never flip persisted `open` intent when auto-collapsed for narrow bounds.
+                        if auto_collapsed {
+                            return;
+                        }
                         workspace.update(cx, |ws, cx| {
                             let _ = ws.toggle_edge_dock(surface, side, window, cx);
                         });
@@ -1165,7 +1201,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .justify_center()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Release to pop out or hover any window to dock"),
+                    .child(self.labels.provisional_ghost_hint.clone()),
             )
             .into_any_element()
     }

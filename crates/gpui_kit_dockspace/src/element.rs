@@ -909,10 +909,19 @@ impl Element for DockspaceElement {
         let tab_bars_up = prepaint.tab_bars.clone();
         let top_hb_up = top_surface_hb;
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
+            // Listen in Capture so child buttons calling `stop_propagation()` inside custom headers
+            // can never strand `pending_drag` or an active drag/resize gesture.
+            if phase != DispatchPhase::Capture {
                 return;
             }
-            if !ws_up.read(cx).has_active_gesture() {
+            let (has_gesture, was_active_drag_or_resize) = {
+                let ws = ws_up.read(cx);
+                (
+                    ws.has_active_gesture(),
+                    ws.dockspace().is_dragging() || ws.dockspace().is_resizing(),
+                )
+            };
+            if !has_gesture {
                 return;
             }
             if ev.button != MouseButton::Left {
@@ -920,6 +929,9 @@ impl Element for DockspaceElement {
                 ws_up.update(cx, |ws, cx| {
                     let _ = ws.cancel_active_gestures(cx);
                 });
+                if was_active_drag_or_resize {
+                    cx.stop_propagation();
+                }
                 return;
             }
             let pos = ev.position;
@@ -937,6 +949,10 @@ impl Element for DockspaceElement {
             ws_up.update(cx, |ws, cx| {
                 ws.handle_pointer_up(surface, pos, ev.modifiers, tab_slot, window, cx);
             });
+            // Stop propagation only when finishing a real drag/resize (never swallow a plain tab click!).
+            if was_active_drag_or_resize {
+                cx.stop_propagation();
+            }
         });
 
         let ws_key = self.workspace.clone();

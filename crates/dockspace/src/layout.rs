@@ -250,8 +250,16 @@ pub struct SolvedEdgeDock {
     pub physical_side: DockSide,
     /// Owning root identity.
     pub root: RootId,
-    /// Whether the drawer is currently open.
+    /// Whether the drawer is currently open in this solved frame.
     pub open: bool,
+    /// Whether the drawer's persisted model intent is open, but it was temporarily collapsed
+    /// during this frame by [`crate::EdgeDockSpec::auto_collapse_below_main_min`] because the surface
+    /// was too narrow/short for the main stage minimum size.
+    ///
+    /// Skins and hosts MUST check this flag before invoking [`crate::Dockspace::toggle_edge_dock`]
+    /// on the collapsed strip so clicking an auto-collapsed strip does not flip the persisted
+    /// `open` intent to `false`.
+    pub auto_collapsed: bool,
     /// Whether the drawer can be collapsed.
     pub collapsible: bool,
     /// Outer drawer bounds (or collapsed strip bounds when closed).
@@ -803,8 +811,20 @@ pub(crate) fn solve_surface(
         frozen_grids,
     );
 
-    // Compute total required size when all user-open edge docks remain open.
+    // Edge docks whose items are all hidden collapse cleanly to zero space (matching Split behavior).
+    let dock_visible = |side: DockSide| -> bool {
+        surface
+            .edge_docks
+            .get(&side)
+            .and_then(|d| tree.roots.get(&d.root))
+            .is_some_and(|r| tree.is_node_visible(r.node))
+    };
+
+    // Compute total required size when all user-open visible edge docks remain open.
     let dock_min_for = |side: DockSide, open: bool| -> f64 {
+        if !dock_visible(side) {
+            return 0.0;
+        }
         surface.edge_docks.get(&side).map_or(0.0, |d| {
             if open {
                 d.min_size
@@ -846,12 +866,12 @@ pub(crate) fn solve_surface(
     let min_required_size = LogicalSize::new(full_req_w.max(0.0), full_req_h.max(0.0))
         .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
 
-    // Narrow-window automatic degradation for edge docks opting into `auto_collapse_below_main_min`.
+    // Narrow-window automatic degradation for visible edge docks opting into `auto_collapse_below_main_min`.
     // Priority: Main Stage > Left > Right (horizontally) and Main Stage > Top > Bottom (vertically).
     let mut effective_open: BTreeMap<DockSide, bool> = surface
         .edge_docks
         .iter()
-        .map(|(&s, d)| (s, d.open))
+        .map(|(&s, d)| (s, d.open && dock_visible(s)))
         .collect();
     let mut auto_collapsed_edge_docks = Vec::new();
 
@@ -861,7 +881,8 @@ pub(crate) fn solve_surface(
             if bounds.width() + 1e-6 >= cur_req_w {
                 break;
             }
-            if let Some(dock) = surface.edge_docks.get(&side)
+            if dock_visible(side)
+                && let Some(dock) = surface.edge_docks.get(&side)
                 && dock.open
                 && dock.auto_collapse_below_main_min
             {
@@ -878,7 +899,8 @@ pub(crate) fn solve_surface(
             if bounds.height() + 1e-6 >= cur_req_h {
                 break;
             }
-            if let Some(dock) = surface.edge_docks.get(&side)
+            if dock_visible(side)
+                && let Some(dock) = surface.edge_docks.get(&side)
                 && dock.open
                 && dock.auto_collapse_below_main_min
             {
@@ -899,11 +921,14 @@ pub(crate) fn solve_surface(
     let mut overflowed = false;
 
     for (idx, logical_side) in [DockSide::Left, DockSide::Right].into_iter().enumerate() {
-        if let Some(dock) = surface.edge_docks.get(&logical_side) {
+        if dock_visible(logical_side)
+            && let Some(dock) = surface.edge_docks.get(&logical_side)
+        {
             let is_open = effective_open
                 .get(&logical_side)
                 .copied()
                 .unwrap_or(dock.open);
+            let is_auto_collapsed = auto_collapsed_edge_docks.contains(&logical_side);
             let physical = logical_side.physical(direction);
             let avail_w = (rem_max_x - rem_min_x).max(0.0);
             let other_reserved = if idx == 0 {
@@ -951,6 +976,7 @@ pub(crate) fn solve_surface(
                 config,
                 dock,
                 is_open,
+                is_auto_collapsed,
                 physical,
                 dock_rect,
                 bounds,
@@ -963,11 +989,14 @@ pub(crate) fn solve_surface(
     }
 
     for (idx, logical_side) in [DockSide::Top, DockSide::Bottom].into_iter().enumerate() {
-        if let Some(dock) = surface.edge_docks.get(&logical_side) {
+        if dock_visible(logical_side)
+            && let Some(dock) = surface.edge_docks.get(&logical_side)
+        {
             let is_open = effective_open
                 .get(&logical_side)
                 .copied()
                 .unwrap_or(dock.open);
+            let is_auto_collapsed = auto_collapsed_edge_docks.contains(&logical_side);
             let avail_h = (rem_max_y - rem_min_y).max(0.0);
             let other_reserved = if idx == 0 {
                 let bottom_open = effective_open
@@ -1014,6 +1043,7 @@ pub(crate) fn solve_surface(
                 config,
                 dock,
                 is_open,
+                is_auto_collapsed,
                 logical_side,
                 dock_rect,
                 bounds,
@@ -1180,6 +1210,7 @@ fn build_solved_edge_dock(
     config: &LayoutConfig,
     dock: &EdgeDock,
     is_open: bool,
+    auto_collapsed: bool,
     physical_side: DockSide,
     dock_rect: LogicalRect,
     surface_bounds: LogicalRect,
@@ -1275,6 +1306,7 @@ fn build_solved_edge_dock(
         physical_side,
         root: dock.root,
         open: is_open,
+        auto_collapsed,
         collapsible: dock.collapsible,
         bounds: dock_rect,
         resize_handle,

@@ -11,5 +11,8 @@ repository.workspace = true
 [dependencies]
 dockspace = { workspace = true, default-features = false }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

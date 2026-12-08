@@ -8,6 +8,7 @@ members = [
 ]
 exclude = [
     "integration/ratatui-demo",
+    "fuzz",
 ]
 
 [workspace.package]

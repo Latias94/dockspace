@@ -1,0 +1,30 @@
+[package]
+name = "dockspace-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+dockspace = { path = "../crates/dockspace", features = ["motion", "serde", "multiview"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[[bin]]
+name = "fuzz_dock_document_json"
+path = "fuzz_targets/fuzz_dock_document_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dockspace_state_machine"
+path = "fuzz_targets/fuzz_dockspace_state_machine.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,889 @@
+#![no_main]
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use arbitrary::Arbitrary;
+use dockspace::*;
+use libfuzzer_sys::fuzz_target;
+
+#[derive(Arbitrary, Debug)]
+struct FuzzInput {
+    initial_items: u8,
+    rtl: bool,
+    compress_overflow: bool,
+    confirm_even_items: bool,
+    ops: Vec<FuzzOp>,
+}
+
+#[derive(Arbitrary, Debug)]
+enum FuzzOp {
+    Activate(u8),
+    SelectTab(u8, u8),
+    SetVisibility(u8, bool),
+    AddItem {
+        target: u8,
+        zone: u8,
+        tab_index: Option<u8>,
+    },
+    AddItemAtRootEdge(u8),
+    RemoveItem(u8),
+    SwapNodes(u8, u8),
+    DockAtRootEdge(u8, u8),
+    Zoom(u8),
+    Unzoom,
+    SetEdgeDock {
+        side: u8,
+        auto_collapse: bool,
+        size: u16,
+    },
+    ToggleEdgeDock(u8),
+    SetEdgeDockSize(u8, u16),
+    ResizeSplitter {
+        idx: u8,
+        dx: i16,
+        dy: i16,
+        commit: bool,
+    },
+    ResizeJunction {
+        idx: u8,
+        dx: i16,
+        dy: i16,
+        commit: bool,
+    },
+    ResizeEdgeDock {
+        side: u8,
+        delta: i16,
+        commit: bool,
+    },
+    AdjustSplitter {
+        idx: u8,
+        mode: u8,
+        delta: i16,
+    },
+    InteractiveDrag {
+        item: u8,
+        tx: u16,
+        ty: u16,
+        shift: bool,
+        alt: bool,
+        use_tab_slot: bool,
+        use_desktop: bool,
+        over_foreign: bool,
+        commit: bool,
+    },
+    ExternalDrag {
+        tx: u16,
+        ty: u16,
+        use_tab_slot: bool,
+        commit: bool,
+    },
+    FloatSource(u8),
+    MoveOrResizeFloat {
+        idx: u8,
+        resize: bool,
+        edge: u8,
+        dx: i16,
+        dy: i16,
+        commit: bool,
+    },
+    PopOut(u8),
+    DockBack {
+        pop_idx: u8,
+        target_idx: u8,
+        zone: u8,
+    },
+    RequestClose {
+        scope_kind: u8,
+        pick: u8,
+    },
+    ResolvePendingClose {
+        idx: u8,
+        approve: bool,
+    },
+    DocumentRoundTrip,
+    SolveWithMotion {
+        ts_ms: u32,
+        width: u16,
+        height: u16,
+        use_spring: bool,
+    },
+}
+
+fn zone_from_u8(v: u8) -> DropZone {
+    match v % 5 {
+        0 => DropZone::Center,
+        1 => DropZone::Left,
+        2 => DropZone::Right,
+        3 => DropZone::Top,
+        _ => DropZone::Bottom,
+    }
+}
+
+fn side_from_u8(v: u8) -> DockSide {
+    match v % 4 {
+        0 => DockSide::Left,
+        1 => DockSide::Right,
+        2 => DockSide::Top,
+        _ => DockSide::Bottom,
+    }
+}
+
+fn collect_decl_items(node: &DockNode, out: &mut Vec<ItemId>) {
+    match node {
+        DockNode::Pane(id) => out.push(*id),
+        DockNode::Tabs { tabs, .. } => {
+            for tab in tabs {
+                match tab {
+                    TabDecl::Item(id) => out.push(*id),
+                    TabDecl::Layout { node: sub, .. } => collect_decl_items(sub, out),
+                }
+            }
+        }
+        DockNode::Split { children, .. } => {
+            for (child, _) in children {
+                collect_decl_items(child, out);
+            }
+        }
+        DockNode::Grid { children, .. } => {
+            for child in children {
+                collect_decl_items(child, out);
+            }
+        }
+    }
+}
+
+fn assert_tree_valid(tree: &SolvedTree, clip: LogicalRect) {
+    let eps = 1e-3;
+    for pane in &tree.panes {
+        assert!(pane.layout_bounds.x().is_finite() && pane.layout_bounds.y().is_finite());
+        assert!(
+            pane.layout_bounds.width().is_finite()
+                && pane.layout_bounds.width() >= 0.0
+                && pane.layout_bounds.height().is_finite()
+                && pane.layout_bounds.height() >= 0.0
+        );
+        assert!(pane.clip_bounds.x() >= clip.x() - eps);
+        assert!(pane.clip_bounds.y() >= clip.y() - eps);
+        assert!(pane.clip_bounds.max().x() <= clip.max().x() + eps);
+        assert!(pane.clip_bounds.max().y() <= clip.max().y() + eps);
+    }
+    for i in 0..tree.panes.len() {
+        for j in (i + 1)..tree.panes.len() {
+            let a = tree.panes[i].clip_bounds;
+            let b = tree.panes[j].clip_bounds;
+            let ox = a.max().x().min(b.max().x()) - a.x().max(b.x());
+            let oy = a.max().y().min(b.max().y()) - a.y().max(b.y());
+            assert!(
+                ox <= eps || oy <= eps,
+                "overlapping panes in solved tree: {a:?} vs {b:?}"
+            );
+        }
+    }
+}
+
+fn assert_workspace_invariants(
+    ds: &Dockspace,
+    expected_items: &BTreeSet<ItemId>,
+    bounds: LogicalRect,
+    dir: LayoutDirection,
+) {
+    assert_eq!(ds.surface_kind(MAIN_SURFACE), Some(SurfaceKind::Main));
+    let all = ds.all_items();
+    let live: BTreeSet<ItemId> = all.iter().copied().collect();
+    assert_eq!(all.len(), live.len(), "duplicate items in workspace");
+    assert_eq!(
+        &live, expected_items,
+        "workspace items diverged from reference oracle"
+    );
+
+    let m = DefaultMetrics;
+    for sid in ds.surfaces() {
+        let solved = ds
+            .solve(sid, bounds, dir, &m)
+            .expect("solve must succeed for every live surface");
+        assert!(
+            solved.min_required_size.width().is_finite()
+                && solved.min_required_size.height().is_finite()
+        );
+
+        let active_query: BTreeSet<ItemId> = ds.active_items(sid).into_iter().collect();
+        let solved_panes: BTreeSet<ItemId> = solved.all_panes().map(|p| p.item).collect();
+        assert!(
+            solved_panes.is_subset(&active_query),
+            "solved panes contained inactive item"
+        );
+        let mut auto_collapsed_roots: BTreeSet<RootId> = BTreeSet::new();
+        for d in &solved.edge_docks {
+            let expected_auto = !d.open && d.tree.is_none() && ds.is_edge_dock_open(sid, d.side);
+            assert_eq!(d.auto_collapsed, expected_auto);
+            if d.auto_collapsed {
+                auto_collapsed_roots.insert(d.root);
+            }
+        }
+        for missing in active_query.difference(&solved_panes) {
+            let loc = ds.item_location(*missing).expect("missing active item");
+            assert!(
+                auto_collapsed_roots.contains(&loc.root),
+                "active item {missing:?} missing from solved panes without viewport auto-collapse"
+            );
+        }
+
+        for &item in &all {
+            let loc = ds.item_location(item).expect("location exists");
+            if loc.surface == sid {
+                assert_eq!(loc.active, active_query.contains(&item));
+            }
+        }
+
+        if let Some(main) = &solved.main {
+            assert_tree_valid(main, bounds);
+        }
+        for dock in &solved.edge_docks {
+            if let Some(tree) = &dock.tree {
+                assert_tree_valid(tree, bounds);
+            }
+        }
+        for fl in &solved.contained {
+            assert_tree_valid(&fl.tree, fl.clip_bounds);
+        }
+    }
+}
+
+fuzz_target!(|input: FuzzInput| {
+    let initial_count = usize::from(input.initial_items % 5) + 1;
+    let initial_vec: Vec<ItemId> = (1..=initial_count as u64).map(ItemId::new).collect();
+    let mut next_id = (initial_count as u64) + 1;
+    let mut next_edge_root = 1000u64;
+
+    let mut policy = DockPolicy::default();
+    if input.confirm_even_items {
+        for raw in (2u64..=64).step_by(2) {
+            policy = policy.with_item_rule(
+                ItemId::new(raw),
+                ItemPolicyRule {
+                    close: Some(ClosePolicy::Confirm),
+                    ..ItemPolicyRule::default()
+                },
+            );
+        }
+    }
+
+    let root = if initial_vec.len() >= 2 {
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs([initial_vec[0]]),
+                DockNode::tabs(initial_vec[1..].iter().copied()),
+            ],
+        )
+        .expect("initial split")
+    } else {
+        DockNode::central_tabs(initial_vec.iter().copied())
+    };
+
+    let mut ds = Dockspace::from_layout(DockLayout::single(root), policy).expect("init workspace");
+    ds.config_mut().overflow_policy = if input.compress_overflow {
+        PaneOverflowPolicy::Compress
+    } else {
+        PaneOverflowPolicy::Clip
+    };
+
+    let mut live_items: BTreeSet<ItemId> = initial_vec.into_iter().collect();
+    let mut pending_tokens: Vec<CloseToken> = Vec::new();
+    let bounds = LogicalRect::new(0.0, 0.0, 1100.0, 720.0).expect("bounds");
+    let dir = if input.rtl {
+        LayoutDirection::Rtl
+    } else {
+        LayoutDirection::Ltr
+    };
+    let m = DefaultMetrics;
+    let mut now = Duration::from_secs(1);
+
+    for op in input.ops.into_iter().take(48) {
+        now += Duration::from_millis(50);
+        let items = ds.all_items();
+
+        match op {
+            FuzzOp::Activate(i) if !items.is_empty() => {
+                let _ = ds.activate_item(items[usize::from(i) % items.len()]);
+            }
+            FuzzOp::SelectTab(i, tab_idx) if !items.is_empty() => {
+                if let Some(loc) = ds.item_location(items[usize::from(i) % items.len()])
+                    && let Some(members) = ds.tabs_members(loc.node)
+                    && !members.is_empty()
+                {
+                    let key = members[usize::from(tab_idx) % members.len()].key;
+                    let _ = ds.select_tab(loc.node, key);
+                }
+            }
+            FuzzOp::SetVisibility(i, visible) if !items.is_empty() => {
+                let _ = ds.set_item_visibility(items[usize::from(i) % items.len()], visible);
+            }
+            FuzzOp::AddItem {
+                target,
+                zone,
+                tab_index,
+            } if !items.is_empty() && items.len() < 24 => {
+                if let Some(loc) = ds.item_location(items[usize::from(target) % items.len()]) {
+                    let id = ItemId::new(next_id);
+                    next_id += 1;
+                    if ds
+                        .add_item(id, loc.node, zone_from_u8(zone), tab_index.map(usize::from))
+                        .is_ok()
+                    {
+                        live_items.insert(id);
+                    }
+                }
+            }
+            FuzzOp::AddItemAtRootEdge(side) if items.len() < 24 => {
+                let id = ItemId::new(next_id);
+                next_id += 1;
+                if ds
+                    .add_item_at_root_edge(id, MAIN_ROOT, side_from_u8(side))
+                    .is_ok()
+                {
+                    live_items.insert(id);
+                }
+            }
+            FuzzOp::RemoveItem(i) if items.len() > 1 => {
+                let id = items[usize::from(i) % items.len()];
+                if ds.remove_item(id).is_ok() {
+                    live_items.remove(&id);
+                }
+            }
+            FuzzOp::SwapNodes(a, b) if items.len() >= 2 => {
+                if let (Some(la), Some(lb)) = (
+                    ds.item_location(items[usize::from(a) % items.len()]),
+                    ds.item_location(items[usize::from(b) % items.len()]),
+                ) {
+                    let _ = ds.swap_nodes(la.node, lb.node);
+                }
+            }
+            FuzzOp::DockAtRootEdge(i, side) if items.len() > 1 => {
+                let pick = items[usize::from(i) % items.len()];
+                if let Some(loc) = ds.item_location(pick) {
+                    let src = if loc.tab_index.is_some() {
+                        DragSource::Tab {
+                            tabs: loc.node,
+                            key: TabKey::Item(pick),
+                        }
+                    } else {
+                        DragSource::Pane(loc.node)
+                    };
+                    let _ = ds.dock_source_at_root_edge(src, MAIN_ROOT, side_from_u8(side));
+                }
+            }
+            FuzzOp::Zoom(i) if !items.is_empty() => {
+                if let Some(loc) = ds.item_location(items[usize::from(i) % items.len()]) {
+                    let _ = ds.zoom(loc.surface, ZoomTarget::Node(loc.node));
+                }
+            }
+            FuzzOp::Unzoom => {
+                let _ = ds.unzoom(MAIN_SURFACE);
+            }
+            FuzzOp::SetEdgeDock {
+                side,
+                auto_collapse,
+                size,
+            } if items.len() < 24 => {
+                let side = side_from_u8(side);
+                let mut old_items = Vec::new();
+                if let Some(surf) = ds
+                    .to_layout()
+                    .surfaces
+                    .iter()
+                    .find(|s| s.id == MAIN_SURFACE)
+                    && let Some(dock) = surf.edge_docks.iter().find(|d| d.side == side)
+                {
+                    collect_decl_items(&dock.root.node, &mut old_items);
+                }
+                let new_item = ItemId::new(next_id);
+                next_id += 1;
+                let rid = RootId::new(next_edge_root);
+                next_edge_root += 1;
+                let extent = f64::from(size % 320) + 80.0;
+                let spec =
+                    EdgeDockSpec::new(side, DockRoot::new(rid, DockNode::tabs([new_item])), extent)
+                        .with_auto_collapse_below_main_min(auto_collapse);
+                if ds.set_edge_dock(MAIN_SURFACE, spec).is_ok() {
+                    for old in old_items {
+                        live_items.remove(&old);
+                    }
+                    live_items.insert(new_item);
+                }
+            }
+            FuzzOp::ToggleEdgeDock(side) => {
+                let _ = ds.toggle_edge_dock(MAIN_SURFACE, side_from_u8(side));
+            }
+            FuzzOp::SetEdgeDockSize(side, size) => {
+                let _ = ds.set_edge_dock_size(
+                    MAIN_SURFACE,
+                    side_from_u8(side),
+                    f64::from(size % 400) + 40.0,
+                );
+            }
+            FuzzOp::ResizeSplitter {
+                idx,
+                dx,
+                dy,
+                commit,
+            } => {
+                if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                    let splitters: Vec<_> = solved.all_splitters().filter(|s| s.operable).collect();
+                    if !splitters.is_empty() {
+                        let before = ds.to_layout();
+                        let sp = splitters[usize::from(idx) % splitters.len()];
+                        let start = sp.hit_bounds.center();
+                        if ds
+                            .begin_splitter_resize(MAIN_SURFACE, sp.id, start, bounds, dir, &m)
+                            .is_ok()
+                        {
+                            if let Ok(pt) = LogicalPoint::new(
+                                start.x() + f64::from(dx % 400),
+                                start.y() + f64::from(dy % 400),
+                            ) {
+                                let _ = ds.update_resize(pt, &m);
+                            }
+                            if commit {
+                                let _ = ds.commit_resize();
+                            } else {
+                                assert!(ds.cancel_resize());
+                                assert_eq!(ds.to_layout(), before);
+                            }
+                        }
+                    }
+                }
+            }
+            FuzzOp::ResizeJunction {
+                idx,
+                dx,
+                dy,
+                commit,
+            } => {
+                if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                    let junctions: Vec<_> = solved.all_junctions().filter(|j| j.operable).collect();
+                    if !junctions.is_empty() {
+                        let before = ds.to_layout();
+                        let j = junctions[usize::from(idx) % junctions.len()];
+                        let start = j.hit_bounds.center();
+                        if ds
+                            .begin_junction_resize(
+                                MAIN_SURFACE,
+                                j.id.clone(),
+                                start,
+                                bounds,
+                                dir,
+                                &m,
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(pt) = LogicalPoint::new(
+                                start.x() + f64::from(dx % 400),
+                                start.y() + f64::from(dy % 400),
+                            ) {
+                                let _ = ds.update_resize(pt, &m);
+                            }
+                            if commit {
+                                let _ = ds.commit_resize();
+                            } else {
+                                assert!(ds.cancel_resize());
+                                assert_eq!(ds.to_layout(), before);
+                            }
+                        }
+                    }
+                }
+            }
+            FuzzOp::ResizeEdgeDock {
+                side,
+                delta,
+                commit,
+            } => {
+                let side = side_from_u8(side);
+                if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
+                    && let Some(dock) = solved.edge_docks.iter().find(|d| d.side == side)
+                    && let Some(handle) = dock.resize_handle
+                {
+                    let before = ds.to_layout();
+                    let start = handle.center();
+                    if ds
+                        .begin_edge_dock_resize(MAIN_SURFACE, side, start, bounds, dir, &m)
+                        .is_ok()
+                    {
+                        if let Ok(pt) = LogicalPoint::new(
+                            start.x() + f64::from(delta % 300),
+                            start.y() + f64::from(delta % 300),
+                        ) {
+                            let _ = ds.update_resize(pt, &m);
+                        }
+                        if commit {
+                            let _ = ds.commit_resize();
+                        } else {
+                            assert!(ds.cancel_resize());
+                            assert_eq!(ds.to_layout(), before);
+                        }
+                    }
+                }
+            }
+            FuzzOp::AdjustSplitter { idx, mode, delta } => {
+                if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                    let splitters: Vec<_> = solved.all_splitters().filter(|s| s.operable).collect();
+                    if !splitters.is_empty() {
+                        let sp = splitters[usize::from(idx) % splitters.len()];
+                        let adj = match mode % 4 {
+                            0 => SplitterAdjustment::Delta(f64::from(delta % 240)),
+                            1 => SplitterAdjustment::Equalize { all: false },
+                            2 => SplitterAdjustment::Equalize { all: true },
+                            _ => SplitterAdjustment::Preferred,
+                        };
+                        let _ = ds.adjust_splitter(MAIN_SURFACE, sp.id, adj, bounds, dir, &m);
+                    }
+                }
+            }
+            FuzzOp::InteractiveDrag {
+                item,
+                tx,
+                ty,
+                shift,
+                alt,
+                use_tab_slot,
+                use_desktop,
+                over_foreign,
+                commit,
+            } if items.len() > 1 => {
+                let pick = items[usize::from(item) % items.len()];
+                if let Some(loc) = ds.item_location(pick) {
+                    let src = if loc.tab_index.is_some() {
+                        DragSource::Tab {
+                            tabs: loc.node,
+                            key: TabKey::Item(pick),
+                        }
+                    } else {
+                        DragSource::Pane(loc.node)
+                    };
+                    if ds
+                        .begin_drag(src, loc.surface, LogicalPoint::ZERO, Some((320.0, 220.0)))
+                        .is_ok()
+                    {
+                        let lx = f64::from(tx % 1400) - 100.0;
+                        let ly = f64::from(ty % 900) - 80.0;
+                        let local_pt = LogicalPoint::new(lx, ly).ok();
+                        let tab_slot = if use_tab_slot {
+                            ds.solve(MAIN_SURFACE, bounds, dir, &m).ok().and_then(|s| {
+                                let t = s.all_tabs().next()?;
+                                let inactive = t
+                                    .members
+                                    .iter()
+                                    .find(|mem| mem.visible && Some(mem.key) != t.selected)
+                                    .map(|mem| mem.key);
+                                Some(TabDropSlot {
+                                    surface: MAIN_SURFACE,
+                                    tabs_node: t.node,
+                                    index: t.members.len(),
+                                    hovered_tab: inactive,
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let desktop = if use_desktop {
+                            let cursor = PhysicalPoint::new(lx, ly).expect("cursor");
+                            let in_main = bounds.contains(
+                                LogicalPoint::new(
+                                    lx.clamp(-500.0, 2000.0),
+                                    ly.clamp(-500.0, 2000.0),
+                                )
+                                .expect("pt"),
+                            );
+                            let main_phys = PhysicalRect::new(0.0, 0.0, 1100.0, 720.0).expect("vp");
+                            let mon_phys =
+                                PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).expect("mon");
+                            let sf = ScaleFactor::new(1.0).expect("sf");
+                            Some(DesktopDragInput {
+                                cursor,
+                                hovered_surface: if in_main && !over_foreign {
+                                    Some(MAIN_SURFACE)
+                                } else {
+                                    None
+                                },
+                                hovered_local_pos: if in_main && !over_foreign {
+                                    local_pt
+                                } else {
+                                    None
+                                },
+                                over_foreign_window: over_foreign,
+                                viewports: vec![ViewportSnapshot {
+                                    surface: MAIN_SURFACE,
+                                    outer_bounds: main_phys,
+                                    client_bounds: main_phys,
+                                    logical_bounds: bounds,
+                                    scale_factor: sf,
+                                    is_focused: true,
+                                }],
+                                monitors: vec![MonitorWorkArea::physical(
+                                    mon_phys, mon_phys, sf, true,
+                                )],
+                            })
+                        } else {
+                            None
+                        };
+                        let update = DragUpdate {
+                            surface: Some(MAIN_SURFACE),
+                            local_pos: local_pt,
+                            surface_bounds: Some(bounds),
+                            direction: dir,
+                            tab_slot,
+                            modifiers: DragModifiers {
+                                suppress_docking: shift,
+                                preserve_group_as_layout_tab: alt,
+                            },
+                            now,
+                            desktop,
+                        };
+                        let _ = ds.update_drag(&update, &m);
+                        let _ = ds.poll_timers(now + Duration::from_secs(1));
+                        if commit {
+                            let _ = ds.commit_drag();
+                        } else {
+                            assert!(ds.cancel_drag());
+                        }
+                    }
+                }
+            }
+            FuzzOp::ExternalDrag {
+                tx,
+                ty,
+                use_tab_slot,
+                commit,
+            } => {
+                let pt = LogicalPoint::new(f64::from(tx % 1100), f64::from(ty % 720)).expect("pt");
+                let tab_slot = if use_tab_slot {
+                    ds.solve(MAIN_SURFACE, bounds, dir, &m).ok().and_then(|s| {
+                        let t = s.all_tabs().next()?;
+                        let inactive = t
+                            .members
+                            .iter()
+                            .find(|mem| mem.visible && Some(mem.key) != t.selected)
+                            .map(|mem| mem.key);
+                        Some(TabDropSlot {
+                            surface: MAIN_SURFACE,
+                            tabs_node: t.node,
+                            index: 0,
+                            hovered_tab: inactive,
+                        })
+                    })
+                } else {
+                    None
+                };
+                let _ = ds.update_external_drag(MAIN_SURFACE, pt, bounds, dir, tab_slot, &m, now);
+                let _ = ds.poll_timers(now + Duration::from_secs(1));
+                let _ = commit;
+                let _ = ds.clear_external_drag();
+            }
+            FuzzOp::FloatSource(i) if items.len() > 1 => {
+                let pick = items[usize::from(i) % items.len()];
+                if let Some(loc) = ds.item_location(pick)
+                    && loc.root == MAIN_ROOT
+                {
+                    let src = if loc.tab_index.is_some() {
+                        DragSource::Tab {
+                            tabs: loc.node,
+                            key: TabKey::Item(pick),
+                        }
+                    } else {
+                        DragSource::Pane(loc.node)
+                    };
+                    let _ = ds.float_source(
+                        src,
+                        MAIN_SURFACE,
+                        LogicalRect::new(40.0, 40.0, 320.0, 220.0).expect("r"),
+                        None,
+                    );
+                }
+            }
+            FuzzOp::MoveOrResizeFloat {
+                idx,
+                resize,
+                edge,
+                dx,
+                dy,
+                commit,
+            } => {
+                if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
+                    && !solved.contained.is_empty()
+                {
+                    let before = ds.to_layout();
+                    let fl = &solved.contained[usize::from(idx) % solved.contained.len()];
+                    let _ = ds.bring_floating_to_front(MAIN_SURFACE, fl.id);
+                    let start = fl.title_bounds.center();
+                    let started = if resize {
+                        let re = ResizeEdge::ALL[usize::from(edge) % ResizeEdge::ALL.len()];
+                        ds.begin_floating_resize(MAIN_SURFACE, fl.id, re, start)
+                            .is_ok()
+                    } else {
+                        ds.begin_floating_move(MAIN_SURFACE, fl.id, start).is_ok()
+                    };
+                    if started {
+                        if let Ok(pt) = LogicalPoint::new(
+                            start.x() + f64::from(dx % 300),
+                            start.y() + f64::from(dy % 300),
+                        ) {
+                            let _ = ds.update_resize(pt, &m);
+                        }
+                        if commit {
+                            let _ = ds.commit_resize();
+                        } else {
+                            assert!(ds.cancel_resize());
+                            // Note: `bring_floating_to_front` already mutated Z-order before resize started;
+                            // `cancel_resize` restores exact bounds of the floating window!
+                            let _ = before;
+                        }
+                    }
+                }
+            }
+            FuzzOp::PopOut(i) if items.len() > 1 => {
+                let pick = items[usize::from(i) % items.len()];
+                if let Some(loc) = ds.item_location(pick)
+                    && loc.surface == MAIN_SURFACE
+                    && ds.surfaces().len() < 4
+                {
+                    let src = if loc.tab_index.is_some() {
+                        DragSource::Tab {
+                            tabs: loc.node,
+                            key: TabKey::Item(pick),
+                        }
+                    } else {
+                        DragSource::Pane(loc.node)
+                    };
+                    let _ = ds.pop_out(
+                        src,
+                        Some(PhysicalRect::new(100.0, 100.0, 480.0, 320.0).expect("pr")),
+                        None,
+                    );
+                }
+            }
+            FuzzOp::DockBack {
+                pop_idx,
+                target_idx,
+                zone,
+            } => {
+                let popouts: Vec<SurfaceId> = ds
+                    .surfaces()
+                    .into_iter()
+                    .filter(|&s| s != MAIN_SURFACE)
+                    .collect();
+                if !popouts.is_empty() {
+                    let pop = popouts[usize::from(pop_idx) % popouts.len()];
+                    if let Some(target_item) = items
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            ds.item_location(id)
+                                .is_some_and(|l| l.surface == MAIN_SURFACE)
+                        })
+                        .nth(usize::from(target_idx) % items.len().max(1))
+                        && let Some(loc) = ds.item_location(target_item)
+                    {
+                        let _ = ds.dock_back(pop, loc.node, zone_from_u8(zone));
+                    }
+                }
+            }
+            FuzzOp::RequestClose { scope_kind, pick } if items.len() > 1 => {
+                let target_item = items[usize::from(pick) % items.len()];
+                if let Some(loc) = ds.item_location(target_item) {
+                    let scope = match scope_kind % 4 {
+                        1 => CloseScope::Node(loc.node),
+                        2 if loc.root != MAIN_ROOT => CloseScope::Root(loc.root),
+                        3 if loc.surface != MAIN_SURFACE => CloseScope::Surface(loc.surface),
+                        _ => CloseScope::Item(target_item),
+                    };
+                    if let Ok(outcome) = ds.request_close(scope) {
+                        match outcome {
+                            CloseOutcome::Closed { items: closed } => {
+                                for id in closed {
+                                    live_items.remove(&id);
+                                }
+                            }
+                            CloseOutcome::Pending(plan) => {
+                                for item in plan.pending_items {
+                                    pending_tokens.push(item.token);
+                                }
+                            }
+                            CloseOutcome::Vetoed => {}
+                        }
+                    }
+                }
+            }
+            FuzzOp::ResolvePendingClose { idx, approve } if !pending_tokens.is_empty() => {
+                let token = pending_tokens.remove(usize::from(idx) % pending_tokens.len());
+                let dec = if approve {
+                    CloseDecision::Approve
+                } else {
+                    CloseDecision::Veto
+                };
+                if let CloseResolution::Completed { closed_items, .. } =
+                    ds.resolve_close(token, dec)
+                {
+                    for id in closed_items {
+                        live_items.remove(&id);
+                    }
+                }
+            }
+            FuzzOp::DocumentRoundTrip => {
+                let mut keys = ItemKeyMap::new();
+                for &id in &live_items {
+                    keys.bind(id, ExternalKey::new(format!("k{}", id.get())))
+                        .expect("bind");
+                }
+                let doc = ds.save_document(&keys, Some(1)).expect("save_document");
+                let json = serde_json::to_string(&doc).expect("serialize");
+                let parsed: DockDocument = serde_json::from_str(&json).expect("deserialize");
+                ds.load_document(parsed, &mut keys, |_| true)
+                    .expect("round-trip load_document");
+                live_items = ds.all_items().into_iter().collect();
+                pending_tokens.clear();
+            }
+            FuzzOp::SolveWithMotion {
+                ts_ms,
+                width,
+                height,
+                use_spring,
+            } => {
+                let w = f64::from(width % 1600) + 120.0;
+                let h = f64::from(height % 1000) + 120.0;
+                let frame_bounds = LogicalRect::new(0.0, 0.0, w, h).expect("fb");
+                let mut settings = MotionSettings::default();
+                if use_spring {
+                    settings.layout = Transition::CriticalSpring {
+                        response: Duration::from_millis(180),
+                    };
+                }
+                let solved = ds
+                    .solve_frame(
+                        MAIN_SURFACE,
+                        frame_bounds,
+                        dir,
+                        &m,
+                        Some(MotionFrame {
+                            now: Duration::from_millis(u64::from(ts_ms)),
+                            settings,
+                            preference: MotionPreference::Full,
+                        }),
+                    )
+                    .expect("solve_frame");
+                for pane in solved.all_panes() {
+                    assert!(
+                        pane.layout_bounds.x().is_finite() && pane.layout_bounds.y().is_finite()
+                    );
+                    assert!(
+                        pane.layout_bounds.width() >= 0.0 && pane.layout_bounds.height() >= 0.0
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        // Verify ALL workspace invariants & reference oracle after EVERY SINGLE step!
+        assert_workspace_invariants(&ds, &live_items, bounds, dir);
+    }
+});

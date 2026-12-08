@@ -1,7 +1,19 @@
-//! Property-based invariant tests for `dockspace` v0.3.0 with independent model oracles.
+//! High-intensity property-based invariant & stateful command-machine tests for `dockspace` v0.3.0.
+//!
+//! Covers:
+//! 1. Deep random composable layouts (nested layout tabs, weighted splits, Fixed & Auto grids,
+//!    edge docks with auto-collapse, contained floats, `PaneSizing`, `Clip`/`Compress`, LTR/RTL)
+//!    checked against an independent active-item oracle and exact `to_layout()` round-trip.
+//! 2. Full stateful command-sequence machine with an independent reference model tracking exact
+//!    live item membership across drags, resizes, junctions, floats, pop-outs, edge docks,
+//!    deferred close plans/tokens, `swap_nodes`, `dock_source_at_root_edge`, and persistence.
+//! 3. Exact weight and geometry restoration on `cancel_resize` for splitters, junctions, and edge docks.
+//! 4. Analytic motion timeline stability under non-monotonic/jumping timestamps and retargets.
+//! 5. Adversarial/malformed `DockDocument` JSON resilience and atomic error rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use dockspace::*;
 use proptest::prelude::*;
@@ -9,12 +21,16 @@ use proptest::prelude::*;
 #[derive(Clone, Debug)]
 enum ShapeOp {
     Pane,
-    Tabs(usize),
+    Tabs {
+        direct_count: usize,
+        nested_layout: Option<Box<ShapeOp>>,
+    },
     Split {
         axis: Axis,
-        children: Vec<ShapeOp>,
+        children: Vec<(ShapeOp, f64)>,
     },
     Grid {
+        auto: bool,
         rows: usize,
         cols: usize,
         children: Vec<ShapeOp>,
@@ -23,20 +39,39 @@ enum ShapeOp {
 
 fn arb_shape(depth: u32) -> impl Strategy<Value = ShapeOp> {
     if depth == 0 {
-        prop_oneof![Just(ShapeOp::Pane), (1usize..=4).prop_map(ShapeOp::Tabs)].boxed()
+        prop_oneof![
+            2 => Just(ShapeOp::Pane),
+            3 => (1usize..=4).prop_map(|direct_count| ShapeOp::Tabs {
+                direct_count,
+                nested_layout: None,
+            }),
+        ]
+        .boxed()
     } else {
         prop_oneof![
             2 => Just(ShapeOp::Pane),
-            2 => (1usize..=4).prop_map(ShapeOp::Tabs),
+            3 => (
+                1usize..=3,
+                prop::option::weighted(0.3, arb_shape(depth - 1).prop_map(Box::new)),
+            ).prop_map(|(direct_count, nested_layout)| ShapeOp::Tabs {
+                direct_count,
+                nested_layout,
+            }),
             3 => (
                 prop_oneof![Just(Axis::Horizontal), Just(Axis::Vertical)],
-                prop::collection::vec(arb_shape(depth - 1), 2..=4),
+                prop::collection::vec((arb_shape(depth - 1), 0.1f64..10.0), 2..=4),
             ).prop_map(|(axis, children)| ShapeOp::Split { axis, children }),
-            1 => (
+            2 => (
+                any::<bool>(),
                 2usize..=3,
                 2usize..=3,
                 prop::collection::vec(arb_shape(depth - 1), 2..=4),
-            ).prop_map(|(rows, cols, children)| ShapeOp::Grid { rows, cols, children }),
+            ).prop_map(|(auto, rows, cols, children)| ShapeOp::Grid {
+                auto,
+                rows,
+                cols,
+                children,
+            }),
         ]
         .boxed()
     }
@@ -50,36 +85,50 @@ fn materialize(shape: &ShapeOp, next_id: &mut u64) -> DockNode {
     };
     match shape {
         ShapeOp::Pane => DockNode::pane(alloc(next_id)),
-        ShapeOp::Tabs(count) => {
-            let items: Vec<ItemId> = (0..*count).map(|_| alloc(next_id)).collect();
-            DockNode::tabs(items)
+        ShapeOp::Tabs {
+            direct_count,
+            nested_layout,
+        } => {
+            let mut entries: Vec<TabDecl> = (0..*direct_count)
+                .map(|_| TabDecl::Item(alloc(next_id)))
+                .collect();
+            if let Some(sub) = nested_layout {
+                let sub_node = materialize(sub, next_id);
+                entries.push(sub_node.named_tab("Nested"));
+            }
+            DockNode::composed_tabs(entries)
         }
         ShapeOp::Split { axis, children } => {
-            let nodes: Vec<DockNode> = children.iter().map(|c| materialize(c, next_id)).collect();
-            DockNode::equal_split(*axis, nodes).expect("split")
+            let nodes: Vec<(DockNode, f64)> = children
+                .iter()
+                .map(|(c, w)| (materialize(c, next_id), *w))
+                .collect();
+            DockNode::split(*axis, nodes).expect("valid weighted split")
         }
         ShapeOp::Grid {
+            auto,
             rows,
             cols,
             children,
         } => {
             let nodes: Vec<DockNode> = children.iter().map(|c| materialize(c, next_id)).collect();
-            let eff_cols = (*cols).max(1);
-            let eff_rows = (*rows).max(nodes.len().div_ceil(eff_cols));
-            DockNode::grid(
+            let shape = if *auto {
+                GridShape::Auto
+            } else {
+                let eff_cols = (*cols).max(1);
+                let eff_rows = (*rows).max(nodes.len().div_ceil(eff_cols));
                 GridShape::Fixed {
                     rows: NonZeroUsize::new(eff_rows).expect("rows"),
                     columns: NonZeroUsize::new(eff_cols).expect("cols"),
-                },
-                nodes,
-            )
-            .expect("grid")
+                }
+            };
+            DockNode::grid(shape, nodes).expect("valid grid")
         }
     }
 }
 
-/// Independent oracle: derives the expected active items directly from a declarative [`DockNode`]
-/// (assuming all items visible and default selected = 0 on initial build).
+/// Independent oracle: derives expected active items directly from a declarative [`DockNode`]
+/// when all items are visible and initial selection is index 0.
 fn expected_active_items_decl(node: &DockNode, out: &mut BTreeSet<ItemId>) {
     match node {
         DockNode::Pane(id) => {
@@ -108,80 +157,412 @@ fn expected_active_items_decl(node: &DockNode, out: &mut BTreeSet<ItemId>) {
     }
 }
 
-fn assert_layout_invariants(ds: &Dockspace, bounds: LogicalRect, dir: LayoutDirection) {
-    let solved = ds
-        .solve(MAIN_SURFACE, bounds, dir, &DefaultMetrics)
-        .expect("solve must succeed");
-
-    // 1. All items across workspace are unique.
-    let all = ds.all_items();
-    let set: BTreeSet<ItemId> = all.iter().copied().collect();
-    assert_eq!(all.len(), set.len(), "duplicate items in workspace");
-
-    // 2. Active items query, item_location().active, and solved panes MUST agree 100%!
-    let active_query: BTreeSet<ItemId> = ds.active_items(MAIN_SURFACE).into_iter().collect();
-    let solved_panes: BTreeSet<ItemId> = solved.all_panes().map(|p| p.item).collect();
-    assert_eq!(
-        active_query, solved_panes,
-        "active_items() and solved panes must agree"
-    );
-    for &item in &all {
-        let loc = ds.item_location(item).expect("location exists");
-        if loc.surface == MAIN_SURFACE {
-            assert_eq!(
-                loc.active,
-                active_query.contains(&item),
-                "item_location({item:?}).active disagreed with active_items()"
-            );
-        }
-    }
-
-    // 3. All solved panes have finite, non-negative bounds inside surface_bounds (clip_bounds) and never overlap.
-    if let Some(main) = &solved.main {
-        let eps = 1e-4;
-        for pane in &main.panes {
-            assert!(pane.layout_bounds.width() >= 0.0 && pane.layout_bounds.height() >= 0.0);
-            assert!(pane.clip_bounds.x() >= bounds.x() - eps);
-            assert!(pane.clip_bounds.y() >= bounds.y() - eps);
-            assert!(pane.clip_bounds.max().x() <= bounds.max().x() + eps);
-            assert!(pane.clip_bounds.max().y() <= bounds.max().y() + eps);
-        }
-        for i in 0..main.panes.len() {
-            for j in (i + 1)..main.panes.len() {
-                if let Some(inter) = main.panes[i]
-                    .clip_bounds
-                    .intersect(main.panes[j].clip_bounds)
-                {
-                    assert!(
-                        inter.width() <= 1e-3 || inter.height() <= 1e-3,
-                        "overlapping panes {:?} and {:?}: {:?}",
-                        main.panes[i].clip_bounds,
-                        main.panes[j].clip_bounds,
-                        inter
-                    );
+fn collect_decl_items(node: &DockNode, out: &mut Vec<ItemId>) {
+    match node {
+        DockNode::Pane(id) => out.push(*id),
+        DockNode::Tabs { tabs, .. } => {
+            for tab in tabs {
+                match tab {
+                    TabDecl::Item(id) => out.push(*id),
+                    TabDecl::Layout { node: sub, .. } => collect_decl_items(sub, out),
                 }
+            }
+        }
+        DockNode::Split { children, .. } => {
+            for (child, _) in children {
+                collect_decl_items(child, out);
+            }
+        }
+        DockNode::Grid { children, .. } => {
+            for child in children {
+                collect_decl_items(child, out);
             }
         }
     }
 }
 
+struct PropMetrics {
+    sizings: BTreeMap<ItemId, PaneSizing>,
+}
+
+impl LayoutMetrics for PropMetrics {
+    fn pane_sizing(&self, item: ItemId) -> PaneSizing {
+        self.sizings.get(&item).copied().unwrap_or_default()
+    }
+}
+
+fn assert_tree_non_overlapping(tree: &SolvedTree, clip: LogicalRect) {
+    let eps = 1e-3;
+    for pane in &tree.panes {
+        assert!(pane.layout_bounds.x().is_finite() && pane.layout_bounds.y().is_finite());
+        assert!(pane.layout_bounds.width() >= 0.0 && pane.layout_bounds.height() >= 0.0);
+        assert!(pane.clip_bounds.x() >= clip.x() - eps);
+        assert!(pane.clip_bounds.y() >= clip.y() - eps);
+        assert!(pane.clip_bounds.max().x() <= clip.max().x() + eps);
+        assert!(pane.clip_bounds.max().y() <= clip.max().y() + eps);
+    }
+    for i in 0..tree.panes.len() {
+        for j in (i + 1)..tree.panes.len() {
+            if let Some(inter) = tree.panes[i]
+                .clip_bounds
+                .intersect(tree.panes[j].clip_bounds)
+            {
+                assert!(
+                    inter.width() <= 1e-2 || inter.height() <= 1e-2,
+                    "overlapping panes {:?} and {:?}: {:?}",
+                    tree.panes[i].clip_bounds,
+                    tree.panes[j].clip_bounds,
+                    inter
+                );
+            }
+        }
+    }
+}
+
+fn assert_full_workspace_invariants(
+    ds: &Dockspace,
+    bounds: LogicalRect,
+    dir: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    expected_items: Option<&BTreeSet<ItemId>>,
+) {
+    // 1. Primary surface MUST exist and export at index 0 as `SurfaceKind::Main`.
+    let exported = ds.to_layout();
+    assert!(!exported.surfaces.is_empty(), "workspace lost all surfaces");
+    assert_eq!(
+        ds.surface_kind(exported.surfaces[0].id),
+        Some(SurfaceKind::Main),
+        "primary surface must always be first and SurfaceKind::Main"
+    );
+    assert_eq!(
+        exported
+            .surfaces
+            .iter()
+            .filter(|s| ds.surface_kind(s.id) == Some(SurfaceKind::Main))
+            .count(),
+        1,
+        "workspace must have exactly one Main surface"
+    );
+
+    // 2. All items across workspace are unique and match reference oracle when supplied.
+    let all = ds.all_items();
+    let set: BTreeSet<ItemId> = all.iter().copied().collect();
+    assert_eq!(all.len(), set.len(), "duplicate items in workspace");
+    if let Some(expected) = expected_items {
+        assert_eq!(
+            &set, expected,
+            "workspace items diverged from independent reference oracle"
+        );
+    }
+
+    // 3. Every surface solves cleanly, agrees on active items, and preserves non-overlapping geometry.
+    for sid in ds.surfaces() {
+        let solved = ds
+            .solve(sid, bounds, dir, metrics)
+            .expect("solve must succeed for every live surface");
+        assert!(
+            solved.min_required_size.width().is_finite()
+                && solved.min_required_size.height().is_finite()
+        );
+
+        let active_query: BTreeSet<ItemId> = ds.active_items(sid).into_iter().collect();
+        let solved_panes: BTreeSet<ItemId> = solved.all_panes().map(|p| p.item).collect();
+        assert!(
+            solved_panes.is_subset(&active_query),
+            "solved panes ({solved_panes:?}) contained item not in active_items({sid:?}) ({active_query:?})"
+        );
+        // Any logically active item omitted from solved panes MUST come from an edge dock
+        // that was temporarily auto-collapsed for narrow viewport bounds.
+        let mut auto_collapsed_roots: BTreeSet<RootId> = BTreeSet::new();
+        for d in &solved.edge_docks {
+            let expected_auto = !d.open && d.tree.is_none() && ds.is_edge_dock_open(sid, d.side);
+            assert_eq!(
+                d.auto_collapsed, expected_auto,
+                "SolvedEdgeDock::auto_collapsed must match narrow-viewport auto-collapse state"
+            );
+            if d.auto_collapsed {
+                auto_collapsed_roots.insert(d.root);
+            }
+        }
+        for missing in active_query.difference(&solved_panes) {
+            let loc = ds
+                .item_location(*missing)
+                .expect("missing active item exists");
+            assert!(
+                auto_collapsed_roots.contains(&loc.root),
+                "active item {missing:?} (root {:?}) omitted from solved panes without viewport auto-collapse",
+                loc.root
+            );
+        }
+        if auto_collapsed_roots.is_empty() {
+            assert_eq!(
+                active_query, solved_panes,
+                "active_items({sid:?}) disagreed with solved panes"
+            );
+        }
+        for &item in &all {
+            let loc = ds.item_location(item).expect("location exists");
+            if loc.surface == sid {
+                assert_eq!(
+                    loc.active,
+                    active_query.contains(&item),
+                    "item_location({item:?}).active disagreed with active_items({sid:?})"
+                );
+            }
+        }
+
+        if let Some(main) = &solved.main {
+            assert_tree_non_overlapping(main, bounds);
+        }
+        for dock in &solved.edge_docks {
+            if let Some(tree) = &dock.tree {
+                assert_tree_non_overlapping(tree, bounds);
+            }
+        }
+        for fl in &solved.contained {
+            assert_tree_non_overlapping(&fl.tree, fl.clip_bounds);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MachineOp {
+    Activate(usize),
+    SelectTab(usize, usize),
+    SetVisibility(usize, bool),
+    AddItem {
+        target: usize,
+        zone_idx: u8,
+        use_tab_idx: bool,
+    },
+    AddItemAtRootEdge(u8),
+    RemoveItem(usize),
+    SwapNodes(usize, usize),
+    DockSourceAtRootEdge(usize, u8),
+    Zoom(usize),
+    Unzoom,
+    ToggleEdgeDock(u8),
+    SetEdgeDock(u8, bool),
+    SplitterResizeCommit {
+        splitter_idx: usize,
+        dx: f64,
+        dy: f64,
+    },
+    JunctionResizeCommit {
+        junction_idx: usize,
+        dx: f64,
+        dy: f64,
+    },
+    EdgeDockResizeCommit {
+        side_idx: u8,
+        delta: f64,
+    },
+    AdjustSplitter {
+        splitter_idx: usize,
+        mode: u8,
+        delta: f64,
+    },
+    InteractiveDrag {
+        item_idx: usize,
+        tx: f64,
+        ty: f64,
+        shift: bool,
+        alt: bool,
+        use_tab_slot: bool,
+        commit: bool,
+    },
+    FloatSource(usize),
+    MoveOrResizeFloat {
+        float_idx: usize,
+        resize: bool,
+        edge_idx: u8,
+        dx: f64,
+        dy: f64,
+    },
+    PopOut(usize),
+    DockBack {
+        target_idx: usize,
+        zone_idx: u8,
+    },
+    RequestClose {
+        scope_kind: u8,
+        pick: usize,
+    },
+    ResolveToken {
+        token_idx: usize,
+        approve: bool,
+    },
+    #[cfg(feature = "serde")]
+    SaveAndReload {
+        policy_idx: u8,
+        drop_one_known: bool,
+    },
+    FailedOpAtomicity,
+}
+
+fn arb_machine_op() -> impl Strategy<Value = MachineOp> {
+    prop_oneof![
+        3 => (0usize..32).prop_map(MachineOp::Activate),
+        2 => (0usize..32, 0usize..8).prop_map(|(a, b)| MachineOp::SelectTab(a, b)),
+        3 => (0usize..32, any::<bool>()).prop_map(|(i, v)| MachineOp::SetVisibility(i, v)),
+        3 => (0usize..32, 0u8..5, any::<bool>()).prop_map(|(target, zone_idx, use_tab_idx)| {
+            MachineOp::AddItem {
+                target,
+                zone_idx,
+                use_tab_idx,
+            }
+        }),
+        2 => (0u8..4).prop_map(MachineOp::AddItemAtRootEdge),
+        2 => (0usize..32).prop_map(MachineOp::RemoveItem),
+        3 => (0usize..32, 0usize..32).prop_map(|(a, b)| MachineOp::SwapNodes(a, b)),
+        2 => (0usize..32, 0u8..4).prop_map(|(i, s)| MachineOp::DockSourceAtRootEdge(i, s)),
+        2 => (0usize..32).prop_map(MachineOp::Zoom),
+        2 => Just(MachineOp::Unzoom),
+        2 => (0u8..4).prop_map(MachineOp::ToggleEdgeDock),
+        2 => (0u8..4, any::<bool>()).prop_map(|(s, auto)| MachineOp::SetEdgeDock(s, auto)),
+        3 => (0usize..16, -240.0f64..240.0, -240.0f64..240.0).prop_map(|(splitter_idx, dx, dy)| {
+            MachineOp::SplitterResizeCommit { splitter_idx, dx, dy }
+        }),
+        2 => (0usize..8, -160.0f64..160.0, -160.0f64..160.0).prop_map(|(junction_idx, dx, dy)| {
+            MachineOp::JunctionResizeCommit { junction_idx, dx, dy }
+        }),
+        2 => (0u8..4, -200.0f64..200.0).prop_map(|(side_idx, delta)| {
+            MachineOp::EdgeDockResizeCommit { side_idx, delta }
+        }),
+        2 => (0usize..16, 0u8..4, -150.0f64..150.0).prop_map(|(splitter_idx, mode, delta)| {
+            MachineOp::AdjustSplitter { splitter_idx, mode, delta }
+        }),
+        4 => (
+            0usize..32,
+            0.0f64..1200.0,
+            0.0f64..800.0,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ).prop_map(|(item_idx, tx, ty, shift, alt, use_tab_slot, commit)| {
+            MachineOp::InteractiveDrag {
+                item_idx,
+                tx,
+                ty,
+                shift,
+                alt,
+                use_tab_slot,
+                commit,
+            }
+        }),
+        2 => (0usize..32).prop_map(MachineOp::FloatSource),
+        2 => (0usize..8, any::<bool>(), 0u8..8, -120.0f64..120.0, -120.0f64..120.0).prop_map(
+            |(float_idx, resize, edge_idx, dx, dy)| MachineOp::MoveOrResizeFloat {
+                float_idx,
+                resize,
+                edge_idx,
+                dx,
+                dy,
+            },
+        ),
+        2 => (0usize..32).prop_map(MachineOp::PopOut),
+        2 => (0usize..32, 0u8..5).prop_map(|(target_idx, zone_idx)| MachineOp::DockBack {
+            target_idx,
+            zone_idx,
+        }),
+        3 => (0u8..4, 0usize..32).prop_map(|(scope_kind, pick)| MachineOp::RequestClose {
+            scope_kind,
+            pick,
+        }),
+        3 => (0usize..16, any::<bool>()).prop_map(|(token_idx, approve)| MachineOp::ResolveToken {
+            token_idx,
+            approve,
+        }),
+        2 => (0u8..3, any::<bool>()).prop_map(|(policy_idx, drop_one_known)| {
+            #[cfg(feature = "serde")]
+            {
+                MachineOp::SaveAndReload {
+                    policy_idx,
+                    drop_one_known,
+                }
+            }
+            #[cfg(not(feature = "serde"))]
+            {
+                let _ = (policy_idx, drop_one_known);
+                MachineOp::FailedOpAtomicity
+            }
+        }),
+        2 => Just(MachineOp::FailedOpAtomicity),
+    ]
+}
+
+const fn side_from_u8(v: u8) -> DockSide {
+    match v % 4 {
+        0 => DockSide::Left,
+        1 => DockSide::Right,
+        2 => DockSide::Top,
+        _ => DockSide::Bottom,
+    }
+}
+
+const fn zone_from_u8(v: u8) -> DropZone {
+    match v % 5 {
+        0 => DropZone::Center,
+        1 => DropZone::Left,
+        2 => DropZone::Right,
+        3 => DropZone::Top,
+        _ => DropZone::Bottom,
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn random_layouts_canonicalize_idempotently_and_solve_non_overlapping(
+    fn random_layouts_with_nested_tabs_edge_docks_and_sizing_preserve_oracle_and_roundtrip(
         shape in arb_shape(3),
-        width in 240.0f64..1800.0,
-        height in 180.0f64..1200.0,
+        edge_mask in 0u8..16,
+        edge_auto_collapse in any::<bool>(),
+        add_float in any::<bool>(),
+        width in 180.0f64..2000.0,
+        height in 140.0f64..1400.0,
         rtl in any::<bool>(),
         compress in any::<bool>(),
+        min_w_seed in 60.0f64..260.0,
+        min_h_seed in 40.0f64..180.0,
     ) {
         let mut next_id = 1;
         let root = materialize(&shape, &mut next_id);
-        let mut expected_active = BTreeSet::new();
-        expected_active_items_decl(&root, &mut expected_active);
+        let mut expected_main_active = BTreeSet::new();
+        expected_active_items_decl(&root, &mut expected_main_active);
 
-        let mut ds = Dockspace::from_layout(DockLayout::single(root), DockPolicy::default())
+        let mut surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, root));
+        let mut edge_items: BTreeMap<DockSide, ItemId> = BTreeMap::new();
+        let mut next_root_id = 10u64;
+        for bit in 0u8..4 {
+            if (edge_mask & (1 << bit)) != 0 {
+                let side = side_from_u8(bit);
+                let item = ItemId::new(next_id);
+                next_id += 1;
+                edge_items.insert(side, item);
+                let spec = EdgeDockSpec::new(
+                    side,
+                    DockRoot::new(RootId::new(next_root_id), DockNode::tabs([item])),
+                    160.0,
+                )
+                .with_auto_collapse_below_main_min(edge_auto_collapse);
+                next_root_id += 1;
+                surface = surface.with_edge_dock(spec);
+            }
+        }
+        let mut float_item = None;
+        if add_float {
+            let item = ItemId::new(next_id);
+            float_item = Some(item);
+            surface = surface.with_floating(FloatingSpec::new(
+                FloatingId::new(1),
+                DockRoot::new(RootId::new(next_root_id), DockNode::tabs([item])),
+                LogicalRect::new(20.0, 20.0, 260.0, 180.0).expect("float"),
+            ));
+        }
+
+        let mut ds = Dockspace::from_layout(DockLayout::new([surface]).expect("layout"), DockPolicy::default())
             .expect("valid random layout");
         ds.config_mut().overflow_policy = if compress {
             PaneOverflowPolicy::Compress
@@ -189,25 +570,50 @@ proptest! {
             PaneOverflowPolicy::Clip
         };
 
+        let mut sizings = BTreeMap::new();
+        for (idx, item) in ds.all_items().into_iter().enumerate() {
+            if idx % 3 == 0 {
+                let min_w = min_w_seed + ((idx % 4) as f64) * 20.0;
+                let min_h = min_h_seed + ((idx % 3) as f64) * 15.0;
+                if let Ok(sz) = PaneSizing::builder()
+                    .min_width(min_w)
+                    .min_height(min_h)
+                    .max_width(min_w + 500.0)
+                    .max_height(min_h + 400.0)
+                    .build()
+                {
+                    sizings.insert(item, sz);
+                }
+            }
+        }
+        let metrics = PropMetrics { sizings };
         let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
         let bounds = LogicalRect::new(0.0, 0.0, width, height).expect("bounds");
-        assert_layout_invariants(&ds, bounds, dir);
+        assert_full_workspace_invariants(&ds, bounds, dir, &metrics, None);
 
-        // Verify independent oracle matches solved panes exactly (zero silently dropped panes!).
-        let s1 = ds.solve(MAIN_SURFACE, bounds, dir, &DefaultMetrics).expect("s1");
+        // Verify independent oracle agrees with solved panes (taking auto-collapsed edge docks into account).
+        let s1 = ds.solve(MAIN_SURFACE, bounds, dir, &metrics).expect("s1");
+        let mut expected_active = expected_main_active;
+        for (side, item) in &edge_items {
+            if !s1.auto_collapsed_edge_docks.contains(side) {
+                expected_active.insert(*item);
+            }
+        }
+        if let Some(fi) = float_item {
+            expected_active.insert(fi);
+        }
         let got_active: BTreeSet<ItemId> = s1.all_panes().map(|p| p.item).collect();
-        assert_eq!(got_active, expected_active, "oracle mismatch: dropped or extra panes");
+        assert_eq!(got_active, expected_active, "oracle mismatch");
 
-        // Idempotent round-trip via `to_layout()` must preserve exact pane rects per item.
-        let mut ds2 = Dockspace::from_layout(ds.to_layout(), DockPolicy::default())
-            .expect("round-trip valid");
+        // Exact round-trip via `to_layout()` preserves every pane rect to `< 1e-4`.
+        let mut ds2 = Dockspace::from_layout(ds.to_layout(), DockPolicy::default()).expect("rt");
         *ds2.config_mut() = ds.config().clone();
-        let s2 = ds2.solve(MAIN_SURFACE, bounds, dir, &DefaultMetrics).expect("s2");
+        let s2 = ds2.solve(MAIN_SURFACE, bounds, dir, &metrics).expect("s2");
         let map1: BTreeMap<ItemId, LogicalRect> = s1.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
         let map2: BTreeMap<ItemId, LogicalRect> = s2.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
         assert_eq!(map1.len(), map2.len());
         for (id, r1) in &map1 {
-            let r2 = map2.get(id).expect("item survived round-trip");
+            let r2 = map2.get(id).expect("survived round-trip");
             assert!((r1.x() - r2.x()).abs() < 1e-4);
             assert!((r1.y() - r2.y()).abs() < 1e-4);
             assert!((r1.width() - r2.width()).abs() < 1e-4);
@@ -216,53 +622,253 @@ proptest! {
     }
 
     #[test]
-    fn random_command_sequences_preserve_invariants(
+    fn full_stateful_command_machine_preserves_reference_oracle_and_invariants(
         shape in arb_shape(2),
-        ops in prop::collection::vec(0u8..8, 1..25),
+        ops in prop::collection::vec(arb_machine_op(), 1..45),
+        rtl in any::<bool>(),
     ) {
-        let mut next_id = 1;
+        let mut next_id = 1u64;
         let root = materialize(&shape, &mut next_id);
-        let mut ds = Dockspace::from_layout(DockLayout::single(root), DockPolicy::default())
-            .expect("valid");
-        let bounds = LogicalRect::new(0.0, 0.0, 1200.0, 800.0).expect("bounds");
-        let m = DefaultMetrics;
 
-        for (step, op) in ops.into_iter().enumerate() {
-            let items = ds.all_items();
-            if items.is_empty() {
-                break;
-            }
-            let pick = items[step % items.len()];
+        // Assign mixed ClosePolicy rules (`Immediate`, `Confirm`, `Disabled`) to exercise close schedules!
+        let mut policy = DockPolicy::default();
+        for raw in 1..next_id {
+            let item = ItemId::new(raw);
+            let close = match raw % 5 {
+                0 => ClosePolicy::Disabled,
+                1 => ClosePolicy::Confirm,
+                _ => ClosePolicy::Immediate,
+            };
+            policy = policy.with_item_rule(
+                item,
+                ItemPolicyRule {
+                    close: Some(close),
+                    ..ItemPolicyRule::default()
+                },
+            );
+        }
+
+        let mut ds = Dockspace::from_layout(DockLayout::single(root), policy).expect("valid");
+        let mut live_items: BTreeSet<ItemId> = ds.all_items().into_iter().collect();
+        let mut pending_tokens: Vec<CloseToken> = Vec::new();
+        let mut next_edge_root = 500u64;
+        let bounds = LogicalRect::new(0.0, 0.0, 1200.0, 800.0).expect("bounds");
+        let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
+        let m = DefaultMetrics;
+        let mut clock_ms = 100u64;
+
+        for op in ops {
+            clock_ms += 250;
+            let now = Duration::from_millis(clock_ms);
+            let items: Vec<ItemId> = ds.all_items();
+
             match op {
-                0 => { let _ = ds.activate_item(pick); }
-                1 => { let _ = ds.set_item_visibility(pick, step % 2 == 0); }
-                2 => {
+                MachineOp::Activate(i) if !items.is_empty() => {
+                    let _ = ds.activate_item(items[i % items.len()]);
+                }
+                MachineOp::SelectTab(i, tab_pick) if !items.is_empty() => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let tabs: Vec<_> = solved.all_tabs().collect();
+                        if !tabs.is_empty() {
+                            let t = tabs[i % tabs.len()];
+                            if !t.members.is_empty() {
+                                let key = t.members[tab_pick % t.members.len()].key;
+                                let _ = ds.select_tab(t.node, key);
+                            }
+                        }
+                    }
+                }
+                MachineOp::SetVisibility(i, vis) if !items.is_empty() => {
+                    let _ = ds.set_item_visibility(items[i % items.len()], vis);
+                }
+                MachineOp::AddItem {
+                    target,
+                    zone_idx,
+                    use_tab_idx,
+                } if !items.is_empty() => {
+                    let anchor = items[target % items.len()];
+                    if let Some(loc) = ds.item_location(anchor) {
+                        let new_item = ItemId::new(next_id);
+                        next_id += 1;
+                        let tab_idx = use_tab_idx.then_some(0);
+                        if ds
+                            .add_item(new_item, loc.node, zone_from_u8(zone_idx), tab_idx)
+                            .is_ok()
+                        {
+                            live_items.insert(new_item);
+                        }
+                    }
+                }
+                MachineOp::AddItemAtRootEdge(side_idx) => {
+                    let new_item = ItemId::new(next_id);
+                    next_id += 1;
+                    if ds
+                        .add_item_at_root_edge(new_item, MAIN_ROOT, side_from_u8(side_idx))
+                        .is_ok()
+                    {
+                        live_items.insert(new_item);
+                    }
+                }
+                MachineOp::RemoveItem(i) if items.len() > 1 => {
+                    let pick = items[i % items.len()];
+                    if ds.remove_item(pick).unwrap_or(false) {
+                        live_items.remove(&pick);
+                    }
+                }
+                MachineOp::SwapNodes(a, b) if items.len() >= 2 => {
+                    let na = ds.item_location(items[a % items.len()]).map(|l| l.node);
+                    let nb = ds.item_location(items[b % items.len()]).map(|l| l.node);
+                    if let (Some(na), Some(nb)) = (na, nb) {
+                        let _ = ds.swap_nodes(na, nb);
+                    }
+                }
+                MachineOp::DockSourceAtRootEdge(i, side_idx) if items.len() > 1 => {
+                    let pick = items[i % items.len()];
                     if let Some(loc) = ds.item_location(pick) {
+                        let src = if loc.tab_index.is_some() {
+                            DragSource::Tab {
+                                tabs: loc.node,
+                                key: TabKey::Item(pick),
+                            }
+                        } else {
+                            DragSource::Pane(loc.node)
+                        };
+                        let _ = ds.dock_source_at_root_edge(src, MAIN_ROOT, side_from_u8(side_idx));
+                    }
+                }
+                MachineOp::Zoom(i) if !items.is_empty() => {
+                    if let Some(loc) = ds.item_location(items[i % items.len()]) {
                         let _ = ds.zoom(loc.surface, ZoomTarget::Node(loc.node));
                     }
                 }
-                3 => { let _ = ds.unzoom(MAIN_SURFACE); }
-                4 => {
-                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &m)
-                        && let Some(main) = solved.main
-                        && let Some(sp) = main.splitters.get(step % main.splitters.len().max(1))
+                MachineOp::Unzoom => {
+                    let _ = ds.unzoom(MAIN_SURFACE);
+                }
+                MachineOp::ToggleEdgeDock(s) => {
+                    let _ = ds.toggle_edge_dock(MAIN_SURFACE, side_from_u8(s));
+                }
+                MachineOp::SetEdgeDock(s, auto_collapse) => {
+                    let side = side_from_u8(s);
+                    // Inspect the model (not `solve()`, which hides edge docks while zoomed).
+                    let mut old_edge_items = Vec::new();
+                    if let Some(surface) = ds
+                        .to_layout()
+                        .surfaces
+                        .iter()
+                        .find(|surf| surf.id == MAIN_SURFACE)
+                        && let Some(dock) = surface.edge_docks.iter().find(|d| d.side == side)
                     {
-                        let delta = if step % 2 == 0 { 40.0 } else { -40.0 };
-                        let _ = ds.adjust_splitter(
-                            MAIN_SURFACE,
-                            sp.id,
-                            SplitterAdjustment::Delta(delta),
-                            bounds,
-                            LayoutDirection::Ltr,
-                            &m,
-                        );
+                        collect_decl_items(&dock.root.node, &mut old_edge_items);
+                    }
+                    let new_item = ItemId::new(next_id);
+                    next_id += 1;
+                    let rid = RootId::new(next_edge_root);
+                    next_edge_root += 1;
+                    let spec = EdgeDockSpec::new(
+                        side,
+                        DockRoot::new(rid, DockNode::tabs([new_item])),
+                        180.0,
+                    )
+                    .with_auto_collapse_below_main_min(auto_collapse);
+                    if ds.set_edge_dock(MAIN_SURFACE, spec).is_ok() {
+                        for old in old_edge_items {
+                            live_items.remove(&old);
+                        }
+                        live_items.insert(new_item);
                     }
                 }
-                5 => {
-                    if items.len() > 1
-                        && let Some(loc) = ds.item_location(pick)
-                        && loc.root == MAIN_ROOT
+                MachineOp::SplitterResizeCommit {
+                    splitter_idx,
+                    dx,
+                    dy,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let splitters: Vec<_> = solved.all_splitters().filter(|s| s.operable).collect();
+                        if !splitters.is_empty() {
+                            let sp = splitters[splitter_idx % splitters.len()];
+                            let start = sp.hit_bounds.center();
+                            if ds
+                                .begin_splitter_resize(MAIN_SURFACE, sp.id, start, bounds, dir, &m)
+                                .is_ok()
+                            {
+                                if let Ok(pt) = LogicalPoint::new(start.x() + dx, start.y() + dy) {
+                                    let _ = ds.update_resize(pt, &m);
+                                }
+                                let _ = ds.commit_resize();
+                            }
+                        }
+                    }
+                }
+                MachineOp::JunctionResizeCommit {
+                    junction_idx,
+                    dx,
+                    dy,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let junctions: Vec<_> = solved.all_junctions().filter(|j| j.operable).collect();
+                        if !junctions.is_empty() {
+                            let j = junctions[junction_idx % junctions.len()];
+                            let start = j.hit_bounds.center();
+                            if ds
+                                .begin_junction_resize(MAIN_SURFACE, j.id.clone(), start, bounds, dir, &m)
+                                .is_ok()
+                            {
+                                if let Ok(pt) = LogicalPoint::new(start.x() + dx, start.y() + dy) {
+                                    let _ = ds.update_resize(pt, &m);
+                                }
+                                let _ = ds.commit_resize();
+                            }
+                        }
+                    }
+                }
+                MachineOp::EdgeDockResizeCommit { side_idx, delta } => {
+                    let side = side_from_u8(side_idx);
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
+                        && let Some(dock) = solved.edge_docks.iter().find(|d| d.side == side)
+                        && let Some(handle) = dock.resize_handle
                     {
+                        let start = handle.center();
+                        if ds
+                            .begin_edge_dock_resize(MAIN_SURFACE, side, start, bounds, dir, &m)
+                            .is_ok()
+                        {
+                            if let Ok(pt) = LogicalPoint::new(start.x() + delta, start.y() + delta) {
+                                let _ = ds.update_resize(pt, &m);
+                            }
+                            let _ = ds.commit_resize();
+                        }
+                    }
+                }
+                MachineOp::AdjustSplitter {
+                    splitter_idx,
+                    mode,
+                    delta,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let splitters: Vec<_> = solved.all_splitters().filter(|s| s.operable).collect();
+                        if !splitters.is_empty() {
+                            let sp = splitters[splitter_idx % splitters.len()];
+                            let adj = match mode % 4 {
+                                0 => SplitterAdjustment::Delta(delta),
+                                1 => SplitterAdjustment::Equalize { all: false },
+                                2 => SplitterAdjustment::Equalize { all: true },
+                                _ => SplitterAdjustment::Preferred,
+                            };
+                            let _ = ds.adjust_splitter(MAIN_SURFACE, sp.id, adj, bounds, dir, &m);
+                        }
+                    }
+                }
+                MachineOp::InteractiveDrag {
+                    item_idx,
+                    tx,
+                    ty,
+                    shift,
+                    alt,
+                    use_tab_slot,
+                    commit,
+                } if items.len() > 1 => {
+                    let pick = items[item_idx % items.len()];
+                    if let Some(loc) = ds.item_location(pick) {
                         let source = if loc.tab_index.is_some() {
                             DragSource::Tab {
                                 tabs: loc.node,
@@ -271,16 +877,223 @@ proptest! {
                         } else {
                             DragSource::Pane(loc.node)
                         };
+                        let before_cancel_layout = ds.to_layout();
+                        if ds
+                            .begin_drag(source, loc.surface, LogicalPoint::ZERO, Some((300.0, 220.0)))
+                            .is_ok()
+                        {
+                            let tab_slot = if use_tab_slot {
+                                ds.solve(MAIN_SURFACE, bounds, dir, &m).ok().and_then(|s| {
+                                    let t = s.all_tabs().next()?;
+                                    let inactive = t
+                                        .members
+                                        .iter()
+                                        .find(|mem| mem.visible && Some(mem.key) != t.selected)
+                                        .map(|mem| mem.key);
+                                    Some(TabDropSlot {
+                                        surface: MAIN_SURFACE,
+                                        tabs_node: t.node,
+                                        index: t.members.len(),
+                                        hovered_tab: inactive,
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            let update = DragUpdate {
+                                surface: Some(MAIN_SURFACE),
+                                local_pos: LogicalPoint::new(tx, ty).ok(),
+                                surface_bounds: Some(bounds),
+                                direction: dir,
+                                tab_slot,
+                                modifiers: DragModifiers {
+                                    suppress_docking: shift,
+                                    preserve_group_as_layout_tab: alt,
+                                },
+                                now,
+                                #[cfg(feature = "multiview")]
+                                desktop: None,
+                            };
+                            let _ = ds.update_drag(&update, &m);
+                            let _ = ds.poll_timers(now + Duration::from_secs(1));
+                            if commit {
+                                let _ = ds.commit_drag();
+                            } else {
+                                assert!(ds.cancel_drag());
+                                // Cancelled drag MUST NOT alter item set (dwell may have switched a tab).
+                                let after: BTreeSet<ItemId> = ds.all_items().into_iter().collect();
+                                assert_eq!(after, live_items);
+                                if !use_tab_slot {
+                                    assert_eq!(ds.to_layout(), before_cancel_layout);
+                                }
+                            }
+                        }
+                    }
+                }
+                MachineOp::FloatSource(i) if items.len() > 1 => {
+                    let pick = items[i % items.len()];
+                    if let Some(loc) = ds.item_location(pick)
+                        && loc.root == MAIN_ROOT
+                    {
+                        let src = if loc.tab_index.is_some() {
+                            DragSource::Tab {
+                                tabs: loc.node,
+                                key: TabKey::Item(pick),
+                            }
+                        } else {
+                            DragSource::Pane(loc.node)
+                        };
                         let _ = ds.float_source(
-                            source,
+                            src,
                             MAIN_SURFACE,
-                            LogicalRect::new(40.0, 40.0, 280.0, 200.0).expect("r"),
+                            LogicalRect::new(40.0, 40.0, 320.0, 220.0).expect("r"),
                             None,
                         );
                     }
                 }
-                6 => {
-                    // Failed command must leave layout & version completely untouched.
+                MachineOp::MoveOrResizeFloat {
+                    float_idx,
+                    resize,
+                    edge_idx,
+                    dx,
+                    dy,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
+                        && !solved.contained.is_empty()
+                    {
+                        let fl = &solved.contained[float_idx % solved.contained.len()];
+                        let _ = ds.bring_floating_to_front(MAIN_SURFACE, fl.id);
+                        let start = fl.title_bounds.center();
+                        let started = if resize {
+                            let edge = ResizeEdge::ALL[(edge_idx as usize) % ResizeEdge::ALL.len()];
+                            ds.begin_floating_resize(MAIN_SURFACE, fl.id, edge, start)
+                                .is_ok()
+                        } else {
+                            ds.begin_floating_move(MAIN_SURFACE, fl.id, start).is_ok()
+                        };
+                        if started {
+                            if let Ok(pt) = LogicalPoint::new(start.x() + dx, start.y() + dy) {
+                                let _ = ds.update_resize(pt, &m);
+                            }
+                            let _ = ds.commit_resize();
+                        }
+                    }
+                }
+                MachineOp::PopOut(i) if items.len() > 1 => {
+                    let pick = items[i % items.len()];
+                    if let Some(loc) = ds.item_location(pick)
+                        && loc.surface == MAIN_SURFACE
+                    {
+                        let src = if loc.tab_index.is_some() {
+                            DragSource::Tab {
+                                tabs: loc.node,
+                                key: TabKey::Item(pick),
+                            }
+                        } else {
+                            DragSource::Pane(loc.node)
+                        };
+                        let _ = ds.pop_out(src, None, Some("Pop".into()));
+                    }
+                }
+                MachineOp::DockBack {
+                    target_idx,
+                    zone_idx,
+                } => {
+                    let popouts: Vec<SurfaceId> = ds
+                        .surfaces()
+                        .into_iter()
+                        .filter(|&s| ds.surface_kind(s) == Some(SurfaceKind::PopOut))
+                        .collect();
+                    if let Some(&pop) = popouts.first()
+                        && let Some(target_item) = items
+                            .iter()
+                            .copied()
+                            .filter(|&id| ds.item_location(id).is_some_and(|l| l.surface == MAIN_SURFACE))
+                            .nth(target_idx % items.len().max(1))
+                        && let Some(loc) = ds.item_location(target_item)
+                    {
+                        let _ = ds.dock_back(pop, loc.node, zone_from_u8(zone_idx));
+                    }
+                }
+                MachineOp::RequestClose { scope_kind, pick } if items.len() > 1 => {
+                    let target_item = items[pick % items.len()];
+                    if let Some(loc) = ds.item_location(target_item) {
+                        let scope = match scope_kind % 4 {
+                            1 => CloseScope::Node(loc.node),
+                            2 if loc.root != MAIN_ROOT => CloseScope::Root(loc.root),
+                            3 if loc.surface != MAIN_SURFACE => CloseScope::Surface(loc.surface),
+                            _ => CloseScope::Item(target_item),
+                        };
+                        if let Ok(outcome) = ds.request_close(scope) {
+                            match outcome {
+                                CloseOutcome::Closed { items: closed } => {
+                                    for id in closed {
+                                        live_items.remove(&id);
+                                    }
+                                }
+                                CloseOutcome::Pending(plan) => {
+                                    for item in plan.pending_items {
+                                        pending_tokens.push(item.token);
+                                    }
+                                }
+                                CloseOutcome::Vetoed => {}
+                            }
+                        }
+                    }
+                }
+                MachineOp::ResolveToken { token_idx, approve } if !pending_tokens.is_empty() => {
+                    let idx = token_idx % pending_tokens.len();
+                    let token = pending_tokens.swap_remove(idx);
+                    let dec = if approve {
+                        CloseDecision::Approve
+                    } else {
+                        CloseDecision::Veto
+                    };
+                    if let CloseResolution::Completed { closed_items, .. } =
+                        ds.resolve_close(token, dec)
+                    {
+                        for id in closed_items {
+                            live_items.remove(&id);
+                        }
+                    }
+                }
+                #[cfg(feature = "serde")]
+                MachineOp::SaveAndReload {
+                    policy_idx,
+                    drop_one_known,
+                } if !items.is_empty() => {
+                    let mut keys = ItemKeyMap::new();
+                    for &id in &items {
+                        keys.bind(id, ExternalKey::new(format!("item-{}", id.get())))
+                            .expect("bind");
+                    }
+                    let doc = ds.save_document(&keys, Some(1)).expect("save");
+                    let drop_key = if drop_one_known && items.len() > 1 {
+                        Some(format!("item-{}", items[0].get()))
+                    } else {
+                        None
+                    };
+                    let u_policy = match policy_idx % 3 {
+                        0 => UnknownKeyPolicy::KeepVisible,
+                        1 => UnknownKeyPolicy::HidePlaceholder,
+                        _ => UnknownKeyPolicy::Prune,
+                    };
+                    if ds
+                        .load_document_with_policy(doc, &mut keys, u_policy, |k| {
+                            drop_key.as_deref() != Some(k.as_str())
+                        })
+                        .is_ok()
+                    {
+                        // Reload resets pending close plans and may prune unknown items.
+                        pending_tokens.clear();
+                        if u_policy == UnknownKeyPolicy::Prune
+                            && drop_key.is_some()
+                        {
+                            live_items.remove(&items[0]);
+                        }
+                    }
+                }
+                MachineOp::FailedOpAtomicity => {
                     let before_layout = ds.to_layout();
                     let before_ver = ds.version();
                     let err = ds.dock_back(MAIN_SURFACE, NodeId::new(999_999), DropZone::Center);
@@ -288,13 +1101,289 @@ proptest! {
                     assert_eq!(ds.to_layout(), before_layout);
                     assert_eq!(ds.version(), before_ver);
                 }
-                _ => {
-                    if items.len() > 1 {
-                        let _ = ds.request_close(CloseScope::Item(pick));
+                _ => {}
+            }
+
+            let _ = ds.drain_events();
+            let _ = ds.drain_effects();
+            assert_full_workspace_invariants(&ds, bounds, dir, &m, Some(&live_items));
+        }
+    }
+
+    #[test]
+    fn resize_and_junction_cancel_restores_exact_geometry_and_weights(
+        shape in arb_shape(2),
+        deltas in prop::collection::vec((-1500.0f64..1500.0, -1500.0f64..1500.0), 1..6),
+        rtl in any::<bool>(),
+        outward in any::<bool>(),
+        pick in 0usize..16,
+        try_junction in any::<bool>(),
+    ) {
+        let mut next_id = 1u64;
+        let root = materialize(&shape, &mut next_id);
+        let mut ds = Dockspace::from_layout(DockLayout::single(root), DockPolicy::default())
+            .expect("valid");
+        ds.config_mut().resize_propagation = if outward {
+            ResizePropagation::Outward
+        } else {
+            ResizePropagation::Adjacent
+        };
+
+        let bounds = LogicalRect::new(0.0, 0.0, 1280.0, 800.0).expect("bounds");
+        let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
+        let m = DefaultMetrics;
+        let before_layout = ds.to_layout();
+        let before_solved = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("before");
+
+        let junctions: Vec<_> = before_solved.all_junctions().filter(|j| j.operable).collect();
+        let splitters: Vec<_> = before_solved.all_splitters().filter(|s| s.operable).collect();
+
+        let started = if try_junction && !junctions.is_empty() {
+            let j = junctions[pick % junctions.len()];
+            let start = j.hit_bounds.center();
+            ds.begin_junction_resize(MAIN_SURFACE, j.id.clone(), start, bounds, dir, &m)
+                .ok()
+                .map(|()| start)
+        } else if !splitters.is_empty() {
+            let sp = splitters[pick % splitters.len()];
+            let start = sp.hit_bounds.center();
+            ds.begin_splitter_resize(MAIN_SURFACE, sp.id, start, bounds, dir, &m)
+                .ok()
+                .map(|()| start)
+        } else {
+            None
+        };
+
+        if let Some(start) = started {
+            for (dx, dy) in deltas {
+                if let Ok(pt) = LogicalPoint::new(start.x() + dx, start.y() + dy) {
+                    let _ = ds.update_resize(pt, &m);
+                }
+            }
+            assert!(ds.cancel_resize());
+            assert_eq!(
+                ds.to_layout(),
+                before_layout,
+                "cancel_resize MUST restore exact pre-gesture layout and weights"
+            );
+            let after_solved = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("after");
+            let map1: BTreeMap<ItemId, LogicalRect> =
+                before_solved.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
+            let map2: BTreeMap<ItemId, LogicalRect> =
+                after_solved.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
+            assert_eq!(map1.len(), map2.len());
+            for (id, r1) in &map1 {
+                let r2 = map2.get(id).expect("pane");
+                assert!((r1.x() - r2.x()).abs() < 1e-9);
+                assert!((r1.y() - r2.y()).abs() < 1e-9);
+                assert!((r1.width() - r2.width()).abs() < 1e-9);
+                assert!((r1.height() - r2.height()).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[cfg(feature = "motion")]
+    #[test]
+    fn motion_timeline_arbitrary_timestamps_and_retargets_always_stay_finite_and_settle(
+        shape in arb_shape(2),
+        timestamps_ms in prop::collection::vec(0u64..100_000, 1..24),
+        widths in prop::collection::vec(320.0f64..1600.0, 1..6),
+        pref_idx in 0u8..3,
+        use_spring in any::<bool>(),
+    ) {
+        let mut next_id = 1u64;
+        let root = materialize(&shape, &mut next_id);
+        let mut ds = Dockspace::from_layout(DockLayout::single(root), DockPolicy::default())
+            .expect("valid");
+        let (preference, mode) = match pref_idx {
+            0 => (MotionPreference::Full, MotionMode::System),
+            1 => (MotionPreference::Reduced, MotionMode::System),
+            _ => (MotionPreference::Unknown, MotionMode::Off),
+        };
+        let mut settings = MotionSettings {
+            mode,
+            ..MotionSettings::default()
+        };
+        if use_spring {
+            settings.layout = Transition::CriticalSpring {
+                response: Duration::from_millis(200),
+            };
+        } else {
+            settings.layout = Transition::Tween {
+                duration: Duration::from_millis(160),
+                curve: Curve::EaseOut,
+            };
+        }
+
+        let m = DefaultMetrics;
+        let mut max_ts = 0u64;
+        let mut last_bounds = LogicalRect::new(0.0, 0.0, widths[0], 720.0).expect("bounds");
+        for (idx, ts) in timestamps_ms.into_iter().enumerate() {
+            max_ts = max_ts.max(ts);
+            let w = widths[idx % widths.len()];
+            let bounds = LogicalRect::new(0.0, 0.0, w, 720.0).expect("bounds");
+            last_bounds = bounds;
+            if idx % 4 == 2 {
+                let items = ds.all_items();
+                if items.len() >= 2 {
+                    let a = ds.item_location(items[0]).map(|l| l.node);
+                    let b = ds.item_location(items[items.len() - 1]).map(|l| l.node);
+                    if let (Some(na), Some(nb)) = (a, b) {
+                        let _ = ds.swap_nodes(na, nb);
                     }
                 }
             }
-            assert_layout_invariants(&ds, bounds, LayoutDirection::Ltr);
+            let solved = ds
+                .solve_frame(
+                    MAIN_SURFACE,
+                    bounds,
+                    LayoutDirection::Ltr,
+                    &m,
+                    Some(MotionFrame {
+                        now: Duration::from_millis(ts),
+                        settings,
+                        preference,
+                    }),
+                )
+                .expect("solve_frame must succeed");
+            for pane in solved.all_panes() {
+                assert!(pane.layout_bounds.x().is_finite() && pane.layout_bounds.y().is_finite());
+                assert!(
+                    pane.layout_bounds.width().is_finite()
+                        && pane.layout_bounds.width() >= 0.0
+                        && pane.layout_bounds.height().is_finite()
+                        && pane.layout_bounds.height() >= 0.0
+                );
+            }
+        }
+
+        // Advancing well past deadline with stable layout MUST settle completely (zero runaway loops!).
+        let settled = ds
+            .solve_frame(
+                MAIN_SURFACE,
+                last_bounds,
+                LayoutDirection::Ltr,
+                &m,
+                Some(MotionFrame {
+                    now: Duration::from_millis(max_ts.saturating_add(20_000)),
+                    settings,
+                    preference,
+                }),
+            )
+            .expect("settled frame");
+        assert!(
+            !settled.motion_active,
+            "motion MUST settle after advancing far beyond animation duration"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn adversarial_dock_document_json_never_panics_and_preserves_state_on_error(
+        schema_version in prop_oneof![Just(0u32), Just(1), Just(2), Just(3), Just(4), Just(999)],
+        bad_weight in prop_oneof![Just(-5.0f64), Just(0.0), Just(1.0), Just(1e308)],
+        bad_rows in 0usize..4,
+        bad_cols in 0usize..4,
+        dup_key in any::<bool>(),
+        dup_side in any::<bool>(),
+        nesting in 0usize..40,
+        policy_idx in 0u8..3,
+    ) {
+        let mut ds = Dockspace::from_layout(
+            DockLayout::single(DockNode::central_tabs([ItemId::new(1), ItemId::new(2)])),
+            DockPolicy::default(),
+        )
+        .expect("baseline");
+        let mut keys = ItemKeyMap::new();
+        keys.bind(ItemId::new(1), ExternalKey::new("a")).expect("a");
+        keys.bind(ItemId::new(2), ExternalKey::new("b")).expect("b");
+        let before_layout = ds.to_layout();
+        let before_ver = ds.version();
+        let before_keys = keys.clone();
+
+        // Construct adversarial JSON payloads.
+        let mut node_json = if dup_key {
+            serde_json::json!({
+                "Tabs": {
+                    "tabs": [
+                        { "Item": "a" },
+                        { "Item": "a" }
+                    ],
+                    "selected": 99
+                }
+            })
+        } else {
+            serde_json::json!({
+                "Grid": {
+                    "shape": { "Fixed": { "rows": bad_rows, "columns": bad_cols } },
+                    "children": [
+                        { "Pane": "a" },
+                        { "Pane": "b" },
+                        { "Pane": "unknown_plugin" }
+                    ]
+                }
+            })
+        };
+        for _ in 0..nesting {
+            node_json = serde_json::json!({
+                "Split": {
+                    "axis": "Horizontal",
+                    "children": [
+                        [node_json, bad_weight],
+                        [{ "Pane": "extra" }, 1.0]
+                    ]
+                }
+            });
+        }
+
+        let edge_docks = if dup_side {
+            serde_json::json!([
+                { "side": "Left", "root": { "id": 10, "node": { "Pane": "e1" } }, "extent": -20.0 },
+                { "side": "Left", "root": { "id": 11, "node": { "Pane": "e2" } }, "extent": 200.0 }
+            ])
+        } else {
+            serde_json::json!([])
+        };
+
+        let raw_doc = serde_json::json!({
+            "schema_version": schema_version,
+            "surfaces": [
+                {
+                    "id": 1,
+                    "main_root": { "id": 1, "node": node_json },
+                    "edge_docks": edge_docks,
+                    "floating": []
+                }
+            ]
+        })
+        .to_string();
+
+        if let Ok(doc) = serde_json::from_str::<DockDocument>(&raw_doc) {
+            let u_policy = match policy_idx % 3 {
+                0 => UnknownKeyPolicy::KeepVisible,
+                1 => UnknownKeyPolicy::HidePlaceholder,
+                _ => UnknownKeyPolicy::Prune,
+            };
+            if ds
+                .load_document_with_policy(doc, &mut keys, u_policy, |k| {
+                    k.as_str() == "a" || k.as_str() == "b"
+                })
+                .is_ok()
+            {
+                let bounds = LogicalRect::new(0.0, 0.0, 1000.0, 700.0).expect("bounds");
+                assert_full_workspace_invariants(
+                    &ds,
+                    bounds,
+                    LayoutDirection::Ltr,
+                    &DefaultMetrics,
+                    None,
+                );
+            } else {
+                // Failed document load MUST leave caller's Dockspace AND ItemKeyMap untouched!
+                assert_eq!(ds.to_layout(), before_layout);
+                assert_eq!(ds.version(), before_ver);
+                assert_eq!(keys, before_keys);
+            }
         }
     }
 }

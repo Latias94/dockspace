@@ -34,6 +34,7 @@ struct DemoPanel {
     defer_close: bool,
     last_token: Rc<Cell<Option<CloseToken>>>,
     scroll_hits: Rc<Cell<usize>>,
+    key_hits: Rc<Cell<usize>>,
 }
 
 impl DemoPanel {
@@ -47,6 +48,7 @@ impl DemoPanel {
             defer_close: false,
             last_token: Rc::new(Cell::new(None)),
             scroll_hits: Rc::new(Cell::new(0)),
+            key_hits: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -54,12 +56,16 @@ impl DemoPanel {
 impl Render for DemoPanel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let hits = Rc::clone(&self.scroll_hits);
+        let khits = Rc::clone(&self.key_hits);
         div()
             .id(self.title.clone())
             .track_focus(&self.focus_handle)
             .size_full()
             .on_scroll(move |_ev, _window, _cx| {
                 hits.set(hits.get() + 1);
+            })
+            .on_key_down(move |_ev, _window, _cx| {
+                khits.set(khits.get() + 1);
             })
             .child(self.body.clone())
     }
@@ -1128,4 +1134,635 @@ fn focus_item_occlusion_bounds_custom_skin_swap_nodes_and_plugin_hiding(cx: &mut
             "UnknownKeyPolicy::HidePlaceholder must hide unknown plugin keys automatically"
         );
     }
+}
+
+#[gpui_kit::test]
+fn real_mouse_drag_reorders_variable_width_tabs_using_measured_slots(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let short_tab = ItemId::new(1);
+    let long_tab = ItemId::new(2);
+    let mid_tab = ItemId::new(3);
+
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_tabs([short_tab, long_tab, mid_tab]),
+        ),
+    )])
+    .expect("layout");
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_short = cx.new(|cx| DemoPanel::new("A", "short", cx));
+        let p_long = cx
+            .new(|cx| DemoPanel::new("VeryLongVariableWidthDocumentTitle.rs", "long document", cx));
+        let p_mid = cx.new(|cx| DemoPanel::new("MidTab", "middle", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(short_tab, p_short, cx);
+            ws.register_panel(long_tab, p_long, cx);
+            ws.register_panel(mid_tab, p_mid, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (tabs_node, b_short, b_long) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let tabs_node = ws.dockspace().item_location(short_tab).expect("loc").node;
+        let b_short = ws
+            .measured_tab_bounds(MAIN_SURFACE, tabs_node, TabKey::Item(short_tab))
+            .expect("measured short tab");
+        let b_long = ws
+            .measured_tab_bounds(MAIN_SURFACE, tabs_node, TabKey::Item(long_tab))
+            .expect("measured long tab");
+        (tabs_node, b_short, b_long)
+    });
+
+    assert!(
+        b_long.size.width > b_short.size.width + px(40.0),
+        "TabSlotRecorder must measure real variable tab widths ({:?} vs {:?})",
+        b_short.size.width,
+        b_long.size.width
+    );
+
+    // Press inside the left side of the short tab's label (away from the `×` close button),
+    // drag past the midpoint of the much wider second tab, and release to reorder.
+    let start_pt = point(b_short.origin.x + px(8.0), b_short.center().y);
+    let drop_pt = point(
+        b_long.origin.x + b_long.size.width * 0.78,
+        b_long.center().y,
+    );
+
+    vcx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start_pt.x + px(12.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(
+        vcx.update(|_, cx| workspace.read(cx).dockspace().is_dragging()),
+        "dragging tab label past threshold must activate docking drag"
+    );
+    vcx.simulate_mouse_move(drop_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(drop_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let order: Vec<TabKey> = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .tabs_members(tabs_node)
+            .expect("members")
+            .into_iter()
+            .map(|m| m.key)
+            .collect()
+    });
+    assert_eq!(
+        order,
+        vec![
+            TabKey::Item(long_tab),
+            TabKey::Item(short_tab),
+            TabKey::Item(mid_tab),
+        ],
+        "variable-width tab drag must reorder accurately using measured slot bounds"
+    );
+}
+
+#[gpui_kit::test]
+fn floating_window_occludes_underlying_main_tab_bar_during_real_drag(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let left_a = ItemId::new(1);
+    let left_b = ItemId::new(2);
+    let right_c = ItemId::new(3);
+    let float_item = ItemId::new(4);
+
+    let main_tree = DockNode::equal_split(
+        Axis::Horizontal,
+        [
+            DockNode::central_tabs([left_a, left_b]),
+            DockNode::tabs([right_c]),
+        ],
+    )
+    .expect("split");
+    // Place contained floating window directly over the top-left of MAIN_SURFACE, completely
+    // covering the underlying `left_tabs` header bar.
+    let floating = FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(30), DockNode::tabs([float_item])).with_title("Occluder"),
+        LogicalRect::new(0.0, 0.0, 360.0, 240.0).expect("float rect"),
+    );
+    let surface =
+        DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main_tree)).with_floating(floating);
+    let layout = DockLayout::new([surface]).expect("layout");
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_a = cx.new(|cx| DemoPanel::new("LeftA", "a", cx));
+        let p_b = cx.new(|cx| DemoPanel::new("LeftB", "b", cx));
+        let p_c = cx.new(|cx| DemoPanel::new("RightC", "c", cx));
+        let p_f = cx.new(|cx| DemoPanel::new("FloatPanel", "f", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(left_a, p_a, cx);
+            ws.register_panel(left_b, p_b, cx);
+            ws.register_panel(right_c, p_c, cx);
+            ws.register_panel(float_item, p_f, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (left_tabs_node, start_pt, occluded_left_header_pt) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap_or_default();
+        let left_node = ws.dockspace().item_location(left_a).expect("left").node;
+        let right_node = ws.dockspace().item_location(right_c).expect("right").node;
+        let b_right = ws
+            .measured_tab_bounds(MAIN_SURFACE, right_node, TabKey::Item(right_c))
+            .expect("right tab bounds");
+        let solved = ws.last_layout(MAIN_SURFACE).expect("solved");
+        let left_header = solved
+            .main
+            .as_ref()
+            .expect("main")
+            .tabs
+            .iter()
+            .find(|t| t.node == left_node)
+            .and_then(|t| t.header_bounds)
+            .expect("left header");
+        // Pick a point strictly inside BOTH the underlying left TabBar AND the floating window clip.
+        let fl = solved.contained.first().expect("float");
+        let probe = LogicalRect::new(
+            left_header.x().max(fl.clip_bounds.x()) + 12.0,
+            left_header.y().max(fl.clip_bounds.y()) + 8.0,
+            10.0,
+            10.0,
+        )
+        .expect("probe");
+        assert!(fl.clip_bounds.contains(probe.center()));
+        assert!(left_header.contains(probe.center()));
+        (
+            left_node,
+            point(b_right.origin.x + px(8.0), b_right.center().y),
+            logical_center(probe, origin),
+        )
+    });
+
+    vcx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start_pt.x - px(16.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        occluded_left_header_pt,
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        occluded_left_header_pt,
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    // `right_c` MUST NOT have leaked through the floating window into the occluded main `left_tabs_node`!
+    let c_loc = vcx
+        .update(|_, cx| workspace.read(cx).dockspace().item_location(right_c))
+        .expect("right_c still exists");
+    assert_ne!(
+        c_loc.node, left_tabs_node,
+        "floating window MUST occlude underlying main TabBar so dragged tab cannot drop through it"
+    );
+}
+
+#[gpui_kit::test]
+fn real_mouse_drag_over_inactive_tab_triggers_hover_dwell_activation(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let left_a = ItemId::new(1);
+    let right_active = ItemId::new(2);
+    let right_inactive = ItemId::new(3);
+
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::central_tabs([left_a]),
+                    DockNode::tabs([right_active, right_inactive]),
+                ],
+            )
+            .expect("split"),
+        ),
+    )])
+    .expect("layout");
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_a = cx.new(|cx| DemoPanel::new("Source", "src", cx));
+        let p_b = cx.new(|cx| DemoPanel::new("FirstTab", "first", cx));
+        let p_c = cx.new(|cx| DemoPanel::new("TargetInactive", "target", cx));
+        ws.update(cx, |ws, cx| {
+            ws.dockspace_mut().config_mut().hover_tab_dwell = std::time::Duration::from_millis(25);
+            ws.register_panel(left_a, p_a, cx);
+            ws.register_panel(right_active, p_b, cx);
+            ws.register_panel(right_inactive, p_c, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (right_tabs_node, start_pt, inactive_tab_pt) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let left_node = ws.dockspace().item_location(left_a).expect("left").node;
+        let right_node = ws
+            .dockspace()
+            .item_location(right_active)
+            .expect("right")
+            .node;
+        let b_left = ws
+            .measured_tab_bounds(MAIN_SURFACE, left_node, TabKey::Item(left_a))
+            .expect("left tab");
+        let b_inactive = ws
+            .measured_tab_bounds(MAIN_SURFACE, right_node, TabKey::Item(right_inactive))
+            .expect("inactive tab");
+        (
+            right_node,
+            point(b_left.origin.x + px(8.0), b_left.center().y),
+            b_inactive.center(),
+        )
+    });
+
+    // Drag `left_a` onto the inactive tab in the right Tabs group.
+    vcx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start_pt.x + px(14.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(inactive_tab_pt, MouseButton::Left, Modifiers::none());
+
+    // Immediately after hovering: dwell timer MUST be armed, and inactive tab is NOT yet selected.
+    let (timer_armed, active_before) = vcx.update(|_, cx| {
+        let ds = workspace.read(cx).dockspace();
+        (
+            ds.next_timer_deadline().is_some(),
+            ds.item_location(right_inactive).expect("loc").active,
+        )
+    });
+    assert!(
+        timer_armed,
+        "hovering an inactive tab during real drag MUST arm hover-dwell timer"
+    );
+    assert!(
+        !active_before,
+        "inactive tab must wait for hover_tab_dwell before activating"
+    );
+
+    // Let the hover move draw its frame so `DockspaceElement::paint` schedules `request_animation_frame`.
+    vcx.run_until_parked();
+
+    // Wait past the 25ms dwell deadline and deliver the scheduled animation frame (`on_next_frame`).
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    let frame_callbacks = vcx.update(Window::simulate_next_frame);
+    assert!(
+        frame_callbacks >= 1,
+        "DockspaceElement::paint MUST request an animation frame while a hover-dwell timer is armed"
+    );
+    vcx.run_until_parked();
+
+    let active_after = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(right_inactive)
+            .expect("loc")
+            .active
+    });
+    assert!(
+        active_after,
+        "hovering an inactive tab past dwell deadline MUST auto-activate it inside {right_tabs_node:?}"
+    );
+
+    // Escape cancels the drag cleanly without mutating membership while keeping the activated tab.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| workspace.read(cx).has_active_gesture()));
+}
+
+#[gpui_kit::test]
+fn closing_main_window_first_cleans_registry_while_popout_remains_interactive(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let main_item = ItemId::new(1);
+    let pop_a = ItemId::new(2);
+    let pop_b = ItemId::new(3);
+
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item, pop_a, pop_b])),
+    )])
+    .expect("layout");
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_main = cx.new(|cx| DemoPanel::new("MainDoc", "main", cx));
+        let p_a = cx.new(|cx| DemoPanel::new("PopAlpha", "alpha", cx));
+        let p_b = cx.new(|cx| DemoPanel::new("PopBetaLongTitle", "beta", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(main_item, p_main, cx);
+            ws.register_panel(pop_a, p_a, cx);
+            ws.register_panel(pop_b, p_b, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let main_window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+
+    // Pop out `pop_a` into a real second GPUI window, then move `pop_b` into that pop-out too.
+    let main_tabs = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(pop_a)
+            .expect("loc")
+            .node
+    });
+    let pop_surface = main_window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(main_tabs, TabKey::Item(pop_a), window, cx)
+                    .expect("pop out")
+            })
+        })
+        .expect("pop out update");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+
+    // Move `pop_b` from MAIN_SURFACE into the pop-out's tab container so pop-out has 2 draggable tabs.
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let pop_node = ws.dockspace().item_location(pop_a).expect("pop_a loc").node;
+            let _ = ws.remove_item(pop_b, cx);
+            ws.add_item(pop_b, pop_node, DropZone::Center, None, cx)
+                .expect("add pop_b into pop-out");
+        });
+    });
+    cx.run_until_parked();
+
+    let pop_handle = cx
+        .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+        .expect("pop-out window registered");
+
+    // Close the MAIN window first while the pop-out window remains open!
+    let _ = main_window.update(cx, |_, window, _| {
+        window.remove_window();
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "pop-out window MUST survive closing the main window first"
+    );
+    assert!(
+        cx.update(|cx| workspace
+            .read(cx)
+            .surface_window_handle(MAIN_SURFACE)
+            .is_none()),
+        "cx.on_window_closed MUST purge MAIN_SURFACE from SurfaceWindowRegistry"
+    );
+    assert_eq!(
+        cx.update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+            .map(|h| h.window_id()),
+        Some(pop_handle.window_id()),
+        "surviving pop-out window MUST remain registered"
+    );
+
+    // Drive a REAL mouse tab-reorder drag inside the surviving pop-out window!
+    let mut pop_vcx = VisualTestContext::from_window(pop_handle, cx);
+    let _ = pop_vcx.refresh();
+    pop_vcx.run_until_parked();
+
+    let (pop_tabs_node, b_a, b_b) = pop_vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(pop_a).expect("pop_a").node;
+        let ba = ws
+            .measured_tab_bounds(pop_surface, node, TabKey::Item(pop_a))
+            .expect("pop_a bounds");
+        let bb = ws
+            .measured_tab_bounds(pop_surface, node, TabKey::Item(pop_b))
+            .expect("pop_b bounds");
+        (node, ba, bb)
+    });
+
+    let start_pt = point(b_a.origin.x + px(8.0), b_a.center().y);
+    let drop_pt = point(b_b.origin.x + b_b.size.width * 0.78, b_b.center().y);
+    pop_vcx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::none());
+    pop_vcx.simulate_mouse_move(
+        point(start_pt.x + px(14.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(
+        pop_vcx.update(|_, cx| workspace.read(cx).dockspace().is_dragging()),
+        "drag MUST work cleanly inside surviving pop-out after main window closed"
+    );
+    pop_vcx.simulate_mouse_move(drop_pt, MouseButton::Left, Modifiers::none());
+    pop_vcx.simulate_mouse_up(drop_pt, MouseButton::Left, Modifiers::none());
+    pop_vcx.run_until_parked();
+
+    let order: Vec<TabKey> = pop_vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .tabs_members(pop_tabs_node)
+            .expect("members")
+            .into_iter()
+            .map(|m| m.key)
+            .collect()
+    });
+    assert_eq!(
+        order,
+        vec![TabKey::Item(pop_b), TabKey::Item(pop_a)],
+        "surviving pop-out window MUST complete real mouse tab reorder cleanly"
+    );
+}
+
+#[gpui_kit::test]
+fn tab_click_focuses_panel_keys_blocked_mid_drag_and_pure_occlusion_in_callback(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let tab_a = ItemId::new(1);
+    let tab_b = ItemId::new(2);
+    let side_item = ItemId::new(3);
+
+    let root = DockRoot::new(
+        MAIN_ROOT,
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs([tab_a, tab_b]),
+                DockNode::tabs([side_item]),
+            ],
+        )
+        .expect("split"),
+    );
+    let layout = DockLayout::new([DockSurface::new(MAIN_SURFACE, root)]).expect("layout");
+
+    let occlusion_from_callback = Rc::new(Cell::new(0usize));
+    let occ_clone = Rc::clone(&occlusion_from_callback);
+    let key_hits_b = Rc::new(Cell::new(0usize));
+    let key_hits_b_clone = Rc::clone(&key_hits_b);
+
+    let (workspace, fh_a, fh_b) = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).expect("ws");
+        let p_a = cx.new(|cx| DemoPanel::new("TabAlpha", "alpha", cx));
+        let p_b = cx.new(|cx| {
+            let mut p = DemoPanel::new("TabBeta", "beta", cx);
+            p.key_hits = Rc::clone(&key_hits_b_clone);
+            p
+        });
+        let p_s = cx.new(|cx| DemoPanel::new("SidePanel", "side", cx));
+        let fh_a = p_a.read(cx).focus_handle.clone();
+        let fh_b = p_b.read(cx).focus_handle.clone();
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(tab_a, p_a, cx);
+            ws.register_panel(tab_b, p_b, cx);
+            ws.register_panel(side_item, p_s, cx);
+            // Calling pure `compute_occlusion_bounds` inside `on_layout_solved` requires ZERO entity borrow!
+            ws.on_layout_solved(move |_surface, solved, bounds| {
+                let rects = gpui_kit_dockspace::compute_occlusion_bounds(solved, bounds.origin);
+                occ_clone.set(rects.len());
+            });
+        });
+        (ws, fh_a, fh_b)
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    assert!(
+        occlusion_from_callback.get() >= 1,
+        "pure compute_occlusion_bounds must work inside on_layout_solved without re-borrowing DockWorkspace"
+    );
+
+    // 1. Focus panel A, then click Tab B via real mouse click -> focus MUST transfer to `fh_b`!
+    vcx.update(|window, cx| {
+        window.focus(&fh_a, cx);
+    });
+    assert!(vcx.update(|window, _| fh_a.is_focused(window)));
+
+    let (tabs_node, tab_b_pt, splitter_pt) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap_or_default();
+        let node = ws.dockspace().item_location(tab_a).expect("loc").node;
+        let b_b = ws
+            .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(tab_b))
+            .expect("tab b bounds");
+        let sp = ws
+            .last_layout(MAIN_SURFACE)
+            .expect("solved")
+            .main
+            .as_ref()
+            .expect("main")
+            .splitters[0];
+        (
+            node,
+            point(b_b.origin.x + px(8.0), b_b.center().y),
+            logical_center(sp.hit_bounds, origin),
+        )
+    });
+
+    vcx.simulate_click(tab_b_pt, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .dockspace()
+                .item_location(tab_b)
+                .expect("b")
+                .active
+        }),
+        "clicking tab B must select it in {tabs_node:?}"
+    );
+    assert!(
+        vcx.update(|window, _| fh_b.is_focused(window)),
+        "clicking tab B MUST transfer GPUI keyboard focus to tab B's FocusHandle"
+    );
+
+    // 2. While resizing a splitter, non-Escape keystrokes MUST be intercepted (`stop_propagation`),
+    //    and Escape MUST cancel the resize!
+    key_hits_b.set(0);
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()));
+    // Non-Escape keystroke must NOT cancel resize AND must NOT reach focused panel B!
+    vcx.simulate_keystrokes("space");
+    assert!(
+        vcx.update(|_, cx| workspace.read(cx).dockspace().is_resizing()),
+        "non-Escape keystroke during resize must be swallowed without ending gesture"
+    );
+    assert_eq!(
+        key_hits_b.get(),
+        0,
+        "non-Escape keystroke MUST NOT leak into focused panel during active resize/drag"
+    );
+    vcx.simulate_keystrokes("escape");
+    assert!(
+        !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
+        "Escape on workspace window must cancel resize cleanly"
+    );
+    // After gesture ends, normal keystrokes reach panel B again!
+    vcx.simulate_keystrokes("space");
+    assert_eq!(
+        key_hits_b.get(),
+        1,
+        "focused panel must receive keystrokes normally once gesture ends"
+    );
 }

@@ -29,5 +29,5 @@ pub use skin::{
 pub use view::DockSurfaceView;
 pub use workspace::{
     ClosePlanHandler, DockWorkspace, ExternalDropHandler, LayoutSolvedHandler, PopOutWindowFactory,
-    SurfaceOpenErrorHandler, main_surface,
+    SurfaceOpenErrorHandler, compute_occlusion_bounds, main_surface,
 };
