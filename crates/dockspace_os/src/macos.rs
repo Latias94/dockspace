@@ -2,17 +2,19 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashSet;
+
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, ns_string};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
 use crate::coords::{
     appkit_to_top_left_point, appkit_to_top_left_rect, top_left_to_appkit_point,
     top_left_to_appkit_rect,
 };
-use crate::{NativeWindowKey, PlatformCapabilities};
+use crate::{NativeMonitor, NativeWindowKey, PlatformCapabilities};
 
 fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
     Some(screens.firstObject()?.frame().size.height)
@@ -151,9 +153,10 @@ pub(crate) fn window_at_desktop_point(
     let (x, y) = top_left_to_appkit_point(point, primary_height);
     let appkit_pt = NSPoint::new(x, y);
     let mut below: isize = 0;
-    for _ in 0..32 {
+    let mut visited = HashSet::new();
+    for _ in 0..1024 {
         let num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(appkit_pt, below, mtm);
-        if num <= 0 {
+        if num <= 0 || !visited.insert(num) {
             return None;
         }
         let Ok(raw) = u64::try_from(num) else {
@@ -168,7 +171,7 @@ pub(crate) fn window_at_desktop_point(
     None
 }
 
-pub(crate) fn monitor_work_areas() -> Vec<MonitorWorkArea> {
+pub(crate) fn native_monitors() -> Vec<NativeMonitor> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
     };
@@ -184,12 +187,15 @@ pub(crate) fn monitor_work_areas() -> Vec<MonitorWorkArea> {
             desktop_rect(screen.frame(), primary_height),
             desktop_rect(screen.visibleFrame(), primary_height),
         ) {
-            out.push(MonitorWorkArea::logical_desktop(
-                work_area,
-                bounds,
-                scale,
-                idx == 0,
-            ));
+            let id = screen
+                .deviceDescription()
+                .objectForKey(ns_string!("NSScreenNumber"))
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .map_or(idx as u64, |number| u64::from(number.unsignedIntValue()));
+            out.push(NativeMonitor {
+                id,
+                work_area: MonitorWorkArea::logical_desktop(work_area, bounds, scale, idx == 0),
+            });
         }
     }
     out
