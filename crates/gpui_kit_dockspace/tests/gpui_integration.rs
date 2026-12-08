@@ -2137,6 +2137,7 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
         hovered_surface: None,
         hovered_local_pos: None,
         over_foreign_window: false,
+        over_own_chrome: false,
         monitors: monitors.clone(),
         viewports: viewports.clone(),
     });
@@ -2165,6 +2166,7 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
         hovered_surface: Some(surface_b),
         hovered_local_pos: Some(target_b_local),
         over_foreign_window: true,
+        over_own_chrome: false,
         monitors: monitors.clone(),
         viewports: viewports.clone(),
     });
@@ -2202,6 +2204,7 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
         hovered_surface: Some(surface_b),
         hovered_local_pos: Some(target_b_local),
         over_foreign_window: false,
+        over_own_chrome: false,
         monitors,
         viewports,
     });
@@ -2240,4 +2243,696 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
         prov_after.is_none(),
         "provisional ghost must close after cross-window drop commits"
     );
+}
+
+#[gpui_kit::test]
+fn dock_floating_back_button_restores_float_to_main_and_close_other_tabs_respects_pinned(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let item_keep = ItemId::new(1);
+    let item_close = ItemId::new(2);
+    let item_pinned = ItemId::new(3);
+    let item_float = ItemId::new(4);
+
+    let layout = DockLayout::single(DockNode::central_tabs([
+        item_keep,
+        item_close,
+        item_pinned,
+        item_float,
+    ]));
+    let policy = DockPolicy {
+        allow_multiview: false,
+        ..DockPolicy::default()
+    };
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, policy, cx).unwrap();
+        let p_keep = cx.new(|cx| DemoPanel::new("Keep", "keep", cx));
+        let p_close = cx.new(|cx| DemoPanel::new("CloseMe", "close", cx));
+        let p_pinned = cx.new(|cx| {
+            let mut panel = DemoPanel::new("Pinned", "pinned", cx);
+            panel.closable = false;
+            panel
+        });
+        let p_float = cx.new(|cx| DemoPanel::new("Floated", "floated", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(item_keep, p_keep, cx);
+            ws.register_panel(item_close, p_close, cx);
+            ws.register_panel(item_pinned, p_pinned, cx);
+            ws.register_panel(item_float, p_float, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    // 1. Float `item_float` into a contained floating window.
+    let (tabs_node, float_id) = vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let node = ws.dockspace().item_location(item_float).unwrap().node;
+            let fid = ws
+                .float_tab(MAIN_SURFACE, node, TabKey::Item(item_float), window, cx)
+                .unwrap();
+            (node, fid)
+        })
+    });
+    vcx.run_until_parked();
+
+    // 2. Click the real `Dock Back` button (to the left of the rightmost `Close` button).
+    let dock_back_pt = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let fl = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .contained
+            .iter()
+            .find(|f| f.id == float_id)
+            .expect("floating window");
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        // Titlebar actions when `allow_multiview == false`: [Dock Back (20px), gap (2px), Close (20px)], right pad 10px.
+        point(
+            origin.x + px((fl.title_bounds.max().x() - 42.0) as f32),
+            origin.y + px(fl.title_bounds.center().y() as f32),
+        )
+    });
+    vcx.simulate_click(dock_back_pt, Modifiers::none());
+    vcx.run_until_parked();
+
+    let (contained_len, restored_root) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        (
+            ws.last_layout(MAIN_SURFACE).unwrap().contained.len(),
+            ws.dockspace().item_location(item_float).unwrap().root,
+        )
+    });
+    assert_eq!(
+        contained_len, 0,
+        "clicking floating titlebar Dock Back button must dismiss the floating frame"
+    );
+    assert_eq!(
+        restored_root, MAIN_ROOT,
+        "Dock Back must return the floating item to MAIN_ROOT"
+    );
+
+    // 3. `close_other_tabs` must close `item_close` + `item_float`, keeping `item_keep` and non-closable `item_pinned`.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.close_other_tabs(tabs_node, TabKey::Item(item_keep), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let remaining: Vec<ItemId> = vcx.update(|_, cx| workspace.read(cx).dockspace().all_items());
+    assert!(remaining.contains(&item_keep));
+    assert!(remaining.contains(&item_pinned));
+    assert!(!remaining.contains(&item_close));
+    assert!(!remaining.contains(&item_float));
+}
+
+#[gpui_kit::test]
+fn mid_drag_alt_transitions_floating_move_to_docking_and_shift_updates_preview_live(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let item_main = ItemId::new(1);
+    let item_float = ItemId::new(2);
+    let mut main_surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item_main])),
+    );
+    main_surface.floating.push(FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(2), DockNode::tabs([item_float])),
+        LogicalRect::new(40.0, 40.0, 260.0, 180.0).unwrap(),
+    ));
+    let mut layout = DockLayout::single(DockNode::central_tabs([item_main]));
+    layout.surfaces = vec![main_surface];
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p_main = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+        let p_float = cx.new(|cx| DemoPanel::new("Float", "float", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(item_main, p_main, cx);
+            ws.register_panel(item_float, p_float, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (title_pt, pane_center) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let solved = ws.last_layout(MAIN_SURFACE).unwrap();
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        let title = solved.contained[0].title_bounds;
+        let pane = solved.main.as_ref().expect("main tree").panes[0].layout_bounds;
+        (
+            point(
+                origin.x + px((title.x() + 40.0) as f32),
+                origin.y + px(title.center().y() as f32),
+            ),
+            point(
+                origin.x + px(pane.center().x() as f32),
+                origin.y + px(pane.center().y() as f32),
+            ),
+        )
+    });
+
+    // 1. Plain left-drag on floating titlebar starts a FloatingMove (resizing, not docking).
+    vcx.simulate_mouse_down(title_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(pane_center, MouseButton::Left, Modifiers::none());
+    let (resizing, dragging) = vcx.update(|_, cx| {
+        let ds = workspace.read(cx).dockspace();
+        (ds.is_resizing(), ds.is_dragging())
+    });
+    assert!(resizing, "plain floating title drag must move the float");
+    assert!(!dragging, "plain floating title drag must not dock yet");
+
+    // 2. Pressing `Alt` mid-drag WITHOUT moving the cursor transitions seamlessly into docking drag!
+    vcx.simulate_modifiers_change(Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    });
+    vcx.run_until_parked();
+    let (resizing_alt, dragging_alt, has_drop_preview) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let ds = ws.dockspace();
+        let preview = ws
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.as_ref()?.drop_preview)
+            .is_some();
+        (ds.is_resizing(), ds.is_dragging(), preview)
+    });
+    assert!(!resizing_alt, "Alt mid-drag must exit floating move");
+    assert!(dragging_alt, "Alt mid-drag must enter docking drag");
+    assert!(
+        has_drop_preview,
+        "Alt mid-drag over main pane must immediately show drop preview"
+    );
+
+    // 3. Pressing `Shift` mid-drag WITHOUT moving the cursor switches live to floating preview!
+    vcx.simulate_modifiers_change(Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    });
+    vcx.run_until_parked();
+    let (has_drop_after_shift, has_float_after_shift) = vcx.update(|_, cx| {
+        let overlay = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.clone())
+            .expect("active drag overlay");
+        (
+            overlay.drop_preview.is_some(),
+            overlay.floating_preview.is_some(),
+        )
+    });
+    assert!(
+        !has_drop_after_shift && has_float_after_shift,
+        "Shift modifier change must refresh overlay live into floating preview"
+    );
+
+    // 4. Releasing `Shift` mid-drag WITHOUT moving the cursor must immediately restore drop preview!
+    vcx.simulate_modifiers_change(Modifiers::none());
+    vcx.run_until_parked();
+    let (has_drop_after_release, has_float_after_release) = vcx.update(|_, cx| {
+        let overlay = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.clone())
+            .expect("active drag overlay");
+        (
+            overlay.drop_preview.is_some(),
+            overlay.floating_preview.is_some(),
+        )
+    });
+    assert!(
+        has_drop_after_release && !has_float_after_release,
+        "releasing Shift while stationary must clear floating preview and restore docking preview immediately"
+    );
+
+    vcx.simulate_mouse_up(pane_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn physical_rtl_tab_bar_resolves_slots_and_reorders_in_screen_order(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::base::LayoutDirection::Rtl.set_global(cx);
+    });
+
+    let short_tab = ItemId::new(1);
+    let long_tab = ItemId::new(2);
+    let mid_tab = ItemId::new(3);
+    let layout = DockLayout::single(DockNode::central_tabs([short_tab, long_tab, mid_tab]));
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p_short = cx.new(|cx| DemoPanel::new("A", "short", cx));
+        let p_long = cx.new(|cx| DemoPanel::new("VeryLongWorkspacePanel", "long", cx));
+        let p_mid = cx.new(|cx| DemoPanel::new("Notes", "mid", cx));
+        ws.update(cx, |ws, cx| {
+            ws.set_direction(dockspace::LayoutDirection::Rtl, cx);
+            ws.register_panel(short_tab, p_short, cx);
+            ws.register_panel(long_tab, p_long, cx);
+            ws.register_panel(mid_tab, p_mid, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (tabs_node, b_short, b_long, b_mid) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(short_tab).unwrap().node;
+        (
+            node,
+            ws.measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(short_tab))
+                .expect("short"),
+            ws.measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(long_tab))
+                .expect("long"),
+            ws.measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(mid_tab))
+                .expect("mid"),
+        )
+    });
+
+    // In RTL, logical index 0 (`short_tab`) is physically rightmost, `mid_tab` is leftmost.
+    assert!(
+        b_short.origin.x > b_long.origin.x && b_long.origin.x > b_mid.origin.x,
+        "RTL tabs must lay out physically right-to-left ({:?} > {:?} > {:?})",
+        b_short.origin.x,
+        b_long.origin.x,
+        b_mid.origin.x
+    );
+
+    // Drag `short_tab` onto the left half of `long_tab` (in RTL, left of `long_tab` = AFTER `long_tab`).
+    let start_pt = point(b_short.origin.x + px(8.0), b_short.center().y);
+    let drop_pt = point(
+        b_long.origin.x + b_long.size.width * 0.22,
+        b_long.center().y,
+    );
+    vcx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start_pt.x - px(14.0), start_pt.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(drop_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(drop_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let order: Vec<TabKey> = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .tabs_members(tabs_node)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect()
+    });
+
+    // Restore global LTR direction so no other test inherits RTL.
+    cx.update(|cx| gpui_kit::base::LayoutDirection::Ltr.set_global(cx));
+
+    assert_eq!(
+        order,
+        vec![
+            TabKey::Item(long_tab),
+            TabKey::Item(short_tab),
+            TabKey::Item(mid_tab),
+        ],
+        "physical RTL drag to the left of `long_tab` must place `short_tab` logically after `long_tab`"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[gpui_kit::test]
+fn over_own_chrome_suppresses_os_tear_off_and_preserves_layout(cx: &mut TestAppContext) {
+    use dockspace::{
+        DesktopDragInput, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor,
+        ViewportSnapshot,
+    };
+
+    cx.update(gpui_kit::init);
+    let item_1 = ItemId::new(1);
+    let item_2 = ItemId::new(2);
+    let layout = DockLayout::single(DockNode::central_tabs([item_1, item_2]));
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p1 = cx.new(|cx| DemoPanel::new("One", "1", cx));
+        let p2 = cx.new(|cx| DemoPanel::new("Two", "2", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(item_1, p1, cx);
+            ws.register_panel(item_2, p2, cx);
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let start_2 = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(item_2).unwrap().node;
+        let b2 = ws
+            .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(item_2))
+            .expect("item_2 bounds");
+        point(b2.origin.x + px(8.0), b2.center().y)
+    });
+
+    let scale = ScaleFactor::new(1.0).unwrap();
+    let monitor_rect = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
+    let monitors = vec![MonitorWorkArea::physical(
+        monitor_rect,
+        PhysicalRect::new(0.0, 0.0, 1920.0, 1040.0).unwrap(),
+        scale,
+        true,
+    )];
+    let viewports = vec![ViewportSnapshot {
+        surface: MAIN_SURFACE,
+        outer_bounds: PhysicalRect::new(100.0, 100.0, 800.0, 600.0).unwrap(),
+        client_bounds: PhysicalRect::new(100.0, 100.0, 800.0, 600.0).unwrap(),
+        logical_bounds: LogicalRect::new(0.0, 0.0, 800.0, 600.0).unwrap(),
+        scale_factor: scale,
+        is_focused: true,
+    }];
+    let sample = Rc::new(RefCell::new(Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(1200.0, 200.0).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: monitors.clone(),
+        viewports: viewports.clone(),
+    })));
+    let sample_clone = Rc::clone(&sample);
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, _| {
+            ws.set_desktop_drag_sampler(move || sample_clone.borrow().clone());
+        });
+    });
+
+    // 1. Drag into open desktop first so a visible provisional OS tear-off preview opens.
+    vcx.simulate_mouse_down(start_2, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start_2.x + px(24.0), start_2.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let (_, prov_visible_before, _) = vcx
+        .update(|_, cx| workspace.read(cx).provisional_window_state(cx))
+        .expect("provisional preview must open over open desktop");
+    assert!(
+        prov_visible_before,
+        "provisional preview should be visible before entering own app chrome"
+    );
+
+    // 2. Move over own host app chrome (toolbar/status bar) -> provisional preview hides & target clears.
+    *sample.borrow_mut() = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(300.0, 72.0).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: true,
+        monitors,
+        viewports,
+    });
+    vcx.simulate_mouse_move(
+        point(start_2.x + px(30.0), start_2.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let (_, prov_visible_over_chrome, _) = vcx
+        .update(|_, cx| workspace.read(cx).provisional_window_state(cx))
+        .expect("provisional handle kept hidden while over own chrome");
+    assert!(
+        !prov_visible_over_chrome,
+        "entering own host app chrome must hide an already-visible provisional OS tear-off preview"
+    );
+
+    vcx.simulate_mouse_up(
+        point(start_2.x + px(30.0), start_2.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let (surface_after, total_surfaces, prov_after) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let ds = ws.dockspace();
+        (
+            ds.item_location(item_2).unwrap().surface,
+            ds.to_layout().surfaces.len(),
+            ws.provisional_window_state(cx),
+        )
+    });
+    assert_eq!(surface_after, MAIN_SURFACE);
+    assert_eq!(
+        total_surfaces, 1,
+        "releasing over own host app chrome must cancel cleanly without tearing off an OS window"
+    );
+    assert!(prov_after.is_none());
+}
+
+#[gpui_kit::test]
+fn pressing_empty_tab_bar_space_does_not_steal_focus_from_child_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let item_1 = ItemId::new(1);
+    let layout = DockLayout::single(DockNode::central_tabs([item_1]));
+    let panel_focus = Rc::new(RefCell::new(None::<FocusHandle>));
+    let panel_focus_slot = Rc::clone(&panel_focus);
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p1 = cx.new(|cx| {
+            let p = DemoPanel::new("FocusedEditor", "editor", cx);
+            *panel_focus_slot.borrow_mut() = Some(p.focus_handle.clone());
+            p
+        });
+        ws.update(cx, |ws, cx| ws.register_panel(item_1, p1, cx));
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let fh = panel_focus.borrow().clone().expect("panel focus handle");
+    let empty_tab_pt = vcx.update(|window, cx| {
+        window.focus(&fh, cx);
+        let ws = workspace.read(cx);
+        let header = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .main
+            .as_ref()
+            .unwrap()
+            .tabs[0]
+            .header_bounds
+            .expect("tab header");
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        point(
+            origin.x + px((header.x() + header.width() * 0.55) as f32),
+            origin.y + px(header.center().y() as f32),
+        )
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|window, _| fh.is_focused(window)));
+
+    // Pressing the empty tab-bar group drag handle must NOT steal focus from the focused child panel.
+    vcx.simulate_mouse_down(empty_tab_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|window, _| fh.is_focused(window)),
+        "pressing empty tab-bar drag space must preserve focus inside the active child panel"
+    );
+    vcx.simulate_mouse_up(empty_tab_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn docking_with_shift_polarity_and_container_tab_bar_trailing_slot(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+
+    let item_left = ItemId::new(1);
+    let item_right = ItemId::new(2);
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([item_left]), DockNode::tabs([item_right])],
+        )
+        .unwrap(),
+    );
+    let add_clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let add_clicks_cb = std::sync::Arc::clone(&add_clicks);
+
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::single_window(), cx).unwrap();
+        let p_left = cx.new(|cx| DemoPanel::new("Left", "left", cx));
+        let p_right = cx.new(|cx| DemoPanel::new("Right", "right", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(item_left, p_left, cx);
+            ws.register_panel(item_right, p_right, cx);
+            ws.set_docking_with_shift(true, cx);
+            ws.set_skin(
+                gpui_kit_dockspace::GpuiKitDockSkin::default().with_tab_bar_trailing(
+                    move |ctx, _window, _cx| {
+                        use gpui::prelude::FluentBuilder as _;
+                        let clicks = std::sync::Arc::clone(&add_clicks_cb);
+                        let id = ctx.tabs.node.get();
+                        let is_left = ctx
+                            .tabs
+                            .members
+                            .iter()
+                            .any(|m| m.key == TabKey::Item(item_left));
+                        let elem_id: gpui::ElementId = ("custom-add-tab", id).into();
+                        let wrapper = div()
+                            .id(elem_id)
+                            .when(is_left, |d| {
+                                d.debug_selector(|| "custom-add-tab-left".to_string())
+                            })
+                            .child(
+                                gpui_kit::component::button::Button::new((
+                                    "custom-add-tab-btn",
+                                    id,
+                                ))
+                                .label("+")
+                                .on_click(move |_, _, _| {
+                                    clicks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }),
+                            );
+                        Some(wrapper.into_any_element())
+                    },
+                ),
+                cx,
+            );
+        });
+        ws
+    });
+
+    let ws_view = workspace.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_view, MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let (right_tab_pt, left_center) = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.docking_with_shift());
+        let solved = ws.last_layout(MAIN_SURFACE).unwrap();
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        let main = solved.main.as_ref().unwrap();
+        let left_tabs = &main.tabs[0];
+        let right_header = main.tabs[1].header_bounds.unwrap();
+        (
+            point(
+                origin.x + px((right_header.x() + 28.0) as f32),
+                origin.y + px(right_header.center().y() as f32),
+            ),
+            point(
+                origin.x + px(left_tabs.bounds.center().x() as f32),
+                origin.y + px(left_tabs.bounds.center().y() as f32),
+            ),
+        )
+    });
+
+    // 1. Custom container-level `+` trailing slot is mounted and clickable.
+    let add_btn = vcx
+        .debug_bounds("custom-add-tab-left")
+        .expect("container tab_bar_trailing `+` button must be mounted");
+    vcx.simulate_click(add_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(add_clicks.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // 2. With docking_with_shift = true, dragging WITHOUT Shift shows floating preview (no drop preview).
+    vcx.simulate_mouse_down(right_tab_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(left_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let (drop_plain, float_plain) = vcx.update(|_, cx| {
+        let ov = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.clone())
+            .expect("active drag overlay");
+        (ov.drop_preview.is_some(), ov.floating_preview.is_some())
+    });
+    assert!(
+        !drop_plain && float_plain,
+        "docking_with_shift = true must keep plain drag floating without docking guides"
+    );
+
+    // 3. Holding Shift mid-drag activates live docking drop preview immediately!
+    vcx.simulate_modifiers_change(Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    });
+    vcx.run_until_parked();
+    let (drop_shift, float_shift) = vcx.update(|_, cx| {
+        let ov = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.clone())
+            .expect("active drag overlay");
+        (ov.drop_preview.is_some(), ov.floating_preview.is_some())
+    });
+    assert!(
+        drop_shift && !float_shift,
+        "holding Shift under docking_with_shift = true must activate docking preview live"
+    );
+
+    // 4. Releasing Shift returns live to floating preview.
+    vcx.simulate_modifiers_change(Modifiers::none());
+    vcx.run_until_parked();
+    let (drop_rel, float_rel) = vcx.update(|_, cx| {
+        let ov = workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|l| l.overlay.clone())
+            .expect("active drag overlay");
+        (ov.drop_preview.is_some(), ov.floating_preview.is_some())
+    });
+    assert!(
+        !drop_rel && float_rel,
+        "releasing Shift under docking_with_shift = true must return to floating preview"
+    );
+
+    vcx.simulate_mouse_up(left_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
 }

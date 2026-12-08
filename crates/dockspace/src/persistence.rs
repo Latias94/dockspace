@@ -130,6 +130,20 @@ impl ItemKeyMap {
         self.key_to_id.get(key).copied()
     }
 
+    /// Removes any binding associated with `id`, returning its former external key.
+    pub fn unbind_item(&mut self, id: ItemId) -> Option<ExternalKey> {
+        let key = self.id_to_key.remove(&id)?;
+        self.key_to_id.remove(&key);
+        Some(key)
+    }
+
+    /// Removes any binding associated with `key`, returning its former session [`ItemId`].
+    pub fn unbind_key(&mut self, key: &ExternalKey) -> Option<ItemId> {
+        let id = self.key_to_id.remove(key)?;
+        self.id_to_key.remove(&id);
+        Some(id)
+    }
+
     /// Iterates every bound `(ItemId, &ExternalKey)` pair.
     pub fn iter(&self) -> impl Iterator<Item = (ItemId, &ExternalKey)> {
         self.id_to_key.iter().map(|(&id, k)| (id, k))
@@ -369,10 +383,10 @@ impl DockDocument {
         if self.schema_version == DOCK_DOCUMENT_SCHEMA_VERSION {
             return Ok(self);
         }
-        Err(DockError::Persistence(format!(
-            "unsupported dock document schema version {} (expected {})",
-            self.schema_version, DOCK_DOCUMENT_SCHEMA_VERSION
-        )))
+        Err(DockError::UnsupportedSchemaVersion {
+            found: self.schema_version,
+            max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+        })
     }
 
     /// Restores a [`DockLayout`] and updates `keys`, tracking any keys not recognized by `is_known`.
@@ -499,9 +513,14 @@ impl DockDocument {
         serde_json::to_string_pretty(self).map_err(|e| DockError::Persistence(e.to_string()))
     }
 
-    /// Deserializes a document from JSON.
+    /// Deserializes a document from a JSON string.
     pub fn from_json(json: &str) -> Result<Self, DockError> {
         serde_json::from_str(json).map_err(|e| DockError::Persistence(e.to_string()))
+    }
+
+    /// Deserializes a document from UTF-8 JSON bytes.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, DockError> {
+        serde_json::from_slice(bytes).map_err(|e| DockError::Persistence(e.to_string()))
     }
 }
 

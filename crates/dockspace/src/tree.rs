@@ -901,6 +901,19 @@ impl WorkspaceTree {
                 }
                 Self::surface_roots(surface).any(|rid| self.root_contains_node(rid, node_id))
             }
+            ZoomTarget::Item(item_id) => {
+                if self.hidden_items.contains(&item_id) {
+                    return false;
+                }
+                Self::surface_roots(surface).any(|rid| {
+                    self.roots.get(&rid).is_some_and(|r| {
+                        self.find_item_in_node(
+                            surface_id, rid, None, r.node, item_id, true, None, None,
+                        )
+                        .is_some()
+                    })
+                })
+            }
             ZoomTarget::Root(root_id) => {
                 Self::surface_roots(surface).any(|rid| rid == root_id)
                     && self
@@ -1082,6 +1095,11 @@ impl WorkspaceTree {
         if let Some(zoom) = surface.zoomed {
             match zoom {
                 ZoomTarget::Node(nid) => self.collect_active_node_items(nid, &mut out),
+                ZoomTarget::Item(item) => {
+                    if self.zoom_target_is_valid(surface_id, ZoomTarget::Item(item)) {
+                        out.push(item);
+                    }
+                }
                 ZoomTarget::Root(rid) => {
                     if let Some(root) = self.roots.get(&rid) {
                         self.collect_active_node_items(root.node, &mut out);
@@ -1119,11 +1137,15 @@ impl WorkspaceTree {
                 Some(ZoomTarget::Node(zn)) => Some(zn),
                 _ => None,
             };
+            let zoom_item = match surface.zoomed {
+                Some(ZoomTarget::Item(zi)) => Some(zi),
+                _ => None,
+            };
             let root_active = |rid: RootId, default_open: bool| -> bool {
                 match surface.zoomed {
                     None => default_open,
                     Some(ZoomTarget::Root(zr)) => zr == rid,
-                    Some(ZoomTarget::Node(_)) => false,
+                    Some(ZoomTarget::Node(_) | ZoomTarget::Item(_)) => false,
                 }
             };
             // Main root
@@ -1132,10 +1154,12 @@ impl WorkspaceTree {
                 && let Some(loc) = self.find_item_in_node(
                     surface.id,
                     rid,
+                    None,
                     root.node,
                     target,
                     root_active(rid, true),
                     zoom_node,
+                    zoom_item,
                 )
             {
                 return Some(loc);
@@ -1146,10 +1170,12 @@ impl WorkspaceTree {
                     && let Some(loc) = self.find_item_in_node(
                         surface.id,
                         dock.root,
+                        None,
                         root.node,
                         target,
                         root_active(dock.root, dock.open),
                         zoom_node,
+                        zoom_item,
                     )
                 {
                     return Some(loc);
@@ -1161,10 +1187,12 @@ impl WorkspaceTree {
                     && let Some(loc) = self.find_item_in_node(
                         surface.id,
                         fl.root,
+                        Some(fl.id),
                         root.node,
                         target,
                         root_active(fl.root, true),
                         zoom_node,
+                        zoom_item,
                     )
                 {
                     return Some(loc);
@@ -1174,14 +1202,17 @@ impl WorkspaceTree {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_item_in_node(
         &self,
         surface: SurfaceId,
         root: RootId,
+        floating: Option<FloatingId>,
         node_id: NodeId,
         target: ItemId,
         branch_active: bool,
         zoom_node: Option<NodeId>,
+        zoom_item: Option<ItemId>,
     ) -> Option<ItemLocation> {
         let node = self.nodes.get(&node_id)?;
         let visible = !self.hidden_items.contains(&target);
@@ -1201,10 +1232,11 @@ impl WorkspaceTree {
             NodeKind::Pane { item } if *item == target => Some(ItemLocation {
                 surface,
                 root,
+                floating,
                 node: node_id,
                 tab_index: None,
                 visible,
-                active: effective_active && visible,
+                active: visible && (zoom_item == Some(target) || effective_active),
             }),
             NodeKind::Pane { .. } => None,
             NodeKind::Tabs {
@@ -1222,20 +1254,25 @@ impl WorkspaceTree {
                             return Some(ItemLocation {
                                 surface,
                                 root,
+                                floating,
                                 node: node_id,
                                 tab_index: Some(idx),
                                 visible,
-                                active: effective_active && is_selected && visible,
+                                active: visible
+                                    && (zoom_item == Some(target)
+                                        || (effective_active && is_selected)),
                             });
                         }
                         TabKey::Layout(sub) => {
                             if let Some(loc) = self.find_item_in_node(
                                 surface,
                                 root,
+                                floating,
                                 sub,
                                 target,
                                 effective_active && is_selected,
                                 child_zoom,
+                                zoom_item,
                             ) {
                                 return Some(loc);
                             }
@@ -1246,10 +1283,28 @@ impl WorkspaceTree {
                 None
             }
             NodeKind::Split { children, .. } => children.iter().find_map(|c| {
-                self.find_item_in_node(surface, root, c.node, target, effective_active, child_zoom)
+                self.find_item_in_node(
+                    surface,
+                    root,
+                    floating,
+                    c.node,
+                    target,
+                    effective_active,
+                    child_zoom,
+                    zoom_item,
+                )
             }),
             NodeKind::Grid { children, .. } => children.iter().find_map(|c| {
-                self.find_item_in_node(surface, root, *c, target, effective_active, child_zoom)
+                self.find_item_in_node(
+                    surface,
+                    root,
+                    floating,
+                    *c,
+                    target,
+                    effective_active,
+                    child_zoom,
+                    zoom_item,
+                )
             }),
         }
     }

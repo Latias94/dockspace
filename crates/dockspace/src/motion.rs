@@ -85,6 +85,23 @@ impl Default for MotionSettings {
 }
 
 impl MotionSettings {
+    /// Returns a responsive preset pairing standard layout tweens with a velocity-continuous
+    /// [`Transition::CriticalSpring`] for drop preview retargeting.
+    #[must_use]
+    pub const fn snappy_spring() -> Self {
+        Self {
+            mode: MotionMode::System,
+            unknown_prefers_reduced_motion: false,
+            layout: Transition::Tween {
+                duration: Duration::from_millis(180),
+                curve: Curve::EaseOut,
+            },
+            drop_preview: Transition::CriticalSpring {
+                response: Duration::from_millis(140),
+            },
+        }
+    }
+
     /// Resolves global and accessibility policies for structural layout motion.
     #[must_use]
     pub fn layout_transition(&self, preference: MotionPreference) -> Transition {

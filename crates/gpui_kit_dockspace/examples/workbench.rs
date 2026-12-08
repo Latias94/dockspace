@@ -9,11 +9,13 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+#[cfg(feature = "motion")]
+use dockspace::MotionSettings;
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy, DockRoot,
-    DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
-    ItemPolicyRule, LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing,
-    RootAllocation, RootId, TabDecl, TabKey,
+    Axis, CloseDecision, ClosePlan, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy,
+    DockRoot, DockSide, DockSurface, DragModifiers, DragSource, DragUpdate, EdgeDockSpec,
+    FloatingId, FloatingSpec, GridShape, ItemId, ItemPolicyRule, LayoutDirection, LogicalPoint,
+    LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootAllocation, RootId, TabDecl, TabKey,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeMode,
@@ -21,11 +23,13 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    px, size,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_kit_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
+
+type PanelSpec<'a> = (ItemId, &'a str, &'a str, &'a [&'a str], f32, bool);
 
 struct WorkbenchPanel {
     title: SharedString,
@@ -34,6 +38,7 @@ struct WorkbenchPanel {
     accent_hue: f32,
     dirty: bool,
     min_w: f64,
+    focus_handle: FocusHandle,
 }
 
 impl WorkbenchPanel {
@@ -42,6 +47,7 @@ impl WorkbenchPanel {
         subtitle: impl Into<SharedString>,
         lines: &[&str],
         accent_hue: f32,
+        focus_handle: FocusHandle,
     ) -> Self {
         Self {
             title: title.into(),
@@ -50,6 +56,7 @@ impl WorkbenchPanel {
             accent_hue,
             dirty: false,
             min_w: 140.0,
+            focus_handle,
         }
     }
 
@@ -62,33 +69,18 @@ impl WorkbenchPanel {
 impl Render for WorkbenchPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let accent = gpui_kit::hsla(self.accent_hue, 0.72, 0.56, 1.0);
         v_flex()
             .size_full()
-            .p_3()
-            .gap_2()
+            .track_focus(&self.focus_handle)
+            .p_2p5()
+            .gap_1p5()
             .bg(theme.background)
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(self.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(self.subtitle.clone()),
-                    ),
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(self.subtitle.clone()),
             )
             .child(
                 v_flex()
@@ -128,6 +120,10 @@ impl DockPanel for WorkbenchPanel {
         row.into_any_element()
     }
 
+    fn tab_tooltip(&self, _cx: &App) -> Option<SharedString> {
+        Some(format!("{} — {}", self.title, self.subtitle).into())
+    }
+
     fn sizing(&self, _cx: &App) -> PaneSizing {
         PaneSizing::builder()
             .min_width(self.min_w)
@@ -136,25 +132,48 @@ impl DockPanel for WorkbenchPanel {
             .expect("valid sizing")
     }
 
+    fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.focus_handle.clone())
+    }
+
     fn on_close_request(
         &mut self,
         _token: CloseToken,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<CloseDecision> {
-        Some(CloseDecision::Approve)
+        // Dirty panels defer closing so the shell presents an interactive confirmation banner.
+        if self.dirty {
+            None
+        } else {
+            Some(CloseDecision::Approve)
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoOverlayMode {
+    None,
+    CompassDrag,
+    FloatPreview,
 }
 
 struct WorkbenchShell {
     workspace: Entity<DockWorkspace>,
     surface_view: Entity<DockSurfaceView>,
     dark_mode: bool,
-    status_message: SharedString,
+    pending_closes: Vec<ClosePlan>,
+    demo_mode: DemoOverlayMode,
+    demo_applied: bool,
 }
 
 impl WorkbenchShell {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        dark_mode: bool,
+        demo_mode: DemoOverlayMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor_main = ItemId::new(1);
         let editor_cargo = ItemId::new(2);
         let diff_left = ItemId::new(3);
@@ -201,20 +220,21 @@ impl WorkbenchShell {
         )
         .with_allocation(RootAllocation::PreferCentral);
 
-        let left_dock = EdgeDockSpec::new(
+        let mut left_dock = EdgeDockSpec::new(
             DockSide::Left,
             DockRoot::new(RootId::new(10), DockNode::tabs([explorer])),
             230.0,
         );
+        left_dock.collapsed_strip_extent = 28.0;
         let bottom_dock = EdgeDockSpec::new(
             DockSide::Bottom,
             DockRoot::new(RootId::new(11), DockNode::tabs([terminal, problems])),
-            185.0,
+            196.0,
         );
         let floating = FloatingSpec::new(
             FloatingId::new(1),
             DockRoot::new(RootId::new(20), DockNode::tabs([quick_palette]))
-                .with_title("Quick Palette"),
+                .with_title("Tool Palette"),
             LogicalRect::new(880.0, 415.0, 380.0, 245.0).expect("float rect"),
         );
 
@@ -232,200 +252,290 @@ impl WorkbenchShell {
         );
 
         let workspace = DockWorkspace::new(layout, policy, cx).expect("workspace");
-        let panels: Vec<(ItemId, WorkbenchPanel)> = vec![
+        #[cfg(feature = "motion")]
+        workspace.update(cx, |ws, cx| {
+            ws.set_motion_settings(MotionSettings::snappy_spring(), cx);
+        });
+        let shell_weak = cx.weak_entity();
+        workspace.update(cx, |ws, _| {
+            ws.on_close_plan(move |plan, _window, cx| {
+                if let Some(shell) = shell_weak.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.pending_closes.push(plan);
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        if demo_mode != DemoOverlayMode::None {
+            // Ensure a cold idle window triggers the demo overlay deterministically right after
+            // the first DockSurfaceView prepaint populates `last_layout`.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+
+        let panel_specs: Vec<PanelSpec<'_>> = vec![
             (
                 editor_main,
-                WorkbenchPanel::new(
-                    "main.rs",
-                    "Central Anchor · Rust 2024",
-                    &[
-                        "use gpui_kit_dockspace::{DockWorkspace, DockSurfaceView};",
-                        "",
-                        "fn main() {",
-                        "    // Zero-fork GPUI + gpui-kit adapter over dockspace v0.3.0",
-                        "    // 5-way DropGuides · Nested Layout Tabs · Shared-Track Grid",
-                        "    // Contained Floating · Collapsible Edge Docks · Live Tear-Off",
-                        "}",
-                    ],
-                    0.56,
-                )
-                .dirty(),
+                "main.rs",
+                "Central Anchor · Rust 2024",
+                &[
+                    "use gpui_kit_dockspace::{DockWorkspace, DockSurfaceView};",
+                    "",
+                    "fn main() {",
+                    "    // Zero-fork GPUI + gpui-kit adapter over dockspace v0.3.0",
+                    "    // 5-way DropGuides · Nested Layout Tabs · Shared-Track Grid",
+                    "    // Contained Floating · Collapsible Edge Docks · Live Tear-Off",
+                    "}",
+                ],
+                0.56,
+                true,
             ),
             (
                 editor_cargo,
-                WorkbenchPanel::new(
-                    "Cargo.toml",
-                    "Workspace Manifest",
-                    &[
-                        "[workspace]",
-                        "members = [\"crates/dockspace\", \"crates/dockspace_chrome\",",
-                        "           \"crates/dockspace_os\", \"crates/gpui_kit_dockspace\"]",
-                        "",
-                        "# Core dependencies: thiserror (+ optional serde)",
-                        "# Zero GUI or OS coupling, #![forbid(unsafe_code)]",
-                    ],
-                    0.12,
-                ),
+                "Cargo.toml",
+                "Workspace Manifest",
+                &[
+                    "[workspace]",
+                    "members = [\"crates/dockspace\", \"crates/dockspace_chrome\",",
+                    "           \"crates/dockspace_os\", \"crates/gpui_kit_dockspace\"]",
+                    "",
+                    "# Core dependencies: thiserror (+ optional serde)",
+                    "# Zero GUI or OS coupling, #![forbid(unsafe_code)]",
+                ],
+                0.12,
+                false,
             ),
             (
                 diff_left,
-                WorkbenchPanel::new(
-                    "v0.2.1 (Before)",
-                    "Nested Layout Tab · Left",
-                    &[
-                        "- 96,657 prod LOC · 1,257 pub symbols",
-                        "- Forked egui / abandoned open-gpui harnesses",
-                        "- Core owned tab text shaping & modal popups",
-                    ],
-                    0.02,
-                ),
+                "v0.2.1 (Before)",
+                "Nested Layout Tab · Left",
+                &[
+                    "- 96,657 prod LOC · 1,257 pub symbols",
+                    "- Forked egui / abandoned open-gpui harnesses",
+                    "- Core owned tab text shaping & modal popups",
+                ],
+                0.02,
+                false,
             ),
             (
                 diff_right,
-                WorkbenchPanel::new(
-                    "v0.3.0 (After)",
-                    "Nested Layout Tab · Right",
-                    &[
-                        "+ ~8k prod LOC · unified Dockspace controller",
-                        "+ Flagship dual-backend gpui_kit_dockspace adapter",
-                        "+ Native gpui-component TabBar & zero-fork dockspace_os",
-                    ],
-                    0.38,
-                ),
+                "v0.3.0 (After)",
+                "Nested Layout Tab · Right",
+                &[
+                    "+ ~8k prod LOC · unified Dockspace controller",
+                    "+ Flagship dual-backend gpui_kit_dockspace adapter",
+                    "+ Native gpui-component TabBar & zero-fork dockspace_os",
+                ],
+                0.38,
+                false,
             ),
             (
                 grid_inspector,
-                WorkbenchPanel::new(
-                    "Inspector",
-                    "Grid (0,0)",
-                    &[
-                        "Drag the center 4-way junction to resize",
-                        "both rows and columns atomically!",
-                        "Double-click any divider to equalize.",
-                    ],
-                    0.78,
-                ),
+                "Inspector",
+                "Grid (0,0)",
+                &[
+                    "Drag the center 4-way junction to resize",
+                    "both rows and columns atomically!",
+                    "Double-click any divider to equalize.",
+                ],
+                0.78,
+                false,
             ),
             (
                 grid_outline,
-                WorkbenchPanel::new(
-                    "Outline",
-                    "Grid (0,1)",
-                    &[
-                        "• Dockspace",
-                        "• SurfaceLayout",
-                        "• DockWorkspace",
-                        "• DockspaceElement::prepaint",
-                    ],
-                    0.66,
-                ),
+                "Outline",
+                "Grid (0,1)",
+                &[
+                    "• Dockspace",
+                    "• SurfaceLayout",
+                    "• DockWorkspace",
+                    "• DockspaceElement::prepaint",
+                ],
+                0.66,
+                false,
             ),
             (
                 grid_metrics,
-                WorkbenchPanel::new(
-                    "Metrics",
-                    "Grid (1,0)",
-                    &[
-                        "Frame Lag: 0 frames (solved in prepaint)",
-                        "Motion: Analytic CriticalSpring / CubicBezier",
-                        "Safety: #![forbid(unsafe_code)]",
-                    ],
-                    0.46,
-                ),
+                "Metrics",
+                "Grid (1,0)",
+                &[
+                    "Frame Lag: 0 frames (solved in prepaint)",
+                    "Motion: Analytic CriticalSpring / CubicBezier",
+                    "Safety: #![forbid(unsafe_code)]",
+                ],
+                0.46,
+                false,
             ),
             (
                 grid_preview,
-                WorkbenchPanel::new(
-                    "Viewport",
-                    "Grid (1,1)",
-                    &[
-                        "Click ⋯ on any tab bar to:",
-                        "  • Float in Window",
-                        "  • Pop Out to OS Window",
-                        "Or drag tabs across the screen!",
-                    ],
-                    0.88,
-                ),
+                "Viewport",
+                "Grid (1,1)",
+                &[
+                    "Right-click any tab or click ⋯ to:",
+                    "  • Float in Window",
+                    "  • Pop Out to OS Window",
+                    "Or drag tabs across the screen!",
+                ],
+                0.88,
+                false,
             ),
             (
                 explorer,
-                WorkbenchPanel::new(
-                    "Explorer",
-                    "Left EdgeDock",
-                    &[
-                        "▾ crates/",
-                        "  ▾ dockspace/",
-                        "    • src/dockspace.rs",
-                        "    • src/layout.rs",
-                        "    • src/resize.rs",
-                        "    • src/interaction.rs",
-                        "  • dockspace_chrome/",
-                        "  • dockspace_os/",
-                        "  • gpui_kit_dockspace/",
-                    ],
-                    0.52,
-                ),
+                "Explorer",
+                "Left EdgeDock",
+                &[
+                    "▾ crates/",
+                    "  ▾ dockspace/",
+                    "    • src/dockspace.rs",
+                    "    • src/layout.rs",
+                    "    • src/resize.rs",
+                    "    • src/interaction.rs",
+                    "  • dockspace_chrome/",
+                    "  • dockspace_os/",
+                    "  • gpui_kit_dockspace/",
+                ],
+                0.52,
+                false,
             ),
             (
                 terminal,
-                WorkbenchPanel::new(
-                    "Terminal",
-                    "Collapsible Bottom EdgeDock",
-                    &[
-                        "$ cargo nextest run --workspace --all-features",
-                        "  Summary [0.58s] 45 tests run: 45 passed, 0 skipped",
-                        "$ cargo clippy --workspace --all-targets -- -D warnings",
-                        "  Finished dev profile (0 warnings)",
-                    ],
-                    0.35,
-                ),
+                "Terminal",
+                "Collapsible Bottom EdgeDock",
+                &[
+                    "$ cargo nextest run --workspace --all-features",
+                    "  Summary [0.58s] 92 tests run: 92 passed, 0 skipped",
+                    "$ cargo clippy --workspace --all-targets -- -D warnings",
+                    "  Finished dev profile (0 warnings)",
+                ],
+                0.35,
+                false,
             ),
             (
                 problems,
-                WorkbenchPanel::new(
-                    "Problems",
-                    "Diagnostics (0)",
-                    &["No errors or warnings detected across workspace."],
-                    0.16,
-                ),
+                "Problems",
+                "Diagnostics (0)",
+                &["No errors or warnings detected across workspace."],
+                0.16,
+                false,
             ),
             (
                 quick_palette,
-                WorkbenchPanel::new(
-                    "Quick Palette",
-                    "Contained Floating Window",
-                    &[
-                        "Drag title bar to move · Drag edges/corners to resize",
-                        "Hold Alt + drag title bar to dock back into layout",
-                        "Click ↗ to promote into a native OS window",
-                    ],
-                    0.08,
-                ),
+                "Quick Palette",
+                "Contained Floating Window",
+                &[
+                    "Drag title bar to move · Drag edges/corners to resize",
+                    "Click ↩ Dock Back or hold Alt mid-drag to dock into layout",
+                    "Click ↗ to promote into a native OS window",
+                ],
+                0.08,
+                false,
             ),
         ];
 
-        for (id, panel) in panels {
-            let entity = cx.new(|_| panel);
+        for (id, title, subtitle, lines, hue, is_dirty) in panel_specs {
+            let entity = cx.new(|cx| {
+                let mut panel = WorkbenchPanel::new(title, subtitle, lines, hue, cx.focus_handle());
+                if is_dirty {
+                    panel = panel.dirty();
+                }
+                panel
+            });
             workspace.update(cx, |ws, cx| {
                 ws.register_panel(id, entity, cx);
             });
         }
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.activate_item(editor_main, cx);
+        });
 
         let ws_clone = workspace.clone();
         let surface_view = cx.new(|cx| DockSurfaceView::new(ws_clone, MAIN_SURFACE, cx));
-        Theme::change(ThemeMode::Dark, Some(window), cx);
+        Theme::change(
+            if dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
 
         Self {
             workspace,
             surface_view,
-            dark_mode: true,
-            status_message: "Drag tabs for 5-way DropGuides · Shift+Drag to float · Drag outside window for Live Tear-Off".into(),
+            dark_mode,
+            pending_closes: Vec::new(),
+            demo_mode,
+            demo_applied: false,
         }
     }
 }
 
+struct StaticDemoMetrics;
+impl dockspace::LayoutMetrics for StaticDemoMetrics {}
+
 impl Render for WorkbenchShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.demo_mode != DemoOverlayMode::None && !self.demo_applied {
+            let layout_ready = self.workspace.read(cx).last_layout(MAIN_SURFACE).cloned();
+            if let Some(solved) = layout_ready {
+                self.demo_applied = true;
+                let mode = self.demo_mode;
+                self.workspace.update(cx, |ws, cx| {
+                    if let Some(loc) = ws.dockspace().item_location(ItemId::new(2))
+                        && let Some(main) = solved.main.as_ref()
+                        && let Some(target_tabs) = main.tabs.first()
+                    {
+                        let suppress_docking = mode == DemoOverlayMode::FloatPreview;
+                        let target_pt = if suppress_docking {
+                            LogicalPoint::new(
+                                target_tabs.bounds.x() + 180.0,
+                                target_tabs.bounds.y() + 170.0,
+                            )
+                            .unwrap_or(LogicalPoint::ZERO)
+                        } else {
+                            // Aim right onto the local Right split button of the 5-way compass.
+                            let c = target_tabs.bounds.center();
+                            LogicalPoint::new(c.x() + 34.0, c.y()).unwrap_or(c)
+                        };
+                        let _ = ws.dockspace_mut().begin_drag(
+                            DragSource::Tab {
+                                tabs: loc.node,
+                                key: TabKey::Item(ItemId::new(2)),
+                            },
+                            MAIN_SURFACE,
+                            LogicalPoint::new(40.0, 14.0).unwrap_or(LogicalPoint::ZERO),
+                            Some((420.0, 280.0)),
+                        );
+                        let direction = ws.direction();
+                        let _ = ws.dockspace_mut().update_drag(
+                            &DragUpdate {
+                                surface: Some(MAIN_SURFACE),
+                                local_pos: Some(target_pt),
+                                surface_bounds: Some(solved.bounds),
+                                direction,
+                                tab_slot: None,
+                                modifiers: DragModifiers {
+                                    suppress_docking,
+                                    preserve_group_as_layout_tab: false,
+                                },
+                                now: Duration::from_millis(10),
+                                desktop: None,
+                            },
+                            &StaticDemoMetrics,
+                        );
+                        ws.flush_effects(cx);
+                    }
+                });
+            }
+        }
+
         let theme = cx.theme();
         let ws = self.workspace.read(cx);
         let left_open = ws
@@ -435,13 +545,98 @@ impl Render for WorkbenchShell {
             .dockspace()
             .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom);
         let is_rtl = ws.direction() == LayoutDirection::Rtl;
+        let is_dragging = ws.dockspace().is_dragging();
+        let is_resizing = ws.dockspace().is_resizing();
         let surface_count = ws.dockspace().surfaces().len();
         let item_count = ws.dockspace().all_items().len();
+        let status_text: SharedString = if is_dragging {
+            "Dragging · Hover 5-way compass or outer edge pills · Hold Shift to Float · Esc to cancel".into()
+        } else if is_resizing {
+            "Resizing · Drag divider or hold Alt on floating titlebar to dock · Esc to cancel"
+                .into()
+        } else if ws.supports_live_tear_off() {
+            "Right-click tabs for actions · Drag tabs for 5-way compass · Shift+Drag to float · Drag out for Live Tear-Off".into()
+        } else {
+            "Right-click tabs for actions · Drag tabs for 5-way compass · Shift+Drag to float · Double-click empty tab bar to Zoom".into()
+        };
 
         let ws_left = self.workspace.clone();
         let ws_bottom = self.workspace.clone();
         let ws_rtl = self.workspace.clone();
         let ws_pop = self.workspace.clone();
+
+        let pending_banner = self.pending_closes.first().map(|plan| {
+            let tokens: Vec<CloseToken> = plan.pending_items.iter().map(|i| i.token).collect();
+            let count = tokens.len();
+            let queued = self.pending_closes.len();
+            let tokens_approve = tokens.clone();
+            let tokens_cancel = tokens;
+            let ws_approve = self.workspace.clone();
+            let ws_cancel = self.workspace.clone();
+            let label = if queued > 1 {
+                format!(
+                    "Unsaved changes in {count} panel(s) ({queued} pending requests). Close without saving?"
+                )
+            } else {
+                format!("Unsaved changes in {count} panel(s). Close without saving?")
+            };
+            h_flex()
+                .h(px(34.0))
+                .px_3()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(theme.warning.opacity(0.14))
+                .border_b_1()
+                .border_color(theme.warning.opacity(0.45))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(label),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new("confirm-close-approve")
+                                .danger()
+                                .xsmall()
+                                .label("Close Anyway")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.pending_closes.is_empty() {
+                                        this.pending_closes.remove(0);
+                                    }
+                                    ws_approve.update(cx, |ws, cx| {
+                                        for &token in &tokens_approve {
+                                            let _ =
+                                                ws.resolve_close(token, CloseDecision::Approve, cx);
+                                        }
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-close-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("Keep Open")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.pending_closes.is_empty() {
+                                        this.pending_closes.remove(0);
+                                    }
+                                    ws_cancel.update(cx, |ws, cx| {
+                                        for &token in &tokens_cancel {
+                                            let _ =
+                                                ws.resolve_close(token, CloseDecision::Veto, cx);
+                                        }
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
 
         v_flex()
             .size_full()
@@ -536,12 +731,22 @@ impl Render for WorkbenchShell {
                                     .xsmall()
                                     .label(if is_rtl { "RTL" } else { "LTR" })
                                     .on_click(move |_, _window, cx| {
+                                        let next = if ws_rtl.read(cx).direction()
+                                            == LayoutDirection::Ltr
+                                        {
+                                            LayoutDirection::Rtl
+                                        } else {
+                                            LayoutDirection::Ltr
+                                        };
+                                        match next {
+                                            LayoutDirection::Ltr => {
+                                                gpui_kit::base::LayoutDirection::Ltr.set_global(cx);
+                                            }
+                                            LayoutDirection::Rtl => {
+                                                gpui_kit::base::LayoutDirection::Rtl.set_global(cx);
+                                            }
+                                        }
                                         ws_rtl.update(cx, |ws, cx| {
-                                            let next = if ws.direction() == LayoutDirection::Ltr {
-                                                LayoutDirection::Rtl
-                                            } else {
-                                                LayoutDirection::Ltr
-                                            };
                                             ws.set_direction(next, cx);
                                         });
                                     }),
@@ -572,10 +777,11 @@ impl Render for WorkbenchShell {
                             .gap_2()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(Icon::new(IconName::Copy).xsmall())
+                            .child(Icon::new(IconName::LayoutDashboard).xsmall())
                             .child(format!("{item_count} panels · {surface_count} window(s)")),
                     ),
             )
+            .children(pending_banner)
             .child(div().flex_1().min_h_0().child(self.surface_view.clone()))
             .child(
                 h_flex()
@@ -588,24 +794,47 @@ impl Render for WorkbenchShell {
                     .border_color(theme.status_bar_border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(self.status_message.clone())
+                    .child(status_text)
                     .child("dockspace 0.3.0 · zero-fork GPUI"),
             )
     }
 }
 
-fn parse_exit_after_ms() -> Option<u64> {
+struct CliArgs {
+    exit_after_ms: Option<u64>,
+    dark_mode: bool,
+    demo_mode: DemoOverlayMode,
+}
+
+fn parse_cli_args() -> CliArgs {
     let mut args = std::env::args().skip(1);
+    let mut exit_after_ms = None;
+    let mut dark_mode = true;
+    let mut demo_mode = DemoOverlayMode::None;
     while let Some(arg) = args.next() {
-        if arg == "--exit-after-ms" {
-            return args.next().and_then(|v| v.parse().ok());
+        match arg.as_str() {
+            "--exit-after-ms" => {
+                exit_after_ms = args.next().and_then(|v| v.parse().ok());
+            }
+            "--theme" => {
+                if let Some(val) = args.next() {
+                    dark_mode = !val.eq_ignore_ascii_case("light");
+                }
+            }
+            "--demo-drag" => demo_mode = DemoOverlayMode::CompassDrag,
+            "--demo-float-preview" => demo_mode = DemoOverlayMode::FloatPreview,
+            _ => {}
         }
     }
-    None
+    CliArgs {
+        exit_after_ms,
+        dark_mode,
+        demo_mode,
+    }
 }
 
 fn main() {
-    let exit_after_ms = parse_exit_after_ms();
+    let cli = parse_cli_args();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -619,12 +848,14 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WorkbenchShell::new(window, cx))
+            let dark_mode = cli.dark_mode;
+            let demo_mode = cli.demo_mode;
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| WorkbenchShell::new(dark_mode, demo_mode, window, cx))
             })
             .expect("open workbench window");
 
-            if let Some(ms) = exit_after_ms {
+            if let Some(ms) = cli.exit_after_ms {
                 cx.spawn(async move |cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(ms))

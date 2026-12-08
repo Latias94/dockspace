@@ -52,7 +52,9 @@ pub struct SolvedTabItem {
     pub full_bounds: LogicalRect,
     /// Visible clipped rectangle inside the strip viewport.
     pub visible_bounds: LogicalRect,
-    /// Label text draw/clip rectangle.
+    /// Unclipped label text layout rectangle inside `full_bounds` (stable origin even when scrolled off the left edge).
+    pub text_layout_bounds: LogicalRect,
+    /// Viewport-clipped label text draw/clip rectangle.
     pub text_bounds: LogicalRect,
     /// Optional close button rectangle when visible and closable.
     pub close_bounds: Option<LogicalRect>,
@@ -160,11 +162,13 @@ impl SolvedTabStrip {
         let avail_w = header_bounds.width().max(0.0);
         let btn_w = config.overflow_button_extent.max(0.0);
         let full_controls_w = btn_w * 3.0 + spacing * 3.0;
+        // Only enable dual scroll buttons when a meaningful slice of tab strip remains visible.
+        let min_tab_slice = config.min_tab_width.clamp(16.0, 32.0);
         let (scroll_backward, scroll_forward, overflow_menu, controls_total) =
             if overflows && btn_w > 0.0 && avail_w > 0.0 {
                 let h = header_bounds.height();
                 let y = header_bounds.y();
-                if avail_w >= full_controls_w {
+                if avail_w >= full_controls_w + min_tab_slice {
                     let origin_x = match direction {
                         LayoutDirection::Ltr => header_bounds.max().x() - full_controls_w + spacing,
                         LayoutDirection::Rtl => header_bounds.x(),
@@ -252,17 +256,19 @@ impl SolvedTabStrip {
                 LayoutDirection::Rtl => full_bounds.x() + pad + close_w,
             };
             let text_w = (full_bounds.width() - pad * 2.0 - close_w).max(0.0);
-            let text_bounds =
+            let text_layout_bounds =
                 LogicalRect::new(text_x, full_bounds.y(), text_w, full_bounds.height())
-                    .ok()
-                    .and_then(|r| r.intersect(visible_bounds))
-                    .unwrap_or(visible_bounds);
+                    .unwrap_or(full_bounds);
+            let text_bounds = text_layout_bounds
+                .intersect(visible_bounds)
+                .unwrap_or(visible_bounds);
 
             tabs.push(SolvedTabItem {
                 key: member.key,
                 ordinal: member_ordinal,
                 full_bounds,
                 visible_bounds,
+                text_layout_bounds,
                 text_bounds,
                 close_bounds,
                 selected: member.selected,
@@ -612,5 +618,32 @@ mod tests {
         // Point between visible tab A (ordinal 1) and visible tab B (ordinal 2) must map to model index 2!
         let between = LogicalPoint::new(strip.tabs[0].full_bounds.max().x() - 2.0, 15.0).unwrap();
         assert_eq!(strip.drop_index_at(between), 2);
+    }
+
+    #[test]
+    fn text_layout_bounds_preserves_unclipped_origin_when_scrolled_off_left_edge() {
+        let members = vec![member(1, true), member(2, false), member(3, false)];
+        let header = LogicalRect::new(0.0, 0.0, 200.0, 30.0).unwrap();
+        let strip = SolvedTabStrip::solve(
+            header,
+            &members,
+            40.0,
+            LayoutDirection::Ltr,
+            TabStripConfig::default(),
+            |_| true,
+            |_| 90.0,
+        );
+        let first = &strip.tabs[0];
+        assert!(first.full_bounds.x() < strip.viewport.x());
+        assert!(
+            first.text_layout_bounds.x() < strip.viewport.x(),
+            "text_layout_bounds must retain unclipped left origin ({:?} vs viewport {:?})",
+            first.text_layout_bounds,
+            strip.viewport
+        );
+        assert!(
+            first.text_bounds.x() >= strip.viewport.x() - 1e-6,
+            "text_bounds must remain clamped to viewport"
+        );
     }
 }

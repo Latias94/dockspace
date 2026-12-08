@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, AnyView, App, Context, Entity, FocusHandle, IntoElement, Render, SharedString,
     Window,
 };
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::{Icon, menu::PopupMenu};
 
 /// A dockable GPUI view hosted inside [`crate::DockWorkspace`].
 ///
@@ -22,6 +22,17 @@ pub trait DockPanel: Render + 'static {
     /// (supports icons, dirty dots, badges, or rich inline labels).
     fn title(&self, _window: &Window, cx: &App) -> AnyElement {
         self.title_text(cx).into_any_element()
+    }
+
+    /// Optional compact icon displayed before the tab title inside the default skin.
+    fn tab_icon(&self, _cx: &App) -> Option<Icon> {
+        None
+    }
+
+    /// Optional hover tooltip displayed for this panel's tab inside the default skin
+    /// (for example a full file path or document metadata).
+    fn tab_tooltip(&self, _cx: &App) -> Option<SharedString> {
+        None
     }
 
     /// Optional pane sizing constraints (`min`, `max`, `preferred`, `fixed`) queried on every layout solve.
@@ -87,6 +98,16 @@ pub trait DockPanelView: 'static {
     /// Rich GPUI title element rendered in tabs.
     fn title(&self, window: &Window, cx: &App) -> AnyElement;
 
+    /// Optional compact tab icon rendered ahead of the title.
+    fn tab_icon(&self, _cx: &App) -> Option<Icon> {
+        None
+    }
+
+    /// Optional hover tooltip rendered for this panel's tab.
+    fn tab_tooltip(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
+
     /// Live sizing constraints queried by the layout solver.
     fn sizing(&self, cx: &App) -> PaneSizing;
 
@@ -129,6 +150,14 @@ impl<P: DockPanel> DockPanelView for EntityPanelView<P> {
 
     fn title(&self, window: &Window, cx: &App) -> AnyElement {
         self.entity.read(cx).title(window, cx)
+    }
+
+    fn tab_icon(&self, cx: &App) -> Option<Icon> {
+        self.entity.read(cx).tab_icon(cx)
+    }
+
+    fn tab_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.entity.read(cx).tab_tooltip(cx)
     }
 
     fn sizing(&self, cx: &App) -> PaneSizing {
@@ -200,6 +229,18 @@ impl DockPanelHandle {
     #[must_use]
     pub fn title(&self, window: &Window, cx: &App) -> AnyElement {
         self.0.title(window, cx)
+    }
+
+    /// Optional compact tab icon.
+    #[must_use]
+    pub fn tab_icon(&self, cx: &App) -> Option<Icon> {
+        self.0.tab_icon(cx)
+    }
+
+    /// Optional hover tooltip for this panel's tab.
+    #[must_use]
+    pub fn tab_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.0.tab_tooltip(cx)
     }
 
     /// Sizing constraints for `dockspace` layout solving.

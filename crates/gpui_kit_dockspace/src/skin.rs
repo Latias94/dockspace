@@ -2,17 +2,19 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use dockspace::{
-    Axis, ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragSource, DropZone,
-    FloatingChromeQuery, ItemId, LayoutConfig, SolvedEdgeDock, SolvedFloating, SolvedJunction,
-    SolvedOverlay, SolvedSplitter, SolvedTabs, SurfaceId, TabKey, TabMemberInfo, ZoomTarget,
+    Axis, ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragModifiers,
+    DragSource, FloatingChromeQuery, GuideClusterScope, ItemId, LayoutConfig, SolvedEdgeDock,
+    SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs, SurfaceId, TabKey,
+    TabMemberInfo, ZoomTarget,
 };
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, Element, ElementId, Entity, GlobalElementId,
+    AnyElement, App, Bounds, CursorStyle, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    ParentElement as _, Pixels, Point, SharedString, Styled, Window, div, point,
-    prelude::FluentBuilder as _, px, size,
+    ParentElement as _, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
@@ -22,6 +24,7 @@ use gpui_kit::component::{
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar, TabVariant},
+    tooltip::Tooltip,
     v_flex,
 };
 
@@ -47,6 +50,8 @@ pub struct MeasuredTabSlot {
 struct RecordedTabBar {
     tabs: Vec<MeasuredTabSlot>,
     suffix_bounds: Option<Bounds<Pixels>>,
+    rendered_rtl: Option<bool>,
+    rtl_leading_children: usize,
 }
 
 /// Zero-overhead recorder passed inside [`TabBarRenderContext`] so skins can report exact
@@ -100,9 +105,33 @@ impl TabSlotRecorder {
         .into_any_element()
     }
 
-    pub(crate) fn take(&self) -> (Vec<MeasuredTabSlot>, Option<Bounds<Pixels>>) {
+    /// Records the physical horizontal direction and RTL leading child count used to render this bar
+    /// so single-tab drop slots and RTL scroll reveals match the native tab strip identically.
+    pub fn record_layout_direction(&self, rtl: bool, rtl_leading_children: usize) {
         let mut guard = self.inner.borrow_mut();
-        (std::mem::take(&mut guard.tabs), guard.suffix_bounds.take())
+        guard.rendered_rtl = Some(rtl);
+        guard.rtl_leading_children = rtl_leading_children;
+    }
+
+    pub(crate) fn take(
+        &self,
+    ) -> (
+        Vec<MeasuredTabSlot>,
+        Option<Bounds<Pixels>>,
+        Option<bool>,
+        usize,
+    ) {
+        let mut guard = self.inner.borrow_mut();
+        let mut tabs = std::mem::take(&mut guard.tabs);
+        // `TabBar` may prepaint tabs in physical (reversed) order under RTL; normalize to logical
+        // ordinal order so `MeasuredTabBar::physically_rtl` and slot/gap resolution always agree.
+        tabs.sort_by_key(|t| t.ordinal);
+        (
+            tabs,
+            guard.suffix_bounds.take(),
+            guard.rendered_rtl.take(),
+            std::mem::take(&mut guard.rtl_leading_children),
+        )
     }
 }
 
@@ -227,6 +256,16 @@ pub struct TabBarRenderContext<'a> {
     pub can_drag_group: bool,
     /// Unified zoomability flag combining core policy and [`crate::DockPanel::zoomable`].
     pub can_zoom_container: bool,
+    /// Whether this tab container currently holds active keyboard/workspace focus on its surface.
+    pub is_focused_container: bool,
+    /// Tab key currently hovered inside this container, if any.
+    pub hovered_tab: Option<TabKey>,
+    /// Active internal drag source across the workspace, if any (used to dim the dragged tab).
+    pub active_drag_source: Option<DragSource>,
+    /// `(logical_side, physical_side)` when this container sits inside an open collapsible edge dock.
+    pub collapsible_edge_dock: Option<(DockSide, DockSide)>,
+    /// Persistent horizontal scroll handle for this tab strip (drives programmatic reveal & drag auto-scroll).
+    pub scroll_handle: ScrollHandle,
     /// Zero-overhead recorder capturing prepainted tab and suffix bounds for accurate drag slots.
     pub tab_slot_recorder: TabSlotRecorder,
 }
@@ -244,6 +283,8 @@ pub struct FloatingChromeContext<'a> {
     pub can_close: bool,
     /// Whether all items in the frame can pop out under policy.
     pub can_pop_out: bool,
+    /// Whether policy allows docking this floating frame back into the surface layout.
+    pub can_dock_back: bool,
     /// Looks up any registered panel by item.
     pub lookup_panel: &'a dyn Fn(ItemId) -> Option<DockPanelHandle>,
     /// Configured frame border width in logical pixels.
@@ -274,6 +315,8 @@ pub struct OverlayRenderContext<'a> {
     pub drag_title: SharedString,
     /// Most recent internal drag pointer in surface-local logical pixels.
     pub pointer_pos: Option<Point<Pixels>>,
+    /// Active drag modifier flags (`Shift` float override / `Alt` group preservation).
+    pub drag_modifiers: DragModifiers,
     /// Solved drag overlay geometry from `dockspace`.
     pub overlay: &'a SolvedOverlay,
     /// Exact measured surface-local X offset for `overlay.tab_gap`, when available from prepaint.
@@ -432,37 +475,7 @@ pub trait DockChromeSkin: 'static {
         active: bool,
         cx: &App,
     ) -> AnyElement {
-        let theme = cx.theme();
-        let is_vertical_bar = matches!(dock.physical_side, DockSide::Left | DockSide::Right);
-        let cursor = if is_vertical_bar {
-            CursorStyle::ResizeLeftRight
-        } else {
-            CursorStyle::ResizeUpDown
-        };
-        let color = if active {
-            theme.primary
-        } else if hovered {
-            theme.drag_border
-        } else {
-            theme.border
-        };
-        let thickness = if active || hovered { px(3.0) } else { px(1.0) };
-
-        div()
-            .id(("dockspace-edge-handle", dock.side as u64))
-            .size_full()
-            .when(dock.resize_handle.is_some(), |d| d.cursor(cursor))
-            .flex()
-            .items_center()
-            .justify_center()
-            .test_support()
-            .child(
-                div()
-                    .bg(color)
-                    .when(is_vertical_bar, |d| d.w(thickness).h_full())
-                    .when(!is_vertical_bar, |d| d.h(thickness).w_full()),
-            )
-            .into_any_element()
+        render_edge_dock_handle_with_accent(dock, hovered, active, None, cx)
     }
 
     /// Renders a fallback placeholder when a visible item has no registered panel.
@@ -501,6 +514,14 @@ pub struct DockSkinLabels {
     pub pop_out_to_os_window: SharedString,
     /// Menu action to close the active tab (`Close Tab`).
     pub close_tab: SharedString,
+    /// Context-menu action to close sibling tabs (`Close Other Tabs`).
+    pub close_other_tabs: SharedString,
+    /// Tooltip for the overflow tab-list dropdown (`List Tabs`).
+    pub list_tabs: SharedString,
+    /// Tooltip to dock a contained floating window back into layout (`Dock into Layout (or Alt+Drag)`).
+    pub dock_back: SharedString,
+    /// Tooltip to collapse an open collapsible edge dock (`Collapse Dock`).
+    pub collapse_dock: SharedString,
     /// Tooltip to close a contained floating window (`Close Floating Window`).
     pub close_floating_window: SharedString,
     /// Label for a collapsed left edge dock (`Left`).
@@ -538,6 +559,10 @@ impl Default for DockSkinLabels {
             float_in_window: "Float in Window".into(),
             pop_out_to_os_window: "Pop Out to OS Window".into(),
             close_tab: "Close Tab".into(),
+            close_other_tabs: "Close Other Tabs".into(),
+            list_tabs: "List Tabs".into(),
+            dock_back: "Dock into Layout (or Alt+Drag)".into(),
+            collapse_dock: "Collapse Dock".into(),
             close_floating_window: "Close Floating Window".into(),
             side_left: "Left".into(),
             side_right: "Right".into(),
@@ -555,6 +580,18 @@ impl Default for DockSkinLabels {
     }
 }
 
+type TabBarTrailingFn =
+    dyn Fn(&TabBarRenderContext<'_>, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
+
+#[derive(Clone)]
+struct TabBarTrailingSlot(Arc<TabBarTrailingFn>);
+
+impl std::fmt::Debug for TabBarTrailingSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TabBarTrailingSlot(<fn>)")
+    }
+}
+
 /// Flagship default chrome skin built with native `gpui-component` (`TabBar`, `Tab`, `Button`, `PopupMenu`, `Theme`).
 #[derive(Clone, Debug)]
 pub struct GpuiKitDockSkin {
@@ -562,14 +599,23 @@ pub struct GpuiKitDockSkin {
     pub tab_variant: TabVariant,
     /// Tab bar header height in logical pixels.
     pub tab_bar_height: f32,
+    /// Optional maximum width per tab in logical pixels (`None` disables truncation capping).
+    pub tab_max_width: Option<f32>,
     /// Floating frame title bar height in logical pixels.
     pub floating_title_height: f32,
+    /// Whether to display the `2px` accent bar along the top edge of the focused tab container.
+    pub show_focus_accent_bar: bool,
+    /// Whether to display the named `List Tabs` overflow dropdown when a container has 2+ tabs.
+    pub show_tab_list_button: bool,
     /// Whether to display the default maximize/restore button in tab bar suffixes.
     pub show_zoom_button: bool,
     /// Whether to display the default `⋯` panel actions dropdown menu in tab bar suffixes.
     pub show_default_actions_menu: bool,
+    /// Optional explicit accent color overriding the theme-derived docking accent.
+    pub accent_color: Option<Hsla>,
     /// Localizable labels and tooltips.
     pub labels: DockSkinLabels,
+    tab_bar_trailing: Option<TabBarTrailingSlot>,
 }
 
 impl Default for GpuiKitDockSkin {
@@ -577,10 +623,15 @@ impl Default for GpuiKitDockSkin {
         Self {
             tab_variant: TabVariant::Tab,
             tab_bar_height: 34.0,
+            tab_max_width: Some(220.0),
             floating_title_height: 30.0,
+            show_focus_accent_bar: true,
+            show_tab_list_button: true,
             show_zoom_button: true,
             show_default_actions_menu: true,
+            accent_color: None,
             labels: DockSkinLabels::default(),
+            tab_bar_trailing: None,
         }
     }
 }
@@ -600,10 +651,31 @@ impl GpuiKitDockSkin {
         self
     }
 
+    /// Sets or clears the maximum width per tab in logical pixels (default `Some(220.0)`).
+    #[must_use]
+    pub const fn with_tab_max_width(mut self, max_width: Option<f32>) -> Self {
+        self.tab_max_width = max_width;
+        self
+    }
+
     /// Sets the floating title bar height in logical pixels.
     #[must_use]
     pub const fn with_floating_title_height(mut self, height: f32) -> Self {
         self.floating_title_height = height;
+        self
+    }
+
+    /// Controls whether the `2px` focus accent bar is drawn above the active tab container.
+    #[must_use]
+    pub const fn with_focus_accent_bar(mut self, show: bool) -> Self {
+        self.show_focus_accent_bar = show;
+        self
+    }
+
+    /// Controls whether the named `List Tabs` dropdown button is shown when a group has 2+ tabs.
+    #[must_use]
+    pub const fn with_tab_list_button(mut self, show: bool) -> Self {
+        self.show_tab_list_button = show;
         self
     }
 
@@ -625,6 +697,28 @@ impl GpuiKitDockSkin {
     #[must_use]
     pub const fn with_default_actions_menu(mut self, show: bool) -> Self {
         self.show_default_actions_menu = show;
+        self
+    }
+
+    /// Sets an explicit docking accent color (compass, drop preview, focus bar, and active splitters).
+    #[must_use]
+    pub const fn with_accent_color(mut self, accent: Option<Hsla>) -> Self {
+        self.accent_color = accent;
+        self
+    }
+
+    /// Appends a container-level trailing element slot to every `Tabs` bar (for example a `+`
+    /// new-tab button or split action that stays visible regardless of which panel is active,
+    /// analogous to Dear `ImGui`'s `DockNodeBeginAmendTabBar`).
+    #[must_use]
+    pub fn with_tab_bar_trailing<F>(mut self, render: F) -> Self
+    where
+        F: Fn(&TabBarRenderContext<'_>, &mut Window, &mut App) -> Option<AnyElement>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.tab_bar_trailing = Some(TabBarTrailingSlot(Arc::new(render)));
         self
     }
 
@@ -680,17 +774,145 @@ impl GpuiKitDockSkin {
             }
         }
     }
+}
 
+const GUIDE_CENTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 5.75h12"/><path d="M8 7.75v3.5M6.25 9.5h3.5"/></svg>"#;
+const GUIDE_SPLIT_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="3.5" y="4" width="4.25" height="8" rx="1" fill="currentColor" stroke="none"/></svg>"#;
+const GUIDE_SPLIT_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="8.25" y="4" width="4.25" height="8" rx="1" fill="currentColor" stroke="none"/></svg>"#;
+const GUIDE_SPLIT_TOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="3.5" y="4" width="9" height="3.75" rx="1" fill="currentColor" stroke="none"/></svg>"#;
+const GUIDE_SPLIT_BOTTOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="3.5" y="8.25" width="9" height="3.75" rx="1" fill="currentColor" stroke="none"/></svg>"#;
+
+const GUIDE_OUTER_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3v10"/><path d="M12 8H6.5"/><path d="M9 5.5 6.5 8 9 10.5"/></svg>"#;
+const GUIDE_OUTER_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 3v10"/><path d="M4 8h5.5"/><path d="M7 5.5 9.5 8 7 10.5"/></svg>"#;
+const GUIDE_OUTER_TOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10"/><path d="M8 12V6.5"/><path d="M5.5 9 8 6.5 10.5 9"/></svg>"#;
+const GUIDE_OUTER_BOTTOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.5h10"/><path d="M8 4v5.5"/><path d="M5.5 7 8 9.5 10.5 7"/></svg>"#;
+
+const CHEVRONS_UP_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 6 3-3 3 3"/><path d="m5 10 3 3 3-3"/></svg>"#;
+const DOCK_BACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5 3 8l3.5 3.5"/><path d="M3.5 8h6.25a3.25 3.25 0 1 1 0 6.5H8"/></svg>"#;
+
+fn guide_schematic_icon(scope: GuideClusterScope, physical_side: Option<DockSide>) -> Icon {
+    let bytes = match (scope, physical_side) {
+        (GuideClusterScope::OuterRoot(_), Some(DockSide::Left)) => GUIDE_OUTER_LEFT_SVG,
+        (GuideClusterScope::OuterRoot(_), Some(DockSide::Right)) => GUIDE_OUTER_RIGHT_SVG,
+        (GuideClusterScope::OuterRoot(_), Some(DockSide::Top)) => GUIDE_OUTER_TOP_SVG,
+        (GuideClusterScope::OuterRoot(_), Some(DockSide::Bottom)) => GUIDE_OUTER_BOTTOM_SVG,
+        (_, None) => GUIDE_CENTER_SVG,
+        (_, Some(DockSide::Left)) => GUIDE_SPLIT_LEFT_SVG,
+        (_, Some(DockSide::Right)) => GUIDE_SPLIT_RIGHT_SVG,
+        (_, Some(DockSide::Top)) => GUIDE_SPLIT_TOP_SVG,
+        (_, Some(DockSide::Bottom)) => GUIDE_SPLIT_BOTTOM_SVG,
+    };
+    Icon::default().data(bytes)
+}
+
+fn render_edge_dock_handle_with_accent(
+    dock: &SolvedEdgeDock,
+    hovered: bool,
+    active: bool,
+    accent_override: Option<Hsla>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_vertical_bar = matches!(dock.physical_side, DockSide::Left | DockSide::Right);
+    let cursor = if is_vertical_bar {
+        CursorStyle::ResizeLeftRight
+    } else {
+        CursorStyle::ResizeUpDown
+    };
+    let pill_len = if active { px(44.0) } else { px(28.0) };
+
+    div()
+        .id(("dockspace-edge-handle", dock.side as u64))
+        .size_full()
+        .relative()
+        .when(dock.resize_handle.is_some(), |d| d.cursor(cursor))
+        .flex()
+        .items_center()
+        .justify_center()
+        .test_support()
+        .child(
+            div()
+                .bg(theme.border)
+                .when(is_vertical_bar, |d| d.w(px(1.0)).h_full())
+                .when(!is_vertical_bar, |d| d.h(px(1.0)).w_full()),
+        )
+        .when(dock.resize_handle.is_some() && (hovered || active), |d| {
+            let accent = dock_accent_color(theme, accent_override);
+            d.child(
+                div()
+                    .absolute()
+                    .rounded(px(2.0))
+                    .bg(accent)
+                    .when(is_vertical_bar, |p| p.w(px(3.0)).h(pill_len))
+                    .when(!is_vertical_bar, |p| p.h(px(3.0)).w(pill_len)),
+            )
+        })
+        .into_any_element()
+}
+
+fn dock_accent_color(theme: &gpui_kit::component::Theme, override_accent: Option<Hsla>) -> Hsla {
+    if let Some(accent) = override_accent {
+        accent
+    } else if theme.drag_border.s >= 0.15 {
+        theme.drag_border
+    } else if theme.blue.s >= 0.15 {
+        theme.blue
+    } else {
+        theme.primary
+    }
+}
+
+fn srgb_channel_linear(channel: f32) -> f32 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Picks white or deep ink foreground by true WCAG sRGB relative luminance of `bg` composited over `backdrop`.
+fn contrast_foreground_for(bg: Hsla, backdrop: Hsla) -> Hsla {
+    let fg = bg.to_rgb();
+    let back = backdrop.to_rgb();
+    let a = fg.a.clamp(0.0, 1.0);
+    let r = fg.r * a + back.r * (1.0 - a);
+    let g = fg.g * a + back.g * (1.0 - a);
+    let b = fg.b * a + back.b * (1.0 - a);
+    let lum = 0.2126 * srgb_channel_linear(r)
+        + 0.7152 * srgb_channel_linear(g)
+        + 0.0722 * srgb_channel_linear(b);
+    let contrast_white = 1.05 / (lum + 0.05);
+    let contrast_dark = (lum + 0.05) / 0.057;
+    if contrast_dark > contrast_white {
+        gpui::hsla(0.0, 0.0, 0.08, 1.0)
+    } else {
+        gpui::white()
+    }
+}
+
+impl GpuiKitDockSkin {
     fn render_overlay_inner(
-        overlay: &SolvedOverlay,
-        measured_tab_gap_x: Option<Pixels>,
+        ctx: &OverlayRenderContext<'_>,
+        accent_override: Option<Hsla>,
         cx: &App,
     ) -> AnyElement {
+        let overlay = ctx.overlay;
         let theme = cx.theme();
+        let accent = dock_accent_color(theme, accent_override);
+        let active_fg = contrast_foreground_for(accent, theme.popover);
         let use_shadow = theme.shadow;
         let mut root = div().w_full().h_full().relative();
 
-        if let Some(preview) = overlay.drop_preview.or(overlay.floating_preview) {
+        // 1. Docking drop preview (never double-dilute theme.drop_target's built-in alpha in dark mode!).
+        if let Some(preview) = overlay.drop_preview {
+            let fill = if theme.drop_target.a > 0.45 {
+                theme.drop_target.opacity(0.22)
+            } else if theme.drop_target.a < 0.06 {
+                accent.opacity(0.18)
+            } else {
+                theme.drop_target
+            };
             root = root.child(
                 div()
                     .id("dockspace-drop-preview")
@@ -699,16 +921,78 @@ impl GpuiKitDockSkin {
                     .top(px(preview.y() as f32))
                     .w(px(preview.width() as f32))
                     .h(px(preview.height() as f32))
-                    .bg(theme.drop_target.opacity(0.32))
+                    .bg(fill)
                     .border_2()
-                    .border_color(theme.drag_border)
+                    .border_color(accent)
                     .rounded(theme.radius)
                     .test_support(),
             );
+        } else if let Some(preview) = overlay.floating_preview {
+            // Distinct translucent floating-window frame preview with a miniature title strip.
+            let title = if ctx.drag_title.is_empty() {
+                SharedString::from("Floating Window")
+            } else {
+                ctx.drag_title.clone()
+            };
+            root = root.child(
+                v_flex()
+                    .id("dockspace-drop-preview")
+                    .absolute()
+                    .left(px(preview.x() as f32))
+                    .top(px(preview.y() as f32))
+                    .w(px(preview.width() as f32))
+                    .h(px(preview.height() as f32))
+                    .rounded(theme.radius_lg)
+                    .border_2()
+                    .border_color(accent.opacity(0.9))
+                    .bg(theme.popover.opacity(0.84))
+                    .when(use_shadow, gpui::Styled::shadow_lg)
+                    .overflow_hidden()
+                    .test_support()
+                    .child(
+                        h_flex()
+                            .h(px(28.0))
+                            .px_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .bg(theme.title_bar.opacity(0.95))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(Icon::new(IconName::Frame).xsmall().text_color(accent))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(theme.radius)
+                                    .bg(accent.opacity(0.18))
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(accent)
+                                    .child("Float"),
+                            ),
+                    )
+                    .child(div().flex_1().w_full().bg(accent.opacity(0.07))),
+            );
         }
 
+        // 2. Clean tab-bar insertion caret (subtle wash + capped vertical accent bar, zero heavy box).
         if let Some(gap) = overlay.tab_gap {
-            let gap_x = measured_tab_gap_x.map_or_else(
+            let gap_x = ctx.measured_tab_gap_x.map_or_else(
                 || gap.header_bounds.x() + (gap.index as f64) * 110.0,
                 f64::from,
             );
@@ -716,33 +1000,90 @@ impl GpuiKitDockSkin {
                 gap.header_bounds.x(),
                 (gap.header_bounds.max().x() - 3.0).max(gap.header_bounds.x()),
             );
-            root = root.child(
-                div()
-                    .id(("dockspace-tab-gap", gap.tabs_node.get()))
-                    .absolute()
-                    .left(px(clamped_x as f32))
-                    .top(px((gap.header_bounds.y() + 4.0) as f32))
-                    .w(px(3.0))
-                    .h(px((gap.header_bounds.height() - 8.0).max(8.0) as f32))
-                    .bg(theme.primary)
-                    .rounded_full()
-                    .test_support(),
-            );
+            let bar_h = (gap.header_bounds.height() - 6.0).max(10.0);
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(gap.header_bounds.x() as f32))
+                        .top(px(gap.header_bounds.y() as f32))
+                        .w(px(gap.header_bounds.width() as f32))
+                        .h(px(gap.header_bounds.height() as f32))
+                        .bg(accent.opacity(0.08)),
+                )
+                .child(
+                    div()
+                        .id(("dockspace-tab-gap", gap.tabs_node.get()))
+                        .absolute()
+                        .left(px((clamped_x - 2.0) as f32))
+                        .top(px((gap.header_bounds.y() + 3.0) as f32))
+                        .w(px(6.0))
+                        .h(px(bar_h as f32))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_between()
+                        .test_support()
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent))
+                        .child(div().w(px(2.5)).flex_1().bg(accent))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent)),
+                );
         }
 
+        // 3. Five-way compass (unified translucent backing plate + schematic SVGs) & distinct outer-root pills.
         for (cluster_idx, cluster) in overlay.guide_clusters.iter().enumerate() {
-            for (btn_idx, btn) in cluster.buttons.iter().enumerate() {
-                if !btn.enabled {
-                    continue;
+            let is_outer = matches!(cluster.scope, GuideClusterScope::OuterRoot(_));
+            let enabled_buttons: Vec<(usize, &dockspace::DropGuideButton)> = cluster
+                .buttons
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.enabled)
+                .collect();
+            if enabled_buttons.is_empty() {
+                continue;
+            }
+
+            // Local compass sits inside one cohesive elevated backing container.
+            if !is_outer && enabled_buttons.len() > 1 {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for (_, btn) in &enabled_buttons {
+                    min_x = min_x.min(btn.bounds.x());
+                    min_y = min_y.min(btn.bounds.y());
+                    max_x = max_x.max(btn.bounds.max().x());
+                    max_y = max_y.max(btn.bounds.max().y());
                 }
-                let glyph = match btn.zone {
-                    DropZone::Center => "■",
-                    DropZone::Left => "◀",
-                    DropZone::Right => "▶",
-                    DropZone::Top => "▲",
-                    DropZone::Bottom => "▼",
-                };
+                let pad = 5.0;
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px((min_x - pad) as f32))
+                        .top(px((min_y - pad) as f32))
+                        .w(px((max_x - min_x + pad * 2.0) as f32))
+                        .h(px((max_y - min_y + pad * 2.0) as f32))
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover.opacity(0.95))
+                        .when(use_shadow, gpui::Styled::shadow_lg),
+                );
+            }
+
+            for (btn_idx, btn) in enabled_buttons {
                 let guide_id = ((cluster_idx as u64) << 8) ^ (btn_idx as u64);
+                let icon_size =
+                    (btn.bounds.width().min(btn.bounds.height()) * 0.56).clamp(11.0, 16.0) as f32;
+                let icon = guide_schematic_icon(cluster.scope, btn.physical_side)
+                    .w(px(icon_size))
+                    .h(px(icon_size))
+                    .text_color(if btn.active {
+                        active_fg
+                    } else {
+                        theme.popover_foreground
+                    });
+
                 root = root.child(
                     div()
                         .id(("dockspace-drop-guide", guide_id))
@@ -751,32 +1092,74 @@ impl GpuiKitDockSkin {
                         .top(px(btn.bounds.y() as f32))
                         .w(px(btn.bounds.width() as f32))
                         .h(px(btn.bounds.height() as f32))
-                        .rounded(theme.radius)
+                        .rounded(if is_outer { px(6.0) } else { theme.radius })
                         .border_1()
                         .border_color(if btn.active {
-                            theme.primary
+                            accent
+                        } else if is_outer {
+                            accent.opacity(0.55)
                         } else {
-                            theme.border
+                            theme.border.opacity(0.85)
                         })
                         .bg(if btn.active {
-                            theme.primary.opacity(0.92)
+                            accent
+                        } else if is_outer {
+                            theme.popover.opacity(0.96)
                         } else {
-                            theme.popover.opacity(0.92)
+                            theme.secondary.opacity(0.55)
                         })
-                        .text_color(if btn.active {
-                            theme.primary_foreground
-                        } else {
-                            theme.popover_foreground
-                        })
-                        .text_xs()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(use_shadow, gpui::Styled::shadow_md)
+                        .when(use_shadow && is_outer, gpui::Styled::shadow_md)
                         .test_support()
-                        .child(glyph),
+                        .child(icon),
                 );
             }
+        }
+
+        // 4. Compact cursor-anchored drag pill showing payload title + live mode hint.
+        if let Some(pos) = ctx.pointer_pos
+            && !ctx.drag_title.is_empty()
+            && overlay.floating_preview.is_none()
+        {
+            let mode_hint = if ctx.drag_modifiers.suppress_docking {
+                "Float"
+            } else if matches!(ctx.drag_source, Some(DragSource::Tabs(_))) {
+                "Group · Shift: Float"
+            } else {
+                "Shift: Float"
+            };
+            root = root.child(
+                h_flex()
+                    .id("dockspace-drag-pill")
+                    .absolute()
+                    .left(pos.x + px(14.0))
+                    .top(pos.y + px(18.0))
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(accent.opacity(0.75))
+                    .bg(theme.popover.opacity(0.95))
+                    .when(use_shadow, gpui::Styled::shadow_md)
+                    .test_support()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.popover_foreground)
+                            .child(ctx.drag_title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("· {mode_hint}")),
+                    ),
+            );
         }
 
         root.into_any_element()
@@ -798,7 +1181,9 @@ impl DockChromeSkin for GpuiKitDockSkin {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let theme = cx.theme();
+        let tab_bar_bg = cx.theme().tab_bar;
+        let muted_fg = cx.theme().muted_foreground;
+        let focus_accent = dock_accent_color(cx.theme(), self.accent_color);
         let node_id = ctx.tabs.node;
         let surface = ctx.surface;
         let visible_members: Vec<(usize, &TabMemberInfo)> = ctx
@@ -812,38 +1197,203 @@ impl DockChromeSkin for GpuiKitDockSkin {
             .iter()
             .position(|(_, m)| Some(m.key) == ctx.tabs.selected)
             .unwrap_or(0);
+        let has_empty_space =
+            (ctx.can_drag_group || ctx.can_zoom_container) && !visible_members.is_empty();
+        let gpui_rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
+        ctx.tab_slot_recorder
+            .record_layout_direction(gpui_rtl, usize::from(gpui_rtl && has_empty_space));
 
         let mut bar = TabBar::new(("dockspace-tabbar", node_id.get()))
             .with_variant(self.tab_variant)
-            .menu(visible_members.len() > 1)
+            .menu(false)
+            .when_some(self.tab_max_width, |bar, w| bar.max_width(px(w)))
+            .track_scroll(&ctx.scroll_handle)
             .selected_index(selected_idx)
             .h_full()
             .w_full()
-            .bg(theme.tab_bar)
-            .border_b_1()
-            .border_color(theme.border);
+            .bg(tab_bar_bg);
 
-        for (model_ordinal, member) in &visible_members {
+        // Precompute per-tab metadata for native right-click context menus & named tab list.
+        let tab_metas: Vec<(
+            TabKey,
+            SharedString,
+            bool,
+            bool,
+            bool,
+            Option<DockPanelHandle>,
+        )> = visible_members
+            .iter()
+            .map(|(_, member)| {
+                let key = member.key;
+                let panel = match key {
+                    TabKey::Item(item_id) => (ctx.lookup_panel)(item_id),
+                    TabKey::Layout(_) => None,
+                };
+                (
+                    key,
+                    self.tab_plain_title(member, ctx.lookup_panel, cx),
+                    (ctx.can_close_member)(key),
+                    !ctx.tabs.is_floating && (ctx.can_float_member)(key),
+                    (ctx.can_pop_out_member)(key),
+                    panel,
+                )
+            })
+            .collect();
+
+        if !tab_metas.is_empty() {
+            let ws_ctx = ctx.workspace.clone();
+            let labels_ctx = self.labels.clone();
+            let can_zoom_ctx = ctx.can_zoom_container;
+            let is_zoomed_ctx = ctx.tabs.is_zoomed;
+            let metas_ctx = tab_metas.clone();
+            bar = bar.context_menu(move |tab_idx, mut menu, window, cx| {
+                let Some((key, _, can_close, can_float, can_pop_out, panel)) =
+                    metas_ctx.get(tab_idx)
+                else {
+                    return menu;
+                };
+                let key = *key;
+                let has_other_closable = metas_ctx
+                    .iter()
+                    .enumerate()
+                    .any(|(ix, (_, _, closable, _, _, _))| ix != tab_idx && *closable);
+
+                if let Some(panel) = panel {
+                    menu = panel.popup_menu(menu, window, cx);
+                    if !menu.is_empty()
+                        && (*can_close
+                            || has_other_closable
+                            || *can_float
+                            || *can_pop_out
+                            || can_zoom_ctx)
+                    {
+                        menu = menu.separator();
+                    }
+                }
+
+                if *can_close {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.close_tab.clone())
+                            .icon(IconName::Close)
+                            .on_click(move |_, window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    ws.request_close_tab_key(key, window, cx);
+                                });
+                            }),
+                    );
+                }
+                if has_other_closable {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.close_other_tabs.clone()).on_click(
+                            move |_, window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    ws.close_other_tabs(node_id, key, window, cx);
+                                });
+                            },
+                        ),
+                    );
+                }
+                if (*can_close || has_other_closable)
+                    && (*can_float || *can_pop_out || can_zoom_ctx)
+                {
+                    menu = menu.separator();
+                }
+                if *can_float {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.float_in_window.clone())
+                            .icon(IconName::Frame)
+                            .on_click(move |_, window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    let _ = ws.float_tab(surface, node_id, key, window, cx);
+                                });
+                            }),
+                    );
+                }
+                if *can_pop_out {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.pop_out_to_os_window.clone())
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    let _ = ws.pop_out_tab(node_id, key, window, cx);
+                                });
+                            }),
+                    );
+                }
+                if can_zoom_ctx {
+                    let ws = ws_ctx.clone();
+                    let label = if is_zoomed_ctx {
+                        labels_ctx.restore_layout.clone()
+                    } else {
+                        labels_ctx.maximize_panel.clone()
+                    };
+                    let icon = if is_zoomed_ctx {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
+                        move |_, window, cx| {
+                            ws.update(cx, |ws, cx| {
+                                let _ =
+                                    ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+        }
+
+        for ((model_ordinal, member), (_, plain_title, can_close, _, _, panel_handle)) in
+            visible_members.iter().zip(&tab_metas)
+        {
             let key = member.key;
             let is_selected = Some(key) == ctx.tabs.selected;
+            let is_hovered = ctx.hovered_tab == Some(key);
+            let is_being_dragged = matches!(
+                ctx.active_drag_source,
+                Some(DragSource::Tab { tabs, key: k }) if tabs == node_id && k == key
+            ) || ctx.active_drag_source == Some(DragSource::Tabs(node_id));
             let title_el = self.tab_label(member, ctx.lookup_panel, window, cx);
+            let tab_icon = match key {
+                TabKey::Item(_) => panel_handle.as_ref().and_then(|h| h.tab_icon(cx)),
+                TabKey::Layout(_) => {
+                    Some(Icon::new(IconName::LayoutDashboard).text_color(muted_fg))
+                }
+            };
+            let tab_tooltip = panel_handle.as_ref().and_then(|h| h.tab_tooltip(cx));
             let can_drag = (ctx.can_drag_member)(key);
             let ws_select = ctx.workspace.clone();
             let ws_drag = ctx.workspace.clone();
             let ws_close = ctx.workspace.clone();
             let ws_middle = ctx.workspace.clone();
-            let can_close = (ctx.can_close_member)(key);
+            let ws_hover = ctx.workspace.clone();
             let item_uid = (node_id.get() << 16) ^ (*model_ordinal as u64);
+            let show_close_button = *can_close && (is_selected || is_hovered);
+            let close_tooltip = format!("{} — {}", self.labels.close_tab, plain_title);
+            let drag_title = plain_title.clone();
 
-            // Drag initiation lives strictly on the tab label body so pressing the sibling `×`
-            // close button NEVER arms a tab drag.
-            let drag_body = h_flex()
-                .id(("dockspace-tab-drag", item_uid))
+            let expand_tab_padding = !matches!(self.tab_variant, TabVariant::Underline);
+            // Attach left-click drag arming on `tab_content` (a child of `Tab`) so it fires
+            // BEFORE `gpui_base::Tab`'s own `on_mouse_down` (which calls `stop_propagation()`),
+            // and span `Tab`'s 12px horizontal padding so there is zero dead drag zone.
+            let tab_content = h_flex()
+                .id(("dockspace-tab-item", item_uid))
+                .h_full()
+                .min_w_0()
+                .gap_1p5()
                 .items_center()
-                .test_support()
-                .when(can_drag, |body| {
-                    let title = self.tab_plain_title(member, ctx.lookup_panel, cx);
-                    body.cursor_pointer()
+                .when(expand_tab_padding, |d| d.mx(px(-12.0)).px(px(12.0)))
+                .when_some(tab_tooltip, |d, tip| {
+                    d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .when(can_drag, |d| {
+                    d.cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                             ws_drag.update(cx, |ws, cx| {
                                 ws.arm_tab_drag(
@@ -851,33 +1401,53 @@ impl DockChromeSkin for GpuiKitDockSkin {
                                     node_id,
                                     key,
                                     ev.position,
-                                    title.clone(),
+                                    drag_title.clone(),
                                     window,
                                     cx,
                                 );
                             });
                         })
                 })
-                .child(title_el);
-
-            let tab_content = h_flex()
-                .id(("dockspace-tab-item", item_uid))
-                .gap_1p5()
-                .items_center()
+                .when(is_being_dragged, |d| d.opacity(0.45))
                 .test_support()
-                .child(drag_body)
-                .when(can_close, |this| {
+                .when_some(tab_icon, |d, icon| d.child(icon.xsmall()))
+                .child(
+                    div()
+                        .id(("dockspace-tab-drag", item_uid))
+                        .min_w_0()
+                        .truncate()
+                        .when(is_selected && !ctx.is_focused_container, |d| {
+                            d.text_color(muted_fg)
+                        })
+                        .test_support()
+                        .child(title_el),
+                )
+                .when(*can_close, |this| {
                     this.child(
-                        Button::new(("dockspace-tab-close", item_uid))
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .icon(IconName::Close)
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                ws_close.update(cx, |ws, cx| {
-                                    ws.request_close_tab_key(key, window, cx);
-                                });
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(show_close_button, |slot| {
+                                slot.child(
+                                    Button::new(("dockspace-tab-close", item_uid))
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .tooltip(close_tooltip)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            ws_close.update(cx, |ws, cx| {
+                                                ws.request_close_tab_key(key, window, cx);
+                                            });
+                                        }),
+                                )
                             }),
                     )
                 });
@@ -888,11 +1458,16 @@ impl DockChromeSkin for GpuiKitDockSkin {
 
             let tab = Tab::new()
                 .selected(is_selected)
-                .when(can_close, |tab| {
+                .when(*can_close, |tab| {
                     tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                         cx.stop_propagation();
                         ws_middle.update(cx, |ws, cx| ws.request_close_tab_key(key, window, cx));
                     })
+                })
+                .on_hover(move |hovered, _, cx| {
+                    ws_hover.update(cx, |ws, cx| {
+                        ws.set_hovered_tab(node_id, key, *hovered, cx);
+                    });
                 })
                 .child(measured_content)
                 .on_click(move |_, window, cx| {
@@ -903,12 +1478,73 @@ impl DockChromeSkin for GpuiKitDockSkin {
             bar = bar.child(tab);
         }
 
-        // Right-side suffix: active panel toolbar buttons + optional Zoom + optional Actions menu.
+        // Right-side suffix: container trailing slot (e.g. `+` button) + named Tab List + panel toolbar + Edge Dock collapse + Zoom + Actions menu.
         let mut suffix = h_flex().items_center().gap_0p5().pr_1p5();
+        if let Some(trailing) = &self.tab_bar_trailing
+            && let Some(el) = (trailing.0)(&ctx, window, cx)
+        {
+            suffix = suffix.child(el);
+        }
+        if self.show_tab_list_button && visible_members.len() > 1 {
+            let ws_list = ctx.workspace.clone();
+            let items_list: Vec<(TabKey, SharedString, bool)> = tab_metas
+                .iter()
+                .map(|(k, title, _, _, _, _)| (*k, title.clone(), Some(*k) == ctx.tabs.selected))
+                .collect();
+            suffix = suffix.child(
+                Button::new(("dockspace-tab-list", node_id.get()))
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(Icon::default().data(CHEVRONS_UP_DOWN_SVG))
+                    .tooltip(self.labels.list_tabs.clone())
+                    .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                        menu = menu.scrollable(true);
+                        for (key, title, selected) in &items_list {
+                            let ws = ws_list.clone();
+                            let key = *key;
+                            menu = menu.item(
+                                PopupMenuItem::new(title.clone())
+                                    .checked(*selected)
+                                    .on_click(move |_, window, cx| {
+                                        ws.update(cx, |ws, cx| {
+                                            let _ = ws.select_tab(node_id, key, window, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
+
         if let Some(panel) = &ctx.active_panel {
             for btn in panel.toolbar_buttons(window, cx) {
                 suffix = suffix.child(btn);
             }
+        }
+
+        if let Some((logical_side, physical_side)) = ctx.collapsible_edge_dock {
+            let ws_collapse = ctx.workspace.clone();
+            let collapse_icon = match physical_side {
+                DockSide::Left => IconName::PanelLeftClose,
+                DockSide::Right => IconName::PanelRightClose,
+                DockSide::Top => IconName::ChevronUp,
+                DockSide::Bottom => IconName::PanelBottom,
+            };
+            suffix = suffix.child(
+                Button::new(("dockspace-collapse-dock", node_id.get()))
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(collapse_icon)
+                    .tooltip(self.labels.collapse_dock.clone())
+                    .on_click(move |_, window, cx| {
+                        ws_collapse.update(cx, |ws, cx| {
+                            let _ = ws.toggle_edge_dock(surface, logical_side, window, cx);
+                        });
+                    }),
+            );
         }
 
         if self.show_zoom_button && ctx.can_zoom_container {
@@ -966,14 +1602,14 @@ impl DockChromeSkin for GpuiKitDockSkin {
                             if can_float {
                                 let workspace = workspace.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(labels.float_in_window.clone()).on_click(
-                                        move |_, window, cx| {
+                                    PopupMenuItem::new(labels.float_in_window.clone())
+                                        .icon(IconName::Frame)
+                                        .on_click(move |_, window, cx| {
                                             workspace.update(cx, |ws, cx| {
                                                 let _ =
                                                     ws.float_tab(surface, node_id, key, window, cx);
                                             });
-                                        },
-                                    ),
+                                        }),
                                 );
                             }
                             if can_pop_out {
@@ -1009,8 +1645,10 @@ impl DockChromeSkin for GpuiKitDockSkin {
             }
         }
 
-        if ctx.can_drag_group && !visible_members.is_empty() {
+        if (ctx.can_drag_group || ctx.can_zoom_container) && !visible_members.is_empty() {
             let workspace = ctx.workspace.clone();
+            let can_drag_group = ctx.can_drag_group;
+            let can_zoom = ctx.can_zoom_container;
             let title = ctx
                 .tabs
                 .selected
@@ -1025,18 +1663,23 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .flex_1()
                     .min_w(px(12.0))
                     .self_stretch()
-                    .cursor(CursorStyle::OpenHand)
+                    .when(can_drag_group, |d| d.cursor(CursorStyle::OpenHand))
                     .test_support()
                     .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            ws.arm_tabs_group_drag(
-                                surface,
-                                node_id,
-                                ev.position,
-                                title.clone(),
-                                window,
-                                cx,
-                            );
+                            if ev.click_count >= 2 && can_zoom {
+                                let _ =
+                                    ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
+                            } else if can_drag_group {
+                                ws.arm_tabs_group_drag(
+                                    surface,
+                                    node_id,
+                                    ev.position,
+                                    title.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
                         });
                     }),
             );
@@ -1045,10 +1688,27 @@ impl DockChromeSkin for GpuiKitDockSkin {
         bar = bar.suffix(ctx.tab_slot_recorder.record_suffix(suffix));
         div()
             .id(("dockspace-tabbar-wrap", node_id.get()))
+            .relative()
             .w_full()
             .h_full()
             .test_support()
             .child(bar)
+            .when(
+                self.show_focus_accent_bar && ctx.is_focused_container,
+                |wrap| {
+                    wrap.child(
+                        div()
+                            .id(("dockspace-focus-bar", node_id.get()))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(focus_accent)
+                            .test_support(),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -1070,11 +1730,12 @@ impl DockChromeSkin for GpuiKitDockSkin {
             .into();
 
         let ws_drag = ctx.workspace.clone();
+        let ws_dock = ctx.workspace.clone();
         let ws_pop = ctx.workspace.clone();
         let ws_close = ctx.workspace.clone();
 
         // Title drag handle is strictly separated as a sibling from the action buttons so
-        // clicking `Pop Out` or `Close` never triggers a floating move gesture.
+        // clicking `Dock Back`, `Pop Out`, or `Close` never triggers a floating move gesture.
         let drag_handle = div()
             .id(("dockspace-float-drag", fl_id.get()))
             .flex_1()
@@ -1094,7 +1755,11 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 div()
                     .text_xs()
                     .font_semibold()
-                    .text_color(theme.foreground)
+                    .text_color(if ctx.floating.is_frontmost {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
                     .truncate()
                     .child(title),
             );
@@ -1120,6 +1785,22 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 h_flex()
                     .gap_0p5()
                     .items_center()
+                    .when(ctx.can_dock_back, |actions| {
+                        actions.child(
+                            Button::new(("dockspace-float-dockback", fl_id.get()))
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .icon(Icon::default().data(DOCK_BACK_SVG))
+                                .tooltip(self.labels.dock_back.clone())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    ws_dock.update(cx, |ws, cx| {
+                                        let _ = ws.dock_floating_back(surface, fl_id, window, cx);
+                                    });
+                                }),
+                        )
+                    })
                     .when(ctx.can_pop_out, |actions| {
                         actions.child(
                             Button::new(("dockspace-float-popout", fl_id.get()))
@@ -1136,22 +1817,25 @@ impl DockChromeSkin for GpuiKitDockSkin {
                                 }),
                         )
                     })
-                    .when(ctx.can_close, |actions| {
-                        actions.child(
-                            Button::new(("dockspace-float-close", fl_id.get()))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(IconName::Close)
-                                .tooltip(self.labels.close_floating_window.clone())
-                                .on_click(move |_, window, cx| {
+                    // Keep the top-right Close slot anchored (disabled when vetoed) so `Dock Back`
+                    // or `Pop Out` never shifts into the close corner on non-closable floats.
+                    .child(
+                        Button::new(("dockspace-float-close", fl_id.get()))
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .icon(IconName::Close)
+                            .disabled(!ctx.can_close)
+                            .tooltip(self.labels.close_floating_window.clone())
+                            .when(ctx.can_close, |btn| {
+                                btn.on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     ws_close.update(cx, |ws, cx| {
                                         ws.request_close_root(root_id, window, cx);
                                     });
-                                }),
-                        )
-                    }),
+                                })
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -1164,13 +1848,6 @@ impl DockChromeSkin for GpuiKitDockSkin {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
-        let color = if active {
-            theme.primary
-        } else if hovered {
-            theme.drag_border
-        } else {
-            theme.border
-        };
         let cursor = match splitter.axis {
             Axis::Horizontal => CursorStyle::ResizeLeftRight,
             Axis::Vertical => CursorStyle::ResizeUpDown,
@@ -1181,9 +1858,11 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
             }
         };
+        let pill_len = if active { px(44.0) } else { px(28.0) };
         div()
             .id(("dockspace-splitter", uid))
             .size_full()
+            .relative()
             .when(splitter.operable, |d| d.cursor(cursor))
             .flex()
             .items_center()
@@ -1191,7 +1870,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             .test_support()
             .child(
                 div()
-                    .bg(color)
+                    .bg(theme.border)
                     .when(splitter.axis == Axis::Horizontal, |d| {
                         d.w(px(splitter.draw_bounds.width() as f32)).h_full()
                     })
@@ -1199,6 +1878,21 @@ impl DockChromeSkin for GpuiKitDockSkin {
                         d.h(px(splitter.draw_bounds.height() as f32)).w_full()
                     }),
             )
+            .when(splitter.operable && (hovered || active), |d| {
+                let accent = dock_accent_color(theme, self.accent_color);
+                d.child(
+                    div()
+                        .absolute()
+                        .rounded(px(2.0))
+                        .bg(accent)
+                        .when(splitter.axis == Axis::Horizontal, |p| {
+                            p.w(px(3.0)).h(pill_len)
+                        })
+                        .when(splitter.axis == Axis::Vertical, |p| {
+                            p.h(px(3.0)).w(pill_len)
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1220,23 +1914,35 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
                 }
             });
+        let color = dock_accent_color(theme, self.accent_color);
         div()
             .id(("dockspace-junction", uid))
             .w_full()
             .h_full()
-            .when(junction.operable, |d| {
-                d.cursor(CursorStyle::ResizeUpLeftDownRight)
-            })
+            .relative()
+            .when(junction.operable, |d| d.cursor(CursorStyle::Crosshair))
             .flex()
             .items_center()
             .justify_center()
             .test_support()
             .when(hovered || active, |d| {
-                d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(if active {
-                    theme.primary
-                } else {
-                    theme.drag_border
-                }))
+                let arm = if active { px(12.0) } else { px(10.0) };
+                d.child(
+                    div()
+                        .absolute()
+                        .w(arm)
+                        .h(px(2.5))
+                        .rounded(px(1.5))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .w(px(2.5))
+                        .h(arm)
+                        .rounded(px(1.5))
+                        .bg(color),
+                )
             })
             .into_any_element()
     }
@@ -1246,7 +1952,8 @@ impl DockChromeSkin for GpuiKitDockSkin {
             workspace,
             surface,
             dock,
-            ..
+            items,
+            lookup_panel,
         } = ctx;
         let theme = cx.theme();
         let side = dock.side;
@@ -1257,18 +1964,34 @@ impl DockChromeSkin for GpuiKitDockSkin {
             DockSide::Top => IconName::ChevronDown,
             DockSide::Bottom => IconName::PanelBottomOpen,
         };
-        let label = match physical_side {
+        let side_label = match physical_side {
             DockSide::Left => self.labels.side_left.clone(),
             DockSide::Right => self.labels.side_right.clone(),
             DockSide::Top => self.labels.side_top.clone(),
             DockSide::Bottom => self.labels.side_bottom.clone(),
         };
+        let panel_names: Vec<SharedString> = items
+            .iter()
+            .filter_map(|&id| lookup_panel(id).map(|h| h.title_text(cx)))
+            .collect();
+        let display_label: SharedString = if panel_names.is_empty() {
+            side_label.clone()
+        } else {
+            panel_names
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(" · ")
+                .into()
+        };
         let tooltip = if dock.auto_collapsed {
             self.labels.auto_collapsed_dock_hint.to_string()
+        } else if !panel_names.is_empty() {
+            format!("{} {}", self.labels.open_dock_prefix, display_label)
         } else {
             format!(
                 "{} {} {}",
-                self.labels.open_dock_prefix, label, self.labels.open_dock_suffix
+                self.labels.open_dock_prefix, side_label, self.labels.open_dock_suffix
             )
         };
         let is_horizontal = matches!(physical_side, DockSide::Top | DockSide::Bottom);
@@ -1303,7 +2026,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .ghost()
                     .xsmall()
                     .icon(icon)
-                    .when(is_horizontal, |b| b.label(label))
+                    .when(is_horizontal, |b| b.label(display_label))
                     .tooltip(tooltip)
                     .disabled(auto_collapsed)
                     .on_click(move |_, window, cx| {
@@ -1317,6 +2040,16 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     }),
             )
             .into_any_element()
+    }
+
+    fn render_edge_dock_handle(
+        &self,
+        dock: &SolvedEdgeDock,
+        hovered: bool,
+        active: bool,
+        cx: &App,
+    ) -> AnyElement {
+        render_edge_dock_handle_with_accent(dock, hovered, active, self.accent_color, cx)
     }
 
     fn render_missing_panel(&self, item: ItemId, cx: &App) -> AnyElement {
@@ -1345,17 +2078,18 @@ impl DockChromeSkin for GpuiKitDockSkin {
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        Self::render_overlay_inner(ctx.overlay, ctx.measured_tab_gap_x, cx)
+        Self::render_overlay_inner(&ctx, self.accent_color, cx)
     }
 
     fn render_provisional_ghost(&self, ctx: ProvisionalGhostContext<'_>, cx: &App) -> AnyElement {
         let theme = cx.theme();
+        let accent = dock_accent_color(theme, self.accent_color);
         let use_shadow = theme.shadow;
         v_flex()
             .size_full()
             .rounded(theme.radius_lg)
             .border_2()
-            .border_color(theme.primary.opacity(0.85))
+            .border_color(accent.opacity(0.9))
             .bg(theme.background.opacity(0.86))
             .when(use_shadow, gpui::Styled::shadow_lg)
             .overflow_hidden()

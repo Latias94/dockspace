@@ -12,7 +12,8 @@ use crate::geometry::{DockSide, DropZone, LayoutDirection, LogicalPoint, Logical
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
     DropGuideCluster, GuideClusterScope, LayoutMetrics, SolvedOverlay, SurfaceLayout,
-    TabGapIndicator, build_local_drop_guides, build_outer_root_guides, solve_surface,
+    TabGapIndicator, build_local_drop_guides, build_outer_root_guides, outer_root_guide_band,
+    solve_surface,
 };
 #[cfg(feature = "multiview")]
 use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
@@ -323,7 +324,8 @@ pub(crate) fn resolve_surface_drop(
         && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
         && !is_self_drop_node(tree, excluded_source, tabs.node)
         && (matches!(excluded_source, Some(DragSource::Tab { tabs: node, .. }) if node == tabs.node)
-            || can_drop_at_center(tree, policy, tabs.node))
+            || (can_drop_at_center(tree, policy, tabs.node)
+                && can_dock_source_onto_node(tree, policy, excluded_source, tabs.node)))
         && let Some(header_bounds) = tabs.header_bounds
     {
         return (
@@ -332,7 +334,7 @@ pub(crate) fn resolve_surface_drop(
                 tabs_node: tabs.node,
                 index: slot.index,
             }),
-            Some(header_bounds),
+            None,
             Vec::new(),
             Some(TabGapIndicator {
                 tabs_node: tabs.node,
@@ -350,114 +352,166 @@ pub(crate) fn resolve_surface_drop(
     let mut best_target: Option<DragTarget> = None;
     let mut best_preview: Option<LogicalRect> = None;
 
-    // Build local 5-way cluster on the hovered container.
+    // Build local 5-way cluster on the hovered container, disjoint from any outer root pills.
     if let Some((root_id, node_id, node_bounds, allow_center)) = hovered_container {
-        let mut local = build_local_drop_guides(
-            node_id,
-            root_id,
-            node_bounds,
-            config,
-            layout.direction,
-            true,
-            allow_center,
-        );
-        // Check guide button hit (with hysteresis for previous button).
-        for btn in &mut local.buttons {
-            if !btn.enabled {
-                continue;
-            }
-            let was_active = matches!(
-                previous_target,
-                Some(DragTarget::Node { node, zone, .. }) if node == node_id && zone == btn.zone
-            );
-            let hit = if was_active {
-                btn.bounds.distance_to_point(point) <= config.guide_hysteresis
-            } else {
-                btn.bounds.contains(point)
-            };
-            if hit && best_target.is_none() {
-                btn.active = true;
-                best_target = Some(DragTarget::Node {
-                    surface: layout.surface,
-                    node: node_id,
-                    zone: btn.zone,
-                });
-                best_preview = Some(btn.preview_bounds);
-            }
-        }
-        clusters.push(local);
-
-        // Also build outer 4-way root-edge cluster for the main root when hovering over main area.
-        if let Some(surface) = tree.surfaces.get(&layout.surface)
-            && surface.main_root == Some(root_id)
+        let allow_affinity = can_dock_source_onto_node(tree, policy, excluded_source, node_id);
+        let allow_local_center = allow_affinity && allow_center;
+        let allow_local_split = allow_affinity && can_split_node(tree, policy, node_id);
+        let has_outer = tree
+            .surfaces
+            .get(&layout.surface)
+            .is_some_and(|surface| surface.main_root == Some(root_id))
             && !is_self_drop_root(tree, excluded_source, root_id)
-        {
-            let mut outer = build_outer_root_guides(
+            && policy.allow_split
+            && can_dock_source_onto_root(tree, policy, excluded_source, root_id);
+        let outer_clearance =
+            has_outer.then(|| (layout.main_bounds, outer_root_guide_band(config)));
+        let local_cluster_idx = if allow_local_center || allow_local_split {
+            let local = build_local_drop_guides(
+                node_id,
+                root_id,
+                node_bounds,
+                layout.bounds,
+                outer_clearance,
+                config,
+                layout.direction,
+                allow_local_split,
+                allow_local_center,
+            );
+            clusters.push(local);
+            Some(0usize)
+        } else {
+            None
+        };
+
+        if has_outer {
+            clusters.push(build_outer_root_guides(
                 root_id,
                 layout.main_bounds,
                 config,
                 layout.direction,
                 true,
-            );
-            for btn in &mut outer.buttons {
-                if !btn.enabled {
-                    continue;
-                }
-                let Some(side) = btn.zone.side() else {
-                    continue;
-                };
-                let was_active = matches!(
-                    previous_target,
-                    Some(DragTarget::RootEdge { root, side: ps, .. }) if root == root_id && ps == side
-                );
-                let hit = if was_active {
-                    btn.bounds.distance_to_point(point) <= config.guide_hysteresis
-                } else {
-                    btn.bounds.contains(point)
-                };
-                if hit {
-                    // Clear any local button active flag if outer edge wins.
-                    for c in &mut clusters {
-                        for b in &mut c.buttons {
-                            b.active = false;
-                        }
-                    }
-                    btn.active = true;
-                    best_target = Some(DragTarget::RootEdge {
-                        surface: layout.surface,
-                        root: root_id,
-                        side,
-                    });
-                    best_preview = Some(btn.preview_bounds);
+            ));
+        }
+
+        // Pass 1: Direct hit across all buttons takes strict priority over radial/hysteresis zones.
+        // Outer root pills sit cleanly outside the local compass band; check outer then local.
+        let mut matched: Option<(usize, usize)> = None;
+        for (ci, cluster) in clusters.iter().enumerate().rev() {
+            for (bi, btn) in cluster.buttons.iter().enumerate() {
+                if btn.enabled && btn.bounds.contains(point) {
+                    matched = Some((ci, bi));
+                    break;
                 }
             }
-            clusters.push(outer);
+            if matched.is_some() {
+                break;
+            }
+        }
+        // Pass 1.5: Polar quadrant hit-test inside the tight local 5-way compass envelope
+        // (inspired by Dear ImGui's anti-flicker ring) so sweeping diagonally across gaps
+        // between arms transitions smoothly instead of falling back to magnetic targeting.
+        if matched.is_none()
+            && let Some(local_ci) = local_cluster_idx
+            && let Some(bi) = hit_local_compass_polar(&clusters[local_ci], point)
+        {
+            matched = Some((local_ci, bi));
+        }
+        // Pass 2: Fall back to previous target's hysteresis band only when no button is directly hit.
+        if matched.is_none() {
+            for (ci, cluster) in clusters.iter().enumerate() {
+                for (bi, btn) in cluster.buttons.iter().enumerate() {
+                    if !btn.enabled {
+                        continue;
+                    }
+                    let was_active = match (cluster.scope, previous_target) {
+                        (
+                            GuideClusterScope::LocalNode(n),
+                            Some(DragTarget::Node { node, zone, .. }),
+                        ) => n == node && btn.zone == zone,
+                        (
+                            GuideClusterScope::OuterRoot(r),
+                            Some(DragTarget::RootEdge { root, side, .. }),
+                        ) => r == root && btn.zone.side() == Some(side),
+                        _ => false,
+                    };
+                    if was_active && btn.bounds.distance_to_point(point) <= config.guide_hysteresis
+                    {
+                        matched = Some((ci, bi));
+                        break;
+                    }
+                }
+                if matched.is_some() {
+                    break;
+                }
+            }
+        }
+
+        if let Some((ci, bi)) = matched {
+            let scope = clusters[ci].scope;
+            let btn = &mut clusters[ci].buttons[bi];
+            btn.active = true;
+            best_preview = Some(btn.preview_bounds);
+            best_target = match scope {
+                GuideClusterScope::LocalNode(n) => Some(DragTarget::Node {
+                    surface: layout.surface,
+                    node: n,
+                    zone: btn.zone,
+                }),
+                GuideClusterScope::OuterRoot(r) => {
+                    btn.zone.side().map(|side| DragTarget::RootEdge {
+                        surface: layout.surface,
+                        root: r,
+                        side,
+                    })
+                }
+                GuideClusterScope::EmptySurface(s) => Some(DragTarget::EmptySurface { surface: s }),
+            };
         }
 
         // If no explicit guide button is hovered, apply gentle magnetic edge/center targeting
         // when pointer is directly over the container (gives instant intuitive feedback like Dear ImGui / Zed!).
-        if best_target.is_none() && node_bounds.contains(point) {
+        if best_target.is_none()
+            && node_bounds.contains(point)
+            && (allow_local_center || allow_local_split)
+        {
             let zone = magnetic_zone(
                 node_bounds,
                 point,
                 layout.direction,
                 config.edge_drop_fraction,
-                allow_center,
+                allow_local_split,
+                allow_local_center,
             );
-            if let Some(z) = zone
-                && let Some(first_cluster) = clusters.first_mut()
-            {
-                for btn in &mut first_cluster.buttons {
-                    if btn.zone == z && btn.enabled {
-                        btn.active = true;
-                        best_target = Some(DragTarget::Node {
-                            surface: layout.surface,
-                            node: node_id,
-                            zone: z,
-                        });
-                        best_preview = Some(btn.preview_bounds);
-                        break;
+            if let Some(z) = zone {
+                let mut activated = false;
+                if let Some(local_ci) = local_cluster_idx
+                    && let Some(local_cluster) = clusters.get_mut(local_ci)
+                {
+                    for btn in &mut local_cluster.buttons {
+                        if btn.zone == z && btn.enabled {
+                            btn.active = true;
+                            best_target = Some(DragTarget::Node {
+                                surface: layout.surface,
+                                node: node_id,
+                                zone: z,
+                            });
+                            best_preview = Some(btn.preview_bounds);
+                            activated = true;
+                            break;
+                        }
                     }
+                }
+                if !activated {
+                    // Narrow containers may omit compass arms while still supporting magnetic edge splits.
+                    let preview =
+                        crate::layout::compute_zone_preview(node_bounds, z, layout.direction);
+                    best_target = Some(DragTarget::Node {
+                        surface: layout.surface,
+                        node: node_id,
+                        zone: z,
+                    });
+                    best_preview = Some(preview);
                 }
             }
         }
@@ -472,6 +526,7 @@ pub(crate) fn resolve_surface_drop(
             root: None,
             buttons: vec![crate::layout::DropGuideButton {
                 zone: DropZone::Center,
+                physical_side: None,
                 bounds: LogicalRect::new(
                     layout.main_bounds.center().x() - config.guide_button_extent * 0.5,
                     layout.main_bounds.center().y() - config.guide_button_extent * 0.5,
@@ -571,8 +626,8 @@ fn find_leaf_in_tree(
     candidates.pop()
 }
 
-pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
-    let item = match tree.nodes.get(&node).map(|n| &n.kind) {
+fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<ItemId> {
+    match tree.nodes.get(&node).map(|n| &n.kind) {
         Some(NodeKind::Pane { item }) => Some(*item),
         Some(NodeKind::Tabs {
             children, selected, ..
@@ -586,8 +641,122 @@ pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node
             })
             .and_then(|entry| entry.key.item()),
         _ => None,
+    }
+}
+
+pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
+    if !policy.allow_tab_merge {
+        return false;
+    }
+    if matches!(
+        tree.nodes.get(&node).map(|n| &n.kind),
+        Some(NodeKind::Tabs { central: true, .. })
+    ) && !policy.allow_central_center_drop
+    {
+        return false;
+    }
+    active_node_item(tree, node).is_none_or(|item| policy.can_drop_at_item_center(item))
+}
+
+pub(crate) fn can_split_node(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
+    if !policy.allow_split {
+        return false;
+    }
+    active_node_item(tree, node).is_none_or(|item| policy.can_split_item(item))
+}
+
+pub(crate) fn can_dock_source_onto_node(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: Option<DragSource>,
+    target_node: NodeId,
+) -> bool {
+    if !policy.enforce_class_affinity {
+        return true;
+    }
+    let Some(source) = source else {
+        return true;
     };
-    item.is_none_or(|item| policy.can_drop_at_item_center(item))
+    let source_items = collect_source_items(tree, source);
+    let mut target_items = Vec::new();
+    tree.collect_node_items(target_node, &mut target_items);
+    policy.can_dock_item_groups(&source_items, &target_items)
+}
+
+pub(crate) fn can_dock_source_onto_root(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: Option<DragSource>,
+    target_root: RootId,
+) -> bool {
+    if !policy.enforce_class_affinity {
+        return true;
+    }
+    let Some(source) = source else {
+        return true;
+    };
+    let Some(root) = tree.roots.get(&target_root) else {
+        return true;
+    };
+    let source_items = collect_source_items(tree, source);
+    let mut target_items = Vec::new();
+    tree.collect_node_items(root.node, &mut target_items);
+    policy.can_dock_item_groups(&source_items, &target_items)
+}
+
+fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> Option<usize> {
+    if cluster.buttons.len() < 2 {
+        return None;
+    }
+    let (center_idx, center_btn) = cluster
+        .buttons
+        .iter()
+        .enumerate()
+        .find(|(_, btn)| btn.zone == DropZone::Center)?;
+    let center = center_btn.bounds.center();
+    let btn_ext = center_btn.bounds.width().max(center_btn.bounds.height());
+    if btn_ext <= 1e-3 {
+        return None;
+    }
+    let mut max_arm_dist: f64 = 0.0;
+    for btn in &cluster.buttons {
+        if btn.physical_side.is_some() {
+            let ac = btn.bounds.center();
+            let dist = (ac.x() - center.x()).hypot(ac.y() - center.y());
+            max_arm_dist = max_arm_dist.max(dist);
+        }
+    }
+    if max_arm_dist <= 1e-3 {
+        return None;
+    }
+    let dx = point.x() - center.x();
+    let dy = point.y() - center.y();
+    let dist2 = dx * dx + dy * dy;
+    let r_center = btn_ext * 0.72;
+    let r_outer = max_arm_dist + btn_ext * 0.52;
+    if dist2 < r_center * r_center {
+        return center_btn.enabled.then_some(center_idx);
+    }
+    if dist2 <= r_outer * r_outer {
+        let side = if dx.abs() >= dy.abs() {
+            if dx < 0.0 {
+                DockSide::Left
+            } else {
+                DockSide::Right
+            }
+        } else if dy < 0.0 {
+            DockSide::Top
+        } else {
+            DockSide::Bottom
+        };
+        return cluster
+            .buttons
+            .iter()
+            .enumerate()
+            .find(|(_, btn)| btn.enabled && btn.physical_side == Some(side))
+            .map(|(bi, _)| bi);
+    }
+    None
 }
 
 fn is_self_drop_root(tree: &WorkspaceTree, excluded: Option<DragSource>, root_id: RootId) -> bool {
@@ -640,6 +809,7 @@ fn magnetic_zone(
     point: LogicalPoint,
     direction: LayoutDirection,
     edge_fraction: f64,
+    allow_split: bool,
     allow_center: bool,
 ) -> Option<DropZone> {
     let f = edge_fraction.clamp(0.05, 0.45);
@@ -647,6 +817,9 @@ fn magnetic_zone(
     let h = bounds.height();
     if w <= 1e-3 || h <= 1e-3 {
         return None;
+    }
+    if !allow_split {
+        return allow_center.then_some(DropZone::Center);
     }
     let rx = (point.x() - bounds.x()) / w;
     let ry = (point.y() - bounds.y()) / h;
@@ -732,6 +905,18 @@ pub(crate) fn step_active_drag(
                 Some((surface, point, desktop.viewport(surface)?.logical_bounds))
             });
         if hovered.is_none() {
+            if desktop.over_own_chrome {
+                // Pointer is over the app's own titlebar/toolbar/status bar: clear preview
+                // and suppress tear-off so releasing over host chrome cancels cleanly.
+                let mut effects = Vec::new();
+                drag.clear_target();
+                drag.hide_provisional(&mut effects);
+                return Ok(DragStatus {
+                    target: None,
+                    next_timer: None,
+                    effects,
+                });
+            }
             return step_desktop_tear_off(tree, policy, drag, desktop);
         }
         hovered
@@ -873,6 +1058,29 @@ fn step_desktop_tear_off(
     })
 }
 
+/// Clamps a contained floating frame rectangle so its draggable titlebar remains reachable inside
+/// `surface_bounds` (leaving room past right-side titlebar action controls on the left edge, and
+/// keeping at least `min(48 px, surface_width * 0.5)` visible on the right edge).
+pub(crate) fn clamp_floating_bounds(
+    bounds: LogicalRect,
+    surface_bounds: LogicalRect,
+    title_height: f64,
+) -> LogicalRect {
+    let w = bounds.width();
+    let h = bounds.height();
+    let right_grab = 48.0_f64.min((surface_bounds.width() * 0.5).max(16.0));
+    let left_grab = 112.0_f64
+        .min(w)
+        .min((surface_bounds.width() * 0.6).max(right_grab));
+    let min_x = surface_bounds.x() - w + left_grab;
+    let max_x = (surface_bounds.max().x() - right_grab).max(surface_bounds.x());
+    let x = bounds.x().clamp(min_x.min(max_x), max_x);
+    let min_y = surface_bounds.y();
+    let max_y = (surface_bounds.max().y() - title_height.max(16.0)).max(min_y);
+    let y = bounds.y().clamp(min_y, max_y);
+    LogicalRect::new(x, y, w, h).unwrap_or(bounds)
+}
+
 fn compute_contained_float_rect(
     cursor: LogicalPoint,
     grab_offset: LogicalPoint,
@@ -882,15 +1090,14 @@ fn compute_contained_float_rect(
 ) -> LogicalRect {
     let w = size.0.max(config.minimum_floating_size.width());
     let h = size.1.max(config.minimum_floating_size.height());
-    let x = (cursor.x() - grab_offset.x()).clamp(
-        surface_bounds.x() - w + 48.0,
-        (surface_bounds.max().x() - 48.0).max(surface_bounds.x()),
-    );
-    let y = (cursor.y() - grab_offset.y()).clamp(
-        surface_bounds.y(),
-        (surface_bounds.max().y() - config.floating_title_height).max(surface_bounds.y()),
-    );
-    LogicalRect::new(x, y, w, h).unwrap_or(surface_bounds)
+    let raw = LogicalRect::new(
+        cursor.x() - grab_offset.x(),
+        cursor.y() - grab_offset.y(),
+        w,
+        h,
+    )
+    .unwrap_or(surface_bounds);
+    clamp_floating_bounds(raw, surface_bounds, config.floating_title_height)
 }
 
 /// Converts an internal [`DragTarget`] from an external drag query into [`ExternalDropTarget`].

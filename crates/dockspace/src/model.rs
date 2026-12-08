@@ -501,6 +501,8 @@ pub struct ItemLocation {
     pub surface: SurfaceId,
     /// Owning root (main, edge dock, or floating).
     pub root: RootId,
+    /// Contained floating presentation owning this item, or `None` if docked in main/edge areas.
+    pub floating: Option<FloatingId>,
     /// Immediate container node (`Pane` or `Tabs`).
     pub node: NodeId,
     /// Tab index when inside a `Tabs` container, or `None` for a bare `Pane`.
@@ -511,11 +513,13 @@ pub struct ItemLocation {
     pub active: bool,
 }
 
-/// Semantic target for maximizing one container or root temporarily.
+/// Semantic target for maximizing one container, item, or root temporarily.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ZoomTarget {
-    /// Maximize a single container node (typically a `Tabs` container).
+    /// Maximize a single container node (typically a `Tabs` container, preserving its tab bar).
     Node(NodeId),
+    /// Maximize a single item full-bleed (hiding its enclosing tab bar for distraction-free focus).
+    Item(ItemId),
     /// Maximize an entire root.
     Root(RootId),
 }

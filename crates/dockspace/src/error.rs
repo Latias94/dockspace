@@ -87,4 +87,15 @@ pub enum DockError {
     /// Persistence document failed schema, key, or deserialization validation.
     #[error("persistence error: {0}")]
     Persistence(String),
+
+    /// Persistence document declared an unsupported `schema_version`.
+    #[error(
+        "unsupported dock document schema version {found} (maximum supported: {max_supported})"
+    )]
+    UnsupportedSchemaVersion {
+        /// Schema version found in the document.
+        found: u32,
+        /// Maximum schema version supported by this build of `dockspace`.
+        max_supported: u32,
+    },
 }

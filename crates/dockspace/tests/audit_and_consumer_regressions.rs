@@ -1973,6 +1973,7 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
         hovered_surface: None,
         hovered_local_pos: None,
         over_foreign_window: false,
+        over_own_chrome: false,
         viewports: Vec::new(),
         monitors: vec![MonitorWorkArea::physical(
             phys,
@@ -2123,6 +2124,7 @@ fn desktop_tear_off_with_exhausted_ids_emits_no_preview_effects() {
         hovered_surface: None,
         hovered_local_pos: None,
         over_foreign_window: false,
+        over_own_chrome: false,
         monitors: Vec::new(),
         viewports: Vec::new(),
     });
@@ -2469,7 +2471,8 @@ fn animated_tab_panes_preserve_fixed_size_and_all_chrome_insets() {
             if mode == MotionPreference::Full && !off {
                 assert!(start.motion_active && mid.motion_active);
                 assert!(
-                    start.all_splitters().next().is_none() && mid.all_junctions().next().is_none()
+                    start.all_splitters().all(|sp| !sp.operable)
+                        && mid.all_junctions().next().is_none()
                 );
                 assert_ne!(mid.node_bounds(a), start.node_bounds(a));
                 assert_ne!(mid.node_bounds(a), target.node_bounds(a));
@@ -2880,4 +2883,783 @@ fn edge_and_floating_resize_previews_are_transient_and_settle_on_release() {
             );
         }
     }
+}
+
+#[test]
+fn responsive_drop_guides_never_overlap_outer_root_pills_or_overflow_narrow_panes() {
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::central_tabs([item(1)]), DockNode::tabs([item(2)])],
+        )
+        .unwrap(),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let narrow_surface = rect(0.0, 0.0, 240.0, 88.0);
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            narrow_surface,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let target_pane = solved
+        .all_panes()
+        .find(|p| p.item == item(1))
+        .unwrap()
+        .layout_bounds;
+    drag_item(&mut ds, item(2));
+    let update = local_drag_update(MAIN_SURFACE, target_pane.center(), narrow_surface);
+    ds.update_drag(&update, &DefaultMetrics).unwrap();
+    let with_overlay = ds
+        .solve(
+            MAIN_SURFACE,
+            narrow_surface,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let overlay = with_overlay.overlay.expect("overlay");
+    let local = overlay
+        .guide_clusters
+        .iter()
+        .find(|c| matches!(c.scope, GuideClusterScope::LocalNode(_)))
+        .expect("local cluster");
+    let outer = overlay
+        .guide_clusters
+        .iter()
+        .find(|c| matches!(c.scope, GuideClusterScope::OuterRoot(_)))
+        .expect("outer cluster");
+    for lb in &local.buttons {
+        assert!(
+            lb.bounds.x() >= narrow_surface.x() - 0.5
+                && lb.bounds.y() >= narrow_surface.y() - 0.5
+                && lb.bounds.max().x() <= narrow_surface.max().x() + 0.5
+                && lb.bounds.max().y() <= narrow_surface.max().y() + 0.5,
+            "local guide {:?} must stay inside surface {:?}",
+            lb.bounds,
+            narrow_surface
+        );
+        for ob in &outer.buttons {
+            assert!(
+                lb.bounds.intersect(ob.bounds).is_none(),
+                "local guide {:?} must never overlap outer root pill {:?}",
+                lb.bounds,
+                ob.bounds
+            );
+        }
+    }
+}
+
+#[cfg(feature = "multiview")]
+#[test]
+fn over_own_chrome_suppresses_tear_off_and_cancels_cleanly() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1), item(2)])),
+        DockPolicy::new(),
+    )
+    .unwrap();
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    drag_item(&mut ds, item(2));
+    let mut update = local_drag_update(MAIN_SURFACE, bounds.center(), bounds);
+    update.desktop = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(200.0, 12.0).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: true,
+        monitors: Vec::new(),
+        viewports: Vec::new(),
+    });
+    let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+    assert_eq!(status.target, None);
+    assert_eq!(status.effects, [] as [DockEffect; 0]);
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    assert_eq!(ds.surfaces(), [MAIN_SURFACE]);
+}
+
+#[test]
+fn floating_move_clamps_titlebar_reachable_and_dock_floating_back_restores_to_main() {
+    let floating_id = FloatingId::new(9);
+    let mut layout = DockLayout::single(DockNode::central_tabs([item(1)]));
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        floating_id,
+        DockRoot::new(RootId::new(99), DockNode::tabs([item(2)])),
+        rect(100.0, 100.0, 300.0, 200.0),
+    ));
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    #[cfg(feature = "motion")]
+    let _ = ds
+        .solve_frame(
+            MAIN_SURFACE,
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            None,
+        )
+        .unwrap();
+    #[cfg(not(feature = "motion"))]
+    let _ = ds
+        .solve_frame(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+
+    ds.begin_floating_move(MAIN_SURFACE, floating_id, pt(150.0, 110.0))
+        .unwrap();
+    ds.update_resize(pt(150.0, 900.0), &DefaultMetrics).unwrap();
+    ds.commit_resize().unwrap();
+    let after = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let fl_bounds = after.contained[0].outer_bounds;
+    assert!(
+        fl_bounds.y() <= bounds.height() - ds.config().floating_title_height + 0.5,
+        "floating titlebar must remain reachable inside surface: {fl_bounds:?}"
+    );
+
+    ds.dock_floating_back(MAIN_SURFACE, floating_id, None)
+        .unwrap();
+    let restored = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    assert_eq!(restored.contained, [] as [dockspace::SolvedFloating; 0]);
+    assert!(ds.item_location(item(2)).is_some());
+}
+
+#[test]
+fn small_guide_button_extent_and_ultra_narrow_root_never_panic_or_overlap() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1), item(2)])),
+        DockPolicy::new(),
+    )
+    .unwrap();
+    ds.config_mut().guide_button_extent = 14.0;
+    let narrow_h = rect(0.0, 0.0, 800.0, 80.0);
+    drag_item(&mut ds, item(2));
+    let _ = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, pt(400.0, 56.0), narrow_h),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    ds.cancel_drag();
+
+    // Ultra-narrow 44px main pane: outer pills stay inside root and never overlap local guides.
+    ds.config_mut().guide_button_extent = 28.0;
+    let ultra_narrow = rect(0.0, 0.0, 44.0, 400.0);
+    drag_item(&mut ds, item(2));
+    let _ = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, pt(22.0, 200.0), ultra_narrow),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            ultra_narrow,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let overlay = solved.overlay.expect("overlay");
+    let mut outer_rects = Vec::new();
+    let mut local_rects = Vec::new();
+    for cluster in &overlay.guide_clusters {
+        for btn in cluster.buttons.iter().filter(|b| b.enabled) {
+            assert!(
+                btn.bounds.x() >= ultra_narrow.x() - 0.5
+                    && btn.bounds.max().x() <= ultra_narrow.max().x() + 0.5
+                    && btn.bounds.y() >= ultra_narrow.y() - 0.5
+                    && btn.bounds.max().y() <= ultra_narrow.max().y() + 0.5,
+                "guide button must stay inside ultra-narrow root: {:?}",
+                btn.bounds
+            );
+            if matches!(cluster.scope, GuideClusterScope::OuterRoot(_)) {
+                outer_rects.push(btn.bounds);
+            } else {
+                local_rects.push(btn.bounds);
+            }
+        }
+    }
+    for o in &outer_rects {
+        for l in &local_rects {
+            assert!(
+                o.intersect(*l).is_none(),
+                "outer {o:?} must not overlap local {l:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dock_floating_back_honors_allow_center_drop_policy() {
+    let floating_id = FloatingId::new(11);
+    let mut layout = DockLayout::single(DockNode::central_tabs([item(1)]));
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        floating_id,
+        DockRoot::new(RootId::new(101), DockNode::tabs([item(2)])),
+        rect(100.0, 100.0, 300.0, 200.0),
+    ));
+    let policy = DockPolicy::new().with_item_rule(
+        item(1),
+        ItemPolicyRule {
+            allow_center_drop: Some(false),
+            ..ItemPolicyRule::default()
+        },
+    );
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    let main_tabs = ds.item_location(item(1)).unwrap().node;
+
+    // Explicit DropZone::Center must be rejected cleanly without mutating the floating frame.
+    let err = ds
+        .dock_floating_back(
+            MAIN_SURFACE,
+            floating_id,
+            Some((main_tabs, DropZone::Center)),
+        )
+        .expect_err("explicit center dock_floating_back must honor allow_center_drop = false");
+    assert!(matches!(err, DockError::PolicyRejected(_)));
+    assert_eq!(ds.item_location(item(2)).unwrap().root, RootId::new(101));
+
+    // Default target falls back to splitting beside the main tabs instead of merging into them.
+    ds.dock_floating_back(MAIN_SURFACE, floating_id, None)
+        .unwrap();
+    let loc1 = ds.item_location(item(1)).unwrap();
+    let loc2 = ds.item_location(item(2)).unwrap();
+    assert_eq!(loc2.root, MAIN_ROOT);
+    assert_ne!(
+        loc1.node, loc2.node,
+        "default dock_floating_back must split beside a center-drop-forbidden tab group"
+    );
+}
+
+#[test]
+fn zero_clone_queries_empty_surface_insert_and_item_zoom_contract() {
+    let mut layout = DockLayout::single(DockNode::tabs([item(1), item(2)]));
+    let fl_id = FloatingId::new(42);
+    let fl_root = RootId::new(420);
+    let fl_rect = rect(80.0, 60.0, 260.0, 180.0);
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, DockNode::tabs([item(3)])),
+        fl_rect,
+    ));
+
+    let policy = DockPolicy::single_window()
+        .with_close(ClosePolicy::Immediate)
+        .with_item_rule(
+            item(2),
+            ItemPolicyRule {
+                zoomable: Some(false),
+                ..ItemPolicyRule::default()
+            },
+        );
+    assert!(!policy.allow_multiview);
+    assert!(policy.allow_contained_floating);
+
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    assert_eq!(ds.main_root(MAIN_SURFACE), Some(MAIN_ROOT));
+    assert_eq!(ds.contained_floatings(MAIN_SURFACE), vec![fl_id]);
+    assert_eq!(ds.floating_id_for_root(MAIN_SURFACE, fl_root), Some(fl_id));
+    assert_eq!(ds.floating_id_for_root(MAIN_SURFACE, MAIN_ROOT), None);
+    assert_eq!(ds.floating_root(MAIN_SURFACE, fl_id), Some(fl_root));
+    assert_eq!(ds.floating_bounds(MAIN_SURFACE, fl_id), Some(fl_rect));
+    assert_eq!(ds.item_location(item(3)).unwrap().floating, Some(fl_id));
+    assert_eq!(ds.item_location(item(1)).unwrap().floating, None);
+    assert!(ds.is_item_open(item(1)));
+    ds.set_item_visibility(item(1), false).unwrap();
+    assert!(!ds.is_item_open(item(1)));
+    ds.set_item_visibility(item(1), true).unwrap();
+    assert!(ds.is_item_open(item(1)));
+
+    // ZoomTarget::Item honors per-item zoomable=false policy and hides tab bars for zoomed item.
+    assert!(matches!(
+        ds.zoom(MAIN_SURFACE, ZoomTarget::Item(item(2))),
+        Err(DockError::PolicyRejected(_))
+    ));
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Item(item(1))).unwrap();
+    assert_eq!(ds.zoomed(MAIN_SURFACE), Some(ZoomTarget::Item(item(1))));
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    let zoomed = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let main = zoomed.main.as_ref().expect("zoomed main tree");
+    assert!(
+        main.tabs.is_empty(),
+        "ZoomTarget::Item must hide the enclosing container's tab bar"
+    );
+    assert_eq!(main.panes.len(), 1);
+    assert_eq!(main.panes[0].item, item(1));
+    assert_eq!(main.panes[0].layout_bounds, bounds);
+    assert!(ds.item_location(item(1)).unwrap().active);
+    assert!(!ds.item_location(item(2)).unwrap().active);
+
+    // Removing the zoomed item auto-unzooms cleanly; removing all main items yields empty surface.
+    ds.remove_item(item(1)).unwrap();
+    assert_eq!(ds.zoomed(MAIN_SURFACE), None);
+    ds.remove_item(item(2)).unwrap();
+    assert_eq!(ds.main_root(MAIN_SURFACE), None);
+
+    // `add_item_to_empty_surface` restores main root cleanly and rejects duplicate/non-empty calls.
+    let new_tabs = ds
+        .add_item_to_empty_surface(item(10), MAIN_SURFACE)
+        .unwrap();
+    assert!(ds.main_root(MAIN_SURFACE).is_some());
+    assert_eq!(ds.item_location(item(10)).unwrap().node, new_tabs);
+    assert!(matches!(
+        ds.add_item_to_empty_surface(item(11), MAIN_SURFACE),
+        Err(DockError::InvalidMove(_))
+    ));
+    assert!(matches!(
+        ds.add_item_to_empty_surface(item(10), MAIN_SURFACE),
+        Err(DockError::DuplicateItem(_))
+    ));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn persistence_typed_schema_version_error_json_slice_and_unbind() {
+    use dockspace::{DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, ExternalKey, ItemKeyMap};
+
+    let mut keys = ItemKeyMap::new();
+    keys.bind(item(1), "doc.main").unwrap();
+    assert_eq!(
+        keys.unbind_item(item(1)),
+        Some(ExternalKey::new("doc.main"))
+    );
+    assert_eq!(keys.id_of(&ExternalKey::new("doc.main")), None);
+    keys.bind(item(1), "doc.main").unwrap();
+    assert_eq!(
+        keys.unbind_key(&ExternalKey::new("doc.main")),
+        Some(item(1))
+    );
+    keys.bind(item(1), "doc.main").unwrap();
+
+    let ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1)])),
+        DockPolicy::new(),
+    )
+    .unwrap();
+    let mut doc = ds.save_document(&keys, Some(1)).unwrap();
+    let json = doc.to_json_pretty().unwrap();
+    let from_bytes = DockDocument::from_json_slice(json.as_bytes()).unwrap();
+    assert_eq!(from_bytes, doc);
+
+    doc.schema_version = DOCK_DOCUMENT_SCHEMA_VERSION + 99;
+    let err = doc.migrate_to_current().unwrap_err();
+    assert_eq!(
+        err,
+        DockError::UnsupportedSchemaVersion {
+            found: DOCK_DOCUMENT_SCHEMA_VERSION + 99,
+            max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+        }
+    );
+}
+
+#[test]
+fn policy_allow_split_tab_merge_and_central_center_drop_controls() {
+    let bounds = rect(0.0, 0.0, 1000.0, 700.0);
+
+    // 1. allow_split = false (tab-merge-only workspace, like ImGui ConfigDockingNoSplit):
+    //    outer root guides are suppressed, directional splits disabled, center merge still works.
+    let split_layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([item(1)]), DockNode::tabs([item(2)])],
+        )
+        .unwrap(),
+    );
+    let mut ds = Dockspace::from_layout(
+        split_layout.clone(),
+        DockPolicy::new().with_allow_split(false),
+    )
+    .unwrap();
+    let solved = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let left_bounds = solved.main.as_ref().unwrap().tabs[0].bounds;
+    drag_item(&mut ds, item(2));
+    // Hovering left edge of left pane must NOT offer a split; it stays Center merge.
+    let status = ds
+        .update_drag(
+            &local_drag_update(
+                MAIN_SURFACE,
+                pt(left_bounds.x() + 10.0, left_bounds.center().y()),
+                bounds,
+            ),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        status.target,
+        Some(DragTarget::Node {
+            zone: DropZone::Center,
+            ..
+        })
+    ));
+    let overlay = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap()
+        .overlay
+        .expect("overlay");
+    assert!(
+        overlay
+            .guide_clusters
+            .iter()
+            .all(|c| !matches!(c.scope, GuideClusterScope::OuterRoot(_))),
+        "allow_split = false must suppress outer root guides"
+    );
+    assert!(
+        overlay.guide_clusters[0]
+            .buttons
+            .iter()
+            .filter(|b| b.zone != DropZone::Center)
+            .all(|b| !b.enabled),
+        "allow_split = false must disable all directional split guide buttons"
+    );
+    ds.cancel_drag();
+
+    // 2. allow_tab_merge = false (split-only workspace, like ImGui ConfigDockingNoDockingOver):
+    //    cross-container center drop & tab-bar drop are forbidden, while same-bar reorder & splits work.
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::tabs([item(1), item(3)]),
+                    DockNode::tabs([item(2)]),
+                ],
+            )
+            .unwrap(),
+        ),
+        DockPolicy::new().with_allow_tab_merge(false),
+    )
+    .unwrap();
+    let solved = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let left_tabs = solved.main.as_ref().unwrap().tabs[0].node;
+    let left_bounds = solved.main.as_ref().unwrap().tabs[0].bounds;
+
+    // Cross-container drag over left pane center yields no docking target (falls back to float).
+    drag_item(&mut ds, item(2));
+    let status = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, left_bounds.center(), bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        !matches!(
+            status.target,
+            Some(DragTarget::Node {
+                zone: DropZone::Center,
+                ..
+            })
+        ),
+        "allow_tab_merge = false must forbid center drops"
+    );
+    // Cross-container tab-bar slot is rejected, but directional split near edge still works.
+    let mut cross_slot = local_drag_update(MAIN_SURFACE, pt(left_bounds.x() + 10.0, 10.0), bounds);
+    cross_slot.tab_slot = Some(TabDropSlot {
+        surface: MAIN_SURFACE,
+        tabs_node: left_tabs,
+        index: 1,
+        hovered_tab: None,
+    });
+    let status = ds.update_drag(&cross_slot, &DefaultMetrics).unwrap();
+    assert!(
+        !matches!(status.target, Some(DragTarget::TabGap { .. })),
+        "allow_tab_merge = false must reject cross-container TabGap drops"
+    );
+    ds.cancel_drag();
+
+    // Same-container tab reorder remains permitted when allow_tab_merge = false!
+    drag_item(&mut ds, item(1));
+    let mut reorder = local_drag_update(MAIN_SURFACE, pt(left_bounds.x() + 80.0, 10.0), bounds);
+    reorder.tab_slot = Some(TabDropSlot {
+        surface: MAIN_SURFACE,
+        tabs_node: left_tabs,
+        index: 2,
+        hovered_tab: None,
+    });
+    let status = ds.update_drag(&reorder, &DefaultMetrics).unwrap();
+    assert!(matches!(status.target, Some(DragTarget::TabGap { .. })));
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+
+    // 3. allow_central_center_drop = false (ImGui NoDockingOverCentralNode):
+    //    even an EMPTY central anchor forbids center merge while allowing directional splits!
+    let mut layout = DockLayout::single(DockNode::central_tabs([]));
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(2), DockNode::tabs([item(10)])),
+        rect(40.0, 40.0, 260.0, 180.0),
+    ));
+    let mut ds = Dockspace::from_layout(
+        layout,
+        DockPolicy::new().with_allow_central_center_drop(false),
+    )
+    .unwrap();
+    ds.begin_drag(
+        DragSource::Floating(FloatingId::new(1)),
+        MAIN_SURFACE,
+        pt(20.0, 12.0),
+        None,
+    )
+    .unwrap();
+    let center_status = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, bounds.center(), bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        !matches!(
+            center_status.target,
+            Some(DragTarget::Node {
+                zone: DropZone::Center,
+                ..
+            })
+        ),
+        "empty central anchor must reject center drop when allow_central_center_drop = false"
+    );
+    let edge_status = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, pt(60.0, bounds.center().y()), bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        edge_status.target,
+        Some(DragTarget::Node {
+            zone: DropZone::Left,
+            ..
+        })
+    ));
+    ds.cancel_drag();
+}
+
+#[test]
+fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
+    use dockspace::DockClassId;
+
+    let bounds = rect(0.0, 0.0, 1000.0, 700.0);
+    let docs = DockClassId::new("docs");
+    let tools = DockClassId::new("tools");
+    let strict_tools = DockClassId::new("strict_tools");
+
+    let mut layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::tabs([item(1)]), // docs
+                DockNode::tabs([item(2)]), // tools (allows unclassed)
+                DockNode::tabs([item(3)]), // strict_tools (forbids unclassed)
+            ],
+        )
+        .unwrap(),
+    );
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        FloatingId::new(1),
+        DockRoot::new(RootId::new(10), DockNode::tabs([item(4)])), // docs
+        rect(20.0, 20.0, 220.0, 160.0),
+    ));
+    layout.surfaces[0].floating.push(FloatingSpec::new(
+        FloatingId::new(2),
+        DockRoot::new(RootId::new(11), DockNode::tabs([item(5)])), // unclassed
+        rect(260.0, 20.0, 220.0, 160.0),
+    ));
+
+    let policy = DockPolicy::new()
+        .with_enforce_class_affinity(true)
+        .with_class_rule(
+            strict_tools.clone(),
+            ItemPolicyRule::default().with_allow_unclassed_docking(false),
+        )
+        .with_item_rule(item(1), ItemPolicyRule::default().with_class(docs.clone()))
+        .with_item_rule(item(2), ItemPolicyRule::default().with_class(tools.clone()))
+        .with_item_rule(
+            item(3),
+            ItemPolicyRule::default().with_class(strict_tools.clone()),
+        )
+        .with_item_rule(item(4), ItemPolicyRule::default().with_class(docs));
+
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    let solved = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let tabs = &solved.main.as_ref().unwrap().tabs;
+    let docs_node = tabs[0].node;
+    let tools_node = tabs[1].node;
+    let strict_node = tabs[2].node;
+    let tools_center = tabs[1].bounds.center();
+    let docs_center = tabs[0].bounds.center();
+
+    // Dragging a `docs` float over `tools` pane must NOT produce a node target, while over `docs` it does.
+    ds.begin_drag(
+        DragSource::Floating(FloatingId::new(1)),
+        MAIN_SURFACE,
+        pt(16.0, 12.0),
+        None,
+    )
+    .unwrap();
+    let over_tools = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, tools_center, bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        !matches!(over_tools.target, Some(DragTarget::Node { .. })),
+        "docs item must not dock onto tools container when enforce_class_affinity = true"
+    );
+    let over_docs = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, docs_center, bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        over_docs.target,
+        Some(DragTarget::Node {
+            node,
+            zone: DropZone::Center,
+            ..
+        }) if node == docs_node
+    ));
+    ds.cancel_drag();
+
+    // Programmatic dock_floating_back enforces affinity identically:
+    // - `docs` float into `tools` node -> PolicyRejected
+    assert!(matches!(
+        ds.dock_floating_back(
+            MAIN_SURFACE,
+            FloatingId::new(1),
+            Some((tools_node, DropZone::Center))
+        ),
+        Err(DockError::PolicyRejected(_))
+    ));
+    // - `unclassed` float into `strict_tools` (allow_unclassed_docking = false) -> PolicyRejected
+    assert!(matches!(
+        ds.dock_floating_back(
+            MAIN_SURFACE,
+            FloatingId::new(2),
+            Some((strict_node, DropZone::Center))
+        ),
+        Err(DockError::PolicyRejected(_))
+    ));
+    // - `unclassed` float into `tools` (default allow_unclassed_docking = true) -> Ok!
+    ds.dock_floating_back(
+        MAIN_SURFACE,
+        FloatingId::new(2),
+        Some((tools_node, DropZone::Center)),
+    )
+    .unwrap();
+    assert_eq!(ds.item_location(item(5)).unwrap().node, tools_node);
+}
+
+#[test]
+fn local_five_way_compass_polar_quadrant_eliminates_diagonal_gap_flicker() {
+    let bounds = rect(0.0, 0.0, 1000.0, 700.0);
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::tabs([item(1)]), DockNode::tabs([item(2)])],
+            )
+            .unwrap(),
+        ),
+        DockPolicy::new(),
+    )
+    .unwrap();
+    let solved = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let left_bounds = solved.main.as_ref().unwrap().tabs[0].bounds;
+
+    drag_item(&mut ds, item(2));
+    // Prime the compass overlay to inspect exact arm positions.
+    let _ = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, left_bounds.center(), bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let overlay = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap()
+        .overlay
+        .expect("overlay");
+    let local = overlay
+        .guide_clusters
+        .iter()
+        .find(|c| matches!(c.scope, GuideClusterScope::LocalNode(_)))
+        .expect("local cluster");
+    let center_btn = local
+        .buttons
+        .iter()
+        .find(|b| b.zone == DropZone::Center)
+        .unwrap();
+    let top_btn = local
+        .buttons
+        .iter()
+        .find(|b| b.zone == DropZone::Top)
+        .unwrap();
+    let right_btn = local
+        .buttons
+        .iter()
+        .find(|b| b.zone == DropZone::Right)
+        .unwrap();
+
+    // Diagonal corner between Top and Right buttons (outside every button rectangle!):
+    // Slightly more right than up -> must select Right, never flicker to Center!
+    let diag_right = pt(
+        right_btn.bounds.center().x() - 2.0,
+        top_btn.bounds.center().y() + 8.0,
+    );
+    assert!(local.buttons.iter().all(|b| !b.bounds.contains(diag_right)));
+    let st_r = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, diag_right, bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            st_r.target,
+            Some(DragTarget::Node {
+                zone: DropZone::Right,
+                ..
+            })
+        ),
+        "diagonal gap biased right must select Right without flickering to Center, got {:?}",
+        st_r.target
+    );
+
+    // Slightly more up than right -> must switch cleanly to Top!
+    let diag_top = pt(
+        center_btn.bounds.center().x() + 18.0,
+        top_btn.bounds.center().y() + 4.0,
+    );
+    assert!(local.buttons.iter().all(|b| !b.bounds.contains(diag_top)));
+    let st_t = ds
+        .update_drag(
+            &local_drag_update(MAIN_SURFACE, diag_top, bounds),
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            st_t.target,
+            Some(DragTarget::Node {
+                zone: DropZone::Top,
+                ..
+            })
+        ),
+        "diagonal gap biased up must select Top without flickering to Center, got {:?}",
+        st_t.target
+    );
+    ds.cancel_drag();
 }

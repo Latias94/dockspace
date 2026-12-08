@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::{
-    ContainerChromeKind, LayoutMetrics, RootChrome, SolvedTree, SurfaceLayout,
+    ContainerChromeKind, GuideClusterScope, LayoutMetrics, RootChrome, SolvedTree, SurfaceLayout,
     apply_content_insets, build_solved_edge_dock, carve_edge, clamp_leaf_bounds, solve_floating,
     solve_root_tree, tabs_geometry,
 };
 use crate::error::DockError;
-use crate::geometry::{DockSide, LayoutDirection, LogicalRect};
-use crate::ids::{FloatingId, NodeId, RootId, SurfaceId};
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
+use crate::ids::{FloatingId, NodeId, RootId, SplitterId, SurfaceId};
 use crate::motion::{MotionFrame, RectMotion, RectMotionSample, Transition};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::tree::{NodeKind, Surface, WorkspaceTree};
@@ -27,6 +27,7 @@ struct SurfaceMotion {
     edge_docks: BTreeMap<(DockSide, RootId), EdgeMotion>,
     floating: BTreeMap<FloatingId, RectMotion>,
     drop_preview: Option<RectMotion>,
+    drop_preview_scope: Option<GuideClusterScope>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,7 @@ impl MotionTracker {
         metrics: &dyn LayoutMetrics,
         frame: MotionFrame,
         direct_manipulation: bool,
+        drop_preview_scope: Option<GuideClusterScope>,
     ) -> Result<(), DockError> {
         let surface = tree
             .surfaces
@@ -79,33 +81,61 @@ impl MotionTracker {
             transition,
         };
         layout.motion_active = animator.animate_regions(layout)?;
-        let mut live_nodes = BTreeSet::new();
-        for solved in layout
-            .main
-            .iter()
-            .chain(
+        if layout.zoomed.is_some() {
+            // Preserve hidden sibling/drawer/floating tracks while zoomed so unzooming animates
+            // smoothly back instead of flashing in 1 frame, while still pruning deleted nodes.
+            motion.nodes.retain(|node, _| tree.nodes.contains_key(node));
+            motion.edge_docks.retain(|&(side, root), _| {
+                surface
+                    .edge_docks
+                    .get(&side)
+                    .is_some_and(|dock| dock.root == root)
+            });
+            motion
+                .floating
+                .retain(|id, _| surface.contained.iter().any(|floating| floating.id == *id));
+        } else {
+            let mut live_nodes = BTreeSet::new();
+            for solved in layout
+                .main
+                .iter()
+                .chain(
+                    layout
+                        .edge_docks
+                        .iter()
+                        .filter_map(|dock| dock.tree.as_ref()),
+                )
+                .chain(layout.contained.iter().map(|frame| &frame.tree))
+            {
+                live_nodes.extend(solved.node_bounds.keys().copied());
+            }
+            motion.nodes.retain(|node, _| live_nodes.contains(node));
+            motion.edge_docks.retain(|&(side, root), _| {
                 layout
                     .edge_docks
                     .iter()
-                    .filter_map(|dock| dock.tree.as_ref()),
-            )
-            .chain(layout.contained.iter().map(|frame| &frame.tree))
-        {
-            live_nodes.extend(solved.node_bounds.keys().copied());
+                    .any(|dock| dock.side == side && dock.root == root)
+            });
+            motion
+                .floating
+                .retain(|id, _| layout.contained.iter().any(|floating| floating.id == *id));
         }
-        motion.nodes.retain(|node, _| live_nodes.contains(node));
-        motion.edge_docks.retain(|&(side, root), _| {
-            layout
-                .edge_docks
-                .iter()
-                .any(|dock| dock.side == side && dock.root == root)
-        });
-        motion
-            .floating
-            .retain(|id, _| layout.contained.iter().any(|floating| floating.id == *id));
         if let Some(overlay) = &mut layout.overlay
             && let Some(target) = overlay.drop_preview
         {
+            let scope = drop_preview_scope.or_else(|| {
+                overlay
+                    .guide_clusters
+                    .iter()
+                    .find(|cluster| cluster.buttons.iter().any(|button| button.active))
+                    .map(|cluster| cluster.scope)
+            });
+            if motion.drop_preview_scope != scope {
+                // Morph smoothly between zones inside the same container; snap cleanly when
+                // jumping across panes or switching between local split and outer-root targets.
+                motion.drop_preview = None;
+                motion.drop_preview_scope = scope;
+            }
             let tracker = motion
                 .drop_preview
                 .get_or_insert_with(|| RectMotion::new(target));
@@ -119,6 +149,7 @@ impl MotionTracker {
             layout.motion_active |= sample.is_active();
         } else {
             motion.drop_preview = None;
+            motion.drop_preview_scope = None;
         }
         Ok(())
     }
@@ -222,6 +253,11 @@ impl Animator<'_> {
                     .tree
                     .find_surface_and_root_of_node(node)
                     .map(|(_, root)| root),
+                Some(crate::ZoomTarget::Item(item)) => self
+                    .tree
+                    .item_location(item)
+                    .filter(|loc| loc.surface == layout.surface)
+                    .map(|loc| loc.root),
                 None => self.surface.main_root,
             };
             if let Some(root) = root {
@@ -279,11 +315,13 @@ impl Animator<'_> {
     ) -> Result<bool, DockError> {
         if reflow {
             // The region already follows an animated boundary. Rebase its node history
-            // when it settles, including when the host skips directly to the final frame.
+            // when it settles, keeping visual splitters non-operable so 1px hairlines never vanish.
             self.motion
                 .nodes
                 .retain(|node, _| !tree.node_bounds.contains_key(node));
-            tree.splitters.clear();
+            for splitter in &mut tree.splitters {
+                splitter.operable = false;
+            }
             tree.junctions.clear();
             return Ok(true);
         }
@@ -303,8 +341,14 @@ impl Animator<'_> {
             }
         }
         if moving {
-            // Target-position dividers would cut through interpolated children.
-            tree.splitters.clear();
+            // Keep visual hairlines aligned with interpolated sibling bounds (non-operable during motion)
+            // instead of blacking out every 1px divider for 200ms.
+            project_animated_splitters(
+                self.tree,
+                tree,
+                self.config.splitter_thickness.max(1.0),
+                clip,
+            );
             tree.junctions.clear();
         }
         if moved.is_empty() {
@@ -340,6 +384,10 @@ impl Animator<'_> {
 
         let first_node = match self.surface.zoomed {
             Some(crate::ZoomTarget::Node(node)) => node,
+            Some(crate::ZoomTarget::Item(item)) => self
+                .tree
+                .item_location(item)
+                .map_or(self.tree.roots[&root].node, |loc| loc.node),
             _ => self.tree.roots[&root].node,
         };
         let mut clips = BTreeMap::new();
@@ -426,6 +474,130 @@ impl Animator<'_> {
             }
         }
     }
+}
+
+fn project_animated_splitters(
+    workspace: &WorkspaceTree,
+    solved: &mut SolvedTree,
+    thickness: f64,
+    clip: LogicalRect,
+) {
+    let mut kept = Vec::with_capacity(solved.splitters.len());
+    for mut splitter in std::mem::take(&mut solved.splitters) {
+        splitter.operable = false;
+        let projected = match splitter.id {
+            SplitterId::Split { node, index } => {
+                workspace
+                    .nodes
+                    .get(&node)
+                    .and_then(|entry| match &entry.kind {
+                        NodeKind::Split { axis, children } => {
+                            let before_node = children.get(index)?.node;
+                            let after_node = children
+                                .iter()
+                                .skip(index + 1)
+                                .find(|c| solved.node_bounds.contains_key(&c.node))?
+                                .node;
+                            let a = *solved.node_bounds.get(&before_node)?;
+                            let b = *solved.node_bounds.get(&after_node)?;
+                            let parent = solved.node_bounds.get(&node).copied().unwrap_or(clip);
+                            match axis {
+                                Axis::Horizontal => {
+                                    let (left, right) =
+                                        if a.x() <= b.x() { (a, b) } else { (b, a) };
+                                    let mid_x = f64::midpoint(left.max().x(), right.x());
+                                    LogicalRect::new(
+                                        mid_x - thickness * 0.5,
+                                        parent.y(),
+                                        thickness,
+                                        parent.height(),
+                                    )
+                                    .ok()
+                                }
+                                Axis::Vertical => {
+                                    let (top, bottom) =
+                                        if a.y() <= b.y() { (a, b) } else { (b, a) };
+                                    let mid_y = f64::midpoint(top.max().y(), bottom.y());
+                                    LogicalRect::new(
+                                        parent.x(),
+                                        mid_y - thickness * 0.5,
+                                        parent.width(),
+                                        thickness,
+                                    )
+                                    .ok()
+                                }
+                            }
+                        }
+                        _ => None,
+                    })
+            }
+            SplitterId::GridTrack { node, axis, index } => {
+                workspace
+                    .nodes
+                    .get(&node)
+                    .and_then(|entry| match &entry.kind {
+                        NodeKind::Grid {
+                            shape, children, ..
+                        } => {
+                            let visible: Vec<NodeId> = children
+                                .iter()
+                                .copied()
+                                .filter(|cid| solved.node_bounds.contains_key(cid))
+                                .collect();
+                            let parent = solved.node_bounds.get(&node).copied().unwrap_or(clip);
+                            let resolved = super::resolve_grid_shape(*shape, visible.len(), parent);
+                            match axis {
+                                Axis::Horizontal => {
+                                    let a = *solved.node_bounds.get(visible.get(index)?)?;
+                                    let b = *solved.node_bounds.get(visible.get(index + 1)?)?;
+                                    let (left, right) =
+                                        if a.x() <= b.x() { (a, b) } else { (b, a) };
+                                    let mid_x = f64::midpoint(left.max().x(), right.x());
+                                    LogicalRect::new(
+                                        mid_x - thickness * 0.5,
+                                        parent.y(),
+                                        thickness,
+                                        parent.height(),
+                                    )
+                                    .ok()
+                                }
+                                Axis::Vertical => {
+                                    let a = *solved
+                                        .node_bounds
+                                        .get(visible.get(index.checked_mul(resolved.columns)?)?)?;
+                                    let b =
+                                        *solved
+                                            .node_bounds
+                                            .get(visible.get(
+                                                (index + 1).checked_mul(resolved.columns)?,
+                                            )?)?;
+                                    let (top, bottom) =
+                                        if a.y() <= b.y() { (a, b) } else { (b, a) };
+                                    let mid_y = f64::midpoint(top.max().y(), bottom.y());
+                                    LogicalRect::new(
+                                        parent.x(),
+                                        mid_y - thickness * 0.5,
+                                        parent.width(),
+                                        thickness,
+                                    )
+                                    .ok()
+                                }
+                            }
+                        }
+                        _ => None,
+                    })
+            }
+        };
+        if let Some(draw_bounds) = projected {
+            let clamped = draw_bounds.clamp_to(clip);
+            if clamped.width() > 0.0 && clamped.height() > 0.0 {
+                splitter.draw_bounds = clamped;
+                splitter.hit_bounds = clamped;
+                kept.push(splitter);
+            }
+        }
+    }
+    solved.splitters = kept;
 }
 
 fn sample_rect(

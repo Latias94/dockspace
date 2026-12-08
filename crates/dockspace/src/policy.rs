@@ -81,7 +81,7 @@ pub enum PaneOverflowPolicy {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct ItemPolicyRule {
-    /// Optional class tag for grouped rules.
+    /// Optional class tag for grouped rules and optional class-affinity docking isolation.
     pub class: Option<DockClassId>,
     /// Override close behavior for this item.
     pub close: Option<ClosePolicy>,
@@ -95,6 +95,11 @@ pub struct ItemPolicyRule {
     pub tab_bar_visibility: Option<TabBarVisibility>,
     /// Whether the item, when active, accepts new tabs through a center drop.
     pub allow_center_drop: Option<bool>,
+    /// Whether other panels or groups may split this item's container (like Dear `ImGui` `NoDockingSplit`).
+    pub allow_split: Option<bool>,
+    /// When [`DockPolicy::enforce_class_affinity`] is enabled, whether an item in this class may dock
+    /// with unclassed items (`None` defaults to `true`, matching Dear `ImGui` `DockingAllowUnclassed`).
+    pub allow_unclassed_docking: Option<bool>,
 }
 
 impl ItemPolicyRule {
@@ -140,6 +145,21 @@ impl ItemPolicyRule {
         self
     }
 
+    /// Overrides whether matching active items allow directional splits against their container.
+    #[must_use]
+    pub const fn with_allow_split(mut self, allow: bool) -> Self {
+        self.allow_split = Some(allow);
+        self
+    }
+
+    /// Overrides whether matching classed items may dock with unclassed items when
+    /// [`DockPolicy::enforce_class_affinity`] is enabled.
+    #[must_use]
+    pub const fn with_allow_unclassed_docking(mut self, allow: bool) -> Self {
+        self.allow_unclassed_docking = Some(allow);
+        self
+    }
+
     /// Overrides tab bar visibility when a matching item is the active tab of its container.
     #[must_use]
     pub const fn with_tab_bar_visibility(mut self, visibility: TabBarVisibility) -> Self {
@@ -157,6 +177,14 @@ pub struct DockPolicy {
     pub locked: bool,
     /// Allow interactive splitting and merging of tabs/panes.
     pub allow_docking: bool,
+    /// Allow interactive node and outer-edge splits (`false` limits docking to tab merging, like Dear `ImGui` `ConfigDockingNoSplit`).
+    pub allow_split: bool,
+    /// Allow merging dragged panels into another container's center or tab bar (`false` limits docking to splits while preserving same-bar tab reordering, like Dear `ImGui` `ConfigDockingNoDockingOver`).
+    pub allow_tab_merge: bool,
+    /// Allow center/tab-bar drops into `central` `Tabs` anchors even when empty (`false` keeps passthrough central canvases empty while still allowing side splits, like Dear `ImGui` `NoDockingOverCentralNode`).
+    pub allow_central_center_drop: bool,
+    /// Enforce [`DockClassId`] compatibility when docking or merging containers (like Dear `ImGui` `ImGuiWindowClass::ClassId` + `DockingAllowUnclassed`). Defaults to `false`.
+    pub enforce_class_affinity: bool,
     /// Allow contained in-window floating roots.
     pub allow_contained_floating: bool,
     /// Allow popping panes/groups out into separate OS surfaces (programmatic or live tear-off).
@@ -178,10 +206,22 @@ pub struct DockPolicy {
 }
 
 impl Default for DockPolicy {
+    /// Returns the default workspace policy:
+    /// - docking (splits + tab merges + central center drops), contained floating, multi-surface
+    ///   pop-out (`allow_multiview: true`), resizing, zoom, and edge-dock toggling enabled;
+    /// - `enforce_class_affinity: false` (opt in via [`Self::with_enforce_class_affinity`]);
+    /// - `close: ClosePolicy::Immediate` (use [`Self::with_close`] with [`ClosePolicy::Confirm`]
+    ///   for host-confirmed close flows, or [`Self::single_window`] for single-window / contained-floating hosts).
+    ///
+    /// Defaults stay strictly independent of Cargo feature unification.
     fn default() -> Self {
         Self {
             locked: false,
             allow_docking: true,
+            allow_split: true,
+            allow_tab_merge: true,
+            allow_central_center_drop: true,
+            enforce_class_affinity: false,
             allow_contained_floating: true,
             allow_multiview: true,
             allow_resizing: true,
@@ -200,6 +240,65 @@ impl DockPolicy {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a single-window policy with docking and contained floating enabled but OS multi-window
+    /// pop-out (`allow_multiview`) disabled — immune to Cargo feature unification.
+    #[must_use]
+    pub fn single_window() -> Self {
+        Self {
+            allow_multiview: false,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the workspace-wide close policy (for example [`ClosePolicy::Confirm`]).
+    #[must_use]
+    pub const fn with_close(mut self, close: ClosePolicy) -> Self {
+        self.close = close;
+        self
+    }
+
+    /// Enables or disables interactive node and outer-edge splits.
+    #[must_use]
+    pub const fn with_allow_split(mut self, allow: bool) -> Self {
+        self.allow_split = allow;
+        self
+    }
+
+    /// Enables or disables merging dragged payloads into another container's center or tab bar.
+    #[must_use]
+    pub const fn with_allow_tab_merge(mut self, allow: bool) -> Self {
+        self.allow_tab_merge = allow;
+        self
+    }
+
+    /// Enables or disables center/tab-bar drops onto `central` `Tabs` anchors (even when empty).
+    #[must_use]
+    pub const fn with_allow_central_center_drop(mut self, allow: bool) -> Self {
+        self.allow_central_center_drop = allow;
+        self
+    }
+
+    /// Enables or disables [`DockClassId`] compatibility filtering during docking and merging.
+    #[must_use]
+    pub const fn with_enforce_class_affinity(mut self, enforce: bool) -> Self {
+        self.enforce_class_affinity = enforce;
+        self
+    }
+
+    /// Enables or disables contained floating frames.
+    #[must_use]
+    pub const fn with_contained_floating(mut self, allow: bool) -> Self {
+        self.allow_contained_floating = allow;
+        self
+    }
+
+    /// Enables or disables multi-surface / OS window pop-out.
+    #[must_use]
+    pub const fn with_multiview(mut self, allow: bool) -> Self {
+        self.allow_multiview = allow;
+        self
     }
 
     /// Sets a per-item policy rule.
@@ -273,8 +372,33 @@ impl DockPolicy {
         true
     }
 
+    /// Returns the policy class assigned to `item`, if any.
+    #[must_use]
+    pub fn effective_class(&self, item: ItemId) -> Option<&DockClassId> {
+        self.item_rules.get(&item)?.class.as_ref()
+    }
+
+    /// Returns whether `item` allows docking with unclassed items when [`Self::enforce_class_affinity`] is active.
+    #[must_use]
+    pub fn allows_unclassed_docking(&self, item: ItemId) -> bool {
+        let Some(rule) = self.item_rules.get(&item) else {
+            return true;
+        };
+        rule.allow_unclassed_docking
+            .or_else(|| {
+                self.class_rules
+                    .get(rule.class.as_ref()?)?
+                    .allow_unclassed_docking
+            })
+            .unwrap_or(true)
+    }
+
     /// Returns whether `item` accepts new tabs through a center drop.
+    #[must_use]
     pub fn can_drop_at_item_center(&self, item: ItemId) -> bool {
+        if !self.allow_tab_merge {
+            return false;
+        }
         let Some(rule) = self.item_rules.get(&item) else {
             return true;
         };
@@ -285,6 +409,53 @@ impl DockPolicy {
                     .allow_center_drop
             })
             .unwrap_or(true)
+    }
+
+    /// Returns whether `item`'s container accepts directional split drops.
+    #[must_use]
+    pub fn can_split_item(&self, item: ItemId) -> bool {
+        if !self.allow_split {
+            return false;
+        }
+        let Some(rule) = self.item_rules.get(&item) else {
+            return true;
+        };
+        rule.allow_split
+            .or_else(|| self.class_rules.get(rule.class.as_ref()?)?.allow_split)
+            .unwrap_or(true)
+    }
+
+    /// Returns whether `source` and `target` are dock-compatible under [`Self::enforce_class_affinity`].
+    ///
+    /// When `enforce_class_affinity` is `false`, always returns `true`. When enabled, items with
+    /// matching classes are compatible, different non-empty classes are incompatible, and a classed
+    /// item may dock with an unclassed item iff the classed item's [`Self::allows_unclassed_docking`]
+    /// resolves to `true`.
+    #[must_use]
+    pub fn can_dock_items_together(&self, source: ItemId, target: ItemId) -> bool {
+        if !self.enforce_class_affinity {
+            return true;
+        }
+        match (self.effective_class(source), self.effective_class(target)) {
+            (sc, tc) if sc == tc => true,
+            (Some(_), None) => self.allows_unclassed_docking(source),
+            (None, Some(_)) => self.allows_unclassed_docking(target),
+            (Some(_), Some(_)) => false,
+            (None, None) => unreachable!(),
+        }
+    }
+
+    /// Returns whether every item in `source_items` is dock-compatible with every item in `target_items`.
+    #[must_use]
+    pub fn can_dock_item_groups(&self, source_items: &[ItemId], target_items: &[ItemId]) -> bool {
+        if !self.enforce_class_affinity || source_items.is_empty() || target_items.is_empty() {
+            return true;
+        }
+        source_items.iter().all(|&source| {
+            target_items
+                .iter()
+                .all(|&target| self.can_dock_items_together(source, target))
+        })
     }
 
     /// Returns whether `item` allows zooming its container.

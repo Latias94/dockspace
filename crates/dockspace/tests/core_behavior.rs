@@ -902,6 +902,7 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
                     hovered_surface: None,
                     hovered_local_pos: None,
                     over_foreign_window: false,
+                    over_own_chrome: false,
                     monitors: vec![left_monitor],
                     viewports: vec![ViewportSnapshot {
                         surface: MAIN_SURFACE,

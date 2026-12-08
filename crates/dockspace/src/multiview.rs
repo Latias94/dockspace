@@ -87,6 +87,12 @@ pub struct DesktopDragInput {
     pub hovered_local_pos: Option<LogicalPoint>,
     /// True when an unrelated foreign OS window covers `cursor` above all host windows.
     pub over_foreign_window: bool,
+    /// True when `cursor` is over one of this application's own OS windows outside any dockable
+    /// surface rectangle (for example, the app titlebar, toolbar, or status bar).
+    ///
+    /// When `true` and `hovered_surface` is `None`, core suppresses both drop targeting and OS
+    /// window tear-off so releasing over host chrome never accidentally spawns a pop-out window.
+    pub over_own_chrome: bool,
     /// Active monitor work areas for clamping/placing a provisional tear-off window.
     pub monitors: Vec<MonitorWorkArea>,
     /// Live viewport snapshots of all open host OS windows.

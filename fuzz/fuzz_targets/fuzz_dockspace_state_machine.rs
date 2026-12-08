@@ -198,6 +198,7 @@ fn desktop_input(
         hovered_surface,
         hovered_local_pos,
         over_foreign_window: over_foreign,
+        over_own_chrome: false,
         monitors,
         viewports,
     }

@@ -1305,9 +1305,10 @@ proptest! {
         let expected = match mutation {
             0 => {
                 json["schema_version"] = json!(invalid_schema);
-                DockError::Persistence(format!(
-                    "unsupported dock document schema version {invalid_schema} (expected {DOCK_DOCUMENT_SCHEMA_VERSION})",
-                ))
+                DockError::UnsupportedSchemaVersion {
+                    found: invalid_schema,
+                    max_supported: DOCK_DOCUMENT_SCHEMA_VERSION,
+                }
             }
             1 => {
                 json["surfaces"][0]["main"]["node"]["Split"]["children"][0][1] = json!(bad_weight);

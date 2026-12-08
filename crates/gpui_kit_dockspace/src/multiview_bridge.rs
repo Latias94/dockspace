@@ -186,6 +186,12 @@ impl SurfaceWindowRegistry {
         self.windows.values().any(|rec| rec.window_id == window_id)
     }
 
+    pub(crate) fn surface_for_window(&self, window_id: WindowId) -> Option<SurfaceId> {
+        self.windows
+            .iter()
+            .find_map(|(&surface, rec)| (rec.window_id == window_id).then_some(surface))
+    }
+
     pub(crate) fn all_window_handles(&self) -> Vec<AnyWindowHandle> {
         self.windows.values().map(|r| r.handle).collect()
     }
@@ -356,13 +362,38 @@ pub(crate) fn sample_desktop_drag(
         }
     }
 
+    if top_key.is_some() && !matched_own_window {
+        // Also recognize non-dockspace windows owned by this same GPUI application (for example
+        // standalone Settings or Preferences windows) so dragging over them triggers `over_own_chrome`
+        // instead of being misclassified as a foreign window that could spawn an OS tear-off.
+        for win in cx.windows() {
+            let wid = win.window_id();
+            if snapshots.iter().any(|rec| rec.window_id == wid) {
+                continue;
+            }
+            let own_key = if wid == current_window_id {
+                native_window_key(current_window)
+            } else {
+                win.update(cx, |_, window, _| native_window_key(window))
+                    .ok()
+                    .flatten()
+            };
+            if own_key.is_some() && own_key == top_key {
+                matched_own_window = true;
+                break;
+            }
+        }
+    }
+
     let over_foreign_window = top_key.is_some() && !matched_own_window;
+    let over_own_chrome = matched_own_window && hovered_surface.is_none();
 
     (!viewports.is_empty()).then_some(DesktopDragInput {
         cursor,
         hovered_surface,
         hovered_local_pos,
         over_foreign_window,
+        over_own_chrome,
         monitors,
         viewports,
     })

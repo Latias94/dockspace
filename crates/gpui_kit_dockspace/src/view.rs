@@ -3,8 +3,8 @@
 
 use dockspace::{DragSource, PhysicalRect, SurfaceId, SurfaceKind};
 use gpui::{
-    Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, WindowId, div,
+    Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window, WindowId, div,
 };
 
 use crate::element::DockspaceElement;
@@ -24,6 +24,7 @@ use crate::workspace::DockWorkspace;
 pub struct DockSurfaceView {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
+    focus_handle: FocusHandle,
     _subscription: Subscription,
     window_subscriptions: Option<(WindowId, Subscription, Subscription)>,
     last_viewport_bounds: Option<PhysicalRect>,
@@ -43,6 +44,7 @@ impl DockSurfaceView {
         Self {
             workspace,
             surface,
+            focus_handle: cx.focus_handle().tab_stop(false),
             _subscription: subscription,
             window_subscriptions: None,
             last_viewport_bounds: None,
@@ -109,9 +111,14 @@ impl Render for DockSurfaceView {
             self.record_viewport_bounds(window, cx);
         }
 
-        div()
-            .size_full()
-            .child(DockspaceElement::new(self.workspace.clone(), self.surface))
+        // Do NOT attach `.track_focus(...)` to the outer `div()`: `Div::track_focus` installs an
+        // automatic mouse-down focus handler that would steal focus from a focused child panel on
+        // empty tab-bar clicks. Instead `DockspaceElement` passively registers `self.focus_handle`
+        // via `Window::set_focus_handle` and focuses it only during gestures when no child has focus.
+        div().size_full().child(
+            DockspaceElement::new(self.workspace.clone(), self.surface)
+                .with_focus_handle(self.focus_handle.clone()),
+        )
     }
 }
 
