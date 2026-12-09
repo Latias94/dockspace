@@ -2,9 +2,45 @@
 //!
 //! UI frameworks that already ship rich native tab bars and popup menus (such as `gpui-kit`)
 //! should NOT depend on this crate — they render tabs natively inside [`dockspace::SolvedTabs::header_bounds`].
-//! Hosts without native tab strip widgets (such as `ratatui`, custom WGPU renderers, or
-//! lightweight immediate-mode UIs) can opt into `dockspace_chrome` for deterministic tab
-//! scrolling, clipping, hit-testing, and drop-slot resolution.
+//! Hosts without native tab strip widgets (such as `egui_dockspace`, `ratatui`, or custom WGPU
+//! immediate-mode UIs) opt into `dockspace_chrome` for deterministic tab scrolling, clipping,
+//! close-button hit-testing, LTR/RTL mirroring, overflow popups, and drop-slot resolution.
+//!
+//! # Quickstart
+//!
+//! ```
+//! use dockspace::{ItemId, LayoutDirection, LogicalRect, TabKey, TabMemberInfo};
+//! use dockspace_chrome::{SolvedTabStrip, TabStripConfig};
+//!
+//! let members = [
+//!     TabMemberInfo {
+//!         key: TabKey::Item(ItemId::new(1)),
+//!         item: Some(ItemId::new(1)),
+//!         visible: true,
+//!         selected: true,
+//!         layout_title: None,
+//!     },
+//!     TabMemberInfo {
+//!         key: TabKey::Item(ItemId::new(2)),
+//!         item: Some(ItemId::new(2)),
+//!         visible: true,
+//!         selected: false,
+//!         layout_title: None,
+//!     },
+//! ];
+//! let header = LogicalRect::new(0.0, 0.0, 320.0, 28.0).expect("header");
+//! let strip = SolvedTabStrip::solve(
+//!     header,
+//!     &members,
+//!     0.0,
+//!     LayoutDirection::Ltr,
+//!     TabStripConfig::default(),
+//!     |_| true,
+//!     |_| 64.0,
+//! );
+//! assert_eq!(strip.tabs.len(), 2);
+//! assert!(strip.overflow_menu.is_none());
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

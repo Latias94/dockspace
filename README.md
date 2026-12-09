@@ -2,7 +2,7 @@
 
 Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with zero-fork adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), official crates.io **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
-[Examples](docs/EXAMPLES.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
+[Docs](docs/README.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
 `Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38` · `v0.3.0`
 
@@ -27,7 +27,7 @@ Dockspace `v0.3.0` is a clean, sharply layered 5-crate architecture that preserv
 - **Collapsible `EdgeDock` drawers & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers with drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
 - **Contained floating windows & zero-fork OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with non-activating passthrough ghost previews.
 - **Intent-driven docking & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
-- **Application-owned content & safe persistence**: Panels remain ordinary GPUI entities (`Entity<P: DockPanel>`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; versioned `DockDocument` JSON persistence maps session `ItemId`s via durable `ExternalKey`s while preserving unloaded plugin placeholders.
+- **Application-owned content & Schema v4 flat-arena persistence**: Panels stay native to your UI toolkit (`Entity<P: DockPanel>` in GPUI, `PaneViewer` in `egui`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; flat-arena Schema v4 `DockDocument` JSON persistence serializes iteratively (zero recursion limits, compact flat node table), maps session `ItemId`s via durable `ExternalKey`s, preserves unloaded plugin placeholders, and restores DPI-aware `ViewportPlacement`s safely across monitor changes.
 
 ---
 
@@ -42,6 +42,10 @@ cargo run -p gpui_kit_dockspace --example workbench --no-default-features --feat
 
 # Pure zero-fork official eframe 0.38 desktop workbench (0 patches, 0 forks)
 cargo run -p egui_dockspace --example eframe_workbench
+
+# Optional: eframe 0.38 live OS drag tear-off demo via local ~85-line patch (leaves workspace Cargo.lock untouched)
+python scripts/apply_eframe_patch.py
+cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path=".eframe-patched"'
 
 # Interactive terminal workbench built on dockspace v0.3.0 + dockspace_chrome + ratatui
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml
@@ -95,6 +99,43 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
     });
     cx.new(|cx| DockSurfaceView::new(workspace, MAIN_SURFACE, cx))
 }
+```
+
+## Quickstart (`egui_dockspace`)
+
+```toml
+[dependencies]
+egui_dockspace = "0.3.0" # pure crates.io egui 0.38 + eframe 0.38 (Rust 1.95+, 0 forks)
+```
+
+```rust
+use dockspace::{Axis, DockLayout, DockNode, DockPolicy, ItemId};
+use egui::{Ui, WidgetText};
+use egui_dockspace::{EguiDockWorkspace, PaneViewer};
+
+struct AppViewer;
+
+impl PaneViewer for AppViewer {
+    fn title(&mut self, item: ItemId) -> WidgetText {
+        format!("Pane {}", item.get()).into()
+    }
+    fn ui(&mut self, ui: &mut Ui, item: ItemId) {
+        ui.label(format!("Hello from pane {}", item.get()));
+    }
+}
+
+fn new_workspace() -> EguiDockWorkspace {
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::central_tabs([ItemId::new(1)]), DockNode::tabs([ItemId::new(2)])],
+        )
+        .expect("valid split"),
+    );
+    EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace")
+}
+// Inside `eframe::App::ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame)`:
+// self.workspace.show(ui, &mut self.viewer);
 ```
 
 ---

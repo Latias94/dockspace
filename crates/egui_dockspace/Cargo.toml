@@ -7,6 +7,14 @@ rust-version = "1.95"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://frankorz.com/dockspace/"
+readme = "README.md"
+keywords = ["docking", "egui", "eframe", "layout", "gui"]
+categories = ["gui"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["motion", "serde", "eframe"]

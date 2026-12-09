@@ -1,8 +1,8 @@
 //! Thin framework-agnostic OS desktop probing and window-control primitives over `raw-window-handle`.
 //!
 //! Enables Dear ImGui-parity live OS tear-off and cross-window docking for **unforked**
-//! UI frameworks (`gpui-pre`, `gpui-fast`, `winit`, etc.) by isolating the minimal platform
-//! calls behind a single tiny leaf crate while keeping `dockspace` core 100% `#![forbid(unsafe_code)]`.
+//! UI frameworks (`gpui-pre`, `gpui-fast`, `egui` / `winit`, etc.) by isolating the minimal platform
+//! calls behind a single tiny leaf crate while keeping `dockspace` core and adapters 100% `#![forbid(unsafe_code)]`.
 //!
 //! Borrow a [`WindowHandle`] from the live window owner with
 //! [`HasWindowHandle::window_handle`](raw_window_handle::HasWindowHandle::window_handle).

@@ -1,31 +1,39 @@
 # Changelog
 
-This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.2.x` releases).
+This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.2.x` releases).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During `0.x`, breaking changes may occur on minor versions.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-08
+## [0.3.0] - 2026-12-09
 
-Fearless breaking architectural reset focusing `dockspace` as a lean, renderer-neutral docking layout/interaction/multiview engine paired with a flagship zero-fork **`gpui_kit_dockspace`** adapter (`gpui-pre` & `gpui-fast`). See [ADR-0009](docs/adr/0009-v030-architecture.md).
+Fearless breaking architectural reset focusing `dockspace` as a lean, renderer-neutral docking layout, constraint solver, gesture, and multiview engine paired with two zero-fork desktop adapters: flagship **`gpui_kit_dockspace`** (`gpui-kit 0.13`, dual `gpui-pre` / `gpui-fast`) and official crates.io **`egui_dockspace`** (`egui 0.38` / `eframe 0.38`), plus **`integration/ratatui-demo`**. See [ADR-0009](docs/adr/0009-v030-architecture.md).
 
 ### Added
 
-- **Flagship `gpui_kit_dockspace` adapter (`#![forbid(unsafe_code)]`)**: Dual-backend GPUI adapter supporting both `gpui-pre` (default) and `gpui-fast` via `gpui-kit 0.12`, solving layouts inside `Element::prepaint` with 0-frame resize lag, rendering native `gpui-component` `TabBar`/`Tab`/`Button`/`PopupMenu`/`Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin`), clipping panes with `Window::with_content_mask`, honoring `gpui_base::Root` modal occlusion via `Hitbox::is_hovered_at`, and driving multi-window Pop-Out, Dock-Back, and live desktop tear-off with zero GPUI forks.
-- **Thin zero-fork OS helper `dockspace_os`**: Isolates minimal `raw-window-handle` desktop cursor, monitor work-area/DPI, Z-order hit-testing, window positioning, and hit-test-passthrough primitives (`Win32`, `AppKit`, optional `X11`, with safe fallback on Wayland/WASM).
-- **Opt-in pure-math chrome solver `dockspace_chrome`**: Extracted `SolvedTabStrip` and `SolvedPopupMenu` for host frameworks without native tab bars (such as `ratatui` or custom GPU UIs).
-- **First-class collapsible `EdgeDock` drawers & external data drag (`AnyDrag`)**: Added `EdgeDockSpec`, `SolvedEdgeDock`, drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and non-mutating `update_external_drag` / `clear_external_drag` with dwell-to-activate-tab.
-- **Unified `Dockspace` controller & streamlined `v0.3.0` core**: Consolidates layout solving, sizing constraints (`PaneSizing`, `PreferCentral`, `Adjacent`/`Outward`, `Clip`/`Compress`), N-ary `Split`, Fixed & Auto shared-track `Grid`, multi-arm `SplitterJunction`s, bare `Pane`s, nested `Layout` tabs, contained floating frames, deferred async `ClosePlan`/`CloseToken` approval, analytic spring/bezier `motion`, external-key `DockDocument` persistence (`schema_version = 3`), and `DockEffect` multiview lifecycles behind one cohesive API with only `thiserror` (+ optional `serde`/`serde_json`).
-
-### Removed
-
-- Removed the abandoned `open-gpui` harness (`integration/gpui-harness`) and legacy `egui` / forked-`winit` crates (`egui_dockspace`, `egui_dockspace_native`, `dockspace_winit`, `dockspace_host_conformance`, and associated `integration/egui-*` harnesses).
-- Removed core-owned tab text measurement, popup menu chrome, and multi-phase immediate-mode presentation-settlement ceremony (`LogicalHost`, `LogicalPresentationToken`, `SurfacePresentationResult`).
+- **Flagship `gpui_kit_dockspace` adapter (`#![forbid(unsafe_code)]`, `gpui-kit 0.13`)**:
+  - Dual-backend GPUI adapter supporting both `gpui-pre 0.3.16` (default) and `gpui-fast 0.1.22` (`default-features = false, features = ["gpui-fast", ...]`) with zero framework forks.
+  - Zero-frame-lag layout solving directly inside `Element::prepaint`, native `gpui-component` `TabBar`/`Tab`/`Button`/`PopupMenu`/`Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin`), `Window::with_content_mask` clipping, `gpui_base::Root` modal occlusion via `Hitbox::is_hovered_at`, and muted default empty-central/empty-surface hints.
+  - Generation-guarded asynchronous `gpui_kit::open_window` lifecycle (cancels/closes stale windows on rapid pop-out + close, coalesces placement/visibility/focus effects in flight), Pop-Out `Dock Back to Main Window` header & menu actions, `close_all_pop_out_windows` shutdown cascade, startup pop-out spawning, force-close orphan recovery, and optional `native-multiview` live desktop tear-off over `dockspace_os`.
+- **Official zero-fork `egui_dockspace` adapter (`#![forbid(unsafe_code)]`, `egui 0.38` / `eframe 0.38`, Rust `1.95+`)**:
+  - **Pure crates.io mode (default, 0 patch / 0 fork)**: single-window docking (5-way compass guides, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained floating frames with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, vector `Painter` icons, `egui::Area`-backed wheel-scrollable overflow menus, rich right-click tab context menu with `Dock Back`/`Unzoom`/`Close Other Tabs`/`Close Tabs to the Right`, `arm_pane_drag`, external data drag APIs, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 persistence, `wasm32` support) plus programmatic OS Pop-Out windows via `show_viewport_immediate` with `PopOutCloseBehavior::CloseWithMain` and `ActivateSurface`/`FocusItem` viewport focus routing.
+  - **Opt-in live OS tear-off (`feature = "native-multiview"`)**: implement `NativeViewportHandles` on top of `dockspace_os` from either zero-fork `winit` + `egui-winit` or `eframe 0.38` with the optional ~85-line (`+83/-2`) [`patches/eframe-0.38-viewport-handles.patch`](patches/eframe-0.38-viewport-handles.patch) via `scripts/apply_eframe_patch.py` and `integration/eframe-multiview-demo`.
+- **Schema v4 flat-arena `DockDocument` persistence (`schema_version = 4`)**:
+  - Replaces recursive nested JSON trees with an indexed flat node arena serialized and deserialized iteratively (zero recursion stack overflow on 200+-level trees, ~16x smaller compact JSON), strict typed `PersistenceError` validation (`UnsupportedVersion`, `CycleDetected`, `AliasedNodeRef`, `InvalidNodeRef`, etc.) with atomic rollback on error, durable `ExternalKey` placeholder preservation, and DPI/coordinate-space-aware `ViewportPlacement` (maximized/minimized state preservation and disconnected-monitor work-area clamping).
+- **Thin zero-fork OS helper `dockspace_os`**: Isolates minimal lifetime-bound `raw-window-handle::WindowHandle<'_>` desktop cursor, monitor work-area/DPI, Z-order hit-testing, window positioning, and hit-test-passthrough primitives (`Win32`, `AppKit`, optional `X11`, with graceful fallback on Wayland/WASM).
+- **Opt-in pure-math chrome solver `dockspace_chrome`**: Extracted `SolvedTabStrip` and `SolvedPopupMenu` for host frameworks without native tab bars (used in production by `egui_dockspace` and `integration/ratatui-demo`).
+- **Unified `Dockspace` controller & core capabilities**: Consolidates layout solving, sizing constraints (`PaneSizing`, `PreferCentral`, `Adjacent`/`Outward`, `Clip`/`Compress`), N-ary `Split`, Fixed & Auto shared-track `Grid`, multi-arm `SplitterJunction`s, bare `Pane`s, nested `Layout` tabs, collapsible `EdgeDock` drawers, contained floating frames, `Dockspace::dock_back_to_primary`, external data drag (`AnyDrag`), deferred async `ClosePlan`/`CloseToken` approval, analytic spring/bezier `motion`, RTL mirroring, and `DockEffect` multiview lifecycles behind one cohesive `#![forbid(unsafe_code)]` API with only `thiserror` (+ optional `serde`/`serde_json`).
 
 ### Changed
 
 - Migrated `integration/ratatui-demo` onto `dockspace v0.3.0` + `dockspace_chrome`.
+- Upgraded `DockDocument` persistence to flat-arena Schema v4 (`DOCK_DOCUMENT_SCHEMA_VERSION = 4`), removing legacy recursive Schema v3 payloads.
+
+### Removed
+
+- Removed the abandoned `open-gpui` harness (`integration/gpui-harness`) and legacy forked-upstream `egui`/`winit` workspace crates (`egui_dockspace_native`, `dockspace_winit`, `dockspace_host_conformance`, and associated `integration/egui-*` harnesses).
+- Removed core-owned tab text measurement, popup menu chrome, and multi-phase immediate-mode presentation-settlement ceremony (`LogicalHost`, `LogicalPresentationToken`, `SurfacePresentationResult`).
 
 ## [0.2.1] - 2026-12-01
 
@@ -125,7 +133,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Latias94/dockspace/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Latias94/dockspace/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Latias94/dockspace/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/dockspace/releases/tag/v0.1.0

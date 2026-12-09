@@ -1917,7 +1917,7 @@ impl EguiDockWorkspace {
             }
         }
 
-        // Paint & handle container action buttons (Float, Pop Out, Zoom).
+        // Paint & handle container action buttons (Collapse, Dock Back, Float, Pop Out, Zoom).
         if action_count > 0 && header_logical.width() > action_w + 40.0 {
             let mut cursor_x = match self.direction {
                 LayoutDirection::Ltr => header_logical.max().x() - action_w,

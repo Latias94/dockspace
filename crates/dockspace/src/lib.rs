@@ -2,9 +2,53 @@
 //!
 //! `dockspace` owns spatial topology, sizing constraints, 5-way drop-guide targeting,
 //! collapsible edge docks, temporary zoom, contained floating windows, deferred async close
-//! approval, analytic spring/tween layout motion, external-key persistence, and a clean
-//! Dear ImGui-style multi-viewport protocol — while leaving widget rendering, chrome skinning,
-//! popups, focus, and text shaping to the host UI framework (such as `gpui-kit`, `egui`, or `ratatui`).
+//! approval, analytic spring/tween layout motion, Schema v4 flat-arena external-key persistence,
+//! and a Dear ImGui-style multi-viewport protocol — while leaving widget rendering, chrome
+//! skinning, popups, focus, and text shaping to the host UI framework (such as `gpui-kit`,
+//! `egui`, or `ratatui`).
+//!
+//! # Architecture
+//!
+//! - [`Dockspace`] is the single authoritative controller: fallible layout mutations stage changes
+//!   on a clone and commit atomically, emitting UI-facing [`DockEvent`]s and host window lifecycle
+//!   [`DockEffect`]s.
+//! - [`LayoutMetrics`] bridges host chrome measurements (`PaneSizing`, `ChromeInsets`, floating
+//!   title heights) into synchronous 0-frame-lag [`Dockspace::solve`] / [`Dockspace::solve_frame`]
+//!   calls returning a complete [`SurfaceLayout`].
+//! - Zero GUI, GPU, OS, or async runtime dependencies (`#![forbid(unsafe_code)]`, only `thiserror`
+//!   plus optional `serde` / `serde_json`).
+//!
+//! # Feature flags
+//!
+//! - `motion` *(default)*: analytic spring and cubic-bezier layout/overlay transitions (`motion` module).
+//! - `multiview` *(default)*: cross-window desktop drag and monitor snapshots (`multiview` module).
+//! - `serde`: Schema v4 flat-arena `DockDocument` JSON persistence (`persistence` module).
+//!
+//! # Quickstart
+//!
+//! ```
+//! use dockspace::{
+//!     Axis, DefaultMetrics, DockLayout, DockNode, DockPolicy, Dockspace, ItemId, LayoutDirection,
+//!     LogicalRect, MAIN_SURFACE,
+//! };
+//!
+//! let layout = DockLayout::single(
+//!     DockNode::equal_split(
+//!         Axis::Horizontal,
+//!         [
+//!             DockNode::central_tabs([ItemId::new(1)]),
+//!             DockNode::tabs([ItemId::new(2)]),
+//!         ],
+//!     )
+//!     .expect("valid split"),
+//! );
+//! let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).expect("workspace");
+//! let bounds = LogicalRect::new(0.0, 0.0, 1280.0, 720.0).expect("bounds");
+//! let solved = ds
+//!     .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+//!     .expect("solved layout");
+//! assert_eq!(solved.main.expect("main tree").panes.len(), 2);
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

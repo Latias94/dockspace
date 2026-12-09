@@ -7,6 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://frankorz.com/dockspace/"
+readme = "README.md"
+keywords = ["docking", "windowing", "multiview", "raw-window-handle", "gui"]
+categories = ["gui", "os"]
 
 [dependencies]
 dockspace = { workspace = true, default-features = false, features = ["multiview"] }

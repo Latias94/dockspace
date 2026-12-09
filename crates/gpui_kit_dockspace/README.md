@@ -1,14 +1,14 @@
 # `gpui_kit_dockspace` (`v0.3.0`)
 
-Flagship zero-fork GPUI + [`gpui-kit`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`).
+Flagship zero-fork GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
 
 ## Highlights
 
-- **Dual GPUI backend**: supports both `gpui-pre` (default) and `gpui-fast` transparently via `gpui-kit`.
+- **Dual GPUI backend (`gpui-kit 0.13`)**: supports both `gpui-pre 0.3.16` (default) and `gpui-fast 0.1.22` transparently via `gpui-kit`.
 - **Zero-frame resize lag**: solves `dockspace::SurfaceLayout` directly inside `gpui::Element::prepaint` using exact current frame `Bounds<Pixels>`.
-- **Native `gpui-component` chrome & custom skins**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin` with localizable `DockSkinLabels`, optional zoom/actions toggles, `cx.theme().shadow` respect, per-container `tab_bar_height_for`, `render_missing_panel`, and `render_edge_dock_handle`).
+- **Native `gpui-component` chrome & custom skins**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin` with localizable `DockSkinLabels`, optional zoom/actions toggles, `cx.theme().shadow` respect, per-container `tab_bar_height_for`, `render_empty_central` / `render_empty_surface` muted hints, `render_missing_panel`, and `render_edge_dock_handle`).
 - **Real measured tab slots & modal safety**: measures exact prepainted tab & suffix rects via `TabSlotRecorder`, clips panes and floating frames with `Window::with_content_mask`, blocks `ScrollEvent`/`PinchEvent` during drag/resize, cancels gestures on `Escape`/blur/right-click/lost-button, and exposes `surface_origin` + `occlusion_bounds` for host canvas overlays.
-- **Zero-fork multi-window & live OS tear-off**: idempotent programmatic Pop-Out / Dock-Back with `PopOutWindowFactory` host customization, automatic recovery on window-open errors, `DockPanel::focus_handle` focus routing, and optional `native-multiview` live desktop tear-off over `dockspace_os`.
+- **Race-safe async multi-window & live OS tear-off**: handles `gpui-kit 0.13`'s asynchronous `open_window` with generation-guarded cancellation and in-flight effect coalescing, provides one-click **Dock Back to Main Window** (`dock_surface_back_to_primary`) in pop-out tab bars and menus, supports `PopOutWindowFactory` customization, `close_all_pop_out_windows`, startup pop-out spawning, force-close orphan recovery, `DockPanel::focus_handle` focus routing, and optional `native-multiview` live desktop tear-off over `dockspace_os`.
 
 ## Cargo Features
 
@@ -20,15 +20,15 @@ gpui_kit_dockspace = { version = "0.3.0", features = ["motion", "serde", "native
 gpui_kit_dockspace = { version = "0.3.0", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
-Available features:
-
-- `gpui-pre` *(default)*: Upstream GPUI backend via `gpui-kit/gpui-pre`.
-- `gpui-fast`: GPUI Fast backend via `gpui-kit/gpui-fast` (use with `default-features = false`).
-- `motion` *(default)*: Smooth analytic spring/bezier transitions, automatically synced with `cx.reduce_motion()`.
-- `serde`: Enables `DockWorkspace::save_document`, `load_document`, and `load_document_with_policy`.
-- `x11`: Forwards X11 support to `dockspace_os` and `gpui-kit` on Linux.
-- `native-multiview`: Enables live desktop tear-off via `dockspace_os` (includes `x11` on Linux).
-- `test-support`: Enables `gpui_kit::TestSupportExt::test_support()` hooks across interactive chrome elements.
+| Feature | Default | Description |
+| --- | --- | --- |
+| `gpui-pre` | Yes | Upstream GPUI backend (`gpui-pre 0.3.16`) via `gpui-kit/gpui-pre` |
+| `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.22`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
+| `motion` | Yes | Smooth analytic spring/bezier transitions synced with `cx.reduce_motion()` |
+| `serde` | No | Schema v4 flat-arena `DockWorkspace::save_document`, `load_document`, and `load_document_with_policy` |
+| `x11` | No | Forwards X11 support to `dockspace_os` and `gpui-kit` on Linux |
+| `native-multiview` | No | Enables live desktop tear-off via `dockspace_os` (includes `x11` on Linux) |
+| `test-support` | No | Enables `gpui_kit::TestSupportExt::test_support()` hooks across interactive chrome elements |
 
 ## Run the Showcase
 
@@ -39,3 +39,7 @@ cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,s
 # gpui-fast backend
 cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 ```
+
+## License
+
+Dual-licensed under MIT or Apache-2.0.
