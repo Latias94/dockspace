@@ -417,7 +417,7 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
             RootId::new(10),
             DockNode::tabs([ITEM_EXPLORER, ITEM_OUTLINE]),
         ),
-        248.0,
+        276.0,
     )
     .with_collapsed_strip(26.0);
 

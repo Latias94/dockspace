@@ -8,15 +8,15 @@ use std::time::Duration;
 use dockspace::{
     Axis, CloseDecision, ClosePolicy, CloseResolution, CloseToken, DesktopDragInput, DockLayout,
     DockNode, DockPolicy, DockRoot, DockSide, DockSurface, DragSource, DropZone, EdgeDockSpec,
-    GridShape, ItemId, LogicalRect, MAIN_ROOT, MAIN_SURFACE, MonitorWorkArea, NodeId,
-    PhysicalPoint, PhysicalRect, ResizeEdge, RootId, ScaleFactor, SurfaceId, SurfaceKind, TabKey,
-    ViewportSnapshot,
+    FloatingId, FloatingSpec, GridShape, ItemId, LogicalRect, MAIN_ROOT, MAIN_SURFACE,
+    MonitorWorkArea, NodeId, PhysicalPoint, PhysicalRect, ResizeEdge, RootId, ScaleFactor,
+    SurfaceId, SurfaceKind, TabKey, ViewportSnapshot,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
 use egui::{
-    Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2,
-    ViewportCommand, ViewportEvent, ViewportId, WidgetText,
+    Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
+    Rect, Vec2, ViewportCommand, ViewportEvent, ViewportId, WidgetText,
 };
 use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior, surface_viewport_id};
 
@@ -24,6 +24,8 @@ struct TestViewer {
     titles: BTreeMap<ItemId, String>,
     dirty: BTreeSet<ItemId>,
     non_closable: BTreeSet<ItemId>,
+    scrollable: BTreeSet<ItemId>,
+    scroll_offsets: BTreeMap<ItemId, f32>,
     rendered_items: Vec<ItemId>,
     empty_central_hits: usize,
     pending_tokens: Vec<(ItemId, CloseToken)>,
@@ -39,6 +41,8 @@ impl TestViewer {
             titles,
             dirty: BTreeSet::new(),
             non_closable: BTreeSet::new(),
+            scrollable: BTreeSet::new(),
+            scroll_offsets: BTreeMap::new(),
             rendered_items: Vec::new(),
             empty_central_hits: 0,
             pending_tokens: Vec::new(),
@@ -58,7 +62,20 @@ impl PaneViewer for TestViewer {
     fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
         self.rendered_items.push(item);
         let label = self.titles.get(&item).map_or("Pane", String::as_str);
-        ui.label(label);
+        if self.scrollable.contains(&item) {
+            let out = egui::ScrollArea::vertical()
+                .id_salt(("test_scroll_pane", item.get()))
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    for row in 0..80 {
+                        ui.label(format!("{label} line {row}"));
+                    }
+                });
+            self.scroll_offsets
+                .insert(item, out.state.clamped_offset().y);
+        } else {
+            ui.label(label);
+        }
     }
 
     fn empty_central_ui(&mut self, ui: &mut egui::Ui, _surface: SurfaceId, _tabs_node: NodeId) {
@@ -161,6 +178,77 @@ impl HeadlessHarness {
         });
         out.textures_delta.clear();
         out
+    }
+
+    fn step_surface(
+        &mut self,
+        surface: SurfaceId,
+        ws: &mut EguiDockWorkspace,
+        viewer: &mut TestViewer,
+        mut events: Vec<Event>,
+        modifiers: Modifiers,
+        dt_secs: f64,
+    ) -> FullOutput {
+        self.time += dt_secs;
+        viewer.rendered_items.clear();
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let mut input = RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            predicted_dt: dt_secs.max(1.0 / 60.0) as f32,
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        if let Some(root_vp) = input.viewports.get_mut(&ViewportId::ROOT) {
+            root_vp.inner_rect = Some(self.screen);
+            root_vp.outer_rect = Some(self.screen);
+            root_vp.focused = Some(true);
+            root_vp.native_pixels_per_point = Some(1.0);
+        }
+        let mut out = self.ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ws.show_surface(surface, ui, viewer);
+                });
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn right_click(&mut self, ws: &mut EguiDockWorkspace, viewer: &mut TestViewer, pos: Pos2) {
+        self.step(
+            ws,
+            viewer,
+            vec![Event::PointerMoved(pos)],
+            Modifiers::NONE,
+            1.0 / 60.0,
+        );
+        self.step(
+            ws,
+            viewer,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            1.0 / 60.0,
+        );
+        self.step(
+            ws,
+            viewer,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            1.0 / 60.0,
+        );
     }
 
     fn step_idle(&mut self, ws: &mut EguiDockWorkspace, viewer: &mut TestViewer) -> FullOutput {
@@ -1581,4 +1669,691 @@ fn empty_central_anchor_invokes_empty_central_ui_and_accepts_redock() {
         ws.dockspace().item_location(side).map(|l| l.node),
         Some(central_node)
     );
+}
+
+#[test]
+fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
+    let editor = ItemId::new(1);
+    let preview = ItemId::new(2);
+    let explorer = ItemId::new(3);
+    let left_edge = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::new(10), DockNode::tabs([explorer])),
+        260.0,
+    )
+    .with_collapsed_strip(24.0);
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([editor, preview])),
+    )
+    .with_edge_dock(left_edge);
+    let mut ws = EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default())
+        .expect("workspace");
+    let mut viewer = TestViewer::new(&[
+        (editor, "Editor"),
+        (preview, "Preview"),
+        (explorer, "Explorer"),
+    ]);
+    let mut h = HeadlessHarness::new(1000.0, 640.0);
+
+    h.step_idle(&mut ws, &mut viewer);
+    let edge = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .edge_docks
+        .iter()
+        .find(|d| d.side == DockSide::Left)
+        .expect("left edge dock");
+    assert!(edge.open);
+    // Open EdgeDock action buttons in LTR order: [Collapse, Float, PopOut, Zoom] (each 20pt wide).
+    let edge_hdr = edge.tree.as_ref().unwrap().tabs[0]
+        .header_bounds
+        .expect("edge header");
+    let collapse_btn = Pos2::new(
+        (edge_hdr.max().x() - 70.0) as f32,
+        edge_hdr.center().y() as f32,
+    );
+    h.click(&mut ws, &mut viewer, collapse_btn);
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    let collapsed = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .edge_docks
+        .iter()
+        .find(|d| d.side == DockSide::Left)
+        .unwrap();
+    assert!(
+        !collapsed.open,
+        "clicking open EdgeDock collapse chevron must collapse drawer"
+    );
+
+    // Pop out `Preview` into a separate OS surface, render it, and click its DockBack button!
+    let central_node = main_tree(&ws).tabs[0].node;
+    let pop_sid = ws
+        .dockspace_mut()
+        .pop_out(
+            DragSource::Tab {
+                tabs: central_node,
+                key: TabKey::Item(preview),
+            },
+            None,
+            Some("Preview".to_owned()),
+        )
+        .expect("pop out");
+    let mut pop_h = HeadlessHarness::new(560.0, 420.0);
+    pop_h.step_surface(
+        pop_sid,
+        &mut ws,
+        &mut viewer,
+        Vec::new(),
+        Modifiers::NONE,
+        0.016,
+    );
+    let pop_hdr = ws.last_layout(pop_sid).unwrap().main.as_ref().unwrap().tabs[0]
+        .header_bounds
+        .expect("pop header");
+    // Single-tab PopOut action buttons in LTR order: [DockBack, Float, Zoom] (each 20pt wide).
+    let dock_back_btn = Pos2::new(
+        (pop_hdr.max().x() - 50.0) as f32,
+        pop_hdr.center().y() as f32,
+    );
+    pop_h.step_surface(
+        pop_sid,
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(dock_back_btn)],
+        Modifiers::NONE,
+        0.016,
+    );
+    pop_h.step_surface(
+        pop_sid,
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: dock_back_btn,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    pop_h.step_surface(
+        pop_sid,
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: dock_back_btn,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(
+        ws.dockspace().surface_kind(pop_sid),
+        None,
+        "clicking PopOut DockBack button must close pop-out surface"
+    );
+    assert_eq!(
+        ws.dockspace()
+            .item_location(preview)
+            .map(|l| (l.surface, l.node)),
+        Some((MAIN_SURFACE, central_node)),
+        "PopOut DockBack button must merge tab back into primary central anchor"
+    );
+
+    // Programmatic helper `dock_surface_back` works identically.
+    let pop2 = ws
+        .dockspace_mut()
+        .pop_out(
+            DragSource::Tab {
+                tabs: central_node,
+                key: TabKey::Item(preview),
+            },
+            None,
+            None,
+        )
+        .expect("pop2");
+    ws.dock_surface_back(pop2).expect("dock_surface_back");
+    assert_eq!(ws.dockspace().surface_kind(pop2), None);
+    assert_eq!(
+        ws.dockspace().item_location(preview).map(|l| l.surface),
+        Some(MAIN_SURFACE)
+    );
+}
+
+#[test]
+fn contained_floating_internal_splitter_and_4way_junction_are_draggable() {
+    let main_item = ItemId::new(1);
+    let f1 = ItemId::new(10);
+    let f2 = ItemId::new(11);
+    let f3 = ItemId::new(12);
+    let f4 = ItemId::new(13);
+    let two = NonZeroUsize::new(2).unwrap();
+    let float_grid = DockNode::grid(
+        GridShape::Fixed {
+            rows: two,
+            columns: two,
+        },
+        [
+            DockNode::tabs([f1]),
+            DockNode::tabs([f2]),
+            DockNode::tabs([f3]),
+            DockNode::tabs([f4]),
+        ],
+    )
+    .expect("floating 2x2 grid");
+    let floating = FloatingSpec::new(
+        FloatingId::new(7),
+        DockRoot::new(RootId::new(70), float_grid).with_title("Grid Float"),
+        LogicalRect::new(80.0, 60.0, 560.0, 420.0).unwrap(),
+    );
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([main_item])),
+    )
+    .with_floating(floating);
+    let mut ws = EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default())
+        .expect("workspace");
+    let mut viewer = TestViewer::new(&[
+        (main_item, "Main"),
+        (f1, "TL"),
+        (f2, "TR"),
+        (f3, "BL"),
+        (f4, "BR"),
+    ]);
+    let mut h = HeadlessHarness::new(1000.0, 640.0);
+
+    h.step_idle(&mut ws, &mut viewer);
+    let fl = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+    let tl_before = fl
+        .tree
+        .tabs
+        .iter()
+        .find(|t| t.selected == Some(TabKey::Item(f1)))
+        .unwrap()
+        .bounds;
+    let j_pos = rect_center(fl.tree.junctions[0].hit_bounds);
+    let j_end = Pos2::new(j_pos.x + 70.0, j_pos.y + 45.0);
+
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(j_pos)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: j_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(j_end)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(
+        ws.dockspace().is_resizing(),
+        "dragging internal 4-way junction inside a contained floating window must enter resizing"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: j_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+    let tl_after = ws.last_layout(MAIN_SURFACE).unwrap().contained[0]
+        .tree
+        .tabs
+        .iter()
+        .find(|t| t.selected == Some(TabKey::Item(f1)))
+        .unwrap()
+        .bounds;
+    assert!(
+        tl_after.width() > tl_before.width() + 40.0
+            && tl_after.height() > tl_before.height() + 25.0,
+        "floating internal 4-way junction drag must resize both axes (before={tl_before:?}, after={tl_after:?})"
+    );
+}
+
+#[test]
+fn overflow_popup_menu_blocks_click_through_and_scrolls_with_wheel() {
+    let top_items: Vec<ItemId> = (1..=16).map(ItemId::new).collect();
+    let bot_a = ItemId::new(100);
+    let bot_b = ItemId::new(101);
+    let split = DockNode::split(
+        Axis::Vertical,
+        [
+            (DockNode::tabs(top_items.clone()), 0.14),
+            (DockNode::tabs([bot_a, bot_b]), 0.86),
+        ],
+    )
+    .expect("vertical split");
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(split), DockPolicy::default())
+        .expect("workspace");
+    let mut titles: Vec<(ItemId, String)> = top_items
+        .iter()
+        .map(|&id| (id, format!("Very Long Tab Title #{}", id.get())))
+        .collect();
+    titles.push((bot_a, "Bottom A".to_owned()));
+    titles.push((bot_b, "Bottom B Wide Tab".to_owned()));
+    let mut viewer = TestViewer::new(&[]);
+    for (id, t) in titles {
+        viewer.titles.insert(id, t);
+    }
+    viewer.scrollable.insert(bot_a);
+    let mut h = HeadlessHarness::new(520.0, 480.0);
+
+    h.step_idle(&mut ws, &mut viewer);
+    let top_node = main_tree(&ws).tabs[0].node;
+    let bot_node = main_tree(&ws).tabs[1].node;
+    let overflow_btn = ws
+        .last_tab_strip(MAIN_SURFACE, top_node)
+        .expect("top strip")
+        .overflow_menu
+        .expect("overflow menu button must appear when 16 long tabs overflow");
+    let overflow_pos = rect_center(overflow_btn);
+
+    // Open overflow popup menu.
+    h.click(&mut ws, &mut viewer, overflow_pos);
+    h.step_idle(&mut ws, &mut viewer);
+
+    // Scroll inside the open popup with mouse wheel -> popup scrolls down without scrolling bot_a below!
+    let popup_hover = Pos2::new((overflow_pos.x - 40.0).max(40.0), overflow_pos.y + 80.0);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(popup_hover)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let bot_scroll_before = viewer.scroll_offsets.get(&bot_a).copied().unwrap_or(0.0);
+    for _ in 0..4 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![
+                Event::PointerMoved(popup_hover),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -140.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+            Modifiers::NONE,
+            0.05,
+        );
+    }
+    let bot_scroll_after = viewer.scroll_offsets.get(&bot_a).copied().unwrap_or(0.0);
+    assert!(
+        (bot_scroll_after - bot_scroll_before).abs() < 0.5,
+        "mouse wheel inside overflow popup must not leak to underlying ScrollArea (before={bot_scroll_before}, after={bot_scroll_after})"
+    );
+
+    // Click near bottom of the scrolled popup (overlapping the bottom container!) -> selects a late top tab
+    // (proving wheel scroll moved the list!) and MUST NOT click-through to activate `bot_b`!
+    let popup_row_click = Pos2::new(popup_hover.x, overflow_pos.y + 220.0);
+    h.click(&mut ws, &mut viewer, popup_row_click);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let top_selected = main_tree(&ws)
+        .tabs
+        .iter()
+        .find(|t| t.node == top_node)
+        .unwrap()
+        .selected;
+    let bot_selected = main_tree(&ws)
+        .tabs
+        .iter()
+        .find(|t| t.node == bot_node)
+        .unwrap()
+        .selected;
+    assert_eq!(
+        bot_selected,
+        Some(TabKey::Item(bot_a)),
+        "clicking inside overflow popup must not click-through to underlying tab bar"
+    );
+    assert!(
+        matches!(top_selected, Some(TabKey::Item(id)) if id.get() >= 10),
+        "wheel-scrolling overflow popup must reveal and select lower tabs, got {top_selected:?}"
+    );
+}
+
+#[test]
+fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
+    let t1 = ItemId::new(1);
+    let t2 = ItemId::new(2);
+    let t3 = ItemId::new(3);
+    let t4 = ItemId::new(4);
+    let t5 = ItemId::new(5);
+    let layout = DockLayout::single(DockNode::tabs([t1, t2, t3, t4, t5]));
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
+    let mut viewer = TestViewer::new(&[
+        (t1, "One"),
+        (t2, "Pinned"),
+        (t3, "Three"),
+        (t4, "Four"),
+        (t5, "Five"),
+    ]);
+    viewer.non_closable.insert(t2);
+    let mut h = HeadlessHarness::new(960.0, 640.0);
+    h.ctx.set_embed_viewports(false);
+    Context::set_immediate_viewport_renderer(|ctx, mut immediate| {
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut child_input = RawInput {
+            viewport_id: immediate.ids.this,
+            screen_rect: Some(vp_rect),
+            focused: false,
+            ..Default::default()
+        };
+        let vp_info = child_input.viewports.entry(immediate.ids.this).or_default();
+        vp_info.inner_rect = Some(vp_rect);
+        vp_info.outer_rect = Some(vp_rect);
+        vp_info.focused = Some(false);
+        vp_info.native_pixels_per_point = Some(1.0);
+        let mut out = ctx.run_ui(child_input, |ui| {
+            (immediate.viewport_ui_cb)(ui);
+        });
+        out.textures_delta.clear();
+    });
+
+    h.step_idle(&mut ws, &mut viewer);
+    let tabs_node = main_tree(&ws).tabs[0].node;
+
+    // 1. Right-click `t3` -> click "Close Tabs to the Right" -> closes t4 & t5, keeps t1, t2, t3.
+    let t3_pos = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(t3));
+    h.right_click(&mut ws, &mut viewer, t3_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    // Context menu buttons for normal tab in order:
+    // Float in Window, Pop Out to OS Window, separator, Close, Close Other Tabs, Close Tabs to the Right.
+    // Click near the bottom button of the popup menu!
+    let close_right_pos = Pos2::new(t3_pos.x + 60.0, t3_pos.y + 118.0);
+    h.click(&mut ws, &mut viewer, close_right_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.dockspace().is_item_open(t1));
+    assert!(ws.dockspace().is_item_open(t2));
+    assert!(ws.dockspace().is_item_open(t3));
+    assert!(
+        !ws.dockspace().is_item_open(t4),
+        "t4 should close via Close Tabs to the Right"
+    );
+    assert!(
+        !ws.dockspace().is_item_open(t5),
+        "t5 should close via Close Tabs to the Right"
+    );
+
+    // 2. Right-click `t3` again -> click "Close Other Tabs" -> closes t1 while keeping t3 and non-closable t2!
+    let t3_pos2 = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(t3));
+    h.right_click(&mut ws, &mut viewer, t3_pos2);
+    h.step_idle(&mut ws, &mut viewer);
+    // Buttons now: Float, Pop Out, separator, Close, Close Other Tabs (no right tabs left).
+    let close_other_pos = Pos2::new(t3_pos2.x + 60.0, t3_pos2.y + 96.0);
+    h.click(&mut ws, &mut viewer, close_other_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        !ws.dockspace().is_item_open(t1),
+        "t1 should close via Close Other Tabs"
+    );
+    assert!(
+        ws.dockspace().is_item_open(t2),
+        "non-closable t2 must survive Close Other Tabs"
+    );
+    assert!(ws.dockspace().is_item_open(t3));
+
+    // 3. Pop out `t3` -> selecting `t3` emits `ActivateSurface` / `FocusItem` -> ViewportCommand::Focus!
+    let pop_sid = ws
+        .dockspace_mut()
+        .pop_out(
+            DragSource::Tab {
+                tabs: tabs_node,
+                key: TabKey::Item(t3),
+            },
+            None,
+            Some("Three".to_owned()),
+        )
+        .expect("pop out");
+    h.step_idle(&mut ws, &mut viewer);
+    let pop_node = ws.dockspace().item_location(t3).unwrap().node;
+    ws.dockspace_mut()
+        .select_tab(pop_node, TabKey::Item(t3))
+        .expect("select pop tab");
+    let out = h.step_idle(&mut ws, &mut viewer);
+    let pop_viewport_id = surface_viewport_id(pop_sid, MAIN_SURFACE);
+    let pop_cmds = out
+        .viewport_output
+        .get(&pop_viewport_id)
+        .map_or(&[][..], |vo| vo.commands.as_slice());
+    assert!(
+        pop_cmds.contains(&ViewportCommand::Focus),
+        "DockEffect::ActivateSurface/FocusItem must emit ViewportCommand::Focus (cmds={pop_cmds:?})"
+    );
+}
+
+#[test]
+fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
+    let bare = ItemId::new(1);
+    let scrollable = ItemId::new(2);
+    let other = ItemId::new(3);
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(bare), DockNode::tabs([scrollable, other])],
+    )
+    .expect("split");
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(split), DockPolicy::default())
+        .expect("workspace");
+    let mut viewer = TestViewer::new(&[
+        (bare, "Bare Pane"),
+        (scrollable, "Scrollable Log"),
+        (other, "Other"),
+    ]);
+    viewer.scrollable.insert(scrollable);
+    let mut h = HeadlessHarness::new(1000.0, 600.0);
+
+    h.step_idle(&mut ws, &mut viewer);
+    let right_tabs = main_tree(&ws).tabs[0].node;
+    let right_content = rect_center(main_tree(&ws).tabs[0].content_bounds);
+
+    // 1. Normal wheel scrolling moves ScrollArea offset (hover first so egui registers pointer over ScrollArea).
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(right_content)],
+        Modifiers::NONE,
+        0.016,
+    );
+    for _ in 0..3 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![
+                Event::PointerMoved(right_content),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -120.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+            Modifiers::NONE,
+            0.05,
+        );
+    }
+    let scrolled_y = viewer
+        .scroll_offsets
+        .get(&scrollable)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        scrolled_y > 10.0,
+        "sanity: ScrollArea scrolls normally (offset={scrolled_y})"
+    );
+
+    // 2. While a drag is active, MouseWheel over `scrollable` MUST NOT change its scroll offset!
+    let other_pos = tab_body_center(&ws, MAIN_SURFACE, right_tabs, TabKey::Item(other));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(other_pos)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: other_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(right_content),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -180.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(ws.dockspace().is_dragging());
+    let scrolled_during_drag = viewer
+        .scroll_offsets
+        .get(&scrollable)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (scrolled_during_drag - scrolled_y).abs() < 0.5,
+        "MouseWheel during active drag must be blocked from scrolling pane ScrollArea (before={scrolled_y}, during={scrolled_during_drag})"
+    );
+    let _ = ws.cancel_active_gestures();
+    h.step_idle(&mut ws, &mut viewer);
+
+    // 3. `arm_pane_drag` enables dragging a bare `DockNode::Pane` without a tab bar!
+    let bare_start = Pos2::new(120.0, 80.0);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: bare_start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    ws.arm_pane_drag(MAIN_SURFACE, bare, bare_start, "Bare Pane");
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(right_content)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(
+        ws.dockspace().is_dragging(),
+        "arm_pane_drag must promote into active drag"
+    );
+    let bottom_btn = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .guide_clusters
+        .iter()
+        .flat_map(|cl| cl.buttons.iter())
+        .find(|b| b.zone == DropZone::Bottom)
+        .map(|b| rect_center(b.bounds))
+        .expect("Bottom guide button");
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(bottom_btn)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: bottom_btn,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    let bare_bounds = main_tree(&ws)
+        .panes
+        .iter()
+        .find(|p| p.item == bare)
+        .map(|p| p.layout_bounds)
+        .or_else(|| {
+            main_tree(&ws)
+                .tabs
+                .iter()
+                .find(|t| t.selected == Some(TabKey::Item(bare)))
+                .map(|t| t.bounds)
+        })
+        .expect("bare docked");
+    assert!(
+        bare_bounds.y() > 200.0,
+        "bare pane should have docked into bottom split, got {bare_bounds:?}"
+    );
+
+    // 4. External data drag shows live drop overlay and returns resolved target without mutating layout.
+    let items_before = ws.dockspace().all_items();
+    ws.begin_external_drag(MAIN_SURFACE, "texture.png")
+        .expect("begin external drag");
+    assert!(ws.is_external_dragging());
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(500.0, 150.0))],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(ws.last_layout(MAIN_SURFACE).unwrap().overlay.is_some());
+    assert!(ws.last_external_drop_target().is_some());
+    let final_target = ws.finish_external_drag();
+    assert!(final_target.is_some());
+    assert!(!ws.is_external_dragging());
+    assert_eq!(ws.dockspace().all_items(), items_before);
 }

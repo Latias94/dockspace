@@ -252,6 +252,8 @@ pub struct TabBarRenderContext<'a> {
     pub can_float_member: &'a dyn Fn(TabKey) -> bool,
     /// Whether the member can move to a separate OS window.
     pub can_pop_out_member: &'a dyn Fn(TabKey) -> bool,
+    /// Whether this tab container lives in a pop-out OS window whose contents can be docked back into the primary surface.
+    pub can_dock_surface_back: bool,
     /// Whether every item in the container can be dragged together.
     pub can_drag_group: bool,
     /// Unified zoomability flag combining core policy and [`crate::DockPanel::zoomable`].
@@ -442,13 +444,25 @@ pub trait DockChromeSkin: 'static {
     }
 
     /// Renders the main area of a surface that has no main root.
+    ///
+    /// By default renders a subtle centered `"Drag a panel here to dock"` prompt so empty
+    /// docking targets remain recognizable. Override to render a welcome screen or a plain
+    /// transparent `div().size_full().into_any_element()`.
     fn render_empty_surface(
         &self,
         _surface: SurfaceId,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
-        div().size_full().into_any_element()
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Drag a panel here to dock")
+            .into_any_element()
     }
 
     /// Renders a single split/grid divider line.
@@ -531,6 +545,8 @@ pub struct DockSkinLabels {
     pub list_tabs: SharedString,
     /// Tooltip to dock a contained floating window back into layout (`Dock into Layout (or Alt+Drag)`).
     pub dock_back: SharedString,
+    /// Tooltip & menu action to dock a pop-out OS window back into the main window (`Dock Back to Main Window`).
+    pub dock_back_to_main: SharedString,
     /// Tooltip to collapse an open collapsible edge dock (`Collapse Dock`).
     pub collapse_dock: SharedString,
     /// Tooltip to close a contained floating window (`Close Floating Window`).
@@ -573,6 +589,7 @@ impl Default for DockSkinLabels {
             close_other_tabs: "Close Other Tabs".into(),
             list_tabs: "List Tabs".into(),
             dock_back: "Dock into Layout (or Alt+Drag)".into(),
+            dock_back_to_main: "Dock Back to Main Window".into(),
             collapse_dock: "Collapse Dock".into(),
             close_floating_window: "Close Floating Window".into(),
             side_left: "Left".into(),
@@ -1255,6 +1272,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let ws_ctx = ctx.workspace.clone();
             let labels_ctx = self.labels.clone();
             let can_zoom_ctx = ctx.can_zoom_container;
+            let can_dock_surface_back_ctx = ctx.can_dock_surface_back;
             let is_zoomed_ctx = ctx.tabs.is_zoomed;
             let metas_ctx = tab_metas.clone();
             bar = bar.context_menu(move |tab_idx, mut menu, window, cx| {
@@ -1274,6 +1292,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     if !menu.is_empty()
                         && (*can_close
                             || has_other_closable
+                            || can_dock_surface_back_ctx
                             || *can_float
                             || *can_pop_out
                             || can_zoom_ctx)
@@ -1307,9 +1326,21 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     );
                 }
                 if (*can_close || has_other_closable)
-                    && (*can_float || *can_pop_out || can_zoom_ctx)
+                    && (can_dock_surface_back_ctx || *can_float || *can_pop_out || can_zoom_ctx)
                 {
                     menu = menu.separator();
+                }
+                if can_dock_surface_back_ctx {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.dock_back_to_main.clone())
+                            .icon(Icon::default().data(DOCK_BACK_SVG))
+                            .on_click(move |_, _window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    let _ = ws.dock_surface_back_to_primary(surface, cx);
+                                });
+                            }),
+                    );
                 }
                 if *can_float {
                     let ws = ws_ctx.clone();
@@ -1535,6 +1566,23 @@ impl DockChromeSkin for GpuiKitDockSkin {
             }
         }
 
+        if ctx.can_dock_surface_back {
+            let ws_dock_back = ctx.workspace.clone();
+            suffix = suffix.child(
+                Button::new(("dockspace-surface-dockback", node_id.get()))
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(Icon::default().data(DOCK_BACK_SVG))
+                    .tooltip(self.labels.dock_back_to_main.clone())
+                    .on_click(move |_, _window, cx| {
+                        ws_dock_back.update(cx, |ws, cx| {
+                            let _ = ws.dock_surface_back_to_primary(surface, cx);
+                        });
+                    }),
+            );
+        }
+
         if let Some((logical_side, physical_side)) = ctx.collapsible_edge_dock {
             let ws_collapse = ctx.workspace.clone();
             let collapse_icon = match physical_side {
@@ -1593,9 +1641,10 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let can_close = (ctx.can_close_member)(key);
             let can_float = !ctx.tabs.is_floating && (ctx.can_float_member)(key);
             let can_pop_out = (ctx.can_pop_out_member)(key);
+            let can_dock_surface_back = ctx.can_dock_surface_back;
             let panel = ctx.active_panel.clone();
             let labels = self.labels.clone();
-            if can_close || can_float || can_pop_out || panel.is_some() {
+            if can_close || can_float || can_pop_out || can_dock_surface_back || panel.is_some() {
                 suffix = suffix.child(
                     Button::new(("dockspace-more", node_id.get()))
                         .ghost()
@@ -1607,8 +1656,23 @@ impl DockChromeSkin for GpuiKitDockSkin {
                             if let Some(panel) = &panel {
                                 menu = panel.popup_menu(menu, window, cx);
                             }
-                            if !menu.is_empty() && (can_float || can_pop_out || can_close) {
+                            if !menu.is_empty()
+                                && (can_dock_surface_back || can_float || can_pop_out || can_close)
+                            {
                                 menu = menu.separator();
+                            }
+                            if can_dock_surface_back {
+                                let workspace = workspace.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(labels.dock_back_to_main.clone())
+                                        .icon(Icon::default().data(DOCK_BACK_SVG))
+                                        .on_click(move |_, _window, cx| {
+                                            workspace.update(cx, |ws, cx| {
+                                                let _ =
+                                                    ws.dock_surface_back_to_primary(surface, cx);
+                                            });
+                                        }),
+                                );
                             }
                             if can_float {
                                 let workspace = workspace.clone();
@@ -1637,7 +1701,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                             }
                             if can_close {
                                 let workspace = workspace.clone();
-                                if can_float || can_pop_out {
+                                if can_dock_surface_back || can_float || can_pop_out {
                                     menu = menu.separator();
                                 }
                                 menu = menu.item(

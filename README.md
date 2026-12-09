@@ -4,7 +4,7 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 [Examples](docs/EXAMPLES.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.12` · `egui / eframe 0.38` · `v0.3.0`
+`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38` · `v0.3.0`
 
 ---
 

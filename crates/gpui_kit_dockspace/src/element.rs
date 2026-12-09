@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dockspace::{
     ActiveResizeTarget, CloseScope, DockSide, DragSource, FloatingId, ItemId, JunctionId,
     LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedFloating, SolvedTree, SplitterId,
-    SurfaceId, TabKey,
+    SurfaceId, SurfaceKind, TabKey,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
@@ -242,9 +242,19 @@ fn build_tree_layers(
                     ws.can_drag_items(&ws.dockspace().items_in_node(tabs.node)),
                 )
             };
-            let policy = chrome.workspace.read(cx).dockspace().policy();
+            let (policy, is_pop_out_surface) = {
+                let ws = chrome.workspace.read(cx);
+                (
+                    ws.dockspace().policy(),
+                    ws.dockspace().surface_kind(chrome.surface) == Some(SurfaceKind::PopOut),
+                )
+            };
             let allow_float = policy.allow_contained_floating;
             let allow_pop_out = policy.allow_multiview;
+            let can_dock_surface_back = is_pop_out_surface
+                && floating_owner.is_none()
+                && !policy.locked
+                && policy.allow_docking;
             let can_close_member = |key| members.get(&key).is_some_and(|&(close, _, _)| close);
             let can_drag_member = |key| members.get(&key).is_some_and(|&(_, drag, _)| drag);
             let floatable = |key| members.get(&key).is_some_and(|&(_, _, float)| float);
@@ -264,6 +274,7 @@ fn build_tree_layers(
                     can_drag_member: &can_drag_member,
                     can_float_member: &|key| allow_float && floatable(key),
                     can_pop_out_member: &|key| allow_pop_out && floatable(key),
+                    can_dock_surface_back,
                     can_drag_group,
                     can_zoom_container,
                     is_focused_container: chrome.focused_node == Some(tabs.node),

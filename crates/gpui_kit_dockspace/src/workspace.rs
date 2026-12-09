@@ -11,9 +11,9 @@ use dockspace::{
     DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource,
     DragStatus, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection,
-    LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, ResizeEdge, RootId,
-    SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot,
-    TabKey, ViewportPlacement, ZoomTarget,
+    LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect,
+    ResizeEdge, RootId, SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -45,6 +45,19 @@ struct PendingDrag {
     source: DragSource,
     start_pos: Point<Pixels>,
     title: SharedString,
+}
+
+/// Tracks an in-flight asynchronous `gpui_kit::open_window` task for a pop-out or provisional
+/// surface, coalescing follow-up placement/visibility/focus effects and closing any window that
+/// finishes opening after the surface was retired or cancelled.
+struct PendingSurfaceOpen {
+    open_gen: u64,
+    placement: Option<ViewportPlacement>,
+    provisional_bounds: Option<PhysicalRect>,
+    provisional_visible: Option<bool>,
+    provisional_passthrough: Option<bool>,
+    activate: bool,
+    focus_item: Option<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -270,6 +283,8 @@ pub struct DockWorkspace {
     #[cfg(feature = "motion")]
     motion_preference_override: Option<MotionPreference>,
     windows: SurfaceWindowRegistry,
+    pending_surface_opens: BTreeMap<SurfaceId, PendingSurfaceOpen>,
+    next_open_gen: u64,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
@@ -301,7 +316,7 @@ impl DockWorkspace {
     /// Creates a new [`DockWorkspace`] entity initialized with `layout` and `policy`.
     ///
     /// If `layout` already contains durable pop-out surfaces (for example after restoring a
-    /// multi-window [`DockDocument`]), their OS windows are automatically opened on the next
+    /// multi-window `DockDocument`), their OS windows are automatically opened on the next
     /// deferred GPUI tick.
     pub fn new(
         layout: DockLayout,
@@ -379,6 +394,8 @@ impl DockWorkspace {
                 #[cfg(feature = "motion")]
                 motion_preference_override: None,
                 windows: SurfaceWindowRegistry::default(),
+                pending_surface_opens: BTreeMap::new(),
+                next_open_gen: 1,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
                 measured_tab_bars: BTreeMap::new(),
@@ -1168,6 +1185,18 @@ impl DockWorkspace {
         Ok(())
     }
 
+    /// Docks a pop-out surface back into the primary surface (central anchor or main layout)
+    /// and closes the pop-out OS window.
+    pub fn dock_surface_back_to_primary(
+        &mut self,
+        surface: SurfaceId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        self.dockspace.dock_back_to_primary(surface)?;
+        self.sync_and_notify(cx);
+        Ok(())
+    }
+
     /// Docks a contained floating window back into `surface`'s main layout.
     pub fn dock_floating_back(
         &mut self,
@@ -1785,6 +1814,7 @@ impl DockWorkspace {
     pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
         let _ = self.cancel_active_gestures(cx);
         let primary = self.dockspace.primary_surface();
+        self.pending_surface_opens.retain(|&s, _| s == primary);
         let handles = self.windows.drain_non_primary_handles(primary);
         self.last_layouts.retain(|&s, _| s == primary);
         self.surface_geometries.retain(|&s, _| s == primary);
@@ -2610,6 +2640,11 @@ fn execute_deferred_effects(
                 placement,
                 title,
             } => {
+                // Guard against stale OpenSurface effects when the surface was already retired
+                // (for example pop-out followed immediately by dock-back in the same turn).
+                if workspace.read(cx).dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
+                    continue;
+                }
                 // Idempotency: if a live GPUI window already hosts `surface`, reuse & sync it
                 // instead of spawning a duplicate OS window!
                 if let Some(existing) = workspace.read(cx).windows.get(surface).cloned() {
@@ -2635,50 +2670,171 @@ fn execute_deferred_effects(
                     });
                 }
 
+                // Coalesce duplicate OpenSurface effects while an async open_window task is in flight.
+                if let Some(pending) = workspace.update(cx, |ws, _| {
+                    if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                        if placement.is_some() {
+                            p.placement = placement;
+                        }
+                        p.activate = true;
+                        Some(())
+                    } else {
+                        None
+                    }
+                }) {
+                    let () = pending;
+                    continue;
+                }
+
                 let options = pop_out_window_options(placement, title.as_deref(), cx);
                 let custom_factory = workspace.read(cx).pop_out_window_factory.clone();
-                let open_result: Result<AnyWindowHandle, String> = if let Some(factory) =
-                    custom_factory
-                {
-                    factory(surface, options, workspace.clone(), cx)
+                if let Some(factory) = custom_factory {
+                    match factory(surface, options, workspace.clone(), cx) {
+                        Ok(handle) => {
+                            workspace.update(cx, |ws, cx| {
+                                ws.windows.insert_opened(surface, handle, None, cx);
+                                if let Some(placement) = placement {
+                                    ws.windows.set_last_applied_placement(surface, placement);
+                                }
+                            });
+                        }
+                        Err(err_msg) => {
+                            let error_handler =
+                                workspace.read(cx).surface_open_error_handler.clone();
+                            workspace.update(cx, |ws, cx| {
+                                ws.recover_failed_pop_out(surface, cx);
+                            });
+                            if let Some(handler) = error_handler {
+                                handler(surface, err_msg, cx);
+                            }
+                        }
+                    }
                 } else {
                     let ws_for_view = workspace.clone();
                     let ws_for_close = workspace.downgrade();
                     // gpui-kit mounts the view inside a Base Root with the component overlays.
-                    gpui_kit::open_window(options, cx, move |window, cx| {
+                    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                         window.on_window_should_close(cx, move |window, cx| {
                             ws_for_close
                                 .update(cx, |ws, cx| ws.request_close_surface(surface, window, cx))
                                 .unwrap_or(true)
                         });
                         cx.new(|cx| DockSurfaceView::new(ws_for_view, surface, cx))
-                    })
-                    .map(|(handle, _)| handle)
-                    .map_err(|err| err.to_string())
-                };
-
-                match open_result {
-                    Ok(handle) => {
-                        workspace.update(cx, |ws, cx| {
-                            ws.windows.insert_opened(surface, handle, None, cx);
-                            if let Some(placement) = placement {
-                                ws.windows.set_last_applied_placement(surface, placement);
+                    });
+                    let open_gen = workspace.update(cx, |ws, _| {
+                        let open_gen = ws.next_open_gen;
+                        ws.next_open_gen = ws.next_open_gen.wrapping_add(1);
+                        ws.pending_surface_opens.insert(
+                            surface,
+                            PendingSurfaceOpen {
+                                open_gen,
+                                placement,
+                                provisional_bounds: None,
+                                provisional_visible: None,
+                                provisional_passthrough: None,
+                                activate: false,
+                                focus_item: None,
+                            },
+                        );
+                        open_gen
+                    });
+                    let weak_open = workspace.downgrade();
+                    let initial_placement = placement;
+                    cx.spawn(async move |cx| {
+                        let result = open_task.await;
+                        cx.update(|cx| {
+                            let Some(workspace) = weak_open.upgrade() else {
+                                if let Ok((handle, _)) = result {
+                                    let _ = handle.update(cx, |_, window, _| {
+                                        window.remove_window();
+                                    });
+                                }
+                                return;
+                            };
+                            let pending = workspace.update(cx, |ws, _| {
+                                ws.pending_surface_opens
+                                    .get(&surface)
+                                    .is_some_and(|p| p.open_gen == open_gen)
+                                    .then(|| ws.pending_surface_opens.remove(&surface))
+                                    .flatten()
+                            });
+                            let is_live_pop_out =
+                                workspace.read(cx).dockspace.surface_kind(surface)
+                                    == Some(SurfaceKind::PopOut);
+                            match result {
+                                Ok((handle, _)) => {
+                                    let Some(pending) = pending else {
+                                        let _ = handle.update(cx, |_, window, _| {
+                                            window.remove_window();
+                                        });
+                                        return;
+                                    };
+                                    if !is_live_pop_out {
+                                        let _ = handle.update(cx, |_, window, _| {
+                                            window.remove_window();
+                                        });
+                                        return;
+                                    }
+                                    let final_placement = pending.placement.or(initial_placement);
+                                    let should_activate = pending.activate;
+                                    let pending_focus_item = pending.focus_item;
+                                    workspace.update(cx, |ws, cx| {
+                                        ws.windows.insert_opened(surface, handle, None, cx);
+                                        if let Some(p) = final_placement {
+                                            ws.windows.set_last_applied_placement(surface, p);
+                                        }
+                                    });
+                                    let focus_handle = pending_focus_item.and_then(|item| {
+                                        workspace
+                                            .read(cx)
+                                            .panels
+                                            .get(&item)
+                                            .and_then(|h| h.focus_handle(cx))
+                                    });
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        if let Some(p) = final_placement
+                                            && Some(p) != initial_placement
+                                        {
+                                            apply_window_placement(window, p, cx);
+                                        }
+                                        if should_activate || focus_handle.is_some() {
+                                            window.activate_window();
+                                        }
+                                        if let Some(fh) = focus_handle {
+                                            window.focus(&fh, cx);
+                                            if !fh.is_focused(window) {
+                                                let deferred_fh = fh.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    if window.focused(cx).is_none() {
+                                                        window.focus(&deferred_fh, cx);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(err) => {
+                                    if pending.is_none() || !is_live_pop_out {
+                                        return;
+                                    }
+                                    let error_handler =
+                                        workspace.read(cx).surface_open_error_handler.clone();
+                                    workspace.update(cx, |ws, cx| {
+                                        ws.recover_failed_pop_out(surface, cx);
+                                    });
+                                    if let Some(handler) = error_handler {
+                                        handler(surface, err.to_string(), cx);
+                                    }
+                                }
                             }
                         });
-                    }
-                    Err(err_msg) => {
-                        let error_handler = workspace.read(cx).surface_open_error_handler.clone();
-                        workspace.update(cx, |ws, cx| {
-                            ws.recover_failed_pop_out(surface, cx);
-                        });
-                        if let Some(handler) = error_handler {
-                            handler(surface, err_msg, cx);
-                        }
-                    }
+                    })
+                    .detach();
                 }
             }
             DockEffect::CloseSurface { surface } => {
                 let removed = workspace.update(cx, |ws, _| {
+                    ws.pending_surface_opens.remove(&surface);
                     ws.last_layouts.remove(&surface);
                     ws.surface_geometries.remove(&surface);
                     ws.measured_tab_bars.remove(&surface);
@@ -2706,11 +2862,22 @@ fn execute_deferred_effects(
                 }) {
                     continue;
                 }
+                let already_opening = workspace.update(cx, |ws, _| {
+                    if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                        p.provisional_bounds = Some(bounds);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if already_opening {
+                    continue;
+                }
                 let options = provisional_window_options(bounds, cx);
                 let title = title.map_or_else(|| drag_title.clone(), SharedString::from);
                 let panel = drag_panel.cloned();
                 let ws_for_view = workspace.clone();
-                if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |_, cx| {
+                let open_task = gpui_kit::open_window(options, cx, move |_, cx| {
                     cx.new(|_| {
                         ProvisionalDragView::new(
                             ws_for_view,
@@ -2721,19 +2888,110 @@ fn execute_deferred_effects(
                             panel,
                         )
                     })
-                }) {
-                    workspace.update(cx, |ws, cx| {
-                        ws.windows
-                            .insert_opened(surface, handle, Some(view.downgrade()), cx);
+                });
+                let open_gen = workspace.update(cx, |ws, _| {
+                    let open_gen = ws.next_open_gen;
+                    ws.next_open_gen = ws.next_open_gen.wrapping_add(1);
+                    ws.pending_surface_opens.insert(
+                        surface,
+                        PendingSurfaceOpen {
+                            open_gen,
+                            placement: None,
+                            provisional_bounds: Some(bounds),
+                            provisional_visible: None,
+                            provisional_passthrough: None,
+                            activate: false,
+                            focus_item: None,
+                        },
+                    );
+                    open_gen
+                });
+                let weak_open = workspace.downgrade();
+                cx.spawn(async move |cx| {
+                    let result = open_task.await;
+                    cx.update(|cx| {
+                        let Some(workspace) = weak_open.upgrade() else {
+                            if let Ok((handle, _)) = result {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.remove_window();
+                                });
+                            }
+                            return;
+                        };
+                        let pending = workspace.update(cx, |ws, _| {
+                            ws.pending_surface_opens
+                                .get(&surface)
+                                .is_some_and(|p| p.open_gen == open_gen)
+                                .then(|| ws.pending_surface_opens.remove(&surface))
+                                .flatten()
+                        });
+                        let Ok((handle, view)) = result else {
+                            return;
+                        };
+                        let Some(pending) = pending else {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                            return;
+                        };
+                        if workspace.read(cx).dockspace.surface_kind(surface)
+                            != Some(SurfaceKind::Provisional)
+                        {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                            return;
+                        }
+                        workspace.update(cx, |ws, cx| {
+                            ws.windows
+                                .insert_opened(surface, handle, Some(view.downgrade()), cx);
+                        });
+                        let _ = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                if let Some(latest_bounds) = pending.provisional_bounds {
+                                    v.move_to(latest_bounds, window);
+                                }
+                                if let Some(visible) = pending.provisional_visible {
+                                    v.set_visible(visible, window, cx);
+                                }
+                                if let Some(passthrough) = pending.provisional_passthrough {
+                                    v.set_passthrough(passthrough, window, cx);
+                                }
+                            });
+                        });
                     });
-                }
+                })
+                .detach();
             }
             DockEffect::MoveSurface { surface, bounds } => {
                 if !update_provisional(&workspace, surface, cx, |view, window, _| {
                     view.move_to(bounds, window);
-                }) && let Some(rec) = workspace.read(cx).windows.get(surface).cloned()
-                {
-                    let placement = ViewportPlacement::physical(bounds);
+                }) {
+                    if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
+                        let placement = ViewportPlacement::physical(bounds);
+                        if rec
+                            .handle
+                            .update(cx, |_, window, cx| {
+                                apply_window_placement(window, placement, cx);
+                            })
+                            .is_ok()
+                        {
+                            workspace.update(cx, |ws, _| {
+                                ws.windows.set_last_applied_placement(surface, placement);
+                            });
+                        }
+                    } else {
+                        workspace.update(cx, |ws, _| {
+                            if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                                p.provisional_bounds = Some(bounds);
+                                p.placement = Some(ViewportPlacement::physical(bounds));
+                            }
+                        });
+                    }
+                }
+            }
+            DockEffect::UpdateSurfacePlacement { surface, placement } => {
+                if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
                     if rec
                         .handle
                         .update(cx, |_, window, cx| {
@@ -2745,39 +3003,49 @@ fn execute_deferred_effects(
                             ws.windows.set_last_applied_placement(surface, placement);
                         });
                     }
-                }
-            }
-            DockEffect::UpdateSurfacePlacement { surface, placement } => {
-                if let Some(rec) = workspace.read(cx).windows.get(surface).cloned()
-                    && rec
-                        .handle
-                        .update(cx, |_, window, cx| {
-                            apply_window_placement(window, placement, cx);
-                        })
-                        .is_ok()
-                {
+                } else {
                     workspace.update(cx, |ws, _| {
-                        ws.windows.set_last_applied_placement(surface, placement);
+                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                            p.placement = Some(placement);
+                        }
                     });
                 }
             }
             DockEffect::SetSurfaceVisible { surface, visible } => {
-                update_provisional(&workspace, surface, cx, |view, window, cx| {
+                if !update_provisional(&workspace, surface, cx, |view, window, cx| {
                     view.set_visible(visible, window, cx);
-                });
+                }) {
+                    workspace.update(cx, |ws, _| {
+                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                            p.provisional_visible = Some(visible);
+                        }
+                    });
+                }
             }
             DockEffect::SetSurfacePassthrough {
                 surface,
                 passthrough,
             } => {
-                update_provisional(&workspace, surface, cx, |view, window, cx| {
+                if !update_provisional(&workspace, surface, cx, |view, window, cx| {
                     view.set_passthrough(passthrough, window, cx);
-                });
+                }) {
+                    workspace.update(cx, |ws, _| {
+                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                            p.provisional_passthrough = Some(passthrough);
+                        }
+                    });
+                }
             }
             DockEffect::ActivateSurface { surface } => {
                 if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
                     let _ = rec.handle.update(cx, |_, window, _| {
                         window.activate_window();
+                    });
+                } else {
+                    workspace.update(cx, |ws, _| {
+                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                            p.activate = true;
+                        }
                     });
                 }
             }
@@ -2803,6 +3071,12 @@ fn execute_deferred_effects(
                                     }
                                 });
                             }
+                        }
+                    });
+                } else {
+                    workspace.update(cx, |ws, _| {
+                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
+                            p.focus_item = Some(item);
                         }
                     });
                 }

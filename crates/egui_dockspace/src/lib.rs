@@ -9,7 +9,7 @@
 //!   edge docks, nested layout tabs, temporary zoom, contained floating windows, spring motion,
 //!   Schema v4 persistence) plus programmatic multi-window OS Pop-Out via `show_viewport_immediate`
 //!   and full `wasm32` support.
-//! - **Live OS tear-off (`feature = "native-multiview"`)**: implement [`NativeViewportHandles`]
+//! - **Live OS tear-off (`feature = "native-multiview"`)**: implement `NativeViewportHandles`
 //!   from either a 0-fork `winit` + `egui-winit` host or an `eframe` host with the optional ~40-line
 //!   `patches/eframe-0.38-viewport-handles.patch` to unlock Dear ImGui-parity live desktop tear-off
 //!   and foreign-window Z-order occlusion via `dockspace_os`.

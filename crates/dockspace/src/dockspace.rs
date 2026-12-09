@@ -1369,6 +1369,84 @@ impl Dockspace {
         Ok(())
     }
 
+    /// Docks a pop-out OS window surface back into the primary surface's main layout.
+    ///
+    /// Prefers merging into the primary surface's central tab anchor (or main root) when allowed
+    /// by policy, falling back to splitting on the right edge or filling a vacant main surface.
+    pub fn dock_back_to_primary(&mut self, surface: SurfaceId) -> Result<(), DockError> {
+        if self.policy.locked || !self.policy.allow_docking {
+            return Err(DockError::PolicyRejected("docking is disabled"));
+        }
+        let primary = self.primary_surface();
+        if surface == primary {
+            return Err(DockError::InvalidMove(
+                "cannot dock back the primary main surface",
+            ));
+        }
+        let surf = self.tree.persistent_surface(surface)?;
+        let Some(main_root) = surf.main_root else {
+            return Err(DockError::InvalidMove("pop-out surface has no main root"));
+        };
+        if !surf.edge_docks.is_empty() || !surf.contained.is_empty() {
+            return Err(DockError::InvalidMove(
+                "cannot dock back a pop-out with multiple roots",
+            ));
+        }
+        let payload_node = self
+            .tree
+            .roots
+            .get(&main_root)
+            .ok_or(DockError::UnknownRoot(main_root))?
+            .node;
+        let primary_main_root = self.tree.persistent_surface(primary)?.main_root;
+        self.cancel_all_gestures();
+
+        let mut staged = self.tree.clone();
+        if let Some(target_root) = primary_main_root {
+            let main_node = staged
+                .roots
+                .get(&target_root)
+                .ok_or(DockError::UnknownRoot(target_root))?
+                .node;
+            let anchor = find_central_tabs(&staged, main_node).unwrap_or(main_node);
+            let zone = if matches!(
+                staged.nodes.get(&anchor).map(|n| &n.kind),
+                Some(NodeKind::Tabs { .. })
+            ) && crate::interaction::can_drop_at_center(&staged, &self.policy, anchor)
+            {
+                DropZone::Center
+            } else if crate::interaction::can_split_node(&staged, &self.policy, anchor) {
+                DropZone::Right
+            } else {
+                return Err(DockError::PolicyRejected(
+                    "docking policy forbids both center merge and split on main anchor",
+                ));
+            };
+            staged.detach_node_from_parent(payload_node)?;
+            staged.dock_node_into_target(payload_node, None, anchor, zone, None, true, true)?;
+        } else {
+            staged.detach_node_from_parent(payload_node)?;
+            let new_root = staged.alloc_root_id()?;
+            staged.roots.insert(
+                new_root,
+                Root {
+                    id: new_root,
+                    node: payload_node,
+                    title: None,
+                    allocation: RootAllocation::default(),
+                },
+            );
+            if let Some(s) = staged.surfaces.get_mut(&primary) {
+                s.main_root = Some(new_root);
+            }
+        }
+        let report = staged.normalize();
+        self.tree = staged;
+        self.emit_normalize_report(report);
+        self.bump_layout_version();
+        Ok(())
+    }
+
     /// Docks a contained floating frame back into `surface`'s main layout (or into `target` if supplied).
     ///
     /// When `target` is `None`, prefers merging into the surface's central tab anchor (or main root)

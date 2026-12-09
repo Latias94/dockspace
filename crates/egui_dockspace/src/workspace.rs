@@ -8,11 +8,12 @@ use dockspace::{
     Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution,
     CloseScope, CloseToken, ContainerChromeKind, ContainerChromeQuery, DesktopDragInput,
     DockEffect, DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers,
-    DragSource, DragUpdate, DropGuideButton, DropZone, FloatingChromeQuery, FloatingId,
-    GuideClusterScope, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect, ResizeEdge, SolvedEdgeDock,
-    SolvedFloating, SolvedOverlay, SolvedTabs, SolvedTree, SplitterAdjustment, SurfaceId,
-    SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ZoomTarget,
+    DragSource, DragUpdate, DropGuideButton, DropZone, ExternalDropTarget, FloatingChromeQuery,
+    FloatingId, GuideClusterScope, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
+    LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect, ResizeEdge,
+    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs,
+    SolvedTree, SplitterAdjustment, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
+    ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -56,6 +57,7 @@ struct OverflowMenuState {
     tabs_node: NodeId,
     anchor: LogicalRect,
     scroll_offset: f64,
+    just_opened: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -146,7 +148,13 @@ pub struct EguiDockWorkspace {
     active_drag_modifiers: DragModifiers,
     drag_pointer: Option<(SurfaceId, Pos2)>,
     overflow_menu: Option<OverflowMenuState>,
+    last_overflow_menu_rect: Option<(SurfaceId, Rect)>,
     context_menu: Option<TabContextMenuState>,
+    last_context_menu_rect: Option<(SurfaceId, Rect)>,
+    pending_activate_surfaces: Vec<SurfaceId>,
+    external_drag_surface: Option<SurfaceId>,
+    external_drag_title: String,
+    last_external_target: Option<ExternalDropTarget>,
     pending_close_plans: Vec<ClosePlan>,
     drained_events: Vec<DockEvent>,
     desktop_drag_sampler: Option<DesktopDragSampler>,
@@ -193,7 +201,13 @@ impl EguiDockWorkspace {
             active_drag_modifiers: DragModifiers::default(),
             drag_pointer: None,
             overflow_menu: None,
+            last_overflow_menu_rect: None,
             context_menu: None,
+            last_context_menu_rect: None,
+            pending_activate_surfaces: Vec::new(),
+            external_drag_surface: None,
+            external_drag_title: String::new(),
+            last_external_target: None,
             pending_close_plans: Vec::new(),
             drained_events: Vec::new(),
             desktop_drag_sampler: None,
@@ -390,14 +404,107 @@ impl EguiDockWorkspace {
         self.dockspace.reset_layout(layout)?;
         self.pending_close_plans.clear();
         self.overflow_menu = None;
+        self.last_overflow_menu_rect = None;
         self.context_menu = None;
+        self.last_context_menu_rect = None;
+        self.external_drag_surface = None;
+        self.external_drag_title.clear();
+        self.last_external_target = None;
         self.drain_core_outputs();
         Ok(())
     }
 
-    /// Cancels any active drag or resize gesture cleanly.
+    /// Docks a pop-out OS window surface back into the primary surface's main layout.
+    pub fn dock_surface_back(&mut self, surface: SurfaceId) -> Result<(), DockError> {
+        self.dockspace.dock_back_to_primary(surface)?;
+        self.drain_core_outputs();
+        Ok(())
+    }
+
+    /// Arms a docking drag from a custom frameless bare [`dockspace::DockNode::Pane`] header (or
+    /// any item's tab) when the user presses primary pointer at `pointer_pos`.
+    ///
+    /// Returns `true` if `item` exists on `surface` and policy permits dragging it.
+    pub fn arm_pane_drag(
+        &mut self,
+        surface: SurfaceId,
+        item: ItemId,
+        pointer_pos: Pos2,
+        title: impl Into<String>,
+    ) -> bool {
+        let Some(loc) = self.dockspace.item_location(item) else {
+            return false;
+        };
+        if loc.surface != surface || !self.dockspace.policy().can_drag_item(item) {
+            return false;
+        }
+        let source = if loc.tab_index.is_some() {
+            DragSource::Tab {
+                tabs: loc.node,
+                key: TabKey::Item(item),
+            }
+        } else {
+            DragSource::Pane(loc.node)
+        };
+        self.arm_drag(surface, source, pointer_pos, title.into());
+        self.pending_drag.is_some()
+    }
+
+    /// Starts an external data drag overlay (for example, dragging a file from a project tree onto
+    /// `dockspace` 5-way drop guides without mutating workspace topology).
+    pub fn begin_external_drag(
+        &mut self,
+        surface: SurfaceId,
+        title: impl Into<String>,
+    ) -> Result<(), DockError> {
+        if self.dockspace.surface_kind(surface).is_none() {
+            return Err(DockError::UnknownSurface(surface));
+        }
+        let _ = self.cancel_active_gestures();
+        self.external_drag_surface = Some(surface);
+        self.active_gesture_surface = Some(surface);
+        self.external_drag_title = title.into();
+        self.last_external_target = None;
+        Ok(())
+    }
+
+    /// Returns whether an external data drag overlay is currently active.
+    #[must_use]
+    pub const fn is_external_dragging(&self) -> bool {
+        self.external_drag_surface.is_some()
+    }
+
+    /// Returns the most recently resolved [`ExternalDropTarget`] during an external drag.
+    #[must_use]
+    pub const fn last_external_drop_target(&self) -> Option<ExternalDropTarget> {
+        self.last_external_target
+    }
+
+    /// Ends an active external data drag overlay and returns the final resolved drop target.
+    pub fn finish_external_drag(&mut self) -> Option<ExternalDropTarget> {
+        let target = self
+            .dockspace
+            .clear_external_drag()
+            .or(self.last_external_target);
+        self.external_drag_surface = None;
+        self.external_drag_title.clear();
+        self.last_external_target = None;
+        self.active_gesture_surface = None;
+        self.drain_core_outputs();
+        target
+    }
+
+    /// Cancels any active drag, resize, or external drag gesture cleanly.
     pub fn cancel_active_gestures(&mut self) -> bool {
         let mut cancelled = self.pending_drag.take().is_some();
+        if self.external_drag_surface.take().is_some() {
+            cancelled = true;
+        }
+        self.external_drag_title.clear();
+        self.last_external_target = None;
+        if self.dockspace.clear_external_drag().is_some() {
+            cancelled = true;
+        }
         if self.dockspace.cancel_resize() {
             cancelled = true;
         }
@@ -441,6 +548,7 @@ impl EguiDockWorkspace {
         handles: &impl NativeViewportHandles,
     ) {
         let ctx = ui.ctx().clone();
+        self.drain_core_outputs();
         let primary = self.dockspace.primary_surface();
 
         // Cascade-close open pop-outs when primary viewport closes (if configured).
@@ -518,11 +626,14 @@ impl EguiDockWorkspace {
                 viewer.provisional_ghost_ui(ghost_ui, &prov.title);
             });
         }
+
+        self.flush_pending_surface_activations(&ctx, primary);
     }
 
     #[cfg(not(feature = "native-multiview"))]
     fn show_impl(&mut self, ui: &mut Ui, viewer: &mut impl PaneViewer) {
         let ctx = ui.ctx().clone();
+        self.drain_core_outputs();
         let primary = self.dockspace.primary_surface();
 
         if self.pop_out_close_behavior == PopOutCloseBehavior::CloseWithMain
@@ -580,6 +691,14 @@ impl EguiDockWorkspace {
                 );
                 viewer.provisional_ghost_ui(ghost_ui, &prov.title);
             });
+        }
+
+        self.flush_pending_surface_activations(&ctx, primary);
+    }
+
+    fn flush_pending_surface_activations(&mut self, ctx: &Context, primary: SurfaceId) {
+        for sid in self.pending_activate_surfaces.drain(..) {
+            ctx.send_viewport_cmd_to(surface_viewport_id(sid, primary), ViewportCommand::Focus);
         }
     }
 
@@ -704,7 +823,26 @@ impl EguiDockWorkspace {
                         prov.passthrough = passthrough;
                     }
                 }
-                DockEffect::ActivateSurface { .. } | DockEffect::FocusItem { .. } => {}
+                DockEffect::ActivateSurface { surface } => {
+                    if !self.pending_activate_surfaces.contains(&surface) {
+                        self.pending_activate_surfaces.push(surface);
+                    }
+                }
+                DockEffect::FocusItem { surface, item } => {
+                    if !self.pending_activate_surfaces.contains(&surface) {
+                        self.pending_activate_surfaces.push(surface);
+                    }
+                    if let Some(loc) = self.dockspace.item_location(item) {
+                        self.focused_nodes.insert(surface, loc.node);
+                        if let Some(strip) = self.last_tab_strips.get(&(surface, loc.node)) {
+                            let revealed = strip.ensure_tab_visible(TabKey::Item(item));
+                            self.tab_scroll_offsets.insert(loc.node, revealed);
+                        }
+                        if let Some(fid) = loc.floating {
+                            let _ = self.dockspace.bring_floating_to_front(surface, fid);
+                        }
+                    }
+                }
             }
         }
     }
@@ -888,6 +1026,7 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
+        self.drain_core_outputs();
         let ctx = ui.ctx().clone();
         let style = self.resolve_style(ui.visuals());
         let avail = ui.available_rect_before_wrap();
@@ -1021,7 +1160,7 @@ impl EguiDockWorkspace {
             }
         };
 
-        // 3. Determine top-most floating occlusion so lower main/edge interactions never bleed through.
+        // 3. Determine floating & popup occlusion so lower main/edge interactions never bleed through.
         let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
         let pointer_local = pointer_pos.map(|p| to_local_point(p, avail));
         let top_floating_at_pointer = pointer_local.and_then(|pt| {
@@ -1032,12 +1171,43 @@ impl EguiDockWorkspace {
                 .find(|fl| fl.clip_bounds.contains(pt))
                 .map(|fl| fl.id)
         });
+        let popup_occludes = pointer_pos.is_some_and(|p| {
+            self.last_overflow_menu_rect
+                .is_some_and(|(s, r)| s == surface && r.contains(p))
+                || self
+                    .last_context_menu_rect
+                    .is_some_and(|(s, r)| s == surface && r.contains(p))
+        });
+
+        // Block scroll & zoom gestures from leaking into underlying pane scroll areas during active
+        // gestures or when an open popup menu sits under the pointer (preserving wheel delta for
+        // tall overflow menus so they scroll cleanly without scrolling panes underneath).
+        let mut popup_wheel_y = 0.0_f32;
+        if self.dockspace.is_dragging()
+            || self.dockspace.is_resizing()
+            || self.external_drag_surface.is_some()
+        {
+            ctx.input_mut(|i| {
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_))
+                });
+            });
+        } else if popup_occludes {
+            ctx.input_mut(|i| {
+                popup_wheel_y = i.smooth_scroll_delta.y;
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_))
+                });
+            });
+        }
 
         // 4. Paint & interact: Main tree (or empty placeholder).
         if let Some(main_tree) = &solved.main {
-            let occluded = top_floating_at_pointer.is_some();
+            let occluded = popup_occludes || top_floating_at_pointer.is_some();
             self.render_tree(
-                surface, avail, main_tree, None, occluded, ui, &style, viewer,
+                surface, avail, main_tree, None, None, occluded, ui, &style, viewer,
             );
         } else {
             let empty_rect = to_egui_rect(solved.main_bounds, avail);
@@ -1052,26 +1222,29 @@ impl EguiDockWorkspace {
 
         // 5. Paint & interact: EdgeDocks (open drawers + collapsed strips).
         for dock in &solved.edge_docks {
-            let occluded = top_floating_at_pointer.is_some();
+            let occluded = popup_occludes || top_floating_at_pointer.is_some();
             self.render_edge_dock(surface, avail, dock, occluded, ui, &style, viewer);
         }
 
         // 6. Paint & interact: Splitters & 4-way Junctions on main + open edge docks.
-        if top_floating_at_pointer.is_none() {
-            self.render_splitters_and_junctions(surface, avail, &solved, ui, &style, viewer);
+        if !popup_occludes && top_floating_at_pointer.is_none() {
+            self.render_surface_splitters_and_junctions(
+                surface, avail, &solved, ui, &style, viewer,
+            );
         }
 
         // 7. Paint & interact: Contained Floating windows strictly back-to-front!
         for fl in &solved.contained {
-            let occluded = top_floating_at_pointer.is_some_and(|top| top != fl.id);
+            let occluded =
+                popup_occludes || top_floating_at_pointer.is_some_and(|top| top != fl.id);
             self.render_floating(surface, avail, fl, occluded, ui, &style, viewer);
         }
 
         // 8. Paint & interact: Overflow tab-list popup menu (if open on this surface).
-        self.render_overflow_menu(surface, avail, &solved, ui, &style, viewer);
+        self.render_overflow_menu(surface, avail, &solved, popup_wheel_y, ui, &style, viewer);
 
         // 9. Paint & interact: Right-click tab context menu (if open on this surface).
-        self.render_context_menu(surface, ui, viewer);
+        self.render_context_menu(surface, &solved, ui, viewer);
 
         // 10. Paint Active Drag Overlay (`Order::Foreground`).
         if let Some(overlay) = &solved.overlay {
@@ -1264,6 +1437,39 @@ impl EguiDockWorkspace {
             }
             self.drain_core_outputs();
             ctx.request_repaint();
+            return;
+        }
+
+        // Active external data drag overlay (`begin_external_drag` .. `finish_external_drag`).
+        if self.external_drag_surface == Some(surface) {
+            let local_bounds = LogicalRect::new(
+                0.0,
+                0.0,
+                f64::from(avail.width()).max(1.0),
+                f64::from(avail.height()).max(1.0),
+            )
+            .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 800.0, 600.0).expect("valid"));
+            if let Some(pos) = pointer_pos {
+                let local = to_local_point(pos, avail);
+                let tab_slot = self.tab_slot_at(surface, local);
+                let metrics = ViewerMetrics { viewer, style };
+                if let Ok(preview) = self.dockspace.update_external_drag(
+                    surface,
+                    local,
+                    local_bounds,
+                    self.direction,
+                    tab_slot,
+                    &metrics,
+                    now,
+                ) {
+                    self.last_external_target = preview.target;
+                    if let Some(deadline) = preview.next_timer {
+                        ctx.request_repaint_after(deadline.saturating_sub(now));
+                    }
+                }
+            }
+            self.drain_core_outputs();
+            ctx.request_repaint();
         }
     }
 
@@ -1365,6 +1571,7 @@ impl EguiDockWorkspace {
         avail: Rect,
         tree: &SolvedTree,
         floating_owner: Option<FloatingId>,
+        collapsible_edge: Option<(DockSide, DockSide)>,
         occluded: bool,
         ui: &mut Ui,
         style: &EguiDockStyle,
@@ -1400,6 +1607,7 @@ impl EguiDockWorkspace {
                     tabs,
                     header_logical,
                     floating_owner,
+                    collapsible_edge,
                     occluded,
                     ui,
                     style,
@@ -1472,6 +1680,7 @@ impl EguiDockWorkspace {
         tabs: &SolvedTabs,
         header_logical: LogicalRect,
         floating_owner: Option<FloatingId>,
+        collapsible_edge: Option<(DockSide, DockSide)>,
         occluded: bool,
         ui: &mut Ui,
         style: &EguiDockStyle,
@@ -1486,6 +1695,13 @@ impl EguiDockWorkspace {
         );
 
         let policy = self.dockspace.policy();
+        let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
+        let visible_tab_count = tabs.members.iter().filter(|m| m.visible).count();
+        let can_collapse_edge = collapsible_edge.is_some() && !policy.locked;
+        let can_dock_surface_back = is_pop_out_surface
+            && floating_owner.is_none()
+            && policy.allow_docking
+            && !policy.locked;
         let can_zoom = tabs.can_zoom
             && tabs
                 .selected
@@ -1494,13 +1710,17 @@ impl EguiDockWorkspace {
         let can_pop_out = policy.allow_multiview
             && !policy.locked
             && floating_owner.is_none()
-            && tabs.selected.is_some();
+            && tabs.selected.is_some()
+            && (!is_pop_out_surface || visible_tab_count > 1);
         let can_float = policy.allow_contained_floating
             && !policy.locked
             && floating_owner.is_none()
             && tabs.selected.is_some();
-        let action_count =
-            usize::from(can_zoom) + usize::from(can_pop_out) + usize::from(can_float);
+        let action_count = usize::from(can_collapse_edge)
+            + usize::from(can_dock_surface_back)
+            + usize::from(can_zoom)
+            + usize::from(can_pop_out)
+            + usize::from(can_float);
         let action_w = (action_count as f64) * ACTION_BUTTON_WIDTH;
 
         let strip_logical = if action_w > 0.0 && header_logical.width() > action_w + 40.0 {
@@ -1723,7 +1943,7 @@ impl EguiDockWorkspace {
                 if resp.hovered() && !occluded {
                     painter.rect_filled(r.shrink(2.0), CornerRadius::same(3), style.tab_hover_bg);
                 }
-                let color = if resp.hovered() {
+                let color = if resp.hovered() && !occluded {
                     style.text_active
                 } else {
                     style.text_inactive
@@ -1733,6 +1953,24 @@ impl EguiDockWorkspace {
                 !occluded && resp.clicked()
             };
 
+            if can_collapse_edge && let Some((logical_side, physical_side)) = collapsible_edge {
+                let collapse_icon = match physical_side {
+                    DockSide::Left => ActionIcon::ChevronLeft,
+                    DockSide::Right => ActionIcon::ChevronRight,
+                    DockSide::Top => ActionIcon::ChevronUp,
+                    DockSide::Bottom => ActionIcon::ChevronDown,
+                };
+                if next_btn(collapse_icon, "Collapse drawer") {
+                    let _ = self.dockspace.toggle_edge_dock(surface, logical_side);
+                    self.drain_core_outputs();
+                }
+            }
+            if can_dock_surface_back
+                && next_btn(ActionIcon::DockBack, "Dock window back into main workspace")
+            {
+                let _ = self.dockspace.dock_back_to_primary(surface);
+                self.drain_core_outputs();
+            }
             if can_float
                 && next_btn(ActionIcon::Float, "Float active tab in window")
                 && let Some(key) = tabs.selected
@@ -1861,6 +2099,7 @@ impl EguiDockWorkspace {
                             tabs_node: tabs.node,
                             anchor,
                             scroll_offset: 0.0,
+                            just_opened: true,
                         });
                     }
                 }
@@ -1907,7 +2146,18 @@ impl EguiDockWorkspace {
     ) {
         if dock.open {
             if let Some(tree) = &dock.tree {
-                self.render_tree(surface, avail, tree, None, occluded, ui, style, viewer);
+                let collapsible = dock.collapsible.then_some((dock.side, dock.physical_side));
+                self.render_tree(
+                    surface,
+                    avail,
+                    tree,
+                    None,
+                    collapsible,
+                    occluded,
+                    ui,
+                    style,
+                    viewer,
+                );
             }
             if let Some(handle_logical) = dock.resize_handle
                 && !occluded
@@ -1994,11 +2244,52 @@ impl EguiDockWorkspace {
         }
     }
 
-    fn render_splitters_and_junctions(
+    fn render_surface_splitters_and_junctions(
         &mut self,
         surface: SurfaceId,
         avail: Rect,
         solved: &SurfaceLayout,
+        ui: &mut Ui,
+        style: &EguiDockStyle,
+        viewer: &impl PaneViewer,
+    ) {
+        let splitters: Vec<SolvedSplitter> = solved
+            .main
+            .iter()
+            .flat_map(|t| t.splitters.iter().copied())
+            .chain(
+                solved
+                    .edge_docks
+                    .iter()
+                    .filter_map(|d| d.tree.as_ref())
+                    .flat_map(|t| t.splitters.iter().copied()),
+            )
+            .collect();
+        let junctions: Vec<SolvedJunction> = solved
+            .main
+            .iter()
+            .flat_map(|t| t.junctions.iter().cloned())
+            .chain(
+                solved
+                    .edge_docks
+                    .iter()
+                    .filter_map(|d| d.tree.as_ref())
+                    .flat_map(|t| t.junctions.iter().cloned()),
+            )
+            .collect();
+        self.render_splitters_and_junctions_slice(
+            surface, avail, None, &splitters, &junctions, ui, style, viewer,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_splitters_and_junctions_slice(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        floating_owner: Option<FloatingId>,
+        splitters: &[SolvedSplitter],
+        junctions: &[SolvedJunction],
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
@@ -2015,18 +2306,19 @@ impl EguiDockWorkspace {
         // `egui` hit-testing prefers the last-registered widget on the same layer, giving
         // 4-way Junctions automatic top priority wherever splitter arms intersect.
         let pointer_over_junction = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|p| {
-            solved
-                .all_junctions()
+            junctions
+                .iter()
                 .any(|j| j.operable && to_egui_rect(j.hit_bounds, avail).contains(p))
         });
-        for splitter in solved.all_splitters() {
+        let scope_tag = floating_owner.map_or(0, FloatingId::get);
+        for splitter in splitters {
             if !splitter.operable {
                 continue;
             }
             let r = to_egui_rect(splitter.hit_bounds, avail);
             let resp = ui.interact(
                 r,
-                Id::unique(("dockspace_splitter", surface.get(), splitter.id)),
+                Id::unique(("dockspace_splitter", surface.get(), scope_tag, splitter.id)),
                 Sense::click_and_drag(),
             );
             let cursor = match splitter.axis {
@@ -2055,6 +2347,9 @@ impl EguiDockWorkspace {
                 let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
                 let start_local = to_local_point(origin, avail);
                 let cur_local = to_local_point(pos, avail);
+                if let Some(fid) = floating_owner {
+                    let _ = self.dockspace.bring_floating_to_front(surface, fid);
+                }
                 let metrics = ViewerMetrics { viewer, style };
                 if self
                     .dockspace
@@ -2078,14 +2373,14 @@ impl EguiDockWorkspace {
         }
 
         // 2. Atomic 4-way Junctions register AFTER splitters so they take top hit priority.
-        for (idx, junction) in solved.all_junctions().enumerate() {
+        for (idx, junction) in junctions.iter().enumerate() {
             if !junction.operable {
                 continue;
             }
             let r = to_egui_rect(junction.hit_bounds, avail);
             let resp = ui.interact(
                 r,
-                Id::unique(("dockspace_junction", surface.get(), idx)),
+                Id::unique(("dockspace_junction", surface.get(), scope_tag, idx)),
                 Sense::click_and_drag(),
             );
             if resp.hovered() || resp.dragged() {
@@ -2099,6 +2394,9 @@ impl EguiDockWorkspace {
                 let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
                 let start_local = to_local_point(origin, avail);
                 let cur_local = to_local_point(pos, avail);
+                if let Some(fid) = floating_owner {
+                    let _ = self.dockspace.bring_floating_to_front(surface, fid);
+                }
                 let metrics = ViewerMetrics { viewer, style };
                 if self
                     .dockspace
@@ -2287,7 +2585,7 @@ impl EguiDockWorkspace {
                         style.tab_hover_bg,
                     );
                 }
-                let color = if resp.hovered() {
+                let color = if resp.hovered() && !occluded {
                     style.text_active
                 } else {
                     style.text_inactive
@@ -2311,18 +2609,31 @@ impl EguiDockWorkspace {
             }
         }
 
-        // Render floating body tree.
+        // Render floating body tree + its internal splitters & 4-way junctions.
         fl_ui.set_clip_rect(clip);
         self.render_tree(
             surface,
             avail,
             &fl.tree,
             Some(fl.id),
+            None,
             occluded,
             &mut fl_ui,
             style,
             viewer,
         );
+        if !occluded && !self.dockspace.is_dragging() && !self.dockspace.is_resizing() {
+            self.render_splitters_and_junctions_slice(
+                surface,
+                avail,
+                Some(fl.id),
+                &fl.tree.splitters,
+                &fl.tree.junctions,
+                &mut fl_ui,
+                style,
+                viewer,
+            );
+        }
 
         // 8-way edge/corner resize slots.
         if !occluded && !self.dockspace.is_dragging() && !self.dockspace.is_resizing() {
@@ -2369,16 +2680,24 @@ impl EguiDockWorkspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_overflow_menu(
         &mut self,
         surface: SurfaceId,
         avail: Rect,
         solved: &SurfaceLayout,
+        popup_wheel_y: f32,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) {
         let Some(menu_state) = self.overflow_menu.clone() else {
+            if self
+                .last_overflow_menu_rect
+                .is_some_and(|(s, _)| s == surface)
+            {
+                self.last_overflow_menu_rect = None;
+            }
             return;
         };
         if menu_state.surface != surface {
@@ -2386,6 +2705,7 @@ impl EguiDockWorkspace {
         }
         let Some(tabs) = solved.all_tabs().find(|t| t.node == menu_state.tabs_node) else {
             self.overflow_menu = None;
+            self.last_overflow_menu_rect = None;
             return;
         };
         let popup_plane = LogicalRect::new(
@@ -2395,7 +2715,7 @@ impl EguiDockWorkspace {
             f64::from(avail.height()).max(1.0),
         )
         .unwrap_or(solved.bounds);
-        let menu = SolvedPopupMenu::solve_in_direction(
+        let mut menu = SolvedPopupMenu::solve_in_direction(
             menu_state.anchor,
             popup_plane,
             &tabs.members,
@@ -2407,104 +2727,221 @@ impl EguiDockWorkspace {
             self.direction,
         );
         let bounds = to_egui_rect(menu.bounds, avail);
-        let layer_id = LayerId::new(Order::Foreground, Id::unique("dockspace_overflow_menu"));
-        let popup_ui = ui.new_child(
-            UiBuilder::new()
-                .id_salt("dockspace_overflow_popup")
-                .layer_id(layer_id)
-                .max_rect(bounds),
-        );
-        popup_ui.painter().rect(
-            bounds,
-            CornerRadius::same(6),
-            style.tab_active_bg,
-            Stroke::new(1.0, style.focused_border_color),
-            StrokeKind::Inside,
-        );
-        for row in &menu.rows {
-            let Some(vis) = row.visible_bounds else {
-                continue;
+        self.last_overflow_menu_rect = Some((surface, bounds));
+        // Support mouse-wheel scrolling inside tall overflow menus without leaking scroll to panes below.
+        if menu.max_scroll_offset > 0.0 {
+            let (in_bounds, raw_wheel_y) = ui.ctx().input(|i| {
+                let over = i.pointer.latest_pos().is_some_and(|p| bounds.contains(p));
+                (over, i.smooth_scroll_delta.y)
+            });
+            let wheel_y = if popup_wheel_y.abs() > 0.1 {
+                popup_wheel_y
+            } else {
+                raw_wheel_y
             };
-            let r = to_egui_rect(vis, avail);
-            let resp = popup_ui.interact(
-                r,
-                Id::unique(("dockspace_ov_row", row.ordinal)),
-                Sense::click(),
-            );
-            if resp.hovered() || row.selected {
-                popup_ui.painter().rect_filled(
-                    r.shrink(2.0),
-                    CornerRadius::same(3),
-                    style.tab_hover_bg,
-                );
-            }
-            let title = match row.key {
-                TabKey::Item(id) => viewer.title(id).text().to_owned(),
-                TabKey::Layout(_) => tabs
-                    .members
-                    .iter()
-                    .find(|m| m.key == row.key)
-                    .and_then(|m| m.layout_title.clone())
-                    .unwrap_or_else(|| "Layout".to_owned()),
-            };
-            popup_ui.painter().text(
-                Pos2::new(r.min.x + 8.0, r.center().y),
-                Align2::LEFT_CENTER,
-                title,
-                FontId::proportional(13.0),
-                if row.selected {
-                    style.accent
-                } else {
-                    style.text_active
-                },
-            );
-            if resp.clicked() {
-                let _ = self.dockspace.select_tab(tabs.node, row.key);
-                if let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) {
-                    let revealed = strip.ensure_tab_visible(row.key);
-                    self.tab_scroll_offsets.insert(tabs.node, revealed);
+            if in_bounds
+                && wheel_y.abs() > 0.1
+                && let Some(state) = &mut self.overflow_menu
+            {
+                let next_offset =
+                    (state.scroll_offset - f64::from(wheel_y)).clamp(0.0, menu.max_scroll_offset);
+                if (next_offset - state.scroll_offset).abs() > 0.01 {
+                    state.scroll_offset = next_offset;
+                    menu = SolvedPopupMenu::solve_in_direction(
+                        menu_state.anchor,
+                        popup_plane,
+                        &tabs.members,
+                        26.0,
+                        220.0,
+                        260.0,
+                        4.0,
+                        next_offset,
+                        self.direction,
+                    );
                 }
-                self.overflow_menu = None;
-                self.drain_core_outputs();
-                return;
             }
         }
-        // Close popup if clicked outside.
-        if ui.ctx().input(|i| {
+        let mut clicked_row: Option<TabKey> = None;
+        egui::Area::new(Id::unique("dockspace_overflow_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(bounds.min)
+            .constrain(false)
+            .show(ui.ctx(), |popup_ui| {
+                popup_ui.set_clip_rect(bounds);
+                let _ = popup_ui.allocate_exact_size(bounds.size(), Sense::hover());
+                popup_ui.painter().rect(
+                    bounds,
+                    CornerRadius::same(6),
+                    style.tab_active_bg,
+                    Stroke::new(1.0, style.focused_border_color),
+                    StrokeKind::Inside,
+                );
+                for row in &menu.rows {
+                    let Some(vis) = row.visible_bounds else {
+                        continue;
+                    };
+                    let r = to_egui_rect(vis, avail);
+                    let resp = popup_ui.interact(
+                        r,
+                        Id::unique(("dockspace_ov_row", row.ordinal)),
+                        Sense::click(),
+                    );
+                    if resp.hovered() || row.selected {
+                        popup_ui.painter().rect_filled(
+                            r.shrink(2.0),
+                            CornerRadius::same(3),
+                            style.tab_hover_bg,
+                        );
+                    }
+                    let title = match row.key {
+                        TabKey::Item(id) => viewer.title(id).text().to_owned(),
+                        TabKey::Layout(_) => tabs
+                            .members
+                            .iter()
+                            .find(|m| m.key == row.key)
+                            .and_then(|m| m.layout_title.clone())
+                            .unwrap_or_else(|| "Layout".to_owned()),
+                    };
+                    popup_ui.painter().text(
+                        Pos2::new(r.min.x + 8.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        title,
+                        FontId::proportional(13.0),
+                        if row.selected {
+                            style.accent
+                        } else {
+                            style.text_active
+                        },
+                    );
+                    if resp.clicked() {
+                        clicked_row = Some(row.key);
+                    }
+                }
+            });
+        if let Some(key) = clicked_row {
+            let _ = self.dockspace.select_tab(tabs.node, key);
+            if let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) {
+                let revealed = strip.ensure_tab_visible(key);
+                self.tab_scroll_offsets.insert(tabs.node, revealed);
+            }
+            self.overflow_menu = None;
+            self.last_overflow_menu_rect = None;
+            self.drain_core_outputs();
+            return;
+        }
+        // Close popup if clicked outside (skip the opening press frame itself).
+        if menu_state.just_opened {
+            if let Some(state) = &mut self.overflow_menu {
+                state.just_opened = false;
+            }
+        } else if ui.ctx().input(|i| {
             i.pointer.primary_pressed()
                 && i.pointer
                     .interact_pos()
                     .is_some_and(|p| !bounds.contains(p))
         }) {
             self.overflow_menu = None;
+            self.last_overflow_menu_rect = None;
         }
     }
 
     fn render_context_menu(
         &mut self,
         surface: SurfaceId,
+        solved: &SurfaceLayout,
         ui: &mut Ui,
         viewer: &mut impl PaneViewer,
     ) {
         let Some(menu) = self.context_menu.clone() else {
+            if self
+                .last_context_menu_rect
+                .is_some_and(|(s, _)| s == surface)
+            {
+                self.last_context_menu_rect = None;
+            }
             return;
         };
         if menu.surface != surface {
             return;
         }
+        let visible_keys: Vec<TabKey> = solved
+            .all_tabs()
+            .find(|t| t.node == menu.tabs_node)
+            .map(|t| {
+                t.members
+                    .iter()
+                    .filter(|m| m.visible)
+                    .map(|m| m.key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let menu_idx = visible_keys.iter().position(|&k| k == menu.key);
+        let other_keys: Vec<TabKey> = visible_keys
+            .iter()
+            .copied()
+            .filter(|&k| {
+                k != menu.key
+                    && self.can_close_scope(
+                        match k {
+                            TabKey::Item(id) => CloseScope::Item(id),
+                            TabKey::Layout(node) => CloseScope::Node(node),
+                        },
+                        viewer,
+                    )
+            })
+            .collect();
+        let right_keys: Vec<TabKey> = menu_idx
+            .map(|idx| {
+                visible_keys[idx + 1..]
+                    .iter()
+                    .copied()
+                    .filter(|&k| {
+                        self.can_close_scope(
+                            match k {
+                                TabKey::Item(id) => CloseScope::Item(id),
+                                TabKey::Layout(node) => CloseScope::Node(node),
+                            },
+                            viewer,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
+        let is_floating_tabs = solved
+            .all_tabs()
+            .find(|t| t.node == menu.tabs_node)
+            .is_some_and(|t| t.is_floating);
+        let is_zoomed = self.dockspace.zoomed(surface) == Some(ZoomTarget::Node(menu.tabs_node));
+
         let area_resp = egui::Area::new(Id::unique("dockspace_tab_ctx_menu"))
             .order(Order::Foreground)
             .fixed_pos(menu.pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(150.0);
-                    let (allow_float, allow_multiview) = {
+                    ui.set_min_width(165.0);
+                    let (allow_float, allow_multiview, allow_docking) = {
                         let policy = self.dockspace.policy();
                         (
-                            policy.allow_contained_floating && !policy.locked,
+                            policy.allow_contained_floating && !policy.locked && !is_floating_tabs,
                             policy.allow_multiview && !policy.locked,
+                            policy.allow_docking && !policy.locked,
                         )
                     };
+                    if is_pop_out_surface
+                        && allow_docking
+                        && ui.button("Dock Back to Main Window").clicked()
+                    {
+                        let _ = self.dockspace.dock_back_to_primary(surface);
+                        self.drain_core_outputs();
+                        self.context_menu = None;
+                    }
+                    if is_zoomed && ui.button("Unzoom Container").clicked() {
+                        let _ = self.dockspace.unzoom(surface);
+                        self.drain_core_outputs();
+                        self.context_menu = None;
+                    }
                     if allow_float && ui.button("Float in Window").clicked() {
                         let title = Self::title_for_tab_key(menu.key, viewer);
                         let bounds =
@@ -2521,7 +2958,10 @@ impl EguiDockWorkspace {
                         self.drain_core_outputs();
                         self.context_menu = None;
                     }
-                    if allow_multiview && ui.button("Pop Out to OS Window").clicked() {
+                    if allow_multiview
+                        && (!is_pop_out_surface || visible_keys.len() > 1)
+                        && ui.button("Pop Out to OS Window").clicked()
+                    {
                         let title = Self::title_for_tab_key(menu.key, viewer);
                         let _ = self.dockspace.pop_out(
                             DragSource::Tab {
@@ -2538,13 +2978,42 @@ impl EguiDockWorkspace {
                         TabKey::Item(id) => CloseScope::Item(id),
                         TabKey::Layout(node) => CloseScope::Node(node),
                     };
-                    if self.can_close_scope(scope, viewer) && ui.button("Close").clicked() {
+                    let can_close_self = self.can_close_scope(scope, viewer);
+                    if can_close_self || !other_keys.is_empty() || !right_keys.is_empty() {
+                        ui.separator();
+                    }
+                    if can_close_self && ui.button("Close").clicked() {
                         let _ = self.request_close_internal(scope, viewer);
+                        self.context_menu = None;
+                    }
+                    if !other_keys.is_empty() && ui.button("Close Other Tabs").clicked() {
+                        for k in other_keys {
+                            let s = match k {
+                                TabKey::Item(id) => CloseScope::Item(id),
+                                TabKey::Layout(node) => CloseScope::Node(node),
+                            };
+                            let _ = self.request_close_internal(s, viewer);
+                        }
+                        self.context_menu = None;
+                    }
+                    if !right_keys.is_empty() && ui.button("Close Tabs to the Right").clicked() {
+                        for k in right_keys {
+                            let s = match k {
+                                TabKey::Item(id) => CloseScope::Item(id),
+                                TabKey::Layout(node) => CloseScope::Node(node),
+                            };
+                            let _ = self.request_close_internal(s, viewer);
+                        }
                         self.context_menu = None;
                     }
                 });
             });
         let menu_rect = area_resp.response.rect;
+        if self.context_menu.is_some() {
+            self.last_context_menu_rect = Some((surface, menu_rect));
+        } else {
+            self.last_context_menu_rect = None;
+        }
         if ui.ctx().input(|i| {
             i.pointer.primary_pressed()
                 && i.pointer
@@ -2552,6 +3021,7 @@ impl EguiDockWorkspace {
                     .is_some_and(|p| !menu_rect.contains(p))
         }) {
             self.context_menu = None;
+            self.last_context_menu_rect = None;
         }
     }
 

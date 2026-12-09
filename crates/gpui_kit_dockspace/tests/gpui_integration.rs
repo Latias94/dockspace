@@ -3092,3 +3092,118 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
         "close_all_pop_out_windows must close all pop-out OS windows cleanly"
     );
 }
+
+#[gpui_kit::test]
+fn pop_out_dock_back_button_and_async_open_cancellation_on_immediate_close(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let main_item = ItemId::new(1);
+    let pop_item = ItemId::new(2);
+    let layout = DockLayout::single(DockNode::central_tabs([main_item, pop_item]));
+    let workspace = cx.update(|cx| {
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let p1 = cx.new(|cx| DemoPanel::new("Editor", "editor", cx));
+        let p2 = cx.new(|cx| DemoPanel::new("Inspector", "inspector", cx));
+        ws.update(cx, |ws, cx| {
+            ws.register_panel(main_item, p1, cx);
+            ws.register_panel(pop_item, p2, cx);
+        });
+        ws
+    });
+    let main_window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+
+    let central_node = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(main_item)
+            .unwrap()
+            .node
+    });
+
+    // 1. Pop out `pop_item` -> open OS window -> click `Dock Back to Main Window` via workspace API
+    //    AND via real button click inside the pop-out window.
+    let pop_surface = main_window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(central_node, TabKey::Item(pop_item), window, cx)
+                    .unwrap()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+
+    let pop_handle = cx
+        .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+        .expect("pop-out window opened");
+    let mut pop_vcx = VisualTestContext::from_window(pop_handle, cx);
+    pop_vcx.run_until_parked();
+
+    // Pop-out tab bar suffix actions in LTR order: [DockBack (20px), gap, Zoom (20px), gap, More (20px), pr_1p5 (6px)].
+    let dock_back_pt = pop_vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let header = ws
+            .last_layout(pop_surface)
+            .unwrap()
+            .main
+            .as_ref()
+            .unwrap()
+            .tabs[0]
+            .header_bounds
+            .expect("pop-out header_bounds");
+        let origin = ws.surface_origin(pop_surface).unwrap();
+        point(
+            origin.x + px((header.max().x() - 62.0) as f32),
+            origin.y + px(header.center().y() as f32),
+        )
+    });
+    pop_vcx.simulate_click(dock_back_pt, Modifiers::none());
+    pop_vcx.run_until_parked();
+
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "clicking pop-out tab bar Dock Back button must close the pop-out OS window"
+    );
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.dockspace().surface_kind(pop_surface), None);
+        let loc = ws.dockspace().item_location(pop_item).unwrap();
+        assert_eq!(loc.surface, MAIN_SURFACE);
+        assert_eq!(loc.node, central_node);
+    });
+
+    // 2. Async open_window cancellation guard (gpui-kit 0.13): pop out AND immediately dock back
+    //    BEFORE `run_until_parked()` resolves the async window task -> zero leaked OS windows!
+    let ephemeral_pop = main_window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let s = ws
+                    .pop_out_tab(central_node, TabKey::Item(pop_item), window, cx)
+                    .unwrap();
+                ws.dock_surface_back_to_primary(s, cx).unwrap();
+                s
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        1,
+        "immediately retiring a pop-out while async open_window is in flight must not leak an OS window"
+    );
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.dockspace().surface_kind(ephemeral_pop), None);
+        assert_eq!(
+            ws.dockspace().item_location(pop_item).unwrap().surface,
+            MAIN_SURFACE
+        );
+    });
+}

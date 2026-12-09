@@ -951,6 +951,101 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
     );
 }
 
+#[cfg(feature = "multiview")]
+#[test]
+fn dock_back_to_primary_merges_central_splits_non_central_and_fills_vacant_primary() {
+    // 1. Primary surface with a central anchor + side panel: merges pop-out into central anchor.
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs([item(1), item(2)]),
+                DockNode::tabs([item(3)]),
+            ],
+        )
+        .expect("split"),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).expect("valid");
+    let loc1 = ds.item_location(item(1)).expect("loc1");
+    let loc2 = ds.item_location(item(2)).expect("loc2");
+    let pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs: loc2.node,
+                key: TabKey::Item(item(2)),
+            },
+            None,
+            Some("Pop".into()),
+        )
+        .expect("pop out");
+    let _ = ds.drain_effects();
+    ds.dock_back_to_primary(pop).expect("dock back to central");
+    let effects = ds.drain_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, DockEffect::CloseSurface { surface } if *surface == pop))
+    );
+    assert_eq!(ds.surface_kind(pop), None);
+    assert_eq!(ds.item_location(item(2)).expect("restored").node, loc1.node);
+
+    // 2. Primary surface with a bare non-central pane: splits/merges pop-out back onto primary.
+    let bare_layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::pane(item(10)), DockNode::tabs([item(11)])],
+        )
+        .expect("split"),
+    );
+    let mut ds_bare = Dockspace::from_layout(bare_layout, DockPolicy::default()).expect("valid");
+    let loc11 = ds_bare.item_location(item(11)).expect("loc11");
+    let pop_bare = ds_bare
+        .pop_out(
+            DragSource::Tab {
+                tabs: loc11.node,
+                key: TabKey::Item(item(11)),
+            },
+            None,
+            None,
+        )
+        .expect("pop out bare");
+    ds_bare
+        .dock_back_to_primary(pop_bare)
+        .expect("dock back to bare primary");
+    assert_eq!(ds_bare.surface_kind(pop_bare), None);
+    assert_eq!(
+        ds_bare.item_location(item(11)).expect("loc11 back").surface,
+        MAIN_SURFACE
+    );
+
+    // 3. Vacant primary surface (sole tab popped out leaving main: None): fills primary cleanly.
+    let single_layout = DockLayout::single(DockNode::tabs([item(20)]));
+    let mut ds_empty = Dockspace::from_layout(single_layout, DockPolicy::default()).expect("valid");
+    let loc20 = ds_empty.item_location(item(20)).expect("loc20");
+    let pop_empty = ds_empty
+        .pop_out(
+            DragSource::Tab {
+                tabs: loc20.node,
+                key: TabKey::Item(item(20)),
+            },
+            None,
+            None,
+        )
+        .expect("pop out sole item");
+    assert!(ds_empty.to_layout().surfaces[0].main.is_none());
+    ds_empty
+        .dock_back_to_primary(pop_empty)
+        .expect("dock back into vacant primary");
+    assert_eq!(ds_empty.surface_kind(pop_empty), None);
+    assert_eq!(
+        ds_empty
+            .item_location(item(20))
+            .expect("loc20 back")
+            .surface,
+        MAIN_SURFACE
+    );
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn persistence_external_keys_round_trip_and_unknown_placeholder_preservation() {

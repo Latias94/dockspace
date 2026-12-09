@@ -5,7 +5,7 @@
 //!   contained floating windows, and programmatic OS pop-outs (`show_viewport_immediate`).
 //! - Hosts that own `winit::window::Window` instances directly (or apply the optional ~40-line
 //!   `patches/eframe-0.38-viewport-handles.patch` exposing secondary viewport handles on `eframe::Frame`)
-//!   implement [`NativeViewportHandles`] to unlock full Dear ImGui-parity live OS tear-off,
+//!   implement `NativeViewportHandles` to unlock full Dear ImGui-parity live OS tear-off,
 //!   foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`.
 
 use dockspace::{

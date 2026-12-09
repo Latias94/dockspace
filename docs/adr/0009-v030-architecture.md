@@ -12,7 +12,7 @@ By `v0.2.1`, the `dockspace` repository had accumulated ~96,600 production LOC a
 - A multi-phase presentation-receipt / snapshot-commitment state machine (`LogicalHost` / `LogicalPresentationToken` / `SurfacePresentationResult`) designed around immediate-mode frame latency, which caused 1-frame resize lag in retained GPUI layouts and added hundreds of types of boilerplate for every adapter.
 - Maintaining custom forks of `egui`, `egui-winit`, and `winit` to achieve OS-level live tear-off.
 
-Meanwhile, `gpui-kit` (`0.12+`) provides both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome (`TabBar`, `Tab`, `Button`, `PopupMenu`, `Theme`, `Dialog`), `gpui_base::Root` modal occlusion (`Hitbox::is_hovered_at`), `Window::with_content_mask`, and standard `raw_window_handle::HasWindowHandle` on `gpui::Window` — making it possible to achieve full **Dear ImGui Docking + Multiviewport** parity with **zero framework forks**.
+Meanwhile, `gpui-kit` (`0.13+`) provides both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome (`TabBar`, `Tab`, `Button`, `PopupMenu`, `Theme`, `Dialog`), `gpui_base::Root` modal occlusion (`Hitbox::is_hovered_at`), `Window::with_content_mask`, and standard `raw_window_handle::HasWindowHandle` on `gpui::Window` — making it possible to achieve full **Dear ImGui Docking + Multiviewport** parity with **zero framework forks**.
 
 ## Decision
 

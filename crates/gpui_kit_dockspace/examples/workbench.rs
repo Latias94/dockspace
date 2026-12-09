@@ -25,7 +25,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_kit_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
 
@@ -867,7 +867,7 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| WorkbenchShell::new(dark_mode, demo_mode, window, cx))
             })
-            .expect("open workbench window");
+            .detach_and_log_err(cx);
 
             if let Some(ms) = cli.exit_after_ms {
                 cx.spawn(async move |cx| {
