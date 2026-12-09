@@ -4,20 +4,20 @@
 [![docs.rs](https://docs.rs/egui_dockspace/badge.svg)](https://docs.rs/egui_dockspace)
 [![License](https://img.shields.io/crates/l/egui_dockspace.svg)](#license)
 
-Official zero-fork [`egui`](https://crates.io/crates/egui) adapter for [`dockspace`](../dockspace), built directly on official crates.io `egui 0.38` + `eframe 0.38` with `#![forbid(unsafe_code)]` (Rust `1.95+`, Edition 2024).
+Official [`egui`](https://crates.io/crates/egui) / `eframe` adapter for [`dockspace`](../dockspace), built on `egui 0.38` + `eframe 0.38` with `#![forbid(unsafe_code)]` (Rust `1.95+`, Edition 2024).
 
-![egui_dockspace pure crates.io eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif)
+![egui_dockspace eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif)
 
-## Two-tier multi-window architecture (your choice)
+## Two-tier multi-window architecture
 
-`egui_dockspace` gives you two clean options without ever forcing a framework fork:
+`egui_dockspace` supports two clean multi-window modes depending on your host setup:
 
-| Mode | Dependencies | What you get |
+| Mode | Setup | What you get |
 | --- | --- | --- |
-| **Pure crates.io (default, 0 patch / 0 fork)** | `egui_dockspace` (default features) | Full single-window docking (5-way compass guides, N-ary splits, 2×2+ shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained floating windows with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, crisp vector `Painter` icons, `egui::Area`-backed wheel-scrollable overflow menus, rich right-click tab context menu, `arm_pane_drag` & external data drag, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 flat-arena persistence, `wasm32` support) **plus** programmatic multi-window OS Pop-Out & one-click `Dock Back` via `egui::Context::show_viewport_immediate` |
-| **Live OS tear-off (`feature = "native-multiview"`)** | Enable `native-multiview` + implement `NativeViewportHandles` | Adds Dear ImGui-parity live desktop drag tear-off with real-time single-panel preview (`PaneViewer::provisional_preview_ui`), cross-window docking, foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`. Works with either **0-fork `winit` + `egui-winit`** OR `eframe 0.38` with the optional ~85-line (`+83/-2`) [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch) |
+| **Standard `egui` / `eframe` (default)** | `egui_dockspace` (default features) | Full single-window docking (5-way compass guides, N-ary splits, 2×2+ shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained floating windows with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, crisp vector `Painter` icons, `egui::Area`-backed wheel-scrollable overflow menus, rich right-click tab context menu, `arm_pane_drag` & external data drag, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 flat-arena persistence, `wasm32` support) **plus** programmatic multi-window OS Pop-Out & one-click `Dock Back` via `egui::Context::show_viewport_immediate` |
+| **Live OS tear-off (`feature = "native-multiview"`)** | Enable `native-multiview` + implement `NativeViewportHandles` | Adds live desktop drag tear-off with real-time single-panel preview (`PaneViewer::provisional_preview_ui`), cross-window docking, foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`. Works directly with **`winit` + `egui-winit`**, or with `eframe 0.38` via the optional ~85-line (`+83/-2`) [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch) |
 
-## Quick start (pure crates.io `eframe 0.38`)
+## Quick start (`eframe 0.38`)
 
 ```toml
 [dependencies]

@@ -288,7 +288,7 @@ impl WorkbenchShell {
                     "use gpui_kit_dockspace::{DockWorkspace, DockSurfaceView};",
                     "",
                     "fn main() {",
-                    "    // Zero-fork GPUI + gpui-kit adapter over dockspace v0.3.0",
+                    "    // GPUI + gpui-kit adapter over dockspace",
                     "    // 5-way DropGuides · Nested Layout Tabs · Shared-Track Grid",
                     "    // Contained Floating · Collapsible Edge Docks · Live Tear-Off",
                     "}",
@@ -330,7 +330,7 @@ impl WorkbenchShell {
                 &[
                     "+ ~8k prod LOC · unified Dockspace controller",
                     "+ Flagship dual-backend gpui_kit_dockspace adapter",
-                    "+ Native gpui-component TabBar & zero-fork dockspace_os",
+                    "+ Native gpui-component TabBar & dockspace_os",
                 ],
                 0.38,
                 false,
@@ -803,7 +803,7 @@ impl Render for WorkbenchShell {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(status_text)
-                    .child("dockspace 0.3.0 · zero-fork GPUI"),
+                    .child("dockspace · gpui-kit"),
             )
     }
 }

@@ -1,6 +1,6 @@
 # Patched `eframe 0.38` Live OS Multiview Demo
 
-This standalone crate (excluded from the root workspace so the root `Cargo.lock` stays 100% pure crates.io) demonstrates full **Dear ImGui-parity live OS drag tear-off** in `egui_dockspace` by pairing:
+This standalone crate (excluded from the root workspace so the root `Cargo.lock` stays unmodified) demonstrates **live OS drag tear-off** in `egui_dockspace` by pairing:
 
 1. `egui_dockspace` with `features = ["native-multiview"]` (`dockspace_os`), and
 2. The minimal ~85-line upstreamable patch [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch), which adds a single read-only accessor to `eframe::Frame`:
@@ -33,4 +33,4 @@ cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml \
   --config 'patch.crates-io.eframe.path="/tmp/patched-eframe-0.38"'
 ```
 
-> **Prefer zero patches?** Use `cargo run -p egui_dockspace --example eframe_workbench` for pure crates.io `eframe 0.38` (full single-window docking, contained floats, and programmatic OS Pop-Out), or host `egui-winit` + `winit` directly and implement `NativeViewportHandles` with zero patches at all.
+> **Without patching `eframe`:** Use `cargo run -p egui_dockspace --example eframe_workbench` for standard `eframe 0.38` (full single-window docking, contained floats, and programmatic OS Pop-Out), or host `egui-winit` + `winit` directly and implement `NativeViewportHandles`.

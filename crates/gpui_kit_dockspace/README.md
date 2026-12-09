@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/gpui_kit_dockspace/badge.svg)](https://docs.rs/gpui_kit_dockspace)
 [![License](https://img.shields.io/crates/l/gpui_kit_dockspace.svg)](#license)
 
-Flagship zero-fork GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
+Flagship GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
 
 ### Flagship Workbench (floating move & Dock Back, 5-way compass, 2×2 Grid 4-way junction, EdgeDock, Dark/Light theme)
 

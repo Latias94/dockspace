@@ -1,4 +1,4 @@
-//! Renderer-neutral docking layout, constraint solver, gesture, and multiview engine (`v0.3.0`).
+//! Renderer-neutral docking layout, constraint solver, gesture, and multiview engine.
 //!
 //! `dockspace` owns spatial topology, sizing constraints, 5-way drop-guide targeting,
 //! collapsible edge docks, temporary zoom, contained floating windows, deferred async close

@@ -1,11 +1,10 @@
-//! Zero-fork multi-viewport identity mapping and optional `dockspace_os` live OS tear-off bridge.
+//! Multi-viewport identity mapping and optional `dockspace_os` live OS tear-off bridge.
 //!
-//! `egui_dockspace` never requires a forked `egui`, `egui-winit`, or `winit`:
-//! - Pure official `egui` / `eframe` hosts work out of the box with single-window docking,
+//! - Standard `egui` / `eframe` hosts work out of the box with single-window docking,
 //!   contained floating windows, and programmatic OS pop-outs (`show_viewport_immediate`).
 //! - Hosts that own `winit::window::Window` instances directly (or apply the optional ~85-line
 //!   `patches/eframe-0.38-viewport-handles.patch` exposing secondary viewport handles on `eframe::Frame`)
-//!   implement `NativeViewportHandles` to unlock full Dear ImGui-parity live OS tear-off,
+//!   implement `NativeViewportHandles` to enable live OS tear-off,
 //!   foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`.
 
 use dockspace::{
@@ -48,8 +47,8 @@ pub fn surface_viewport_id(surface: SurfaceId, primary_surface: SurfaceId) -> Vi
 /// Optional zero-`unsafe` bridge exposing lifetime-borrowed native OS window handles for each live
 /// [`egui::ViewportId`].
 ///
-/// Implement this trait on a `winit` window map (0-fork!) or on a thin wrapper around a patched
-/// `eframe::Frame::viewport_window(id)` to enable full live OS tear-off and Z-order foreign-window
+/// Implement this trait on a `winit` window map or on a thin wrapper around a patched
+/// `eframe::Frame::viewport_window(id)` to enable live OS tear-off and Z-order foreign-window
 /// hit-testing via `dockspace_os`.
 #[cfg(feature = "native-multiview")]
 pub trait NativeViewportHandles {

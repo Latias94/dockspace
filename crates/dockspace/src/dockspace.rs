@@ -1235,7 +1235,7 @@ impl Dockspace {
     }
 
     // -------------------------------------------------------------------------
-    // Programmatic Multi-Window Pop-Out & Dock-Back (Zero-Fork Multiview)
+    // Programmatic Multi-Window Pop-Out & Dock-Back
     // -------------------------------------------------------------------------
 
     /// Moves `source` into a brand-new managed pop-out OS surface and emits [`DockEffect::OpenSurface`].

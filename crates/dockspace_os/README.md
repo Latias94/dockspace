@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/dockspace_os/badge.svg)](https://docs.rs/dockspace_os)
 [![License](https://img.shields.io/crates/l/dockspace_os.svg)](#license)
 
-Thin zero-fork OS desktop probing and window-control bridge over lifetime-bound `raw_window_handle::WindowHandle<'_>` for Dear ImGui-parity multiview docking in [`dockspace`](../dockspace) (Rust `1.88+`, Edition 2024).
+Thin OS desktop probing and window-control bridge over lifetime-bound `raw_window_handle::WindowHandle<'_>` for multiview docking in [`dockspace`](../dockspace) (Rust `1.88+`, Edition 2024).
 
 ![Live OS tab tear-off and cross-window docking powered by dockspace_os](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
 

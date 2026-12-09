@@ -9,16 +9,16 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ![Dockspace flagship gpui-kit workbench: floating frame move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
-| Zero-Fork OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | Zero-Fork `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| Native OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
-| ![Dockspace zero-fork live tab-drag tear-off with live panel preview and cross-window 5-way compass redock](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif) | ![Dockspace pure crates.io egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
+| ![Dockspace live tab-drag tear-off with live panel preview and cross-window 5-way compass redock](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif) | ![Dockspace egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
 
 ## Which crate should I depend on?
 
 | If you are building with… | Add this crate |
 | --- | --- |
 | **GPUI / `gpui-kit`** (`gpui-pre` or `gpui-fast`) | [`gpui_kit_dockspace`](https://crates.io/crates/gpui_kit_dockspace) |
-| **Official crates.io `egui` / `eframe`** (0 forks) | [`egui_dockspace`](https://crates.io/crates/egui_dockspace) |
+| **`egui` / `eframe`** | [`egui_dockspace`](https://crates.io/crates/egui_dockspace) |
 | **Custom renderer, WGPU, or terminal (`ratatui`)** | `dockspace` (+ optional [`dockspace_chrome`](https://crates.io/crates/dockspace_chrome) & [`dockspace_os`](https://crates.io/crates/dockspace_os)) |
 
 ## Why `dockspace`?
@@ -71,8 +71,8 @@ assert_eq!(solved.main.expect("main tree").panes.len(), 2);
 
 ## Official adapters & companions
 
-- [`gpui_kit_dockspace`](../gpui_kit_dockspace): flagship zero-fork GPUI + `gpui-kit 0.13` adapter (`gpui-pre` & `gpui-fast`).
-- [`egui_dockspace`](../egui_dockspace): official zero-fork `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + optional live OS tear-off).
+- [`gpui_kit_dockspace`](../gpui_kit_dockspace): flagship GPUI + `gpui-kit 0.13` adapter (`gpui-pre` & `gpui-fast`).
+- [`egui_dockspace`](../egui_dockspace): official `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + optional live OS tear-off).
 - [`dockspace_chrome`](../dockspace_chrome): opt-in pure-math horizontal tab-strip and overflow popup solver.
 - [`dockspace_os`](../dockspace_os): thin lifetime-bound `raw-window-handle` OS bridge for live desktop tear-off.
 - [`integration/ratatui-demo`](../../integration/ratatui-demo): standalone terminal workbench proof.

@@ -1,4 +1,4 @@
-//! Zero-fork multi-window registry and optional `dockspace_os` live tear-off bridge.
+//! Multi-window registry and optional `dockspace_os` live tear-off bridge.
 //!
 //! Native OS window handles are NEVER cached as raw pointers across frames. Instead, this registry
 //! stores GPUI's [`AnyWindowHandle`] + [`WindowId`] and borrows a lifetime-bound

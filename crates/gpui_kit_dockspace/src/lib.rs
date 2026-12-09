@@ -1,4 +1,4 @@
-//! Flagship GPUI + `gpui-kit 0.13` adapter for `dockspace` v0.3.0.
+//! Flagship GPUI + `gpui-kit 0.13` adapter for `dockspace`.
 //!
 //! # Highlights
 //!

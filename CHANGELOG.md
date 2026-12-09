@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-09
+
+Backwards-compatible bugfix and polish release for `0.3.x`, adding live single-panel content preview inside provisional OS tear-off windows, fixing a Win32 `WM_SIZE` re-entrancy sync bug during tear-off, and refreshing crates.io / docs.rs documentation and visual showcases.
+
 ### Fixed
 
 - **`dockspace_os` (Win32)**: `configure_provisional_window` and sized `move_window` now queue an asynchronous `PostMessageW(WM_SIZE, SIZE_RESTORED, client_size)` after `SetWindowPos` so GUI runtimes (such as GPUI) whose synchronous `WM_SIZE` callback cannot re-enter an active `Window` borrow still reconcile their logical `viewport_size` instead of remaining stuck at `CW_USEDEFAULT`.
@@ -13,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **`gpui_kit_dockspace` & `egui_dockspace`**: Live OS tear-off provisional preview windows now render the dragged panel's live view (`ProvisionalGhostContext::panel` in `GpuiKitDockSkin::render_provisional_ghost`, and a new SemVer-compatible `PaneViewer::provisional_preview_ui` hook in `egui_dockspace`) framed with a header title and compact docking hint footer when tearing off a single tab/pane, while preserving the clean centered hint fallback for multi-tab groups.
+- **Packaging & documentation**: Embedded showcase GIFs (including an updated `screenshots/multiview.gif` showing live tab-drag tear-off with real-time panel preview) and status badges across crates.io READMEs, removed hardcoded patch versions from crate descriptions and rustdoc headers, and added `[package.metadata.docs.rs]` feature configurations across all five crates.
 
 ## [0.3.0] - 2026-12-09
 
@@ -141,7 +146,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Latias94/dockspace/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Latias94/dockspace/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Latias94/dockspace/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Latias94/dockspace/compare/v0.1.0...v0.2.0

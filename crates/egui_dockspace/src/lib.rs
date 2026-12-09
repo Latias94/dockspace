@@ -1,10 +1,10 @@
-//! Official zero-fork `egui` adapter for `dockspace` v0.3.0.
+//! Official `egui` / `eframe` adapter for `dockspace`.
 //!
 //! `egui_dockspace` pairs the renderer-neutral [`dockspace`] engine and [`dockspace_chrome`]
-//! tab-strip solver with official crates.io `egui` (and optional `eframe` / `dockspace_os`),
-//! staying 100% `#![forbid(unsafe_code)]` with zero framework forks:
+//! tab-strip solver with `egui` (and optional `eframe` / `dockspace_os`),
+//! staying 100% `#![forbid(unsafe_code)]`:
 //!
-//! - **Pure `egui` / `eframe` (default, 0 patch / 0 fork)**: full single-window docking (5-way
+//! - **Standard `egui` / `eframe` (default)**: full single-window docking (5-way
 //!   compass guides, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible
 //!   edge docks with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained
 //!   floating windows with draggable internal splitters & 4-way junctions, vector `Painter` icons,
@@ -13,8 +13,8 @@
 //!   persistence) plus programmatic multi-window OS Pop-Out & one-click `Dock Back` via
 //!   `show_viewport_immediate` and full `wasm32` support.
 //! - **Live OS tear-off (`feature = "native-multiview"`)**: implement `NativeViewportHandles`
-//!   from either a 0-fork `winit` + `egui-winit` host or an `eframe` host with the optional ~85-line
-//!   `patches/eframe-0.38-viewport-handles.patch` to unlock Dear ImGui-parity live desktop tear-off
+//!   from either a `winit` + `egui-winit` host or an `eframe` host with the optional ~85-line
+//!   `patches/eframe-0.38-viewport-handles.patch` to enable live desktop tear-off
 //!   and foreign-window Z-order occlusion via `dockspace_os`.
 //!
 //! # Feature flags

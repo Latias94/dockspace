@@ -1,6 +1,6 @@
 [package]
 name = "dockspace_os"
-description = "Thin zero-fork OS desktop probe and window-control bridge over raw-window-handle for Dear ImGui-parity multiview docking"
+description = "Thin OS desktop probe and window-control bridge over raw-window-handle for multiview docking"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

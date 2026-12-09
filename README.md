@@ -5,7 +5,7 @@
 [![CI](https://github.com/Latias94/dockspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/dockspace/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/dockspace.svg)](#license)
 
-Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with zero-fork adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), official crates.io **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
+Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
 [Docs](docs/README.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
@@ -15,21 +15,21 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
   <img src="screenshots/workbench.gif" alt="Dockspace flagship gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
 </p>
 
-| Zero-Fork OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | Zero-Fork `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| Native OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
-| ![Dockspace zero-fork live tab-drag tear-off: drag tab out with live panel preview, materialize native OS window, and drag back onto the main window 5-way compass](screenshots/multiview.gif) | ![Dockspace pure crates.io egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
+| ![Dockspace live tab-drag tear-off: drag tab out with live panel preview, materialize native OS window, and drag back onto the main window 5-way compass](screenshots/multiview.gif) | ![Dockspace egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
 
 ---
 
 ## Architecture
 
-Dockspace `0.3` is a clean, sharply layered 5-crate architecture that preserves and extends Dear ImGui Docking + Multiviewport capabilities with **zero UI framework forks**:
+Dockspace `0.3` is a clean, sharply layered 5-crate architecture providing Dear ImGui-class docking and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
 | [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, deferred close plans, analytic spring/bezier `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
 | [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | Flagship GPUI + `gpui-component` adapter: dual `gpui-pre`/`gpui-fast` backend, 0-frame-lag `Element::prepaint`, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit` + optional `dockspace_os` |
-| [`egui_dockspace`](crates/egui_dockspace) | Official zero-fork `egui 0.38` / `eframe 0.38` adapter: pure crates.io single-window docking + contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off (for 0-fork `winit` or optional ~85-line `eframe` patch) | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
+| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: single-window docking + contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off (`winit` or optional ~85-line `eframe` patch) | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
 | [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
 | [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 
@@ -38,7 +38,7 @@ Dockspace `0.3` is a clean, sharply layered 5-crate architecture that preserves 
 - **Composable editor layouts**: Bare `Pane`s (no forced tab bars), `Tabs` supporting both direct items and named nested `Layout` tabs, N-ary `Split`, Fixed & Auto shared-track `Grid`s with atomic multi-arm `SplitterJunction`s, and `Central` anchor + `RootAllocation::PreferCentral`.
 - **Constraint-aware sizing & resizing**: Per-pane `PaneSizing` (`min` / `max` / `preferred` / `fixed`), `Adjacent` & `Outward` resize propagation, `Clip` & `Compress` overflow modes, touching-frontier nested divider preservation, double-click equalize, and `Escape` cancel restore.
 - **Collapsible `EdgeDock` drawers & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers with drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
-- **Contained floating windows & zero-fork OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
+- **Contained floating windows & native OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
 - **Intent-driven docking & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
 - **Application-owned content & Schema v4 flat-arena persistence**: Panels stay native to your UI toolkit (`Entity<P: DockPanel>` in GPUI, `PaneViewer` in `egui`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; flat-arena Schema v4 `DockDocument` JSON persistence serializes iteratively (zero recursion limits, compact flat node table), maps session `ItemId`s via durable `ExternalKey`s, preserves unloaded plugin placeholders, and restores DPI-aware `ViewportPlacement`s safely across monitor changes.
 
@@ -53,14 +53,14 @@ cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,s
 # Same workbench on the gpui-fast backend
 cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 
-# Pure zero-fork official eframe 0.38 desktop workbench (0 patches, 0 forks)
+# Standard eframe 0.38 desktop workbench
 cargo run -p egui_dockspace --example eframe_workbench
 
 # Optional: eframe 0.38 live OS drag tear-off demo via local ~85-line patch (leaves workspace Cargo.lock untouched)
 python scripts/apply_eframe_patch.py
 cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path=".eframe-patched"'
 
-# Interactive terminal workbench built on dockspace v0.3.0 + dockspace_chrome + ratatui
+# Interactive terminal workbench built on dockspace + dockspace_chrome + ratatui
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml
 
 # Headless smoke verification for ratatui-demo
@@ -118,7 +118,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.3" # pure crates.io egui 0.38 + eframe 0.38 (Rust 1.95+, 0 forks)
+egui_dockspace = "0.3" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust

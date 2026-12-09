@@ -526,7 +526,7 @@ impl EguiDockWorkspace {
     }
 
     /// Renders the entire docking workspace — primary surface in `ui`, plus any open pop-out OS
-    /// viewports via official `egui::Context::show_viewport_immediate` (100% pure crates.io, 0 fork).
+    /// viewports via `egui::Context::show_viewport_immediate`.
     pub fn show(&mut self, ui: &mut Ui, viewer: &mut impl PaneViewer) {
         #[cfg(feature = "native-multiview")]
         {
@@ -538,8 +538,8 @@ impl EguiDockWorkspace {
         }
     }
 
-    /// Renders the entire docking workspace with full optional `dockspace_os` live OS tear-off and
-    /// cross-window Z-order hit-testing backed by `handles` (for 0-fork `winit` hosts or `eframe`
+    /// Renders the entire docking workspace with optional `dockspace_os` live OS tear-off and
+    /// cross-window Z-order hit-testing backed by `handles` (for `winit` hosts or `eframe`
     /// hosts using `patches/eframe-0.38-viewport-handles.patch`).
     #[cfg(feature = "native-multiview")]
     pub fn show_with_native_handles(

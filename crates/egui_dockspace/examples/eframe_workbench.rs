@@ -1,4 +1,4 @@
-//! Pure zero-fork `eframe 0.38` desktop workbench showcasing `egui_dockspace` v0.3.0.
+//! Desktop workbench showcasing `egui_dockspace` on `eframe 0.38`.
 //!
 //! Run directly with zero patches or forks:
 //! ```sh
@@ -136,7 +136,7 @@ impl WorkbenchViewer {
             editor_text: concat!(
                 "use egui_dockspace::{EguiDockWorkspace, PaneViewer};\n",
                 "\n",
-                "// Pure zero-fork official eframe 0.38 docking workbench:\n",
+                "// eframe 0.38 docking workbench:\n",
                 "// - Drag any tab past 5pt to dock via the 5-way compass\n",
                 "// - Hold Shift while dragging to float inside the window\n",
                 "// - Hold Alt while dragging a floating titlebar to redock\n",
@@ -149,7 +149,7 @@ impl WorkbenchViewer {
             .to_owned(),
             notes_text: concat!(
                 "# egui_dockspace v0.3.0\n\n",
-                "Pure crates.io egui/eframe adapter with zero forks:\n",
+                "egui/eframe adapter for dockspace:\n",
                 "- Single-window docking, N-ary splits, 2x2 Grid + 4-way Junction\n",
                 "- Collapsible Left & Bottom EdgeDocks with drag resize\n",
                 "- Contained floating windows with Z-order occlusion & 8-way resize\n",
@@ -165,7 +165,7 @@ impl WorkbenchViewer {
             palette_filter: String::new(),
             command_log: vec![
                 "[info] dockspace v0.3.0 initialized (Schema v4 flat arena)".to_owned(),
-                "[info] egui 0.38.0 / eframe 0.38.0 pure crates.io mode (0 patches)".to_owned(),
+                "[info] egui 0.38.0 / eframe 0.38.0 desktop mode".to_owned(),
                 "[tip]  drag tabs onto compass guides, Shift+drag to float, Alt+drag float to redock"
                     .to_owned(),
             ],
@@ -275,7 +275,7 @@ impl PaneViewer for WorkbenchViewer {
                         ITEM_GRID_CPU => ("Solve Latency", "0.04 ms", "Drag center 4-way junction"),
                         ITEM_GRID_GPU => ("Tessellation", "0.18 ms", "Zero-copy egui mesh"),
                         ITEM_GRID_MEM => ("Arena Nodes", "24 slots", "Flat Vec<ArenaNode>"),
-                        _ => ("Viewports", "Immediate", "Zero-fork eframe 0.38"),
+                        _ => ("Viewports", "Immediate", "eframe 0.38"),
                     };
                     ui.label(RichText::new(metric).strong());
                     ui.add_space(4.0);
@@ -569,7 +569,7 @@ impl eframe::App for WorkbenchApp {
         egui::Panel::top("workbench_toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("dockspace v0.3.0").strong());
-                ui.label(RichText::new("egui 0.38 pure crates.io").weak().size(11.0));
+                ui.label(RichText::new("egui 0.38 / eframe").weak().size(11.0));
                 ui.separator();
 
                 if ui

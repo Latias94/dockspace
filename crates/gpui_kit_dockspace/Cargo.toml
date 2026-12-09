@@ -1,6 +1,6 @@
 [package]
 name = "gpui_kit_dockspace"
-description = "Flagship GPUI + gpui-kit adapter for dockspace (dual gpui-pre/gpui-fast backend, zero-fork native multiview)"
+description = "Flagship GPUI + gpui-kit adapter for dockspace (dual gpui-pre/gpui-fast backend and native multiview)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
