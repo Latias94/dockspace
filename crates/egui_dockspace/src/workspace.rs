@@ -1373,7 +1373,14 @@ impl EguiDockWorkspace {
         // 1. Render tab container frames & tab bars.
         for tabs in &tree.tabs {
             let outer = to_egui_rect(tabs.bounds, avail);
-            let is_focused = self.focused_nodes.get(&surface) == Some(&tabs.node);
+            let is_empty_central = tabs.is_central && tabs.members.iter().all(|m| !m.visible);
+            let is_focused =
+                !is_empty_central && self.focused_nodes.get(&surface) == Some(&tabs.node);
+            let fill = if is_empty_central {
+                style.workspace_bg
+            } else {
+                style.pane_bg
+            };
             let border = if is_focused {
                 Stroke::new(style.border_width, style.focused_border_color)
             } else {
@@ -1382,7 +1389,7 @@ impl EguiDockWorkspace {
             ui.painter().rect(
                 outer,
                 style.container_corner_radius,
-                style.pane_bg,
+                fill,
                 border,
                 StrokeKind::Inside,
             );
@@ -1398,6 +1405,20 @@ impl EguiDockWorkspace {
                     style,
                     viewer,
                 );
+            }
+            if is_empty_central {
+                let content_rect = to_egui_rect(tabs.content_bounds, avail);
+                let clip_rect = to_egui_rect(tabs.content_clip, avail).intersect(ui.clip_rect());
+                if clip_rect.width() >= 1.0 && clip_rect.height() >= 1.0 {
+                    let mut empty_ui = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("dockspace_empty_central", surface.get(), tabs.node.get()))
+                            .max_rect(content_rect)
+                            .layout(Layout::top_down(egui::Align::Min)),
+                    );
+                    empty_ui.set_clip_rect(clip_rect);
+                    viewer.empty_central_ui(&mut empty_ui, surface, tabs.node);
+                }
             }
         }
 

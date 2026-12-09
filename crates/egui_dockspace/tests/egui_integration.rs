@@ -25,6 +25,7 @@ struct TestViewer {
     dirty: BTreeSet<ItemId>,
     non_closable: BTreeSet<ItemId>,
     rendered_items: Vec<ItemId>,
+    empty_central_hits: usize,
     pending_tokens: Vec<(ItemId, CloseToken)>,
 }
 
@@ -39,6 +40,7 @@ impl TestViewer {
             dirty: BTreeSet::new(),
             non_closable: BTreeSet::new(),
             rendered_items: Vec::new(),
+            empty_central_hits: 0,
             pending_tokens: Vec::new(),
         }
     }
@@ -57,6 +59,13 @@ impl PaneViewer for TestViewer {
         self.rendered_items.push(item);
         let label = self.titles.get(&item).map_or("Pane", String::as_str);
         ui.label(label);
+    }
+
+    fn empty_central_ui(&mut self, ui: &mut egui::Ui, _surface: SurfaceId, _tabs_node: NodeId) {
+        self.empty_central_hits += 1;
+        ui.centered_and_justified(|ui| {
+            ui.weak("Central Area — drag a tab here");
+        });
     }
 
     fn closable(&self, item: ItemId) -> bool {
@@ -1457,5 +1466,119 @@ fn programmatic_pop_out_close_cascade_and_simulated_live_tear_off() {
             .iter()
             .map(|(k, v)| (*k, v.commands.clone()))
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn empty_central_anchor_invokes_empty_central_ui_and_accepts_redock() {
+    let editor = ItemId::new(1);
+    let side = ItemId::new(2);
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::central_tabs([editor]), DockNode::tabs([side])],
+        )
+        .expect("split"),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
+    let mut viewer = TestViewer::new(&[(editor, "Editor"), (side, "Inspector")]);
+    let mut h = HeadlessHarness::new(1000.0, 600.0);
+
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.empty_central_hits, 0);
+
+    // Close the sole tab in the persistent central anchor -> central survives empty and invokes `empty_central_ui`.
+    let central_node = main_tree(&ws)
+        .tabs
+        .iter()
+        .find(|t| t.is_central)
+        .expect("central tabs")
+        .node;
+    let close_pos = tab_close_center(&ws, MAIN_SURFACE, central_node, TabKey::Item(editor));
+    h.click(&mut ws, &mut viewer, close_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(viewer.empty_central_hits > 0);
+    assert!(!ws.dockspace().is_item_open(editor));
+
+    // Drag `Inspector` tab into the empty central anchor's Center guide to redock it back in!
+    let side_node = main_tree(&ws)
+        .tabs
+        .iter()
+        .find(|t| !t.is_central)
+        .expect("side tabs")
+        .node;
+    let side_pos = tab_body_center(&ws, MAIN_SURFACE, side_node, TabKey::Item(side));
+    let central_center = rect_center(
+        main_tree(&ws)
+            .tabs
+            .iter()
+            .find(|t| t.is_central)
+            .expect("empty central")
+            .bounds,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(side_pos)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: side_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(central_center)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let center_btn = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .overlay
+        .as_ref()
+        .expect("overlay on empty central")
+        .guide_clusters
+        .iter()
+        .flat_map(|cl| cl.buttons.iter())
+        .find(|btn| btn.zone == DropZone::Center)
+        .map(|btn| rect_center(btn.bounds))
+        .expect("center drop guide on empty central");
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(center_btn)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: center_btn,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+    let hits_before = viewer.empty_central_hits;
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.empty_central_hits, hits_before);
+    assert_eq!(
+        ws.dockspace().item_location(side).map(|l| l.node),
+        Some(central_node)
     );
 }

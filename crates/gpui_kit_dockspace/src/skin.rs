@@ -420,14 +420,25 @@ pub trait DockChromeSkin: 'static {
     }
 
     /// Renders the content of a central tab anchor with no visible members.
+    ///
+    /// Custom skins building a 3D viewport or pass-through canvas can override this to return a
+    /// transparent `div().size_full().into_any_element()`.
     fn render_empty_central(
         &self,
         _surface: SurfaceId,
         _tabs: &SolvedTabs,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
-        div().size_full().into_any_element()
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Central Area — drag a tab here")
+            .into_any_element()
     }
 
     /// Renders the main area of a surface that has no main root.

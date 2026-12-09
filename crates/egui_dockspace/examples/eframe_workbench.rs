@@ -49,6 +49,8 @@ const ITEM_PALETTE: ItemId = ItemId::new(17);
 
 struct CliOptions {
     light_theme: bool,
+    central_anchor: bool,
+    empty_central: bool,
     exit_after_ms: Option<u64>,
     screenshot_path: Option<PathBuf>,
 }
@@ -57,6 +59,8 @@ impl CliOptions {
     fn parse() -> Self {
         let mut opts = Self {
             light_theme: false,
+            central_anchor: true,
+            empty_central: false,
             exit_after_ms: None,
             screenshot_path: None,
         };
@@ -67,6 +71,13 @@ impl CliOptions {
                     if let Some(v) = args.next() {
                         opts.light_theme = v.eq_ignore_ascii_case("light");
                     }
+                }
+                "--no-central" => {
+                    opts.central_anchor = false;
+                }
+                "--empty-central" => {
+                    opts.central_anchor = true;
+                    opts.empty_central = true;
                 }
                 "--exit-after-ms" => {
                     if let Some(v) = args.next() {
@@ -344,7 +355,7 @@ impl PaneViewer for WorkbenchViewer {
     }
 }
 
-fn build_demo_layout() -> DockLayout {
+fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLayout {
     let compare_split = DockNode::equal_split(
         Axis::Horizontal,
         [
@@ -369,18 +380,32 @@ fn build_demo_layout() -> DockLayout {
     )
     .expect("2x2 telemetry grid");
 
-    let central = DockNode::central_composed_tabs([
+    let editor_tabs = [
         TabDecl::Item(ITEM_MAIN_RS),
         TabDecl::Item(ITEM_README),
         TabDecl::Item(ITEM_UNSAVED),
         compare_split.named_tab("Compare Split"),
         telemetry_grid.named_tab("Telemetry 2x2"),
-    ]);
+    ];
+    let center_stage = if central_anchor && start_empty_central {
+        DockNode::split(
+            Axis::Horizontal,
+            [
+                (DockNode::composed_tabs(editor_tabs), 0.5),
+                (DockNode::central_composed_tabs([]), 0.5),
+            ],
+        )
+        .expect("empty central split")
+    } else if central_anchor {
+        DockNode::central_composed_tabs(editor_tabs)
+    } else {
+        DockNode::composed_tabs(editor_tabs)
+    };
 
     let main_split = DockNode::split(
         Axis::Horizontal,
         [
-            (central, 0.72),
+            (center_stage, 0.72),
             (DockNode::tabs([ITEM_INSPECTOR, ITEM_METRICS]), 0.28),
         ],
     )
@@ -451,6 +476,7 @@ struct WorkbenchApp {
     viewer: WorkbenchViewer,
     keys: ItemKeyMap,
     saved_json: Option<String>,
+    central_anchor: bool,
     light_theme: bool,
     theme_applied: bool,
     started_at: Instant,
@@ -464,13 +490,18 @@ struct WorkbenchApp {
 impl WorkbenchApp {
     fn new(opts: CliOptions) -> Self {
         let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
-        let mut workspace = EguiDockWorkspace::new(build_demo_layout(), policy).expect("workspace");
+        let mut workspace = EguiDockWorkspace::new(
+            build_demo_layout(opts.central_anchor, opts.empty_central),
+            policy,
+        )
+        .expect("workspace");
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
         Self {
             workspace,
             viewer: WorkbenchViewer::new(),
             keys: build_key_map(),
             saved_json: None,
+            central_anchor: opts.central_anchor,
             light_theme: opts.light_theme,
             theme_applied: false,
             started_at: Instant::now(),
@@ -479,6 +510,19 @@ impl WorkbenchApp {
             screenshot_requested: false,
             screenshot_saved: Arc::new(AtomicBool::new(false)),
             frames: 0,
+        }
+    }
+
+    fn reset_workspace(&mut self) {
+        let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+        if let Ok(mut fresh) =
+            EguiDockWorkspace::new(build_demo_layout(self.central_anchor, false), policy)
+        {
+            fresh.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
+            fresh.set_direction(self.workspace.direction());
+            fresh.set_docking_with_shift(self.workspace.docking_with_shift());
+            self.workspace = fresh;
+            self.keys = build_key_map();
         }
     }
 }
@@ -561,6 +605,16 @@ impl eframe::App for WorkbenchApp {
                     self.workspace.set_docking_with_shift(shift_dock);
                 }
 
+                if ui
+                    .checkbox(&mut self.central_anchor, "Central Anchor")
+                    .on_hover_text(
+                        "Checked: persistent IDE central anchor (like VS Code / Dear ImGui CentralNode).\nUnchecked: free-collapse mode where emptied containers collapse automatically.",
+                    )
+                    .changed()
+                {
+                    self.reset_workspace();
+                }
+
                 ui.separator();
 
                 if ui.button("Save v4 JSON").clicked()
@@ -602,14 +656,7 @@ impl eframe::App for WorkbenchApp {
                 }
 
                 if ui.button("Reset").clicked() {
-                    let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
-                    if let Ok(mut fresh) = EguiDockWorkspace::new(build_demo_layout(), policy) {
-                        fresh.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
-                        fresh.set_direction(self.workspace.direction());
-                        fresh.set_docking_with_shift(self.workspace.docking_with_shift());
-                        self.workspace = fresh;
-                        self.keys = build_key_map();
-                    }
+                    self.reset_workspace();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

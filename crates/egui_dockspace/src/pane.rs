@@ -47,6 +47,17 @@ pub trait PaneViewer {
     /// tab bar's trailing space.
     fn tab_bar_trailing(&mut self, _ui: &mut Ui, _surface: SurfaceId, _tabs_node: NodeId) {}
 
+    /// Optional hook rendered inside a persistent central `Tabs` anchor when all of its tabs
+    /// have been closed or dragged elsewhere.
+    ///
+    /// Hosts building a 3D viewport or pass-through canvas may override this with an empty body
+    /// (similar to Dear `ImGui` `ImGuiDockNodeFlags_PassthruCentralNode`).
+    fn empty_central_ui(&mut self, ui: &mut Ui, _surface: SurfaceId, _tabs_node: NodeId) {
+        ui.centered_and_justified(|ui| {
+            ui.weak("Central Area — drag a tab here");
+        });
+    }
+
     /// Optional hook rendered when a surface has no docked main root.
     fn empty_surface_ui(&mut self, ui: &mut Ui, _surface: SurfaceId) {
         ui.centered_and_justified(|ui| {
