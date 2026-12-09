@@ -6,6 +6,14 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 `Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38` · `v0.3.0`
 
+<p align="center">
+  <img src="screenshots/workbench.gif" alt="Dockspace v0.3.0 flagship gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
+</p>
+
+| Zero-Fork OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | Zero-Fork `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| :---: | :---: |
+| ![Dockspace v0.3.0 native OS multi-window pop-out, synced theme switching, and one-click Dock Back](screenshots/multiview.gif) | ![Dockspace v0.3.0 pure crates.io egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
+
 ---
 
 ## Architecture (`v0.3.0`)

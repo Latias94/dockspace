@@ -2,6 +2,8 @@
 
 Official zero-fork [`egui`](https://crates.io/crates/egui) adapter for [`dockspace`](../dockspace), built directly on official crates.io `egui 0.38` + `eframe 0.38` with `#![forbid(unsafe_code)]` (Rust `1.95+`, Edition 2024).
 
+![egui_dockspace v0.3.0 pure crates.io eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif)
+
 ## Two-tier multi-window architecture (your choice)
 
 `egui_dockspace` gives you two clean options without ever forcing a framework fork:
@@ -15,7 +17,7 @@ Official zero-fork [`egui`](https://crates.io/crates/egui) adapter for [`dockspa
 
 ```sh
 cargo run -p egui_dockspace --example eframe_workbench
-# Optional flags: --light | --no-central | --empty-central
+# Optional flags: --theme light | --no-central | --empty-central
 ```
 
 ```rust

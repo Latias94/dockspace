@@ -2,6 +2,10 @@
 
 Flagship zero-fork GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
 
+![gpui_kit_dockspace v0.3.0 flagship workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
+
+![gpui_kit_dockspace v0.3.0 multi-window OS viewport pop-out and Dock Back demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
+
 ## Highlights
 
 - **Dual GPUI backend (`gpui-kit 0.13`)**: supports both `gpui-pre 0.3.16` (default) and `gpui-fast 0.1.22` transparently via `gpui-kit`.
