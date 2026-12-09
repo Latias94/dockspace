@@ -38,6 +38,7 @@ egui = { workspace = true, features = ["default_fonts"] }
 
 [[example]]
 name = "eframe_workbench"
+required-features = ["serde"]
 
 [lints]
 workspace = true
