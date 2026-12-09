@@ -1990,6 +1990,7 @@ fn default_pop_out_keeps_logical_size_at_two_times_display_scale(cx: &mut TestAp
             })
         })
         .unwrap();
+    cx.run_until_parked();
     let handle = cx.update(|cx| workspace.read(cx).surface_window_handle(surface).unwrap());
     handle
         .update(cx, |_, window, _| {
