@@ -2160,12 +2160,12 @@ impl DockChromeSkin for GpuiKitDockSkin {
         let theme = cx.theme();
         let accent = dock_accent_color(theme, self.accent_color);
         let use_shadow = theme.shadow;
-        v_flex()
+        let mut root = v_flex()
             .size_full()
             .rounded(theme.radius_lg)
             .border_2()
-            .border_color(accent.opacity(0.9))
-            .bg(theme.background.opacity(0.86))
+            .border_color(accent.opacity(0.92))
+            .bg(theme.background.opacity(0.92))
             .when(use_shadow, gpui::Styled::shadow_lg)
             .overflow_hidden()
             .child(
@@ -2174,7 +2174,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .px_3()
                     .gap_2()
                     .items_center()
-                    .bg(theme.title_bar.opacity(0.92))
+                    .bg(theme.title_bar.opacity(0.94))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(Icon::new(IconName::ExternalLink).xsmall())
@@ -2186,17 +2186,47 @@ impl DockChromeSkin for GpuiKitDockSkin {
                             .truncate()
                             .child(ctx.title.to_owned()),
                     ),
-            )
-            .child(
+            );
+
+        if let Some(panel) = ctx.panel {
+            root = root
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(panel.view()),
+                )
+                .child(
+                    h_flex()
+                        .h(px(24.0))
+                        .px_3()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.title_bar.opacity(0.90))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(self.labels.provisional_ghost_hint.clone()),
+                );
+        } else {
+            root = root.child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .px_4()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(self.labels.provisional_ghost_hint.clone()),
-            )
-            .into_any_element()
+            );
+        }
+
+        root.into_any_element()
     }
 }

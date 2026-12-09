@@ -66,10 +66,84 @@ pub trait PaneViewer {
     }
 
     /// Optional hook to customize the translucent ghost content painted inside a live OS tear-off
-    /// provisional preview window.
+    /// provisional preview window when no single panel preview is active (for example when
+    /// dragging a multi-tab group or nested layout tab).
     fn provisional_ghost_ui(&mut self, ui: &mut Ui, title: &str) {
         ui.centered_and_justified(|ui| {
             ui.strong(title);
         });
+    }
+
+    /// Renders the body of a live OS tear-off provisional preview window.
+    ///
+    /// By default, dragging a single item renders its live [`PaneViewer::ui`] inside a compact
+    /// framed preview (header title + live pane body + muted docking hint), while multi-panel
+    /// drags delegate to [`PaneViewer::provisional_ghost_ui`]. Override this method to customize
+    /// both single-panel and group tear-off previews.
+    fn provisional_preview_ui(&mut self, ui: &mut Ui, title: &str, item: Option<ItemId>) {
+        if let Some(item) = item {
+            let full = ui.available_rect_before_wrap();
+            let header_h = 26.0_f32.min(full.height() * 0.25);
+            let footer_h = 22.0_f32.min((full.height() - header_h).max(0.0) * 0.25);
+            let header_rect =
+                egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, full.min.y + header_h));
+            let footer_rect =
+                egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - footer_h), full.max);
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(full.min.x, header_rect.max.y),
+                egui::pos2(full.max.x, footer_rect.min.y.max(header_rect.max.y)),
+            );
+
+            let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(header_rect.min.x, header_rect.max.y),
+                    egui::pos2(header_rect.max.x, header_rect.max.y),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(footer_rect.min.x, footer_rect.min.y),
+                    egui::pos2(footer_rect.max.x, footer_rect.min.y),
+                ],
+                stroke,
+            );
+
+            let mut header_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("dockspace_provisional_header", item.get()))
+                    .max_rect(header_rect.shrink2(egui::vec2(10.0, 2.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            header_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
+            header_ui.strong(title);
+
+            if body_rect.height() >= 8.0 && body_rect.width() >= 8.0 {
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("dockspace_provisional_body", item.get()))
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                self.ui(&mut body_ui, item);
+            }
+
+            if footer_h >= 12.0 {
+                let mut footer_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("dockspace_provisional_footer", item.get()))
+                        .max_rect(footer_rect.shrink2(egui::vec2(8.0, 0.0)))
+                        .layout(egui::Layout::centered_and_justified(
+                            egui::Direction::LeftToRight,
+                        )),
+                );
+                footer_ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
+                footer_ui.weak("Release to pop out or hover any window to dock");
+            }
+        } else {
+            self.provisional_ghost_ui(ui, title);
+        }
     }
 }

@@ -2357,3 +2357,189 @@ fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
     assert!(!ws.is_external_dragging());
     assert_eq!(ws.dockspace().all_items(), items_before);
 }
+
+#[test]
+fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
+    struct PreviewTrackingViewer {
+        ui_rendered: Vec<ItemId>,
+        preview_calls: Vec<(String, Option<ItemId>)>,
+        ghost_fallbacks: Vec<String>,
+    }
+
+    impl PaneViewer for PreviewTrackingViewer {
+        fn title(&mut self, item: ItemId) -> WidgetText {
+            format!("Pane {}", item.get()).into()
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
+            self.ui_rendered.push(item);
+            ui.label(format!("Live body {}", item.get()));
+        }
+
+        fn provisional_ghost_ui(&mut self, ui: &mut egui::Ui, title: &str) {
+            self.ghost_fallbacks.push(title.to_owned());
+            ui.centered_and_justified(|ui| {
+                ui.strong(title);
+            });
+        }
+
+        fn provisional_preview_ui(&mut self, ui: &mut egui::Ui, title: &str, item: Option<ItemId>) {
+            self.preview_calls.push((title.to_owned(), item));
+            // Delegate straight to default implementation by calling `ui` for single item
+            // or `provisional_ghost_ui` when `None`.
+            if let Some(id) = item {
+                self.ui(ui, id);
+            } else {
+                self.provisional_ghost_ui(ui, title);
+            }
+        }
+    }
+
+    struct DefaultPreviewViewer {
+        rendered: Vec<ItemId>,
+        fallbacks: Vec<String>,
+    }
+
+    impl PaneViewer for DefaultPreviewViewer {
+        fn title(&mut self, item: ItemId) -> WidgetText {
+            format!("Pane {}", item.get()).into()
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
+            self.rendered.push(item);
+            ui.label(format!("Default live preview {}", item.get()));
+        }
+
+        fn provisional_ghost_ui(&mut self, ui: &mut egui::Ui, title: &str) {
+            self.fallbacks.push(title.to_owned());
+            ui.strong(title);
+        }
+    }
+
+    let a = ItemId::new(1);
+    let b = ItemId::new(2);
+    let layout = DockLayout::single(DockNode::tabs([a, b]));
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = PreviewTrackingViewer {
+        ui_rendered: Vec::new(),
+        preview_calls: Vec::new(),
+        ghost_fallbacks: Vec::new(),
+    };
+    let ctx = Context::default();
+    let mut now = 0.0_f64;
+    let mut step =
+        |ws: &mut EguiDockWorkspace, viewer: &mut PreviewTrackingViewer, events: Vec<Event>| {
+            now += 0.016;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0))),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ws.show(ui, viewer);
+            });
+            out.textures_delta.clear();
+        };
+
+    // Run 1 frame to lay out tabs, then drag single tab `b` outside the primary window.
+    step(&mut ws, &mut viewer, Vec::new());
+    let tabs_node = main_tree(&ws).tabs[0].node;
+    let b_pos = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(b));
+
+    let drag_slot: Arc<Mutex<Option<DesktopDragInput>>> = Arc::new(Mutex::new(None));
+    let sampler_slot = Arc::clone(&drag_slot);
+    ws.set_desktop_drag_sampler(move || sampler_slot.lock().unwrap().clone());
+
+    step(&mut ws, &mut viewer, vec![Event::PointerMoved(b_pos)]);
+    step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: b_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+
+    let full_mon = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
+    let one = ScaleFactor::new(1.0).unwrap();
+    let monitor = MonitorWorkArea {
+        work_area: full_mon,
+        bounds: full_mon,
+        scale_factor: one,
+        desktop_unit_scale: one,
+        is_primary: true,
+    };
+    let primary_phys = PhysicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap();
+    let primary_snap = ViewportSnapshot {
+        surface: MAIN_SURFACE,
+        outer_bounds: primary_phys,
+        client_bounds: primary_phys,
+        logical_bounds: LogicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap(),
+        scale_factor: one,
+        is_focused: true,
+    };
+    *drag_slot.lock().unwrap() = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(1280.0, 240.0).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: vec![monitor],
+        viewports: vec![primary_snap],
+    });
+    viewer.preview_calls.clear();
+    viewer.ui_rendered.clear();
+
+    // First move crosses drag threshold and creates the provisional viewport; second renders it.
+    step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(1280.0, 240.0))],
+    );
+    step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(1300.0, 250.0))],
+    );
+
+    assert!(
+        viewer
+            .preview_calls
+            .iter()
+            .any(|(_, item)| *item == Some(b)),
+        "single-tab tear-off must pass Some(ItemId) to provisional_preview_ui, got {:?}",
+        viewer.preview_calls
+    );
+    assert!(
+        viewer.ui_rendered.contains(&b),
+        "single-tab provisional preview must render the dragged item's live ui"
+    );
+
+    // Verify the REAL default `PaneViewer::provisional_preview_ui` renders live `ui()` when
+    // `Some(item)` is given and delegates to `provisional_ghost_ui` when `None`.
+    let mut default_viewer = DefaultPreviewViewer {
+        rendered: Vec::new(),
+        fallbacks: Vec::new(),
+    };
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 220.0))),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let mut out1 = ctx.run_ui(raw.clone(), |ui| {
+        default_viewer.provisional_preview_ui(ui, "Pane 2", Some(b));
+    });
+    out1.textures_delta.clear();
+    assert_eq!(default_viewer.rendered, vec![b]);
+    assert_eq!(default_viewer.fallbacks, Vec::<String>::new());
+
+    let mut out2 = ctx.run_ui(raw, |ui| {
+        default_viewer.provisional_preview_ui(ui, "Group Tab", None);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(default_viewer.fallbacks, vec!["Group Tab".to_owned()]);
+}

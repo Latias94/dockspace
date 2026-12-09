@@ -3208,3 +3208,106 @@ fn pop_out_dock_back_button_and_async_open_cancellation_on_immediate_close(
         );
     });
 }
+
+#[gpui_kit::test]
+fn provisional_ghost_skin_renders_live_panel_preview_alongside_source_window(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::WindowId;
+    use gpui_kit_dockspace::{DockChromeSkin as _, GpuiKitDockSkin, ProvisionalGhostContext};
+    use std::collections::BTreeSet;
+
+    struct TrackingPanel {
+        title: SharedString,
+        focus_handle: FocusHandle,
+        rendered_in: Rc<RefCell<BTreeSet<WindowId>>>,
+    }
+
+    impl Render for TrackingPanel {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.rendered_in
+                .borrow_mut()
+                .insert(window.window_handle().window_id());
+            div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .child(self.title.clone())
+        }
+    }
+
+    impl DockPanel for TrackingPanel {
+        fn title_text(&self, _cx: &App) -> SharedString {
+            self.title.clone()
+        }
+
+        fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+            Some(self.focus_handle.clone())
+        }
+    }
+
+    struct GhostPreviewHost {
+        panel: Option<gpui_kit_dockspace::DockPanelHandle>,
+    }
+
+    impl Render for GhostPreviewHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            GpuiKitDockSkin::default().render_provisional_ghost(
+                ProvisionalGhostContext {
+                    surface: SurfaceId::new(99),
+                    title: "Cargo.toml",
+                    source: None,
+                    panel: self.panel.clone(),
+                },
+                cx,
+            )
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let item = ItemId::new(41);
+    let rendered_in = Rc::new(RefCell::new(BTreeSet::new()));
+    let rendered_clone = Rc::clone(&rendered_in);
+
+    let layout = DockLayout::single(DockNode::tabs([item]));
+    let workspace = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+    let panel_handle = cx.update(|cx| {
+        let entity = cx.new(|cx| TrackingPanel {
+            title: "Cargo.toml".into(),
+            focus_handle: cx.focus_handle(),
+            rendered_in: rendered_clone,
+        });
+        workspace.update(cx, |ws, cx| {
+            ws.register_panel(item, entity, cx);
+            ws.panel(item).expect("registered panel handle")
+        })
+    });
+
+    let ws_main = workspace.clone();
+    let main_win = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(ws_main.clone(), MAIN_SURFACE, cx));
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+
+    // Mount the provisional ghost skin with `Some(panel_handle)` in a second window while
+    // `MAIN_SURFACE` is still alive and rendering the exact same panel entity.
+    let panel_for_ghost = panel_handle.clone();
+    let ghost_win = cx.add_window(move |_window, _cx| GhostPreviewHost {
+        panel: Some(panel_for_ghost.clone()),
+    });
+    cx.run_until_parked();
+
+    let windows_rendered = rendered_in.borrow();
+    assert!(
+        windows_rendered.contains(&main_win.window_id()),
+        "panel should render inside source main window"
+    );
+    assert!(
+        windows_rendered.contains(&ghost_win.window_id()),
+        "provisional ghost skin must render live panel view inside the preview window"
+    );
+
+    // Multi-tab group fallback (`panel: None`) renders cleanly without panicking.
+    let _group_ghost_win = cx.add_window(|_window, _cx| GhostPreviewHost { panel: None });
+    cx.run_until_parked();
+}

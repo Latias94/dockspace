@@ -73,6 +73,7 @@ struct ProvisionalViewportState {
     surface: SurfaceId,
     bounds: PhysicalRect,
     title: String,
+    preview_item: Option<ItemId>,
     visible: bool,
     passthrough: bool,
     #[cfg(feature = "native-multiview")]
@@ -616,14 +617,27 @@ impl EguiDockWorkspace {
                 }
                 let style = self.resolve_style(ghost_ui.visuals());
                 let rect = ghost_ui.available_rect_before_wrap();
+                let fill = if prov.preview_item.is_some() {
+                    style.pane_bg
+                } else {
+                    style.float_preview_fill
+                };
                 ghost_ui.painter().rect(
                     rect.shrink(1.0),
                     style.floating_corner_radius,
-                    style.float_preview_fill,
+                    fill,
                     Stroke::new(2.0, style.float_preview_stroke),
                     StrokeKind::Inside,
                 );
-                viewer.provisional_ghost_ui(ghost_ui, &prov.title);
+                let inner = rect.shrink(2.0);
+                let mut content_ui = ghost_ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("dockspace_provisional_content", prov.surface.get()))
+                        .max_rect(inner)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                content_ui.set_clip_rect(inner.intersect(ghost_ui.clip_rect()));
+                viewer.provisional_preview_ui(&mut content_ui, &prov.title, prov.preview_item);
             });
         }
 
@@ -682,14 +696,27 @@ impl EguiDockWorkspace {
             ctx.show_viewport_immediate(prov_vid, builder, |ghost_ui, _class| {
                 let style = self.resolve_style(ghost_ui.visuals());
                 let rect = ghost_ui.available_rect_before_wrap();
+                let fill = if prov.preview_item.is_some() {
+                    style.pane_bg
+                } else {
+                    style.float_preview_fill
+                };
                 ghost_ui.painter().rect(
                     rect.shrink(1.0),
                     style.floating_corner_radius,
-                    style.float_preview_fill,
+                    fill,
                     Stroke::new(2.0, style.float_preview_stroke),
                     StrokeKind::Inside,
                 );
-                viewer.provisional_ghost_ui(ghost_ui, &prov.title);
+                let inner = rect.shrink(2.0);
+                let mut content_ui = ghost_ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("dockspace_provisional_content", prov.surface.get()))
+                        .max_rect(inner)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                content_ui.set_clip_rect(inner.intersect(ghost_ui.clip_rect()));
+                viewer.provisional_preview_ui(&mut content_ui, &prov.title, prov.preview_item);
             });
         }
 
@@ -783,10 +810,25 @@ impl EguiDockWorkspace {
                     bounds,
                     title,
                 } => {
+                    let preview_item =
+                        self.dockspace
+                            .active_drag_source()
+                            .and_then(|source| match source {
+                                DragSource::Tab {
+                                    key: TabKey::Item(item),
+                                    ..
+                                } => Some(item),
+                                DragSource::Pane(node) | DragSource::Tabs(node) => {
+                                    let items = self.dockspace.items_in_node(node);
+                                    (items.len() == 1).then(|| items[0])
+                                }
+                                _ => None,
+                            });
                     self.provisional = Some(ProvisionalViewportState {
                         surface,
                         bounds,
                         title: title.unwrap_or_else(|| self.active_drag_title.clone()),
+                        preview_item,
                         visible: true,
                         passthrough: false,
                         #[cfg(feature = "native-multiview")]

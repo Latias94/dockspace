@@ -2576,11 +2576,12 @@ impl DockWorkspace {
                     key: TabKey::Item(item),
                     ..
                 } => self.panel(item),
-                DragSource::Pane(node) => self
-                    .dockspace
-                    .items_in_node(node)
-                    .first()
-                    .and_then(|&item| self.panel(item)),
+                DragSource::Pane(node) | DragSource::Tabs(node) => {
+                    let items = self.dockspace.items_in_node(node);
+                    (items.len() == 1)
+                        .then(|| items[0])
+                        .and_then(|item| self.panel(item))
+                }
                 _ => None,
             });
             cx.defer(move |cx| {

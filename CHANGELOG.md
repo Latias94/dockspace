@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **`dockspace_os` (Win32)**: `configure_provisional_window` and sized `move_window` now queue an asynchronous `PostMessageW(WM_SIZE, SIZE_RESTORED, client_size)` after `SetWindowPos` so GUI runtimes (such as GPUI) whose synchronous `WM_SIZE` callback cannot re-enter an active `Window` borrow still reconcile their logical `viewport_size` instead of remaining stuck at `CW_USEDEFAULT`.
+
+### Changed
+
+- **`gpui_kit_dockspace` & `egui_dockspace`**: Live OS tear-off provisional preview windows now render the dragged panel's live view (`ProvisionalGhostContext::panel` in `GpuiKitDockSkin::render_provisional_ghost`, and a new SemVer-compatible `PaneViewer::provisional_preview_ui` hook in `egui_dockspace`) framed with a header title and compact docking hint footer when tearing off a single tab/pane, while preserving the clean centered hint fallback for multi-tab groups.
+
 ## [0.3.0] - 2026-12-09
 
 Fearless breaking architectural reset focusing `dockspace` as a lean, renderer-neutral docking layout, constraint solver, gesture, and multiview engine paired with two zero-fork desktop adapters: flagship **`gpui_kit_dockspace`** (`gpui-kit 0.13`, dual `gpui-pre` / `gpui-fast`) and official crates.io **`egui_dockspace`** (`egui 0.38` / `eframe 0.38`), plus **`integration/ratatui-demo`**. See [ADR-0009](docs/adr/0009-v030-architecture.md).

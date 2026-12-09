@@ -21,11 +21,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
+    PostMessageW, SIZE_RESTORED, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows_sys::core::BOOL;
 
@@ -246,6 +247,29 @@ pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalP
     PhysicalPoint::new(f64::from(pt.x), f64::from(pt.y)).ok()
 }
 
+/// Queues an asynchronous `WM_SIZE` carrying the live client dimensions so GUI runtimes whose
+/// synchronous `WM_SIZE` callback cannot re-enter an active window borrow (for example GPUI
+/// during `Window::update` or `Render::render`) still reconcile their logical viewport size on
+/// the next message-loop turn.
+fn post_async_client_size(hwnd: HWND) {
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `client` is a valid mutable stack `RECT` out-parameter; `PostMessageW` safely
+    // validates `hwnd` and queues a standard `WM_SIZE` message without blocking.
+    unsafe {
+        if GetClientRect(hwnd, &raw mut client) != 0 {
+            let w = (client.right - client.left).max(1) as u32 & 0xFFFF;
+            let h = (client.bottom - client.top).max(1) as u32 & 0xFFFF;
+            let lparam = ((h << 16) | w) as LPARAM;
+            let _ = PostMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, lparam);
+        }
+    }
+}
+
 pub(crate) fn move_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -286,7 +310,11 @@ pub(crate) fn move_window(
     let size_flag = if outer_size.is_some() { 0 } else { SWP_NOSIZE };
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | size_flag;
     // SAFETY: `SetWindowPos` safely validates `hwnd`; `null_mut()` is ignored when `SWP_NOZORDER` is set.
-    unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, flags) != 0 }
+    let moved = unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, flags) != 0 };
+    if moved && outer_size.is_some() {
+        post_async_client_size(hwnd);
+    }
+    moved
 }
 
 pub(crate) fn configure_provisional_window(
@@ -333,6 +361,7 @@ pub(crate) fn configure_provisional_window(
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         let _ = ShowWindow(hwnd, cmd);
     }
+    post_async_client_size(hwnd);
     true
 }
 
