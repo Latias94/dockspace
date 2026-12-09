@@ -1,24 +1,29 @@
 # <img src="site/icon.svg" width="48" height="48" alt=""> Dockspace
 
+[![Crates.io](https://img.shields.io/crates/v/dockspace.svg)](https://crates.io/crates/dockspace)
+[![docs.rs](https://docs.rs/dockspace/badge.svg)](https://docs.rs/dockspace)
+[![CI](https://github.com/Latias94/dockspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/dockspace/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/dockspace.svg)](#license)
+
 Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with zero-fork adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), official crates.io **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
 [Docs](docs/README.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38` · `v0.3.0`
+`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38`
 
 <p align="center">
-  <img src="screenshots/workbench.gif" alt="Dockspace v0.3.0 flagship gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
+  <img src="screenshots/workbench.gif" alt="Dockspace flagship gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
 </p>
 
 | Zero-Fork OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | Zero-Fork `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
-| ![Dockspace v0.3.0 zero-fork live tab-drag tear-off: drag tab out into translucent provisional ghost, materialize native OS window, and drag back onto the main window 5-way compass](screenshots/multiview.gif) | ![Dockspace v0.3.0 pure crates.io egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
+| ![Dockspace zero-fork live tab-drag tear-off: drag tab out with live panel preview, materialize native OS window, and drag back onto the main window 5-way compass](screenshots/multiview.gif) | ![Dockspace pure crates.io egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
 
 ---
 
-## Architecture (`v0.3.0`)
+## Architecture
 
-Dockspace `v0.3.0` is a clean, sharply layered 5-crate architecture that preserves and extends Dear ImGui Docking + Multiviewport capabilities with **zero UI framework forks**:
+Dockspace `0.3` is a clean, sharply layered 5-crate architecture that preserves and extends Dear ImGui Docking + Multiviewport capabilities with **zero UI framework forks**:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
@@ -33,7 +38,7 @@ Dockspace `v0.3.0` is a clean, sharply layered 5-crate architecture that preserv
 - **Composable editor layouts**: Bare `Pane`s (no forced tab bars), `Tabs` supporting both direct items and named nested `Layout` tabs, N-ary `Split`, Fixed & Auto shared-track `Grid`s with atomic multi-arm `SplitterJunction`s, and `Central` anchor + `RootAllocation::PreferCentral`.
 - **Constraint-aware sizing & resizing**: Per-pane `PaneSizing` (`min` / `max` / `preferred` / `fixed`), `Adjacent` & `Outward` resize propagation, `Clip` & `Compress` overflow modes, touching-frontier nested divider preservation, double-click equalize, and `Escape` cancel restore.
 - **Collapsible `EdgeDock` drawers & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers with drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
-- **Contained floating windows & zero-fork OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with non-activating passthrough ghost previews.
+- **Contained floating windows & zero-fork OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
 - **Intent-driven docking & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
 - **Application-owned content & Schema v4 flat-arena persistence**: Panels stay native to your UI toolkit (`Entity<P: DockPanel>` in GPUI, `PaneViewer` in `egui`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; flat-arena Schema v4 `DockDocument` JSON persistence serializes iteratively (zero recursion limits, compact flat node table), maps session `ItemId`s via durable `ExternalKey`s, preserves unloaded plugin placeholders, and restores DPI-aware `ViewportPlacement`s safely across monitor changes.
 
@@ -68,10 +73,10 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.3.0", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.3", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.3.0", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.3", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -113,7 +118,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.3.0" # pure crates.io egui 0.38 + eframe 0.38 (Rust 1.95+, 0 forks)
+egui_dockspace = "0.3" # pure crates.io egui 0.38 + eframe 0.38 (Rust 1.95+, 0 forks)
 ```
 
 ```rust

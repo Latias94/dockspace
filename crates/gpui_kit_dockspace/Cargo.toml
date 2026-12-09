@@ -1,6 +1,6 @@
 [package]
 name = "gpui_kit_dockspace"
-description = "Flagship GPUI + gpui-kit adapter for dockspace v0.3.0 (dual gpui-pre/gpui-fast backend, zero-fork native multiview)"
+description = "Flagship GPUI + gpui-kit adapter for dockspace (dual gpui-pre/gpui-fast backend, zero-fork native multiview)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ homepage = "https://frankorz.com/dockspace/"
 readme = "README.md"
 keywords = ["docking", "gpui", "gpui-kit", "layout", "gui"]
 categories = ["gui"]
+
+[package.metadata.docs.rs]
+features = ["gpui-pre", "motion", "serde", "native-multiview"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["gpui-pre", "motion"]

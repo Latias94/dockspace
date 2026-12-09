@@ -1,6 +1,6 @@
 [package]
 name = "egui_dockspace"
-description = "Official zero-fork egui adapter for dockspace v0.3.0 (pure single/multi-viewport docking + optional dockspace_os live OS tear-off)"
+description = "Official zero-fork egui adapter for dockspace (pure single/multi-viewport docking + optional dockspace_os live OS tear-off)"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.95"

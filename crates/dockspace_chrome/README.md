@@ -1,6 +1,15 @@
-# `dockspace_chrome` (`v0.3.0`)
+# `dockspace_chrome`
+
+[![Crates.io](https://img.shields.io/crates/v/dockspace_chrome.svg)](https://crates.io/crates/dockspace_chrome)
+[![docs.rs](https://docs.rs/dockspace_chrome/badge.svg)](https://docs.rs/dockspace_chrome)
+[![License](https://img.shields.io/crates/l/dockspace_chrome.svg)](#license)
 
 Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) geometry solver for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
+
+```toml
+[dependencies]
+dockspace_chrome = "0.3"
+```
 
 ## Highlights
 

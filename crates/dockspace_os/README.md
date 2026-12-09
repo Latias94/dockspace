@@ -1,6 +1,17 @@
-# `dockspace_os` (`v0.3.0`)
+# `dockspace_os`
 
-Thin zero-fork OS desktop probing and window-control bridge over lifetime-bound `raw_window_handle::WindowHandle<'_>` for Dear ImGui-parity multiview docking (Rust `1.88+`, Edition 2024).
+[![Crates.io](https://img.shields.io/crates/v/dockspace_os.svg)](https://crates.io/crates/dockspace_os)
+[![docs.rs](https://docs.rs/dockspace_os/badge.svg)](https://docs.rs/dockspace_os)
+[![License](https://img.shields.io/crates/l/dockspace_os.svg)](#license)
+
+Thin zero-fork OS desktop probing and window-control bridge over lifetime-bound `raw_window_handle::WindowHandle<'_>` for Dear ImGui-parity multiview docking in [`dockspace`](../dockspace) (Rust `1.88+`, Edition 2024).
+
+![Live OS tab tear-off and cross-window docking powered by dockspace_os](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
+
+```toml
+[dependencies]
+dockspace_os = "0.3"
+```
 
 ## Safety & Design
 

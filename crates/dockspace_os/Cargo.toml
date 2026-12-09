@@ -12,6 +12,10 @@ readme = "README.md"
 keywords = ["docking", "windowing", "multiview", "raw-window-handle", "gui"]
 categories = ["gui", "os"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 dockspace = { workspace = true, default-features = false, features = ["multiview"] }
 raw-window-handle.workspace = true

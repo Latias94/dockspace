@@ -1,6 +1,25 @@
-# `dockspace` (`v0.3.0`)
+# `dockspace`
+
+[![Crates.io](https://img.shields.io/crates/v/dockspace.svg)](https://crates.io/crates/dockspace)
+[![docs.rs](https://docs.rs/dockspace/badge.svg)](https://docs.rs/dockspace)
+[![CI](https://github.com/Latias94/dockspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/dockspace/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/dockspace.svg)](#license)
 
 Renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
+
+![Dockspace flagship gpui-kit workbench: floating frame move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
+
+| Zero-Fork OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | Zero-Fork `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| :---: | :---: |
+| ![Dockspace zero-fork live tab-drag tear-off with live panel preview and cross-window 5-way compass redock](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif) | ![Dockspace pure crates.io egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
+
+## Which crate should I depend on?
+
+| If you are building with… | Add this crate |
+| --- | --- |
+| **GPUI / `gpui-kit`** (`gpui-pre` or `gpui-fast`) | [`gpui_kit_dockspace`](https://crates.io/crates/gpui_kit_dockspace) |
+| **Official crates.io `egui` / `eframe`** (0 forks) | [`egui_dockspace`](https://crates.io/crates/egui_dockspace) |
+| **Custom renderer, WGPU, or terminal (`ratatui`)** | `dockspace` (+ optional [`dockspace_chrome`](https://crates.io/crates/dockspace_chrome) & [`dockspace_os`](https://crates.io/crates/dockspace_os)) |
 
 ## Why `dockspace`?
 
@@ -23,6 +42,11 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 | `serde` | No | Schema v4 flat-arena `DockDocument` JSON persistence (`serde` + `serde_json`) |
 
 ## Quickstart
+
+```toml
+[dependencies]
+dockspace = { version = "0.3", features = ["motion", "multiview", "serde"] }
+```
 
 ```rust
 use dockspace::{

@@ -12,6 +12,10 @@ readme = "README.md"
 keywords = ["docking", "tabs", "layout", "gui", "chrome"]
 categories = ["gui"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 dockspace = { workspace = true, default-features = false }
 
