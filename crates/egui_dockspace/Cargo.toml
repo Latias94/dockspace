@@ -17,7 +17,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["motion", "serde", "eframe"]
+default = ["motion", "serde"]
 motion = ["dockspace/motion"]
 serde = ["dockspace/serde"]
 eframe = ["dep:eframe"]
@@ -38,7 +38,6 @@ egui = { workspace = true, features = ["default_fonts"] }
 
 [[example]]
 name = "eframe_workbench"
-required-features = ["eframe"]
 
 [lints]
 workspace = true

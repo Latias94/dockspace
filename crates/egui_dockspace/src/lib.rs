@@ -21,7 +21,7 @@
 //!
 //! - `motion` *(default)*: analytic spring/bezier layout & overlay transitions.
 //! - `serde` *(default)*: Schema v4 flat-arena `DockDocument` save/load helpers.
-//! - `eframe` *(default)*: `EframeRootHandles` bridge when paired with `native-multiview`.
+//! - `eframe`: optional `EframeRootHandles` bridge when paired with `native-multiview`.
 //! - `x11`: forwards Linux X11 support to `dockspace_os` and `eframe`.
 //! - `native-multiview`: enables `dockspace_os` + `NativeViewportHandles` for live OS drag tear-off.
 //!

@@ -48,11 +48,11 @@ impl PaneViewer for MyViewer {
 
 - `motion` *(default)*: spring/bezier layout & overlay animations from `dockspace/motion`.
 - `serde` *(default)*: Schema v4 flat-arena `DockDocument` save/load helpers.
-- `eframe` *(default)*: optional `EframeRootHandles` bridge when paired with `native-multiview`.
+- `eframe`: optional `EframeRootHandles` bridge when paired with `native-multiview`.
 - `x11`: forwards Linux X11 support to `dockspace_os` and `eframe`.
 - `native-multiview`: enables `dockspace_os` + `NativeViewportHandles` for live OS drag tear-off across desktop viewports.
 
-For `wasm32-unknown-unknown`, disable `eframe`/`native-multiview` (`--no-default-features --features motion,serde`).
+Default features (`motion`, `serde`) are `wasm32-unknown-unknown`-ready out of the box.
 
 ## Running the optional patched `eframe` live-tear-off demo
 
