@@ -4,7 +4,7 @@ Flagship zero-fork GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-k
 
 ![gpui_kit_dockspace v0.3.0 flagship workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
-![gpui_kit_dockspace v0.3.0 multi-window OS viewport pop-out and Dock Back demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
+![gpui_kit_dockspace v0.3.0 live tab-drag tear-off, provisional OS ghost, and cross-window compass redock demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
 
 ## Highlights
 
