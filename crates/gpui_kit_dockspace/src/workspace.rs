@@ -9,16 +9,17 @@ use dockspace::{
     ActiveResizeTarget, Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy,
     CloseResolution, CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect,
     DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource,
-    DragStatus, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
-    FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection,
-    LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect,
-    ResizeEdge, RootId, SolvedOverlay, SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId,
-    SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ZoomTarget,
+    DragStatus, DragTarget, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview,
+    ExternalDropTarget, FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig,
+    LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing,
+    PhysicalRect, ResizeEdge, RootId, SolvedOverlay, SolvedPane, SolvedTabs, SplitterAdjustment,
+    SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement,
+    ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
 #[cfg(feature = "motion")]
-use dockspace::{MotionFrame, MotionPreference, MotionSettings};
+use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity, EventEmitter,
     FocusHandle, Hitbox, HitboxId, Modifiers, Pixels, Point, ScrollHandle, SharedString,
@@ -32,7 +33,7 @@ use crate::multiview_bridge::{
     programmatic_pop_out_placement,
 };
 use crate::panel::{DockPanel, DockPanelHandle};
-use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
+use crate::skin::{DockChromeSkin, GpuiKitDockSkin, OverlayRenderContext};
 #[path = "surface_windows.rs"]
 mod surface_windows;
 pub use surface_windows::PopOutWindowCustomizer;
@@ -46,7 +47,13 @@ const RESIZE_HOVER_DELAY: Duration = Duration::from_millis(130);
 #[derive(Default)]
 struct SurfaceFocus {
     node: Option<NodeId>,
-    observed_panel_focus: Option<(FocusHandle, NodeId)>,
+    handles: BTreeMap<FocusOwner, FocusHandle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FocusOwner {
+    Pane(ItemId),
+    TabBar(NodeId),
 }
 
 struct ResizeHover {
@@ -281,6 +288,7 @@ pub struct DockWorkspace {
     skin: Arc<dyn DockChromeSkin>,
     direction: LayoutDirection,
     docking_with_shift: bool,
+    desktop_drag_enabled: bool,
     epoch: Instant,
     hover_timer: Option<(Duration, Task<()>)>,
     #[cfg(any(test, feature = "test-support"))]
@@ -314,6 +322,7 @@ pub struct DockWorkspace {
     close_plan_handler: Option<ClosePlanHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
     external_drag_pointer: Option<ExternalDragPointer>,
+    external_drop_allowed: bool,
     layout_solved_handler: Option<LayoutSolvedHandler>,
     pop_out_window_customizer: PopOutWindowCustomizer,
     surface_open_error_handler: Option<SurfaceOpenErrorHandler>,
@@ -397,6 +406,7 @@ impl DockWorkspace {
                 skin: Arc::new(GpuiKitDockSkin::default()),
                 direction: LayoutDirection::Ltr,
                 docking_with_shift: false,
+                desktop_drag_enabled: true,
                 epoch: cx.background_executor().now(),
                 hover_timer: None,
                 #[cfg(any(test, feature = "test-support"))]
@@ -430,6 +440,7 @@ impl DockWorkspace {
                 close_plan_handler: None,
                 external_drop_handler: None,
                 external_drag_pointer: None,
+                external_drop_allowed: false,
                 layout_solved_handler: None,
                 pop_out_window_customizer: PopOutWindowCustomizer::default(),
                 surface_open_error_handler: None,
@@ -757,15 +768,7 @@ impl DockWorkspace {
         self.dockspace
             .surfaces()
             .into_iter()
-            .any(|surface| self.can_zoom_tabs_on(surface, tabs.node, cx))
-    }
-
-    pub(crate) fn can_zoom_tabs_on(&self, surface: SurfaceId, node: NodeId, cx: &App) -> bool {
-        self.can_zoom_tabs_with(surface, node, |item| {
-            self.panels
-                .get(&item)
-                .is_none_or(|panel| panel.zoomable(cx))
-        })
+            .any(|surface| self.can_zoom_tabs_in_chrome(surface, tabs.node, cx))
     }
 
     pub(crate) fn can_zoom_tabs_in_chrome(
@@ -774,37 +777,59 @@ impl DockWorkspace {
         node: NodeId,
         cx: &App,
     ) -> bool {
-        self.can_zoom_tabs_with(surface, node, |item| {
-            self.detached_panel(item).map_or_else(
-                || {
-                    self.panels
-                        .get(&item)
-                        .is_none_or(|panel| panel.zoomable(cx))
-                },
-                |detached| detached.zoomable,
-            )
-        })
+        self.dockspace
+            .can_zoom(surface, ZoomTarget::Node(node))
+            .is_ok()
+            && self.zoom_panels_allow(ZoomTarget::Node(node), cx)
     }
 
-    fn can_zoom_tabs_with(
+    pub(crate) fn can_zoom_tab_key(
         &self,
         surface: SurfaceId,
         node: NodeId,
-        zoomable: impl Fn(ItemId) -> bool,
+        key: TabKey,
+        cx: &App,
     ) -> bool {
         self.dockspace
             .can_zoom(surface, ZoomTarget::Node(node))
             .is_ok()
             && self
-                .dockspace
-                .tabs_members(node)
-                .and_then(|members| {
-                    members
+                .visible_items_in_tab(key)
+                .all(|item| self.panel_allows_zoom(item, cx))
+    }
+
+    fn panel_allows_zoom(&self, item: ItemId, cx: &App) -> bool {
+        self.detached_panel(item).map_or_else(
+            || {
+                self.panels
+                    .get(&item)
+                    .is_none_or(|panel| panel.zoomable(cx))
+            },
+            |detached| detached.zoomable,
+        )
+    }
+
+    fn zoom_panels_allow(&self, target: ZoomTarget, cx: &App) -> bool {
+        let items = match target {
+            ZoomTarget::Item(item) => return self.panel_allows_zoom(item, cx),
+            ZoomTarget::Root(root) => self.dockspace.items_in_root(root),
+            ZoomTarget::Node(node) => {
+                if let Some(members) = self.dockspace.tabs_members(node) {
+                    return members
                         .into_iter()
-                        .find(|member| member.selected)
-                        .and_then(|member| member.item)
-                })
-                .is_none_or(zoomable)
+                        .find(|member| member.visible && member.selected)
+                        .is_none_or(|member| {
+                            self.visible_items_in_tab(member.key)
+                                .all(|item| self.panel_allows_zoom(item, cx))
+                        });
+                }
+                self.dockspace.items_in_node(node)
+            }
+        };
+        items
+            .into_iter()
+            .filter(|&item| self.dockspace.is_item_open(item))
+            .all(|item| self.panel_allows_zoom(item, cx))
     }
 
     fn detached_panel(&self, item: ItemId) -> Option<&LivePreviewMount> {
@@ -871,12 +896,12 @@ impl DockWorkspace {
         &mut self,
         surface: SurfaceId,
         delta: isize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(tabs) = self.focused_tabs(surface) else {
+        let Some(node) = self.focused_tabs_node(surface, window, cx) else {
             return false;
         };
-        let node = tabs.node;
         let previous = self.dockspace.tabs_members(node).and_then(|members| {
             members
                 .into_iter()
@@ -889,6 +914,7 @@ impl DockWorkspace {
         if Some(key) == previous {
             return false;
         }
+        self.focused_nodes.entry(surface).or_default().node = Some(node);
         self.reveal_tab_in_scroll(node, key);
         self.sync_and_notify(cx);
         true
@@ -900,19 +926,27 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(member) = self
-            .focused_tabs(surface)
-            .and_then(|tabs| self.dockspace.tabs_members(tabs.node))
-            .and_then(|members| {
-                members
+        let Some((node, member)) = self
+            .focused_tabs_node(surface, window, cx)
+            .and_then(|node| {
+                self.dockspace
+                    .tabs_members(node)?
                     .into_iter()
                     .find(|member| member.visible && member.selected)
+                    .map(|member| (node, member))
             })
         else {
             return false;
         };
-        self.request_close_tab_key(member.key, window, cx);
-        true
+        let executed = match self.request_close(tab_close_scope(member.key), window, cx) {
+            Ok(CloseOutcome::Pending(_)) => true,
+            Ok(CloseOutcome::Closed { items }) => !items.is_empty(),
+            _ => false,
+        };
+        if executed {
+            self.focused_nodes.entry(surface).or_default().node = Some(node);
+        }
+        executed
     }
 
     /// Moves a tab into a new container in `zone` and requests focus for the moved tab.
@@ -923,22 +957,25 @@ impl DockWorkspace {
         zone: DropZone,
         cx: &mut Context<Self>,
     ) -> Result<bool, DockError> {
+        let layout_items = match key {
+            TabKey::Item(_) => Vec::new(),
+            TabKey::Layout(node) => self.dockspace.items_in_node(node),
+        };
+        let active_item = |dockspace: &Dockspace| {
+            key.item().or_else(|| {
+                layout_items
+                    .iter()
+                    .copied()
+                    .find(|&item| dockspace.item_location(item).is_some_and(|loc| loc.active))
+            })
+        };
+        let item = active_item(&self.dockspace);
         let changed = self.dockspace.split_tab(tabs_node, key, zone)?;
         if changed {
-            let item = match key {
-                TabKey::Item(item) => Some(item),
-                TabKey::Layout(node) => {
-                    self.dockspace
-                        .items_in_node(node)
-                        .into_iter()
-                        .find(|&item| {
-                            self.dockspace
-                                .item_location(item)
-                                .is_some_and(|loc| loc.active)
-                        })
-                }
-            };
-            if let Some(loc) = item.and_then(|item| self.dockspace.item_location(item)) {
+            if let Some(loc) = item
+                .or_else(|| active_item(&self.dockspace))
+                .and_then(|item| self.dockspace.item_location(item))
+            {
                 self.focused_nodes.entry(loc.surface).or_default().node = Some(loc.node);
             }
             self.sync_and_notify(cx);
@@ -951,12 +988,20 @@ impl DockWorkspace {
     pub fn supports_live_tear_off(&self) -> bool {
         #[cfg(feature = "native-multiview")]
         {
-            dockspace_os::capabilities().supports_live_tear_off()
+            self.desktop_drag_enabled && dockspace_os::capabilities().supports_live_tear_off()
         }
         #[cfg(not(feature = "native-multiview"))]
         {
             false
         }
+    }
+
+    /// Enables native desktop cursor sampling during docking drags (the default).
+    ///
+    /// Disable this for hosts that supply their own window-local pointer events, such as
+    /// automated demonstrations. Local docking and explicit pop-out actions remain available.
+    pub fn set_desktop_drag_enabled(&mut self, enabled: bool) {
+        self.desktop_drag_enabled = enabled;
     }
 
     fn reveal_tab_in_scroll(&self, tabs_node: NodeId, key: TabKey) {
@@ -1076,6 +1121,9 @@ impl DockWorkspace {
         target: ZoomTarget,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
+        if !self.zoom_panels_allow(target, cx) {
+            return Err(DockError::PolicyRejected("panel cannot be zoomed"));
+        }
         self.dockspace.zoom(surface, target)?;
         self.sync_and_notify(cx);
         Ok(())
@@ -1128,11 +1176,6 @@ impl DockWorkspace {
         if self.dockspace.can_unzoom(surface) {
             self.unzoom(surface, cx)?;
             return Ok(false);
-        }
-        if let ZoomTarget::Node(node) = target
-            && !self.can_zoom_tabs_on(surface, node, cx)
-        {
-            return Err(DockError::PolicyRejected("selected panel cannot be zoomed"));
         }
         self.zoom(surface, target, cx)?;
         Ok(true)
@@ -1370,11 +1413,14 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(members) = self.dockspace.tabs_members(tabs_node) {
-            for member in members.into_iter().filter(|member| member.visible) {
-                self.request_close_tab_key(member.key, window, cx);
-            }
-        }
+        let keys = self
+            .dockspace
+            .tabs_members(tabs_node)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|member| member.visible)
+            .map(|member| member.key);
+        self.close_visible_tab_items(keys, window, cx);
     }
 
     fn close_tab_batch(
@@ -1391,8 +1437,26 @@ impl DockWorkspace {
         let Some(anchor_index) = members.iter().position(|member| member.key == anchor) else {
             return;
         };
-        let rtl = self
-            .measured_tab_bars
+        let rtl = self.tab_bar_is_rtl(tabs_node, cx);
+        let keys = members
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, member)| {
+                (member.visible
+                    && index != anchor_index
+                    && (!right_only
+                        || if rtl {
+                            index < anchor_index
+                        } else {
+                            index > anchor_index
+                        }))
+                .then_some(member.key)
+            });
+        self.close_visible_tab_items(keys, window, cx);
+    }
+
+    pub(crate) fn tab_bar_is_rtl(&self, tabs_node: NodeId, cx: &App) -> bool {
+        self.measured_tab_bars
             .values()
             .flatten()
             .find(|bar| bar.node == tabs_node)
@@ -1402,19 +1466,33 @@ impl DockWorkspace {
                         || gpui_kit::base::LayoutDirection::global(cx).is_rtl()
                 },
                 MeasuredTabBar::physically_rtl,
-            );
-        for (index, member) in members.into_iter().enumerate() {
-            if member.visible
-                && index != anchor_index
-                && (!right_only
-                    || if rtl {
-                        index < anchor_index
-                    } else {
-                        index > anchor_index
-                    })
-            {
-                let _ = self.request_close(tab_close_scope(member.key), window, cx);
-            }
+            )
+    }
+
+    fn visible_items_in_tab(&self, key: TabKey) -> impl Iterator<Item = ItemId> + '_ {
+        self.close_scope_items(tab_close_scope(key))
+            .into_iter()
+            .filter(|&item| self.dockspace.is_item_open(item))
+    }
+
+    pub(crate) fn can_batch_close_tab(&self, key: TabKey, cx: &App) -> bool {
+        self.visible_items_in_tab(key)
+            .any(|item| self.can_close_scope_in_chrome(CloseScope::Item(item), cx))
+    }
+
+    fn close_visible_tab_items(
+        &mut self,
+        keys: impl Iterator<Item = TabKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot: Vec<_> = keys
+            .flat_map(|key| self.visible_items_in_tab(key))
+            .map(CloseScope::Item)
+            .filter(|&scope| self.can_close_scope(scope, cx))
+            .collect();
+        for scope in snapshot {
+            let _ = self.request_close(scope, window, cx);
         }
     }
 
@@ -1608,6 +1686,7 @@ impl DockWorkspace {
         hit: bool,
         cx: &App,
     ) -> Result<ExternalDragPreview, DockError> {
+        self.external_drop_allowed = false;
         if !hit {
             self.dockspace.clear_external_drag();
             return Ok(ExternalDragPreview {
@@ -1634,7 +1713,7 @@ impl DockWorkspace {
             cx,
             detached: self.live_preview_mount.as_ref(),
         };
-        self.dockspace.update_external_drag(
+        let preview = self.dockspace.update_external_drag(
             surface,
             local,
             bounds,
@@ -1642,7 +1721,9 @@ impl DockWorkspace {
             slot,
             &metrics,
             self.now(cx),
-        )
+        )?;
+        self.external_drop_allowed = preview.overlay.drop_allowed;
+        Ok(preview)
     }
 
     /// Re-samples the last external drag position and commits only a currently reachable target.
@@ -1959,16 +2040,30 @@ impl DockWorkspace {
             .saturating_duration_since(self.epoch)
     }
 
-    pub(crate) fn overlay_drag(
+    pub(crate) fn overlay_context<'a>(
         &self,
         surface: SurfaceId,
+        surface_bounds: Bounds<Pixels>,
+        overlay: &'a SolvedOverlay,
         cx: &App,
-    ) -> (
-        Option<DragSource>,
-        SharedString,
-        Option<Point<Pixels>>,
-        DragModifiers,
-    ) {
+    ) -> OverlayRenderContext<'a> {
+        if overlay.is_external_drag {
+            return OverlayRenderContext {
+                surface,
+                surface_bounds,
+                drag_source: None,
+                drag_title: SharedString::default(),
+                pointer_pos: self
+                    .external_drag_pointer
+                    .filter(|pointer| pointer.instance.surface == surface)
+                    .map(|pointer| pointer.position - surface_bounds.origin),
+                drag_modifiers: DragModifiers::default(),
+                docking_with_shift: self.docking_with_shift,
+                can_float: false,
+                overlay,
+                measured_tab_gap_x: None,
+            };
+        }
         let pointer = self
             .drag_pointer
             .and_then(|(target, point)| (target == surface).then_some(point));
@@ -1991,53 +2086,137 @@ impl DockWorkspace {
         } else {
             self.active_drag_title.clone()
         };
-        (source, title, pointer, self.active_drag_modifiers)
+        OverlayRenderContext {
+            surface,
+            surface_bounds,
+            drag_source: source,
+            drag_title: title,
+            pointer_pos: pointer,
+            drag_modifiers: self.active_drag_modifiers,
+            docking_with_shift: self.docking_with_shift,
+            can_float: source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
+            overlay,
+            measured_tab_gap_x: None,
+        }
     }
 
-    pub(crate) fn active_gesture_cursor(&self) -> Option<CursorStyle> {
-        if self.dockspace.is_dragging() {
+    pub(crate) fn active_gesture_cursor(&self, instance: SurfaceInstance) -> Option<CursorStyle> {
+        let owns_gesture = self.owns_gesture(instance);
+        if self.dockspace.is_dragging()
+            && (owns_gesture
+                || self
+                    .drag_pointer
+                    .is_some_and(|(surface, _)| surface == instance.surface))
+        {
             Some(if self.drag_drop_allowed {
                 CursorStyle::ClosedHand
             } else {
                 CursorStyle::OperationNotAllowed
             })
-        } else if self.dockspace.is_resizing() {
+        } else if owns_gesture && self.dockspace.is_resizing() {
             self.active_resize_cursor
+        } else if self
+            .external_drag_pointer
+            .is_some_and(|pointer| pointer.instance == instance)
+            && !self.external_drop_allowed
+        {
+            Some(CursorStyle::OperationNotAllowed)
         } else {
             None
         }
     }
 
-    pub(crate) fn drag_pointer_on(&self, surface: SurfaceId) -> bool {
-        self.drag_pointer
-            .is_some_and(|(target, _)| target == surface)
+    pub(crate) fn ownership_focus_handle(
+        &mut self,
+        surface: SurfaceId,
+        owner: FocusOwner,
+        cx: &App,
+    ) -> FocusHandle {
+        self.focused_nodes
+            .entry(surface)
+            .or_default()
+            .handles
+            .entry(owner)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
     }
 
-    pub(crate) fn focused_node(&self, surface: SurfaceId) -> Option<NodeId> {
-        self.focused_nodes.get(&surface)?.node
+    fn pane_focus_node(&self, layout: &SurfaceLayout, pane: &SolvedPane) -> NodeId {
+        pane.tabs_node
+            .or_else(|| {
+                layout
+                    .all_tabs()
+                    .filter(|tabs| tabs.root == pane.root)
+                    .filter_map(|tabs| match tabs.selected {
+                        Some(TabKey::Layout(node))
+                            if self.dockspace.items_in_node(node).contains(&pane.item) =>
+                        {
+                            Some(tabs.node)
+                        }
+                        _ => None,
+                    })
+                    .last()
+            })
+            .unwrap_or(pane.node)
     }
 
-    fn focused_tabs(&self, surface: SurfaceId) -> Option<&SolvedTabs> {
-        let node = self.focused_node(surface)?;
+    pub(crate) fn pane_focus_node_on(&self, surface: SurfaceId, pane: &SolvedPane) -> NodeId {
+        self.last_layouts
+            .get(&surface)
+            .map_or(pane.node, |layout| self.pane_focus_node(layout, pane))
+    }
+
+    pub(crate) fn focused_node(
+        &self,
+        surface: SurfaceId,
+        window: &Window,
+        cx: &App,
+    ) -> Option<NodeId> {
+        let layout = self.last_layouts.get(&surface)?;
+        let focus = self.focused_nodes.get(&surface)?;
+        if let Some(focused) = window.focused(cx) {
+            for (owner, handle) in &focus.handles {
+                if handle.contains(&focused, window) {
+                    match *owner {
+                        FocusOwner::Pane(item) => {
+                            if let Some(pane) = layout.all_panes().find(|pane| pane.item == item) {
+                                return Some(self.pane_focus_node(layout, pane));
+                            }
+                        }
+                        FocusOwner::TabBar(node) => {
+                            if layout.all_tabs().any(|tabs| tabs.node == node) {
+                                return Some(node);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let node = focus.node?;
+        Some(
+            layout
+                .all_panes()
+                .find(|pane| pane.node == node && pane.tabs_node.is_none())
+                .map_or(node, |pane| self.pane_focus_node(layout, pane)),
+        )
+    }
+
+    fn focused_tabs_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
+        let node = self.focused_node(surface, window, cx)?;
         self.last_layouts
             .get(&surface)?
             .all_tabs()
-            .find(|tabs| tabs.node == node)
+            .any(|tabs| tabs.node == node)
+            .then_some(node)
     }
 
-    pub(crate) fn focus_pane(
-        &mut self,
-        surface: SurfaceId,
-        node: NodeId,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn focus_pane(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
         let focus = self.focused_nodes.entry(surface).or_default();
         if focus.node == Some(node) {
-            return false;
+            return;
         }
         focus.node = Some(node);
         cx.notify();
-        true
     }
 
     pub(crate) const fn hovered_tab(&self) -> Option<(NodeId, TabKey)> {
@@ -2322,14 +2501,6 @@ impl DockWorkspace {
         )
         .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 1.0, 1.0).expect("valid"));
 
-        #[cfg(not(feature = "motion"))]
-        if let Some(deadline) = self.dockspace.next_timer_deadline() {
-            let now = self.now(cx);
-            if now < deadline {
-                self.dockspace.poll_timers(now);
-            }
-        }
-
         let metrics = WorkspaceMetrics {
             panels: &self.panels,
             skin: &self.skin,
@@ -2338,45 +2509,55 @@ impl DockWorkspace {
         };
 
         #[cfg(feature = "motion")]
-        let solved = self.dockspace.solve_frame_animated(
+        let preference = self.effective_motion_preference(cx);
+        #[cfg(feature = "motion")]
+        let animate_dwell = self.motion_settings.mode != MotionMode::Off
+            && match preference {
+                MotionPreference::Full => true,
+                MotionPreference::Reduced => false,
+                MotionPreference::Unknown => !self.motion_settings.unknown_prefers_reduced_motion,
+            };
+        #[cfg(feature = "motion")]
+        let mut solved = self.dockspace.solve_frame_animated(
             surface,
             logical_bounds,
             self.direction,
             &metrics,
-            Some(MotionFrame {
+            animate_dwell.then(|| MotionFrame {
                 now: self.now(cx),
                 settings: self.motion_settings,
-                preference: self.effective_motion_preference(cx),
+                preference,
             }),
         )?;
         #[cfg(not(feature = "motion"))]
-        let solved =
+        let mut solved =
             self.dockspace
                 .solve_frame(surface, logical_bounds, self.direction, &metrics)?;
 
-        self.last_layouts.insert(surface, solved.clone());
-        // A pointer-focused pane can leave GPUI focus in the previous panel. Only a new
-        // panel focus overrides the container recorded by the pointer.
-        let panel_focus = window.focused(cx).and_then(|focused| {
-            solved
-                .all_panes()
-                .find_map(|pane| {
-                    if self.detached_panel(pane.item).is_some() {
-                        return None;
-                    }
-                    let handle = self.panels.get(&pane.item)?.focus_handle(cx)?;
-                    handle
-                        .contains(&focused, window)
-                        .then_some(pane.tabs_node.unwrap_or(pane.node))
-                })
-                .map(|node| (focused, node))
-        });
-        let focus = self.focused_nodes.entry(surface).or_default();
-        if focus.observed_panel_focus != panel_focus {
-            if let Some((_, node)) = &panel_focus {
-                focus.node = Some(*node);
+        if let Some(overlay) = &mut solved.overlay {
+            #[cfg(feature = "motion")]
+            if self.motion_settings.mode == MotionMode::Off {
+                overlay.hovered_tab_dwell = None;
+            } else if !animate_dwell && let Some(dwell) = &mut overlay.hovered_tab_dwell {
+                dwell.progress = 1.0;
             }
-            focus.observed_panel_focus = panel_focus;
+            #[cfg(not(feature = "motion"))]
+            if let Some(dwell) = &mut overlay.hovered_tab_dwell {
+                dwell.progress = 1.0;
+            }
+        }
+        solved
+            .contained
+            .retain(|frame| !self.is_dragged_floating(frame.id));
+
+        self.last_layouts.insert(surface, solved.clone());
+        if let Some(focus) = self.focused_nodes.get_mut(&surface) {
+            focus.handles.retain(|owner, _| match *owner {
+                FocusOwner::Pane(item) => solved.all_panes().any(|pane| pane.item == item),
+                FocusOwner::TabBar(node) => solved
+                    .all_tabs()
+                    .any(|tabs| tabs.node == node && tabs.header_bounds.is_some()),
+            });
         }
         // Keep scroll handle map pruned to live tab containers across surfaces.
         if self.tab_scroll_handles.len() > 64 {
@@ -2727,9 +2908,7 @@ impl DockWorkspace {
                 window,
                 cx,
             );
-            if updated.is_ok() {
-                let _ = self.dockspace.commit_drag();
-            } else {
+            if updated.is_err() || self.dockspace.commit_drag().is_err() {
                 self.dockspace.cancel_drag();
             }
         }
@@ -2775,13 +2954,9 @@ impl DockWorkspace {
             preserve_group_as_layout_tab: modifiers.alt,
         };
         self.active_drag_modifiers = drag_modifiers;
-        let tab_slot = target.and_then(|(s, pos)| {
-            let slot = self.tab_slot_at(s, pos);
-            if let Some(slot) = slot {
-                self.auto_scroll_tab_bar_at(s, slot.tabs_node, pos);
-            }
-            slot
-        });
+        let tab_slot = target
+            .filter(|_| !drag_modifiers.suppress_docking)
+            .and_then(|(surface, pos)| self.tab_slot_at(surface, pos));
         let update = DragUpdate {
             surface: local_target.map(|(surface, _)| surface),
             local_pos: local_target.map(|(_, point)| point),
@@ -2799,6 +2974,14 @@ impl DockWorkspace {
             detached: self.live_preview_mount.as_ref(),
         };
         let result = self.dockspace.update_drag(&update, &metrics);
+        if let Ok(status) = &result
+            && let Some(DragTarget::TabGap {
+                surface, tabs_node, ..
+            }) = status.target
+            && let Some((_, pos)) = target.filter(|(target_surface, _)| *target_surface == surface)
+        {
+            self.auto_scroll_tab_bar_at(surface, tabs_node, pos);
+        }
         self.drag_pointer =
             target.map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32))));
         // Wave A reports a target whenever the surface overlay allows the drop. Keeping this
@@ -2847,6 +3030,9 @@ impl DockWorkspace {
         allow(clippy::unused_self)
     )]
     fn sample_desktop(&mut self, window: &Window, cx: &mut App) -> Option<DesktopDragInput> {
+        if !self.desktop_drag_enabled {
+            return None;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(sampler) = &mut self.desktop_drag_sampler {
             return sampler();
@@ -2916,7 +3102,7 @@ impl DockWorkspace {
             .contained
             .iter()
             .rev()
-            .find(|frame| frame.clip_bounds.contains(local))
+            .find(|frame| !self.is_dragged_floating(frame.id) && frame.clip_bounds.contains(local))
             .map(|frame| frame.id);
         resolve_tab_slot_in_bars(
             surface,
@@ -2924,6 +3110,10 @@ impl DockWorkspace {
             floating,
             self.measured_tab_bars.get(&surface)?,
         )
+    }
+
+    fn is_dragged_floating(&self, floating: FloatingId) -> bool {
+        self.dockspace.active_drag_source() == Some(DragSource::Floating(floating))
     }
 
     fn schedule_hover_timer(&mut self, cx: &Context<Self>) {
