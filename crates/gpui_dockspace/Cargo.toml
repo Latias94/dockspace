@@ -1,0 +1,39 @@
+[package]
+name = "gpui_dockspace"
+description = "Official GPUI 0.3 adapter for dockspace (zero-bloat pure GPUI docking, floating frames, and native multiview)"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://frankorz.com/dockspace/"
+readme = "README.md"
+keywords = ["docking", "gpui", "layout", "gui", "multiview"]
+categories = ["gui"]
+
+[package.metadata.docs.rs]
+features = ["motion", "serde", "native-multiview"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["motion"]
+motion = ["dockspace/motion"]
+serde = ["dockspace/serde", "dep:serde", "dep:serde_json"]
+x11 = ["dockspace_os?/x11", "gpui/x11"]
+native-multiview = ["dockspace/multiview", "dep:dockspace_os", "x11"]
+
+[dependencies]
+dockspace = { workspace = true, default-features = false, features = ["multiview"] }
+dockspace_chrome = { workspace = true }
+dockspace_os = { workspace = true, optional = true }
+gpui = { workspace = true }
+raw-window-handle = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
