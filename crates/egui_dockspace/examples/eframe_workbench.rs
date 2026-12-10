@@ -531,6 +531,9 @@ impl WorkbenchApp {
 impl eframe::App for WorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.workspace.on_primary_viewport_closing(&ctx);
+        }
         if !self.theme_applied {
             ctx.set_visuals(if self.light_theme {
                 Visuals::light()
@@ -543,6 +546,7 @@ impl eframe::App for WorkbenchApp {
         // Capture screenshot if requested via `--screenshot <path.png>`.
         if let Some(path) = self.screenshot_path.clone() {
             if self.screenshot_saved.load(Ordering::Acquire) {
+                self.workspace.on_primary_viewport_closing(&ctx);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else if !self.screenshot_requested && self.frames >= 6 {
                 self.screenshot_requested = true;
@@ -562,7 +566,7 @@ impl eframe::App for WorkbenchApp {
         if let Some(limit_ms) = self.exit_after_ms
             && self.started_at.elapsed() >= Duration::from_millis(limit_ms)
         {
-            self.workspace.close_all_pop_out_viewports(&ctx);
+            self.workspace.on_primary_viewport_closing(&ctx);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
@@ -699,12 +703,18 @@ impl eframe::App for WorkbenchApp {
                     );
                     if ui.button("Discard & Close").clicked() {
                         self.viewer.dirty_items.remove(&approval.item);
-                        self.workspace
-                            .resolve_close(approval.token, CloseDecision::Approve);
+                        self.workspace.resolve_close(
+                            approval.token,
+                            CloseDecision::Approve,
+                            &self.viewer,
+                        );
                     }
                     if ui.button("Keep Open").clicked() {
-                        self.workspace
-                            .resolve_close(approval.token, CloseDecision::Veto);
+                        self.workspace.resolve_close(
+                            approval.token,
+                            CloseDecision::Veto,
+                            &self.viewer,
+                        );
                     }
                 });
             });

@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseToken, DesktopDragInput, DockLayout,
-    DockNode, DockPolicy, DockRoot, DockSide, DockSurface, DragSource, DropZone, EdgeDockSpec,
-    FloatingId, FloatingSpec, GridShape, ItemId, LogicalRect, MAIN_ROOT, MAIN_SURFACE,
-    MonitorWorkArea, NodeId, PhysicalPoint, PhysicalRect, ResizeEdge, RootId, ScaleFactor,
-    SurfaceId, SurfaceKind, TabKey, ViewportSnapshot,
+    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken, DesktopDragInput,
+    DockEffect, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, DragSource,
+    DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId, LayoutDirection,
+    LogicalRect, MAIN_ROOT, MAIN_SURFACE, MonitorWorkArea, NodeId, PhysicalPoint, PhysicalRect,
+    ResizeEdge, RootId, ScaleFactor, SurfaceId, SurfaceKind, TabKey, ViewportSnapshot, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
@@ -18,15 +18,18 @@ use egui::{
     Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
     Rect, Vec2, ViewportCommand, ViewportEvent, ViewportId, WidgetText,
 };
-use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior, surface_viewport_id};
+use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
 
 struct TestViewer {
     titles: BTreeMap<ItemId, String>,
     dirty: BTreeSet<ItemId>,
     non_closable: BTreeSet<ItemId>,
+    non_zoomable: BTreeSet<ItemId>,
+    strict_titles: bool,
     scrollable: BTreeSet<ItemId>,
     scroll_offsets: BTreeMap<ItemId, f32>,
     rendered_items: Vec<ItemId>,
+    pane_ids: BTreeMap<ItemId, (egui::Id, egui::LayerId)>,
     empty_central_hits: usize,
     pending_tokens: Vec<(ItemId, CloseToken)>,
 }
@@ -41,9 +44,12 @@ impl TestViewer {
             titles,
             dirty: BTreeSet::new(),
             non_closable: BTreeSet::new(),
+            non_zoomable: BTreeSet::new(),
+            strict_titles: false,
             scrollable: BTreeSet::new(),
             scroll_offsets: BTreeMap::new(),
             rendered_items: Vec::new(),
+            pane_ids: BTreeMap::new(),
             empty_central_hits: 0,
             pending_tokens: Vec::new(),
         }
@@ -52,6 +58,10 @@ impl TestViewer {
 
 impl PaneViewer for TestViewer {
     fn title(&mut self, item: ItemId) -> WidgetText {
+        assert!(
+            !self.strict_titles || self.titles.contains_key(&item),
+            "unknown item title requested: {item:?}"
+        );
         self.titles
             .get(&item)
             .cloned()
@@ -61,6 +71,7 @@ impl PaneViewer for TestViewer {
 
     fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
         self.rendered_items.push(item);
+        self.pane_ids.insert(item, (ui.scope_id(), ui.layer_id()));
         let label = self.titles.get(&item).map_or("Pane", String::as_str);
         if self.scrollable.contains(&item) {
             let out = egui::ScrollArea::vertical()
@@ -87,6 +98,10 @@ impl PaneViewer for TestViewer {
 
     fn closable(&self, item: ItemId) -> bool {
         !self.non_closable.contains(&item)
+    }
+
+    fn zoomable(&self, item: ItemId) -> bool {
+        !self.non_zoomable.contains(&item)
     }
 
     fn on_close_request(&mut self, item: ItemId, token: CloseToken) -> Option<CloseDecision> {
@@ -154,6 +169,7 @@ impl HeadlessHarness {
         &mut self,
         ws: &mut EguiDockWorkspace,
         viewer: &mut TestViewer,
+        accept: bool,
     ) -> FullOutput {
         self.time += 1.0 / 60.0;
         let mut input = RawInput {
@@ -174,6 +190,11 @@ impl HeadlessHarness {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     ws.show(ui, viewer);
+                    if accept {
+                        ws.on_primary_viewport_closing(ui.ctx());
+                    } else {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+                    }
                 });
         });
         out.textures_delta.clear();
@@ -437,7 +458,7 @@ fn deferred_close_confirm_approve_and_veto() {
     let token = ws.pending_close_plans()[0].pending_items[0].token;
 
     // Veto keeps the dirty item alive and clears pending plan.
-    let veto_res = ws.resolve_close(token, CloseDecision::Veto);
+    let veto_res = ws.resolve_close(token, CloseDecision::Veto, &viewer);
     assert!(matches!(veto_res, CloseResolution::Cancelled { .. }));
     assert!(ws.dockspace().is_item_open(dirty));
     assert_eq!(ws.pending_close_plans().len(), 0);
@@ -446,7 +467,7 @@ fn deferred_close_confirm_approve_and_veto() {
     h.click(&mut ws, &mut viewer, close_pos);
     h.step_idle(&mut ws, &mut viewer);
     let token2 = ws.pending_close_plans()[0].pending_items[0].token;
-    let ok_res = ws.resolve_close(token2, CloseDecision::Approve);
+    let ok_res = ws.resolve_close(token2, CloseDecision::Approve, &viewer);
     assert!(matches!(ok_res, CloseResolution::Completed { .. }));
     assert!(!ws.dockspace().is_item_open(dirty));
     assert_eq!(ws.pending_close_plans().len(), 0);
@@ -1539,21 +1560,30 @@ fn programmatic_pop_out_close_cascade_and_simulated_live_tear_off() {
     assert!(viewer.rendered_items.contains(&a));
     assert!(viewer.rendered_items.contains(&b));
 
-    // 2. PopOutCloseBehavior::CloseWithMain emits ViewportCommand::Close for the pop-out viewport
-    // when the main viewport receives a close request!
-    let out = h.step_with_root_close_request(&mut ws, &mut viewer);
-    let pop_viewport_id = surface_viewport_id(pop_sid, MAIN_SURFACE);
+    // A raw root close request is still cancellable by the host.
+    let out = h.step_with_root_close_request(&mut ws, &mut viewer, false);
+    let pop_viewport_id = ws.viewport_id(pop_sid);
     let pop_cmds = out
         .viewport_output
         .get(&pop_viewport_id)
         .map_or(&[][..], |vo| vo.commands.as_slice());
     assert!(
-        pop_cmds.contains(&ViewportCommand::Close),
-        "CloseWithMain must send ViewportCommand::Close to open pop-out viewports (pop_viewport_id={pop_viewport_id:?}, outputs={:?})",
-        out.viewport_output
-            .iter()
-            .map(|(k, v)| (*k, v.commands.clone()))
-            .collect::<Vec<_>>()
+        !pop_cmds.contains(&ViewportCommand::Close),
+        "a cancellable root close request must not close child viewports"
+    );
+    let out = h.step_with_root_close_request(&mut ws, &mut viewer, true);
+    assert!(
+        out.viewport_output[&pop_viewport_id]
+            .commands
+            .contains(&ViewportCommand::Close)
+    );
+
+    ws.set_pop_out_close_behavior(PopOutCloseBehavior::KeepIndependent);
+    let out = h.step_with_root_close_request(&mut ws, &mut viewer, true);
+    assert!(
+        !out.viewport_output[&pop_viewport_id]
+            .commands
+            .contains(&ViewportCommand::Close)
     );
 }
 
@@ -2140,7 +2170,7 @@ fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
         .select_tab(pop_node, TabKey::Item(t3))
         .expect("select pop tab");
     let out = h.step_idle(&mut ws, &mut viewer);
-    let pop_viewport_id = surface_viewport_id(pop_sid, MAIN_SURFACE);
+    let pop_viewport_id = ws.viewport_id(pop_sid);
     let pop_cmds = out
         .viewport_output
         .get(&pop_viewport_id)
@@ -2441,6 +2471,7 @@ fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
                 ws.show(ui, viewer);
             });
             out.textures_delta.clear();
+            out
         };
 
     // Run 1 frame to lay out tabs, then drag single tab `b` outside the primary window.
@@ -2495,29 +2526,35 @@ fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
     viewer.ui_rendered.clear();
 
     // First move crosses drag threshold and creates the provisional viewport; second renders it.
-    step(
+    let visible = step(
         &mut ws,
         &mut viewer,
         vec![Event::PointerMoved(Pos2::new(1280.0, 240.0))],
     );
+    assert_eq!(viewer.ui_rendered, vec![b]);
+    assert_eq!(viewer.preview_calls.len(), 1);
+    assert!(visible.shapes.iter().any(|clipped| {
+        matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Dragging out...")
+    }));
+
+    viewer.preview_calls.clear();
+    viewer.ui_rendered.clear();
+    *drag_slot.lock().unwrap() = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(500.0, 240.0).unwrap(),
+        hovered_surface: Some(MAIN_SURFACE),
+        hovered_local_pos: Some(dockspace::LogicalPoint::new(500.0, 240.0).unwrap()),
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: vec![monitor],
+        viewports: vec![primary_snap],
+    });
     step(
         &mut ws,
         &mut viewer,
-        vec![Event::PointerMoved(Pos2::new(1300.0, 250.0))],
+        vec![Event::PointerMoved(Pos2::new(500.0, 240.0))],
     );
-
-    assert!(
-        viewer
-            .preview_calls
-            .iter()
-            .any(|(_, item)| *item == Some(b)),
-        "single-tab tear-off must pass Some(ItemId) to provisional_preview_ui, got {:?}",
-        viewer.preview_calls
-    );
-    assert!(
-        viewer.ui_rendered.contains(&b),
-        "single-tab provisional preview must render the dragged item's live ui"
-    );
+    assert_eq!(viewer.preview_calls, []);
+    assert_eq!(viewer.ui_rendered, vec![b]);
 
     // Verify the REAL default `PaneViewer::provisional_preview_ui` renders live `ui()` when
     // `Some(item)` is given and delegates to `provisional_ghost_ui` when `None`.
@@ -2542,4 +2579,758 @@ fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
     });
     out2.textures_delta.clear();
     assert_eq!(default_viewer.fallbacks, vec!["Group Tab".to_owned()]);
+}
+
+fn primary_button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+fn wheel_down(pos: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -120.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        },
+    ]
+}
+
+fn text_center(output: &FullOutput, label: &str) -> Option<Pos2> {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+}
+
+fn mock_child_viewport(
+    ctx: &Context,
+    mut viewport: egui::ImmediateViewport<'_>,
+    inner: Rect,
+    outer: Rect,
+) {
+    let mut input = RawInput {
+        viewport_id: viewport.ids.this,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, inner.size())),
+        ..Default::default()
+    };
+    let info = input.viewports.entry(viewport.ids.this).or_default();
+    info.native_pixels_per_point = Some(1.0);
+    info.inner_rect = Some(inner);
+    info.outer_rect = Some(outer);
+    ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui))
+        .textures_delta
+        .clear();
+}
+
+#[test]
+fn workspace_instances_isolate_identical_panes_float_layers_and_viewports() {
+    let main = ItemId::const_new::<1>();
+    let float = ItemId::const_new::<2>();
+    let child = ItemId::const_new::<3>();
+    let layout = DockLayout::single(DockNode::central_tabs([main, float, child]));
+    let salt = egui::Id::unique("shared user salt");
+    let mut left = EguiDockWorkspace::new(layout.clone(), DockPolicy::default())
+        .unwrap()
+        .with_id_salt(salt);
+    let mut right = EguiDockWorkspace::new(layout, DockPolicy::default())
+        .unwrap()
+        .with_id_salt(salt);
+    assert!(left.instance_id() < right.instance_id());
+    let attach = |workspace: &mut EguiDockWorkspace| {
+        let node = workspace.dockspace().item_location(main).unwrap().node;
+        let floating = workspace
+            .dockspace_mut()
+            .float_source(
+                DragSource::Tab {
+                    tabs: node,
+                    key: TabKey::Item(float),
+                },
+                MAIN_SURFACE,
+                LogicalRect::new(24.0, 56.0, 300.0, 250.0).unwrap(),
+                None,
+            )
+            .unwrap();
+        let pop = workspace
+            .dockspace_mut()
+            .pop_out(
+                DragSource::Tab {
+                    tabs: node,
+                    key: TabKey::Item(child),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        (floating, pop)
+    };
+    let (floating, pop) = attach(&mut left);
+    assert_eq!((floating, pop), attach(&mut right));
+    let left_viewport = left.viewport_id(pop);
+    let right_viewport = right.viewport_id(pop);
+    assert_ne!(left_viewport, right_viewport);
+
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        mock_child_viewport(ctx, viewport, rect, rect);
+    });
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let mut left_viewer = TestViewer::new(&[
+        (main, "Left Main"),
+        (float, "Left Float"),
+        (child, "Left Child"),
+    ]);
+    let mut right_viewer = TestViewer::new(&[
+        (main, "Right Main"),
+        (float, "Right Float"),
+        (child, "Right Child"),
+    ]);
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 600.0))),
+            ..Default::default()
+        },
+        |ui| {
+            for (index, (workspace, viewer)) in [
+                (&mut left, &mut left_viewer),
+                (&mut right, &mut right_viewer),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let slot = Rect::from_min_size(
+                    Pos2::new(600.0 * index as f32, 0.0),
+                    Vec2::new(600.0, 600.0),
+                );
+                let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+                child_ui.set_clip_rect(slot);
+                workspace.show(&mut child_ui, viewer);
+            }
+        },
+    );
+    output.textures_delta.clear();
+    assert!(output.viewport_output.contains_key(&left_viewport));
+    assert!(output.viewport_output.contains_key(&right_viewport));
+    for item in [main, float, child] {
+        assert_ne!(
+            left_viewer.pane_ids[&item].0,
+            right_viewer.pane_ids[&item].0
+        );
+    }
+    assert_ne!(
+        left_viewer.pane_ids[&float].1,
+        right_viewer.pane_ids[&float].1
+    );
+    assert!(!left.supports_live_tear_off());
+    assert!(!right.supports_live_tear_off());
+}
+
+#[test]
+fn pop_out_persists_outer_bounds_without_reissuing_inner_size() {
+    struct DecoratedViewport {
+        builder: egui::ViewportBuilder,
+        inner: Vec2,
+        size_requests: usize,
+    }
+
+    let observed = Arc::new(Mutex::new(DecoratedViewport {
+        builder: egui::ViewportBuilder::default(),
+        inner: Vec2::new(560.0, 420.0),
+        size_requests: 0,
+    }));
+    let renderer_state = Arc::clone(&observed);
+    Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let size = {
+            let mut state = renderer_state.lock().unwrap();
+            state.size_requests += usize::from(viewport.builder.inner_size.is_some());
+            for command in state.builder.patch(viewport.builder.clone()).0 {
+                if let ViewportCommand::InnerSize(size) = command {
+                    state.inner = size;
+                }
+            }
+            state.inner
+        };
+        let outer = Rect::from_min_size(Pos2::new(50.0, 60.0), size + Vec2::new(16.0, 36.0));
+        let inner = Rect::from_min_size(Pos2::new(58.0, 88.0), size);
+        mock_child_viewport(ctx, viewport, inner, outer);
+    });
+
+    let main = ItemId::const_new::<1>();
+    let child = ItemId::const_new::<2>();
+    let pop = SurfaceId::const_new::<2>();
+    let build_layout = |title: &str| {
+        DockLayout::new([
+            DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, DockNode::pane(main))),
+            DockSurface::new(
+                pop,
+                DockRoot::new(RootId::const_new::<2>(), DockNode::pane(child)).with_title(title),
+            ),
+        ])
+        .unwrap()
+    };
+    let mut ws = EguiDockWorkspace::new(build_layout("Original"), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(main, "Main"), (child, "Child")]);
+    let mut harness = HeadlessHarness::new(900.0, 650.0);
+    harness.ctx.set_embed_viewports(false);
+    let viewport = ws.viewport_id(pop);
+    for _ in 0..4 {
+        let out = harness.step_idle(&mut ws, &mut viewer);
+        assert!(out.viewport_output[&viewport].commands.iter().all(|cmd| {
+            !matches!(
+                cmd,
+                ViewportCommand::InnerSize(_) | ViewportCommand::OuterPosition(_)
+            )
+        }));
+        assert_eq!(
+            ws.dockspace()
+                .surface_viewport_placement(pop)
+                .unwrap()
+                .bounds,
+            PhysicalRect::new(50.0, 60.0, 576.0, 456.0).unwrap()
+        );
+    }
+    assert_eq!(observed.lock().unwrap().size_requests, 1);
+    let mut renamed = build_layout("Renamed");
+    renamed.surfaces[1].viewport_placement = Some(dockspace::ViewportPlacement {
+        bounds: PhysicalRect::new(60.0, 70.0, 650.0, 500.0).unwrap(),
+        coordinate_space: dockspace::ViewportCoordinateSpace::Logical,
+        scale_factor: 1.0,
+        state: dockspace::ViewportWindowState::Normal,
+    });
+    ws.reset_layout(renamed).unwrap();
+    let out = harness.step_idle(&mut ws, &mut viewer);
+    let update = &out.viewport_output[&viewport];
+    assert_eq!(update.builder.title.as_deref(), Some("Renamed"));
+    assert!(update.builder.inner_size.is_none());
+    assert!(
+        update
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
+    );
+}
+
+#[test]
+fn custom_host_gets_window_effects_and_actual_mounted_viewport_ids() {
+    let main = ItemId::const_new::<1>();
+    let child = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([main, child])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let node = ws.dockspace().item_location(child).unwrap().node;
+    let pop = ws
+        .dockspace_mut()
+        .pop_out(
+            DragSource::Tab {
+                tabs: node,
+                key: TabKey::Item(child),
+            },
+            None,
+            Some("Custom Child".into()),
+        )
+        .unwrap();
+    assert!(ws.drain_host_effects().iter().any(|effect| matches!(
+        effect, DockEffect::OpenSurface { surface, title, .. } if *surface == pop && title.as_deref() == Some("Custom Child")
+    )));
+    let actual = ViewportId::from_hash_of("custom host viewport");
+    let ctx = Context::default();
+    let mut input = RawInput {
+        viewport_id: actual,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+        ..Default::default()
+    };
+    input.viewports.entry(actual).or_default();
+    let mut viewer = TestViewer::new(&[(child, "Custom Child")]);
+    ctx.run_ui(input, |ui| {
+        #[cfg(feature = "native-multiview")]
+        ws.show_surface_with_native_handles(pop, ui, &mut viewer, &egui_dockspace::NoNativeHandles);
+        #[cfg(not(feature = "native-multiview"))]
+        ws.show_surface(pop, ui, &mut viewer);
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(ws.viewport_id(pop), actual);
+    assert!(!ws.supports_live_tear_off());
+    ws.request_close(CloseScope::Surface(pop), &mut viewer)
+        .unwrap();
+    assert!(
+        ws.drain_host_effects()
+            .contains(&DockEffect::CloseSurface { surface: pop })
+    );
+}
+
+#[test]
+fn wheel_follows_floating_stack_and_scroll_state_survives_remounts() {
+    let main = ItemId::const_new::<1>();
+    let back = ItemId::const_new::<2>();
+    let front = ItemId::const_new::<3>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([main, back, front])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(main, "Main"), (back, "Back"), (front, "Front")]);
+    viewer.scrollable.extend([main, back, front]);
+    let mut h = HeadlessHarness::new(950.0, 650.0);
+    let node = ws.dockspace().item_location(back).unwrap().node;
+    ws.dockspace_mut()
+        .select_tab(node, TabKey::Item(back))
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let overlap = Pos2::new(350.0, 290.0);
+    for _ in 0..4 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            wheel_down(overlap),
+            Modifiers::NONE,
+            0.2,
+        );
+    }
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
+    let docked_offset = viewer.scroll_offsets[&back];
+    let docked_id = viewer.pane_ids[&back].0;
+    assert!(docked_offset > 10.0);
+    let mut floating = |item, left, top| {
+        ws.dockspace_mut()
+            .float_source(
+                DragSource::Tab {
+                    tabs: node,
+                    key: TabKey::Item(item),
+                },
+                MAIN_SURFACE,
+                LogicalRect::new(left, top, 400.0, 320.0).unwrap(),
+                None,
+            )
+            .unwrap()
+    };
+    let back_float = floating(back, 90.0, 80.0);
+    let front_float = floating(front, 220.0, 150.0);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.pane_ids[&back].0, docked_id);
+    assert!((viewer.scroll_offsets[&back] - docked_offset).abs() < 1.0);
+    assert_eq!(h.ctx.layer_id_at(overlap), Some(viewer.pane_ids[&front].1));
+    assert_eq!(
+        ws.dockspace().contained_floatings(MAIN_SURFACE),
+        [back_float, front_float]
+    );
+
+    for _ in 0..3 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            wheel_down(overlap),
+            Modifiers::NONE,
+            0.2,
+        );
+    }
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
+    let front_offset = viewer.scroll_offsets[&front];
+    assert!(front_offset > 10.0);
+    assert!((viewer.scroll_offsets[&back] - docked_offset).abs() < 1.0);
+    assert!(viewer.scroll_offsets[&main].abs() < 1.0);
+
+    h.click(&mut ws, &mut viewer, Pos2::new(140.0, 166.0));
+    assert_eq!(
+        ws.dockspace().contained_floatings(MAIN_SURFACE),
+        [front_float, back_float]
+    );
+    assert_eq!(h.ctx.layer_id_at(overlap), Some(viewer.pane_ids[&back].1));
+    for _ in 0..3 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            wheel_down(overlap),
+            Modifiers::NONE,
+            0.2,
+        );
+    }
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
+    let floating_offset = viewer.scroll_offsets[&back];
+    assert!(floating_offset > docked_offset + 10.0);
+    assert!((viewer.scroll_offsets[&front] - front_offset).abs() < 1.0);
+    assert!(viewer.scroll_offsets[&main].abs() < 1.0);
+
+    ws.dockspace_mut()
+        .dock_floating_back(MAIN_SURFACE, back_float, None)
+        .unwrap();
+    let tabs = ws.dockspace().item_location(back).unwrap().node;
+    ws.dockspace_mut()
+        .select_tab(tabs, TabKey::Item(back))
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.pane_ids[&back].0, docked_id);
+    assert!((viewer.scroll_offsets[&back] - floating_offset).abs() < 1.0);
+}
+
+#[test]
+fn tab_close_and_pop_out_are_applied_before_pane_bodies() {
+    let closed = ItemId::const_new::<1>();
+    let detached = ItemId::const_new::<2>();
+    let remaining = ItemId::const_new::<3>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([closed, detached, remaining])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer =
+        TestViewer::new(&[(closed, "Close"), (detached, "Detach"), (remaining, "Stay")]);
+    let mut h = HeadlessHarness::new(950.0, 650.0);
+    h.ctx.set_embed_viewports(false);
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        mock_child_viewport(ctx, viewport, rect, rect);
+    });
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let close = tab_close_center(&ws, MAIN_SURFACE, node, TabKey::Item(closed));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_item_open(closed));
+    assert!(!viewer.rendered_items.contains(&closed));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    ws.dockspace_mut()
+        .select_tab(node, TabKey::Item(detached))
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let header = main_tree(&ws).tabs[0].header_bounds.unwrap();
+    let pop = Pos2::new((header.max().x() - 30.0) as f32, header.center().y() as f32);
+    h.click(&mut ws, &mut viewer, pop);
+    assert_ne!(
+        ws.dockspace().item_location(detached).unwrap().surface,
+        MAIN_SURFACE
+    );
+    assert_eq!(
+        viewer
+            .rendered_items
+            .iter()
+            .filter(|&&item| item == detached)
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn hidden_unknown_plugin_never_requests_a_title() {
+    let known = ItemId::const_new::<1>();
+    let plugin = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([known, plugin])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let known_key = ExternalKey::new("editor");
+    let mut keys = ItemKeyMap::new();
+    keys.bind(known, known_key.clone()).unwrap();
+    keys.bind(plugin, ExternalKey::new("missing.plugin"))
+        .unwrap();
+    let document = ws.save_document(&keys, None).unwrap();
+    let report = ws
+        .load_document_with_policy(
+            document,
+            &mut keys,
+            dockspace::UnknownKeyPolicy::HidePlaceholder,
+            |key| key == &known_key,
+        )
+        .unwrap();
+    assert_eq!(report.unknown_keys.len(), 1);
+
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    let mut viewer = TestViewer::new(&[(known, "Editor")]);
+    viewer.strict_titles = true;
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.rendered_items, [known]);
+    assert!(
+        main_tree(&ws).tabs[0]
+            .members
+            .iter()
+            .any(|member| !member.visible)
+    );
+}
+
+#[test]
+fn touch_lift_commits_with_release_position_and_modifiers_but_pointer_loss_cancels() {
+    let first = ItemId::const_new::<1>();
+    let moved = ItemId::const_new::<2>();
+    let last = ItemId::const_new::<3>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([first, moved, last])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (moved, "Moved"), (last, "Last")]);
+    let mut h = HeadlessHarness::new(900.0, 640.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let start = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(moved));
+    let end = Pos2::new(
+        (ws.last_tab_strip(MAIN_SURFACE, node).unwrap().tabs[2]
+            .visible_bounds
+            .max()
+            .x()
+            + 12.0) as f32,
+        start.y,
+    );
+    let drag = |h: &mut HeadlessHarness,
+                ws: &mut EguiDockWorkspace,
+                viewer: &mut TestViewer,
+                start,
+                end| {
+        h.step(
+            ws,
+            viewer,
+            vec![primary_button(start, true, Modifiers::NONE)],
+            Modifiers::NONE,
+            0.016,
+        );
+        h.step(
+            ws,
+            viewer,
+            vec![Event::PointerMoved(end)],
+            Modifiers::NONE,
+            0.016,
+        );
+        assert!(ws.dockspace().is_dragging());
+    };
+    drag(&mut h, &mut ws, &mut viewer, start, end);
+    assert_eq!(
+        ws.finish_external_drag(),
+        None,
+        "finishing an external gesture must not cancel an internal one"
+    );
+    assert!(ws.dockspace().is_dragging());
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            primary_button(end, false, Modifiers::NONE),
+            Event::PointerGone,
+            Event::ModifiersChanged(Modifiers::SHIFT),
+        ],
+        Modifiers::SHIFT,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_dragging());
+    assert_eq!(
+        ws.dockspace().item_location(moved).unwrap().tab_index,
+        Some(2)
+    );
+    assert_eq!(ws.dockspace().contained_floatings(MAIN_SURFACE), []);
+
+    let moved_pos = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(moved));
+    let first_pos = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(first));
+    drag(&mut h, &mut ws, &mut viewer, moved_pos, first_pos);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerGone],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_dragging());
+    assert_eq!(
+        ws.dockspace().item_location(moved).unwrap().tab_index,
+        Some(2)
+    );
+}
+
+#[test]
+fn rtl_batch_close_uses_visual_right_and_live_tab_membership() {
+    let visual_right = ItemId::const_new::<1>();
+    let moved = ItemId::const_new::<2>();
+    let anchor = ItemId::const_new::<3>();
+    let removed = ItemId::const_new::<4>();
+    let visual_left = ItemId::const_new::<5>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([
+            visual_right,
+            moved,
+            anchor,
+            removed,
+            visual_left,
+        ])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    ws.set_direction(LayoutDirection::Rtl);
+    let mut viewer = TestViewer::new(&[
+        (visual_right, "Visual Right"),
+        (moved, "Moving"),
+        (anchor, "Anchor"),
+        (removed, "Closing"),
+        (visual_left, "Visual Left"),
+    ]);
+    let mut h = HeadlessHarness::new(1050.0, 680.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let pos = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(anchor));
+    h.right_click(&mut ws, &mut viewer, pos);
+    let out = h.step_idle(&mut ws, &mut viewer);
+    assert!(text_center(&out, "Close Tabs to the Right").is_some());
+    let float = ws
+        .dockspace_mut()
+        .float_source(
+            DragSource::Tab {
+                tabs: node,
+                key: TabKey::Item(moved),
+            },
+            MAIN_SURFACE,
+            LogicalRect::new(65.0, 360.0, 320.0, 220.0).unwrap(),
+            None,
+        )
+        .unwrap();
+    let out = h.step_idle(&mut ws, &mut viewer);
+    h.click(
+        &mut ws,
+        &mut viewer,
+        text_center(&out, "Close Tabs to the Right").unwrap(),
+    );
+    assert!(!ws.dockspace().is_item_open(visual_right));
+    assert!(ws.dockspace().is_item_open(anchor));
+    assert!(ws.dockspace().is_item_open(visual_left));
+    assert_eq!(
+        ws.dockspace().item_location(moved).unwrap().floating,
+        Some(float)
+    );
+
+    let pos = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(anchor));
+    h.right_click(&mut ws, &mut viewer, pos);
+    h.step_idle(&mut ws, &mut viewer);
+    ws.request_close(CloseScope::Item(removed), &mut viewer)
+        .unwrap();
+    ws.drain_events();
+    let out = h.step_idle(&mut ws, &mut viewer);
+    h.click(
+        &mut ws,
+        &mut viewer,
+        text_center(&out, "Close Other Tabs").unwrap(),
+    );
+    assert!(!ws.dockspace().is_item_open(visual_left));
+    assert!(ws.dockspace().is_item_open(anchor));
+    assert!(ws.dockspace().is_item_open(moved));
+    assert!(ws.drain_events().iter().all(|event| {
+        !matches!(event, dockspace::DockEvent::ItemsClosed { items } if items.contains(&removed))
+    }));
+}
+
+#[test]
+fn unzoom_action_survives_selecting_a_non_zoomable_tab() {
+    let zoomable = ItemId::const_new::<1>();
+    let fixed = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([zoomable, fixed])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(zoomable, "Zoomable"), (fixed, "Fixed")]);
+    viewer.non_zoomable.insert(fixed);
+    let mut h = HeadlessHarness::new(850.0, 560.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    ws.dockspace_mut()
+        .zoom(MAIN_SURFACE, ZoomTarget::Node(node))
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let sibling = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(fixed));
+    h.click(&mut ws, &mut viewer, sibling);
+    assert_eq!(viewer.rendered_items, [fixed]);
+    let header = main_tree(&ws).tabs[0].header_bounds.unwrap();
+    let unzoom = Pos2::new((header.max().x() - 10.0) as f32, header.center().y() as f32);
+    h.click(&mut ws, &mut viewer, unzoom);
+    assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+}
+
+#[test]
+fn embedded_bare_panes_have_window_close_and_dock_back() {
+    let main = ItemId::const_new::<1>();
+    let bare = ItemId::const_new::<2>();
+    let build = || {
+        DockLayout::new([
+            DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main])),
+            ),
+            DockSurface::new(
+                SurfaceId::const_new::<2>(),
+                DockRoot::new(RootId::const_new::<2>(), DockNode::pane(bare)),
+            ),
+        ])
+        .unwrap()
+    };
+    for action in ["Dock Back", "Close"] {
+        let mut ws = EguiDockWorkspace::new(build(), DockPolicy::default()).unwrap();
+        let mut viewer = TestViewer::new(&[(main, "Main"), (bare, "Bare")]);
+        let mut h = HeadlessHarness::new(940.0, 680.0);
+        h.ctx.set_embed_viewports(true);
+        h.step_idle(&mut ws, &mut viewer);
+        let frame = h.step_idle(&mut ws, &mut viewer);
+        let pos = text_center(&frame, action).unwrap();
+        h.click(&mut ws, &mut viewer, pos);
+        assert_eq!(ws.dockspace().surfaces(), [MAIN_SURFACE]);
+        assert_eq!(
+            ws.dockspace().item_location(bare).map(|loc| loc.surface),
+            (action == "Dock Back").then_some(MAIN_SURFACE)
+        );
+    }
+}
+
+#[test]
+fn pending_close_approvals_require_live_tokens_and_viewer_permissions() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([first, second])),
+        DockPolicy::default().with_close(ClosePolicy::Confirm),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (second, "Second")]);
+    viewer.dirty.extend([first, second]);
+    ws.request_close(CloseScope::Item(first), &mut viewer)
+        .unwrap();
+    let token = ws.pending_close_plans()[0].pending_items[0].token;
+    viewer.non_closable.insert(first);
+    assert!(matches!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Cancelled { .. }
+    ));
+    assert!(ws.dockspace().is_item_open(first));
+    assert_eq!(ws.pending_close_plans(), []);
+
+    ws.request_close(CloseScope::Item(second), &mut viewer)
+        .unwrap();
+    let token = ws.pending_close_plans()[0].pending_items[0].token;
+    ws.dockspace_mut().policy_mut().close = ClosePolicy::Disabled;
+    assert!(!ws.dockspace().is_close_token_valid(token));
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
 }

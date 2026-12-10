@@ -14,7 +14,9 @@ pub trait PaneViewer {
     /// Renders the body UI of `item` inside its clipped pane rectangle.
     fn ui(&mut self, ui: &mut Ui, item: ItemId);
 
-    /// Returns a stable `egui::Id` scope for `item` (defaults to `("dockspace_pane", item)`).
+    /// Returns a stable `egui::Id` salt for `item` (defaults to `("dockspace_pane", item)`).
+    ///
+    /// The workspace namespaces this ID and keeps it stable across mounts.
     fn id(&self, item: ItemId) -> Id {
         Id::unique(("dockspace_pane", item.get()))
     }
@@ -24,7 +26,7 @@ pub trait PaneViewer {
         PaneSizing::default()
     }
 
-    /// Returns whether the user may close `item` from tab buttons or context menus.
+    /// Returns whether the user may close `item`, including when approving a deferred close.
     fn closable(&self, _item: ItemId) -> bool {
         true
     }
@@ -78,8 +80,9 @@ pub trait PaneViewer {
     ///
     /// By default, dragging a single item renders its live [`PaneViewer::ui`] inside a compact
     /// framed preview (header title + live pane body + muted docking hint), while multi-panel
-    /// drags delegate to [`PaneViewer::provisional_ghost_ui`]. Override this method to customize
-    /// both single-panel and group tear-off previews.
+    /// drags delegate to [`PaneViewer::provisional_ghost_ui`]. This hook only runs for visible
+    /// ghosts. While a single-item ghost is visible the source shows a placeholder instead of
+    /// calling [`PaneViewer::ui`] for that item.
     fn provisional_preview_ui(&mut self, ui: &mut Ui, title: &str, item: Option<ItemId>) {
         if let Some(item) = item {
             let full = ui.available_rect_before_wrap();

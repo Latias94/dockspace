@@ -11,13 +11,22 @@ This script never modifies Cargo's global registry cache or the root workspace C
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 EFRAME_DIR_NAME = "eframe-0.38.0"
+PATCH_MARKERS = {
+    "src/epi.rs": "pub fn viewport_window(",
+    "src/native/epi_integration.rs": "viewport_windows: Arc::new(",
+    "src/native/glow_integration.rs": "glutin.viewport_windows = Arc::clone(",
+    "src/native/wgpu_integration.rs": "viewport_windows: Arc::clone(&integration.frame.viewport_windows)",
+}
 
 
 def find_cached_eframe() -> Path | None:
@@ -30,6 +39,50 @@ def find_cached_eframe() -> Path | None:
         if (candidate / "Cargo.toml").is_file():
             return candidate
     return None
+
+
+def apply_patch(source: Path, output: Path, patch_file: Path, force: bool) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # A separate Git directory keeps apply rooted at the crate, even inside a worktree.
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    with tempfile.TemporaryDirectory(prefix="eframe-patch-", dir=output.parent) as tmp:
+        staging = Path(tmp)
+        work_tree = staging / "crate"
+        git_dir = staging / "git"
+        shutil.copytree(source, work_tree, ignore=shutil.ignore_patterns(".git"))
+        (work_tree / ".cargo-checksum.json").unlink(missing_ok=True)
+
+        subprocess.run(
+            ["git", "init", "--bare", "--quiet", "--template=", str(git_dir)],
+            cwd=staging,
+            env=git_env,
+            check=True,
+        )
+        git_apply = [
+            "git",
+            f"--git-dir={git_dir}",
+            f"--work-tree={work_tree}",
+            "apply",
+            "--ignore-whitespace",
+        ]
+        for options in (["--check"], [], ["--check", "--reverse"]):
+            subprocess.run(
+                [*git_apply, *options, str(patch_file)],
+                cwd=work_tree,
+                env=git_env,
+                check=True,
+            )
+        for file, marker in PATCH_MARKERS.items():
+            if marker not in (work_tree / file).read_text(encoding="utf-8"):
+                raise ValueError(f"missing expected patch change in {file}: {marker}")
+
+        if output.exists():
+            if not force:
+                raise FileExistsError(output)
+            shutil.rmtree(output)
+        # On Windows the staging directory may have owner-only ACLs. Copy into the destination
+        # so the published crate inherits normal permissions for Cargo and its compiler wrapper.
+        shutil.copytree(work_tree, output)
 
 
 def main() -> int:
@@ -52,7 +105,7 @@ def main() -> int:
         "--output",
         type=Path,
         default=repo_root / "integration" / "eframe-multiview-demo" / ".patched-eframe",
-        help="Destination directory for the patched eframe crate.",
+        help="Destination directory (defaults to the demo's ignored .patched-eframe).",
     )
     parser.add_argument(
         "--force",
@@ -70,38 +123,30 @@ def main() -> int:
         )
         return 1
 
-    output: Path = args.output.resolve()
-    if output.exists():
-        if not args.force:
-            print(
-                f"error: output directory already exists: {output} (pass --force to replace)",
-                file=sys.stderr,
-            )
-            return 1
-        shutil.rmtree(output)
+    try:
+        source = source.resolve(strict=True)
+        output = args.output.resolve()
+        git_metadata = repo_root / ".git"
+        if output == source or output in source.parents or source in output.parents:
+            raise ValueError(f"output overlaps the source directory: {output}")
+        if output == repo_root or output in repo_root.parents:
+            raise ValueError(f"output would replace the repository: {output}")
+        if output == git_metadata or git_metadata in output.parents:
+            raise ValueError(f"output overlaps repository metadata: {output}")
+        if output.exists() and (not args.force or not output.is_dir()):
+            raise ValueError(f"output already exists: {output} (use --force to replace a directory)")
+        apply_patch(source, output, patch_file, args.force)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, output)
-
-    # Remove Cargo checksum metadata from the copied crate so Cargo treats it as a local path crate.
-    checksum = output / ".cargo-checksum.json"
-    if checksum.exists():
-        checksum.unlink()
-
-    check_cmd = ["git", "apply", "--check", "--ignore-whitespace", str(patch_file)]
-    apply_cmd = ["git", "apply", "--ignore-whitespace", str(patch_file)]
-    for cmd in (check_cmd, apply_cmd):
-        proc = subprocess.run(cmd, cwd=output, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"error: {' '.join(cmd)} failed:\n{proc.stderr}", file=sys.stderr)
-            return proc.returncode
-
-    posix_out = output.as_posix()
+    config = f"patch.crates-io.eframe.path={json.dumps(output.as_posix(), ensure_ascii=False)}"
+    quoted_config = "'" + config.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(config)
     print(f"Applied {patch_file.name} cleanly to: {output}")
     print("\nRun the live OS tear-off demo with:")
     print(
         f'  cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml '
-        f'--config \'patch.crates-io.eframe.path="{posix_out}"\''
+        f"--config {quoted_config}"
     )
     return 0
 

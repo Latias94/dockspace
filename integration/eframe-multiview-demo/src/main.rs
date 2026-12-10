@@ -1,6 +1,6 @@
 //! Live OS tear-off & cross-window docking demo over `eframe 0.38` + `egui_dockspace`.
 //!
-//! Requires the minimal ~85-line `patches/eframe-0.38-viewport-handles.patch` which adds
+//! Requires `patches/eframe-0.38-viewport-handles.patch`, which adds
 //! `eframe::Frame::viewport_window(egui::ViewportId) -> Option<Arc<winit::window::Window>>`.
 //! See `README.md` in this directory for one-command setup via `scripts/apply_eframe_patch.py`.
 
@@ -121,10 +121,13 @@ impl MultiviewApp {
 
 impl eframe::App for MultiviewApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            self.workspace.on_primary_viewport_closing(ui.ctx());
+        }
         let handles = PatchedEframeHandles(frame);
         egui::Panel::top("multiview_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("dockspace v0.3.0 — Live OS Multiview").strong());
+                ui.label(RichText::new("dockspace v0.4.0 — Live OS Multiview").strong());
                 ui.separator();
                 let live = self.workspace.supports_live_tear_off();
                 ui.label(format!(
@@ -146,7 +149,7 @@ impl eframe::App for MultiviewApp {
 fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dockspace v0.3.0 — Patched eframe Live OS Multiview")
+            .with_title("dockspace v0.4.0 — Patched eframe Live OS Multiview")
             .with_inner_size(Vec2::new(1180.0, 720.0)),
         ..Default::default()
     };

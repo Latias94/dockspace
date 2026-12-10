@@ -13,7 +13,7 @@
 //!   persistence) plus programmatic multi-window OS Pop-Out & one-click `Dock Back` via
 //!   `show_viewport_immediate` and full `wasm32` support.
 //! - **Live OS tear-off (`feature = "native-multiview"`)**: implement `NativeViewportHandles`
-//!   from either a `winit` + `egui-winit` host or an `eframe` host with the optional ~85-line
+//!   from either a `winit` + `egui-winit` host or an `eframe` host with the optional
 //!   `patches/eframe-0.38-viewport-handles.patch` to enable live desktop tear-off
 //!   and foreign-window Z-order occlusion via `dockspace_os`.
 //!
@@ -21,7 +21,7 @@
 //!
 //! - `motion` *(default)*: analytic spring/bezier layout & overlay transitions.
 //! - `serde` *(default)*: Schema v4 flat-arena `DockDocument` save/load helpers.
-//! - `eframe`: optional `EframeRootHandles` bridge when paired with `native-multiview`.
+//! - `eframe`: optional desktop `EframeRootHandles` bridge when paired with `native-multiview`.
 //! - `x11`: forwards Linux X11 support to `dockspace_os` and `eframe`.
 //! - `native-multiview`: enables `dockspace_os` + `NativeViewportHandles` for live OS drag tear-off.
 //!
@@ -64,11 +64,15 @@ pub use dockspace;
 pub use dockspace_chrome;
 pub use egui;
 
-#[cfg(all(feature = "eframe", feature = "native-multiview"))]
+#[cfg(all(
+    feature = "eframe",
+    feature = "native-multiview",
+    not(target_arch = "wasm32")
+))]
 pub use multiview::EframeRootHandles;
 #[cfg(feature = "native-multiview")]
 pub use multiview::{NativeViewportHandles, NoNativeHandles};
-pub use multiview::{PopOutCloseBehavior, surface_viewport_id};
+pub use multiview::{PopOutCloseBehavior, surface_viewport_id, surface_viewport_id_for};
 pub use pane::PaneViewer;
 pub use style::EguiDockStyle;
 pub use workspace::{EguiDockWorkspace, main_surface};

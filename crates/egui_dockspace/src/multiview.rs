@@ -2,7 +2,7 @@
 //!
 //! - Standard `egui` / `eframe` hosts work out of the box with single-window docking,
 //!   contained floating windows, and programmatic OS pop-outs (`show_viewport_immediate`).
-//! - Hosts that own `winit::window::Window` instances directly (or apply the optional ~85-line
+//! - Hosts that own `winit::window::Window` instances directly (or apply the optional
 //!   `patches/eframe-0.38-viewport-handles.patch` exposing secondary viewport handles on `eframe::Frame`)
 //!   implement `NativeViewportHandles` to enable live OS tear-off,
 //!   foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`.
@@ -34,13 +34,30 @@ use raw_window_handle::WindowHandle;
 /// Returns the deterministic [`egui::ViewportId`] corresponding to a logical `dockspace` [`SurfaceId`].
 ///
 /// The primary surface (`primary_surface`) maps to [`ViewportId::ROOT`]; pop-out and provisional
-/// surfaces map to distinct stable child viewport IDs.
+/// surfaces map to stable child viewport IDs. For workspace-owned windows use
+/// [`crate::EguiDockWorkspace::viewport_id`] instead.
 #[must_use]
 pub fn surface_viewport_id(surface: SurfaceId, primary_surface: SurfaceId) -> ViewportId {
     if surface == primary_surface {
         ViewportId::ROOT
     } else {
         ViewportId::from_hash_of(("dockspace_surface", surface.get()))
+    }
+}
+
+/// Maps a logical surface to an `egui` viewport within one workspace instance.
+///
+/// The primary surface maps to the shared host root. Every child ID is workspace-specific.
+#[must_use]
+pub fn surface_viewport_id_for(
+    instance_id: u64,
+    surface: SurfaceId,
+    primary_surface: SurfaceId,
+) -> ViewportId {
+    if surface == primary_surface {
+        ViewportId::ROOT
+    } else {
+        ViewportId::from_hash_of(("dockspace_surface", instance_id, surface))
     }
 }
 
@@ -52,6 +69,11 @@ pub fn surface_viewport_id(surface: SurfaceId, primary_surface: SurfaceId) -> Vi
 /// hit-testing via `dockspace_os`.
 #[cfg(feature = "native-multiview")]
 pub trait NativeViewportHandles {
+    /// Whether this bridge can provide handles for both primary and secondary viewports.
+    fn supports_live_tear_off(&self) -> bool {
+        true
+    }
+
     /// Borrows the live [`WindowHandle`] backing `viewport`, returning `None` if the viewport is
     /// not yet realized or runs on a platform without raw handles (e.g. Web).
     fn with_window_handle<R>(
@@ -69,6 +91,10 @@ pub struct NoNativeHandles;
 
 #[cfg(feature = "native-multiview")]
 impl NativeViewportHandles for NoNativeHandles {
+    fn supports_live_tear_off(&self) -> bool {
+        false
+    }
+
     fn with_window_handle<R>(
         &self,
         _viewport: ViewportId,
@@ -79,11 +105,23 @@ impl NativeViewportHandles for NoNativeHandles {
 }
 
 /// Pure official `eframe` root-only handle adapter (uses `frame.window_handle()` for `ViewportId::ROOT`).
-#[cfg(all(feature = "eframe", feature = "native-multiview"))]
+#[cfg(all(
+    feature = "eframe",
+    feature = "native-multiview",
+    not(target_arch = "wasm32")
+))]
 pub struct EframeRootHandles<'a>(pub &'a eframe::Frame);
 
-#[cfg(all(feature = "eframe", feature = "native-multiview"))]
+#[cfg(all(
+    feature = "eframe",
+    feature = "native-multiview",
+    not(target_arch = "wasm32")
+))]
 impl NativeViewportHandles for EframeRootHandles<'_> {
+    fn supports_live_tear_off(&self) -> bool {
+        false
+    }
+
     fn with_window_handle<R>(
         &self,
         viewport: ViewportId,
@@ -98,14 +136,16 @@ impl NativeViewportHandles for EframeRootHandles<'_> {
     }
 }
 
-/// Controls what happens to open pop-out OS viewports when the primary root viewport closes.
+/// Controls the cascade when the host calls [`crate::EguiDockWorkspace::on_primary_viewport_closing`].
+///
+/// A raw close request can still be vetoed with `CancelClose` and does not trigger this cascade.
+/// Standard `eframe` owns its event loop and shuts down all its viewports when the root exits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PopOutCloseBehavior {
-    /// Closing the primary viewport automatically closes all open pop-out OS viewports
-    /// (recommended for single-main-window desktop IDEs on Windows/Linux).
+    /// Send close commands to open pop-outs when the host confirms primary viewport shutdown.
     #[default]
     CloseWithMain,
-    /// Pop-out OS viewports remain independent and interactive even if the main viewport closes.
+    /// Do not issue child close commands. Keeping child windows alive requires a custom host.
     KeepIndependent,
 }
 
@@ -189,26 +229,36 @@ pub(crate) fn placement_to_egui_rect(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum InitialPopOutPlacement {
+    DefaultSize,
+    Saved(ViewportPlacement),
+}
+
 /// Builds a decorated, resizable [`egui::ViewportBuilder`] for a durable pop-out surface.
 #[must_use]
 pub(crate) fn pop_out_viewport_builder(
     title: &str,
-    placement: Option<ViewportPlacement>,
+    initial_placement: Option<InitialPopOutPlacement>,
     pixels_per_point: f32,
 ) -> ViewportBuilder {
     let mut builder = ViewportBuilder::default()
         .with_title(title)
         .with_decorations(true)
         .with_resizable(true);
-    if let Some(placement) = placement {
-        let (pos, size, maximized) =
-            placement_to_egui_rect(placement, f64::from(pixels_per_point).max(0.25));
-        builder = builder.with_position(pos).with_inner_size(size);
-        if maximized {
-            builder = builder.with_maximized(true);
+    match initial_placement {
+        Some(InitialPopOutPlacement::Saved(placement)) => {
+            let (pos, size, maximized) =
+                placement_to_egui_rect(placement, f64::from(pixels_per_point).max(0.25));
+            builder = builder.with_position(pos).with_inner_size(size);
+            if maximized {
+                builder = builder.with_maximized(true);
+            }
         }
-    } else {
-        builder = builder.with_inner_size(Vec2::new(560.0, 420.0));
+        Some(InitialPopOutPlacement::DefaultSize) => {
+            builder = builder.with_inner_size(Vec2::new(560.0, 420.0));
+        }
+        None => {}
     }
     builder
 }
