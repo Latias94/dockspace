@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 mod element;
+mod icons;
 mod multiview_bridge;
 mod panel;
 mod skin;
@@ -21,9 +22,12 @@ mod workspace;
 pub use dockspace;
 pub use gpui;
 
+pub use icons::DockIcon;
 pub use multiview_bridge::{DesiredPlacement, PopOutWindowCustomizer, SurfaceInstanceId};
-pub use panel::{AnyDockPanel, DockPanel};
-pub use skin::{DefaultGpuiDockSkin, DockChromeSkin, DockHint, TabChrome, TabStripConfig};
+pub use panel::{AnyDockPanel, DockPanel, PanelMenuItem};
+pub use skin::{
+    DefaultGpuiDockSkin, DockChromeSkin, DockHint, EdgeDockStripContext, TabChrome, TabStripConfig,
+};
 pub use theme::{DockSkinLabels, DockTheme};
 pub use view::DockSurfaceView;
 pub use workspace::DockWorkspace;

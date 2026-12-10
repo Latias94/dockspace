@@ -1,8 +1,7 @@
-use dockspace::SurfaceId;
+use dockspace::{LayoutDirection, SurfaceId};
 use gpui::{
-    AnyView, App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    WindowId, div, px,
+    AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, Window, WindowId, div, px,
 };
 
 use crate::element::DockspaceElement;
@@ -106,48 +105,11 @@ impl Render for DockSurfaceView {
             });
             self.window_observers = Some((id, [activation, visibility, bounds]));
         }
-        let surface = DockspaceElement::new(self.workspace.clone(), stamp, self.focus.clone());
-        let ws = self.workspace.read(cx);
-        if !ws.is_pop_out(stamp.surface) {
-            return div().size_full().child(surface);
-        }
-        let theme = ws.theme;
-        let label = ws.labels.dock_back_to_main.clone();
-        let workspace = self.workspace.clone();
-        let dock_back = div()
-            .id("dock-back-to-main")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(move |style| style.bg(theme.hover))
-            .child(label)
-            .on_click(move |_, window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    if ws.window_stamp(window) == Some(stamp) {
-                        let _ = ws.dock_surface_back_to_primary(stamp.surface, cx);
-                    }
-                });
-            });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(34.0))
-                    .items_center()
-                    .px_2()
-                    .bg(theme.chrome)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_color(theme.text)
-                    .text_size(px(12.0))
-                    .child(dock_back),
-            )
-            .child(div().flex_1().min_h_0().w_full().child(surface))
+        div().size_full().child(DockspaceElement::new(
+            self.workspace.clone(),
+            stamp,
+            self.focus.clone(),
+        ))
     }
 }
 
@@ -223,7 +185,13 @@ impl Render for ProvisionalDragView {
                         .w_full()
                         .h(skin.floating_title_height())
                         .flex_none()
-                        .child(skin.render_title_bar(title, theme)),
+                        .child(skin.render_title_bar(
+                            title,
+                            true,
+                            LayoutDirection::Ltr,
+                            px(0.0),
+                            theme,
+                        )),
                 )
                 .child(
                     div()

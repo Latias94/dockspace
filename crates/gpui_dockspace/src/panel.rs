@@ -1,7 +1,37 @@
 use std::rc::Rc;
 
 use dockspace::{CloseDecision, CloseToken, PaneSizing};
-use gpui::{AnyElement, AnyView, App, Context, Entity, FocusHandle, Render, SharedString, Window};
+use gpui::{
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Render, SharedString, Subscription,
+    Window,
+};
+
+use crate::{DockIcon, DockWorkspace};
+
+type MenuCallback = dyn Fn(&mut Window, &mut App);
+
+/// An application command appended to its panel's tab context and actions menus.
+#[derive(Clone)]
+pub struct PanelMenuItem {
+    pub(crate) label: SharedString,
+    pub(crate) icon: Option<DockIcon>,
+    pub(crate) callback: Rc<MenuCallback>,
+}
+
+impl PanelMenuItem {
+    /// Creates a menu row with an optional icon and a callback invoked on selection.
+    pub fn new(
+        label: impl Into<SharedString>,
+        icon: Option<DockIcon>,
+        callback: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            icon,
+            callback: Rc::new(callback),
+        }
+    }
+}
 
 /// An application view that can be mounted as a docked panel.
 pub trait DockPanel: Render + 'static {
@@ -11,6 +41,27 @@ pub trait DockPanel: Render + 'static {
     /// Optional leading decoration in the tab.
     fn tab_icon(&self, _cx: &App) -> Option<AnyElement> {
         None
+    }
+
+    /// Whether the tab should indicate unsaved changes.
+    fn is_dirty(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// Optional detail shown when the pointer rests on the tab.
+    fn tab_tooltip(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
+
+    /// Controls shown at the end of the tab bar while this panel is selected.
+    /// Each button is allocated up to 26 logical pixels of width.
+    fn toolbar_buttons(&self, _window: &mut Window, _cx: &mut App) -> Vec<AnyElement> {
+        Vec::new()
+    }
+
+    /// Additional commands for this panel's context and actions menus.
+    fn context_menu_actions(&self, _cx: &App) -> Vec<PanelMenuItem> {
+        Vec::new()
     }
 
     /// Live permission to close this panel, in addition to the core close policy.
@@ -58,8 +109,13 @@ pub trait DockPanel: Render + 'static {
 
 trait PanelEntity {
     fn view(&self) -> AnyView;
+    fn observe(&self, cx: &mut Context<DockWorkspace>) -> Subscription;
     fn title(&self, cx: &App) -> SharedString;
     fn tab_icon(&self, cx: &App) -> Option<AnyElement>;
+    fn is_dirty(&self, cx: &App) -> bool;
+    fn tab_tooltip(&self, cx: &App) -> Option<SharedString>;
+    fn toolbar_buttons(&self, window: &mut Window, cx: &mut App) -> Vec<AnyElement>;
+    fn context_menu_actions(&self, cx: &App) -> Vec<PanelMenuItem>;
     fn closable(&self, cx: &App) -> bool;
     fn zoomable(&self, cx: &App) -> bool;
     fn floatable(&self, cx: &App) -> bool;
@@ -79,12 +135,32 @@ impl<P: DockPanel> PanelEntity for Entity<P> {
         self.clone().into()
     }
 
+    fn observe(&self, cx: &mut Context<DockWorkspace>) -> Subscription {
+        cx.observe(self, |_, _, cx| cx.notify())
+    }
+
     fn title(&self, cx: &App) -> SharedString {
         self.read(cx).title(cx)
     }
 
     fn tab_icon(&self, cx: &App) -> Option<AnyElement> {
         self.read(cx).tab_icon(cx)
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.read(cx).is_dirty(cx)
+    }
+
+    fn tab_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).tab_tooltip(cx)
+    }
+
+    fn toolbar_buttons(&self, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        self.update(cx, |panel, cx| panel.toolbar_buttons(window, cx))
+    }
+
+    fn context_menu_actions(&self, cx: &App) -> Vec<PanelMenuItem> {
+        self.read(cx).context_menu_actions(cx)
     }
 
     fn closable(&self, cx: &App) -> bool {
@@ -136,6 +212,10 @@ impl AnyDockPanel {
         self.0.view()
     }
 
+    pub(crate) fn observe(&self, cx: &mut Context<DockWorkspace>) -> Subscription {
+        self.0.observe(cx)
+    }
+
     /// Returns the current panel title.
     pub fn title(&self, cx: &App) -> SharedString {
         self.0.title(cx)
@@ -144,6 +224,26 @@ impl AnyDockPanel {
     /// Returns a new leading tab decoration, if provided by the panel.
     pub fn tab_icon(&self, cx: &App) -> Option<AnyElement> {
         self.0.tab_icon(cx)
+    }
+
+    /// Returns whether the panel has unsaved changes.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.0.is_dirty(cx)
+    }
+
+    /// Returns the panel's optional tooltip text.
+    pub fn tab_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.0.tab_tooltip(cx)
+    }
+
+    /// Builds the panel's current tab-bar controls.
+    pub fn toolbar_buttons(&self, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        self.0.toolbar_buttons(window, cx)
+    }
+
+    /// Returns the panel's current custom menu commands.
+    pub fn context_menu_actions(&self, cx: &App) -> Vec<PanelMenuItem> {
+        self.0.context_menu_actions(cx)
     }
 
     /// Returns whether the panel currently allows closing.
