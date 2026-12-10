@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dockspace::{
     ActiveResizeTarget, CloseScope, DockSide, DragSource, FloatingId, ItemId, JunctionId,
     LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedFloating, SolvedOverlay, SolvedTree,
-    SplitterId, SurfaceId, SurfaceKind, TabDwellIndicator, TabKey,
+    SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDwellIndicator, TabKey,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
@@ -28,7 +28,7 @@ use crate::skin::{
     TabBarRenderContext, TabSlotRecorder,
 };
 use crate::workspace::{
-    DockWorkspace, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, tab_close_scope,
+    DockWorkspace, FocusOwner, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, tab_close_scope,
 };
 
 /// Zero-frame-lag GPUI element that solves and paints one [`SurfaceId`] of a [`DockWorkspace`].
@@ -56,7 +56,9 @@ impl DockspaceElement {
         self
     }
 
-    pub(crate) fn with_focus_handle(mut self, focus_handle: FocusHandle) -> Self {
+    /// Attaches a fallback keyboard focus scope without taking focus on mouse-down.
+    #[must_use]
+    pub fn with_focus_handle(mut self, focus_handle: FocusHandle) -> Self {
         self.focus_handle = Some(focus_handle);
         self
     }
@@ -65,6 +67,60 @@ impl DockspaceElement {
 struct MountedChild {
     element: AnyElement,
     clip: Bounds<Pixels>,
+}
+
+struct PassiveFocusScope {
+    handle: FocusHandle,
+    child: AnyElement,
+}
+
+impl Element for PassiveFocusScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.set_focus_handle(&self.handle, cx);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 #[derive(Clone)]
@@ -92,6 +148,7 @@ struct OwnedJunctionHitbox {
 #[derive(Clone)]
 struct PaneHitbox {
     node: NodeId,
+    focus_scope: FocusHandle,
     floating_owner: Option<FloatingId>,
     hitbox: Hitbox,
 }
@@ -139,6 +196,85 @@ impl Layers {
     ) {
         prepaint_mounted(&mut element, bounds, clip, window, cx);
         self.children.push(MountedChild { element, clip });
+    }
+
+    fn mount_target_feedback(
+        &mut self,
+        context: &OverlayRenderContext<'_>,
+        layout: &SurfaceLayout,
+        floating: Option<&SolvedFloating>,
+        skin: &dyn DockChromeSkin,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bounds = context.surface_bounds;
+        let owner = floating.map(|frame| frame.id);
+        let clip = floating.map_or(bounds, |frame| {
+            logical_to_bounds(frame.clip_bounds, bounds.origin)
+        });
+        let overlay = context.overlay;
+        if overlay.target_floating == owner && overlay.drop_preview.is_some() {
+            let preview = SolvedOverlay {
+                drop_preview: overlay.drop_preview,
+                target_floating: owner,
+                is_external_drag: overlay.is_external_drag,
+                drop_allowed: overlay.drop_allowed,
+                ..SolvedOverlay::default()
+            };
+            let preview = skin.render_drop_preview(
+                OverlayRenderContext {
+                    pointer_pos: None,
+                    overlay: &preview,
+                    ..context.clone()
+                },
+                window,
+                cx,
+            );
+            self.mount(preview, bounds, clip, window, cx);
+        }
+        let guide_clusters: Vec<_> = overlay
+            .guide_clusters
+            .iter()
+            .filter(|cluster| {
+                owner
+                    == layout
+                        .contained
+                        .iter()
+                        .find(|frame| cluster.root == Some(frame.root))
+                        .map(|frame| frame.id)
+            })
+            .cloned()
+            .collect();
+        let tab_gap = overlay.tab_gap.filter(|_| overlay.target_floating == owner);
+        if guide_clusters.is_empty() && tab_gap.is_none() {
+            return;
+        }
+        let measured_tab_gap_x = tab_gap.and_then(|gap| {
+            self.geometry
+                .tab_bars
+                .iter()
+                .find(|bar| bar.node == gap.tabs_node)
+                .and_then(|bar| bar.measured_gap_x(gap.index))
+        });
+        let feedback = SolvedOverlay {
+            guide_clusters,
+            tab_gap,
+            target_floating: owner,
+            is_external_drag: overlay.is_external_drag,
+            drop_allowed: overlay.drop_allowed,
+            ..SolvedOverlay::default()
+        };
+        let feedback = skin.render_overlay(
+            OverlayRenderContext {
+                pointer_pos: None,
+                overlay: &feedback,
+                measured_tab_gap_x,
+                ..context.clone()
+            },
+            window,
+            cx,
+        );
+        self.mount(feedback, bounds, clip, window, cx);
     }
 }
 
@@ -344,6 +480,10 @@ fn build_tree_layers(
                 window,
                 cx,
             );
+            let handle = chrome.workspace.update(cx, |ws, cx| {
+                ws.ownership_focus_handle(chrome.surface, FocusOwner::TabBar(tabs.node), cx)
+            });
+            let bar = PassiveFocusScope { handle, child: bar }.into_any_element();
             layers.mount(bar, header_bounds, header_bounds, window, cx);
 
             let (raw_tabs, raw_suffix, rendered_rtl, rtl_leading_children) = recorder.take();
@@ -403,11 +543,23 @@ fn build_tree_layers(
         } else {
             skin.render_missing_panel(pane.item, cx)
         };
+        let (node, focus_scope) = chrome.workspace.update(cx, |ws, cx| {
+            (
+                ws.pane_focus_node_on(chrome.surface, pane),
+                ws.ownership_focus_handle(chrome.surface, FocusOwner::Pane(pane.item), cx),
+            )
+        });
+        let pane_el = PassiveFocusScope {
+            handle: focus_scope.clone(),
+            child: pane_el,
+        }
+        .into_any_element();
         layers.mount(pane_el, layout_bounds, clip_bounds, window, cx);
         // Register after the pane's widgets so their own hitboxes cannot block pane focus.
         // Later siblings, floating frames and root overlays can still occlude this probe.
         layers.geometry.panes.push(PaneHitbox {
-            node: pane.tabs_node.unwrap_or(pane.node),
+            node,
+            focus_scope,
             floating_owner,
             hitbox: window.insert_hitbox(clip_bounds, HitboxBehavior::Normal),
         });
@@ -612,7 +764,7 @@ impl Element for DockspaceElement {
                 skin: ws.skin(),
                 panels: Rc::new(panels),
                 detached_panel: ws.live_preview_entity(),
-                focused_node: ws.focused_node(self.surface),
+                focused_node: ws.focused_node(self.surface, window, cx),
                 hovered_tab: ws.hovered_tab(),
                 hovered_tab_dwell: solved
                     .as_ref()
@@ -633,15 +785,11 @@ impl Element for DockspaceElement {
         let mut layers = Layers::default();
         let mut edge_handle_hitboxes = Vec::new();
         let mut floating_hitboxes = Vec::new();
-        let needs_animation_frame = solved.as_ref().is_some_and(|layout| layout.motion_active)
-            || (!cx.reduce_motion()
-                && chrome
-                    .hovered_tab_dwell
-                    .is_some_and(|dwell| dwell.progress < 1.0));
+        let needs_animation_frame = solved.as_ref().is_some_and(|layout| layout.motion_active);
         let origin = bounds.origin;
         let skin = &chrome.skin;
 
-        if let Some(mut layout) = solved {
+        if let Some(layout) = solved {
             // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
             // any panel, skin, or overlay can occlude it.
             drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
@@ -665,7 +813,12 @@ impl Element for DockspaceElement {
                     build_tree_layers(&chrome, None, collapsible, tree, &mut layers, window, cx);
                 } else if let Some(strip_rect) = dock.collapsed_strip_bounds {
                     let strip_bounds = logical_to_bounds(strip_rect, origin);
-                    let items = self.workspace.read(cx).dockspace().items_in_root(dock.root);
+                    let dockspace = self.workspace.read(cx).dockspace();
+                    let items: Vec<_> = dockspace
+                        .items_in_root(dock.root)
+                        .into_iter()
+                        .filter(|&item| dockspace.is_item_open(item))
+                        .collect();
                     let strip = skin.render_edge_dock_strip(
                         EdgeDockStripContext {
                             workspace: self.workspace.clone(),
@@ -694,68 +847,47 @@ impl Element for DockspaceElement {
                 }
             }
 
-            let mut preview_layer = None;
-            let foreground = layout.overlay.as_mut().map(|overlay| {
-                let (drag_source, drag_title, pointer_pos, drag_modifiers) =
-                    self.workspace.read(cx).overlay_drag(self.surface, cx);
-                if let Some(rect) = overlay.drop_preview.take() {
-                    let preview = SolvedOverlay {
-                        drop_preview: Some(rect),
-                        target_floating: overlay.target_floating,
-                        is_external_drag: overlay.is_external_drag,
-                        drop_allowed: overlay.drop_allowed,
-                        ..SolvedOverlay::default()
-                    };
-                    let element = skin.render_drop_preview(
-                        OverlayRenderContext {
-                            surface: self.surface,
-                            drag_source,
-                            drag_title: drag_title.clone(),
-                            pointer_pos: None,
-                            drag_modifiers,
-                            overlay: &preview,
-                            measured_tab_gap_x: None,
-                        },
-                        window,
-                        cx,
-                    );
-                    preview_layer = Some((preview.target_floating, element));
-                }
-                OverlayRenderContext {
-                    surface: self.surface,
-                    drag_source,
-                    drag_title,
-                    pointer_pos,
-                    drag_modifiers,
-                    overlay,
-                    measured_tab_gap_x: None,
-                }
+            let context = layout.overlay.as_ref().map(|overlay| {
+                self.workspace
+                    .read(cx)
+                    .overlay_context(self.surface, bounds, overlay, cx)
             });
-            if let Some((_, preview)) = preview_layer.take_if(|(owner, _)| owner.is_none()) {
-                layers.mount(preview, bounds, bounds, window, cx);
+            if let Some(context) = &context {
+                layers.mount_target_feedback(context, &layout, None, skin.as_ref(), window, cx);
             }
 
             for floating in &layout.contained {
-                let floating = build_floating_layer(&chrome, floating, &mut layers, window, cx);
-                drop_hitboxes.push(floating.drop_hitbox.clone());
-                if let Some((_, preview)) =
-                    preview_layer.take_if(|(owner, _)| *owner == Some(floating.id))
-                {
-                    layers.mount(preview, bounds, bounds, window, cx);
+                let hitboxes = build_floating_layer(&chrome, floating, &mut layers, window, cx);
+                drop_hitboxes.push(hitboxes.drop_hitbox.clone());
+                floating_hitboxes.push(hitboxes);
+                if let Some(context) = &context {
+                    layers.mount_target_feedback(
+                        context,
+                        &layout,
+                        Some(floating),
+                        skin.as_ref(),
+                        window,
+                        cx,
+                    );
                 }
-                floating_hitboxes.push(floating);
             }
 
-            if let Some(mut foreground) = foreground {
-                foreground.measured_tab_gap_x = foreground.overlay.tab_gap.and_then(|gap| {
-                    layers
-                        .geometry
-                        .tab_bars
-                        .iter()
-                        .find(|bar| bar.node == gap.tabs_node)
-                        .and_then(|bar| bar.measured_gap_x(gap.index))
-                });
-                let element = skin.render_overlay(foreground, window, cx);
+            if let Some(context) = context {
+                let foreground = SolvedOverlay {
+                    floating_preview: context.overlay.floating_preview,
+                    hovered_tab_dwell: context.overlay.hovered_tab_dwell,
+                    is_external_drag: context.overlay.is_external_drag,
+                    drop_allowed: context.overlay.drop_allowed,
+                    ..SolvedOverlay::default()
+                };
+                let element = skin.render_overlay(
+                    OverlayRenderContext {
+                        overlay: &foreground,
+                        ..context
+                    },
+                    window,
+                    cx,
+                );
                 layers.mount(element, bounds, bounds, window, cx);
             }
         }
@@ -816,30 +948,35 @@ impl Element for DockspaceElement {
                 return;
             }
             let modifiers = ev.keystroke.modifiers;
+            let key = ev.keystroke.key.as_str();
+            let ctrl = modifiers.control && !modifiers.platform;
+            let platform_close =
+                cfg!(target_os = "macos") && modifiers.platform && !modifiers.control && key == "w";
             if phase != DispatchPhase::Bubble
-                || !modifiers.control
+                || !(ctrl || platform_close)
                 || modifiers.alt
-                || modifiers.platform
                 || modifiers.function
-                || !matches!(ev.keystroke.key.as_str(), "tab" | "w")
+                || !matches!(key, "tab" | "w")
                 || ws_key.read(cx).has_active_gesture()
                 || window.has_active_prompt()
                 || window.context_stack().iter().any(|ctx| {
-                    ["Input", "Dialog", "Sheet", "PopupMenu"]
+                    ["Input", "Dialog", "Sheet", "PopupMenu", "PopoverContent"]
                         .iter()
                         .any(|key| ctx.contains(key))
                 })
             {
                 return;
             }
-            let handled = ws_key.update(cx, |ws, cx| match ev.keystroke.key.as_str() {
-                "tab" => ws.cycle_focused_tab(surface, if modifiers.shift { -1 } else { 1 }, cx),
+            let handled = ws_key.update(cx, |ws, cx| match key {
+                "tab" => {
+                    ws.cycle_focused_tab(surface, if modifiers.shift { -1 } else { 1 }, window, cx)
+                }
                 "w" if !modifiers.shift => ws.close_focused_tab(surface, window, cx),
                 _ => false,
             });
             if handled {
                 if let Some(scope) = &focus_scope
-                    && ev.keystroke.key == "tab"
+                    && key == "tab"
                 {
                     // Retain a keyboard target while the previous pane is being unmounted.
                     window.focus(scope, cx);
@@ -884,11 +1021,10 @@ impl Element for DockspaceElement {
         }
         let (owns_active_gesture, active_cursor) = {
             let ws = self.workspace.read(cx);
-            let owns = ws.owns_gesture(instance);
-            let cursor = (owns || ws.drag_pointer_on(surface))
-                .then(|| ws.active_gesture_cursor())
-                .flatten();
-            (owns, cursor)
+            (
+                ws.owns_gesture(instance),
+                ws.active_gesture_cursor(instance),
+            )
         };
         if self
             .workspace
@@ -952,14 +1088,12 @@ impl Element for DockspaceElement {
                         pane.floating_owner == front_float
                             && pane.hitbox.is_hovered_at(ev.position, window)
                     }) {
-                        let changed =
-                            ws_down.update(cx, |ws, cx| ws.focus_pane(surface, pane.node, cx));
+                        ws_down.update(cx, |ws, cx| ws.focus_pane(surface, pane.node, cx));
                         let previous_focus = window.focused(cx);
                         if let Some(scope) = &focus_scope
-                            && (changed
-                                || previous_focus
-                                    .as_ref()
-                                    .is_none_or(|focus| !scope.contains(focus, window)))
+                            && previous_focus.as_ref().is_none_or(|focus| {
+                                focus != scope && !pane.focus_scope.contains(focus, window)
+                            })
                         {
                             let scope = scope.clone();
                             window.defer(cx, move |window, cx| {

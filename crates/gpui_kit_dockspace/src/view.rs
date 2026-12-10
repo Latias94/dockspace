@@ -33,6 +33,8 @@ pub struct DockSurfaceView {
     #[cfg(feature = "native-multiview")]
     _theme_subscription: Subscription,
     #[cfg(feature = "native-multiview")]
+    native_appearance_subscription: Option<Subscription>,
+    #[cfg(feature = "native-multiview")]
     native_titlebar_theme: Option<(WindowId, bool)>,
 }
 
@@ -73,6 +75,8 @@ impl DockSurfaceView {
             window_subscriptions: None,
             #[cfg(feature = "native-multiview")]
             _theme_subscription: cx.observe_global::<Theme>(|_, cx| cx.notify()),
+            #[cfg(feature = "native-multiview")]
+            native_appearance_subscription: None,
             #[cfg(feature = "native-multiview")]
             native_titlebar_theme: None,
         }
@@ -151,6 +155,14 @@ impl Render for DockSurfaceView {
             });
             self.window_subscriptions =
                 Some((window_id, activation, bounds, visibility, focus_lost));
+            #[cfg(feature = "native-multiview")]
+            {
+                self.native_appearance_subscription =
+                    Some(cx.observe_window_appearance(window, |view, _, cx| {
+                        view.native_titlebar_theme = None;
+                        cx.notify();
+                    }));
+            }
             self.record_viewport_placement(window, cx);
         }
 
@@ -159,8 +171,8 @@ impl Render for DockSurfaceView {
             let dark = cx.theme().mode.is_dark();
             if self.native_titlebar_theme != Some((window_id, dark))
                 && let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+                && dockspace_os::set_window_dark_mode(handle, dark)
             {
-                dockspace_os::set_window_dark_mode(handle, dark);
                 self.native_titlebar_theme = Some((window_id, dark));
             }
         }

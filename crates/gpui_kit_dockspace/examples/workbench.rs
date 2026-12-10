@@ -16,9 +16,9 @@ use std::time::Duration;
 use dockspace::MotionSettings;
 use dockspace::{
     Axis, CloseDecision, ClosePlan, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy,
-    DockRoot, DockSide, DockSurface, DragModifiers, DragSource, DragUpdate, EdgeDockSpec,
-    FloatingId, FloatingSpec, GridShape, ItemId, ItemPolicyRule, LayoutDirection, LogicalPoint,
-    LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootAllocation, RootId, TabDecl, TabKey,
+    DockRoot, DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
+    ItemPolicyRule, LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing,
+    RootAllocation, RootId, TabDecl, TabKey,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeMode,
@@ -27,9 +27,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, PlatformInput,
-    Render, SharedString, Styled as _, TaskExt as _, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, px, size,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PlatformInput, Render, SharedString, Styled as _, TaskExt as _,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use gpui_kit_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
 
@@ -122,7 +122,7 @@ impl Render for WorkbenchPanel {
                             .w_full()
                             .flex_shrink_0()
                             .text_xs()
-                            .line_height(px(15.0))
+                            .line_height(px(18.0))
                             .text_color(theme.foreground.opacity(0.9))
                             .truncate()
                             .child(line.clone())
@@ -262,7 +262,7 @@ impl WorkbenchShell {
             FloatingId::const_new::<1>(),
             DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([quick_palette]))
                 .with_title("Tool Palette"),
-            LogicalRect::new(880.0, 510.0, 380.0, 190.0).expect("float rect"),
+            LogicalRect::new(280.0, 360.0, 360.0, 178.0).expect("float rect"),
         );
 
         let surface = DockSurface::new(MAIN_SURFACE, main_root)
@@ -279,6 +279,9 @@ impl WorkbenchShell {
         );
 
         let workspace = DockWorkspace::new(layout, policy, cx).expect("workspace");
+        if matches!(demo_mode, DemoMode::CompassDrag | DemoMode::FloatPreview) {
+            workspace.update(cx, |ws, _| ws.set_desktop_drag_enabled(false));
+        }
         #[cfg(feature = "motion")]
         workspace.update(cx, |ws, cx| {
             ws.set_motion_settings(MotionSettings::snappy_spring(), cx);
@@ -347,7 +350,7 @@ impl WorkbenchShell {
                 "Nested Layout Tab · Left",
                 &[
                     "- 96,657 prod LOC · 1,257 pub symbols",
-                    "- Forked egui / abandoned open-gpui harnesses",
+                    "- Monolithic layout & custom widget forks",
                     "- Core owned tab text shaping & modal popups",
                 ],
                 0.02,
@@ -515,9 +518,6 @@ impl WorkbenchShell {
     }
 }
 
-struct StaticDemoMetrics;
-impl dockspace::LayoutMetrics for StaticDemoMetrics {}
-
 impl Render for WorkbenchShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.demo_mode == DemoMode::ContextMenu && !self.demo_applied {
@@ -555,54 +555,50 @@ impl Render for WorkbenchShell {
             DemoMode::CompassDrag | DemoMode::FloatPreview
         ) && !self.demo_applied
         {
-            let layout_ready = self.workspace.read(cx).last_layout(MAIN_SURFACE).cloned();
-            if let Some(solved) = layout_ready {
+            let ws = self.workspace.read(cx);
+            let item = ItemId::const_new::<2>();
+            if let Some(loc) = ws.dockspace().item_location(item)
+                && let Some(tab) =
+                    ws.measured_tab_bounds(MAIN_SURFACE, loc.node, TabKey::Item(item))
+                && let Some(origin) = ws.surface_origin(MAIN_SURFACE)
+                && let Some(target_tabs) = ws
+                    .last_layout(MAIN_SURFACE)
+                    .and_then(|layout| layout.main.as_ref()?.tabs.first())
+            {
                 self.demo_applied = true;
-                let mode = self.demo_mode;
-                self.workspace.update(cx, |ws, cx| {
-                    if let Some(loc) = ws.dockspace().item_location(ItemId::const_new::<2>())
-                        && let Some(main) = solved.main.as_ref()
-                        && let Some(target_tabs) = main.tabs.first()
-                    {
-                        let suppress_docking = mode == DemoMode::FloatPreview;
-                        let target_pt = if suppress_docking {
-                            LogicalPoint::new(
-                                target_tabs.bounds.x() + 180.0,
-                                target_tabs.bounds.y() + 170.0,
-                            )
-                            .unwrap_or(LogicalPoint::ZERO)
-                        } else {
-                            // Aim right onto the local Right split button of the 5-way compass.
-                            let c = target_tabs.bounds.center();
-                            LogicalPoint::new(c.x() + 34.0, c.y()).unwrap_or(c)
-                        };
-                        let _ = ws.dockspace_mut().begin_drag(
-                            DragSource::Tab {
-                                tabs: loc.node,
-                                key: TabKey::Item(ItemId::const_new::<2>()),
-                            },
-                            LogicalPoint::new(40.0, 14.0).unwrap_or(LogicalPoint::ZERO),
-                            Some((420.0, 280.0)),
-                        );
-                        let direction = ws.direction();
-                        let _ = ws.dockspace_mut().update_drag(
-                            &DragUpdate {
-                                surface: Some(MAIN_SURFACE),
-                                local_pos: Some(target_pt),
-                                surface_bounds: Some(solved.bounds),
-                                direction,
-                                tab_slot: None,
-                                modifiers: DragModifiers {
-                                    suppress_docking,
-                                    preserve_group_as_layout_tab: false,
-                                },
-                                now: Duration::from_millis(10),
-                                desktop: None,
-                            },
-                            &StaticDemoMetrics,
-                        );
-                        ws.flush_effects(cx);
-                    }
+                let start = point(tab.left() + px(12.0), tab.center().y);
+                let floating = self.demo_mode == DemoMode::FloatPreview;
+                let modifiers = Modifiers {
+                    shift: floating != ws.docking_with_shift(),
+                    ..Modifiers::none()
+                };
+                let bounds = target_tabs.bounds;
+                let center = bounds.center();
+                let (target_x, target_y) = if floating {
+                    (bounds.x() + 180.0, bounds.y() + 170.0)
+                } else {
+                    (center.x() + 34.0, center.y())
+                };
+                let target = origin + point(px(target_x as f32), px(target_y as f32));
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: start,
+                            click_count: 1,
+                            modifiers,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: target,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers,
+                        }),
+                        cx,
+                    );
                 });
             }
         }
