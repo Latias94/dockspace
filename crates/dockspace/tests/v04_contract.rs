@@ -136,6 +136,50 @@ fn split_tab_docks_beside_its_container_with_one_layout_change_and_focus() {
 }
 
 #[test]
+fn split_tab_exits_container_zoom_in_the_same_edit_before_focusing_the_split() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([A, B])),
+        DockPolicy::new(),
+    )
+    .unwrap();
+    let tabs_node = ds.item_location(A).unwrap().node;
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Node(tabs_node)).unwrap();
+    ds.drain_events();
+    let version = ds.version();
+
+    assert!(ds.split_tab(tabs_node, B.into(), DropZone::Right).unwrap());
+    assert_eq!(ds.zoomed(MAIN_SURFACE), None);
+    assert_eq!(
+        ds.drain_events(),
+        [
+            DockEvent::ZoomChanged {
+                surface: MAIN_SURFACE,
+                target: None
+            },
+            DockEvent::LayoutChanged {
+                version: version + 1
+            },
+        ]
+    );
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(solved.all_panes().any(|pane| pane.item == B));
+    assert_eq!(
+        ds.drain_effects(),
+        [DockEffect::FocusItem {
+            surface: MAIN_SURFACE,
+            item: B
+        }]
+    );
+}
+
+#[test]
 fn split_layout_tab_focuses_its_first_active_item_even_if_the_split_is_flattened() {
     let group = DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([B]), DockNode::tabs([C])])
         .unwrap();
@@ -669,15 +713,8 @@ fn floating_geometry_uses_minima_and_keeps_top_resize_bottom_pinned() {
     let mut ds = Dockspace::from_layout(split_layout(), DockPolicy::new()).unwrap();
     ds.config_mut().minimum_floating_size = LogicalSize::new(260.0, 170.0).unwrap();
     let surface = rect(20.0, 40.0, 800.0, 600.0);
-    ds.solve_frame(
-        MAIN_SURFACE,
-        surface,
-        LayoutDirection::Ltr,
-        &DefaultMetrics,
-        #[cfg(feature = "motion")]
-        None,
-    )
-    .unwrap();
+    ds.solve_frame(MAIN_SURFACE, surface, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
     let tiny = rect(220.0, -500.0, 30.0, 20.0);
     let expected = rect(220.0, 40.0, 260.0, 170.0);
     let floating = ds.add_floating_item(C, MAIN_SURFACE, tiny, None).unwrap();
@@ -739,8 +776,6 @@ fn floating_drag_preview_and_commit_use_the_same_surface_sample() {
         previous_bounds,
         LayoutDirection::Ltr,
         &DefaultMetrics,
-        #[cfg(feature = "motion")]
-        None,
     )
     .unwrap();
     let floating = ds

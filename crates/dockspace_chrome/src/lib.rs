@@ -106,6 +106,8 @@ pub struct SolvedTabItem {
     pub text_layout_bounds: LogicalRect,
     /// Viewport-clipped label text draw/clip rectangle.
     pub text_bounds: LogicalRect,
+    /// Viewport-clipped trailing slot for status or close chrome, when allocated.
+    pub trailing_slot_bounds: Option<LogicalRect>,
     /// Optional close button rectangle when visible and closable.
     pub close_bounds: Option<LogicalRect>,
     /// Whether this tab is currently selected.
@@ -303,7 +305,7 @@ impl SolvedTabStrip {
                 continue;
             };
             let close_w = close_slot_width(span.closable);
-            let close_bounds = if span.closable && close_w > 0.0 {
+            let trailing_slot_bounds = if close_w > 0.0 {
                 let cx = match direction {
                     LayoutDirection::Ltr => full_bounds.max().x() - close_w - 4.0,
                     LayoutDirection::Rtl => full_bounds.x() + 4.0,
@@ -334,7 +336,8 @@ impl SolvedTabStrip {
                 visible_bounds,
                 text_layout_bounds,
                 text_bounds,
-                close_bounds,
+                trailing_slot_bounds,
+                close_bounds: trailing_slot_bounds.filter(|_| span.closable),
                 selected: member.selected,
             });
         }
@@ -636,7 +639,10 @@ mod tests {
     fn close_slot_keeps_width_and_label_bounds_stable_on_hover() {
         let header = LogicalRect::new(0.0, 0.0, 400.0, 30.0).unwrap();
         let members = [member(1, true)];
-        let config = TabStripConfig::default();
+        let config = TabStripConfig {
+            reserve_close_slot: true,
+            ..TabStripConfig::default()
+        };
         for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
             let solve = |config, close_visible| {
                 SolvedTabStrip::solve(
@@ -657,6 +663,9 @@ mod tests {
                 shown.tabs[0].text_layout_bounds
             );
             let close = shown.tabs[0].close_bounds.unwrap();
+            assert_eq!(hidden.tabs[0].close_bounds, None);
+            assert_eq!(hidden.tabs[0].trailing_slot_bounds, Some(close));
+            assert_eq!(shown.tabs[0].trailing_slot_bounds, Some(close));
             assert_eq!(
                 hidden.hit_test(close.center()),
                 Some(TabStripHit::TabBody(members[0].key))
@@ -672,6 +681,7 @@ mod tests {
             };
             assert_eq!(solve(compact, true).tabs, shown.tabs);
             let compact = solve(compact, false);
+            assert_eq!(compact.tabs[0].trailing_slot_bounds, None);
             assert!(
                 (shown.tabs[0].full_bounds.width()
                     - compact.tabs[0].full_bounds.width()

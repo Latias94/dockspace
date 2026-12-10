@@ -18,9 +18,10 @@ use crate::ids::{
 };
 use crate::interaction::{
     ActiveDrag, DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
-    ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source, can_float_source,
-    clamp_floating_bounds, drag_local_sample, resolve_surface_drop, step_active_drag,
-    to_external_target, update_dwell_timer,
+    DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
+    can_drop_into_tab_gap, can_float_source, can_split_root, clamp_floating_bounds,
+    drag_local_sample, resolve_surface_drop, step_active_drag, to_external_target,
+    update_dwell_timer,
 };
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, SolvedOverlay, SurfaceLayout, solve_surface,
@@ -264,10 +265,12 @@ impl Dockspace {
         self.tree.active_items_on_surface(surface)
     }
 
-    /// Returns tab groups with visible members in layout order for pane cycling.
+    /// Returns tab groups with visible members in model layout order for pane cycling.
     ///
     /// Traverses open edge docks, the main tree, then contained floats back to front.
     /// Visits only the active branch of a layout tab and respects surface zoom.
+    /// Use [`SurfaceLayout::focusable_tabs_nodes`] to account for frame geometry,
+    /// such as edge docks temporarily auto-collapsed to make room for the main area.
     pub fn focusable_tabs_nodes(&self, surface: SurfaceId) -> Vec<NodeId> {
         let Ok(surface) = self.tree.persistent_surface(surface) else {
             return Vec::new();
@@ -497,18 +500,11 @@ impl Dockspace {
     /// Returns the earliest armed dwell-to-activate-tab deadline across internal and external drags.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<Duration> {
-        let d1 = self
-            .active_drag
-            .as_ref()
-            .and_then(|d| d.dwell.map(|t| t.deadline));
-        let d2 = self
-            .external_drag
-            .as_ref()
-            .and_then(|d| d.dwell.map(|t| t.deadline));
-        match (d1, d2) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.live_drag_dwell()
+            .into_iter()
+            .chain(self.live_external_dwell())
+            .map(|(_, timer)| timer.deadline)
+            .min()
     }
 
     // -------------------------------------------------------------------------
@@ -534,69 +530,89 @@ impl Dockspace {
             metrics,
             frozen,
         )?;
-        layout.overlay = self.overlay_for_surface(surface);
+        layout.overlay = self.overlay_for_surface(&layout);
         Ok(layout)
     }
 
-    /// Solves layout for `surface` and advances optional [`MotionFrame`] interpolation trajectories.
-    ///
-    /// When `motion` is `None`, or while direct resizing is active, settles geometry immediately.
+    /// Solves and records a static frame for `surface`, settling any in-flight surface motion.
     pub fn solve_frame(
         &mut self,
         surface: SurfaceId,
         bounds: LogicalRect,
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
-        #[cfg(feature = "motion")] motion: Option<MotionFrame>,
     ) -> Result<SurfaceLayout, DockError> {
         #[cfg(feature = "motion")]
-        if let Some(frame) = motion {
-            self.sample_dwell_timers(frame.now);
-        }
-        let solved = self.solve(surface, bounds, direction, metrics);
-        #[cfg(feature = "motion")]
-        if motion.is_none() || solved.is_err() {
+        self.settle_surface_motion(surface);
+        let layout = self.solve(surface, bounds, direction, metrics)?;
+        self.record_frame(&layout);
+        Ok(layout)
+    }
+
+    /// Solves and records a frame for `surface`, advancing optional [`MotionFrame`] trajectories.
+    ///
+    /// Passing `None` is equivalent to [`Self::solve_frame`]. Direct resizing settles layout
+    /// geometry immediately.
+    #[cfg(feature = "motion")]
+    pub fn solve_frame_animated(
+        &mut self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+        motion: Option<MotionFrame>,
+    ) -> Result<SurfaceLayout, DockError> {
+        use crate::layout::GuideClusterScope;
+
+        let Some(frame) = motion else {
+            return self.solve_frame(surface, bounds, direction, metrics);
+        };
+        self.sample_dwell_timers(frame.now);
+        let solved =
+            self.solve(surface, bounds, direction, metrics)
+                .and_then(|mut layout| {
+                    let direct = self
+                        .active_resize
+                        .as_ref()
+                        .is_some_and(|resize| resize.surface() == surface);
+                    let drop_preview_scope = self.active_drag.as_ref().and_then(|drag| match drag
+                        .target
+                    {
+                        Some(DragTarget::Node {
+                            surface: target,
+                            node,
+                            ..
+                        }) if target == surface => Some(GuideClusterScope::LocalNode(node)),
+                        Some(DragTarget::RootEdge {
+                            surface: target,
+                            root,
+                            ..
+                        }) if target == surface => Some(GuideClusterScope::OuterRoot(root)),
+                        _ => None,
+                    });
+                    self.record_frame(&layout);
+                    self.motion.animate(
+                        &mut layout,
+                        &self.tree,
+                        &self.policy,
+                        &self.config,
+                        metrics,
+                        frame,
+                        direct,
+                        drop_preview_scope,
+                    )?;
+                    Ok(layout)
+                });
+        if solved.is_err() {
             self.settle_surface_motion(surface);
         }
-        #[cfg_attr(not(feature = "motion"), allow(unused_mut))]
-        let mut layout = solved?;
-        self.last_surface_bounds.insert(surface, bounds);
+        solved
+    }
 
-        #[cfg(feature = "motion")]
-        if let Some(frame) = motion {
-            let direct = self
-                .active_resize
-                .as_ref()
-                .is_some_and(|resize| resize.surface() == surface);
-            let drop_preview_scope = self
-                .active_drag
-                .as_ref()
-                .and_then(|drag| match drag.target {
-                    Some(crate::interaction::DragTarget::Node {
-                        surface: s, node, ..
-                    }) if s == surface => Some(crate::layout::GuideClusterScope::LocalNode(node)),
-                    Some(crate::interaction::DragTarget::RootEdge {
-                        surface: s, root, ..
-                    }) if s == surface => Some(crate::layout::GuideClusterScope::OuterRoot(root)),
-                    _ => None,
-                });
-            let result = self.motion.animate(
-                &mut layout,
-                &self.tree,
-                &self.policy,
-                &self.config,
-                metrics,
-                frame,
-                direct,
-                drop_preview_scope,
-            );
-            if result.is_err() {
-                self.settle_surface_motion(surface);
-            }
-            result?;
-        }
-
-        Ok(layout)
+    fn record_frame(&mut self, layout: &SurfaceLayout) {
+        self.last_surface_bounds
+            .insert(layout.surface, layout.bounds);
+        self.prune_dwell_timers(Some(layout));
     }
 
     /// Resets layout and overlay motion on all surfaces. The next frame starts at solved geometry.
@@ -622,20 +638,21 @@ impl Dockspace {
         }
     }
 
-    fn overlay_for_surface(&self, surface: SurfaceId) -> Option<SolvedOverlay> {
+    fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
         let (mut overlay, dwell) = if let Some(drag) = &self.active_drag
-            && drag.hovered_surface == Some(surface)
+            && drag.hovered_surface == Some(layout.surface)
         {
-            (drag.overlay.clone(), drag.dwell)
+            (drag.overlay.clone(), self.live_drag_dwell())
         } else if let Some(ext) = &self.external_drag
-            && ext.surface == surface
+            && ext.surface == layout.surface
         {
-            (ext.overlay.clone(), ext.dwell)
+            (ext.overlay.clone(), self.live_external_dwell())
         } else {
             return None;
         };
-        overlay.hovered_tab_dwell =
-            dwell.and_then(|timer| timer.indicator(&self.tree, self.config.hover_tab_dwell));
+        overlay.hovered_tab_dwell = dwell
+            .filter(|(_, timer)| layout.has_visible_tab_header(timer.tabs_node))
+            .map(|(_, timer)| timer.indicator(self.config.hover_tab_dwell));
         Some(overlay)
     }
 
@@ -796,6 +813,7 @@ impl Dockspace {
 
     /// Moves a tab beside its current container in the given split direction and requests focus.
     /// Both containers stay in the same root. Invalid moves leave the workspace untouched.
+    /// If the source container was zoomed, the same edit exits zoom to reveal the new split.
     pub fn split_tab(
         &mut self,
         tabs_node: NodeId,
@@ -813,7 +831,21 @@ impl Dockspace {
             key,
         };
         let focus_item = self.active_tab_item(key);
-        self.move_source_into_node(source, tabs_node, zone, None, true)?;
+        let mut staged = self.stage_source_move_into_node(source, tabs_node, zone, None, true)?;
+        let unzoomed = staged.surfaces.get_mut(&surface).is_some_and(|surface| {
+            surface
+                .zoomed
+                .take_if(|zoom| *zoom == ZoomTarget::Node(tabs_node))
+                .is_some()
+        });
+        self.commit_structural_edit(staged);
+        if unzoomed {
+            self.events.push(DockEvent::ZoomChanged {
+                surface,
+                target: None,
+            });
+        }
+        self.bump_layout_version();
         if let Some(item) = focus_item {
             self.effects.push(DockEffect::FocusItem { surface, item });
         }
@@ -909,6 +941,12 @@ impl Dockspace {
         self.can_drag(source)?;
         if !self.policy.allow_split {
             return Err(DockError::PolicyRejected("splitting is disabled"));
+        }
+        if !self.tree.roots.contains_key(&target_root) {
+            return Err(DockError::UnknownRoot(target_root));
+        }
+        if !can_split_root(&self.tree, &self.policy, target_root) {
+            return Err(DockError::PolicyRejected("policy forbids split drop"));
         }
         self.validate_root_class_affinity(source, target_root)?;
         let mut staged = self.committed_tree_clone();
@@ -2209,60 +2247,31 @@ impl Dockspace {
         result
     }
 
-    /// Fires any elapsed dwell-to-activate-tab timers across internal or external drags,
-    /// re-verifying surface membership and committing through [`Self::select_tab`] so version & events advance cleanly.
+    /// Fires elapsed dwell-to-activate-tab timers after rechecking visibility and live drop policy.
+    /// Dwell selection advances layout version and events without changing keyboard focus.
     pub fn poll_timers(&mut self, now: Duration) -> bool {
         self.sample_dwell_timers(now);
-        let mut fired = false;
-        let drag_dwell = self.active_drag.as_mut().and_then(|drag| {
-            let dwell = drag.dwell?;
-            if now >= dwell.deadline {
-                drag.dwell = None;
-                Some((drag.hovered_surface, dwell))
-            } else {
-                None
-            }
+        let internal = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline));
+        let internal_fired = internal.is_some_and(|timer| {
+            self.select_tab_internal(timer.tabs_node, timer.tab, false)
+                .unwrap_or(false)
         });
-        if let Some((hovered_surface, dwell)) = drag_dwell {
-            let matches_surface = hovered_surface.is_some_and(|hs| {
-                self.tree
-                    .find_surface_and_root_of_node(dwell.tabs_node)
-                    .is_some_and(|(s, _)| s == hs)
-            });
-            if matches_surface
-                && self
-                    .select_tab_internal(dwell.tabs_node, dwell.tab, false)
-                    .unwrap_or(false)
-            {
-                fired = true;
-            }
-        }
-        let ext_dwell = self.external_drag.as_mut().and_then(|ext| {
-            let dwell = ext.dwell?;
-            if now >= dwell.deadline {
-                ext.dwell = None;
-                Some((ext.surface, dwell))
-            } else {
-                None
-            }
+        let external = self
+            .external_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline));
+        let external_fired = external.is_some_and(|timer| {
+            self.select_tab_internal(timer.tabs_node, timer.tab, false)
+                .unwrap_or(false)
         });
-        if let Some((ext_surface, dwell)) = ext_dwell {
-            let matches_surface = self
-                .tree
-                .find_surface_and_root_of_node(dwell.tabs_node)
-                .is_some_and(|(s, _)| s == ext_surface);
-            if matches_surface
-                && self
-                    .select_tab_internal(dwell.tabs_node, dwell.tab, false)
-                    .unwrap_or(false)
-            {
-                fired = true;
-            }
-        }
-        fired
+        internal_fired || external_fired
     }
 
     fn sample_dwell_timers(&mut self, now: Duration) {
+        self.prune_dwell_timers(None);
         if let Some(timer) = self
             .active_drag
             .as_mut()
@@ -2276,6 +2285,53 @@ impl Dockspace {
             .and_then(|drag| drag.dwell.as_mut())
         {
             timer.sample(now);
+        }
+    }
+
+    fn live_drag_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
+        let drag = self.active_drag.as_ref()?;
+        let timer = drag.dwell?;
+        let surface = drag.hovered_surface?;
+        (!drag.modifiers.suppress_docking
+            && drag.overlay.drop_allowed
+            && can_drag_source(&self.tree, &self.policy, drag.source)
+            && self.dwell_target_is_valid(surface, timer, Some(drag.source)))
+        .then_some((surface, timer))
+    }
+
+    fn live_external_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
+        let drag = self.external_drag.as_ref()?;
+        let timer = drag.dwell?;
+        (drag.overlay.drop_allowed && self.dwell_target_is_valid(drag.surface, timer, None))
+            .then_some((drag.surface, timer))
+    }
+
+    fn dwell_target_is_valid(
+        &self,
+        surface: SurfaceId,
+        timer: DwellTimer,
+        source: Option<DragSource>,
+    ) -> bool {
+        timer.can_activate(&self.tree, &self.policy, self.zoomed(surface))
+            && can_drop_into_tab_gap(&self.tree, &self.policy, source, timer.tabs_node)
+            && self
+                .focusable_tabs_nodes(surface)
+                .contains(&timer.tabs_node)
+    }
+
+    fn prune_dwell_timers(&mut self, layout: Option<&SurfaceLayout>) {
+        let visible_in_frame = |&(surface, timer): &(SurfaceId, DwellTimer)| {
+            layout.is_none_or(|layout| {
+                layout.surface != surface || layout.has_visible_tab_header(timer.tabs_node)
+            })
+        };
+        let internal = self.live_drag_dwell().filter(visible_in_frame);
+        if let Some(drag) = &mut self.active_drag {
+            drag.dwell = internal.map(|(_, timer)| timer);
+        }
+        let external = self.live_external_dwell().filter(visible_in_frame);
+        if let Some(drag) = &mut self.external_drag {
+            drag.dwell = external.map(|(_, timer)| timer);
         }
     }
 
@@ -2429,6 +2485,7 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
         now: Duration,
     ) -> Result<ExternalDragPreview, DockError> {
+        let mut dwell = self.external_drag.take().and_then(|drag| drag.dwell);
         self.tree.persistent_surface(surface)?;
         let empty_frozen = BTreeMap::new();
         let layout = solve_surface(
@@ -2452,19 +2509,17 @@ impl Dockspace {
             None,
             true,
         );
-        let mut dwell = self.external_drag.as_ref().and_then(|e| e.dwell);
         let next_timer =
-            update_dwell_timer(&self.tree, &self.config, &mut dwell, &layout, tab_slot, now);
+            update_dwell_timer(&self.tree, &self.config, &mut dwell, target, tab_slot, now);
         let external_target = target.and_then(to_external_target);
         overlay.is_external_drag = true;
-        overlay.hovered_tab_dwell =
-            dwell.and_then(|timer| timer.indicator(&self.tree, self.config.hover_tab_dwell));
         self.external_drag = Some(ExternalDragState {
             surface,
             target: external_target,
             overlay: overlay.clone(),
             dwell,
         });
+        overlay.hovered_tab_dwell = dwell.map(|timer| timer.indicator(self.config.hover_tab_dwell));
         Ok(ExternalDragPreview {
             target: external_target,
             overlay,
@@ -2782,25 +2837,25 @@ impl Dockspace {
     ) -> Result<DragCommitOutcome, DockError> {
         self.validate_node_drop(surface, node)?;
         self.validate_dock_target(source, node, zone)?;
-        self.move_source_into_node(source, node, zone, index, merge_tabs)?;
+        let staged = self.stage_source_move_into_node(source, node, zone, index, merge_tabs)?;
+        self.commit_structural_edit(staged);
+        self.bump_layout_version();
         Ok(DragCommitOutcome::Docked)
     }
 
-    fn move_source_into_node(
-        &mut self,
+    fn stage_source_move_into_node(
+        &self,
         source: DragSource,
         node: NodeId,
         zone: DropZone,
         index: Option<usize>,
         merge_tabs: bool,
-    ) -> Result<(), DockError> {
+    ) -> Result<WorkspaceTree, DockError> {
         let mut staged = self.committed_tree_clone();
         let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
         staged.dock_node_into_target(payload, title, node, zone, index, merge_tabs, wrap_pane)?;
-        self.commit_structural_edit(staged);
-        self.bump_layout_version();
-        Ok(())
+        Ok(staged)
     }
 
     fn validate_node_drop(&self, surface: SurfaceId, node: NodeId) -> Result<(), DockError> {
@@ -3068,6 +3123,7 @@ impl Dockspace {
     }
 
     fn bump_layout_version(&mut self) {
+        self.prune_dwell_timers(None);
         self.version = self.version.saturating_add(1);
         self.events.push(DockEvent::LayoutChanged {
             version: self.version,

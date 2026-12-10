@@ -1806,7 +1806,7 @@ impl EguiDockWorkspace {
         let metrics = ViewerMetrics { viewer, style };
         let bounds = logical_bounds(avail);
         #[cfg(feature = "motion")]
-        let solved = self.dockspace.solve_frame(
+        let solved = self.dockspace.solve_frame_animated(
             surface,
             bounds,
             self.direction,

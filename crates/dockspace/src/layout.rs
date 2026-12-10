@@ -121,6 +121,7 @@ pub(crate) struct RootChrome {
     root: RootId,
     root_node: NodeId,
     is_floating: bool,
+    has_floating_title_bar: bool,
     edge_dock: Option<DockSide>,
     zoom: Option<ZoomTarget>,
 }
@@ -132,6 +133,7 @@ impl RootChrome {
             root: root.id,
             root_node: root.node,
             is_floating: surface.contained.iter().any(|frame| frame.root == root.id),
+            has_floating_title_bar: false,
             edge_dock: surface
                 .edge_docks
                 .values()
@@ -139,6 +141,11 @@ impl RootChrome {
                 .map(|d| d.side),
             zoom: surface.zoomed,
         }
+    }
+
+    fn with_floating_title_bar(mut self, title: LogicalRect, clip: LogicalRect) -> Self {
+        self.has_floating_title_bar = title.intersect(clip).is_some();
+        self
     }
 
     pub(crate) fn query(
@@ -174,7 +181,7 @@ impl RootChrome {
         if self.zoom == Some(ZoomTarget::Node(node)) {
             return true;
         }
-        if self.is_floating
+        if self.has_floating_title_bar
             && policy.auto_hide_single_floating_tab_bar
             && node == self.root_node
             && visible_count <= 1
@@ -613,6 +620,44 @@ impl SurfaceLayout {
             .flat_map(|t| t.tabs.iter())
             .chain(self.main.iter().flat_map(|t| t.tabs.iter()))
             .chain(self.contained.iter().flat_map(|f| f.tree.tabs.iter()))
+    }
+
+    /// Returns the tab groups with a visible member and on-screen bounds in solved paint order.
+    ///
+    /// Unlike [`crate::Dockspace::focusable_tabs_nodes`], this excludes edge drawers
+    /// auto-collapsed in this frame.
+    pub fn focusable_tabs_nodes(&self) -> Vec<NodeId> {
+        self.all_tabs()
+            .filter(|tabs| {
+                tabs.selected.is_some()
+                    && tabs.bounds.intersect(self.bounds).is_some()
+                    && !self
+                        .edge_docks
+                        .iter()
+                        .any(|dock| dock.root == tabs.root && dock.auto_collapsed)
+            })
+            .map(|tabs| tabs.node)
+            .collect()
+    }
+
+    pub(crate) fn has_visible_tab_header(&self, node: NodeId) -> bool {
+        let Some(tabs) = self.all_tabs().find(|tabs| tabs.node == node) else {
+            return false;
+        };
+        if self
+            .edge_docks
+            .iter()
+            .any(|dock| dock.root == tabs.root && dock.auto_collapsed)
+        {
+            return false;
+        }
+        let clip = self
+            .contained
+            .iter()
+            .find(|frame| frame.root == tabs.root)
+            .map_or(self.bounds, |frame| frame.clip_bounds);
+        tabs.header_bounds
+            .is_some_and(|header| header.intersect(clip).is_some())
     }
 
     /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.
@@ -1324,7 +1369,7 @@ pub(crate) fn solve_surface(
                 tree,
                 policy,
                 config,
-                surface,
+                RootChrome::new(surface, root),
                 root,
                 main_bounds,
                 main_bounds.clamp_to(bounds),
@@ -1775,7 +1820,7 @@ fn solve_root_tree(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
-    surface: &Surface,
+    chrome: RootChrome,
     root: &Root,
     bounds: LogicalRect,
     clip: LogicalRect,
@@ -1784,7 +1829,6 @@ fn solve_root_tree(
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
     overflowed: &mut bool,
 ) -> Result<SolvedTree, DockError> {
-    let chrome = RootChrome::new(surface, root);
     let has_any_grid = tree
         .nodes
         .values()
@@ -1864,12 +1908,13 @@ fn solve_floating(
         .max(0.0);
     let title_bounds = LogicalRect::new(inner.x(), inner.y(), inner.width(), title_h)?;
     let content_bounds = inner.inset_top(title_h)?;
+    let chrome = RootChrome::new(surface, root).with_floating_title_bar(title_bounds, clip);
     let mut overflowed = false;
     let solved = solve_root_tree(
         tree,
         policy,
         config,
-        surface,
+        chrome,
         root,
         content_bounds,
         content_bounds.clamp_to(clip),
@@ -1962,7 +2007,7 @@ fn build_solved_edge_dock(
             tree,
             policy,
             config,
-            surface,
+            RootChrome::new(surface, root),
             root,
             dock_rect,
             dock_rect.clamp_to(surface_bounds),
@@ -3461,13 +3506,6 @@ pub(crate) fn apply_content_insets(
     )?)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct OuterGuideClearance {
-    root_bounds: LogicalRect,
-    band: f64,
-    top_band: f64,
-}
-
 /// Computes the responsive 5-way local drop-guide cluster clipped inside `node_bounds ∩ surface_bounds`
 /// and strictly disjoint from any outer root-edge pill band.
 #[allow(clippy::too_many_arguments)]
@@ -3476,46 +3514,25 @@ pub(crate) fn build_local_drop_guides(
     root: RootId,
     node_bounds: LogicalRect,
     surface_bounds: LogicalRect,
-    outer_clearance: Option<OuterGuideClearance>,
+    outer_clearance: Option<LogicalRect>,
     config: &LayoutConfig,
     direction: LayoutDirection,
     allow_split: bool,
     allow_center: bool,
 ) -> DropGuideCluster {
     let visible = node_bounds.clamp_to(surface_bounds);
-    let usable = if let Some(OuterGuideClearance {
-        root_bounds,
-        band,
-        top_band,
-    }) = outer_clearance
-    {
-        let mut left = visible.x();
-        let mut right = visible.max().x();
-        let mut top = visible.y();
-        let mut bottom = visible.max().y();
-        if (left - root_bounds.x()).abs() < band {
-            left = left.max(root_bounds.x() + band);
-        }
-        if (root_bounds.max().x() - right).abs() < band {
-            right = right.min(root_bounds.max().x() - band);
-        }
-        if (top - root_bounds.y()).abs() < top_band {
-            top = top.max(root_bounds.y() + top_band);
-        }
-        if (root_bounds.max().y() - bottom).abs() < band {
-            bottom = bottom.min(root_bounds.max().y() - band);
-        }
-        if right > left + 12.0 && bottom > top + 12.0 {
-            LogicalRect::new(left, top, right - left, bottom - top).unwrap_or(visible)
-        } else {
-            // Pane is too narrow to clear the outer-root pills without overlapping them;
-            // omit local guide buttons cleanly while keeping magnetic drop targets active.
+    let usable = if let Some(clearance) = outer_clearance {
+        let Some(usable) = visible
+            .intersect(clearance)
+            .filter(|rect| rect.width() > 12.0 && rect.height() > 12.0)
+        else {
             return DropGuideCluster {
                 scope: GuideClusterScope::LocalNode(node),
                 root: Some(root),
                 buttons: Vec::new(),
             };
-        }
+        };
+        usable
     } else {
         visible
     };
@@ -3598,10 +3615,10 @@ pub(crate) fn build_local_drop_guides(
 pub(crate) fn build_outer_root_guides(
     root: RootId,
     root_bounds: LogicalRect,
-    top_header_clearance: f64,
+    tabs: &[SolvedTabs],
     config: &LayoutConfig,
     direction: LayoutDirection,
-) -> (DropGuideCluster, OuterGuideClearance) {
+) -> Option<(DropGuideCluster, LogicalRect)> {
     let btn = config.guide_button_extent.max(12.0);
     let thickness = (btn * 0.65).clamp(14.0, 20.0);
     let h_len = (btn * 1.65)
@@ -3611,92 +3628,186 @@ pub(crate) fn build_outer_root_guides(
         .clamp(28.0, 48.0)
         .min((root_bounds.width() * 0.35).max(thickness));
     let margin = (config.guide_outer_inset * 0.35).clamp(4.0, 8.0);
-    let pill_inset = margin + thickness;
-    let gutter = 4.0_f64;
-    let band = pill_inset + gutter;
+    let gutter: f64 = 4.0;
+    let width = root_bounds.width();
     let height = root_bounds.height();
-    let required_height = top_header_clearance + pill_inset + band;
-    let top_offset = if height >= required_height {
-        top_header_clearance
-    } else {
-        0.0
-    };
-    let x_margin = margin.min(root_bounds.width() * 0.25);
-    let y_margin = margin.min(height * 0.25);
-    let horizontal_pill_width = w_len.min(root_bounds.width() - 2.0 * x_margin);
-    let horizontal_pill_height =
-        thickness.min((height - 2.0 * y_margin - gutter.min(height * 0.125)) * 0.5);
+    let x_margin = margin.min(width * 0.125);
+    let y_margin = margin.min(height * 0.125);
     let center = root_bounds.center();
+    let end = root_bounds.max();
+    let horizontal_width = w_len.min(width - 2.0 * x_margin);
+    let horizontal = LogicalRect::new(
+        center.x() - horizontal_width * 0.5,
+        root_bounds.y(),
+        horizontal_width,
+        height,
+    )
+    .ok()?
+    .clamp_to(root_bounds);
+    let headers = || tabs.iter().filter_map(|tabs| tabs.header_bounds);
+    let header_bottom = top_header_clearance(horizontal, tabs);
+    let horizontal_margin = margin.min((end.y() - header_bottom) * 0.125);
+    let band_top = header_bottom + horizontal_margin;
+    let band_bottom = end.y() - horizontal_margin;
+    let divider = band_top + (band_bottom - band_top) * 0.5;
+    let half_gutter = 0.5 * gutter.min((band_bottom - band_top) * 0.25);
+    let top = guide_band(
+        horizontal.x(),
+        horizontal.max().x(),
+        band_top,
+        divider - half_gutter,
+    )
+    .and_then(|track| fit_outer_pill(track, thickness, band_top, headers()));
+    let bottom = guide_band(
+        horizontal.x(),
+        horizontal.max().x(),
+        divider + half_gutter,
+        band_bottom,
+    )
+    .and_then(|track| fit_outer_pill(track, thickness, band_bottom - thickness, headers()));
 
-    let pill_for = |physical: DockSide| {
-        let raw = match physical {
-            DockSide::Left => {
-                let w = thickness.min(root_bounds.width().max(1.0));
-                let h = h_len.min(root_bounds.height().max(1.0));
-                let x = (root_bounds.x() + margin)
-                    .min((root_bounds.max().x() - w).max(root_bounds.x()));
-                let y = (center.y() - h * 0.5).clamp(
-                    root_bounds.y(),
-                    (root_bounds.max().y() - h).max(root_bounds.y()),
-                );
-                LogicalRect::new(x, y, w, h).unwrap_or(root_bounds)
-            }
-            DockSide::Right => {
-                let w = thickness.min(root_bounds.width().max(1.0));
-                let h = h_len.min(root_bounds.height().max(1.0));
-                let x = (root_bounds.max().x() - margin - w).max(root_bounds.x());
-                let y = (center.y() - h * 0.5).clamp(
-                    root_bounds.y(),
-                    (root_bounds.max().y() - h).max(root_bounds.y()),
-                );
-                LogicalRect::new(x, y, w, h).unwrap_or(root_bounds)
-            }
-            DockSide::Top | DockSide::Bottom => {
-                let x = center.x() - horizontal_pill_width * 0.5;
-                let y = if physical == DockSide::Top {
-                    root_bounds.y() + y_margin + top_offset
-                } else {
-                    root_bounds.max().y() - y_margin - horizontal_pill_height
-                };
-                LogicalRect::new(x, y, horizontal_pill_width, horizontal_pill_height)
-                    .unwrap_or(root_bounds)
-            }
-        };
-        raw.clamp_to(root_bounds)
+    let side_half_gutter = 0.5 * gutter.min(width * 0.125);
+    let side_pill = |left, right| {
+        let track = guide_band(left, right, root_bounds.y() + y_margin, end.y() - y_margin)?;
+        fit_outer_pill(
+            track,
+            h_len,
+            center.y() - h_len * 0.5,
+            headers().chain(
+                top.into_iter()
+                    .chain(bottom)
+                    .map(|pill| pill.expand(gutter * 0.5)),
+            ),
+        )
     };
+    let left_edge = root_bounds.x() + x_margin;
+    let right_edge = end.x() - x_margin;
+    let left = side_pill(
+        left_edge,
+        (left_edge + thickness).min(center.x() - side_half_gutter),
+    );
+    let right = side_pill(
+        (right_edge - thickness).max(center.x() + side_half_gutter),
+        right_edge,
+    );
 
-    let buttons = [
-        (DropZone::Left, DockSide::Left),
-        (DropZone::Right, DockSide::Right),
-        (DropZone::Top, DockSide::Top),
-        (DropZone::Bottom, DockSide::Bottom),
-    ]
-    .into_iter()
-    .map(|(zone, side)| {
+    let mut compass_left = root_bounds.x();
+    let mut compass_right = end.x();
+    let mut compass_top = root_bounds.y();
+    let mut compass_bottom = end.y();
+    let mut buttons = Vec::with_capacity(4);
+    for side in [
+        DockSide::Left,
+        DockSide::Right,
+        DockSide::Top,
+        DockSide::Bottom,
+    ] {
         let physical = side.physical(direction);
-        DropGuideButton {
-            zone,
+        let rect = match physical {
+            DockSide::Left => left,
+            DockSide::Right => right,
+            DockSide::Top => top,
+            DockSide::Bottom => bottom,
+        };
+        let Some(bounds) = rect else { continue };
+        match physical {
+            DockSide::Left => compass_left = (bounds.max().x() + gutter).min(end.x()),
+            DockSide::Right => compass_right = (bounds.x() - gutter).max(root_bounds.x()),
+            DockSide::Top => compass_top = (bounds.max().y() + gutter).min(end.y()),
+            DockSide::Bottom => compass_bottom = (bounds.y() - gutter).max(root_bounds.y()),
+        }
+        buttons.push(DropGuideButton {
+            zone: side.as_drop_zone(),
             physical_side: Some(physical),
-            bounds: pill_for(physical),
+            bounds,
             preview_bounds: compute_outer_preview(root_bounds, side, direction),
             active: false,
             enabled: true,
-        }
-    })
-    .collect();
+        });
+    }
+    if buttons.is_empty() {
+        return None;
+    }
+    let compass = guide_band(
+        compass_left,
+        compass_right.max(compass_left),
+        compass_top,
+        compass_bottom.max(compass_top),
+    )?;
 
-    (
+    Some((
         DropGuideCluster {
             scope: GuideClusterScope::OuterRoot(root),
             root: Some(root),
             buttons,
         },
-        OuterGuideClearance {
-            root_bounds,
-            band,
-            top_band: band + top_offset,
-        },
+        compass,
+    ))
+}
+
+fn top_header_clearance(track: LogicalRect, tabs: &[SolvedTabs]) -> f64 {
+    let mut spans: Vec<_> = tabs
+        .iter()
+        .filter_map(|tabs| {
+            let header = tabs.header_bounds?.intersect(track)?;
+            Some((tabs.bounds.y(), header.max().y()))
+        })
+        .collect();
+    spans.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+    let mut bottom = track.y();
+    for (start, end) in spans {
+        if start > bottom {
+            break;
+        }
+        bottom = bottom.max(end);
+    }
+    bottom
+}
+
+fn guide_band(left: f64, right: f64, top: f64, bottom: f64) -> Option<LogicalRect> {
+    LogicalRect::from_min_max(
+        LogicalPoint::new(left, top).ok()?,
+        LogicalPoint::new(right, bottom).ok()?,
     )
+    .ok()
+}
+
+fn fit_outer_pill(
+    track: LogicalRect,
+    extent: f64,
+    preferred_top: f64,
+    blockers: impl Iterator<Item = LogicalRect>,
+) -> Option<LogicalRect> {
+    const MIN_EXTENT: f64 = 4.0;
+    if track.width() < MIN_EXTENT || track.height() < MIN_EXTENT {
+        return None;
+    }
+    let mut blocked: Vec<_> = blockers.filter_map(|rect| rect.intersect(track)).collect();
+    blocked.sort_unstable_by(|left, right| left.y().total_cmp(&right.y()));
+    let mut gap_start = track.y();
+    let mut best = None::<(f64, f64, LogicalRect)>;
+    for (gap_end, block_end) in blocked
+        .into_iter()
+        .map(|rect| (rect.y(), rect.max().y()))
+        .chain(std::iter::once((track.max().y(), track.max().y())))
+    {
+        let height = (gap_end - gap_start).min(extent);
+        if height >= MIN_EXTENT {
+            let y = preferred_top.clamp(gap_start, (gap_end - height).max(gap_start));
+            let distance = (y - preferred_top).abs();
+            if best.is_none_or(|(best_height, best_distance, _)| {
+                height
+                    .total_cmp(&best_height)
+                    .then_with(|| best_distance.total_cmp(&distance))
+                    .is_gt()
+            }) {
+                let bounds = guide_band(track.x(), track.max().x(), y, (y + height).min(gap_end))?;
+                best = Some((height, distance, bounds));
+            }
+        }
+        gap_start = gap_start.max(block_end);
+    }
+    best.map(|(_, _, bounds)| bounds)
 }
 
 /// Computes the half-rect preview for dropping into `zone` of `bounds`.

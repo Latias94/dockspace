@@ -11,7 +11,7 @@ use super::{
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
 use crate::ids::{FloatingId, NodeId, RootId, SplitterId, SurfaceId};
-use crate::motion::{MotionFrame, RectMotion, RectMotionSample, Transition};
+use crate::motion::{MotionFrame, MotionMode, RectMotion, RectMotionSample, Transition};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::tree::{NodeKind, Surface, WorkspaceTree};
 
@@ -151,11 +151,12 @@ impl MotionTracker {
             motion.drop_preview = None;
             motion.drop_preview_anchor = None;
         }
-        layout.motion_active |= layout
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.hovered_tab_dwell)
-            .is_some_and(|dwell| dwell.progress < 1.0);
+        layout.motion_active |= frame.settings.mode != MotionMode::Off
+            && layout
+                .overlay
+                .as_ref()
+                .and_then(|overlay| overlay.hovered_tab_dwell)
+                .is_some_and(|dwell| dwell.progress < 1.0);
         Ok(())
     }
 }
@@ -220,7 +221,7 @@ impl Animator<'_> {
             if let Some(solved) = &mut dock.tree {
                 edge_tree_active |= self.animate_tree(
                     solved,
-                    dock.root,
+                    RootChrome::new(self.surface, &self.tree.roots[&dock.root]),
                     dock.bounds.clamp_to(layout.bounds),
                     reflow,
                 )?;
@@ -240,7 +241,7 @@ impl Animator<'_> {
                     self.tree,
                     self.policy,
                     self.config,
-                    self.surface,
+                    RootChrome::new(self.surface, root),
                     root,
                     main_bounds,
                     main_bounds.clamp_to(layout.bounds),
@@ -266,7 +267,8 @@ impl Animator<'_> {
                 None => self.surface.main_root,
             };
             if let Some(root) = root {
-                active |= self.animate_tree(solved, root, layout.main_bounds, edge_active)?;
+                let chrome = RootChrome::new(self.surface, &self.tree.roots[&root]);
+                active |= self.animate_tree(solved, chrome, layout.main_bounds, edge_active)?;
             }
         }
 
@@ -303,7 +305,8 @@ impl Animator<'_> {
             }
             active |= self.animate_tree(
                 &mut floating.tree,
-                floating.root,
+                RootChrome::new(self.surface, &self.tree.roots[&floating.root])
+                    .with_floating_title_bar(floating.title_bounds, floating.clip_bounds),
                 floating.content_bounds.clamp_to(floating.clip_bounds),
                 reflow,
             )?;
@@ -314,7 +317,7 @@ impl Animator<'_> {
     fn animate_tree(
         &mut self,
         tree: &mut SolvedTree,
-        root: RootId,
+        chrome: RootChrome,
         clip: LogicalRect,
         reflow: bool,
     ) -> Result<bool, DockError> {
@@ -360,7 +363,6 @@ impl Animator<'_> {
             return Ok(moving);
         }
 
-        let chrome = RootChrome::new(self.surface, &self.tree.roots[&root]);
         let mut tab_contents = BTreeMap::new();
         for tabs in &mut tree.tabs {
             if moved.contains(&tabs.node) {
@@ -388,8 +390,8 @@ impl Animator<'_> {
             Some(crate::ZoomTarget::Item(item)) => self
                 .tree
                 .item_location(item)
-                .map_or(self.tree.roots[&root].node, |loc| loc.node),
-            _ => self.tree.roots[&root].node,
+                .map_or(chrome.root_node, |loc| loc.node),
+            _ => chrome.root_node,
         };
         let mut clips = BTreeMap::new();
         self.collect_node_clips(

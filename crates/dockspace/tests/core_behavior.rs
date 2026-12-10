@@ -765,7 +765,7 @@ fn motion_spring_retarget_and_reduced_motion_preference() {
 
     // Prime initial settled frame at t = 0.
     let f0 = ds
-        .solve_frame(
+        .solve_frame_animated(
             MAIN_SURFACE,
             bounds,
             LayoutDirection::Ltr,
@@ -792,7 +792,7 @@ fn motion_spring_retarget_and_reduced_motion_preference() {
     .expect("adjust");
 
     let f1 = ds
-        .solve_frame(
+        .solve_frame_animated(
             MAIN_SURFACE,
             bounds,
             LayoutDirection::Ltr,
@@ -811,7 +811,7 @@ fn motion_spring_retarget_and_reduced_motion_preference() {
 
     // Reduced motion settles immediately!
     let f_reduced = ds
-        .solve_frame(
+        .solve_frame_animated(
             MAIN_SURFACE,
             bounds,
             LayoutDirection::Ltr,

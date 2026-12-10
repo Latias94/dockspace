@@ -363,12 +363,10 @@ impl RatatuiDockApp {
     pub fn solve(&mut self, dock_area: Rect) -> Result<SurfaceLayout, DockError> {
         self.last_dock_area = dock_area;
         let bounds = rect_to_logical(dock_area);
-        let solved = self.dockspace.solve_frame(
-            self.dockspace.primary_surface(),
-            bounds,
-            LayoutDirection::Ltr,
-            &TerminalMetrics,
-        )?;
+        let surface = self.dockspace.primary_surface();
+        let solved =
+            self.dockspace
+                .solve_frame(surface, bounds, LayoutDirection::Ltr, &TerminalMetrics)?;
         let strip_cfg = terminal_tab_strip_config();
         let mut strips = BTreeMap::new();
         for tabs in solved.all_tabs() {

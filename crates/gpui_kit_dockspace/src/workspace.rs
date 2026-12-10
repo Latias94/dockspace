@@ -2338,7 +2338,7 @@ impl DockWorkspace {
         };
 
         #[cfg(feature = "motion")]
-        let solved = self.dockspace.solve_frame(
+        let solved = self.dockspace.solve_frame_animated(
             surface,
             logical_bounds,
             self.direction,

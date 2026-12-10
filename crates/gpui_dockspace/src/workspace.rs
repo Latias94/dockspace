@@ -845,16 +845,15 @@ impl DockWorkspace {
             panels: &self.panels,
             cx,
         };
+        #[cfg(feature = "motion")]
         let mut layout = self
             .core
-            .solve_frame(
-                stamp.surface,
-                rect,
-                self.direction,
-                &metrics,
-                #[cfg(feature = "motion")]
-                motion,
-            )
+            .solve_frame_animated(stamp.surface, rect, self.direction, &metrics, motion)
+            .ok()?;
+        #[cfg(not(feature = "motion"))]
+        let mut layout = self
+            .core
+            .solve_frame(stamp.surface, rect, self.direction, &metrics)
             .ok()?;
         if let Some(dwell) = layout
             .overlay

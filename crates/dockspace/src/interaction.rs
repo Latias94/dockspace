@@ -15,9 +15,10 @@ use crate::layout::{
     TabDwellIndicator, TabGapIndicator, build_local_drop_guides, build_outer_root_guides,
     solve_surface,
 };
+use crate::model::ZoomTarget;
 #[cfg(feature = "multiview")]
 use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
-use crate::policy::{DockPolicy, LayoutConfig};
+use crate::policy::{DockPolicy, LayoutConfig, TabBarVisibility};
 #[cfg(feature = "multiview")]
 use crate::tree::Surface;
 use crate::tree::{NodeKind, WorkspaceTree};
@@ -253,25 +254,30 @@ impl DwellTimer {
         self.sampled_at = self.sampled_at.max(now);
     }
 
-    pub(crate) fn indicator(
+    pub(crate) fn can_activate(
         self,
         tree: &WorkspaceTree,
-        duration: Duration,
-    ) -> Option<TabDwellIndicator> {
-        if !is_inactive_visible_tab(tree, self.tabs_node, self.tab) {
-            return None;
-        }
+        policy: &DockPolicy,
+        zoom: Option<ZoomTarget>,
+    ) -> bool {
+        is_inactive_visible_tab(tree, self.tabs_node, self.tab)
+            && (zoom == Some(ZoomTarget::Node(self.tabs_node))
+                || policy.effective_tab_bar_visibility(active_node_item(tree, self.tabs_node))
+                    != TabBarVisibility::Hidden)
+    }
+
+    pub(crate) fn indicator(self, duration: Duration) -> TabDwellIndicator {
         let elapsed = self.sampled_at.saturating_sub(self.started);
         let progress = if duration.is_zero() {
             1.0
         } else {
             (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
         };
-        Some(TabDwellIndicator {
+        TabDwellIndicator {
             tabs_node: self.tabs_node,
             tab: self.tab,
             progress,
-        })
+        }
     }
 }
 
@@ -348,10 +354,8 @@ pub(crate) fn resolve_surface_drop(
     if let Some(slot) = tab_slot
         && slot.surface == layout.surface
         && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
-        && !is_self_drop_node(tree, excluded_source, tabs.node)
-        && (matches!(excluded_source, Some(DragSource::Tab { tabs: node, .. }) if node == tabs.node)
-            || (can_drop_at_center(tree, policy, tabs.node)
-                && can_dock_source_onto_node(tree, policy, excluded_source, tabs.node)))
+        && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
+        && layout.has_visible_tab_header(tabs.node)
         && let Some(header_bounds) = tabs.header_bounds
     {
         return (
@@ -384,58 +388,68 @@ pub(crate) fn resolve_surface_drop(
         find_leaf_in_tree(tree, policy, &fl.tree, point, excluded_source)
     } else {
         find_underlying_drop_container(tree, policy, layout, point, excluded_source)
-    };
+    }
+    .map(|(root, node, bounds, allow_center)| {
+        let affinity = can_dock_source_onto_node(tree, policy, excluded_source, node);
+        (
+            root,
+            node,
+            bounds,
+            affinity && allow_center,
+            affinity && can_split_node(tree, policy, node),
+        )
+    });
+    let outer = layout.main.as_ref().and_then(|main| {
+        let root = tree.surfaces.get(&layout.surface)?.main_root?;
+        let solved_root = main
+            .tabs
+            .first()
+            .map(|tabs| tabs.root)
+            .or_else(|| main.panes.first().map(|pane| pane.root))?;
+        (root == solved_root
+            && hovered_floating.is_none()
+            && layout.main_bounds.contains(point)
+            && !is_self_drop_node(tree, excluded_source, tree.roots.get(&root)?.node)
+            && can_split_root(tree, policy, root)
+            && can_dock_source_onto_root(tree, policy, excluded_source, root))
+        .then(|| {
+            build_outer_root_guides(
+                root,
+                layout.main_bounds,
+                &main.tabs,
+                config,
+                layout.direction,
+            )
+        })
+        .flatten()
+    });
 
     let mut clusters = Vec::new();
     let mut best_target: Option<DragTarget> = None;
     let mut best_preview: Option<LogicalRect> = None;
 
-    // Build local 5-way cluster on the hovered container, disjoint from any outer root pills.
-    if let Some((root_id, node_id, node_bounds, allow_center)) = hovered_container {
-        let allow_affinity = can_dock_source_onto_node(tree, policy, excluded_source, node_id);
-        let allow_local_center = allow_affinity && allow_center;
-        let allow_local_split = allow_affinity && can_split_node(tree, policy, node_id);
-        let has_outer = tree
-            .surfaces
-            .get(&layout.surface)
-            .is_some_and(|surface| surface.main_root == Some(root_id))
-            && !is_self_drop_root(tree, excluded_source, root_id)
-            && policy.allow_split
-            && can_dock_source_onto_root(tree, policy, excluded_source, root_id);
-        let outer = has_outer.then(|| {
-            let top_header_clearance = layout
-                .main
-                .iter()
-                .flat_map(|main| &main.tabs)
-                .filter_map(|tabs| tabs.header_bounds)
-                .filter(|header| (header.y() - layout.main_bounds.y()).abs() <= 4.0)
-                .map(LogicalRect::height)
-                .fold(0.0_f64, f64::max);
-            build_outer_root_guides(
-                root_id,
-                layout.main_bounds,
-                top_header_clearance,
-                config,
-                layout.direction,
-            )
-        });
-        let local_cluster_idx = if allow_local_center || allow_local_split {
-            let local = build_local_drop_guides(
-                node_id,
-                root_id,
-                node_bounds,
-                layout.bounds,
-                outer.as_ref().map(|(_, clearance)| *clearance),
-                config,
-                layout.direction,
-                allow_local_split,
-                allow_local_center,
-            );
-            clusters.push(local);
-            Some(0usize)
-        } else {
-            None
-        };
+    if hovered_container.is_some() || outer.is_some() {
+        let local_cluster_idx =
+            if let Some((root_id, node_id, node_bounds, allow_center, allow_split)) =
+                hovered_container
+                && (allow_center || allow_split)
+            {
+                let local = build_local_drop_guides(
+                    node_id,
+                    root_id,
+                    node_bounds,
+                    layout.bounds,
+                    outer.as_ref().map(|(_, clearance)| *clearance),
+                    config,
+                    layout.direction,
+                    allow_split,
+                    allow_center,
+                );
+                clusters.push(local);
+                Some(0usize)
+            } else {
+                None
+            };
 
         if let Some((cluster, _)) = outer {
             clusters.push(cluster);
@@ -519,6 +533,8 @@ pub(crate) fn resolve_surface_drop(
         // If no explicit guide button is hovered, apply gentle magnetic edge/center targeting
         // when pointer is directly over the container (gives instant intuitive feedback like Dear ImGui / Zed!).
         if best_target.is_none()
+            && let Some((_, node_id, node_bounds, allow_local_center, allow_local_split)) =
+                hovered_container
             && node_bounds.contains(point)
             && (allow_local_center || allow_local_split)
         {
@@ -697,11 +713,35 @@ pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node
     active_node_item(tree, node).is_none_or(|item| policy.can_drop_at_item_center(item))
 }
 
+pub(crate) fn can_drop_into_tab_gap(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: Option<DragSource>,
+    node: NodeId,
+) -> bool {
+    !policy.locked
+        && policy.allow_docking
+        && !is_self_drop_node(tree, source, node)
+        && (matches!(source, Some(DragSource::Tab { tabs, .. }) if tabs == node)
+            || (can_drop_at_center(tree, policy, node)
+                && can_dock_source_onto_node(tree, policy, source, node)))
+}
+
 pub(crate) fn can_split_node(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
     if !policy.allow_split {
         return false;
     }
     active_node_item(tree, node).is_none_or(|item| policy.can_split_item(item))
+}
+
+pub(crate) fn can_split_root(tree: &WorkspaceTree, policy: &DockPolicy, root: RootId) -> bool {
+    policy.allow_split
+        && tree.roots.get(&root).is_some_and(|root| {
+            !matches!(
+                tree.nodes.get(&root.node).map(|node| &node.kind),
+                Some(NodeKind::Tabs { .. })
+            ) || can_split_node(tree, policy, root.node)
+        })
 }
 
 pub(crate) fn can_dock_source_onto_node(
@@ -883,17 +923,20 @@ pub(crate) fn update_dwell_timer(
     tree: &WorkspaceTree,
     config: &LayoutConfig,
     current: &mut Option<DwellTimer>,
-    layout: &SurfaceLayout,
+    target: Option<DragTarget>,
     tab_slot: Option<TabDropSlot>,
     now: Duration,
 ) -> Option<Duration> {
-    if let Some(slot) = tab_slot
-        && slot.surface == layout.surface
+    if let (
+        Some(slot),
+        Some(DragTarget::TabGap {
+            surface, tabs_node, ..
+        }),
+    ) = (tab_slot, target)
+        && slot.surface == surface
+        && slot.tabs_node == tabs_node
         && let Some(hovered_key) = slot.hovered_tab
-        && layout
-            .all_tabs()
-            .any(|tabs| tabs.node == slot.tabs_node && tabs.header_bounds.is_some())
-        && is_inactive_visible_tab(tree, slot.tabs_node, hovered_key)
+        && is_inactive_visible_tab(tree, tabs_node, hovered_key)
     {
         if let Some(existing) = current
             && existing.tabs_node == slot.tabs_node
@@ -1007,7 +1050,7 @@ pub(crate) fn step_active_drag(
             tree,
             config,
             &mut drag.dwell,
-            &layout,
+            target,
             update.tab_slot,
             update.now,
         )
@@ -1049,7 +1092,10 @@ fn step_desktop_tear_off(
     desktop: &DesktopDragInput,
 ) -> Result<DragStatus, DockError> {
     let mut effects = Vec::new();
-    if policy.allow_multiview && can_float_source(tree, policy, drag.source) {
+    if policy.allow_multiview
+        && can_drag_source(tree, policy, drag.source)
+        && can_float_source(tree, policy, drag.source)
+    {
         let monitor = desktop.target_monitor();
         let bounds = propose_tear_off_bounds(desktop.cursor, drag.floating_size, monitor);
         let placement = monitor.map_or_else(

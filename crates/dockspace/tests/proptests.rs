@@ -1244,7 +1244,7 @@ proptest! {
                 }
             }
             let solved = ds
-                .solve_frame(
+                .solve_frame_animated(
                     MAIN_SURFACE,
                     bounds,
                     LayoutDirection::Ltr,
@@ -1269,7 +1269,7 @@ proptest! {
 
         // Advancing well past deadline with stable layout MUST settle completely (zero runaway loops!).
         let settled = ds
-            .solve_frame(
+            .solve_frame_animated(
                 MAIN_SURFACE,
                 last_bounds,
                 LayoutDirection::Ltr,
