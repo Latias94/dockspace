@@ -12,42 +12,47 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, ns_string};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
-use crate::coords::{
-    appkit_to_top_left_point, appkit_to_top_left_rect, top_left_to_appkit_point,
-    top_left_to_appkit_rect,
+use crate::coords::appkit::{
+    appkit_rect_top_left, appkit_to_top_left_point, appkit_to_top_left_rect,
+    top_left_to_appkit_point, top_left_to_appkit_rect,
 };
 use crate::{
-    NativeMonitor, NativeWindowKey, NativeWindowPlacement, NativeWindowState, PlatformCapabilities,
+    NativeMonitor, NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState,
+    PlatformCapabilities,
 };
 
 fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
     Some(screens.firstObject()?.frame().size.height)
 }
 
-fn desktop_rect(rect: NSRect, primary_height: f64) -> Option<PhysicalRect> {
-    appkit_to_top_left_rect(
-        (
-            rect.origin.x,
-            rect.origin.y,
-            rect.size.width,
-            rect.size.height,
-        ),
-        primary_height,
+fn rect_components(rect: NSRect) -> (f64, f64, f64, f64) {
+    (
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
     )
 }
 
-fn extract_ns_window(
-    handle: WindowHandle<'_>,
-    _mtm: MainThreadMarker,
-) -> Option<Retained<NSWindow>> {
+fn desktop_rect(rect: NSRect, primary_height: f64) -> Option<PhysicalRect> {
+    appkit_to_top_left_rect(rect_components(rect), primary_height)
+}
+
+fn extract_ns_view(handle: WindowHandle<'_>, _mtm: MainThreadMarker) -> Option<&NSView> {
     let RawWindowHandle::AppKit(h) = handle.as_raw() else {
         return None;
     };
     let view_ptr = h.ns_view.as_ptr().cast::<NSView>();
     // SAFETY: The borrowed `WindowHandle` guarantees a live `NSView` for this call.
     // The main-thread marker permits access to the view and its window on this thread.
-    let view = unsafe { view_ptr.as_ref()? };
-    view.window()
+    unsafe { view_ptr.as_ref() }
+}
+
+fn extract_ns_window(
+    handle: WindowHandle<'_>,
+    mtm: MainThreadMarker,
+) -> Option<Retained<NSWindow>> {
+    extract_ns_view(handle, mtm)?.window()
 }
 
 pub(crate) fn window_key(handle: WindowHandle<'_>) -> Option<NativeWindowKey> {
@@ -85,9 +90,8 @@ pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRe
     desktop_rect(window.frame(), primary_height)
 }
 
-pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacementSnapshot> {
     let mtm = MainThreadMarker::new()?;
-    let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
     let window = extract_ns_window(handle, mtm)?;
     let state = if window.isMiniaturized() {
         NativeWindowState::Minimized
@@ -96,8 +100,13 @@ pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowP
     } else {
         NativeWindowState::Normal
     };
-    let normal_bounds = desktop_rect(window.frame(), primary_height)?;
-    Some(NativeWindowPlacement {
+    let normal_bounds = if state == NativeWindowState::Normal {
+        primary_screen_height(&NSScreen::screens(mtm))
+            .and_then(|height| desktop_rect(window.frame(), height))
+    } else {
+        None
+    };
+    Some(NativeWindowPlacementSnapshot {
         normal_bounds,
         state,
         desktop_coordinates_are_logical: true,
@@ -107,11 +116,15 @@ pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowP
 pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
     let mtm = MainThreadMarker::new()?;
     let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
-    let window = extract_ns_window(handle, mtm)?;
-    let content = window.contentRectForFrameRect(window.frame());
-    desktop_rect(content, primary_height).map(PhysicalRect::min)
+    let view = extract_ns_view(handle, mtm)?;
+    let window = view.window()?;
+    let in_window = view.convertRect_toView(view.bounds(), None);
+    let in_screen = window.convertRectToScreen(in_window);
+    appkit_rect_top_left(rect_components(in_screen), primary_height)
 }
 
+/// Calls `setFrame:display:` for a resize or `setFrameOrigin:` for a move. Use the host's
+/// event-loop or deferred boundary after releasing the framework's `Window` and `App` borrows.
 pub(crate) fn move_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -170,6 +183,30 @@ pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> boo
     true
 }
 
+pub(crate) fn set_window_state(handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = extract_ns_window(handle, mtm) else {
+        return false;
+    };
+    if state == NativeWindowState::Minimized {
+        if !window.isMiniaturized() {
+            window.miniaturize(None);
+        }
+    } else {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        if window.isZoomed() != (state == NativeWindowState::Maximized) {
+            window.zoom(None);
+        }
+    }
+    true
+}
+
+/// Calls `setFrame:display:`. Use the host's event-loop or deferred boundary after releasing
+/// the framework's `Window` and `App` borrows.
 pub(crate) fn configure_provisional_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,

@@ -9,7 +9,7 @@ use std::ptr::null_mut;
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 use windows_sys::Win32::Foundation::{
-    FALSE, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
+    FALSE, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -21,18 +21,23 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
-    PostMessageW, SIZE_RESTORED, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetPropW, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MONITORINFOF_PRIMARY, RemovePropW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
-use windows_sys::core::BOOL;
+use windows_sys::core::{BOOL, PCWSTR};
 
 use crate::{
-    NativeMonitor, NativeWindowKey, NativeWindowPlacement, NativeWindowState, PlatformCapabilities,
+    NativeMonitor, NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState,
+    PlatformCapabilities,
 };
+
+const PASSTHROUGH_STYLE: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+const PASSTHROUGH_SNAPSHOT: PCWSTR = windows_sys::w!("DockspaceOs.PassthroughExtendedStyle");
 
 fn extract_hwnd(handle: WindowHandle<'_>) -> Option<HWND> {
     match handle.as_raw() {
@@ -126,13 +131,17 @@ fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
     )
 }
 
-/// Converts a Win32 `WINDOWPLACEMENT::rcNormalPosition` (in workspace coordinates relative to the
-/// monitor's work area) into global desktop screen coordinates.
-fn workspace_rect_to_screen(
+/// Converts `WINDOWPLACEMENT::rcNormalPosition` to screen coordinates. Win32 already gives
+/// tool-window placement in screen coordinates.
+fn placement_rect_to_screen(
     rc_normal: RECT,
     monitor_rect: RECT,
     work_rect: RECT,
+    ex_style: u32,
 ) -> Option<PhysicalRect> {
+    if ex_style & WS_EX_TOOLWINDOW != 0 {
+        return rect_to_physical(rc_normal);
+    }
     let dx = work_rect.left.saturating_sub(monitor_rect.left);
     let dy = work_rect.top.saturating_sub(monitor_rect.top);
     rect_to_physical(RECT {
@@ -181,11 +190,13 @@ pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRe
     visible_window_rect(hwnd).and_then(rect_to_physical)
 }
 
-pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacementSnapshot> {
     let hwnd = extract_hwnd(handle)?;
-    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
-    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-    // SAFETY: `wp` is properly zero-initialized with `wp.length` set to `size_of::<WINDOWPLACEMENT>()`.
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..WINDOWPLACEMENT::default()
+    };
+    // SAFETY: `wp` is a writable `WINDOWPLACEMENT` with its size set in `length`.
     if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } == 0 {
         return None;
     }
@@ -200,40 +211,34 @@ pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowP
         }
     };
     let normal_bounds = if state == NativeWindowState::Normal {
-        visible_window_rect(hwnd).and_then(rect_to_physical)?
+        visible_window_rect(hwnd).and_then(rect_to_physical)
     } else {
-        // SAFETY: `MonitorFromRect` and `GetMonitorInfoW` safely resolve monitor work area offsets.
-        let (mon_rect, work_rect) = unsafe {
-            let hmon = MonitorFromRect(&raw const wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                rcMonitor: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                rcWork: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                dwFlags: 0,
-            };
-            if !hmon.is_null() && GetMonitorInfoW(hmon, &raw mut mi) != 0 {
-                (mi.rcMonitor, mi.rcWork)
-            } else {
-                (wp.rcNormalPosition, wp.rcNormalPosition)
-            }
-        };
-        workspace_rect_to_screen(wp.rcNormalPosition, mon_rect, work_rect)?
+        extended_style(hwnd).and_then(|style| restored_bounds(wp.rcNormalPosition, style))
     };
-    Some(NativeWindowPlacement {
+    Some(NativeWindowPlacementSnapshot {
         normal_bounds,
         state,
         desktop_coordinates_are_logical: false,
     })
+}
+
+fn restored_bounds(rect: RECT, ex_style: u32) -> Option<PhysicalRect> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    if ex_style & WS_EX_TOOLWINDOW == 0 {
+        // SAFETY: `rect` is a readable `RECT` and `monitor` is writable with `cbSize` initialized.
+        let found = unsafe {
+            let hmon = MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST);
+            !hmon.is_null() && GetMonitorInfoW(hmon, &raw mut monitor) != 0
+        };
+        if !found {
+            monitor.rcMonitor = rect;
+            monitor.rcWork = rect;
+        }
+    }
+    placement_rect_to_screen(rect, monitor.rcMonitor, monitor.rcWork, ex_style)
 }
 
 pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
@@ -247,29 +252,8 @@ pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalP
     PhysicalPoint::new(f64::from(pt.x), f64::from(pt.y)).ok()
 }
 
-/// Queues an asynchronous `WM_SIZE` carrying the live client dimensions so GUI runtimes whose
-/// synchronous `WM_SIZE` callback cannot re-enter an active window borrow (for example GPUI
-/// during `Window::update` or `Render::render`) still reconcile their logical viewport size on
-/// the next message-loop turn.
-fn post_async_client_size(hwnd: HWND) {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: `client` is a valid mutable stack `RECT` out-parameter; `PostMessageW` safely
-    // validates `hwnd` and queues a standard `WM_SIZE` message without blocking.
-    unsafe {
-        if GetClientRect(hwnd, &raw mut client) != 0 {
-            let w = (client.right - client.left).max(1) as u32 & 0xFFFF;
-            let h = (client.bottom - client.top).max(1) as u32 & 0xFFFF;
-            let lparam = ((h << 16) | w) as LPARAM;
-            let _ = PostMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, lparam);
-        }
-    }
-}
-
+/// Calls `SetWindowPos`, allowing Win32 to deliver genuine resize notifications. Call on the
+/// host's event-loop boundary after releasing framework `Window` and `App` borrows.
 pub(crate) fn move_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -310,13 +294,11 @@ pub(crate) fn move_window(
     let size_flag = if outer_size.is_some() { 0 } else { SWP_NOSIZE };
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | size_flag;
     // SAFETY: `SetWindowPos` safely validates `hwnd`; `null_mut()` is ignored when `SWP_NOZORDER` is set.
-    let moved = unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, flags) != 0 };
-    if moved && outer_size.is_some() {
-        post_async_client_size(hwnd);
-    }
-    moved
+    unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, flags) != 0 }
 }
 
+/// Applies preview style and calls `SetWindowPos` for geometry and visibility. Call on the
+/// host's event-loop boundary after releasing framework `Window` and `App` borrows.
 pub(crate) fn configure_provisional_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -326,42 +308,95 @@ pub(crate) fn configure_provisional_window(
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    let ex_add = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    // SAFETY: Updating `GWL_EXSTYLE`, topmost Z-order, position, and non-activating visibility on a borrowed `HWND`.
+    let x = outer_origin.x().round() as i32;
+    let y = outer_origin.y().round() as i32;
+    let w = outer_size.width().round().max(1.0) as i32;
+    let h = outer_size.height().round().max(1.0) as i32;
+    let visibility = if visible {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    with_passthrough_style(hwnd, true, WS_EX_TOOLWINDOW, || {
+        // SAFETY: Win32 validates the window and accepts `HWND_TOPMOST` as an insert-after value.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | visibility,
+            ) != 0
+        }
+    })
+}
+
+fn extended_style(hwnd: HWND) -> Option<u32> {
+    // SAFETY: `GetWindowLongPtrW` validates `hwnd` and returns a scalar for `GWL_EXSTYLE`.
     unsafe {
         SetLastError(0);
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if current == 0 && GetLastError() != 0 {
-            return false;
-        }
-        let next = current | ex_add;
-        if next != current {
-            SetLastError(0);
-            let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
-            if previous == 0 && GetLastError() != 0 {
+        (current != 0 || GetLastError() == 0).then_some(current)
+    }
+}
+
+fn remove_passthrough_snapshot(hwnd: HWND) {
+    // SAFETY: The key is a static NUL-terminated string. The stored scalar needs no cleanup.
+    unsafe { RemovePropW(hwnd, PASSTHROUGH_SNAPSHOT) };
+}
+
+fn with_passthrough_style(
+    hwnd: HWND,
+    enabled: bool,
+    extra_style: u32,
+    update_frame: impl FnOnce() -> bool,
+) -> bool {
+    let Some(current) = extended_style(hwnd) else {
+        return false;
+    };
+    // Store the snapshot on the HWND itself so a destroyed window cannot leave an entry
+    // behind for a recycled HWND. The nonzero value encodes bits and is never dereferenced.
+    // SAFETY: The key is a static NUL-terminated string, and the returned value is opaque.
+    let saved = unsafe { GetPropW(hwnd, PASSTHROUGH_SNAPSHOT) } as usize;
+    let new_snapshot = enabled && saved == 0;
+    let next = if enabled {
+        if new_snapshot {
+            let snapshot = ((current & PASSTHROUGH_STYLE) as usize + 1) as HANDLE;
+            // SAFETY: `SetPropW` stores the scalar as opaque data under the static key.
+            if unsafe { SetPropW(hwnd, PASSTHROUGH_SNAPSHOT, snapshot) } == 0 {
                 return false;
             }
         }
-        let x = outer_origin.x().round() as i32;
-        let y = outer_origin.y().round() as i32;
-        let w = outer_size.width().round().max(1.0) as i32;
-        let h = outer_size.height().round().max(1.0) as i32;
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
+        // Layered transparency also applies to DirectComposition popups without a bitmap.
+        current | PASSTHROUGH_STYLE | extra_style
+    } else if saved == 0 {
+        return true;
+    } else {
+        (current & !PASSTHROUGH_STYLE) | ((saved - 1) as u32 & PASSTHROUGH_STYLE)
+    };
+    if next != current {
+        // SAFETY: Win32 validates `hwnd`, and `GWL_EXSTYLE` takes scalar style bits.
+        let written = unsafe {
+            SetLastError(0);
+            let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
+            previous != 0 || GetLastError() == 0
+        };
+        if !written {
+            if new_snapshot {
+                remove_passthrough_snapshot(hwnd);
+            }
             return false;
         }
-        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        let _ = ShowWindow(hwnd, cmd);
     }
-    post_async_client_size(hwnd);
+    // Keep the snapshot through a failed frame refresh so the host can retry or disable.
+    if !update_frame() {
+        return false;
+    }
+    if !enabled {
+        remove_passthrough_snapshot(hwnd);
+    }
     true
 }
 
@@ -369,48 +404,55 @@ pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bo
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    let passthrough_style = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-    // SAFETY: Reading and updating `GWL_EXSTYLE` on a borrowed `HWND` is standard Win32 usage.
+    with_passthrough_style(hwnd, passthrough, 0, || {
+        // SAFETY: Win32 validates the window and ignores the insert-after value with `SWP_NOZORDER`.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) != 0
+        }
+    })
+}
+
+fn show_window(hwnd: HWND, command: SHOW_WINDOW_CMD) -> bool {
+    // SAFETY: Both APIs take an HWND by value. `IsWindow` checks for a live window before
+    // `ShowWindow`, whose result describes previous visibility.
     unsafe {
-        SetLastError(0);
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if current == 0 && GetLastError() != 0 {
+        if IsWindow(hwnd) == 0 {
             return false;
         }
-        let next = if passthrough {
-            // Layered transparency also applies to DirectComposition popups with no
-            // redirection bitmap, without supplying a layered bitmap.
-            current | passthrough_style | WS_EX_LAYERED
-        } else {
-            current & !passthrough_style
-        };
-        if next != current {
-            SetLastError(0);
-            let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
-            if previous == 0 && GetLastError() != 0 {
-                return false;
-            }
-        }
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) != 0
+        let _ = ShowWindow(hwnd, command);
     }
+    true
 }
 
 pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
+    let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+    extract_hwnd(handle).is_some_and(|hwnd| show_window(hwnd, command))
+}
+
+pub(crate) fn set_window_state(handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-    // SAFETY: `ShowWindow` validates `hwnd` and toggles visibility without activating when `SW_SHOWNOACTIVATE` is used.
-    unsafe {
-        let _ = ShowWindow(hwnd, cmd);
+    let command = match state {
+        NativeWindowState::Normal => SW_RESTORE,
+        NativeWindowState::Minimized => SW_SHOWMINIMIZED,
+        NativeWindowState::Maximized => SW_SHOWMAXIMIZED,
+    };
+    if !show_window(hwnd, command) {
+        return false;
+    }
+    // A minimized window that was maximized first restores to maximized.
+    // SAFETY: `IsZoomed` is a scalar state query and accepts an HWND by value.
+    if state == NativeWindowState::Normal && unsafe { IsZoomed(hwnd) != 0 } {
+        return show_window(hwnd, SW_RESTORE);
     }
     true
 }
@@ -607,8 +649,8 @@ mod tests {
     use raw_window_handle::Win32WindowHandle;
     use windows_sys::Win32::Graphics::Gdi::{CombineRgn, RGN_DIFF, SetWindowRgn};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_MINIMIZE, SWP_SHOWWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
+        CreateWindowExW, DestroyWindow, MSG, PM_NOREMOVE, PeekMessageW, WM_SIZE,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
     };
 
     use super::*;
@@ -737,10 +779,7 @@ mod tests {
 
         assert!(set_hit_test_passthrough(top.handle(), false));
         assert_eq!(window_at_desktop_point(point, &[]), Some(top_key));
-        // SAFETY: The guard keeps the queried window alive.
-        let style = unsafe { GetWindowLongPtrW(top.0, GWL_EXSTYLE) } as u32;
-        assert_ne!(style & WS_EX_LAYERED, 0);
-        assert_eq!(style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE), 0);
+        assert_eq!(extended_style(top.0).unwrap() & PASSTHROUGH_STYLE, 0);
         // SAFETY: `WindowFromPoint` queries the desktop at the supplied coordinates.
         assert_eq!(unsafe { WindowFromPoint(POINT { x, y }) }, top.0);
     }
@@ -798,9 +837,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_rect_to_screen_applies_taskbar_and_secondary_monitor_offsets() {
+    fn standard_window_placement_applies_taskbar_and_secondary_monitor_offsets() {
         // Bottom taskbar: work area origin matches monitor origin (0, 0) -> no offset.
-        let bottom_bar = workspace_rect_to_screen(
+        let bottom_bar = placement_rect_to_screen(
             RECT {
                 left: 100,
                 top: 80,
@@ -819,6 +858,7 @@ mod tests {
                 right: 1920,
                 bottom: 1040,
             },
+            0,
         );
         assert_eq!(
             bottom_bar,
@@ -826,7 +866,7 @@ mod tests {
         );
 
         // Top + left taskbar (48px left, 32px top): workspace coords shift back to screen coords.
-        let top_left_bar = workspace_rect_to_screen(
+        let top_left_bar = placement_rect_to_screen(
             RECT {
                 left: 20,
                 top: 10,
@@ -845,6 +885,7 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            0,
         );
         assert_eq!(
             top_left_bar,
@@ -852,7 +893,7 @@ mod tests {
         );
 
         // Negative secondary monitor to the left of primary.
-        let neg_mon = workspace_rect_to_screen(
+        let neg_mon = placement_rect_to_screen(
             RECT {
                 left: -1200,
                 top: 50,
@@ -871,8 +912,34 @@ mod tests {
                 right: 0,
                 bottom: 1080,
             },
+            0,
         );
         assert_eq!(neg_mon, PhysicalRect::new(-1200.0, 90.0, 600.0, 500.0).ok());
+    }
+
+    #[test]
+    fn tool_window_placement_keeps_screen_coordinates_with_top_and_left_taskbars() {
+        let monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let work = RECT {
+            left: -1872,
+            top: 32,
+            ..monitor
+        };
+        let normal = RECT {
+            left: -1200,
+            top: 50,
+            right: -600,
+            bottom: 550,
+        };
+        assert_eq!(
+            placement_rect_to_screen(normal, monitor, work, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
+            PhysicalRect::new(-1200.0, 50.0, 600.0, 500.0).ok(),
+        );
     }
 
     #[test]
@@ -921,9 +988,8 @@ mod tests {
     }
 
     #[test]
-    fn minimized_hwnd_never_leaks_iconic_coords_and_provisional_sets_toolwindow_topmost() {
-        // Create a real overlapped window, minimize it, and verify `window_outer_bounds` returns
-        // `None` (never `-32000, -32000`) while `window_placement` reports `Minimized` with sane normal bounds.
+    fn native_window_state_changes_keep_restored_bounds() {
+        // SAFETY: `BUTTON` is a built-in class and the window has no parent or creation data.
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -945,11 +1011,18 @@ mod tests {
             return;
         }
         let guard = TestWindow(hwnd);
-        // SAFETY: `guard` owns `hwnd`.
-        unsafe {
-            let _ = ShowWindow(guard.0, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(guard.0, SW_MINIMIZE);
-        }
+        assert!(set_window_state(
+            guard.handle(),
+            NativeWindowState::Maximized
+        ));
+        assert_eq!(
+            window_placement(guard.handle()).unwrap().state,
+            NativeWindowState::Maximized
+        );
+        assert!(set_window_state(
+            guard.handle(),
+            NativeWindowState::Minimized
+        ));
         assert_eq!(
             window_outer_bounds(guard.handle()),
             None,
@@ -958,29 +1031,83 @@ mod tests {
         let placement = window_placement(guard.handle()).expect("placement on minimized hwnd");
         assert_eq!(placement.state, NativeWindowState::Minimized);
         assert!(!placement.desktop_coordinates_are_logical);
+        let normal = placement
+            .normal_bounds
+            .expect("Win32 keeps restored bounds");
         assert!(
-            placement.normal_bounds.x() > -10_000.0 && placement.normal_bounds.y() > -10_000.0,
-            "normal_bounds must reflect restored placement, not -32000: {:?}",
-            placement.normal_bounds
+            normal.x() > -10_000.0 && normal.y() > -10_000.0,
+            "unexpected restored placement {normal:?}"
         );
+        assert!(set_window_state(guard.handle(), NativeWindowState::Normal));
+        assert_eq!(
+            window_placement(guard.handle()).unwrap().state,
+            NativeWindowState::Normal
+        );
+    }
 
-        // Verify `configure_provisional_window` applies WS_EX_TOOLWINDOW + WS_EX_TOPMOST + passthrough.
+    #[test]
+    fn provisional_window_restores_preexisting_styles_across_repeated_configuration() {
+        let original = WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        let Some(popup) = TestWindow::new(original, 50, 50) else {
+            return;
+        };
+        let origin = PhysicalPoint::new(120.0, 90.0).unwrap();
+        let size = PhysicalSize::new(240.0, 160.0).unwrap();
+        for visible in [true, false] {
+            assert!(configure_provisional_window(
+                popup.handle(),
+                origin,
+                size,
+                visible
+            ));
+            // SAFETY: `popup` owns the live HWND for this visibility query.
+            assert_eq!(unsafe { IsWindowVisible(popup.0) != 0 }, visible);
+        }
+        let preview_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        assert_eq!(
+            extended_style(popup.0).unwrap() & (preview_style | PASSTHROUGH_STYLE),
+            preview_style | PASSTHROUGH_STYLE,
+        );
+        assert!(set_hit_test_passthrough(popup.handle(), false));
+        assert!(set_hit_test_passthrough(popup.handle(), false));
+        assert_eq!(
+            extended_style(popup.0).unwrap() & (preview_style | PASSTHROUGH_STYLE),
+            preview_style | original,
+        );
+    }
+
+    #[test]
+    fn positioning_leaves_resize_delivery_to_win32() {
         let Some(popup) = TestWindow::new(0, 50, 50) else {
             return;
         };
-        let ok = configure_provisional_window(
+        let origin = PhysicalPoint::new(120.0, 90.0).unwrap();
+        let size = PhysicalSize::new(240.0, 160.0).unwrap();
+        assert!(move_window(popup.handle(), origin, Some(size)));
+        assert!(configure_provisional_window(
             popup.handle(),
-            PhysicalPoint::new(120.0, 90.0).unwrap(),
-            PhysicalSize::new(240.0, 160.0).unwrap(),
-            false,
-        );
-        assert!(ok);
-        // SAFETY: `popup` owns `popup.0`.
-        let ex_style = unsafe { GetWindowLongPtrW(popup.0, GWL_EXSTYLE) } as u32;
-        assert_ne!(ex_style & WS_EX_TOOLWINDOW, 0);
-        assert_ne!(ex_style & WS_EX_TOPMOST, 0);
-        assert_ne!(ex_style & WS_EX_LAYERED, 0);
-        assert_ne!(ex_style & WS_EX_TRANSPARENT, 0);
-        assert_ne!(ex_style & WS_EX_NOACTIVATE, 0);
+            origin,
+            size,
+            false
+        ));
+        let mut message = MSG::default();
+        // SAFETY: `message` is a writable `MSG` and the filter refers to an owned window.
+        let queued =
+            unsafe { PeekMessageW(&raw mut message, popup.0, WM_SIZE, WM_SIZE, PM_NOREMOVE) };
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn setting_visibility_rejects_a_destroyed_hwnd() {
+        let Some(window) = TestWindow::new(0, 0, 0) else {
+            return;
+        };
+        let raw = window.handle().as_raw();
+        drop(window);
+        // SAFETY: Win32 window IDs are opaque values. The visibility helper checks validity
+        // with `IsWindow` and does not dereference the ID or a borrowed native object.
+        let stale = unsafe { WindowHandle::borrow_raw(raw) };
+        assert!(!set_window_visible(stale, true));
+        assert!(!set_window_visible(stale, false));
     }
 }

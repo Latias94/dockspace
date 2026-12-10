@@ -17,12 +17,13 @@
 //!
 //! - **Windows (Win32)**: full support (`GetCursorPos`, `SetWindowPos`, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`,
 //!   `EnumWindows` Z-order hit-testing, `EnumDisplayMonitors` + `GetDpiForMonitor`).
-//! - **macOS (`AppKit`)**: full support (`NSEvent::mouseLocation`, `NSWindow::setFrameOrigin`,
+//! - **macOS (`AppKit`)**: full support (`NSEvent::mouseLocation`, `NSWindow::setFrame:display:`,
 //!   `setIgnoresMouseEvents`, `windowNumberAtPoint:belowWindowWithWindowNumber:`, `NSScreen`).
 //!   `AppKit` entry points require the main thread. Off-thread queries return `None` or an
 //!   empty monitor list, and mutations return `false`.
-//! - **Linux X11 (`feature = "x11"`)**: full support (`query_pointer`, `configure_window`,
-//!   `XShape` 1.1 empty input region, `QueryTree`, `RandR`).
+//! - **Linux X11 (`feature = "x11"`)**: desktop operations use the X screen selected by `DISPLAY`.
+//!   Pass only window handles from that display to the free functions. Use `X11Display` for
+//!   an explicit display and screen instead.
 //! - **Wayland / WASM / other**: reports [`PlatformCapabilities::default()`],
 //!   so hosts gracefully fall back to contained floating and programmatic pop-out windows.
 
@@ -31,7 +32,7 @@
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize};
 use raw_window_handle::WindowHandle;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, feature = "x11"), test))]
 mod coords;
 
 #[cfg(target_os = "windows")]
@@ -42,6 +43,9 @@ mod macos;
 
 #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
 mod x11;
+
+#[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+pub use x11::X11Display;
 
 /// Opaque copyable identity for a native OS window handle (HWND / `NSWindow` number / X11 XID).
 ///
@@ -159,7 +163,7 @@ pub fn desktop_cursor_position() -> Option<PhysicalPoint> {
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::desktop_cursor_position()
+        x11::DEFAULT_DISPLAY.desktop_cursor_position()
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -194,9 +198,37 @@ pub struct NativeWindowPlacement {
     pub desktop_coordinates_are_logical: bool,
 }
 
-/// Returns the borrowed window's durable desktop placement and presentation state.
+/// Durable desktop placement with the current state and any available restored geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeWindowPlacementSnapshot {
+    /// Restored outer bounds in desktop coordinates, when the platform can provide them.
+    /// Keep the last known normal bounds when this field is `None`.
+    pub normal_bounds: Option<PhysicalRect>,
+    /// Current OS presentation state.
+    pub state: NativeWindowState,
+    /// `true` for `AppKit` logical points, `false` for Win32 and X11 physical pixels.
+    pub desktop_coordinates_are_logical: bool,
+}
+
+/// Returns the borrowed window's presentation state together with its restored bounds.
+///
+/// Returns `None` when restored geometry is unavailable. Use [`window_placement_snapshot`] to
+/// read the state in this case and retain previously saved normal bounds.
 #[must_use]
 pub fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+    let snapshot = window_placement_snapshot(handle)?;
+    Some(NativeWindowPlacement {
+        normal_bounds: snapshot.normal_bounds?,
+        state: snapshot.state,
+        desktop_coordinates_are_logical: snapshot.desktop_coordinates_are_logical,
+    })
+}
+
+/// Returns the borrowed window's state even when its restored bounds are unavailable.
+#[must_use]
+pub fn window_placement_snapshot(
+    handle: WindowHandle<'_>,
+) -> Option<NativeWindowPlacementSnapshot> {
     #[cfg(target_os = "windows")]
     {
         win32::window_placement(handle)
@@ -207,7 +239,7 @@ pub fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacemen
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::window_placement(handle)
+        x11::DEFAULT_DISPLAY.window_placement_snapshot(handle)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -234,7 +266,7 @@ pub fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::window_outer_bounds(handle)
+        x11::DEFAULT_DISPLAY.window_outer_bounds(handle)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -260,7 +292,7 @@ pub fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::window_client_origin(handle)
+        x11::DEFAULT_DISPLAY.window_client_origin(handle)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -274,6 +306,10 @@ pub fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
 }
 
 /// Moves and optionally resizes a borrowed OS window in desktop units without activating it.
+///
+/// Call on the host's event-loop or deferred boundary after releasing framework `Window` and
+/// `App` borrows. Win32 `SetWindowPos` and `AppKit`'s `setFrame:display:` or `setFrameOrigin:`
+/// can synchronously invoke the framework's resize or move callbacks.
 pub fn move_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -289,7 +325,7 @@ pub fn move_window(
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::move_window(handle, outer_origin, outer_size)
+        x11::DEFAULT_DISPLAY.move_window(handle, outer_origin, outer_size)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -303,6 +339,9 @@ pub fn move_window(
 }
 
 /// Toggles pointer hit-test passthrough and non-activating style on a provisional preview window.
+///
+/// On Win32, call on the window's event-loop thread after releasing framework window borrows.
+/// Disabling restores the window's passthrough-related extended style bits from before enabling.
 pub fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -314,7 +353,7 @@ pub fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> 
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::set_hit_test_passthrough(handle, passthrough)
+        x11::DEFAULT_DISPLAY.set_hit_test_passthrough(handle, passthrough)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -339,7 +378,7 @@ pub fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::set_window_visible(handle, visible)
+        x11::DEFAULT_DISPLAY.set_window_visible(handle, visible)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -352,9 +391,41 @@ pub fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
     }
 }
 
+/// Requests a normal, minimized, or maximized presentation for an existing native window.
+///
+/// Call on the host's event-loop or deferred boundary after releasing framework window borrows.
+/// Returns `true` when the request was issued. A window manager may apply the state asynchronously.
+pub fn set_window_state(handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_window_state(handle, state)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_state(handle, state)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    {
+        x11::DEFAULT_DISPLAY.set_window_state(handle, state)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), feature = "x11")
+    )))]
+    {
+        let _ = (handle, state);
+        false
+    }
+}
+
 /// Configures a provisional live tear-off preview window as click-through, non-activating,
 /// elevated above sibling windows (and visible across macOS Spaces / fullscreen), positioned at
 /// `(outer_origin, outer_size)`, and shown or hidden without stealing activation focus.
+///
+/// Call on the host's event-loop or deferred boundary after releasing framework `Window` and
+/// `App` borrows. Win32 `SetWindowPos` and `AppKit`'s `setFrame:display:` can synchronously
+/// invoke the framework's resize or move callbacks.
 pub fn configure_provisional_window(
     handle: WindowHandle<'_>,
     outer_origin: PhysicalPoint,
@@ -371,7 +442,7 @@ pub fn configure_provisional_window(
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::configure_provisional_window(handle, outer_origin, outer_size, visible)
+        x11::DEFAULT_DISPLAY.configure_provisional_window(handle, outer_origin, outer_size, visible)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -403,7 +474,7 @@ pub fn window_at_desktop_point(
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::window_at_desktop_point(point, exclude)
+        x11::DEFAULT_DISPLAY.window_at_desktop_point(point, exclude)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -444,7 +515,7 @@ pub fn native_monitors() -> Vec<NativeMonitor> {
     }
     #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
     {
-        x11::native_monitors()
+        x11::DEFAULT_DISPLAY.native_monitors()
     }
     #[cfg(not(any(
         target_os = "windows",

@@ -8,23 +8,55 @@ use raw_window_handle::{RawWindowHandle, WindowHandle};
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
 use x11rb::errors::{ConnectionError, ReplyError};
+use x11rb::properties::WmSizeHints;
 use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, GetGeometryReply,
-    GetPropertyReply, MapState, Rectangle, StackMode, Timestamp, Window,
+    Atom, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _,
+    EventMask, GetGeometryReply, GetPropertyReply, Gravity, MapState, Rectangle, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
 
+use crate::coords::x11::{expand_client_bounds, outer_to_client_size, output_work_area};
 use crate::{
-    NativeMonitor, NativeWindowKey, NativeWindowPlacement, NativeWindowState, PlatformCapabilities,
+    NativeMonitor, NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState,
+    PlatformCapabilities,
 };
+
+const ICCCM_ICONIC_STATE: u32 = 3;
+const MAXIMIZED_HORZ: &[u8] = b"_NET_WM_STATE_MAXIMIZED_HORZ";
+const MAXIMIZED_VERT: &[u8] = b"_NET_WM_STATE_MAXIMIZED_VERT";
+
+#[derive(Clone, Copy)]
+enum ShapeSupport {
+    Unavailable,
+    Bounding,
+    Input,
+}
+
+impl ShapeSupport {
+    fn from_version(major: u16, minor: u16) -> Self {
+        match (major, minor) {
+            (1, 1..) | (2.., _) => Self::Input,
+            (1, 0) => Self::Bounding,
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn hit_test_kinds(self) -> &'static [SK] {
+        match self {
+            Self::Unavailable => &[],
+            Self::Bounding => &[SK::BOUNDING],
+            Self::Input => &[SK::BOUNDING, SK::INPUT],
+        }
+    }
+}
 
 struct X11Connection {
     conn: RustConnection,
     screen_num: usize,
-    input_shape: Option<bool>,
+    shape: Option<ShapeSupport>,
 }
 
 impl X11Connection {
@@ -32,39 +64,83 @@ impl X11Connection {
         self.conn.setup().roots[self.screen_num].root
     }
 
-    fn shape_supports_input(&mut self) -> Result<bool, ReplyError> {
-        if let Some(supported) = self.input_shape {
-            return Ok(supported);
+    fn shape_support(&mut self) -> Result<ShapeSupport, ReplyError> {
+        if let Some(support) = self.shape {
+            return Ok(support);
         }
-        let supported = optional_reply(shape::query_version(&self.conn))?
-            .is_some_and(|version| (version.major_version, version.minor_version) >= (1, 1));
-        self.input_shape = Some(supported);
-        Ok(supported)
+        let support = optional_reply(shape::query_version(&self.conn))?
+            .map_or(ShapeSupport::Unavailable, |version| {
+                ShapeSupport::from_version(version.major_version, version.minor_version)
+            });
+        self.shape = Some(support);
+        Ok(support)
     }
 }
 
-static CONNECTION: Mutex<Option<X11Connection>> = Mutex::new(None);
+/// A connection to an explicitly selected X11 display and screen.
+///
+/// Coordinates are relative to the selected X screen's root. Supply only window handles and keys
+/// from this X server. They contain numeric XIDs, which can collide across different servers.
+pub struct X11Display {
+    name: Option<String>,
+    connection: Mutex<Option<X11Connection>>,
+}
 
-fn with_connection<T>(
-    operation: impl FnOnce(&mut X11Connection) -> Result<T, ReplyError>,
-) -> Option<T> {
-    let mut cached = CONNECTION.lock().ok()?;
-    if cached.is_none() {
-        let (conn, screen_num) = RustConnection::connect(None).ok()?;
-        *cached = Some(X11Connection {
-            conn,
-            screen_num,
-            input_shape: None,
-        });
+pub(crate) static DEFAULT_DISPLAY: X11Display = X11Display {
+    name: None,
+    connection: Mutex::new(None),
+};
+
+impl X11Display {
+    /// Opens a display name including its optional screen number, for example `:0.1`.
+    #[must_use]
+    pub fn connect(name: &str) -> Option<Self> {
+        let display = Self {
+            name: Some(name.to_owned()),
+            connection: Mutex::new(None),
+        };
+        display.with_connection(|_| Ok(()))?;
+        Some(display)
     }
-    // Receiving replies and checking void cookies flush the connection. Invalidate a failed
-    // transport so the next call reconnects without replaying operations on stale XIDs.
-    let result = operation(cached.as_mut()?);
-    if matches!(&result, Err(ReplyError::ConnectionError(err)) if !matches!(err, ConnectionError::UnsupportedExtension))
-    {
-        *cached = None;
+
+    fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut X11Connection) -> Result<T, ReplyError>,
+    ) -> Option<T> {
+        let mut cached = self.connection.lock().ok()?;
+        if cached.is_none() {
+            let (conn, screen_num) = RustConnection::connect(self.name.as_deref()).ok()?;
+            *cached = Some(X11Connection {
+                conn,
+                screen_num,
+                shape: None,
+            });
+        }
+        // Drop a failed transport without replaying requests on potentially stale XIDs.
+        let result = operation(cached.as_mut()?);
+        if matches!(&result, Err(ReplyError::ConnectionError(err)) if !matches!(err, ConnectionError::UnsupportedExtension))
+        {
+            *cached = None;
+        }
+        result.ok()
     }
-    result.ok()
+
+    fn with_window<T>(
+        &self,
+        handle: WindowHandle<'_>,
+        operation: impl FnOnce(&mut X11Connection, Window, &GetGeometryReply) -> Result<T, ReplyError>,
+    ) -> Option<T> {
+        let window = extract_x11_window(handle)?;
+        self.with_connection(|x11| {
+            let geometry = x11.conn.get_geometry(window)?.reply()?;
+            let root = x11.root();
+            if geometry.root != root || window == root {
+                return Ok(None);
+            }
+            operation(x11, window, &geometry).map(Some)
+        })
+        .flatten()
+    }
 }
 
 fn optional_reply<T: TryParse>(
@@ -82,7 +158,7 @@ fn optional_reply<T: TryParse>(
 
 fn extract_x11_window(handle: WindowHandle<'_>) -> Option<Window> {
     match handle.as_raw() {
-        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok().filter(|id| *id != x11rb::NONE),
         RawWindowHandle::Xcb(h) => Some(h.window.get()),
         _ => None,
     }
@@ -101,53 +177,56 @@ pub(crate) fn capabilities() -> PlatformCapabilities {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return PlatformCapabilities::default();
     }
-    with_connection(|x11| {
-        Ok(PlatformCapabilities {
-            desktop_cursor: true,
-            window_move: true,
-            passthrough: x11.shape_supports_input()?,
-            z_order_hit_test: true,
-            monitor_work_areas: true,
-            desktop_coordinates_are_logical: false,
+    DEFAULT_DISPLAY.capabilities()
+}
+
+impl X11Display {
+    /// Reports capabilities within this X screen, excluding any non-X11 desktop windows.
+    #[must_use]
+    pub fn capabilities(&self) -> PlatformCapabilities {
+        self.with_connection(|x11| {
+            Ok(PlatformCapabilities {
+                desktop_cursor: true,
+                window_move: true,
+                passthrough: matches!(x11.shape_support()?, ShapeSupport::Input),
+                z_order_hit_test: true,
+                monitor_work_areas: true,
+                desktop_coordinates_are_logical: false,
+            })
         })
-    })
-    .unwrap_or_default()
+        .unwrap_or_default()
+    }
+
+    /// Returns the pointer position within this X screen, or `None` if it is on another screen.
+    #[must_use]
+    pub fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
+        self.with_connection(|x11| {
+            let reply = x11.conn.query_pointer(x11.root())?.reply()?;
+            if !reply.same_screen {
+                return Ok(None);
+            }
+            Ok(PhysicalPoint::new(f64::from(reply.root_x), f64::from(reply.root_y)).ok())
+        })
+        .flatten()
+    }
 }
 
-pub(crate) fn desktop_cursor_position() -> Option<PhysicalPoint> {
-    with_connection(|x11| {
-        let reply = x11.conn.query_pointer(x11.root())?.reply()?;
-        Ok(PhysicalPoint::new(f64::from(reply.root_x), f64::from(reply.root_y)).ok())
-    })
-    .flatten()
-}
-
-fn client_geometry(
+fn client_origin(
     conn: &RustConnection,
     window: Window,
-) -> Result<Option<(PhysicalPoint, GetGeometryReply)>, ReplyError> {
-    let geom = conn.get_geometry(window)?.reply()?;
-    let translated = conn
-        .translate_coordinates(window, geom.root, 0, 0)?
-        .reply()?;
-    let origin = PhysicalPoint::new(f64::from(translated.dst_x), f64::from(translated.dst_y)).ok();
-    Ok(origin.map(|origin| (origin, geom)))
+    root: Window,
+) -> Result<Option<PhysicalPoint>, ReplyError> {
+    let translated = conn.translate_coordinates(window, root, 0, 0)?.reply()?;
+    if !translated.same_screen {
+        return Ok(None);
+    }
+    Ok(PhysicalPoint::new(f64::from(translated.dst_x), f64::from(translated.dst_y)).ok())
 }
 
-fn expand_client_bounds(
-    client: PhysicalRect,
-    [left, right, top, bottom]: [u32; 4],
-) -> Option<PhysicalRect> {
-    PhysicalRect::new(
-        client.x() - f64::from(left),
-        client.y() - f64::from(top),
-        client.width() + f64::from(left) + f64::from(right),
-        client.height() + f64::from(top) + f64::from(bottom),
-    )
-    .ok()
-}
-
-fn frame_extents(conn: &RustConnection, window: Window) -> Result<Option<[u32; 4]>, ReplyError> {
+fn net_frame_extents(
+    conn: &RustConnection,
+    window: Window,
+) -> Result<Option<[u32; 4]>, ReplyError> {
     let prop = named_property(
         conn,
         window,
@@ -156,18 +235,91 @@ fn frame_extents(conn: &RustConnection, window: Window) -> Result<Option<[u32; 4
         0,
         4,
     )?;
-    Ok(prop.and_then(|prop| {
-        if prop.bytes_after != 0 {
-            return None;
+    Ok(prop.and_then(|prop| fixed_cardinals(&prop)))
+}
+
+fn fixed_cardinals<const N: usize>(prop: &GetPropertyReply) -> Option<[u32; N]> {
+    if prop.bytes_after != 0 || prop.value_len as usize != N {
+        return None;
+    }
+    let mut values = prop.value32()?;
+    let mut result = [0; N];
+    for slot in &mut result {
+        *slot = values.next()?;
+    }
+    Some(result)
+}
+
+fn frame_extents(
+    conn: &RustConnection,
+    window: Window,
+    geom: &GetGeometryReply,
+    unframed: bool,
+) -> Result<[u32; 4], ReplyError> {
+    let border = [u32::from(geom.border_width); 4];
+    if unframed {
+        return Ok(border);
+    }
+    if let Some(extents) = net_frame_extents(conn, window)? {
+        return Ok(extents);
+    }
+    let mut frame = window;
+    for _ in 0..32 {
+        let tree = conn.query_tree(frame)?.reply()?;
+        if tree.root != geom.root || tree.parent == x11rb::NONE {
+            break;
         }
-        let mut values = prop.value32()?;
-        Some([
-            values.next()?,
-            values.next()?,
-            values.next()?,
-            values.next()?,
-        ])
-    }))
+        if tree.parent == geom.root {
+            if frame == window {
+                break;
+            }
+            let frame_geom = conn.get_geometry(frame)?.reply()?;
+            let client = conn.translate_coordinates(window, frame, 0, 0)?.reply()?;
+            let frame_border = i32::from(frame_geom.border_width);
+            let x = i32::from(client.dst_x);
+            let y = i32::from(client.dst_y);
+            let extents = [
+                x + frame_border,
+                i32::from(frame_geom.width) + frame_border - x - i32::from(geom.width),
+                y + frame_border,
+                i32::from(frame_geom.height) + frame_border - y - i32::from(geom.height),
+            ];
+            if client.same_screen && extents.iter().all(|&extent| extent >= 0) {
+                return Ok(extents.map(|extent| extent as u32));
+            }
+            break;
+        }
+        frame = tree.parent;
+    }
+    Ok(border)
+}
+
+fn managed_request_origin(
+    outer: PhysicalPoint,
+    [left, right, top, bottom]: [u32; 4],
+    border: u16,
+    gravity: Gravity,
+) -> (i32, i32) {
+    let border = f64::from(border);
+    let width = f64::from(left) + f64::from(right);
+    let height = f64::from(top) + f64::from(bottom);
+    // Invert the EWMH window-gravity reference-point table for the desired frame.
+    let (dx, dy) = match gravity {
+        Gravity::NORTH => (width / 2.0, border),
+        Gravity::NORTH_EAST => (width - border, border),
+        Gravity::WEST => (border, height / 2.0),
+        Gravity::CENTER => (width / 2.0, height / 2.0),
+        Gravity::EAST => (width - border, height / 2.0),
+        Gravity::SOUTH_WEST => (border, height - border),
+        Gravity::SOUTH => (width / 2.0, height - border),
+        Gravity::SOUTH_EAST => (width - border, height - border),
+        Gravity::STATIC => (f64::from(left), f64::from(top)),
+        _ => (border, border),
+    };
+    (
+        (outer.x() + dx).round() as i32,
+        (outer.y() + dy).round() as i32,
+    )
 }
 
 fn parse_net_wm_state(
@@ -188,7 +340,8 @@ fn parse_net_wm_state(
 }
 
 fn net_wm_state(conn: &RustConnection, window: Window) -> Result<NativeWindowState, ReplyError> {
-    let Some(prop) = named_property(conn, window, b"_NET_WM_STATE", AtomEnum::ATOM, 0, 32)? else {
+    let Some(prop) = named_property(conn, window, b"_NET_WM_STATE", AtomEnum::ATOM, 0, u32::MAX)?
+    else {
         return Ok(NativeWindowState::Normal);
     };
     let states: Vec<Atom> = prop.value32().map(Iterator::collect).unwrap_or_default();
@@ -196,16 +349,53 @@ fn net_wm_state(conn: &RustConnection, window: Window) -> Result<NativeWindowSta
         return Ok(NativeWindowState::Normal);
     }
     let hidden = named_atom(conn, b"_NET_WM_STATE_HIDDEN")?;
-    let max_h = named_atom(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
-    let max_v = named_atom(conn, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+    let max_h = named_atom(conn, MAXIMIZED_HORZ)?;
+    let max_v = named_atom(conn, MAXIMIZED_VERT)?;
     Ok(parse_net_wm_state(&states, hidden, max_h, max_v))
+}
+
+fn presentation_state(
+    net_state: NativeWindowState,
+    wm_state: Option<u32>,
+    map_state: MapState,
+) -> NativeWindowState {
+    if wm_state == Some(ICCCM_ICONIC_STATE) || map_state != MapState::VIEWABLE {
+        NativeWindowState::Minimized
+    } else {
+        net_state
+    }
+}
+
+fn icccm_window_state(conn: &RustConnection, window: Window) -> Result<Option<u32>, ReplyError> {
+    let Some(atom) = named_atom(conn, b"WM_STATE")? else {
+        return Ok(None);
+    };
+    Ok(
+        optional_reply(conn.get_property(false, window, atom, atom, 0, 2))?
+            .filter(|prop| prop.type_ == atom)
+            .and_then(|prop| prop.value32()?.next()),
+    )
+}
+
+fn window_state(
+    conn: &RustConnection,
+    window: Window,
+    map_state: MapState,
+) -> Result<NativeWindowState, ReplyError> {
+    Ok(presentation_state(
+        net_wm_state(conn, window)?,
+        icccm_window_state(conn, window)?,
+        map_state,
+    ))
 }
 
 fn raw_outer_bounds(
     conn: &RustConnection,
     window: Window,
+    geom: &GetGeometryReply,
+    override_redirect: bool,
 ) -> Result<Option<PhysicalRect>, ReplyError> {
-    let Some((origin, geom)) = client_geometry(conn, window)? else {
+    let Some(origin) = client_origin(conn, window, geom.root)? else {
         return Ok(None);
     };
     let client = PhysicalRect::new(
@@ -214,136 +404,295 @@ fn raw_outer_bounds(
         f64::from(geom.width),
         f64::from(geom.height),
     );
-    let extents = frame_extents(conn, window)?.unwrap_or([u32::from(geom.border_width); 4]);
+    let extents = frame_extents(conn, window, geom, override_redirect)?;
     Ok(client
         .ok()
         .and_then(|client| expand_client_bounds(client, extents)))
 }
 
-pub(crate) fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
-    let window = extract_x11_window(handle)?;
-    with_connection(|x11| {
-        if net_wm_state(&x11.conn, window)? == NativeWindowState::Minimized {
-            return Ok(None);
-        }
-        raw_outer_bounds(&x11.conn, window)
-    })
-    .flatten()
+fn request_window_manager(
+    conn: &RustConnection,
+    root: Window,
+    window: Window,
+    message: Atom,
+    data: [u32; 5],
+) -> Result<(), ReplyError> {
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ClientMessageEvent::new(32, window, message, data),
+    )?
+    .check()
 }
 
-pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
-    let window = extract_x11_window(handle)?;
-    with_connection(|x11| {
-        let state = net_wm_state(&x11.conn, window)?;
-        let Some(normal_bounds) = raw_outer_bounds(&x11.conn, window)? else {
-            return Ok(None);
-        };
-        Ok(Some(NativeWindowPlacement {
-            normal_bounds,
-            state,
-            desktop_coordinates_are_logical: false,
-        }))
-    })
-    .flatten()
+fn moveresize_atom(conn: &RustConnection, root: Window) -> Result<Option<Atom>, ReplyError> {
+    let Some(atom) = named_atom(conn, b"_NET_MOVERESIZE_WINDOW")? else {
+        return Ok(None);
+    };
+    let supported = named_property(conn, root, b"_NET_SUPPORTED", AtomEnum::ATOM, 0, u32::MAX)?;
+    Ok(supported
+        .as_ref()
+        .and_then(GetPropertyReply::value32)
+        .is_some_and(|mut atoms| atoms.any(|supported| supported == atom))
+        .then_some(atom))
 }
 
-pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
-    let window = extract_x11_window(handle)?;
-    with_connection(|x11| client_geometry(&x11.conn, window))
-        .flatten()
-        .map(|(origin, _)| origin)
+fn configure_geometry(origin: (i32, i32), client_size: Option<(u32, u32)>) -> ConfigureWindowAux {
+    let aux = ConfigureWindowAux::new().x(origin.0).y(origin.1);
+    if let Some((width, height)) = client_size {
+        aux.width(width).height(height)
+    } else {
+        aux
+    }
 }
 
-pub(crate) fn move_window(
-    handle: WindowHandle<'_>,
+fn position_window(
+    conn: &RustConnection,
+    window: Window,
+    geom: &GetGeometryReply,
     outer_origin: PhysicalPoint,
     outer_size: Option<PhysicalSize>,
-) -> bool {
-    let Some(win) = extract_x11_window(handle) else {
-        return false;
-    };
-    let mut aux = ConfigureWindowAux::new()
-        .x(outer_origin.x().round() as i32)
-        .y(outer_origin.y().round() as i32);
-    if let Some(size) = outer_size {
-        aux = aux
-            .width(size.width().round().max(1.0) as u32)
-            .height(size.height().round().max(1.0) as u32);
+    raise: bool,
+) -> Result<bool, ReplyError> {
+    let attrs = conn.get_window_attributes(window)?.reply()?;
+    // A newly created, unmapped window has not been adopted by the window manager yet.
+    let direct = attrs.override_redirect
+        || (attrs.map_state == MapState::UNMAPPED && icccm_window_state(conn, window)?.is_none());
+    let extents = frame_extents(conn, window, geom, direct)?;
+    let client_size = outer_size.map(|size| outer_to_client_size(size, extents));
+    if !direct && let Some(atom) = moveresize_atom(conn, geom.root)? {
+        let (x, y) = managed_request_origin(
+            outer_origin,
+            extents,
+            geom.border_width,
+            Gravity::NORTH_WEST,
+        );
+        // EWMH flags specify x/y, optional width/height, and application as the source.
+        let (size_flags, width, height) = client_size.map_or((0, 0, 0), |(width, height)| {
+            ((1 << 10) | (1 << 11), width, height)
+        });
+        let flags = u32::from(Gravity::NORTH_WEST) | (1 << 8) | (1 << 9) | size_flags | (1 << 12);
+        request_window_manager(
+            conn,
+            geom.root,
+            window,
+            atom,
+            [flags, x as u32, y as u32, width, height],
+        )?;
+        if raise {
+            conn.configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?
+            .check()?;
+        }
+        return Ok(true);
     }
-    with_connection(|x11| x11.conn.configure_window(win, &aux)?.check()).is_some()
-}
-
-pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
-    let Some(win) = extract_x11_window(handle) else {
-        return false;
-    };
-    with_connection(|x11| {
-        if !x11.shape_supports_input()? {
+    let origin = if !direct
+        && conn
+            .get_window_attributes(geom.root)?
+            .reply()?
+            .all_event_masks
+            .contains(EventMask::SUBSTRUCTURE_REDIRECT)
+    {
+        let gravity = WmSizeHints::get_normal_hints(conn, window)?
+            .reply()?
+            .and_then(|hints| hints.win_gravity)
+            .unwrap_or(Gravity::NORTH_WEST);
+        managed_request_origin(outer_origin, extents, geom.border_width, gravity)
+    } else {
+        // Direct ConfigureWindow positions relative to the parent, not the desktop.
+        if conn.query_tree(window)?.reply()?.parent != geom.root {
             return Ok(false);
         }
-        let request = if passthrough {
-            shape::rectangles(
-                &x11.conn,
-                SO::SET,
-                SK::INPUT,
-                ClipOrdering::UNSORTED,
-                win,
-                0,
-                0,
-                &[],
-            )
-        } else {
-            shape::mask(&x11.conn, SO::SET, SK::INPUT, win, 0, 0, x11rb::NONE)
-        };
-        request?.check()?;
-        Ok(true)
-    })
-    .unwrap_or(false)
-}
-
-pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
-    let Some(win) = extract_x11_window(handle) else {
-        return false;
+        (
+            outer_origin.x().round() as i32,
+            outer_origin.y().round() as i32,
+        )
     };
-    with_connection(|x11| {
-        let request = if visible {
-            x11.conn.map_window(win)
-        } else {
-            x11.conn.unmap_window(win)
-        };
-        request?.check()
-    })
-    .is_some()
-}
-
-pub(crate) fn configure_provisional_window(
-    handle: WindowHandle<'_>,
-    outer_origin: PhysicalPoint,
-    outer_size: PhysicalSize,
-    visible: bool,
-) -> bool {
-    if !set_hit_test_passthrough(handle, true) {
-        return false;
+    let mut aux = configure_geometry(origin, client_size);
+    if raise {
+        aux = aux.stack_mode(StackMode::ABOVE);
     }
-    let Some(win) = extract_x11_window(handle) else {
-        return false;
+    conn.configure_window(window, &aux)?.check()?;
+    Ok(true)
+}
+
+fn set_input_passthrough(
+    x11: &mut X11Connection,
+    window: Window,
+    passthrough: bool,
+) -> Result<bool, ReplyError> {
+    if !matches!(x11.shape_support()?, ShapeSupport::Input) {
+        return Ok(false);
+    }
+    let request = if passthrough {
+        shape::rectangles(
+            &x11.conn,
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )
+    } else {
+        shape::mask(&x11.conn, SO::SET, SK::INPUT, window, 0, 0, x11rb::NONE)
     };
-    let aux = ConfigureWindowAux::new()
-        .x(outer_origin.x().round() as i32)
-        .y(outer_origin.y().round() as i32)
-        .width(outer_size.width().round().max(1.0) as u32)
-        .height(outer_size.height().round().max(1.0) as u32)
-        .stack_mode(StackMode::ABOVE);
-    with_connection(|x11| {
-        x11.conn.configure_window(win, &aux)?.check()?;
-        let vis = if visible {
-            x11.conn.map_window(win)
-        } else {
-            x11.conn.unmap_window(win)
-        };
-        vis?.check()
-    })
-    .is_some()
+    request?.check()?;
+    Ok(true)
+}
+
+fn map_window(conn: &RustConnection, window: Window, visible: bool) -> Result<(), ReplyError> {
+    let request = if visible {
+        conn.map_window(window)
+    } else {
+        conn.unmap_window(window)
+    };
+    request?.check()
+}
+
+impl X11Display {
+    /// Returns the visible outer frame of a window on this X screen.
+    #[must_use]
+    pub fn window_outer_bounds(&self, handle: WindowHandle<'_>) -> Option<PhysicalRect> {
+        self.with_window(handle, |x11, window, geom| {
+            let conn = &x11.conn;
+            let attrs = conn.get_window_attributes(window)?.reply()?;
+            if window_state(conn, window, attrs.map_state)? == NativeWindowState::Minimized {
+                return Ok(None);
+            }
+            raw_outer_bounds(conn, window, geom, attrs.override_redirect)
+        })
+        .flatten()
+    }
+
+    /// Returns the state and any restored outer bounds of a window on this X screen.
+    #[must_use]
+    pub fn window_placement_snapshot(
+        &self,
+        handle: WindowHandle<'_>,
+    ) -> Option<NativeWindowPlacementSnapshot> {
+        self.with_window(handle, |x11, window, geom| {
+            let conn = &x11.conn;
+            let attrs = conn.get_window_attributes(window)?.reply()?;
+            let state = window_state(conn, window, attrs.map_state)?;
+            let normal_bounds = if state == NativeWindowState::Normal {
+                raw_outer_bounds(conn, window, geom, attrs.override_redirect)?
+            } else {
+                None
+            };
+            Ok(NativeWindowPlacementSnapshot {
+                normal_bounds,
+                state,
+                desktop_coordinates_are_logical: false,
+            })
+        })
+    }
+
+    /// Returns a window's client origin in this X screen's root coordinates.
+    #[must_use]
+    pub fn window_client_origin(&self, handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
+        self.with_window(handle, |x11, window, geom| {
+            client_origin(&x11.conn, window, geom.root)
+        })
+        .flatten()
+    }
+
+    /// Requests a move and optional resize to outer frame coordinates on this X screen.
+    pub fn move_window(
+        &self,
+        handle: WindowHandle<'_>,
+        outer_origin: PhysicalPoint,
+        outer_size: Option<PhysicalSize>,
+    ) -> bool {
+        self.with_window(handle, |x11, window, geom| {
+            position_window(&x11.conn, window, geom, outer_origin, outer_size, false)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Toggles the empty input shape of a window on this X screen, using SHAPE 1.1 or later.
+    pub fn set_hit_test_passthrough(&self, handle: WindowHandle<'_>, passthrough: bool) -> bool {
+        self.with_window(handle, |x11, window, _| {
+            set_input_passthrough(x11, window, passthrough)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Maps or unmaps a window on this X screen.
+    pub fn set_window_visible(&self, handle: WindowHandle<'_>, visible: bool) -> bool {
+        self.with_window(handle, |x11, window, _| {
+            map_window(&x11.conn, window, visible)
+        })
+        .is_some()
+    }
+
+    /// Requests a presentation state on this X screen without rewriting the WM's state properties.
+    pub fn set_window_state(&self, handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
+        self.with_window(handle, |x11, window, geom| {
+            let conn = &x11.conn;
+            let attrs = conn.get_window_attributes(window)?.reply()?;
+            if attrs.override_redirect && state != NativeWindowState::Normal {
+                return Ok(false);
+            }
+            if state == NativeWindowState::Minimized {
+                let atom = conn.intern_atom(false, b"WM_CHANGE_STATE")?.reply()?.atom;
+                request_window_manager(
+                    conn,
+                    geom.root,
+                    window,
+                    atom,
+                    [ICCCM_ICONIC_STATE, 0, 0, 0, 0],
+                )?;
+                return Ok(true);
+            }
+            if state == NativeWindowState::Maximized && attrs.map_state != MapState::VIEWABLE {
+                map_window(conn, window, true)?;
+            }
+            if !attrs.override_redirect {
+                let atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+                let horz = conn.intern_atom(false, MAXIMIZED_HORZ)?.reply()?.atom;
+                let vert = conn.intern_atom(false, MAXIMIZED_VERT)?.reply()?.atom;
+                let action = u32::from(state == NativeWindowState::Maximized);
+                request_window_manager(conn, geom.root, window, atom, [action, horz, vert, 1, 0])?;
+            }
+            if state == NativeWindowState::Normal && attrs.map_state != MapState::VIEWABLE {
+                map_window(conn, window, true)?;
+            }
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Positions, raises, and sets the visibility of a click-through preview on this X screen.
+    pub fn configure_provisional_window(
+        &self,
+        handle: WindowHandle<'_>,
+        outer_origin: PhysicalPoint,
+        outer_size: PhysicalSize,
+        visible: bool,
+    ) -> bool {
+        self.with_window(handle, |x11, window, geom| {
+            if !set_input_passthrough(x11, window, true)?
+                || !position_window(
+                    &x11.conn,
+                    window,
+                    geom,
+                    outer_origin,
+                    Some(outer_size),
+                    true,
+                )?
+            {
+                return Ok(false);
+            }
+            map_window(&x11.conn, window, visible)?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
 }
 
 fn named_atom(conn: &RustConnection, name: &[u8]) -> Result<Option<Atom>, ReplyError> {
@@ -362,7 +711,10 @@ fn named_property(
     let Some(atom) = named_atom(conn, name)? else {
         return Ok(None);
     };
-    optional_reply(conn.get_property(false, window, atom, property_type, offset, length))
+    Ok(
+        optional_reply(conn.get_property(false, window, atom, property_type, offset, length))?
+            .filter(|prop| prop.type_ == property_type.into()),
+    )
 }
 
 fn window_children(conn: &RustConnection, window: Window) -> Result<Vec<Window>, ReplyError> {
@@ -391,7 +743,7 @@ fn frame_contains_point(
     conn: &RustConnection,
     window: Window,
     point: PhysicalPoint,
-    input_shape: bool,
+    shape_support: ShapeSupport,
 ) -> Result<bool, ReplyError> {
     // Viewable InputOnly windows also receive pointer events.
     if optional_reply(conn.get_window_attributes(window))?
@@ -410,11 +762,11 @@ fn frame_contains_point(
         f64::from(geom.height) + borders,
     )
     .is_ok_and(|bounds| bounds.contains(point));
-    if !in_bounds || !input_shape {
-        return Ok(in_bounds);
+    if !in_bounds {
+        return Ok(false);
     }
     // The effective input region is clipped by the bounding shape.
-    for kind in [SK::INPUT, SK::BOUNDING] {
+    for &kind in shape_support.hit_test_kinds() {
         let shape = optional_reply(shape::get_rectangles(conn, window, kind))?;
         if !shape.is_some_and(|shape| shape_contains_point(&geom, point, &shape.rectangles)) {
             return Ok(false);
@@ -448,93 +800,106 @@ fn has_wm_state(conn: &RustConnection, window: Window, wm_state: Atom) -> Result
     Ok(prop.is_some_and(|prop| prop.type_ == wm_state && prop.format == 32))
 }
 
-pub(crate) fn window_at_desktop_point(
-    point: PhysicalPoint,
-    exclude: &[NativeWindowKey],
-) -> Option<NativeWindowKey> {
-    with_connection(|x11| {
-        let input_shape = x11.shape_supports_input()?;
-        let conn = &x11.conn;
-        let root = x11.root();
-        let mut known_clients: HashSet<Window> = named_property(
-            conn,
-            root,
-            b"_NET_CLIENT_LIST_STACKING",
-            AtomEnum::WINDOW,
-            0,
-            u32::MAX,
-        )?
-        .and_then(|prop| Some(prop.value32()?.collect()))
-        .unwrap_or_default();
-        let wm_state = if known_clients.is_empty() {
-            named_atom(conn, b"WM_STATE")?
-        } else {
-            None
-        };
-        known_clients.extend(
-            exclude
-                .iter()
-                .filter_map(|key| Window::try_from(key.as_raw()).ok()),
-        );
-
-        // QueryTree returns root children from bottom to top, including override-redirect popups.
-        for frame in window_children(conn, root)?.into_iter().rev() {
-            if exclude.contains(&key_from_xid(frame))
-                || !frame_contains_point(conn, frame, point, input_shape)?
-            {
-                continue;
-            }
-            let client = if known_clients.is_empty() && wm_state.is_none() {
-                frame
+impl X11Display {
+    /// Finds the topmost X11 window at a point on this screen, skipping excluded XIDs.
+    #[must_use]
+    pub fn window_at_desktop_point(
+        &self,
+        point: PhysicalPoint,
+        exclude: &[NativeWindowKey],
+    ) -> Option<NativeWindowKey> {
+        self.with_connection(|x11| {
+            let shape_support = x11.shape_support()?;
+            let conn = &x11.conn;
+            let root = x11.root();
+            let mut known_clients: HashSet<Window> = named_property(
+                conn,
+                root,
+                b"_NET_CLIENT_LIST_STACKING",
+                AtomEnum::WINDOW,
+                0,
+                u32::MAX,
+            )?
+            .and_then(|prop| Some(prop.value32()?.collect()))
+            .unwrap_or_default();
+            let wm_state = if known_clients.is_empty() {
+                named_atom(conn, b"WM_STATE")?
             } else {
-                find_frame_client(
-                    frame,
-                    &known_clients,
-                    |window| match wm_state {
-                        Some(atom) => has_wm_state(conn, window, atom),
-                        None => Ok(false),
-                    },
-                    |window| window_children(conn, window),
-                )?
+                None
             };
-            let key = key_from_xid(client);
-            if !exclude.contains(&key) {
-                return Ok(Some(key));
+            known_clients.extend(
+                exclude
+                    .iter()
+                    .filter_map(|key| Window::try_from(key.as_raw()).ok()),
+            );
+
+            // QueryTree returns root children from bottom to top, including override-redirect popups.
+            for frame in window_children(conn, root)?.into_iter().rev() {
+                if exclude.contains(&key_from_xid(frame))
+                    || !frame_contains_point(conn, frame, point, shape_support)?
+                {
+                    continue;
+                }
+                let client = if known_clients.is_empty() && wm_state.is_none() {
+                    frame
+                } else {
+                    find_frame_client(
+                        frame,
+                        &known_clients,
+                        |window| match wm_state {
+                            Some(atom) => has_wm_state(conn, window, atom),
+                            None => Ok(false),
+                        },
+                        |window| window_children(conn, window),
+                    )?
+                };
+                let key = key_from_xid(client);
+                if !exclude.contains(&key) {
+                    return Ok(Some(key));
+                }
             }
-        }
-        Ok(None)
-    })
-    .flatten()
+            Ok(None)
+        })
+        .flatten()
+    }
 }
 
-fn desktop_work_area(
-    conn: &RustConnection,
-    root: Window,
-) -> Result<Option<PhysicalRect>, ReplyError> {
-    let desktop = named_property(
+fn desktop_struts(conn: &RustConnection, root: Window) -> Result<Vec<[u32; 12]>, ReplyError> {
+    let Some(strut) = named_atom(conn, b"_NET_WM_STRUT_PARTIAL")? else {
+        return Ok(Vec::new());
+    };
+    let mut windows: HashSet<Window> = named_property(
         conn,
         root,
-        b"_NET_CURRENT_DESKTOP",
-        AtomEnum::CARDINAL,
+        b"_NET_CLIENT_LIST",
+        AtomEnum::WINDOW,
         0,
-        1,
+        u32::MAX,
     )?
-    .and_then(|prop| prop.value32()?.next())
-    .unwrap_or(0);
-    let Some(offset) = desktop.checked_mul(4) else {
-        return Ok(None);
-    };
-    let prop = named_property(conn, root, b"_NET_WORKAREA", AtomEnum::CARDINAL, offset, 4)?;
-    Ok(prop.and_then(|prop| {
-        let mut values = prop.value32()?;
-        PhysicalRect::new(
-            f64::from(values.next()? as i32),
-            f64::from(values.next()? as i32),
-            f64::from(values.next()?),
-            f64::from(values.next()?),
-        )
-        .ok()
-    }))
+    .and_then(|prop| Some(prop.value32()?.collect()))
+    .unwrap_or_default();
+    windows.extend(window_children(conn, root)?);
+    let requests: Vec<_> = windows
+        .into_iter()
+        .map(|window| {
+            (
+                window,
+                conn.get_property(false, window, strut, AtomEnum::CARDINAL, 0, 12),
+            )
+        })
+        .collect();
+    let mut struts = Vec::new();
+    for (window, request) in requests {
+        if let Some(strut) = optional_reply(request)?
+            .filter(|prop| prop.type_ == u32::from(AtomEnum::CARDINAL))
+            .and_then(|prop| fixed_cardinals(&prop))
+            && optional_reply(conn.get_window_attributes(window))?
+                .is_some_and(|attrs| attrs.map_state == MapState::VIEWABLE)
+        {
+            struts.push(strut);
+        }
+    }
+    Ok(struts)
 }
 
 fn desktop_scale(resources: &str, gdk_scale: Option<&str>, qt_scale: Option<&str>) -> ScaleFactor {
@@ -555,122 +920,159 @@ fn desktop_scale(resources: &str, gdk_scale: Option<&str>, qt_scale: Option<&str
         .unwrap_or_else(|| ScaleFactor::new(1.0).expect("1.0 is a valid scale factor"))
 }
 
-fn monitor(
-    bounds: PhysicalRect,
-    desktop_work_area: Option<PhysicalRect>,
-    scale: ScaleFactor,
-    is_primary: bool,
-) -> MonitorWorkArea {
-    let work_area = desktop_work_area
-        .and_then(|area| {
-            let x = area.x().clamp(bounds.x(), bounds.max().x());
-            let y = area.y().clamp(bounds.y(), bounds.max().y());
-            let right = area.max().x().clamp(bounds.x(), bounds.max().x());
-            let bottom = area.max().y().clamp(bounds.y(), bounds.max().y());
-            if right > x && bottom > y {
-                PhysicalRect::new(x, y, right - x, bottom - y).ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(bounds);
-    MonitorWorkArea::physical(work_area, bounds, scale, is_primary)
-}
-
-fn randr_output_bounds(
-    conn: &RustConnection,
+fn crtc_bounds(
+    crtc: &randr::GetCrtcInfoReply,
     output: randr::Output,
-    config_timestamp: Timestamp,
-) -> Result<Option<PhysicalRect>, ReplyError> {
-    let Some(info) = optional_reply(randr::get_output_info(conn, output, config_timestamp))? else {
-        return Ok(None);
-    };
-    if info.status != randr::SetConfig::SUCCESS || info.crtc == x11rb::NONE {
-        return Ok(None);
-    }
-    let Some(crtc) = optional_reply(randr::get_crtc_info(conn, info.crtc, config_timestamp))?
-    else {
-        return Ok(None);
-    };
+    resources: &randr::GetScreenResourcesCurrentReply,
+) -> Option<PhysicalRect> {
     if crtc.status != randr::SetConfig::SUCCESS
         || crtc.mode == x11rb::NONE
         || crtc.width == 0
         || crtc.height == 0
+        || !crtc.outputs.contains(&output)
+        || !resources.modes.iter().any(|mode| mode.id == crtc.mode)
     {
-        return Ok(None);
+        return None;
     }
-    Ok(PhysicalRect::new(
+    PhysicalRect::new(
         f64::from(crtc.x),
         f64::from(crtc.y),
         f64::from(crtc.width),
         f64::from(crtc.height),
     )
-    .ok())
+    .ok()
+}
+
+fn same_randr_snapshot(
+    before: &randr::GetScreenResourcesCurrentReply,
+    after: &randr::GetScreenResourcesCurrentReply,
+) -> bool {
+    before.config_timestamp == after.config_timestamp
+        && before.timestamp == after.timestamp
+        && before.outputs == after.outputs
+        && before.crtcs == after.crtcs
 }
 
 fn randr_monitors(
     conn: &RustConnection,
     root: Window,
-    work_area: Option<PhysicalRect>,
+    root_size: PhysicalSize,
+    struts: &[[u32; 12]],
     scale: ScaleFactor,
-) -> Result<Vec<NativeMonitor>, ReplyError> {
+) -> Result<Option<Vec<NativeMonitor>>, ReplyError> {
+    // 1.3 added the current resources and output-primary requests.
+    if optional_reply(randr::query_version(conn, 1, 3))?
+        .is_none_or(|version| (version.major_version, version.minor_version) < (1, 3))
+    {
+        return Ok(Some(Vec::new()));
+    }
     let Some(resources) = optional_reply(randr::get_screen_resources_current(conn, root))? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let primary = optional_reply(randr::get_output_primary(conn, root))?.map(|reply| reply.output);
+    let Some(primary) = optional_reply(randr::get_output_primary(conn, root))? else {
+        return Ok(None);
+    };
+    if primary.output != x11rb::NONE && !resources.outputs.contains(&primary.output) {
+        return Ok(None);
+    }
     let mut monitors = Vec::new();
-    for output in resources.outputs {
-        if let Some(bounds) = randr_output_bounds(conn, output, resources.config_timestamp)? {
-            monitors.push(NativeMonitor {
-                id: u64::from(output),
-                work_area: monitor(bounds, work_area, scale, primary == Some(output)),
-            });
+    let config_time = resources.config_timestamp;
+    for &output in &resources.outputs {
+        let Some(info) = optional_reply(randr::get_output_info(conn, output, config_time))? else {
+            return Ok(None);
+        };
+        if info.status != randr::SetConfig::SUCCESS {
+            return Ok(None);
         }
+        if info.crtc == x11rb::NONE {
+            continue;
+        }
+        if info.connection == randr::Connection::DISCONNECTED
+            || !resources.crtcs.contains(&info.crtc)
+        {
+            return Ok(None);
+        }
+        let Some(crtc) = optional_reply(randr::get_crtc_info(conn, info.crtc, config_time))? else {
+            return Ok(None);
+        };
+        let Some(bounds) = crtc_bounds(&crtc, output, &resources) else {
+            return Ok(None);
+        };
+        monitors.push(NativeMonitor {
+            id: u64::from(output),
+            work_area: MonitorWorkArea::physical(
+                output_work_area(bounds, root_size, struts),
+                bounds,
+                scale,
+                primary.output == output,
+            ),
+        });
+    }
+    let current = optional_reply(randr::get_screen_resources_current(conn, root))?;
+    let size_now = conn.get_geometry(root)?.reply()?;
+    if !current.is_some_and(|current| same_randr_snapshot(&resources, &current))
+        || root_size != root_rect(&size_now).size()
+    {
+        return Ok(None);
     }
     if !monitors.iter().any(|monitor| monitor.work_area.is_primary)
         && let Some(first) = monitors.first_mut()
     {
         first.work_area.is_primary = true;
     }
-    Ok(monitors)
+    Ok(Some(monitors))
 }
 
-pub(crate) fn native_monitors() -> Vec<NativeMonitor> {
-    with_connection(|x11| {
-        let conn = &x11.conn;
-        let root = x11.root();
-        let work_area = desktop_work_area(conn, root)?;
-        // RESOURCE_MANAGER stores display-wide X resources on the first screen's root.
-        let resources = conn
-            .get_property(
-                false,
-                conn.setup().roots[0].root,
-                AtomEnum::RESOURCE_MANAGER,
-                AtomEnum::STRING,
-                0,
-                u32::MAX,
-            )?
-            .reply()?;
-        let scale = desktop_scale(
-            &String::from_utf8_lossy(&resources.value),
-            std::env::var("GDK_SCALE").ok().as_deref(),
-            std::env::var("QT_SCALE_FACTOR").ok().as_deref(),
-        );
-        let monitors = randr_monitors(conn, root, work_area, scale)?;
-        if !monitors.is_empty() {
-            return Ok(monitors);
-        }
-        let geom = conn.get_geometry(root)?.reply()?;
-        let Ok(bounds) = PhysicalRect::new(0.0, 0.0, f64::from(geom.width), f64::from(geom.height))
-        else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![NativeMonitor {
-            id: u64::from(root),
-            work_area: monitor(bounds, work_area, scale, true),
-        }])
-    })
-    .unwrap_or_default()
+fn root_rect(geom: &GetGeometryReply) -> PhysicalRect {
+    PhysicalRect::new(0.0, 0.0, f64::from(geom.width), f64::from(geom.height))
+        .expect("X11 root dimensions are finite and non-negative")
+}
+
+impl X11Display {
+    /// Enumerates output bounds and per-output work areas on this X screen.
+    ///
+    /// Returns an empty list if the display configuration changes during enumeration.
+    #[must_use]
+    pub fn native_monitors(&self) -> Vec<NativeMonitor> {
+        self.with_connection(|x11| {
+            let conn = &x11.conn;
+            let root = x11.root();
+            let bounds = root_rect(&conn.get_geometry(root)?.reply()?);
+            let struts = desktop_struts(conn, root)?;
+            // RESOURCE_MANAGER stores display-wide X resources on the first screen's root.
+            let resources = conn
+                .get_property(
+                    false,
+                    conn.setup().roots[0].root,
+                    AtomEnum::RESOURCE_MANAGER,
+                    AtomEnum::STRING,
+                    0,
+                    u32::MAX,
+                )?
+                .reply()?;
+            let scale = desktop_scale(
+                &String::from_utf8_lossy(&resources.value),
+                std::env::var("GDK_SCALE").ok().as_deref(),
+                std::env::var("QT_SCALE_FACTOR").ok().as_deref(),
+            );
+            let Some(monitors) = randr_monitors(conn, root, bounds.size(), &struts, scale)? else {
+                return Ok(Vec::new());
+            };
+            if !monitors.is_empty() {
+                return Ok(monitors);
+            }
+            Ok(vec![NativeMonitor {
+                id: u64::from(root),
+                work_area: MonitorWorkArea::physical(
+                    output_work_area(bounds, bounds.size(), &struts),
+                    bounds,
+                    scale,
+                    true,
+                ),
+            }])
+        })
+        .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -678,29 +1080,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_work_area_is_clipped_to_each_output() {
-        let work_area = PhysicalRect::new(0.0, 24.0, 2200.0, 1000.0).ok();
-        let left = PhysicalRect::new(0.0, 0.0, 1280.0, 800.0).unwrap();
-        let right = PhysicalRect::new(1280.0, 0.0, 1920.0, 1080.0).unwrap();
-        let reserved = PhysicalRect::new(3200.0, 0.0, 800.0, 600.0).unwrap();
-        let scale = ScaleFactor::new(1.5).unwrap();
-
-        assert_eq!(
-            monitor(left, work_area, scale, false).work_area,
-            PhysicalRect::new(0.0, 24.0, 1280.0, 776.0).unwrap()
-        );
-        let primary = monitor(right, work_area, scale, true);
-        assert_eq!(
-            primary.work_area,
-            PhysicalRect::new(1280.0, 24.0, 920.0, 1000.0).unwrap()
-        );
-        assert_eq!(primary.scale_factor, scale);
-        assert_eq!(primary.desktop_unit_scale, scale);
-        assert_eq!(
-            monitor(reserved, work_area, scale, false).work_area,
-            reserved
-        );
-        assert_eq!(monitor(left, None, scale, false).work_area, left);
+    fn randr_rejects_crtc_mismatches_and_changes_during_enumeration() {
+        let before = randr::GetScreenResourcesCurrentReply {
+            timestamp: 10,
+            config_timestamp: 20,
+            crtcs: vec![3],
+            outputs: vec![4, 5],
+            modes: vec![randr::ModeInfo {
+                id: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut crtc = randr::GetCrtcInfoReply {
+            status: randr::SetConfig::SUCCESS,
+            mode: 6,
+            width: 1000,
+            height: 700,
+            outputs: vec![4],
+            ..Default::default()
+        };
+        assert!(crtc_bounds(&crtc, 4, &before).is_some());
+        assert!(crtc_bounds(&crtc, 5, &before).is_none());
+        crtc.status = randr::SetConfig::INVALID_CONFIG_TIME;
+        assert!(crtc_bounds(&crtc, 4, &before).is_none());
+        let mut after = before.clone();
+        assert!(same_randr_snapshot(&before, &after));
+        after.timestamp += 1;
+        assert!(!same_randr_snapshot(&before, &after));
+        after.timestamp = before.timestamp;
+        after.config_timestamp += 1;
+        assert!(!same_randr_snapshot(&before, &after));
+        after.config_timestamp = before.config_timestamp;
+        after.outputs.pop();
+        assert!(!same_randr_snapshot(&before, &after));
     }
 
     #[test]
@@ -735,12 +1148,37 @@ mod tests {
     }
 
     #[test]
-    fn frame_extents_expand_each_side_of_the_client() {
-        let client = PhysicalRect::new(-120.0, 30.0, 80.0, 60.0).unwrap();
-        assert_eq!(expand_client_bounds(client, [0; 4]), Some(client));
+    fn placement_origin_accounts_for_wm_gravity() {
+        let outer = PhysicalPoint::new(-124.0, 10.0).unwrap();
+        let extents = [4, 6, 20, 8];
         assert_eq!(
-            expand_client_bounds(client, [4, 6, 20, 8]),
-            PhysicalRect::new(-124.0, 10.0, 90.0, 88.0).ok(),
+            managed_request_origin(outer, extents, 0, Gravity::NORTH_WEST),
+            (-124, 10),
+        );
+        assert_eq!(
+            managed_request_origin(outer, extents, 2, Gravity::NORTH_WEST),
+            (-122, 12),
+        );
+        assert_eq!(
+            managed_request_origin(outer, extents, 2, Gravity::SOUTH_EAST),
+            (-116, 36),
+        );
+        assert_eq!(
+            managed_request_origin(outer, extents, 2, Gravity::STATIC),
+            (-120, 30),
+        );
+    }
+
+    #[test]
+    fn bounding_shape_is_checked_before_input_shape_is_available() {
+        assert_eq!(ShapeSupport::from_version(0, 0).hit_test_kinds(), []);
+        assert_eq!(
+            ShapeSupport::from_version(1, 0).hit_test_kinds(),
+            &[SK::BOUNDING]
+        );
+        assert_eq!(
+            ShapeSupport::from_version(1, 1).hit_test_kinds(),
+            &[SK::BOUNDING, SK::INPUT]
         );
     }
 
@@ -821,6 +1259,32 @@ mod tests {
         assert_eq!(
             parse_net_wm_state(&[], Some(1), Some(2), Some(3)),
             NativeWindowState::Normal
+        );
+    }
+
+    #[test]
+    fn icccm_iconic_or_nonviewable_map_state_wins_over_maximized() {
+        use NativeWindowState::{Maximized, Minimized, Normal};
+
+        assert_eq!(
+            presentation_state(Maximized, None, MapState::VIEWABLE),
+            Maximized
+        );
+        assert_eq!(
+            presentation_state(Normal, Some(ICCCM_ICONIC_STATE), MapState::VIEWABLE),
+            Minimized
+        );
+        assert_eq!(
+            presentation_state(Maximized, None, MapState::UNMAPPED),
+            Minimized
+        );
+        assert_eq!(
+            presentation_state(Maximized, None, MapState::UNVIEWABLE),
+            Minimized
+        );
+        assert_eq!(
+            presentation_state(Minimized, None, MapState::VIEWABLE),
+            Minimized
         );
     }
 }
