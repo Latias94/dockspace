@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,12 +27,15 @@ struct TestViewer {
     dirty: BTreeSet<ItemId>,
     non_closable: BTreeSet<ItemId>,
     non_zoomable: BTreeSet<ItemId>,
+    sizing: BTreeMap<ItemId, dockspace::PaneSizing>,
     strict_titles: bool,
+    unregister_on_close: bool,
     scrollable: BTreeSet<ItemId>,
     scroll_offsets: BTreeMap<ItemId, f32>,
     text_editor: Option<(ItemId, String)>,
     text_editor_id: Option<egui::Id>,
     rendered_items: Vec<ItemId>,
+    focused_items: Vec<ItemId>,
     pane_ids: BTreeMap<ItemId, (egui::Id, egui::LayerId)>,
     empty_central_hits: usize,
     pending_tokens: Vec<(ItemId, CloseToken)>,
@@ -48,12 +52,15 @@ impl TestViewer {
             dirty: BTreeSet::new(),
             non_closable: BTreeSet::new(),
             non_zoomable: BTreeSet::new(),
+            sizing: BTreeMap::new(),
             strict_titles: false,
+            unregister_on_close: false,
             scrollable: BTreeSet::new(),
             scroll_offsets: BTreeMap::new(),
             text_editor: None,
             text_editor_id: None,
             rendered_items: Vec::new(),
+            focused_items: Vec::new(),
             pane_ids: BTreeMap::new(),
             empty_central_hits: 0,
             pending_tokens: Vec::new(),
@@ -105,12 +112,32 @@ impl PaneViewer for TestViewer {
         });
     }
 
+    fn on_focus(&mut self, ui: &mut egui::Ui, item: ItemId) {
+        self.focused_items.push(item);
+        if self
+            .text_editor
+            .as_ref()
+            .is_some_and(|(editor, _)| *editor == item)
+            && let Some(id) = self.text_editor_id
+        {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+    }
+
     fn closable(&self, item: ItemId) -> bool {
         !self.non_closable.contains(&item)
     }
 
     fn is_dirty(&self, item: ItemId) -> bool {
+        assert!(
+            !self.unregister_on_close || self.titles.contains_key(&item),
+            "dirty state requested for a deregistered item: {item:?}"
+        );
         self.dirty.contains(&item)
+    }
+
+    fn sizing(&self, item: ItemId) -> dockspace::PaneSizing {
+        self.sizing.get(&item).copied().unwrap_or_default()
     }
 
     fn zoomable(&self, item: ItemId) -> bool {
@@ -122,6 +149,9 @@ impl PaneViewer for TestViewer {
             self.pending_tokens.push((item, token));
             None
         } else {
+            if self.unregister_on_close {
+                self.titles.remove(&item);
+            }
             Some(CloseDecision::Approve)
         }
     }
@@ -146,12 +176,22 @@ impl HeadlessHarness {
         &mut self,
         ws: &mut EguiDockWorkspace,
         viewer: &mut TestViewer,
-        mut events: Vec<Event>,
+        events: Vec<Event>,
         modifiers: Modifiers,
         dt_secs: f64,
     ) -> FullOutput {
-        self.time += dt_secs;
         viewer.rendered_items.clear();
+        self.frame(events, modifiers, dt_secs, |ui| ws.show(ui, viewer))
+    }
+
+    fn frame(
+        &mut self,
+        mut events: Vec<Event>,
+        modifiers: Modifiers,
+        dt_secs: f64,
+        mut render: impl FnMut(&mut egui::Ui),
+    ) -> FullOutput {
+        self.time += dt_secs;
         events.insert(0, Event::ModifiersChanged(modifiers));
         let mut input = RawInput {
             screen_rect: Some(self.screen),
@@ -171,7 +211,7 @@ impl HeadlessHarness {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    ws.show(ui, viewer);
+                    render(ui);
                 });
         });
         out.textures_delta.clear();
@@ -644,6 +684,560 @@ fn ctrl_w_respects_text_editor_focus_but_ctrl_tab_still_switches_tabs() {
 }
 
 #[test]
+fn shared_viewport_has_one_keyboard_owner_for_pointer_and_programmatic_focus() {
+    let left_item = ItemId::const_new::<1>();
+    let left_hidden = ItemId::const_new::<2>();
+    let right_item = ItemId::const_new::<3>();
+    let right_other = ItemId::const_new::<4>();
+    let mut left = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([left_item, left_hidden]))
+            .with_hidden_items([left_hidden]),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut right = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([right_item, right_other])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let style = EguiDockStyle::default();
+    left.set_style(style.clone());
+    right.set_style(style.clone());
+    let mut left_viewer = TestViewer::new(&[(left_item, "Left"), (left_hidden, "Hidden")]);
+    let mut right_viewer = TestViewer::new(&[(right_item, "Right"), (right_other, "Other")]);
+    let mut harness = HeadlessHarness::new(900.0, 500.0);
+    let mut step = |left: &mut EguiDockWorkspace, right: &mut EguiDockWorkspace, events, mods| {
+        harness.frame(events, mods, 0.016, |ui| {
+            ui.columns(2, |columns| {
+                left.show(&mut columns[0], &mut left_viewer);
+                right.show(&mut columns[1], &mut right_viewer);
+            });
+        })
+    };
+    let highlight = |frame: FullOutput, on_right: bool| {
+        let accents: Vec<_> = painted_rects(&frame)
+            .filter(|shape| shape.fill == style.accent && (shape.rect.height() - 2.0).abs() < 0.01)
+            .map(|shape| shape.rect.center().x)
+            .collect();
+        assert_eq!(accents.len(), 1, "{accents:?}");
+        assert_eq!(accents[0] > 450.0, on_right, "{accents:?}");
+    };
+    highlight(step(&mut left, &mut right, vec![], Modifiers::NONE), false);
+    let right_body = Pos2::new(700.0, 180.0);
+    highlight(
+        step(
+            &mut left,
+            &mut right,
+            vec![primary_button(right_body, true, Modifiers::NONE)],
+            Modifiers::NONE,
+        ),
+        true,
+    );
+    let left_body = Pos2::new(200.0, 180.0);
+    step(
+        &mut left,
+        &mut right,
+        vec![
+            primary_button(right_body, false, Modifiers::NONE),
+            primary_button(left_body, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    step(
+        &mut left,
+        &mut right,
+        vec![primary_button(left_body, false, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    right.dockspace_mut().activate_item(right_other).unwrap();
+    highlight(step(&mut left, &mut right, vec![], Modifiers::NONE), true);
+    step(
+        &mut left,
+        &mut right,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+    );
+    assert!(!right.dockspace().is_item_open(right_other));
+    assert!(left.dockspace().is_item_open(left_item));
+
+    left.dockspace_mut()
+        .reveal_and_activate_item(left_hidden)
+        .unwrap();
+    highlight(step(&mut left, &mut right, vec![], Modifiers::NONE), false);
+    step(
+        &mut left,
+        &mut right,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+    );
+    assert!(!left.dockspace().is_item_open(left_hidden));
+    assert!(right.dockspace().is_item_open(right_item));
+}
+
+#[test]
+fn modal_keeps_workspace_shortcuts_and_menus_inactive() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([first, second])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (second, "Second")]);
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let tab = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(first));
+    h.right_click(&mut ws, &mut viewer, tab);
+    assert!(text_center(&h.step_idle(&mut ws, &mut viewer), "Close Other Tabs").is_some());
+    let mut modal_frame = |events, modifiers| {
+        h.frame(events, modifiers, 0.016, |ui| {
+            egui::Modal::new(egui::Id::unique("blocking-modal")).show(ui.ctx(), |ui| {
+                ui.label("Modal dialog");
+            });
+            ws.show(ui, &mut viewer);
+        })
+    };
+    modal_frame(vec![], Modifiers::NONE);
+    for key in [Key::Tab, Key::W] {
+        let output = modal_frame(vec![key_press(key, Modifiers::CTRL)], Modifiers::CTRL);
+        assert!(text_center(&output, "Close Other Tabs").is_none());
+    }
+    assert_eq!(main_tree(&ws).tabs[0].selected, Some(TabKey::Item(first)));
+    assert!(ws.dockspace().is_item_open(first));
+    assert!(ws.dockspace().is_item_open(second));
+}
+
+#[test]
+fn disabled_workspace_cannot_open_or_keep_panel_actions() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([first, second])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (second, "Second")]);
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let header = main_tree(&ws).tabs[0].header_bounds.unwrap();
+    let ellipsis = Pos2::new(header.max().x() as f32 - 10.0, header.center().y() as f32);
+    let mut disabled = |events| {
+        h.frame(events, Modifiers::NONE, 0.016, |ui| {
+            ui.disable();
+            ws.show(ui, &mut viewer);
+        })
+    };
+    for events in [
+        vec![Event::PointerMoved(ellipsis)],
+        vec![primary_button(ellipsis, true, Modifiers::NONE)],
+        vec![primary_button(ellipsis, false, Modifiers::NONE)],
+        vec![],
+    ] {
+        assert!(text_center(&disabled(events), "Close Other Tabs").is_none());
+    }
+
+    h.click(&mut ws, &mut viewer, ellipsis);
+    assert!(text_center(&h.step_idle(&mut ws, &mut viewer), "Close Other Tabs").is_some());
+    let output = h.frame(vec![], Modifiers::NONE, 0.016, |ui| {
+        ui.disable();
+        ws.show(ui, &mut viewer);
+    });
+    assert!(text_center(&output, "Close Other Tabs").is_none());
+    assert!(text_center(&h.step_idle(&mut ws, &mut viewer), "Close Other Tabs").is_none());
+}
+
+#[test]
+fn keyboard_close_rebuilds_chrome_after_viewer_deregisters_item() {
+    let closing = ItemId::const_new::<1>();
+    let staying = ItemId::const_new::<2>();
+    let policy = DockPolicy {
+        close: ClosePolicy::Confirm,
+        ..DockPolicy::default()
+    };
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([closing, staying])),
+        policy,
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(closing, "Closing"), (staying, "Staying")]);
+    viewer.unregister_on_close = true;
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let output = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+    );
+    assert!(!viewer.titles.contains_key(&closing));
+    assert_eq!(viewer.rendered_items, [staying]);
+    assert!(text_center(&output, "Closing").is_none());
+    assert!(text_center(&output, "Staying").is_some());
+}
+
+#[test]
+fn floating_titlebar_and_unused_pane_space_target_the_front_float_for_keyboard_close() {
+    let main = ItemId::const_new::<1>();
+    let floating_first = ItemId::const_new::<2>();
+    let floating_second = ItemId::const_new::<3>();
+    let floating_id = FloatingId::const_new::<1>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
+    )
+    .with_floating(FloatingSpec::new(
+        floating_id,
+        DockRoot::new(
+            RootId::const_new::<2>(),
+            DockNode::tabs([floating_first, floating_second]),
+        ),
+        LogicalRect::new(80.0, 80.0, 400.0, 280.0).unwrap(),
+    ));
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (main, "Main"),
+        (floating_first, "Floating one"),
+        (floating_second, "Floating two"),
+    ]);
+    viewer.sizing.insert(
+        floating_second,
+        dockspace::PaneSizing::builder()
+            .max_width(150.0)
+            .max_height(90.0)
+            .build()
+            .unwrap(),
+    );
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let title = rect_center(ws.last_layout(MAIN_SURFACE).unwrap().contained[0].title_bounds);
+    h.click(&mut ws, &mut viewer, title);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_item_open(floating_first));
+    assert!(ws.dockspace().is_item_open(main));
+
+    h.click(&mut ws, &mut viewer, Pos2::new(650.0, 350.0));
+    let floating = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+    let unused = Pos2::new(
+        floating.clip_bounds.max().x() as f32 - 24.0,
+        floating.clip_bounds.max().y() as f32 - 24.0,
+    );
+    assert!(
+        !floating.tree.panes[0].clip_bounds.contains(
+            dockspace::LogicalPoint::new(f64::from(unused.x), f64::from(unused.y)).unwrap()
+        )
+    );
+    h.click(&mut ws, &mut viewer, unused);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_item_open(floating_second));
+    assert!(ws.dockspace().is_item_open(main));
+}
+
+#[test]
+fn pop_out_fallback_title_uses_only_current_visible_items() {
+    let main = ItemId::const_new::<1>();
+    let removed = ItemId::const_new::<2>();
+    let staying = ItemId::const_new::<3>();
+    let hidden = ItemId::const_new::<4>();
+    let pop = SurfaceId::const_new::<2>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
+        ),
+        DockSurface::new(
+            pop,
+            DockRoot::new(
+                RootId::const_new::<2>(),
+                DockNode::tabs([removed, hidden, staying]),
+            ),
+        ),
+    ])
+    .unwrap()
+    .with_hidden_items([hidden]);
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (main, "Main"),
+        (removed, "Old title"),
+        (staying, "Live title"),
+    ]);
+    viewer.strict_titles = true;
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    h.ctx.set_embed_viewports(false);
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        mock_child_viewport(ctx, viewport, rect, rect);
+    });
+    h.step_idle(&mut ws, &mut viewer);
+    ws.request_close(CloseScope::Item(removed), &mut viewer)
+        .unwrap();
+    viewer.titles.remove(&removed);
+    let output = h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        output.viewport_output[&ws.viewport_id(pop)]
+            .builder
+            .title
+            .as_deref(),
+        Some("Live title"),
+    );
+}
+
+#[test]
+fn context_menu_press_cannot_switch_to_a_different_action_after_permissions_change() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([first, second])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (second, "Second")]);
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let tab = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(first));
+    h.right_click(&mut ws, &mut viewer, tab);
+    let close = text_center(&h.step_idle(&mut ws, &mut viewer), "Close").unwrap();
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(close)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    viewer.non_closable.insert(first);
+    let moved = text_center(&h.step_idle(&mut ws, &mut viewer), "Close Other Tabs").unwrap();
+    assert!((close.y - moved.y).abs() < 2.0);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(ws.dockspace().is_item_open(first));
+    assert!(ws.dockspace().is_item_open(second));
+}
+
+#[test]
+fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
+    let moving = ItemId::const_new::<1>();
+    let staying = ItemId::const_new::<2>();
+    let target = ItemId::const_new::<3>();
+    let pop = SurfaceId::const_new::<2>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([moving, staying])),
+        ),
+        DockSurface::new(
+            pop,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([target])),
+        ),
+    ])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (moving, "Moving"),
+        (staying, "Staying"),
+        (target, "Destination"),
+    ]);
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    h.ctx.set_embed_viewports(false);
+    let blocked = Arc::new(AtomicBool::new(false));
+    let show_modal = Arc::clone(&blocked);
+    Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        let mut input = RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let info = input.viewports.entry(viewport.ids.this).or_default();
+        info.inner_rect = Some(rect);
+        info.outer_rect = Some(rect);
+        let mut output = ctx.run_ui(input, |ui| {
+            (viewport.viewport_ui_cb)(ui);
+            if show_modal.load(Ordering::Relaxed) {
+                egui::Modal::new(egui::Id::unique("destination-modal")).show(ctx, |ui| {
+                    ui.label("Destination is blocked");
+                });
+            }
+        });
+        output.textures_delta.clear();
+    });
+    h.step_idle(&mut ws, &mut viewer);
+    let bounds = PhysicalRect::new(920.0, 0.0, 500.0, 380.0).unwrap();
+    let node = ws.dockspace().item_location(target).unwrap().node;
+    let tab = tab_body_center(&ws, pop, node, TabKey::Item(target));
+    let sample = DesktopDragInput {
+        cursor: PhysicalPoint::new(920.0 + f64::from(tab.x), f64::from(tab.y)).unwrap(),
+        hovered_surface: Some(pop),
+        hovered_local_pos: Some(
+            dockspace::LogicalPoint::new(f64::from(tab.x), f64::from(tab.y)).unwrap(),
+        ),
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: Vec::new(),
+        viewports: vec![ViewportSnapshot {
+            surface: pop,
+            outer_bounds: bounds,
+            client_bounds: bounds,
+            logical_bounds: ws.last_layout(pop).unwrap().bounds,
+            scale_factor: ScaleFactor::new(1.0).unwrap(),
+            is_focused: false,
+        }],
+    };
+    ws.set_desktop_drag_sampler(move || Some(sample.clone()));
+    for (modal_before_release, modal_on_release) in [(true, true), (false, true), (false, false)] {
+        let main_tabs = main_tree(&ws).tabs[0].node;
+        let start = tab_body_center(&ws, MAIN_SURFACE, main_tabs, TabKey::Item(moving));
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![
+                Event::PointerMoved(start),
+                primary_button(start, true, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+            0.016,
+        );
+        let away = start + Vec2::new(180.0, 200.0);
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerMoved(away)],
+            Modifiers::NONE,
+            0.016,
+        );
+        assert!(
+            ws.last_layout(pop)
+                .unwrap()
+                .overlay
+                .as_ref()
+                .unwrap()
+                .tab_gap
+                .is_some()
+        );
+        blocked.store(modal_on_release, Ordering::Relaxed);
+        if modal_before_release {
+            h.step_idle(&mut ws, &mut viewer);
+            h.step_idle(&mut ws, &mut viewer);
+        }
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![primary_button(away, false, Modifiers::NONE)],
+            Modifiers::NONE,
+            0.016,
+        );
+        h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(
+            ws.dockspace().item_location(moving).unwrap().surface,
+            if modal_on_release { MAIN_SURFACE } else { pop },
+            "modal before release: {modal_before_release}, modal on release: {modal_on_release}",
+        );
+        assert!(!ws.dockspace().is_dragging());
+        blocked.store(false, Ordering::Relaxed);
+        h.step_idle(&mut ws, &mut viewer);
+        h.step_idle(&mut ws, &mut viewer);
+    }
+}
+
+#[test]
+fn focus_item_raises_embedded_pop_out_and_hands_focus_to_its_mounted_editor_once() {
+    let primary = ItemId::const_new::<1>();
+    let editor = ItemId::const_new::<2>();
+    let other = ItemId::const_new::<3>();
+    let editor_surface = SurfaceId::const_new::<2>();
+    let other_surface = SurfaceId::const_new::<3>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([primary])),
+        ),
+        DockSurface::new(
+            editor_surface,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([editor])),
+        ),
+        DockSurface::new(
+            other_surface,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([other])),
+        ),
+    ])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(primary, "Main"), (editor, "Editor"), (other, "Other")]);
+    viewer.text_editor = Some((editor, "Focus me".to_owned()));
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    h.ctx.set_embed_viewports(true);
+    h.step_idle(&mut ws, &mut viewer);
+    h.step_idle(&mut ws, &mut viewer);
+    let editor_layer = viewer.pane_ids[&editor].1;
+    let other_layer = viewer.pane_ids[&other].1;
+    h.ctx.move_to_top(other_layer);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(h.ctx.top_layer_id(), Some(other_layer));
+
+    ws.dockspace_mut().activate_item(editor).unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(h.ctx.top_layer_id(), Some(editor_layer));
+    assert_eq!(h.ctx.memory(egui::Memory::focused), viewer.text_editor_id);
+    assert!(viewer.text_editor_id.is_some());
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.focused_items, [editor]);
+}
+
+#[test]
+fn a_press_before_hover_reveals_an_unselected_close_slot_without_closing() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([first, second])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(first, "First"), (second, "Second")]);
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let close = tab_close_center(&ws, MAIN_SURFACE, node, TabKey::Item(second));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(close),
+            primary_button(close, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(main_tree(&ws).tabs[0].selected, Some(TabKey::Item(second)));
+    assert!(ws.dockspace().is_item_open(second));
+}
+
+#[test]
 fn tab_and_empty_strip_double_click_toggle_zoom() {
     let editor = ItemId::const_new::<1>();
     let tool = ItemId::const_new::<2>();
@@ -802,7 +1396,7 @@ fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
         invalid.platform_output.cursor_icon,
         egui::CursorIcon::NoDrop
     );
-    assert!(text_center(&invalid, "Drop not allowed").is_some());
+    assert!(text_center(&invalid, "Cannot float · Release Shift to dock").is_some());
 
     drag_to(&mut harness, &mut ws, &mut viewer, outside_guides);
     let root_guide = ws
@@ -853,7 +1447,7 @@ fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
         preview < float_frame,
         "a main-root preview must be under the contained frame"
     );
-    assert!(text_center(&background, "Editor · Shift: Float").is_some());
+    assert!(text_center(&background, "Editor · Docking").is_some());
 
     drag_to(
         &mut harness,
@@ -2901,11 +3495,11 @@ fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
     );
 
     // 2. While a drag is active, MouseWheel over `scrollable` MUST NOT change its scroll offset!
-    let other_pos = tab_body_center(&ws, MAIN_SURFACE, right_tabs, TabKey::Item(other));
+    let drag_pos = tab_body_center(&ws, MAIN_SURFACE, right_tabs, TabKey::Item(scrollable));
     h.step(
         &mut ws,
         &mut viewer,
-        vec![Event::PointerMoved(other_pos)],
+        vec![Event::PointerMoved(drag_pos)],
         Modifiers::NONE,
         0.016,
     );
@@ -2913,7 +3507,7 @@ fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
         &mut ws,
         &mut viewer,
         vec![Event::PointerButton {
-            pos: other_pos,
+            pos: drag_pos,
             button: PointerButton::Primary,
             pressed: true,
             modifiers: Modifiers::NONE,
@@ -2938,6 +3532,7 @@ fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
         0.016,
     );
     assert!(ws.dockspace().is_dragging());
+    assert!(viewer.rendered_items.contains(&scrollable));
     let scrolled_during_drag = viewer
         .scroll_offsets
         .get(&scrollable)

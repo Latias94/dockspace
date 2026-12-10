@@ -69,7 +69,23 @@ impl EguiDockStyle {
     /// Derives a crisp theme-aware palette matching `visuals` (`dark_mode` or light mode).
     #[must_use]
     pub fn from_visuals(visuals: &Visuals) -> Self {
-        let accent = visuals.selection.bg_fill;
+        let selection = visuals.selection.bg_fill;
+        let [red, green, blue, _] = if selection == Color32::TRANSPARENT {
+            let defaults = if visuals.dark_mode {
+                Visuals::dark()
+            } else {
+                Visuals::light()
+            };
+            defaults.selection.bg_fill.to_srgba_unmultiplied()
+        } else {
+            selection.to_srgba_unmultiplied()
+        };
+        let selection = Color32::from_rgb(red, green, blue);
+        let accent = if visuals.dark_mode {
+            selection.lerp_to_gamma(Color32::WHITE, 0.32)
+        } else {
+            selection.lerp_to_gamma(Color32::BLACK, 0.42)
+        };
         if visuals.dark_mode {
             Self {
                 tab_bar_height: 30.0,
@@ -95,22 +111,21 @@ impl EguiDockStyle {
                 text_active: Color32::from_rgb(235, 239, 248),
                 text_inactive: Color32::from_rgb(154, 163, 180),
                 dirty_indicator_color: Color32::from_rgb(248, 184, 81),
-                accent: if accent == Color32::TRANSPARENT {
-                    Color32::from_rgb(86, 156, 255)
-                } else {
-                    Color32::from_rgb(accent.r().max(72), accent.g().max(132), accent.b().max(220))
-                },
+                accent,
                 border_color: Color32::from_rgb(44, 49, 62),
-                focused_border_color: Color32::from_rgb(86, 156, 255),
-                splitter_hover: Color32::from_rgb(86, 156, 255),
+                focused_border_color: accent,
+                splitter_hover: accent,
                 floating_title_bg: Color32::from_rgb(34, 38, 49),
                 floating_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 collapsed_strip_bg: Color32::from_rgb(22, 25, 33),
-                drop_preview_fill: Color32::from_rgba_unmultiplied(86, 156, 255, 58),
+                drop_preview_fill: translucent(accent, 58),
                 guide_bg: Color32::from_rgba_unmultiplied(28, 32, 42, 230),
-                guide_hover_bg: Color32::from_rgba_unmultiplied(86, 156, 255, 230),
-                float_preview_fill: Color32::from_rgba_unmultiplied(36, 42, 56, 180),
-                float_preview_stroke: Color32::from_rgb(112, 174, 255),
+                guide_hover_bg: translucent(accent, 230),
+                float_preview_fill: translucent(
+                    Color32::from_rgb(24, 27, 34).lerp_to_gamma(accent, 0.17),
+                    180,
+                ),
+                float_preview_stroke: accent,
             }
         } else {
             Self {
@@ -137,18 +152,21 @@ impl EguiDockStyle {
                 text_active: Color32::from_rgb(24, 30, 42),
                 text_inactive: Color32::from_rgb(95, 105, 124),
                 dirty_indicator_color: Color32::from_rgb(170, 98, 23),
-                accent: Color32::from_rgb(37, 99, 235),
+                accent,
                 border_color: Color32::from_rgb(206, 213, 226),
-                focused_border_color: Color32::from_rgb(37, 99, 235),
-                splitter_hover: Color32::from_rgb(37, 99, 235),
+                focused_border_color: accent,
+                splitter_hover: accent,
                 floating_title_bg: Color32::from_rgb(233, 237, 245),
                 floating_shadow: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
                 collapsed_strip_bg: Color32::from_rgb(236, 240, 247),
-                drop_preview_fill: Color32::from_rgba_unmultiplied(37, 99, 235, 44),
+                drop_preview_fill: translucent(accent, 44),
                 guide_bg: Color32::from_rgba_unmultiplied(248, 250, 253, 236),
-                guide_hover_bg: Color32::from_rgba_unmultiplied(37, 99, 235, 228),
-                float_preview_fill: Color32::from_rgba_unmultiplied(244, 247, 252, 195),
-                float_preview_stroke: Color32::from_rgb(37, 99, 235),
+                guide_hover_bg: translucent(accent, 228),
+                float_preview_fill: translucent(
+                    Color32::from_rgb(250, 251, 253).lerp_to_gamma(accent, 0.11),
+                    195,
+                ),
+                float_preview_stroke: accent,
             }
         }
     }
@@ -172,6 +190,10 @@ impl EguiDockStyle {
             )
         }
     }
+}
+
+fn translucent(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 impl Default for EguiDockStyle {

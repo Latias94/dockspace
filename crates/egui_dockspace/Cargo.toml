@@ -38,6 +38,10 @@ eframe = { workspace = true, optional = true }
 eframe = { workspace = true, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+dockspace_os = { workspace = true }
+raw-window-handle = { workspace = true }
+
 [[example]]
 name = "eframe_workbench"
 required-features = ["serde"]

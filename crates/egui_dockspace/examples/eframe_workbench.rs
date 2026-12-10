@@ -1,6 +1,6 @@
 //! Desktop workbench showcasing `egui_dockspace` on `eframe 0.38`.
 //!
-//! Run directly with zero patches or forks:
+//! Run the workbench:
 //! ```sh
 //! cargo run -p egui_dockspace --example eframe_workbench
 //! ```
@@ -124,6 +124,48 @@ struct WorkbenchViewer {
     unsaved_text: String,
     palette_filter: String,
     command_log: Vec<String>,
+    docking_with_shift: bool,
+}
+
+fn docking_hint(docking_with_shift: bool) -> &'static str {
+    if docking_with_shift {
+        "Hold Shift to dock with the compass. Release Shift to float."
+    } else {
+        "Drag to dock with the compass. Hold Shift to float."
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, light: bool) {
+    let (theme, system_theme, mut visuals, secondary, warning) = if light {
+        (
+            egui::Theme::Light,
+            egui::SystemTheme::Light,
+            Visuals::light(),
+            Color32::from_rgb(73, 83, 101),
+            Color32::from_rgb(128, 66, 18),
+        )
+    } else {
+        (
+            egui::Theme::Dark,
+            egui::SystemTheme::Dark,
+            Visuals::dark(),
+            Color32::from_rgb(180, 191, 209),
+            Color32::from_rgb(255, 198, 109),
+        )
+    };
+    visuals.weak_text_color = Some(secondary);
+    visuals.warn_fg_color = warning;
+    ctx.set_visuals_of(theme, visuals);
+    ctx.set_theme(theme);
+    ctx.send_viewport_cmd(ViewportCommand::SetTheme(system_theme));
+    ctx.request_repaint();
+}
+
+#[cfg(target_os = "windows")]
+fn apply_native_titlebar(window: &impl raw_window_handle::HasWindowHandle, light: bool) {
+    if let Ok(handle) = window.window_handle() {
+        let _ = dockspace_os::set_window_dark_mode(handle, !light);
+    }
 }
 
 impl WorkbenchViewer {
@@ -157,8 +199,6 @@ impl WorkbenchViewer {
                 "use egui_dockspace::{EguiDockWorkspace, PaneViewer};\n",
                 "\n",
                 "// eframe 0.38 docking workbench:\n",
-                "// - Drag any tab past 5pt to dock via the 5-way compass\n",
-                "// - Hold Shift while dragging to float inside the window\n",
                 "// - Hold Alt while dragging a floating titlebar to redock\n",
                 "// - Use Panel Actions on a tab to pop out to a native OS viewport\n",
                 "// - Double-click any splitter to equalize weights\n",
@@ -186,9 +226,8 @@ impl WorkbenchViewer {
             command_log: vec![
                 "[info] dockspace v0.4.0 initialized (Schema v4 flat arena)".to_owned(),
                 "[info] egui 0.38.0 / eframe 0.38.0 desktop mode".to_owned(),
-                "[tip]  drag tabs onto compass guides, Shift+drag to float, Alt+drag float to redock"
-                    .to_owned(),
             ],
+            docking_with_shift: false,
         }
     }
 
@@ -250,37 +289,46 @@ impl PaneViewer for WorkbenchViewer {
                         });
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(RichText::new(docking_hint(self.docking_with_shift)).weak().size(11.0));
+                    let changed = egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.editor_text)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(16),
-                        );
-                    });
+                        ).changed()
+                    }).inner;
+                    if changed {
+                        self.dirty_items.insert(item);
+                    }
                 }
                 ITEM_README => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    let changed = egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.notes_text)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(14),
-                        );
-                    });
+                        ).changed()
+                    }).inner;
+                    if changed {
+                        self.dirty_items.insert(item);
+                    }
                 }
                 ITEM_UNSAVED => {
                     ui.colored_label(
-                        Color32::from_rgb(245, 176, 65),
+                        ui.visuals().warn_fg_color,
                         "Unsaved buffer: closing triggers deferred ClosePolicy::Confirm.",
                     );
                     ui.add_space(4.0);
-                    ui.add(
+                    if ui.add(
                         egui::TextEdit::multiline(&mut self.unsaved_text)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
                             .desired_rows(10),
-                    );
+                    ).changed() {
+                        self.dirty_items.insert(item);
+                    }
                 }
                 ITEM_DIFF_LEFT => {
                     ui.label(RichText::new("Schema v3 (Nested Recursive)").strong());
@@ -336,6 +384,8 @@ impl PaneViewer for WorkbenchViewer {
                         for line in &self.command_log {
                             ui.monospace(line);
                         }
+                        ui.label(RichText::new(docking_hint(self.docking_with_shift)).weak().monospace());
+                        ui.label(RichText::new("Alt-drag a floating titlebar to redock.").weak().monospace());
                     });
                 }
                 ITEM_PROBLEMS => {
@@ -352,13 +402,13 @@ impl PaneViewer for WorkbenchViewer {
                     ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.palette_filter)
-                            .hint_text("Type a command...")
+                            .hint_text(RichText::new("Type a command…").color(ui.visuals().weak_text_color()))
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Drag titlebar to move | Edges to resize\nAlt+drag titlebar to redock | Top-right: Dock Back / Pop Out",
+                            "Drag the titlebar to move. Alt-drag to redock.\nUse the titlebar menu for panel actions.",
                         )
                         .weak()
                         .size(11.0),
@@ -463,9 +513,9 @@ fn build_demo_layout(
 
     let floating = FloatingSpec::new(
         FloatingId::const_new::<100>(),
-        DockRoot::new(RootId::const_new::<12>(), DockNode::pane(ITEM_PALETTE))
+        DockRoot::new(RootId::const_new::<12>(), DockNode::tabs([ITEM_PALETTE]))
             .with_title("Quick Palette"),
-        LogicalRect::new(470.0, 220.0, 320.0, 145.0).expect("float rect"),
+        LogicalRect::new(1018.0, 390.0, 244.0, 150.0).expect("float rect"),
     );
 
     let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main_split))
@@ -509,7 +559,6 @@ struct WorkbenchApp {
     saved_json: Option<String>,
     central_anchor: bool,
     light_theme: bool,
-    theme_applied: bool,
     started_at: Instant,
     exit_after_ms: Option<u64>,
     screenshot_path: Option<PathBuf>,
@@ -544,7 +593,6 @@ impl WorkbenchApp {
             saved_json: None,
             central_anchor: opts.central_anchor,
             light_theme: opts.light_theme,
-            theme_applied: false,
             started_at: Instant::now(),
             exit_after_ms: opts.exit_after_ms,
             screenshot_path: opts.screenshot_path,
@@ -624,12 +672,24 @@ impl eframe::App for WorkbenchApp {
             return;
         };
         if scene == DemoScene::ContextMenu && self.frames > 3 {
+            self.scene = None;
             return;
         }
+        let release =
+            scene != DemoScene::ContextMenu && self.screenshot_path.is_none() && self.frames >= 6;
         let Some(pos) = self.demo_pointer(scene) else {
+            if release {
+                self.workspace.cancel_active_gestures();
+                self.scene = None;
+            }
             return;
         };
-        let modifiers = if scene == DemoScene::FloatPreview && self.frames >= 3 {
+        let shift = match scene {
+            DemoScene::Drag => self.workspace.docking_with_shift(),
+            DemoScene::FloatPreview => !self.workspace.docking_with_shift(),
+            DemoScene::ContextMenu => false,
+        };
+        let modifiers = if shift && self.frames >= 3 {
             Modifiers::SHIFT
         } else {
             Modifiers::NONE
@@ -653,7 +713,7 @@ impl eframe::App for WorkbenchApp {
         });
         input.events.push(Event::ModifiersChanged(modifiers));
         input.events.push(Event::PointerMoved(pos));
-        if self.frames == 2 || scene == DemoScene::ContextMenu {
+        if self.frames == 2 || scene == DemoScene::ContextMenu || release {
             input.events.push(Event::PointerButton {
                 pos,
                 modifiers,
@@ -665,20 +725,17 @@ impl eframe::App for WorkbenchApp {
                 },
             });
         }
+        if release {
+            self.scene = None;
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) {
             self.workspace.on_primary_viewport_closing(&ctx);
-        }
-        if !self.theme_applied {
-            ctx.set_visuals(if self.light_theme {
-                Visuals::light()
-            } else {
-                Visuals::dark()
-            });
-            self.theme_applied = true;
         }
         if self.scene.is_some() && self.frames < 6 {
             ctx.request_repaint();
@@ -727,11 +784,9 @@ impl eframe::App for WorkbenchApp {
                     .clicked()
                 {
                     self.light_theme = !self.light_theme;
-                    ctx.set_visuals(if self.light_theme {
-                        Visuals::light()
-                    } else {
-                        Visuals::dark()
-                    });
+                    apply_theme(&ctx, self.light_theme);
+                    #[cfg(target_os = "windows")]
+                    apply_native_titlebar(frame, self.light_theme);
                 }
 
                 let is_rtl = self.workspace.direction() == LayoutDirection::Rtl;
@@ -839,7 +894,7 @@ impl eframe::App for WorkbenchApp {
                 ui.horizontal(|ui| {
                     let name = self.viewer.title_of(approval.item);
                     ui.colored_label(
-                        Color32::from_rgb(245, 176, 65),
+                        ui.visuals().warn_fg_color,
                         format!("Confirm close: '{name}' has unsaved changes."),
                     );
                     if ui.button("Discard & Close").clicked() {
@@ -866,6 +921,7 @@ impl eframe::App for WorkbenchApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 self.dock_origin = ui.available_rect_before_wrap().min;
+                self.viewer.docking_with_shift = self.workspace.docking_with_shift();
                 self.workspace.show(ui, &mut self.viewer);
             });
 
@@ -965,6 +1021,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "dockspace-egui-workbench",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(WorkbenchApp::new(opts)))),
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx, opts.light_theme);
+            #[cfg(target_os = "windows")]
+            apply_native_titlebar(cc, opts.light_theme);
+            Ok(Box::new(WorkbenchApp::new(opts)))
+        }),
     )
 }
