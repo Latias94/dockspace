@@ -48,6 +48,239 @@ fn identifiers_convert_without_panicking_on_raw_zero() {
 }
 
 #[test]
+fn cycle_tab_wraps_visible_members_and_only_emits_for_changes() {
+    let layout = DockLayout::single(DockNode::tabs([A, B, C])).with_hidden_items([B]);
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let tabs_node = ds.item_location(A).unwrap().node;
+    let version = ds.version();
+
+    assert_eq!(ds.cycle_tab(tabs_node, isize::MIN).unwrap(), Some(A.into()));
+    assert_eq!(ds.cycle_tab(tabs_node, 0).unwrap(), Some(A.into()));
+    assert_eq!(ds.version(), version);
+    assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
+    assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+
+    assert_eq!(ds.cycle_tab(tabs_node, -1).unwrap(), Some(C.into()));
+    assert_eq!(
+        ds.drain_events(),
+        [
+            DockEvent::TabSelected {
+                node: tabs_node,
+                tab: C.into()
+            },
+            DockEvent::LayoutChanged {
+                version: version + 1
+            },
+        ]
+    );
+    assert_eq!(
+        ds.drain_effects(),
+        [DockEffect::FocusItem {
+            surface: MAIN_SURFACE,
+            item: C
+        }]
+    );
+    assert_eq!(ds.cycle_tab(tabs_node, 3).unwrap(), Some(A.into()));
+    ds.set_item_visibility(A, false).unwrap();
+    ds.set_item_visibility(C, false).unwrap();
+    assert_eq!(ds.cycle_tab(tabs_node, 1).unwrap(), None);
+}
+
+#[test]
+fn split_tab_docks_beside_its_container_with_one_layout_change_and_focus() {
+    for zone in [
+        DropZone::Left,
+        DropZone::Right,
+        DropZone::Top,
+        DropZone::Bottom,
+    ] {
+        let mut ds = Dockspace::from_layout(
+            DockLayout::single(DockNode::central_tabs([A, B])),
+            DockPolicy::new(),
+        )
+        .unwrap();
+        let tabs_node = ds.item_location(A).unwrap().node;
+        let version = ds.version();
+        ds.can_split_tab(tabs_node, B.into()).unwrap();
+        assert!(ds.split_tab(tabs_node, B.into(), zone).unwrap());
+        assert_eq!(ds.item_location(A).unwrap().node, tabs_node);
+        assert_ne!(ds.item_location(B).unwrap().node, tabs_node);
+        let layout = ds
+            .solve(
+                MAIN_SURFACE,
+                rect(0.0, 0.0, 800.0, 600.0),
+                LayoutDirection::Ltr,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        let panes: Vec<_> = layout.all_panes().map(|pane| pane.item).collect();
+        let side = zone.side().unwrap();
+        let before = matches!(side, DockSide::Left | DockSide::Top);
+        assert_eq!(panes, if before { [B, A] } else { [A, B] });
+        let splitter = layout.all_splitters().next().unwrap();
+        assert_eq!(splitter.axis, side.axis());
+        assert_eq!(
+            ds.drain_effects(),
+            [DockEffect::FocusItem {
+                surface: MAIN_SURFACE,
+                item: B
+            }]
+        );
+        assert_eq!(
+            ds.drain_events(),
+            [DockEvent::LayoutChanged {
+                version: version + 1
+            }]
+        );
+    }
+}
+
+#[test]
+fn split_layout_tab_focuses_its_first_active_item_even_if_the_split_is_flattened() {
+    let group = DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([B]), DockNode::tabs([C])])
+        .unwrap();
+    let layout = DockLayout::single(DockNode::composed_tabs([
+        A.into(),
+        TabDecl::Layout {
+            title: "Group".into(),
+            node: Box::new(group),
+        },
+    ]));
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let tabs_node = ds.item_location(A).unwrap().node;
+    let key = ds.tabs_members(tabs_node).unwrap()[1].key;
+    assert!(ds.split_tab(tabs_node, key, DropZone::Right).unwrap());
+    assert_eq!(
+        ds.drain_effects(),
+        [DockEffect::FocusItem {
+            surface: MAIN_SURFACE,
+            item: B
+        }]
+    );
+    assert!(ds.item_location(B).unwrap().active);
+    assert!(ds.item_location(C).unwrap().active);
+}
+
+#[test]
+fn invalid_tab_splits_leave_layout_gesture_and_queued_outputs_untouched() {
+    let layout = DockLayout::single(DockNode::tabs([A, B, C])).with_hidden_items([C]);
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let tabs_node = ds.item_location(A).unwrap().node;
+    ds.activate_item(A).unwrap();
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: tabs_node,
+            key: B.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    let before = ds.to_layout();
+    let version = ds.version();
+    assert!(matches!(
+        ds.split_tab(tabs_node, B.into(), DropZone::Center),
+        Err(DockError::InvalidMove(_))
+    ));
+    assert!(ds.can_split_tab(tabs_node, C.into()).is_err());
+    for policy in [
+        DockPolicy::new().with_allow_split(false),
+        DockPolicy::new().with_item_rule(A, ItemPolicyRule::default().with_allow_split(false)),
+        DockPolicy::new().with_item_rule(B, ItemPolicyRule::default().with_draggable(false)),
+        DockPolicy {
+            locked: true,
+            ..DockPolicy::new()
+        },
+        DockPolicy {
+            allow_docking: false,
+            ..DockPolicy::new()
+        },
+    ] {
+        *ds.policy_mut() = policy;
+        assert!(matches!(
+            ds.split_tab(tabs_node, B.into(), DropZone::Top),
+            Err(DockError::PolicyRejected(_))
+        ));
+        assert_eq!(ds.to_layout(), before);
+        assert_eq!(ds.version(), version);
+    }
+    assert!(ds.cancel_drag());
+    assert_eq!(
+        ds.drain_effects(),
+        [DockEffect::FocusItem {
+            surface: MAIN_SURFACE,
+            item: A
+        }]
+    );
+    assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+    *ds.policy_mut() = DockPolicy::new();
+    ds.set_item_visibility(B, false).unwrap();
+    assert!(ds.can_split_tab(tabs_node, A.into()).is_err());
+}
+
+#[test]
+fn focusable_tab_groups_follow_visible_branches_and_floating_z_order() {
+    let edge = ItemId::const_new::<4>();
+    let closed_edge = ItemId::const_new::<5>();
+    let back = ItemId::const_new::<6>();
+    let front = ItemId::const_new::<7>();
+    let back_id = FloatingId::const_new::<1>();
+    let front_id = FloatingId::const_new::<2>();
+    let main = DockNode::composed_tabs([
+        A.into(),
+        TabDecl::Layout {
+            title: "Nested".into(),
+            node: Box::new(DockNode::tabs([B])),
+        },
+        TabDecl::Layout {
+            title: "Inactive".into(),
+            node: Box::new(DockNode::tabs([C])),
+        },
+    ])
+    .with_selected(1);
+    let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main))
+        .with_edge_dock(EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([edge])),
+            160.0,
+        ))
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Right,
+                DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([closed_edge])),
+                160.0,
+            )
+            .with_open(false),
+        )
+        .with_floating(FloatingSpec::new(
+            back_id,
+            DockRoot::new(RootId::const_new::<4>(), DockNode::tabs([back])),
+            rect(20.0, 20.0, 220.0, 160.0),
+        ))
+        .with_floating(FloatingSpec::new(
+            front_id,
+            DockRoot::new(RootId::const_new::<5>(), DockNode::tabs([front])),
+            rect(60.0, 60.0, 220.0, 160.0),
+        ));
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::new()).unwrap();
+    let node = |item| ds.item_location(item).unwrap().node;
+    let [edge, outer, nested, back, front] = [edge, A, B, back, front].map(node);
+    assert_eq!(
+        ds.focusable_tabs_nodes(MAIN_SURFACE),
+        [edge, outer, nested, back, front]
+    );
+    assert_eq!(ds.focusable_tabs_nodes(POP_OUT), [] as [NodeId; 0]);
+    ds.bring_floating_to_front(MAIN_SURFACE, back_id).unwrap();
+    assert_eq!(
+        ds.focusable_tabs_nodes(MAIN_SURFACE),
+        [edge, outer, nested, front, back]
+    );
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Node(nested)).unwrap();
+    assert_eq!(ds.focusable_tabs_nodes(MAIN_SURFACE), [nested]);
+}
+
+#[test]
 fn pending_close_coalesces_and_reports_only_outstanding_valid_tokens() {
     let mut ds = Dockspace::from_layout(
         DockLayout::single(DockNode::tabs([A, B])),

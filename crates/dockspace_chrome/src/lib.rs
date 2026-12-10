@@ -58,6 +58,11 @@ pub struct TabStripConfig {
     pub tab_horizontal_padding: f64,
     /// Width of each tab's close button (`0.0` disables close button slots).
     pub close_button_extent: f64,
+    /// Reserve close button space even when `closable` returns `false` for a tab.
+    ///
+    /// Keeps tab and label bounds stable if the host only enables the button on hover.
+    /// Set this to `false` to reclaim that space on tabs without a close button.
+    pub reserve_close_slot: bool,
     /// Width of each overflow control button (`ScrollBackward`, `ScrollForward`, `TabListMenu`).
     pub overflow_button_extent: f64,
     /// Horizontal spacing between adjacent tabs and overflow controls.
@@ -71,6 +76,7 @@ impl Default for TabStripConfig {
             max_tab_width: 220.0,
             tab_horizontal_padding: 20.0,
             close_button_extent: 18.0,
+            reserve_close_slot: true,
             overflow_button_extent: 24.0,
             spacing: 2.0,
         }
@@ -130,6 +136,7 @@ struct TabSpan {
     ordinal: usize,
     start: f64,
     width: f64,
+    closable: bool,
 }
 
 /// Solved horizontal tab strip layout ready for rendering and hit-testing.
@@ -143,10 +150,16 @@ pub struct SolvedTabStrip {
     pub scroll_offset: f64,
     /// Maximum scroll offset (`0.0` when all tabs fit without overflow).
     pub max_scroll_offset: f64,
+    /// Whether the strip can scroll toward the first tab.
+    pub can_scroll_backward: bool,
+    /// Whether the strip can scroll toward the last tab.
+    pub can_scroll_forward: bool,
     /// Visible or partially visible tabs in visual order.
     pub tabs: Vec<SolvedTabItem>,
     /// Tabs completely scrolled outside `viewport`.
     pub hidden_tabs: Vec<TabKey>,
+    /// Number of tabs completely scrolled outside `viewport`.
+    pub overflow_count: usize,
     /// Scroll-backward button rectangle when overflowed.
     pub scroll_backward: Option<LogicalRect>,
     /// Scroll-forward button rectangle when overflowed.
@@ -182,19 +195,28 @@ impl SolvedTabStrip {
         let spacing = nonnegative_finite(config.spacing);
         let horizontal_padding = nonnegative_finite(config.tab_horizontal_padding);
         let close_extent = nonnegative_finite(config.close_button_extent);
+        let close_slot_width = |closable| {
+            if closable || config.reserve_close_slot {
+                close_extent
+            } else {
+                0.0
+            }
+        };
         let visible_members = members.iter().enumerate().filter(|(_, m)| m.visible);
         let mut next_start = 0.0;
         let tab_spans: Vec<TabSpan> = visible_members
             .clone()
             .map(|(ordinal, m)| {
                 let text_w = nonnegative_finite(measure_label_width(m));
-                let close_w = if closable(m) { close_extent } else { 0.0 };
+                let closable = closable(m);
+                let close_w = close_slot_width(closable);
                 let width = (text_w + horizontal_padding + close_w).clamp(min_width, max_width);
                 let span = TabSpan {
                     key: m.key,
                     ordinal,
                     start: next_start,
                     width,
+                    closable,
                 };
                 next_start = (next_start + width + spacing).min(f64::MAX);
                 span
@@ -280,8 +302,8 @@ impl SolvedTabStrip {
                 hidden_tabs.push(member.key);
                 continue;
             };
-            let close_w = if closable(member) { close_extent } else { 0.0 };
-            let close_bounds = if close_w > 0.0 {
+            let close_w = close_slot_width(span.closable);
+            let close_bounds = if span.closable && close_w > 0.0 {
                 let cx = match direction {
                     LayoutDirection::Ltr => full_bounds.max().x() - close_w - 4.0,
                     LayoutDirection::Rtl => full_bounds.x() + 4.0,
@@ -333,7 +355,10 @@ impl SolvedTabStrip {
             viewport,
             scroll_offset,
             max_scroll_offset,
+            can_scroll_backward: scroll_offset > 0.5,
+            can_scroll_forward: scroll_offset + 0.5 < max_scroll_offset,
             tabs,
+            overflow_count: hidden_tabs.len(),
             hidden_tabs,
             scroll_backward,
             scroll_forward,
@@ -608,6 +633,92 @@ mod tests {
     }
 
     #[test]
+    fn close_slot_keeps_width_and_label_bounds_stable_on_hover() {
+        let header = LogicalRect::new(0.0, 0.0, 400.0, 30.0).unwrap();
+        let members = [member(1, true)];
+        let config = TabStripConfig::default();
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            let solve = |config, close_visible| {
+                SolvedTabStrip::solve(
+                    header,
+                    &members,
+                    0.0,
+                    direction,
+                    config,
+                    |_| close_visible,
+                    |_| 100.0,
+                )
+            };
+            let hidden = solve(config, false);
+            let shown = solve(config, true);
+            assert_eq!(hidden.tabs[0].full_bounds, shown.tabs[0].full_bounds);
+            assert_eq!(
+                hidden.tabs[0].text_layout_bounds,
+                shown.tabs[0].text_layout_bounds
+            );
+            let close = shown.tabs[0].close_bounds.unwrap();
+            assert_eq!(
+                hidden.hit_test(close.center()),
+                Some(TabStripHit::TabBody(members[0].key))
+            );
+            assert_eq!(
+                shown.hit_test(close.center()),
+                Some(TabStripHit::TabClose(members[0].key))
+            );
+
+            let compact = TabStripConfig {
+                reserve_close_slot: false,
+                ..config
+            };
+            assert_eq!(solve(compact, true).tabs, shown.tabs);
+            let compact = solve(compact, false);
+            assert!(
+                (shown.tabs[0].full_bounds.width()
+                    - compact.tabs[0].full_bounds.width()
+                    - config.close_button_extent)
+                    .abs()
+                    < f64::EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_cues_follow_logical_scroll_order_in_ltr_and_rtl() {
+        let members = [
+            member(1, true),
+            member(2, false),
+            member(3, false),
+            member(4, false),
+        ];
+        let config = TabStripConfig::default();
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            for (width, offset, backward, forward, hidden) in [
+                (550.0, 110.0, false, false, 0),
+                (220.0, 0.0, false, true, 2),
+                (220.0, 0.5, false, true, 2),
+                (220.0, 110.0, true, true, 1),
+                (220.0, 335.5, true, false, 2),
+                (220.0, 1_000.0, true, false, 2),
+            ] {
+                let header = LogicalRect::new(0.0, 0.0, width, 30.0).unwrap();
+                let strip = SolvedTabStrip::solve(
+                    header,
+                    &members,
+                    offset,
+                    direction,
+                    config,
+                    |_| true,
+                    |_| 80.0,
+                );
+                assert_eq!(strip.can_scroll_backward, backward);
+                assert_eq!(strip.can_scroll_forward, forward);
+                assert_eq!(strip.overflow_count, hidden);
+                assert_eq!(strip.overflow_count, strip.hidden_tabs.len());
+            }
+        }
+    }
+
+    #[test]
     fn narrow_headers_preserve_in_bounds_overflow_menu_and_popup_caps_width() {
         let members = vec![member(1, true), member(2, false), member(3, false)];
         for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
@@ -654,6 +765,7 @@ mod tests {
         let config = TabStripConfig {
             overflow_button_extent: 0.0,
             spacing: 0.0,
+            reserve_close_slot: false,
             ..TabStripConfig::default()
         };
         for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
@@ -722,6 +834,7 @@ mod tests {
                     tab_horizontal_padding: value,
                     close_button_extent: value,
                     overflow_button_extent: value,
+                    reserve_close_slot: true,
                 },
                 |_| true,
                 |_| value,

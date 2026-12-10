@@ -349,7 +349,10 @@ fn compute_splitter_feasible_delta_range(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
+    let chrome = RootChrome::new(
+        tree.persistent_surface(layout.surface)?,
+        &tree.roots[&solved.root],
+    );
     if !solved.operable {
         return Ok((0.0, 0.0));
     }
@@ -665,7 +668,10 @@ fn apply_splitter_delta_on_layout(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
+    let chrome = RootChrome::new(
+        tree.persistent_surface(layout.surface)?,
+        &tree.roots[&solved.root],
+    );
     if !solved.operable {
         return Ok(false);
     }
@@ -1323,7 +1329,10 @@ pub(crate) fn apply_splitter_adjustment(
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(tree.persistent_surface(layout.surface)?, solved.root);
+    let chrome = RootChrome::new(
+        tree.persistent_surface(layout.surface)?,
+        &tree.roots[&solved.root],
+    );
     if !solved.operable {
         return Ok(false);
     }

@@ -58,7 +58,7 @@ use crate::geometry::{
 use crate::ids::{FloatingId, ItemId, JunctionId, NodeId, RootId, SplitterId, SurfaceId, TabKey};
 use crate::model::{GridShape, RootAllocation, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
-use crate::tree::{EdgeDock, NodeKind, SplitChild, Surface, WorkspaceTree};
+use crate::tree::{EdgeDock, NodeKind, Root, SplitChild, Surface, WorkspaceTree};
 
 #[cfg(feature = "motion")]
 mod animation;
@@ -119,21 +119,23 @@ pub struct FloatingChromeQuery<'a> {
 pub(crate) struct RootChrome {
     surface: SurfaceId,
     root: RootId,
+    root_node: NodeId,
     is_floating: bool,
     edge_dock: Option<DockSide>,
     zoom: Option<ZoomTarget>,
 }
 
 impl RootChrome {
-    pub(crate) fn new(surface: &Surface, root: RootId) -> Self {
+    pub(crate) fn new(surface: &Surface, root: &Root) -> Self {
         Self {
             surface: surface.id,
-            root,
-            is_floating: surface.contained.iter().any(|frame| frame.root == root),
+            root: root.id,
+            root_node: root.node,
+            is_floating: surface.contained.iter().any(|frame| frame.root == root.id),
             edge_dock: surface
                 .edge_docks
                 .values()
-                .find(|dock| dock.root == root)
+                .find(|dock| dock.root == root.id)
                 .map(|d| d.side),
             zoom: surface.zoomed,
         }
@@ -164,11 +166,25 @@ impl RootChrome {
 
     fn show_tab_bar(
         self,
+        policy: &DockPolicy,
         node: NodeId,
-        visibility: TabBarVisibility,
+        active_item: Option<ItemId>,
         visible_count: usize,
     ) -> bool {
-        should_show_tab_bar(visibility, visible_count) || self.zoom == Some(ZoomTarget::Node(node))
+        if self.zoom == Some(ZoomTarget::Node(node)) {
+            return true;
+        }
+        if self.is_floating
+            && policy.auto_hide_single_floating_tab_bar
+            && node == self.root_node
+            && visible_count <= 1
+        {
+            return false;
+        }
+        should_show_tab_bar(
+            policy.effective_tab_bar_visibility(active_item),
+            visible_count,
+        )
     }
 }
 
@@ -501,7 +517,7 @@ pub struct TabGapIndicator {
 }
 
 /// Active drag / external-drag feedback overlay solved for a surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SolvedOverlay {
     /// Visible drop-guide clusters on this surface.
     pub guide_clusters: Vec<DropGuideCluster>,
@@ -513,6 +529,38 @@ pub struct SolvedOverlay {
     pub tab_gap: Option<TabGapIndicator>,
     /// Whether the current drag originates from an external data drag (`AnyDrag`).
     pub is_external_drag: bool,
+    /// Contained floating frame owning the drop preview or tab gap, when applicable.
+    pub target_floating: Option<FloatingId>,
+    /// Whether the active drag has a resolved drop target.
+    pub drop_allowed: bool,
+    /// Progress toward selecting the hovered inactive tab.
+    pub hovered_tab_dwell: Option<TabDwellIndicator>,
+}
+
+impl Default for SolvedOverlay {
+    fn default() -> Self {
+        Self {
+            guide_clusters: Vec::new(),
+            drop_preview: None,
+            floating_preview: None,
+            tab_gap: None,
+            is_external_drag: false,
+            target_floating: None,
+            drop_allowed: true,
+            hovered_tab_dwell: None,
+        }
+    }
+}
+
+/// Progress toward activating an inactive tab while a drag hovers over it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabDwellIndicator {
+    /// Container owning the hovered tab.
+    pub tabs_node: NodeId,
+    /// Hovered inactive tab.
+    pub tab: TabKey,
+    /// Fraction of the dwell interval that has elapsed (`0.0..=1.0`).
+    pub progress: f32,
 }
 
 /// Complete solved geometry for one logical surface in a single frame.
@@ -536,7 +584,7 @@ pub struct SurfaceLayout {
     pub contained: Vec<SolvedFloating>,
     /// Active drag or external-drag feedback overlay, if any.
     pub overlay: Option<SolvedOverlay>,
-    /// Whether any rectangle animation is still running (host should schedule another frame).
+    /// Whether geometry or tab dwell feedback needs another motion frame.
     pub motion_active: bool,
     /// `true` when minimum pane or root constraints could not fit inside `bounds` (clipped or compressed).
     pub overflowed: bool,
@@ -647,11 +695,7 @@ fn precompute_grid_shapes(
                 && let TabKey::Layout(sub) = entry.key
             {
                 let active_item = entry.key.item();
-                let show_bar = chrome.show_tab_bar(
-                    node_id,
-                    policy.effective_tab_bar_visibility(active_item),
-                    visible_count,
-                );
+                let show_bar = chrome.show_tab_bar(policy, node_id, active_item, visible_count);
                 let kind = if show_bar {
                     ContainerChromeKind::TabsWithBar
                 } else {
@@ -799,7 +843,7 @@ pub(crate) fn measure_surface_main_min(
     if let Some(main_rid) = surface.main_root
         && let Some(root) = tree.roots.get(&main_rid)
     {
-        let chrome = RootChrome::new(surface, root.id);
+        let chrome = RootChrome::new(surface, root);
         let has_any_grid = tree
             .nodes
             .values()
@@ -855,12 +899,10 @@ pub(crate) fn solve_surface(
         let mut req_h = 0.0_f64;
         match zoom {
             ZoomTarget::Node(node_id) => {
-                if let Some((_, root_id)) = tree.find_surface_and_root_of_node(node_id) {
-                    let allocation = tree
-                        .roots
-                        .get(&root_id)
-                        .map_or(RootAllocation::Weighted, |r| r.allocation);
-                    let chrome = RootChrome::new(surface, root_id);
+                if let Some((_, root_id)) = tree.find_surface_and_root_of_node(node_id)
+                    && let Some(root) = tree.roots.get(&root_id)
+                {
+                    let chrome = RootChrome::new(surface, root);
                     let has_any_grid = tree
                         .nodes
                         .values()
@@ -887,7 +929,7 @@ pub(crate) fn solve_surface(
                         config,
                         chrome,
                         node_id,
-                        allocation,
+                        root.allocation,
                         bounds,
                         bounds,
                         direction,
@@ -904,7 +946,7 @@ pub(crate) fn solve_surface(
                     && loc.surface == surface.id
                     && loc.visible
                 {
-                    let chrome = RootChrome::new(surface, loc.root);
+                    let chrome = RootChrome::new(surface, &tree.roots[&loc.root]);
                     let insets = metrics.chrome_insets(
                         chrome.query(loc.node, ContainerChromeKind::Pane, Some(item_id), 1, false),
                         config,
@@ -931,7 +973,7 @@ pub(crate) fn solve_surface(
             }
             ZoomTarget::Root(root_id) => {
                 if let Some(root) = tree.roots.get(&root_id) {
-                    let chrome = RootChrome::new(surface, root_id);
+                    let chrome = RootChrome::new(surface, root);
                     let has_any_grid = tree
                         .nodes
                         .values()
@@ -1016,7 +1058,7 @@ pub(crate) fn solve_surface(
         && let Some(main_rid) = surface.main_root
         && let Some(root) = tree.roots.get(&main_rid)
     {
-        let chrome = RootChrome::new(surface, main_rid);
+        let chrome = RootChrome::new(surface, root);
         let shapes = if has_any_grid {
             let mut s = frozen_grids.clone();
             precompute_grid_shapes(
@@ -1254,7 +1296,7 @@ pub(crate) fn solve_surface(
         && let Some(root) = tree.roots.get(&main_rid)
     {
         if let Some((shapes, memo)) = cached_main {
-            let chrome = RootChrome::new(surface, main_rid);
+            let chrome = RootChrome::new(surface, root);
             let mut solved = SolvedTree {
                 bounds: Some(main_bounds),
                 ..SolvedTree::default()
@@ -1491,11 +1533,7 @@ fn premeasure_node(
             let visible = (*central && children.is_empty()) || visible_count > 0;
             let active_key = selected_visible.or(first_visible);
             let active_item = active_key.and_then(TabKey::item);
-            let show_bar = chrome.show_tab_bar(
-                node_id,
-                policy.effective_tab_bar_visibility(active_item),
-                visible_count,
-            );
+            let show_bar = chrome.show_tab_bar(policy, node_id, active_item, visible_count);
             let chrome_kind = if show_bar {
                 ContainerChromeKind::TabsWithBar
             } else {
@@ -1738,7 +1776,7 @@ fn solve_root_tree(
     policy: &DockPolicy,
     config: &LayoutConfig,
     surface: &Surface,
-    root: &crate::tree::Root,
+    root: &Root,
     bounds: LogicalRect,
     clip: LogicalRect,
     direction: LayoutDirection,
@@ -1746,7 +1784,7 @@ fn solve_root_tree(
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
     overflowed: &mut bool,
 ) -> Result<SolvedTree, DockError> {
-    let chrome = RootChrome::new(surface, root.id);
+    let chrome = RootChrome::new(surface, root);
     let has_any_grid = tree
         .nodes
         .values()
@@ -2092,11 +2130,7 @@ pub(crate) fn measure_node_bounds(
                 .filter(|e| tree.is_tab_key_visible(e.key))
                 .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
             let active_item = active.and_then(|e| e.key.item());
-            let show_bar = chrome.show_tab_bar(
-                node_id,
-                policy.effective_tab_bar_visibility(active_item),
-                visible_count,
-            );
+            let show_bar = chrome.show_tab_bar(policy, node_id, active_item, visible_count);
             let chrome_kind = if show_bar {
                 ContainerChromeKind::TabsWithBar
             } else {
@@ -2412,11 +2446,7 @@ fn solve_node(
             }
             let active_key = tree.active_tab_key(children, *selected);
             let active_item = active_key.and_then(TabKey::item);
-            let show_bar = chrome.show_tab_bar(
-                node_id,
-                policy.effective_tab_bar_visibility(active_item),
-                visible_count,
-            );
+            let show_bar = chrome.show_tab_bar(policy, node_id, active_item, visible_count);
             let chrome_kind = if show_bar {
                 ContainerChromeKind::TabsWithBar
             } else {
@@ -3431,6 +3461,13 @@ pub(crate) fn apply_content_insets(
     )?)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct OuterGuideClearance {
+    root_bounds: LogicalRect,
+    band: f64,
+    top_band: f64,
+}
+
 /// Computes the responsive 5-way local drop-guide cluster clipped inside `node_bounds ∩ surface_bounds`
 /// and strictly disjoint from any outer root-edge pill band.
 #[allow(clippy::too_many_arguments)]
@@ -3439,14 +3476,19 @@ pub(crate) fn build_local_drop_guides(
     root: RootId,
     node_bounds: LogicalRect,
     surface_bounds: LogicalRect,
-    outer_clearance: Option<(LogicalRect, f64)>,
+    outer_clearance: Option<OuterGuideClearance>,
     config: &LayoutConfig,
     direction: LayoutDirection,
     allow_split: bool,
     allow_center: bool,
 ) -> DropGuideCluster {
     let visible = node_bounds.clamp_to(surface_bounds);
-    let usable = if let Some((root_bounds, band)) = outer_clearance {
+    let usable = if let Some(OuterGuideClearance {
+        root_bounds,
+        band,
+        top_band,
+    }) = outer_clearance
+    {
         let mut left = visible.x();
         let mut right = visible.max().x();
         let mut top = visible.y();
@@ -3457,8 +3499,8 @@ pub(crate) fn build_local_drop_guides(
         if (root_bounds.max().x() - right).abs() < band {
             right = right.min(root_bounds.max().x() - band);
         }
-        if (top - root_bounds.y()).abs() < band {
-            top = top.max(root_bounds.y() + band);
+        if (top - root_bounds.y()).abs() < top_band {
+            top = top.max(root_bounds.y() + top_band);
         }
         if (root_bounds.max().y() - bottom).abs() < band {
             bottom = bottom.min(root_bounds.max().y() - band);
@@ -3552,22 +3594,14 @@ pub(crate) fn build_local_drop_guides(
     }
 }
 
-/// Returns the clearance band width reserved along `root_bounds` perimeter for outer root pills.
-pub(crate) fn outer_root_guide_band(config: &LayoutConfig) -> f64 {
-    let btn = config.guide_button_extent.max(12.0);
-    let thickness = (btn * 0.65).clamp(14.0, 20.0);
-    let edge_margin = (config.guide_outer_inset * 0.35).clamp(4.0, 8.0);
-    edge_margin + thickness + 4.0
-}
-
-/// Computes the 4-way outer root-edge pill drop-guide cluster anchored flush along `root_bounds`.
+/// Computes the outer root pills and their clearance bands for the local compass.
 pub(crate) fn build_outer_root_guides(
     root: RootId,
     root_bounds: LogicalRect,
+    top_header_clearance: f64,
     config: &LayoutConfig,
     direction: LayoutDirection,
-    allow_split: bool,
-) -> DropGuideCluster {
+) -> (DropGuideCluster, OuterGuideClearance) {
     let btn = config.guide_button_extent.max(12.0);
     let thickness = (btn * 0.65).clamp(14.0, 20.0);
     let h_len = (btn * 1.65)
@@ -3577,6 +3611,21 @@ pub(crate) fn build_outer_root_guides(
         .clamp(28.0, 48.0)
         .min((root_bounds.width() * 0.35).max(thickness));
     let margin = (config.guide_outer_inset * 0.35).clamp(4.0, 8.0);
+    let pill_inset = margin + thickness;
+    let gutter = 4.0_f64;
+    let band = pill_inset + gutter;
+    let height = root_bounds.height();
+    let required_height = top_header_clearance + pill_inset + band;
+    let top_offset = if height >= required_height {
+        top_header_clearance
+    } else {
+        0.0
+    };
+    let x_margin = margin.min(root_bounds.width() * 0.25);
+    let y_margin = margin.min(height * 0.25);
+    let horizontal_pill_width = w_len.min(root_bounds.width() - 2.0 * x_margin);
+    let horizontal_pill_height =
+        thickness.min((height - 2.0 * y_margin - gutter.min(height * 0.125)) * 0.5);
     let center = root_bounds.center();
 
     let pill_for = |physical: DockSide| {
@@ -3602,26 +3651,15 @@ pub(crate) fn build_outer_root_guides(
                 );
                 LogicalRect::new(x, y, w, h).unwrap_or(root_bounds)
             }
-            DockSide::Top => {
-                let w = w_len.min(root_bounds.width().max(1.0));
-                let h = thickness.min(root_bounds.height().max(1.0));
-                let x = (center.x() - w * 0.5).clamp(
-                    root_bounds.x(),
-                    (root_bounds.max().x() - w).max(root_bounds.x()),
-                );
-                let y = (root_bounds.y() + margin)
-                    .min((root_bounds.max().y() - h).max(root_bounds.y()));
-                LogicalRect::new(x, y, w, h).unwrap_or(root_bounds)
-            }
-            DockSide::Bottom => {
-                let w = w_len.min(root_bounds.width().max(1.0));
-                let h = thickness.min(root_bounds.height().max(1.0));
-                let x = (center.x() - w * 0.5).clamp(
-                    root_bounds.x(),
-                    (root_bounds.max().x() - w).max(root_bounds.x()),
-                );
-                let y = (root_bounds.max().y() - margin - h).max(root_bounds.y());
-                LogicalRect::new(x, y, w, h).unwrap_or(root_bounds)
+            DockSide::Top | DockSide::Bottom => {
+                let x = center.x() - horizontal_pill_width * 0.5;
+                let y = if physical == DockSide::Top {
+                    root_bounds.y() + y_margin + top_offset
+                } else {
+                    root_bounds.max().y() - y_margin - horizontal_pill_height
+                };
+                LogicalRect::new(x, y, horizontal_pill_width, horizontal_pill_height)
+                    .unwrap_or(root_bounds)
             }
         };
         raw.clamp_to(root_bounds)
@@ -3642,16 +3680,23 @@ pub(crate) fn build_outer_root_guides(
             bounds: pill_for(physical),
             preview_bounds: compute_outer_preview(root_bounds, side, direction),
             active: false,
-            enabled: allow_split,
+            enabled: true,
         }
     })
     .collect();
 
-    DropGuideCluster {
-        scope: GuideClusterScope::OuterRoot(root),
-        root: Some(root),
-        buttons,
-    }
+    (
+        DropGuideCluster {
+            scope: GuideClusterScope::OuterRoot(root),
+            root: Some(root),
+            buttons,
+        },
+        OuterGuideClearance {
+            root_bounds,
+            band,
+            top_band: band + top_offset,
+        },
+    )
 }
 
 /// Computes the half-rect preview for dropping into `zone` of `bounds`.

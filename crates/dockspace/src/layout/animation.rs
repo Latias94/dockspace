@@ -27,7 +27,7 @@ struct SurfaceMotion {
     edge_docks: BTreeMap<(DockSide, RootId), EdgeMotion>,
     floating: BTreeMap<FloatingId, RectMotion>,
     drop_preview: Option<RectMotion>,
-    drop_preview_scope: Option<GuideClusterScope>,
+    drop_preview_anchor: Option<(Option<GuideClusterScope>, Option<FloatingId>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,11 +130,11 @@ impl MotionTracker {
                     .find(|cluster| cluster.buttons.iter().any(|button| button.active))
                     .map(|cluster| cluster.scope)
             });
-            if motion.drop_preview_scope != scope {
-                // Morph smoothly between zones inside the same container; snap cleanly when
-                // jumping across panes or switching between local split and outer-root targets.
+            let anchor = (scope, overlay.target_floating);
+            if motion.drop_preview_anchor != Some(anchor) {
+                // Interpolate within a target and snap when its container or paint layer changes.
                 motion.drop_preview = None;
-                motion.drop_preview_scope = scope;
+                motion.drop_preview_anchor = Some(anchor);
             }
             let tracker = motion
                 .drop_preview
@@ -149,8 +149,13 @@ impl MotionTracker {
             layout.motion_active |= sample.is_active();
         } else {
             motion.drop_preview = None;
-            motion.drop_preview_scope = None;
+            motion.drop_preview_anchor = None;
         }
+        layout.motion_active |= layout
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.hovered_tab_dwell)
+            .is_some_and(|dwell| dwell.progress < 1.0);
         Ok(())
     }
 }
@@ -355,17 +360,13 @@ impl Animator<'_> {
             return Ok(moving);
         }
 
-        let chrome = RootChrome::new(self.surface, root);
+        let chrome = RootChrome::new(self.surface, &self.tree.roots[&root]);
         let mut tab_contents = BTreeMap::new();
         for tabs in &mut tree.tabs {
             if moved.contains(&tabs.node) {
                 let active = tabs.selected.and_then(crate::TabKey::item);
                 let count = tabs.members.iter().filter(|tab| tab.visible).count();
-                let show_bar = chrome.show_tab_bar(
-                    tabs.node,
-                    self.policy.effective_tab_bar_visibility(active),
-                    count,
-                );
+                let show_bar = chrome.show_tab_bar(self.policy, tabs.node, active, count);
                 let kind = if show_bar {
                     ContainerChromeKind::TabsWithBar
                 } else {

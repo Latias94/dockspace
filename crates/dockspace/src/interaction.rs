@@ -12,7 +12,7 @@ use crate::geometry::{DockSide, DropZone, LayoutDirection, LogicalPoint, Logical
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
     DropGuideCluster, GuideClusterScope, LayoutMetrics, SolvedOverlay, SurfaceLayout,
-    TabGapIndicator, build_local_drop_guides, build_outer_root_guides, outer_root_guide_band,
+    TabDwellIndicator, TabGapIndicator, build_local_drop_guides, build_outer_root_guides,
     solve_surface,
 };
 #[cfg(feature = "multiview")]
@@ -243,7 +243,36 @@ pub struct ExternalDragPreview {
 pub(crate) struct DwellTimer {
     pub(crate) tabs_node: NodeId,
     pub(crate) tab: TabKey,
+    started: Duration,
     pub(crate) deadline: Duration,
+    sampled_at: Duration,
+}
+
+impl DwellTimer {
+    pub(crate) fn sample(&mut self, now: Duration) {
+        self.sampled_at = self.sampled_at.max(now);
+    }
+
+    pub(crate) fn indicator(
+        self,
+        tree: &WorkspaceTree,
+        duration: Duration,
+    ) -> Option<TabDwellIndicator> {
+        if !is_inactive_visible_tab(tree, self.tabs_node, self.tab) {
+            return None;
+        }
+        let elapsed = self.sampled_at.saturating_sub(self.started);
+        let progress = if duration.is_zero() {
+            1.0
+        } else {
+            (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+        };
+        Some(TabDwellIndicator {
+            tabs_node: self.tabs_node,
+            tab: self.tab,
+            progress,
+        })
+    }
 }
 
 /// Internal state of an active internal drag session.
@@ -255,9 +284,7 @@ pub(crate) struct ActiveDrag {
     pub(crate) hovered_surface: Option<SurfaceId>,
     pub(crate) modifiers: DragModifiers,
     pub(crate) target: Option<DragTarget>,
-    pub(crate) preview_rect: Option<LogicalRect>,
-    pub(crate) active_guides: Vec<DropGuideCluster>,
-    pub(crate) tab_gap: Option<TabGapIndicator>,
+    pub(crate) overlay: SolvedOverlay,
     pub(crate) dwell: Option<DwellTimer>,
     #[cfg(feature = "multiview")]
     pub(crate) provisional: Option<ProvisionalTearOff>,
@@ -267,9 +294,7 @@ impl ActiveDrag {
     pub(crate) fn clear_target(&mut self) {
         self.hovered_surface = None;
         self.target = None;
-        self.preview_rect = None;
-        self.active_guides.clear();
-        self.tab_gap = None;
+        self.overlay = SolvedOverlay::default();
         self.dwell = None;
     }
 
@@ -296,7 +321,7 @@ pub(crate) struct ExternalDragState {
     pub(crate) dwell: Option<DwellTimer>,
 }
 
-/// Resolves hovered drop-guide clusters, active drop target, preview rect, and tab-gap indicator for `point` on `surface`.
+/// Resolves the drop target and overlay for `point` on `surface`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_surface_drop(
     tree: &WorkspaceTree,
@@ -308,14 +333,15 @@ pub(crate) fn resolve_surface_drop(
     previous_target: Option<DragTarget>,
     excluded_source: Option<DragSource>,
     allow_docking: bool,
-) -> (
-    Option<DragTarget>,
-    Option<LogicalRect>,
-    Vec<DropGuideCluster>,
-    Option<TabGapIndicator>,
-) {
+) -> (Option<DragTarget>, SolvedOverlay) {
     if !allow_docking || policy.locked || !policy.allow_docking {
-        return (None, None, Vec::new(), None);
+        return (
+            None,
+            SolvedOverlay {
+                drop_allowed: false,
+                ..SolvedOverlay::default()
+            },
+        );
     }
 
     // 1. Explicit native TabBar drop slot wins immediately (allows exact tab reorder / tab-bar merge).
@@ -334,13 +360,19 @@ pub(crate) fn resolve_surface_drop(
                 tabs_node: tabs.node,
                 index: slot.index,
             }),
-            None,
-            Vec::new(),
-            Some(TabGapIndicator {
-                tabs_node: tabs.node,
-                index: slot.index,
-                header_bounds,
-            }),
+            SolvedOverlay {
+                tab_gap: Some(TabGapIndicator {
+                    tabs_node: tabs.node,
+                    index: slot.index,
+                    header_bounds,
+                }),
+                target_floating: layout
+                    .contained
+                    .iter()
+                    .find(|frame| frame.root == tabs.root)
+                    .map(|frame| frame.id),
+                ..SolvedOverlay::default()
+            },
         );
     }
 
@@ -370,15 +402,30 @@ pub(crate) fn resolve_surface_drop(
             && !is_self_drop_root(tree, excluded_source, root_id)
             && policy.allow_split
             && can_dock_source_onto_root(tree, policy, excluded_source, root_id);
-        let outer_clearance =
-            has_outer.then(|| (layout.main_bounds, outer_root_guide_band(config)));
+        let outer = has_outer.then(|| {
+            let top_header_clearance = layout
+                .main
+                .iter()
+                .flat_map(|main| &main.tabs)
+                .filter_map(|tabs| tabs.header_bounds)
+                .filter(|header| (header.y() - layout.main_bounds.y()).abs() <= 4.0)
+                .map(LogicalRect::height)
+                .fold(0.0_f64, f64::max);
+            build_outer_root_guides(
+                root_id,
+                layout.main_bounds,
+                top_header_clearance,
+                config,
+                layout.direction,
+            )
+        });
         let local_cluster_idx = if allow_local_center || allow_local_split {
             let local = build_local_drop_guides(
                 node_id,
                 root_id,
                 node_bounds,
                 layout.bounds,
-                outer_clearance,
+                outer.as_ref().map(|(_, clearance)| *clearance),
                 config,
                 layout.direction,
                 allow_local_split,
@@ -390,14 +437,8 @@ pub(crate) fn resolve_surface_drop(
             None
         };
 
-        if has_outer {
-            clusters.push(build_outer_root_guides(
-                root_id,
-                layout.main_bounds,
-                config,
-                layout.direction,
-                true,
-            ));
+        if let Some((cluster, _)) = outer {
+            clusters.push(cluster);
         }
 
         // Pass 1: Direct hit across all buttons takes strict priority over radial/hysteresis zones.
@@ -550,7 +591,16 @@ pub(crate) fn resolve_surface_drop(
         });
     }
 
-    (best_target, best_preview, clusters, None)
+    (
+        best_target,
+        SolvedOverlay {
+            guide_clusters: clusters,
+            drop_preview: best_preview,
+            target_floating: best_preview.and(hovered_floating.map(|frame| frame.id)),
+            drop_allowed: best_target.is_some(),
+            ..SolvedOverlay::default()
+        },
+    )
 }
 
 fn find_underlying_drop_container(
@@ -833,39 +883,49 @@ pub(crate) fn update_dwell_timer(
     tree: &WorkspaceTree,
     config: &LayoutConfig,
     current: &mut Option<DwellTimer>,
+    layout: &SurfaceLayout,
     tab_slot: Option<TabDropSlot>,
     now: Duration,
 ) -> Option<Duration> {
     if let Some(slot) = tab_slot
+        && slot.surface == layout.surface
         && let Some(hovered_key) = slot.hovered_tab
-        && let Some(NodeKind::Tabs {
-            children, selected, ..
-        }) = tree.nodes.get(&slot.tabs_node).map(|n| &n.kind)
+        && layout
+            .all_tabs()
+            .any(|tabs| tabs.node == slot.tabs_node && tabs.header_bounds.is_some())
+        && is_inactive_visible_tab(tree, slot.tabs_node, hovered_key)
     {
-        let already_selected = children
-            .get(*selected)
-            .is_some_and(|e| e.key == hovered_key);
-        if !already_selected && tree.is_tab_key_visible(hovered_key) {
-            match current {
-                Some(existing)
-                    if existing.tabs_node == slot.tabs_node && existing.tab == hovered_key =>
-                {
-                    return Some(existing.deadline);
-                }
-                _ => {
-                    let deadline = now.saturating_add(config.hover_tab_dwell);
-                    *current = Some(DwellTimer {
-                        tabs_node: slot.tabs_node,
-                        tab: hovered_key,
-                        deadline,
-                    });
-                    return Some(deadline);
-                }
-            }
+        if let Some(existing) = current
+            && existing.tabs_node == slot.tabs_node
+            && existing.tab == hovered_key
+        {
+            existing.sample(now);
+            return Some(existing.deadline);
         }
+        let deadline = now.saturating_add(config.hover_tab_dwell);
+        *current = Some(DwellTimer {
+            tabs_node: slot.tabs_node,
+            tab: hovered_key,
+            started: now,
+            deadline,
+            sampled_at: now,
+        });
+        return Some(deadline);
     }
     *current = None;
     None
+}
+
+fn is_inactive_visible_tab(tree: &WorkspaceTree, tabs_node: NodeId, key: TabKey) -> bool {
+    let Some(NodeKind::Tabs {
+        children, selected, ..
+    }) = tree.nodes.get(&tabs_node).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    children.iter().any(|entry| entry.key == key)
+        && tree.is_tab_key_visible(key)
+        && tree.active_tab_key(children, *selected) != Some(key)
 }
 
 /// Updates an active internal drag with new pointer / desktop observations, producing updated target,
@@ -912,21 +972,20 @@ pub(crate) fn step_active_drag(
             metrics,
             &BTreeMap::new(),
         )?;
-        let slot = update.tab_slot.filter(|slot| {
-            slot.surface == surface && layout.all_tabs().any(|tabs| tabs.node == slot.tabs_node)
-        });
-        let (mut target, mut preview, guides, tab_gap) = resolve_surface_drop(
+        let can_drag = can_drag_source(tree, policy, drag.source);
+        let (mut target, mut overlay) = resolve_surface_drop(
             tree,
             policy,
             config,
             &layout,
             point,
-            slot,
+            update.tab_slot,
             drag.target,
             Some(drag.source),
-            !update.modifiers.suppress_docking,
+            can_drag && !update.modifiers.suppress_docking,
         );
         if target.is_none()
+            && can_drag
             && policy.allow_contained_floating
             && can_float_source(tree, policy, drag.source)
         {
@@ -938,14 +997,20 @@ pub(crate) fn step_active_drag(
                 config,
             );
             target = Some(DragTarget::ContainedFloat { surface, bounds });
-            preview = Some(bounds);
+            overlay.floating_preview = Some(bounds);
+            overlay.drop_allowed = true;
         }
         drag.hovered_surface = Some(surface);
         drag.target = target;
-        drag.preview_rect = preview;
-        drag.active_guides = guides;
-        drag.tab_gap = tab_gap;
-        update_dwell_timer(tree, config, &mut drag.dwell, slot, update.now)
+        drag.overlay = overlay;
+        update_dwell_timer(
+            tree,
+            config,
+            &mut drag.dwell,
+            &layout,
+            update.tab_slot,
+            update.now,
+        )
     } else {
         drag.clear_target();
         None

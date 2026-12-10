@@ -12,7 +12,8 @@ use windows_sys::Win32::Foundation::{
     FALSE, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, ERROR, EnumDisplayMonitors, GetMonitorInfoW,
@@ -38,6 +39,7 @@ use crate::{
 
 const PASSTHROUGH_STYLE: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
 const PASSTHROUGH_SNAPSHOT: PCWSTR = windows_sys::w!("DockspaceOs.PassthroughExtendedStyle");
+const DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY: u32 = 19;
 
 fn extract_hwnd(handle: WindowHandle<'_>) -> Option<HWND> {
     match handle.as_raw() {
@@ -437,6 +439,30 @@ pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> boo
     extract_hwnd(handle).is_some_and(|hwnd| show_window(hwnd, command))
 }
 
+pub(crate) fn set_window_dark_mode(handle: WindowHandle<'_>, dark: bool) -> bool {
+    let Some(hwnd) = extract_hwnd(handle) else {
+        return false;
+    };
+    let value: BOOL = if dark { TRUE } else { FALSE };
+    [
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY,
+    ]
+    .into_iter()
+    .any(|attribute| {
+        // SAFETY: DWM validates the HWND and reads one BOOL from the live stack value.
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&raw const value).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
+        hr == 0
+    })
+}
+
 pub(crate) fn set_window_state(handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
@@ -660,17 +686,28 @@ mod tests {
 
     impl TestWindow {
         fn new(ex_style: u32, x: i32, y: i32) -> Option<Self> {
-            // SAFETY: `BUTTON` is a built-in class and the popup has no parent or creation data.
+            Self::with_style(ex_style, WS_POPUP, x, y, 100, 100)
+        }
+
+        fn with_style(
+            ex_style: u32,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) -> Option<Self> {
+            // SAFETY: `BUTTON` is a built-in class and the window has no parent or creation data.
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex_style,
                     windows_sys::w!("BUTTON"),
                     null(),
-                    WS_POPUP,
+                    style,
                     x,
                     y,
-                    100,
-                    100,
+                    width,
+                    height,
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -702,6 +739,50 @@ mod tests {
             };
             assert_ne!(ok, 0);
         }
+    }
+
+    #[test]
+    fn window_dark_mode_rejects_an_invalid_hwnd() {
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::MIN));
+        // SAFETY: HWND is a numeric ID. The platform API must tolerate invalid IDs.
+        let handle = unsafe { WindowHandle::borrow_raw(raw) };
+        assert!(!crate::set_window_dark_mode(handle, true));
+    }
+
+    #[test]
+    fn window_dark_mode_toggles_on_a_hidden_hwnd() {
+        let Some(window) = TestWindow::with_style(0, WS_OVERLAPPEDWINDOW, 0, 0, 200, 150) else {
+            eprintln!("Skipping title bar smoke test: cannot create a window");
+            return;
+        };
+        let attribute = [
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY,
+        ]
+        .into_iter()
+        .find(|&attribute| read_dark_mode(window.0, attribute).is_some());
+        let Some(attribute) = attribute else {
+            eprintln!("Skipping title bar smoke test: DWM dark mode is not queryable");
+            return;
+        };
+        assert!(crate::set_window_dark_mode(window.handle(), true));
+        assert_eq!(read_dark_mode(window.0, attribute), Some(TRUE));
+        assert!(crate::set_window_dark_mode(window.handle(), false));
+        assert_eq!(read_dark_mode(window.0, attribute), Some(FALSE));
+    }
+
+    fn read_dark_mode(hwnd: HWND, attribute: u32) -> Option<BOOL> {
+        let mut value: BOOL = FALSE;
+        // SAFETY: The HWND is live and DWM receives a correctly sized BOOL out-parameter.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                attribute,
+                (&raw mut value).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
+        (hr == 0).then_some(value)
     }
 
     impl Drop for TestWindow {

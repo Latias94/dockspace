@@ -264,6 +264,41 @@ impl Dockspace {
         self.tree.active_items_on_surface(surface)
     }
 
+    /// Returns tab groups with visible members in layout order for pane cycling.
+    ///
+    /// Traverses open edge docks, the main tree, then contained floats back to front.
+    /// Visits only the active branch of a layout tab and respects surface zoom.
+    pub fn focusable_tabs_nodes(&self, surface: SurfaceId) -> Vec<NodeId> {
+        let Ok(surface) = self.tree.persistent_surface(surface) else {
+            return Vec::new();
+        };
+        let mut nodes = Vec::new();
+        if let Some(zoom) = surface.zoomed {
+            let node = match zoom {
+                ZoomTarget::Node(node) => Some(node),
+                ZoomTarget::Root(root) => self.tree.roots.get(&root).map(|root| root.node),
+                ZoomTarget::Item(_) => None,
+            };
+            if let Some(node) = node {
+                self.tree.collect_focusable_tabs(node, &mut nodes);
+            }
+            return nodes;
+        }
+        let roots = surface
+            .edge_docks
+            .values()
+            .filter(|dock| dock.open)
+            .map(|dock| dock.root)
+            .chain(surface.main_root)
+            .chain(surface.contained.iter().map(|frame| frame.root));
+        for root in roots {
+            if let Some(root) = self.tree.roots.get(&root) {
+                self.tree.collect_focusable_tabs(root.node, &mut nodes);
+            }
+        }
+        nodes
+    }
+
     /// Returns every application item currently hosted inside container `node` (empty if unknown).
     #[must_use]
     pub fn items_in_node(&self, node: NodeId) -> Vec<ItemId> {
@@ -514,6 +549,10 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
         #[cfg(feature = "motion")] motion: Option<MotionFrame>,
     ) -> Result<SurfaceLayout, DockError> {
+        #[cfg(feature = "motion")]
+        if let Some(frame) = motion {
+            self.sample_dwell_timers(frame.now);
+        }
         let solved = self.solve(surface, bounds, direction, metrics);
         #[cfg(feature = "motion")]
         if motion.is_none() || solved.is_err() {
@@ -584,34 +623,20 @@ impl Dockspace {
     }
 
     fn overlay_for_surface(&self, surface: SurfaceId) -> Option<SolvedOverlay> {
-        if let Some(drag) = &self.active_drag
+        let (mut overlay, dwell) = if let Some(drag) = &self.active_drag
             && drag.hovered_surface == Some(surface)
         {
-            let floating_preview = match drag.target {
-                Some(DragTarget::ContainedFloat {
-                    surface: s, bounds, ..
-                }) if s == surface => Some(bounds),
-                _ => None,
-            };
-            let drop_preview = if floating_preview.is_some() {
-                None
-            } else {
-                drag.preview_rect
-            };
-            return Some(SolvedOverlay {
-                guide_clusters: drag.active_guides.clone(),
-                drop_preview,
-                floating_preview,
-                tab_gap: drag.tab_gap,
-                is_external_drag: false,
-            });
-        }
-        if let Some(ext) = &self.external_drag
+            (drag.overlay.clone(), drag.dwell)
+        } else if let Some(ext) = &self.external_drag
             && ext.surface == surface
         {
-            return Some(ext.overlay.clone());
-        }
-        None
+            (ext.overlay.clone(), ext.dwell)
+        } else {
+            return None;
+        };
+        overlay.hovered_tab_dwell =
+            dwell.and_then(|timer| timer.indicator(&self.tree, self.config.hover_tab_dwell));
+        Some(overlay)
     }
 
     // -------------------------------------------------------------------------
@@ -624,6 +649,49 @@ impl Dockspace {
         self.select_tab_internal(tabs_node, key, true)
     }
 
+    /// Moves selection by `delta` visible tabs, wrapping in either direction.
+    /// Returns the selected tab, or `None` when the container has no visible members.
+    pub fn cycle_tab(
+        &mut self,
+        tabs_node: NodeId,
+        delta: isize,
+    ) -> Result<Option<TabKey>, DockError> {
+        let node = self
+            .tree
+            .nodes
+            .get(&tabs_node)
+            .ok_or(DockError::UnknownNode(tabs_node))?;
+        let NodeKind::Tabs {
+            children, selected, ..
+        } = &node.kind
+        else {
+            return Err(DockError::InvalidLayout(
+                "target node is not a Tabs container",
+            ));
+        };
+        let visible: Vec<_> = children
+            .iter()
+            .map(|entry| entry.key)
+            .filter(|&key| self.tree.is_tab_key_visible(key))
+            .collect();
+        if visible.is_empty() {
+            return Ok(None);
+        }
+        let current = children.get(*selected).map(|entry| entry.key);
+        let index = visible
+            .iter()
+            .position(|&key| Some(key) == current)
+            .unwrap_or(0);
+        let offset = delta
+            .rem_euclid(visible.len().cast_signed())
+            .cast_unsigned();
+        let key = visible[(index + offset) % visible.len()];
+        if Some(key) != current {
+            self.select_tab(tabs_node, key)?;
+        }
+        Ok(Some(key))
+    }
+
     fn select_tab_internal(
         &mut self,
         tabs_node: NodeId,
@@ -631,24 +699,15 @@ impl Dockspace {
         emit_focus: bool,
     ) -> Result<bool, DockError> {
         let changed = self.tree.select_tab(tabs_node, key)?;
-        if emit_focus {
-            let focus_item = match key {
-                TabKey::Item(item) => Some(item),
-                TabKey::Layout(sub) => {
-                    let mut active = Vec::new();
-                    self.tree.collect_active_node_items(sub, &mut active);
-                    active.into_iter().next()
-                }
-            };
-            if let Some(item) = focus_item
-                && let Some(loc) = self.tree.item_location(item)
-                && loc.active
-            {
-                self.effects.push(DockEffect::FocusItem {
-                    surface: loc.surface,
-                    item,
-                });
-            }
+        if emit_focus
+            && let Some(item) = self.active_tab_item(key)
+            && let Some(loc) = self.tree.item_location(item)
+            && loc.active
+        {
+            self.effects.push(DockEffect::FocusItem {
+                surface: loc.surface,
+                item,
+            });
         }
         if changed {
             self.events.push(DockEvent::TabSelected {
@@ -658,6 +717,17 @@ impl Dockspace {
             self.bump_layout_version();
         }
         Ok(changed)
+    }
+
+    fn active_tab_item(&self, key: TabKey) -> Option<ItemId> {
+        match key {
+            TabKey::Item(item) => Some(item),
+            TabKey::Layout(sub) => {
+                let mut active = Vec::new();
+                self.tree.collect_active_node_items(sub, &mut active);
+                active.into_iter().next()
+            }
+        }
     }
 
     /// Atomically activates every enclosing layout tab (and opens any collapsed edge dock) for `item`.
@@ -717,6 +787,37 @@ impl Dockspace {
             self.bump_layout_version();
         }
         Ok(changed)
+    }
+
+    /// Checks whether a visible tab can be split from a container with at least two visible tabs.
+    pub fn can_split_tab(&self, tabs_node: NodeId, key: TabKey) -> Result<(), DockError> {
+        self.validate_tab_split(tabs_node, key).map(|_| ())
+    }
+
+    /// Moves a tab beside its current container in the given split direction and requests focus.
+    /// Both containers stay in the same root. Invalid moves leave the workspace untouched.
+    pub fn split_tab(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        zone: DropZone,
+    ) -> Result<bool, DockError> {
+        if zone == DropZone::Center {
+            return Err(DockError::InvalidMove(
+                "splitting a tab requires a directional drop zone",
+            ));
+        }
+        let surface = self.validate_tab_split(tabs_node, key)?;
+        let source = DragSource::Tab {
+            tabs: tabs_node,
+            key,
+        };
+        let focus_item = self.active_tab_item(key);
+        self.move_source_into_node(source, tabs_node, zone, None, true)?;
+        if let Some(item) = focus_item {
+            self.effects.push(DockEffect::FocusItem { surface, item });
+        }
+        Ok(true)
     }
 
     /// Inserts a brand-new `item` into an existing target node (`Tabs` or `Pane`) at `zone` (or `tab_index`).
@@ -2048,9 +2149,10 @@ impl Dockspace {
             hovered_surface: Some(source_surface),
             modifiers: DragModifiers::default(),
             target: None,
-            preview_rect: None,
-            active_guides: Vec::new(),
-            tab_gap: None,
+            overlay: SolvedOverlay {
+                drop_allowed: false,
+                ..SolvedOverlay::default()
+            },
             dwell: None,
             #[cfg(feature = "multiview")]
             provisional: None,
@@ -2110,6 +2212,7 @@ impl Dockspace {
     /// Fires any elapsed dwell-to-activate-tab timers across internal or external drags,
     /// re-verifying surface membership and committing through [`Self::select_tab`] so version & events advance cleanly.
     pub fn poll_timers(&mut self, now: Duration) -> bool {
+        self.sample_dwell_timers(now);
         let mut fired = false;
         let drag_dwell = self.active_drag.as_mut().and_then(|drag| {
             let dwell = drag.dwell?;
@@ -2157,6 +2260,23 @@ impl Dockspace {
             }
         }
         fired
+    }
+
+    fn sample_dwell_timers(&mut self, now: Duration) {
+        if let Some(timer) = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.as_mut())
+        {
+            timer.sample(now);
+        }
+        if let Some(timer) = self
+            .external_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.as_mut())
+        {
+            timer.sample(now);
+        }
     }
 
     /// Commits the active docking drag at its current resolved target atomically,
@@ -2321,28 +2441,24 @@ impl Dockspace {
             metrics,
             &empty_frozen,
         )?;
-        let prev_target = None;
-        let (target, preview, guides, tab_gap) = resolve_surface_drop(
+        let (target, mut overlay) = resolve_surface_drop(
             &self.tree,
             &self.policy,
             &self.config,
             &layout,
             local_pos,
             tab_slot,
-            prev_target,
+            None,
             None,
             true,
         );
         let mut dwell = self.external_drag.as_ref().and_then(|e| e.dwell);
-        let next_timer = update_dwell_timer(&self.tree, &self.config, &mut dwell, tab_slot, now);
+        let next_timer =
+            update_dwell_timer(&self.tree, &self.config, &mut dwell, &layout, tab_slot, now);
         let external_target = target.and_then(to_external_target);
-        let overlay = SolvedOverlay {
-            guide_clusters: guides,
-            drop_preview: preview,
-            floating_preview: None,
-            tab_gap,
-            is_external_drag: true,
-        };
+        overlay.is_external_drag = true;
+        overlay.hovered_tab_dwell =
+            dwell.and_then(|timer| timer.indicator(&self.tree, self.config.hover_tab_dwell));
         self.external_drag = Some(ExternalDragState {
             surface,
             target: external_target,
@@ -2666,13 +2782,25 @@ impl Dockspace {
     ) -> Result<DragCommitOutcome, DockError> {
         self.validate_node_drop(surface, node)?;
         self.validate_dock_target(source, node, zone)?;
+        self.move_source_into_node(source, node, zone, index, merge_tabs)?;
+        Ok(DragCommitOutcome::Docked)
+    }
+
+    fn move_source_into_node(
+        &mut self,
+        source: DragSource,
+        node: NodeId,
+        zone: DropZone,
+        index: Option<usize>,
+        merge_tabs: bool,
+    ) -> Result<(), DockError> {
         let mut staged = self.committed_tree_clone();
         let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
         staged.dock_node_into_target(payload, title, node, zone, index, merge_tabs, wrap_pane)?;
         self.commit_structural_edit(staged);
         self.bump_layout_version();
-        Ok(DragCommitOutcome::Docked)
+        Ok(())
     }
 
     fn validate_node_drop(&self, surface: SurfaceId, node: NodeId) -> Result<(), DockError> {
@@ -2703,6 +2831,34 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("policy forbids split drop"));
         }
         Ok(())
+    }
+
+    fn validate_tab_split(&self, tabs_node: NodeId, key: TabKey) -> Result<SurfaceId, DockError> {
+        let source = DragSource::Tab {
+            tabs: tabs_node,
+            key,
+        };
+        let surface = self.validate_drag_source(source)?;
+        let NodeKind::Tabs { children, .. } = &self.tree.nodes[&tabs_node].kind else {
+            return Err(DockError::UnknownNode(tabs_node));
+        };
+        if !self.tree.is_tab_key_visible(key) {
+            return Err(DockError::InvalidMove("cannot split a hidden tab"));
+        }
+        if children
+            .iter()
+            .filter(|entry| self.tree.is_tab_key_visible(entry.key))
+            .take(2)
+            .count()
+            < 2
+        {
+            return Err(DockError::InvalidMove(
+                "splitting requires at least two visible tabs",
+            ));
+        }
+        self.validate_class_affinity(source, tabs_node)?;
+        self.validate_split_drop(tabs_node)?;
+        Ok(surface)
     }
 
     fn validate_dock_target(

@@ -1141,6 +1141,35 @@ impl WorkspaceTree {
         }
     }
 
+    pub(crate) fn collect_focusable_tabs(&self, node_id: NodeId, out: &mut Vec<NodeId>) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        match &node.kind {
+            NodeKind::Pane { .. } => {}
+            NodeKind::Tabs {
+                children, selected, ..
+            } => {
+                if let Some(key) = self.active_tab_key(children, *selected) {
+                    out.push(node_id);
+                    if let TabKey::Layout(sub) = key {
+                        self.collect_focusable_tabs(sub, out);
+                    }
+                }
+            }
+            NodeKind::Split { children, .. } => {
+                for child in children {
+                    self.collect_focusable_tabs(child.node, out);
+                }
+            }
+            NodeKind::Grid { children, .. } => {
+                for &child in children {
+                    self.collect_focusable_tabs(child, out);
+                }
+            }
+        }
+    }
+
     pub(crate) fn all_items(&self) -> Vec<ItemId> {
         let mut out = Vec::new();
         for surface in self.surfaces.values() {

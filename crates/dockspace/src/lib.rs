@@ -99,7 +99,7 @@ pub use layout::{
     ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
     FloatingChromeQuery, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape,
     SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter,
-    SolvedTabs, SolvedTree, SurfaceLayout, TabGapIndicator, resolve_grid_shape,
+    SolvedTabs, SolvedTree, SurfaceLayout, TabDwellIndicator, TabGapIndicator, resolve_grid_shape,
 };
 pub use model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,

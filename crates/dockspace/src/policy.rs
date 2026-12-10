@@ -200,6 +200,9 @@ pub struct DockPolicy {
     pub close: ClosePolicy,
     /// Default tab bar visibility policy.
     pub tab_bar_visibility: TabBarVisibility,
+    /// Hide the tab bar of a contained floating root with at most one visible tab.
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub auto_hide_single_floating_tab_bar: bool,
     /// Per-item overrides.
     pub item_rules: BTreeMap<ItemId, ItemPolicyRule>,
     /// Per-class overrides (applied when an item has a matching `class` and no direct override).
@@ -230,10 +233,16 @@ impl Default for DockPolicy {
             allow_edge_dock_toggle: true,
             close: ClosePolicy::Immediate,
             tab_bar_visibility: TabBarVisibility::Always,
+            auto_hide_single_floating_tab_bar: true,
             item_rules: BTreeMap::new(),
             class_rules: BTreeMap::new(),
         }
     }
+}
+
+#[cfg(feature = "serde")]
+const fn default_true() -> bool {
+    true
 }
 
 impl DockPolicy {
@@ -292,6 +301,13 @@ impl DockPolicy {
     #[must_use]
     pub const fn with_contained_floating(mut self, allow: bool) -> Self {
         self.allow_contained_floating = allow;
+        self
+    }
+
+    /// Enables or disables hiding the redundant tab bar on single-tab floating roots.
+    #[must_use]
+    pub const fn with_auto_hide_single_floating_tab_bar(mut self, hide: bool) -> Self {
+        self.auto_hide_single_floating_tab_bar = hide;
         self
     }
 

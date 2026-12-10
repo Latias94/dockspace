@@ -1514,6 +1514,8 @@ impl DockWorkspace {
                     floating_preview: None,
                     tab_gap: None,
                     is_external_drag: true,
+                    drop_allowed: false,
+                    ..SolvedOverlay::default()
                 },
                 next_timer: None,
             });

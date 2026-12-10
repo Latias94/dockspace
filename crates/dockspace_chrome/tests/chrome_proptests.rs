@@ -25,6 +25,7 @@ proptest! {
         member_specs in prop::collection::vec((0.0f64..350.0, any::<bool>(), any::<bool>()), 0..24),
         scroll_offset in -200.0f64..5000.0,
         rtl in any::<bool>(),
+        reserve_close_slot in any::<bool>(),
     ) {
         let header = LogicalRect::new(10.0, 20.0, header_w, header_h).expect("header");
         let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
@@ -51,7 +52,7 @@ proptest! {
         let widths: Vec<f64> = member_specs.iter().map(|&(w, _, _)| w).collect();
         let closable: Vec<bool> = member_specs.iter().map(|&(_, _, c)| c).collect();
 
-        let config = TabStripConfig::default();
+        let config = TabStripConfig { reserve_close_slot, ..TabStripConfig::default() };
         let strip = SolvedTabStrip::solve(
             header,
             &members,
@@ -127,7 +128,7 @@ proptest! {
         let mut midpoints = Vec::new();
         for (ordinal, &(label_width, visible, can_close)) in member_specs.iter().enumerate() {
             if visible {
-                let close = if can_close { config.close_button_extent } else { 0.0 };
+                let close = if can_close || reserve_close_slot { config.close_button_extent } else { 0.0 };
                 let width = (label_width + config.tab_horizontal_padding + close)
                     .clamp(config.min_tab_width, config.max_tab_width);
                 midpoints.push((ordinal, start + width * 0.5));

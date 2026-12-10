@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSEvent, NSPopUpMenuWindowLevel, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, ns_string};
@@ -180,6 +181,26 @@ pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> boo
     } else {
         window.orderOut(None);
     }
+    true
+}
+
+pub(crate) fn set_window_dark_mode(handle: WindowHandle<'_>, dark: bool) -> bool {
+    let Some(window) = MainThreadMarker::new().and_then(|mtm| extract_ns_window(handle, mtm))
+    else {
+        return false;
+    };
+    // SAFETY: AppKit exports these appearance name constants as static NSString references.
+    let name = unsafe {
+        if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    let Some(appearance) = NSAppearance::appearanceNamed(name) else {
+        return false;
+    };
+    window.setAppearance(Some(&appearance));
     true
 }
 

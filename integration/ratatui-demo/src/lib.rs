@@ -79,6 +79,7 @@ pub fn terminal_tab_strip_config() -> TabStripConfig {
         max_tab_width: CELL_WIDTH * 24.0,
         tab_horizontal_padding: CELL_WIDTH * 2.0,
         close_button_extent: CELL_WIDTH,
+        reserve_close_slot: false,
         overflow_button_extent: CELL_WIDTH,
         spacing: CELL_WIDTH,
     }

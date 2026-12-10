@@ -391,6 +391,39 @@ pub fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
     }
 }
 
+/// Sets a native window's appearance to match the host's dark or light theme.
+///
+/// On Win32 this controls whether the DWM title bar can use dark colors. On macOS
+/// this sets the window's `AppKit` appearance and must run on the main thread.
+/// Returns `false` when the handle, thread, or platform does not support the request.
+pub fn set_window_dark_mode(handle: WindowHandle<'_>, dark: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_window_dark_mode(handle, dark)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_dark_mode(handle, dark)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (handle, dark);
+        false
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn window_dark_mode_rejects_an_unsupported_handle() {
+    use raw_window_handle::{RawWindowHandle, WebWindowHandle};
+
+    // SAFETY: A WebWindowHandle contains only an integer ID, not a borrowed pointer.
+    let handle = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Web(WebWindowHandle::new(1))) };
+    assert!(!set_window_dark_mode(handle, true));
+    assert!(!set_window_dark_mode(handle, false));
+}
+
 /// Requests a normal, minimized, or maximized presentation for an existing native window.
 ///
 /// Call on the host's event-loop or deferred boundary after releasing framework window borrows.
