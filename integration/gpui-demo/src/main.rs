@@ -14,13 +14,13 @@ use dockspace::{
     DockEvent, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace,
     DragSource, DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope,
     ItemId, ItemKeyMap, ItemPolicyRule, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
-    MAIN_SURFACE, RootId, TabKey,
+    MAIN_SURFACE, RootId, SurfaceId, TabKey, ZoomTarget,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, PlatformInput, Point, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
+    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, PlatformInput, Point, Render, Role, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
     WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 use gpui_dockspace::{DockIcon, DockSurfaceView, DockTheme, DockWorkspace};
@@ -113,11 +113,15 @@ struct Workbench {
     keys: ItemKeyMap,
     path: PathBuf,
     message: SharedString,
+    pending_pop_out: Option<SurfaceId>,
+    keep_open: FocusHandle,
+    discard: FocusHandle,
     theme: Theme,
     direction: LayoutDirection,
     capture_on_paint: Option<CaptureScene>,
     synthetic_tab_drag: bool,
     _close_updates: Subscription,
+    _window_updates: Subscription,
 }
 
 impl Workbench {
@@ -126,12 +130,44 @@ impl Workbench {
         path: PathBuf,
         theme: Theme,
         capture: Option<CaptureScene>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
         let synthetic_tab_drag = capture.is_some_and(CaptureScene::is_tab_drag);
+        let host = window.window_handle();
+        let keep_open = cx.focus_handle().tab_stop(true);
+        let discard = cx.focus_handle().tab_stop(true);
+        let confirmation_focus = keep_open.clone();
+        let workbench = cx.weak_entity();
         workspace.update(cx, |ws, cx| {
             ws.set_theme(theme.colors(), cx);
+            ws.on_window_error(move |surface, message, cx| {
+                let _ = workbench.update(cx, |this, cx| {
+                    if this.pending_pop_out == Some(surface) {
+                        this.pending_pop_out = None;
+                    }
+                    this.message = format!("Pop-out window error · {message}").into();
+                    cx.notify();
+                });
+            });
+            ws.on_close_plan(move |plan, source, cx| {
+                if !plan
+                    .pending_items
+                    .iter()
+                    .any(|approval| approval.item == RUNBOOK)
+                {
+                    return;
+                }
+                if source.window_handle() == host {
+                    confirmation_focus.focus(source, cx);
+                } else {
+                    let _ = host.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        confirmation_focus.focus(window, cx);
+                    });
+                }
+            });
             if capture.is_some() {
                 ws.set_motion(None, cx);
             }
@@ -150,6 +186,20 @@ impl Workbench {
                 cx.notify();
             }
         });
+        let window_updates = cx.observe(&workspace, |this, workspace, cx| {
+            if let Some(surface) = this.pending_pop_out {
+                let ws = workspace.read(cx);
+                if ws.is_surface_window_ready(surface) {
+                    this.message = "Editor opened in a separate window".into();
+                } else if ws.dockspace().surface_kind(surface).is_none() {
+                    this.message = "Editor pop-out canceled".into();
+                } else {
+                    return;
+                }
+                this.pending_pop_out = None;
+                cx.notify();
+            }
+        });
         let mut keys = ItemKeyMap::new();
         for (item, title, kind) in PANELS {
             keys.bind(item, title).expect("distinct demo panel keys");
@@ -163,11 +213,15 @@ impl Workbench {
             keys,
             path,
             message: "Sample telemetry · 10:42 UTC".into(),
+            pending_pop_out: None,
+            keep_open,
+            discard,
             theme,
             direction: LayoutDirection::Ltr,
             capture_on_paint: capture,
             synthetic_tab_drag,
             _close_updates: close_updates,
+            _window_updates: window_updates,
         }
     }
 
@@ -233,30 +287,64 @@ impl Workbench {
             Command::Restore => self
                 .restore(cx)
                 .map(|()| format!("Restored {}", file_label(&self.path))),
-            Command::PopOut => self.workspace.update(cx, |ws, cx| {
-                let item = [EDITOR, RUNBOOK].into_iter().find_map(|item| {
-                    let location = ws.dockspace().item_location(item)?;
-                    (location.surface == MAIN_SURFACE && location.active)
-                        .then_some((item, location))
-                });
-                let Some((item, location)) = item else {
-                    return Ok("Select an editor tab in the main window".into());
-                };
-                let source = if location.tab_index.is_some() {
-                    DragSource::Tab {
-                        tabs: location.node,
-                        key: TabKey::Item(item),
-                    }
+            Command::PopOut => {
+                if self.pending_pop_out.is_some() {
+                    return;
+                }
+                if let Some(source) = editor_source(self.workspace.read(cx), window, cx) {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.pop_out(source, window, cx))
+                        .map(|surface| {
+                            self.pending_pop_out = Some(surface);
+                            "Opening editor window…".into()
+                        })
+                        .map_err(Into::into)
                 } else {
-                    DragSource::Pane(location.node)
-                };
-                ws.pop_out(source, window, cx)?;
-                Ok("Editor opened in a separate window".into())
-            }),
+                    Ok("Focus an editor tab in the main window".into())
+                }
+            }
         };
         self.message = result.unwrap_or_else(|error| error.to_string()).into();
         cx.notify();
     }
+}
+
+fn editor_source(ws: &DockWorkspace, window: &Window, cx: &App) -> Option<DragSource> {
+    let core = ws.dockspace();
+    let is_editor = |item| matches!(item, EDITOR | RUNBOOK);
+    let item = ws
+        .focused_item(window, cx)
+        .filter(|&item| is_editor(item))
+        .or_else(|| match core.zoomed(MAIN_SURFACE) {
+            Some(ZoomTarget::Item(item)) if is_editor(item) => Some(item),
+            _ => None,
+        })
+        .or_else(|| {
+            core.tabs_members(ws.focused_node(MAIN_SURFACE)?)?
+                .into_iter()
+                .filter(|member| member.selected && member.visible)
+                .find_map(|member| member.key.item().filter(|&item| is_editor(item)))
+        })
+        .or_else(|| {
+            let mut editors = core
+                .active_items(MAIN_SURFACE)
+                .into_iter()
+                .filter(|&item| is_editor(item));
+            let item = editors.next()?;
+            editors.next().is_none().then_some(item)
+        })?;
+    let location = core.item_location(item)?;
+    if location.surface != MAIN_SURFACE || !location.visible {
+        return None;
+    }
+    Some(if location.tab_index.is_some() {
+        DragSource::Tab {
+            tabs: location.node,
+            key: TabKey::Item(item),
+        }
+    } else {
+        DragSource::Pane(location.node)
+    })
 }
 
 fn file_label(path: &Path) -> String {
@@ -396,8 +484,27 @@ impl Render for Workbench {
             .flex_col()
             .bg(theme.surface)
             .text_color(theme.text)
+            .on_key_down(|event, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "tab"
+                    && !key.modifiers.control
+                    && !key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.function
+                {
+                    if key.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(header)
-            .children(pending_close.map(|token| close_banner(token, theme, cx)))
+            .children(
+                pending_close
+                    .map(|token| close_banner(token, theme, &self.keep_open, &self.discard, cx)),
+            )
             .child(
                 div()
                     .relative()
@@ -430,6 +537,7 @@ impl Render for Workbench {
 fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
         .px_3()
         .py_1()
         .rounded_md()
@@ -453,7 +561,13 @@ fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> State
         .gap_2()
 }
 
-fn close_banner(token: CloseToken, theme: DockTheme, cx: &Context<Workbench>) -> impl IntoElement {
+fn close_banner(
+    token: CloseToken,
+    theme: DockTheme,
+    keep_open: &FocusHandle,
+    discard: &FocusHandle,
+    cx: &Context<Workbench>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
@@ -465,6 +579,18 @@ fn close_banner(token: CloseToken, theme: DockTheme, cx: &Context<Workbench>) ->
         .bg(theme.selected)
         .border_b_1()
         .border_color(theme.accent.opacity(0.55))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    this.command(
+                        Command::ResolveClose(token, CloseDecision::Veto),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -486,12 +612,19 @@ fn close_banner(token: CloseToken, theme: DockTheme, cx: &Context<Workbench>) ->
         .child(
             div().flex().flex_none().gap_2().children(
                 [
-                    ("keep-open", "Keep open", CloseDecision::Veto),
-                    ("discard", "Discard and close", CloseDecision::Approve),
+                    ("keep-open", "Keep open", CloseDecision::Veto, keep_open),
+                    (
+                        "discard",
+                        "Discard and close",
+                        CloseDecision::Approve,
+                        discard,
+                    ),
                 ]
                 .into_iter()
-                .map(|(id, label, decision)| {
+                .map(|(id, label, decision, focus)| {
                     chrome_button(id, theme, decision == CloseDecision::Veto)
+                        .track_focus(focus)
+                        .focus_visible(move |style| style.border_color(theme.accent))
                         .child(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.command(Command::ResolveClose(token, decision), window, cx);
@@ -776,7 +909,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_min_size: Some(size(px(680.0), px(460.0))),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| Workbench::new(core, path, theme, capture, cx)),
+            move |window, cx| cx.new(|cx| Workbench::new(core, path, theme, capture, window, cx)),
         );
         cx.spawn(async move |cx| {
             match opening.await {

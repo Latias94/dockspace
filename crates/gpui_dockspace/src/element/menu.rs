@@ -3,14 +3,14 @@ use dockspace::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, HitboxBehavior, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    App, Entity, HitboxBehavior, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, Styled, Window, div, px,
 };
 
-use super::{Action, Painter, bounds_at, tab_title};
+use super::{Action, FrameGeometry, Painter, bounds_at, tab_title};
 use crate::multiview_bridge::Stamp;
 use crate::workspace::tab_scope;
-use crate::{DockIcon, DockWorkspace};
+use crate::{DockIcon, DockWorkspace, PanelMenuItem};
 
 const ROW_HEIGHT: f64 = 28.0;
 const RULE_HEIGHT: f64 = 9.0;
@@ -31,13 +31,13 @@ impl MenuKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Menu {
     pub(crate) stamp: Stamp,
     pub(super) scroll: f64,
     kind: MenuKind,
     anchor: LogicalRect,
-    focused: Option<usize>,
+    focused: Option<Command>,
 }
 
 impl Menu {
@@ -51,31 +51,65 @@ impl Menu {
         }
     }
 
-    pub(super) fn matches(self, stamp: Stamp, kind: MenuKind, anchor: LogicalRect) -> bool {
-        self.stamp == stamp && self.kind == kind && self.anchor == anchor
+    pub(super) fn matches(&self, stamp: Stamp, kind: MenuKind, anchor: LogicalRect) -> bool {
+        self.stamp == stamp
+            && self.kind == kind
+            && (!matches!(kind, MenuKind::Context(..)) || self.anchor == anchor)
     }
 
-    pub(super) fn on_trigger(self, at: LogicalPoint) -> bool {
-        !matches!(self.kind, MenuKind::Context(..)) && self.anchor.contains(at)
+    pub(super) fn on_trigger(&self, frame: &FrameGeometry, at: LogicalPoint) -> bool {
+        !matches!(self.kind, MenuKind::Context(..))
+            && self.anchor(frame).is_some_and(|bounds| bounds.contains(at))
     }
 
-    fn rows(self, ws: &DockWorkspace, cx: &App) -> Vec<Row> {
+    pub(crate) fn anchor(&self, frame: &FrameGeometry) -> Option<LogicalRect> {
+        match self.kind {
+            MenuKind::Context(node, key) => {
+                let bar = frame.tabs.iter().find(|bar| bar.node == node)?;
+                let tab = bar.strip.tabs.iter().find(|tab| tab.key == key)?;
+                let at = self.anchor.min();
+                let position = bounds_at(self.anchor, frame.bounds.origin).origin;
+                (tab.visible_bounds.contains(at) && bar.hitbox.bounds.contains(&position))
+                    .then_some(self.anchor)
+            }
+            _ => frame
+                .menu_anchors
+                .iter()
+                .find_map(|&(kind, bounds)| (kind == self.kind).then_some(bounds)),
+        }
+    }
+
+    fn rows(&self, ws: &DockWorkspace, cx: &App) -> Vec<Row> {
         let node = self.kind.node();
-        let Some(members) = ws.core.tabs_members(node) else {
+        let members = ws.core.tabs_members(node);
+        let surface = self.stamp.surface;
+        if ws
+            .core
+            .items_in_node(node)
+            .into_iter()
+            .next()
+            .is_some_and(|item| {
+                ws.core
+                    .item_location(item)
+                    .is_none_or(|location| location.surface != surface)
+            })
+        {
             return Vec::new();
-        };
+        }
         let key = match self.kind {
             MenuKind::Tabs(_) => {
                 return members
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .filter(|member| member.visible)
                     .map(|member| {
                         let scope = tab_scope(member.key);
                         Row {
-                            label: tab_title(ws, member, &ws.labels, cx),
+                            label: tab_title(ws, &member, &ws.labels, cx),
                             icon: member.selected.then_some(DockIcon::Check),
                             enabled: true,
-                            action: Action::Select(node, member.key),
+                            command: Command::Dock(Action::Select(node, member.key)),
+                            custom: None,
                             close: ws.can_close_scope(scope, cx).then_some(scope),
                             section_start: false,
                             selected: member.selected,
@@ -85,23 +119,38 @@ impl Menu {
             }
             MenuKind::Context(_, key) | MenuKind::Actions(_, key) => key,
         };
-        if !members
-            .iter()
-            .any(|member| member.key == key && member.visible)
+        let location = key.item().and_then(|item| ws.core.item_location(item));
+        let source = if let Some(members) = &members {
+            if !members.iter().any(|member| {
+                member.key == key
+                    && member.visible
+                    && (!matches!(self.kind, MenuKind::Actions(..)) || member.selected)
+            }) {
+                return Vec::new();
+            }
+            DragSource::Tab { tabs: node, key }
+        } else if matches!(self.kind, MenuKind::Actions(..))
+            && location.is_some_and(|location| {
+                location.surface == surface
+                    && location.node == node
+                    && location.active
+                    && location.floating.is_some()
+                    && location.tab_index.is_none()
+            })
         {
+            DragSource::Pane(node)
+        } else {
             return Vec::new();
-        }
-        let surface = self.stamp.surface;
-        let source = DragSource::Tab { tabs: node, key };
+        };
         let can_float = ws.require_floatable(source, cx).is_ok();
         let can_split = ws.core.can_split_tab(node, key).is_ok();
         let restore = ws.core.can_unzoom(surface);
-        let float = ws.frame(self.stamp).and_then(|frame| {
-            frame
-                .tabs
+        let float = location.and_then(|location| location.floating).or_else(|| {
+            ws.last_layout(surface)?
+                .contained
                 .iter()
-                .find(|bar| bar.node == node)
-                .and_then(|bar| bar.floating)
+                .find(|floating| floating.tree.node_bounds.contains_key(&node))
+                .map(|floating| floating.id)
         });
         let labels = &ws.labels;
         let right = if ws.direction == LayoutDirection::Rtl {
@@ -109,13 +158,16 @@ impl Menu {
         } else {
             DropZone::Right
         };
-        let mut rows = vec![
-            Row::command(
+        let mut rows = Vec::new();
+        if members.is_some() {
+            rows.extend([Row::command(
                 &labels.split_right,
                 DockIcon::SplitRight,
                 can_split,
                 Action::Split(node, key, right),
-            ),
+            )]);
+        }
+        rows.extend([
             Row::command(
                 &labels.split_down,
                 DockIcon::SplitDown,
@@ -145,10 +197,14 @@ impl Menu {
                 can_float && ws.core.can_pop_out(source).is_ok(),
                 Action::PopOut(source),
             ),
-        ];
+        ]);
         if float.is_some() || ws.is_pop_out(surface) {
-            let allowed =
-                float.is_none() || (ws.core.policy().allow_docking && !ws.core.policy().locked);
+            let allowed = if let Some(floating) = float {
+                ws.core.policy().allow_docking
+                    && ws.core.can_drag(DragSource::Floating(floating)).is_ok()
+            } else {
+                ws.core.can_dock_back(surface).is_ok()
+            };
             rows.push(Row::command(
                 &labels.dock_back,
                 DockIcon::DockBack,
@@ -157,20 +213,25 @@ impl Menu {
             ));
         }
         if let Some(panel) = key.item().and_then(|item| ws.panel(item)) {
-            rows.extend(panel.context_menu_actions(cx).into_iter().enumerate().map(
-                |(index, item)| Row {
+            let mut counts = std::collections::BTreeMap::new();
+            for (index, item) in panel.context_menu_actions(cx).into_iter().enumerate() {
+                let count = counts.entry(item.label.clone()).or_insert(0);
+                let command = Command::Panel(item.label.clone(), *count);
+                *count += 1;
+                rows.push(Row {
                     label: item.label.clone(),
                     icon: item.icon,
-                    enabled: true,
-                    action: Action::Custom(item),
+                    enabled: item.enabled,
+                    command,
+                    custom: Some(item),
                     close: None,
                     section_start: index == 0,
                     selected: false,
-                },
-            ));
+                });
+            }
         }
         let can_close = |key| ws.can_close_scope(tab_scope(key), cx);
-        rows.extend([
+        rows.push(
             Row::command(
                 &labels.close,
                 DockIcon::Close,
@@ -178,32 +239,37 @@ impl Menu {
                 Action::Close(tab_scope(key)),
             )
             .section_start(),
-            Row::command(
-                &labels.close_other_tabs,
-                DockIcon::Close,
-                ws.batch_members(node, key, false)
-                    .into_iter()
-                    .any(can_close),
-                Action::CloseOthers(node, key),
-            ),
-            Row::command(
-                &labels.close_tabs_to_right,
-                DockIcon::Close,
-                ws.batch_members(node, key, true).into_iter().any(can_close),
-                Action::CloseRight(node, key),
-            ),
-            Row::command(
-                &labels.close_all_tabs,
-                DockIcon::Close,
-                members.iter().any(|tab| can_close(tab.key)),
-                Action::CloseAll(node),
-            ),
-        ]);
+        );
+        if let Some(members) = members {
+            rows.extend([
+                Row::command(
+                    &labels.close_other_tabs,
+                    DockIcon::Close,
+                    ws.batch_members(node, key, false)
+                        .into_iter()
+                        .any(can_close),
+                    Action::CloseOthers(node, key),
+                ),
+                Row::command(
+                    &labels.close_tabs_to_right,
+                    DockIcon::Close,
+                    ws.batch_members(node, key, true).into_iter().any(can_close),
+                    Action::CloseRight(node, key),
+                ),
+                Row::command(
+                    &labels.close_all_tabs,
+                    DockIcon::Close,
+                    members.iter().any(|tab| tab.visible && can_close(tab.key)),
+                    Action::CloseAll(node),
+                ),
+            ]);
+        }
         rows
     }
 
     fn geometry(
-        self,
+        &self,
+        anchor: LogicalRect,
         rows: &[Row],
         plane: LogicalRect,
         direction: LayoutDirection,
@@ -233,13 +299,13 @@ impl Menu {
             return None;
         }
         let x = if direction == LayoutDirection::Ltr {
-            self.anchor.x()
+            anchor.x()
         } else {
-            self.anchor.max().x() - width
+            anchor.max().x() - width
         };
         let x = x.clamp(plane.x(), plane.max().x() - width);
-        let below = self.anchor.max().y() + 2.0;
-        let above = self.anchor.y() - height - 2.0;
+        let below = anchor.max().y() + 2.0;
+        let above = anchor.y() - height - 2.0;
         let y = if below + height > plane.max().y() && above >= plane.y() {
             above
         } else {
@@ -262,6 +328,37 @@ impl Menu {
             max_scroll,
         })
     }
+
+    fn invoke(
+        &self,
+        workspace: &Entity<DockWorkspace>,
+        command: &Command,
+        close: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let ws = workspace.read(cx);
+        let current = ws.menu.as_ref().filter(|menu| {
+            menu.matches(self.stamp, self.kind, self.anchor)
+                && ws.focused_within_surface(self.stamp, window, cx)
+                && ws
+                    .frame(self.stamp)
+                    .is_some_and(|frame| menu.anchor(frame).is_some())
+        });
+        if let Some(row) = current
+            .into_iter()
+            .flat_map(|menu| menu.rows(ws, cx))
+            .find(|row| row.enabled && &row.command == command)
+        {
+            row.execute(self.stamp, workspace, close, window, cx);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Command {
+    Dock(Action),
+    Panel(SharedString, usize),
 }
 
 struct PopupGeometry {
@@ -274,7 +371,8 @@ struct PopupGeometry {
 struct Row {
     label: SharedString,
     icon: Option<DockIcon>,
-    action: Action,
+    command: Command,
+    custom: Option<PanelMenuItem>,
     enabled: bool,
     close: Option<CloseScope>,
     section_start: bool,
@@ -286,7 +384,8 @@ impl Row {
         Self {
             label: label.clone(),
             icon: Some(icon),
-            action,
+            command: Command::Dock(action),
+            custom: None,
             enabled,
             close: None,
             section_start: false,
@@ -298,58 +397,105 @@ impl Row {
         self.section_start = true;
         self
     }
+
+    fn execute(
+        self,
+        stamp: Stamp,
+        workspace: &Entity<DockWorkspace>,
+        close: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if close {
+            if let Some(scope) = self.close {
+                workspace.update(cx, |ws, cx| Action::Close(scope).run(stamp, ws, window, cx));
+            }
+        } else if let Command::Dock(action) = self.command {
+            workspace.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
+        } else if let Some(item) = self.custom {
+            dismiss_menu(workspace, cx);
+            window.defer(cx, move |window, cx| (item.callback)(window, cx));
+        }
+    }
 }
 
-impl DockWorkspace {
-    pub(crate) fn handle_menu_key(
-        &mut self,
-        stamp: Stamp,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(mut menu) = self.menu.filter(|menu| menu.stamp == stamp) else {
+fn dismiss_menu(workspace: &Entity<DockWorkspace>, cx: &mut App) {
+    workspace.update(cx, |ws, cx| {
+        ws.menu = None;
+        cx.notify();
+    });
+}
+
+pub(crate) fn intercept_menu_key(
+    workspace: &Entity<DockWorkspace>,
+    key: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let ws = workspace.read(cx);
+    let Some(stamp) = ws.window_stamp(window) else {
+        return false;
+    };
+    if key == "escape"
+        && ws.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
+        && ws.mounted_frame(stamp, window).is_some_and(|frame| {
+            window.focused(cx).is_none_or(|focus| {
+                !focus.is_rendered(window) || frame.focus.contains(&focus, window)
+            })
+        })
+    {
+        workspace.update(cx, DockWorkspace::cancel_active_gestures);
+        true
+    } else {
+        let Some(mut menu) = ws.menu.clone().filter(|menu| menu.stamp == stamp) else {
+            return false;
+        };
+        let Some(anchor) = ws
+            .mounted_frame(stamp, window)
+            .filter(|_| ws.focused_within_surface(stamp, window, cx))
+            .and_then(|frame| menu.anchor(frame))
+        else {
+            dismiss_menu(workspace, cx);
             return false;
         };
         if key == "escape" {
-            self.menu = None;
-            cx.notify();
+            dismiss_menu(workspace, cx);
             return true;
         }
-        if !matches!(key, "up" | "down" | "enter") {
+        let rows = menu.rows(ws, cx);
+        if rows.is_empty() {
+            dismiss_menu(workspace, cx);
             return false;
         }
-        let rows = menu.rows(self, cx);
-        let selected = rows.iter().position(|row| row.selected);
-        let current = menu
-            .focused
-            .filter(|&index| rows.get(index).is_some_and(|row| row.enabled))
-            .or(selected);
+        let current = match &menu.focused {
+            Some(command) => rows.iter().position(|row| &row.command == command),
+            None => rows.iter().position(|row| row.selected),
+        };
         if key == "enter" {
-            if let Some(index) = current {
-                rows[index].action.run(stamp, self, window, cx);
+            if let Some(row) = current.and_then(|index| rows.into_iter().nth(index))
+                && row.enabled
+            {
+                row.execute(stamp, workspace, false, window, cx);
             }
             return true;
         }
-        if rows.is_empty() {
-            return true;
-        }
-        let last = rows.len() - 1;
-        menu.focused = if key == "up" {
-            let start = current.map_or(last, |idx| idx.checked_sub(1).unwrap_or(last));
-            (0..rows.len())
-                .map(|step| (rows.len() + start - step) % rows.len())
-                .find(|&idx| rows[idx].enabled)
+        let len = rows.len();
+        let next = if key == "up" {
+            let start = current.unwrap_or(0) + len - 1;
+            (0..len)
+                .map(|step| (start - step) % len)
+                .find(|&index| rows[index].enabled)
         } else {
-            let start = current.map_or(0, |idx| idx + 1);
-            (0..rows.len())
-                .map(|step| (start + step) % rows.len())
-                .find(|&idx| rows[idx].enabled)
+            let start = current.map_or(0, |index| index + 1);
+            (0..len)
+                .map(|step| (start + step) % len)
+                .find(|&index| rows[index].enabled)
         };
-        if let Some(index) = menu.focused
-            && let Some(geometry) = self
+        menu.focused = next.map(|index| rows[index].command.clone());
+        if let Some(index) = next
+            && let Some(geometry) = ws
                 .last_layout(stamp.surface)
-                .and_then(|layout| menu.geometry(&rows, layout.bounds, self.direction))
+                .and_then(|layout| menu.geometry(anchor, &rows, layout.bounds, ws.direction))
         {
             let top = geometry.tops[index];
             menu.scroll = menu
@@ -358,16 +504,21 @@ impl DockWorkspace {
                 .max(top + ROW_HEIGHT - geometry.inner.height())
                 .clamp(0.0, geometry.max_scroll);
         }
-        self.menu = Some(menu);
-        cx.notify();
+        workspace.update(cx, |ws, cx| {
+            ws.menu = Some(menu);
+            cx.notify();
+        });
         true
     }
 }
 
 impl Painter<'_> {
-    pub(super) fn popup(&mut self, menu: Menu, plane: LogicalRect) {
+    pub(super) fn popup(&mut self, menu: &Menu, plane: LogicalRect) {
+        let Some(anchor) = menu.anchor(&self.frame) else {
+            return;
+        };
         let rows = menu.rows(self.workspace.read(self.cx), self.cx);
-        let Some(geometry) = menu.geometry(&rows, plane, self.direction) else {
+        let Some(geometry) = menu.geometry(anchor, &rows, plane, self.direction) else {
             return;
         };
         let bounds = geometry.bounds;
@@ -432,20 +583,29 @@ impl Painter<'_> {
                         .children(row.icon.map(|icon| icon.render(icon_color))),
                 )
                 .child(div().min_w_0().truncate().child(row.label));
-            let main = self.button(
+            let focused = menu.focused.as_ref() == Some(&row.command);
+            let invoke = |close| {
+                let workspace = self.workspace.clone();
+                let menu = menu.clone();
+                let command = row.command.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    menu.invoke(&workspace, &command, close, window, cx);
+                }
+            };
+            let main = self.click_button(
                 group.clone(),
                 None,
                 content.into_any_element(),
                 row.enabled,
-                row.action,
+                invoke(false),
             );
-            let close = row.close.map(|scope| {
-                let close = self.button(
+            let close = row.close.map(|_| {
+                let close = self.click_button(
                     format!("{group}-close").into(),
                     None,
                     self.skin.render_control(DockIcon::Close, true, theme),
                     true,
-                    Action::Close(scope),
+                    invoke(true),
                 );
                 div()
                     .m(px(3.0))
@@ -464,7 +624,7 @@ impl Painter<'_> {
                 .rounded_sm()
                 .when(rtl, Styled::flex_row_reverse)
                 .when(row.selected, |el| el.bg(theme.accent.opacity(0.08)))
-                .when(menu.focused == Some(index), |el| el.bg(theme.hover))
+                .when(focused, |el| el.bg(theme.hover))
                 .when(row.enabled, |el| {
                     el.hover(move |style| style.bg(theme.hover))
                 })

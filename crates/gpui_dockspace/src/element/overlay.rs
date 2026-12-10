@@ -1,6 +1,6 @@
 use dockspace::{
-    DragSource, FloatingId, GuideClusterScope, LayoutDirection, LogicalPoint, LogicalRect,
-    SurfaceLayout, TabGapIndicator,
+    DragSource, DropGuideCluster, FloatingId, GuideClusterScope, LayoutDirection, LogicalPoint,
+    LogicalRect, SolvedOverlay, SurfaceLayout, TabGapIndicator,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
@@ -9,19 +9,29 @@ use super::{Painter, one_line};
 use crate::DockIcon;
 
 impl Painter<'_> {
-    pub(super) fn drop_preview(
+    pub(super) fn layer_overlays(
         &mut self,
         layout: &SurfaceLayout,
         floating: Option<FloatingId>,
         clip: LogicalRect,
     ) {
-        if let Some(overlay) = layout
+        let Some(overlay) = layout
             .overlay
             .as_ref()
             .filter(|overlay| overlay.target_floating == floating)
-            && let Some(preview) = overlay.drop_preview
-        {
+        else {
+            return;
+        };
+        if let Some(preview) = overlay.drop_preview {
             self.draw(self.skin.render_drop_preview(self.theme), preview, clip);
+        }
+        for cluster in &overlay.guide_clusters {
+            if matches!(cluster.scope, GuideClusterScope::LocalNode(_)) {
+                self.guide_cluster(cluster, clip);
+            }
+        }
+        if let Some(gap) = overlay.tab_gap {
+            self.tab_caret(gap, floating, clip);
         }
     }
 
@@ -34,10 +44,8 @@ impl Painter<'_> {
         let ws = self.workspace.read(self.cx);
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
-        let at = ws.drag_position(self.stamp);
-        let floatable = source.is_some_and(|source| {
-            ws.core.can_float(source).is_ok() && ws.require_floatable(source, self.cx).is_ok()
-        });
+        let pointer = ws.drag_pointer(self.stamp);
+        let docking_with_shift = ws.docking_with_shift();
         if let Some(bounds) = overlay.floating_preview {
             let frame = self.skin.render_floating_preview(
                 title
@@ -49,35 +57,11 @@ impl Painter<'_> {
             self.draw(frame, bounds, plane);
         }
         for cluster in &overlay.guide_clusters {
-            if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
-                && let Some(plate) =
-                    compass_plate(cluster.buttons.iter().map(|button| button.bounds))
-            {
-                self.draw(
-                    div()
-                        .size_full()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.chrome.opacity(0.95))
-                        .shadow_lg()
-                        .into_any_element(),
-                    plate,
-                    plane,
-                );
-            }
-            for button in &cluster.buttons {
-                self.draw(
-                    self.skin.render_drop_guide(button, cluster.scope, theme),
-                    button.bounds,
-                    plane,
-                );
+            if !matches!(cluster.scope, GuideClusterScope::LocalNode(_)) {
+                self.guide_cluster(cluster, plane);
             }
         }
-        if let Some(gap) = overlay.tab_gap {
-            self.tab_caret(gap, plane);
-        }
-        if let Some(at) = at {
+        if let Some((at, modifiers)) = pointer.filter(|_| shows_drag_pill(overlay)) {
             let dragging_group = matches!(
                 source,
                 Some(DragSource::Tabs(_) | DragSource::Root(_) | DragSource::Floating(_))
@@ -91,18 +75,70 @@ impl Painter<'_> {
                 title
             };
             if let Some(label) = label {
-                let hint = (!invalid && floatable).then_some(self.labels.float_hint.clone());
+                let ws = self.workspace.read(self.cx);
+                let hint = (!invalid
+                    && source.is_some_and(|source| {
+                        ws.core.can_float(source).is_ok()
+                            && ws.require_floatable(source, self.cx).is_ok()
+                    }))
+                .then(|| {
+                    match (docking_with_shift, modifiers.shift) {
+                        (false, false) => &self.labels.float_hint,
+                        (false, true) => &self.labels.float,
+                        (true, false) => &self.labels.dock_hint,
+                        (true, true) => &self.labels.release_shift_to_float_hint,
+                    }
+                    .clone()
+                });
                 self.drag_pill(at, plane, label, hint, invalid);
             }
         }
     }
 
-    fn tab_caret(&mut self, gap: TabGapIndicator, plane: LogicalRect) {
-        let Some(bar) = self.frame.tabs.iter().find(|bar| bar.node == gap.tabs_node) else {
+    fn guide_cluster(&mut self, cluster: &DropGuideCluster, clip: LogicalRect) {
+        let theme = self.theme;
+        if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
+            && let Some(plate) = compass_plate(cluster.buttons.iter().map(|button| button.bounds))
+        {
+            self.draw(
+                div()
+                    .size_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.chrome.opacity(0.95))
+                    .shadow_lg()
+                    .into_any_element(),
+                plate,
+                clip,
+            );
+        }
+        for button in &cluster.buttons {
+            self.draw(
+                self.skin.render_drop_guide(button, cluster.scope, theme),
+                button.bounds,
+                clip,
+            );
+        }
+    }
+
+    fn tab_caret(&mut self, gap: TabGapIndicator, floating: Option<FloatingId>, clip: LogicalRect) {
+        let Some(bar) = self
+            .frame
+            .tabs
+            .iter()
+            .find(|bar| bar.node == gap.tabs_node && bar.floating == floating)
+        else {
             return;
         };
         let strip = &bar.strip;
         let viewport = strip.viewport;
+        let Some(clip) = viewport
+            .intersect(clip)
+            .and_then(|rect| rect.intersect(bar.clip))
+        else {
+            return;
+        };
         let edge = |rect: LogicalRect, trailing| {
             if trailing == (strip.direction == LayoutDirection::Ltr) {
                 rect.max().x()
@@ -130,12 +166,9 @@ impl Painter<'_> {
                 .bg(theme.accent.opacity(0.08))
                 .into_any_element(),
             viewport,
-            plane,
+            clip,
         );
-        let x = x.clamp(
-            plane.x() + 3.0,
-            (plane.max().x() - 3.0).max(plane.x() + 3.0),
-        );
+        let x = x.clamp(clip.x() + 3.0, (clip.max().x() - 3.0).max(clip.x() + 3.0));
         if let Ok(mark) = LogicalRect::new(
             x - 3.0,
             viewport.y() + 3.0,
@@ -167,7 +200,7 @@ impl Painter<'_> {
                     .child(cap().bottom_0())
                     .into_any_element(),
                 mark,
-                plane,
+                clip,
             );
         }
     }
@@ -260,6 +293,10 @@ impl Painter<'_> {
     }
 }
 
+fn shows_drag_pill(overlay: &SolvedOverlay) -> bool {
+    !overlay.drop_allowed || overlay.floating_preview.is_none()
+}
+
 fn compass_plate(mut rects: impl Iterator<Item = LogicalRect>) -> Option<LogicalRect> {
     let first = rects.next()?;
     let (left, top, right, bottom) = rects.fold(
@@ -280,4 +317,19 @@ fn compass_plate(mut rects: impl Iterator<Item = LogicalRect>) -> Option<Logical
         bottom - top + 12.0,
     )
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_preview_replaces_the_drag_pill_but_not_drop_rejection() {
+        let mut overlay = SolvedOverlay::default();
+        assert!(shows_drag_pill(&overlay));
+        overlay.floating_preview = LogicalRect::new(40.0, 40.0, 240.0, 180.0).ok();
+        assert!(!shows_drag_pill(&overlay));
+        overlay.drop_allowed = false;
+        assert!(shows_drag_pill(&overlay));
+    }
 }

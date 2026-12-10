@@ -1,4 +1,4 @@
-use dockspace::{LayoutDirection, SurfaceId};
+use dockspace::SurfaceId;
 use gpui::{
     AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, WindowId, div, px,
@@ -14,7 +14,7 @@ pub struct DockSurfaceView {
     stamp: Option<Stamp>,
     focus: FocusHandle,
     _observation: Subscription,
-    window_observers: Option<(WindowId, [Subscription; 3])>,
+    window_observers: Option<(WindowId, Vec<Subscription>)>,
 }
 
 impl DockSurfaceView {
@@ -103,7 +103,30 @@ impl Render for DockSurfaceView {
                 this.workspace
                     .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
             });
-            self.window_observers = Some((id, [activation, visibility, bounds]));
+            let focus = cx.on_focus_out(&self.focus, window, move |this, _, _, cx| {
+                this.workspace.update(cx, |ws, cx| {
+                    if ws.menu.as_ref().is_some_and(|menu| menu.stamp == stamp) {
+                        ws.menu = None;
+                        cx.notify();
+                    }
+                });
+            });
+            #[cfg(feature = "native-multiview")]
+            let appearance = Some(cx.observe_window_appearance(window, |this, window, cx| {
+                crate::multiview_bridge::sync_dark_titlebar(
+                    window,
+                    this.workspace.read(cx).theme().is_dark(),
+                );
+            }));
+            #[cfg(not(feature = "native-multiview"))]
+            let appearance = None;
+            self.window_observers = Some((
+                id,
+                [activation, visibility, bounds, focus]
+                    .into_iter()
+                    .chain(appearance)
+                    .collect(),
+            ));
         }
         div().size_full().child(DockspaceElement::new(
             self.workspace.clone(),
@@ -160,6 +183,7 @@ impl Render for ProvisionalDragView {
         let labels = ws.labels.clone();
         let title = slot.title.clone();
         let item = ghost.item;
+        let direction = ghost.direction;
         let panel = item
             .filter(|&item| ghost.visible && !ws.windows.panel_is_mounted(item))
             .and_then(|item| ws.panel(item));
@@ -185,13 +209,7 @@ impl Render for ProvisionalDragView {
                         .w_full()
                         .h(skin.floating_title_height())
                         .flex_none()
-                        .child(skin.render_title_bar(
-                            title,
-                            true,
-                            LayoutDirection::Ltr,
-                            px(0.0),
-                            theme,
-                        )),
+                        .child(skin.render_title_bar(title, true, direction, px(0.0), theme)),
                 )
                 .child(
                     div()

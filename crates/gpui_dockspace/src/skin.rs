@@ -69,6 +69,11 @@ pub trait DockChromeSkin: 'static {
         px(32.0)
     }
 
+    /// Lower corner radius kept clear of rectangular floating pane content.
+    fn floating_corner_radius(&self) -> Pixels {
+        px(6.0)
+    }
+
     /// Geometry settings for tabs and overflow controls.
     fn tab_strip_config(&self) -> TabStripConfig {
         TabStripConfig::default()
@@ -101,15 +106,6 @@ pub trait DockChromeSkin: 'static {
         div()
             .size_full()
             .relative()
-            .flex()
-            .items_center()
-            .when(
-                tab.direction == LayoutDirection::Rtl,
-                Styled::flex_row_reverse,
-            )
-            .gap_1()
-            .pl(left)
-            .pr(right)
             .when(tab.selected, |el| {
                 el.rounded_t_sm()
                     .border_x_1()
@@ -132,8 +128,29 @@ pub trait DockChromeSkin: 'static {
             } else {
                 theme.muted
             })
-            .children(tab.icon)
-            .child(div().min_w_0().truncate().child(tab.title))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .pl(left)
+                    .pr(right)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .overflow_hidden()
+                            .when(
+                                tab.direction == LayoutDirection::Rtl,
+                                Styled::flex_row_reverse,
+                            )
+                            .children(tab.icon)
+                            .child(div().min_w_0().truncate().child(tab.title)),
+                    ),
+            )
             .when(focus_accent, |el| {
                 el.child(
                     div()
@@ -177,7 +194,7 @@ pub trait DockChromeSkin: 'static {
     fn render_floating_frame(&self, floating: &SolvedFloating, theme: DockTheme) -> AnyElement {
         div()
             .size_full()
-            .rounded_md()
+            .rounded(self.floating_corner_radius())
             .border_1()
             .border_color(if floating.is_frontmost {
                 theme.accent.opacity(0.65)

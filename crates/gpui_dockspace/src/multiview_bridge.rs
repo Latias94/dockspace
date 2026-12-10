@@ -64,6 +64,7 @@ pub(crate) struct Stamp {
 pub(crate) struct Ghost {
     pub(crate) item: Option<ItemId>,
     pub(crate) visible: bool,
+    pub(crate) direction: dockspace::LayoutDirection,
     passthrough: bool,
     #[cfg(feature = "native-multiview")]
     applied_options: Option<(bool, bool)>,
@@ -361,6 +362,7 @@ impl DockWorkspace {
                 let ghost = Ghost {
                     item,
                     visible: true,
+                    direction: self.direction,
                     passthrough: true,
                     #[cfg(feature = "native-multiview")]
                     applied_options: None,
@@ -540,8 +542,25 @@ impl DockWorkspace {
                 .record_viewport_placement(stamp.surface, placement)
                 .is_ok()
         {
+            if let Some(desired) = self
+                .windows
+                .get_mut(stamp)
+                .and_then(|slot| slot.desired.as_mut())
+            {
+                desired.placement = placement;
+            }
             self.flush_effects(cx);
         }
+    }
+
+    /// Returns whether the window has opened and presented its first docking frame.
+    pub fn is_surface_window_ready(&self, surface: SurfaceId) -> bool {
+        self.windows.slots.get(&surface).is_some_and(|slot| {
+            !slot.closing
+                && slot.handle.is_some()
+                && slot.frame.is_some()
+                && (slot.ready || surface == self.core.primary_surface())
+        })
     }
 
     fn queue_window_apply(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
@@ -576,7 +595,7 @@ impl DockWorkspace {
 }
 
 #[cfg(feature = "native-multiview")]
-fn sync_dark_titlebar(window: &Window, is_dark: bool) {
+pub(crate) fn sync_dark_titlebar(window: &Window, is_dark: bool) {
     if let Ok(handle) = HasWindowHandle::window_handle(window) {
         let _ = dockspace_os::set_window_dark_mode(handle, is_dark);
     }
@@ -752,6 +771,7 @@ fn finish_open(
                     slot.applied = initial.map(|desired| desired.version);
                 }
                 ws.queue_window_apply(stamp, cx);
+                cx.notify();
                 true
             });
             if !accepted {
