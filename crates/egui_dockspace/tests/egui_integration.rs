@@ -8,9 +8,10 @@ use std::time::Duration;
 use dockspace::{
     Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken, DesktopDragInput,
     DockEffect, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, DragSource,
-    DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId, LayoutDirection,
-    LogicalRect, MAIN_ROOT, MAIN_SURFACE, MonitorWorkArea, NodeId, PhysicalPoint, PhysicalRect,
-    ResizeEdge, RootId, ScaleFactor, SurfaceId, SurfaceKind, TabKey, ViewportSnapshot, ZoomTarget,
+    DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope, ItemId,
+    LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, MonitorWorkArea, NodeId, PhysicalPoint,
+    PhysicalRect, ResizeEdge, RootId, ScaleFactor, SurfaceId, SurfaceKind, TabKey,
+    ViewportSnapshot, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
@@ -18,7 +19,7 @@ use egui::{
     Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
     Rect, Vec2, ViewportCommand, ViewportEvent, ViewportId, WidgetText,
 };
-use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
+use egui_dockspace::{EguiDockStyle, EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
 
 struct TestViewer {
     titles: BTreeMap<ItemId, String>,
@@ -28,6 +29,8 @@ struct TestViewer {
     strict_titles: bool,
     scrollable: BTreeSet<ItemId>,
     scroll_offsets: BTreeMap<ItemId, f32>,
+    text_editor: Option<(ItemId, String)>,
+    text_editor_id: Option<egui::Id>,
     rendered_items: Vec<ItemId>,
     pane_ids: BTreeMap<ItemId, (egui::Id, egui::LayerId)>,
     empty_central_hits: usize,
@@ -48,6 +51,8 @@ impl TestViewer {
             strict_titles: false,
             scrollable: BTreeSet::new(),
             scroll_offsets: BTreeMap::new(),
+            text_editor: None,
+            text_editor_id: None,
             rendered_items: Vec::new(),
             pane_ids: BTreeMap::new(),
             empty_central_hits: 0,
@@ -73,7 +78,11 @@ impl PaneViewer for TestViewer {
         self.rendered_items.push(item);
         self.pane_ids.insert(item, (ui.scope_id(), ui.layer_id()));
         let label = self.titles.get(&item).map_or("Pane", String::as_str);
-        if self.scrollable.contains(&item) {
+        if let Some((edited, buffer)) = &mut self.text_editor
+            && *edited == item
+        {
+            self.text_editor_id = Some(ui.text_edit_singleline(buffer).id);
+        } else if self.scrollable.contains(&item) {
             let out = egui::ScrollArea::vertical()
                 .id_salt(("test_scroll_pane", item.get()))
                 .auto_shrink(false)
@@ -98,6 +107,10 @@ impl PaneViewer for TestViewer {
 
     fn closable(&self, item: ItemId) -> bool {
         !self.non_closable.contains(&item)
+    }
+
+    fn is_dirty(&self, item: ItemId) -> bool {
+        self.dirty.contains(&item)
     }
 
     fn zoomable(&self, item: ItemId) -> bool {
@@ -397,6 +410,638 @@ fn tab_close_center(
         .find(|t| t.key == key)
         .expect("tab item must exist");
     rect_center(item.close_bounds.expect("tab close button must exist"))
+}
+
+fn key_press(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn painted_rects(frame: &FullOutput) -> impl Iterator<Item = &egui::epaint::RectShape> {
+    frame.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) => Some(rect),
+        _ => None,
+    })
+}
+
+#[test]
+fn only_the_focused_container_paints_a_bright_selected_indicator() {
+    let left = ItemId::const_new::<1>();
+    let right = ItemId::const_new::<2>();
+    let model = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::tabs([left]), DockNode::central_tabs([right])],
+    )
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(model), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(left, "Sidebar"), (right, "Editor")]);
+    let mut harness = HeadlessHarness::new(800.0, 570.0);
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    let highlighted = |frame: &FullOutput| {
+        painted_rects(frame)
+            .filter(|shape| shape.fill == style.accent && (shape.rect.height() - 2.0).abs() < 0.01)
+            .map(|shape| shape.rect.center().x)
+            .collect::<Vec<_>>()
+    };
+
+    let first = highlighted(&harness.step_idle(&mut ws, &mut viewer));
+    assert_eq!(first.len(), 1);
+    assert!(first[0] > 400.0, "the central container gets initial focus");
+
+    let left_body = rect_center(main_tree(&ws).tabs[0].content_bounds);
+    let pressed = harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(left_body, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let next = highlighted(&pressed);
+    assert_eq!(next.len(), 1);
+    assert!(
+        next[0] < 400.0,
+        "a pane body press changes the highlight in the same frame"
+    );
+    harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(left_body, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+
+    ws.dockspace_mut().activate_item(right).unwrap();
+    let focused_by_effect = highlighted(&harness.step_idle(&mut ws, &mut viewer));
+    assert_eq!(focused_by_effect.len(), 1);
+    assert!(focused_by_effect[0] > 400.0);
+}
+
+#[test]
+fn dirty_dot_morphs_to_close_on_hover_without_changing_tab_geometry() {
+    let active = ItemId::const_new::<1>();
+    let clean = ItemId::const_new::<2>();
+    let dirty = ItemId::const_new::<3>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([active, clean, dirty])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    let mut viewer = TestViewer::new(&[
+        (active, "main.rs"),
+        (clean, "readme.md"),
+        (dirty, "unsaved.rs"),
+    ]);
+    viewer.dirty.insert(dirty);
+    let mut harness = HeadlessHarness::new(800.0, 520.0);
+    let first = harness.step_idle(&mut ws, &mut viewer);
+    let tabs = main_tree(&ws).tabs[0].node;
+    let active_close = tab_close_center(&ws, MAIN_SURFACE, tabs, TabKey::Item(active));
+    let clean_close = tab_close_center(&ws, MAIN_SURFACE, tabs, TabKey::Item(clean));
+    let dirty_close = tab_close_center(&ws, MAIN_SURFACE, tabs, TabKey::Item(dirty));
+    let close_lines = |frame: &FullOutput, center| {
+        frame
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::LineSegment { points, .. }
+            if points[0].lerp(points[1], 0.5).distance(center) < 0.1)
+            })
+            .count()
+    };
+    let dirty_dot = |frame: &FullOutput| {
+        frame.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Circle(circle)
+            if circle.center.distance(dirty_close) < 0.1 && circle.fill == style.dirty_indicator_color)
+    })
+    };
+    assert_eq!(close_lines(&first, active_close), 2);
+    assert_eq!(close_lines(&first, clean_close), 0);
+    assert_eq!(close_lines(&first, dirty_close), 0);
+    assert!(dirty_dot(&first));
+    let before = ws.last_tab_strip(MAIN_SURFACE, tabs).unwrap().clone();
+
+    harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(dirty_close)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let hovered = harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.2);
+    assert!(!dirty_dot(&hovered));
+    assert_eq!(close_lines(&hovered, dirty_close), 2);
+    assert_eq!(
+        hovered.platform_output.cursor_icon,
+        egui::CursorIcon::PointingHand
+    );
+    assert_eq!(ws.last_tab_strip(MAIN_SURFACE, tabs).unwrap(), &before);
+}
+
+#[test]
+fn keyboard_cycles_and_closes_tabs_in_the_focused_container() {
+    let items: Vec<_> = (1..=10).map(|id| ItemId::try_from(id).unwrap()).collect();
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::central_tabs(items[..2].iter().copied()),
+                DockNode::tabs(items[2..].iter().copied()),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[]);
+    let mut harness = HeadlessHarness::new(700.0, 500.0);
+    harness.step_idle(&mut ws, &mut viewer);
+
+    let cycle = |harness: &mut HeadlessHarness,
+                 ws: &mut EguiDockWorkspace,
+                 viewer: &mut TestViewer,
+                 modifiers| {
+        harness.step(
+            ws,
+            viewer,
+            vec![key_press(Key::Tab, modifiers)],
+            modifiers,
+            0.016,
+        );
+    };
+    cycle(&mut harness, &mut ws, &mut viewer, Modifiers::CTRL);
+    assert_eq!(viewer.rendered_items, [items[1], items[2]]);
+
+    let right = main_tree(&ws).tabs[1].node;
+    let body = rect_center(main_tree(&ws).tabs[1].content_bounds);
+    harness.middle_click(&mut ws, &mut viewer, body);
+    cycle(
+        &mut harness,
+        &mut ws,
+        &mut viewer,
+        Modifiers::CTRL | Modifiers::SHIFT,
+    );
+    assert_eq!(viewer.rendered_items, [items[1], items[9]]);
+    let strip = ws.last_tab_strip(MAIN_SURFACE, right).unwrap();
+    assert!(
+        strip
+            .tabs
+            .iter()
+            .any(|tab| tab.key == TabKey::Item(items[9]))
+    );
+
+    assert!(
+        !harness.ctx.egui_wants_keyboard_input(),
+        "focused widget: {:?}",
+        harness.ctx.memory(egui::Memory::focused)
+    );
+    harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+    );
+    assert!(!ws.dockspace().is_item_open(items[9]));
+    assert!(ws.dockspace().is_item_open(items[1]));
+}
+
+#[test]
+fn ctrl_w_respects_text_editor_focus_but_ctrl_tab_still_switches_tabs() {
+    let editor = ItemId::const_new::<1>();
+    let other = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([editor, other])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(editor, "Editor"), (other, "Other")]);
+    viewer.text_editor = Some((editor, "keep this tab open".to_owned()));
+    let mut harness = HeadlessHarness::new(760.0, 500.0);
+    harness.step_idle(&mut ws, &mut viewer);
+    harness
+        .ctx
+        .memory_mut(|memory| memory.request_focus(viewer.text_editor_id.unwrap()));
+    assert!(harness.ctx.egui_wants_keyboard_input());
+
+    for key in [Key::W, Key::Tab] {
+        harness.step(
+            &mut ws,
+            &mut viewer,
+            vec![key_press(key, Modifiers::CTRL)],
+            Modifiers::CTRL,
+            0.016,
+        );
+        assert!(ws.dockspace().is_item_open(editor));
+    }
+    assert_eq!(viewer.rendered_items, [other]);
+}
+
+#[test]
+fn tab_and_empty_strip_double_click_toggle_zoom() {
+    let editor = ItemId::const_new::<1>();
+    let tool = ItemId::const_new::<2>();
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([editor]), DockNode::tabs([tool])],
+        )
+        .unwrap(),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(editor, "Editor"), (tool, "Tools")]);
+    let mut harness = HeadlessHarness::new(900.0, 580.0);
+    harness.step_idle(&mut ws, &mut viewer);
+
+    let node = main_tree(&ws).tabs[0].node;
+    let tab = tab_body_center(&ws, MAIN_SURFACE, node, TabKey::Item(editor));
+    harness.double_click(&mut ws, &mut viewer, tab);
+    assert!(ws.dockspace().can_unzoom(MAIN_SURFACE));
+    assert_eq!(viewer.rendered_items, [editor]);
+
+    harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    let strip = ws.last_tab_strip(MAIN_SURFACE, node).unwrap();
+    let empty = rect_center(strip.trailing_space.unwrap());
+    harness.double_click(&mut ws, &mut viewer, empty);
+    assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+    assert_eq!(viewer.rendered_items, [editor, tool]);
+}
+
+#[test]
+fn panel_actions_and_context_menus_split_in_the_requested_direction() {
+    let moving = ItemId::const_new::<1>();
+    let staying = ItemId::const_new::<2>();
+    for (command, axis, direction) in [
+        ("Split Right", Axis::Horizontal, LayoutDirection::Ltr),
+        ("Split Down", Axis::Vertical, LayoutDirection::Ltr),
+        ("Split Right", Axis::Horizontal, LayoutDirection::Rtl),
+    ] {
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::single(DockNode::tabs([moving, staying])),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        ws.set_direction(direction);
+        let mut viewer = TestViewer::new(&[(moving, "Moving"), (staying, "Staying")]);
+        let mut harness = HeadlessHarness::new(890.0, 620.0);
+        harness.step_idle(&mut ws, &mut viewer);
+        let tabs = &main_tree(&ws).tabs[0];
+        if axis == Axis::Horizontal && direction == LayoutDirection::Ltr {
+            let header = tabs.header_bounds.unwrap();
+            let ellipsis = Pos2::new(header.max().x() as f32 - 10.0, header.center().y() as f32);
+            harness.click(&mut ws, &mut viewer, ellipsis);
+        } else {
+            let tab = tab_body_center(&ws, MAIN_SURFACE, tabs.node, TabKey::Item(moving));
+            harness.right_click(&mut ws, &mut viewer, tab);
+        }
+        let frame = harness.step_idle(&mut ws, &mut viewer);
+        let action = text_center(&frame, command).unwrap();
+        assert!(text_center(&frame, "Float in Window").is_some());
+        assert!(text_center(&frame, "Close All Tabs").is_some());
+        harness.click(&mut ws, &mut viewer, action);
+        harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.4);
+
+        let tree = main_tree(&ws);
+        assert_eq!(tree.splitters[0].axis, axis);
+        let moving_bounds = tree
+            .panes
+            .iter()
+            .find(|pane| pane.item == moving)
+            .unwrap()
+            .layout_bounds;
+        let staying_bounds = tree
+            .panes
+            .iter()
+            .find(|pane| pane.item == staying)
+            .unwrap()
+            .layout_bounds;
+        match axis {
+            Axis::Horizontal => assert!(moving_bounds.x() > staying_bounds.x()),
+            Axis::Vertical => assert!(moving_bounds.y() > staying_bounds.y()),
+        }
+    }
+}
+
+#[test]
+fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
+    let editor = ItemId::const_new::<1>();
+    let other = ItemId::const_new::<2>();
+    let tool = ItemId::const_new::<3>();
+    let floating = FloatingId::const_new::<1>();
+    let float_bounds = LogicalRect::new(345.0, 145.0, 340.0, 335.0).unwrap();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([editor, other])),
+    )
+    .with_floating(FloatingSpec::new(
+        floating,
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([tool])),
+        float_bounds,
+    ));
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::new([surface]).unwrap(),
+        DockPolicy::default().with_contained_floating(false),
+    )
+    .unwrap();
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    let mut viewer = TestViewer::new(&[
+        (editor, "Editor"),
+        (other, "Other"),
+        (tool, "Floating Tool"),
+    ]);
+    let mut harness = HeadlessHarness::new(900.0, 600.0);
+    harness.step_idle(&mut ws, &mut viewer);
+    let tabs = main_tree(&ws).tabs[0].node;
+    let source = tab_body_center(&ws, MAIN_SURFACE, tabs, TabKey::Item(editor));
+    harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(source),
+            primary_button(source, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    let drag_to = |harness: &mut HeadlessHarness,
+                   ws: &mut EguiDockWorkspace,
+                   viewer: &mut TestViewer,
+                   point| {
+        harness.step(
+            ws,
+            viewer,
+            vec![Event::PointerMoved(point)],
+            Modifiers::NONE,
+            0.25,
+        )
+    };
+    let outside_guides = Pos2::new(148.0, 255.0);
+    let invalid = harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(outside_guides)],
+        Modifiers::SHIFT,
+        0.25,
+    );
+    assert!(
+        !ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .drop_allowed
+    );
+    assert_eq!(
+        invalid.platform_output.cursor_icon,
+        egui::CursorIcon::NoDrop
+    );
+    assert!(text_center(&invalid, "Drop not allowed").is_some());
+
+    drag_to(&mut harness, &mut ws, &mut viewer, outside_guides);
+    let root_guide = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .guide_clusters
+        .iter()
+        .find(|cluster| matches!(cluster.scope, GuideClusterScope::OuterRoot(_)))
+        .unwrap()
+        .buttons
+        .iter()
+        .find(|button| button.physical_side == Some(DockSide::Bottom))
+        .unwrap()
+        .bounds;
+    let background = drag_to(&mut harness, &mut ws, &mut viewer, rect_center(root_guide));
+    let overlay = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap();
+    assert_eq!(overlay.target_floating, None);
+    assert!(
+        overlay
+            .drop_preview
+            .unwrap()
+            .intersect(float_bounds)
+            .is_some()
+    );
+
+    let paint_order = |frame: &FullOutput| {
+        let preview = painted_rects(frame)
+            .position(|shape| shape.fill == style.drop_preview_fill)
+            .unwrap();
+        let frame_bg = painted_rects(frame)
+            .position(|shape| {
+                shape.fill == style.pane_bg
+                    && shape.rect.center().distance(rect_center(float_bounds)) < 0.1
+            })
+            .unwrap();
+        (preview, frame_bg)
+    };
+    let (preview, float_frame) = paint_order(&background);
+    assert!(
+        preview < float_frame,
+        "a main-root preview must be under the contained frame"
+    );
+    assert!(text_center(&background, "Editor · Shift: Float").is_some());
+
+    drag_to(
+        &mut harness,
+        &mut ws,
+        &mut viewer,
+        rect_center(float_bounds),
+    );
+    let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+    let float_tabs = layout.contained[0].tree.tabs[0].node;
+    let center_guide = layout
+        .overlay
+        .as_ref()
+        .unwrap()
+        .guide_clusters
+        .iter()
+        .find(|cluster| cluster.scope == GuideClusterScope::LocalNode(float_tabs))
+        .unwrap()
+        .buttons
+        .iter()
+        .find(|button| button.zone == DropZone::Center)
+        .unwrap()
+        .bounds;
+    let foreground = drag_to(
+        &mut harness,
+        &mut ws,
+        &mut viewer,
+        rect_center(center_guide),
+    );
+    let overlay = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap();
+    assert_eq!(overlay.target_floating, Some(floating));
+    let (preview, float_frame) = paint_order(&foreground);
+    assert!(
+        preview > float_frame,
+        "a float-targeted preview must be on the float's layer"
+    );
+}
+
+#[test]
+fn splitter_delays_hover_but_shows_the_drag_pill_immediately() {
+    let first = ItemId::const_new::<1>();
+    let second = ItemId::const_new::<2>();
+    let model = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::tabs([first]), DockNode::tabs([second])],
+    )
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(model), DockPolicy::default()).unwrap();
+    let style = EguiDockStyle {
+        splitter_hover: egui::Color32::LIGHT_GREEN,
+        ..EguiDockStyle::default()
+    };
+    ws.set_style(style.clone());
+    let mut viewer = TestViewer::new(&[]);
+    let mut harness = HeadlessHarness::new(850.0, 570.0);
+    harness.step_idle(&mut ws, &mut viewer);
+    let divider = rect_center(main_tree(&ws).splitters[0].hit_bounds);
+    let extent = |frame: &FullOutput| {
+        painted_rects(frame)
+            .find(|shape| shape.fill == style.splitter_hover)
+            .map(|shape| shape.rect.size())
+    };
+    let initial = harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(divider)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(extent(&initial), None);
+    let before = harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.11);
+    assert_eq!(extent(&before), None);
+    let hovered = harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.03);
+    assert_eq!(extent(&hovered), Some(Vec2::new(2.5, 28.0)));
+
+    harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(divider, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let dragged = harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(divider + Vec2::X * 44.0)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(ws.dockspace().is_resizing());
+    assert_eq!(extent(&dragged), Some(Vec2::new(2.5, 44.0)));
+}
+
+#[test]
+fn overflow_keyboard_selection_and_outside_button_dismissal() {
+    let items: Vec<_> = (1..=13).map(|id| ItemId::try_from(id).unwrap()).collect();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs(items.iter().copied())),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[]);
+    viewer.titles.extend(
+        items
+            .iter()
+            .map(|&item| (item, format!("Long overflow tab {}", item.get()))),
+    );
+    let mut harness = HeadlessHarness::new(520.0, 520.0);
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    harness.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let opener = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, node)
+            .unwrap()
+            .overflow_menu
+            .unwrap(),
+    );
+    harness.click(&mut ws, &mut viewer, opener);
+    for key in [Key::ArrowUp, Key::ArrowDown, Key::ArrowUp, Key::Enter] {
+        harness.step(
+            &mut ws,
+            &mut viewer,
+            vec![key_press(key, Modifiers::NONE)],
+            Modifiers::NONE,
+            0.05,
+        );
+    }
+    assert_eq!(viewer.rendered_items, [items[12]]);
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, node)
+            .unwrap()
+            .tabs
+            .iter()
+            .any(|tab| tab.key == TabKey::Item(items[12]))
+    );
+
+    let menu_visible = |frame: &FullOutput| {
+        painted_rects(frame)
+            .any(|shape| shape.fill == style.tab_active_bg && shape.rect.height() > 180.0)
+    };
+    let outside = Pos2::new(33.0, 455.0);
+    for button in [PointerButton::Middle, PointerButton::Secondary] {
+        harness.click(&mut ws, &mut viewer, opener);
+        let open = harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.25);
+        assert!(menu_visible(&open));
+        let dismissed = harness.step(
+            &mut ws,
+            &mut viewer,
+            vec![
+                Event::PointerMoved(outside),
+                Event::PointerButton {
+                    pos: outside,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+            0.016,
+        );
+        assert!(!menu_visible(&dismissed));
+        harness.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerButton {
+                pos: outside,
+                button,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            0.016,
+        );
+    }
+    harness.click(&mut ws, &mut viewer, opener);
+    let escaped = harness.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(!menu_visible(&escaped));
 }
 
 #[test]
@@ -762,6 +1407,8 @@ fn hover_tab_dwell_activates_inactive_tab_during_drag() {
     );
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     ws.dockspace_mut().config_mut().hover_tab_dwell = Duration::from_millis(120);
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
     let mut viewer = TestViewer::new(&[(a, "Left"), (b, "Right 1"), (c, "Right 2")]);
     let mut h = HeadlessHarness::new(960.0, 640.0);
 
@@ -807,6 +1454,22 @@ fn hover_tab_dwell_activates_inactive_tab_during_drag() {
         Modifiers::NONE,
         0.016,
     );
+    let during_dwell = h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.06);
+    let tab = ws
+        .last_tab_strip(MAIN_SURFACE, right_node)
+        .unwrap()
+        .tabs
+        .iter()
+        .find(|tab| tab.key == TabKey::Item(c))
+        .unwrap();
+    assert!(!tab.selected);
+    assert!(painted_rects(&during_dwell).any(|shape| {
+        shape.fill == style.accent
+            && (shape.rect.max.y - tab.full_bounds.max().y() as f32).abs() < 0.01
+            && (shape.rect.height() - 2.0).abs() < 0.01
+            && (shape.rect.min.x - tab.full_bounds.x() as f32).abs() < 0.01
+            && f64::from(shape.rect.width()) < tab.full_bounds.width()
+    }));
     // Advance clock past hover_tab_dwell (120ms) while keeping pointer on tab C.
     h.step(
         &mut ws,
@@ -1735,12 +2398,12 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
         .find(|d| d.side == DockSide::Left)
         .expect("left edge dock");
     assert!(edge.open);
-    // Open EdgeDock action buttons in LTR order: [Collapse, Float, PopOut, Zoom] (each 20pt wide).
+    // Default trailing actions: Collapse, Zoom, and Panel Actions.
     let edge_hdr = edge.tree.as_ref().unwrap().tabs[0]
         .header_bounds
         .expect("edge header");
     let collapse_btn = Pos2::new(
-        (edge_hdr.max().x() - 70.0) as f32,
+        (edge_hdr.max().x() - 50.0) as f32,
         edge_hdr.center().y() as f32,
     );
     h.click(&mut ws, &mut viewer, collapse_btn);
@@ -1755,7 +2418,7 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
         .unwrap();
     assert!(
         !collapsed.open,
-        "clicking open EdgeDock collapse chevron must collapse drawer"
+        "clicking the EdgeDock collapse button must collapse the drawer"
     );
 
     // Pop out `Preview` into a separate OS surface, render it, and click its DockBack button!
@@ -1783,7 +2446,7 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
     let pop_hdr = ws.last_layout(pop_sid).unwrap().main.as_ref().unwrap().tabs[0]
         .header_bounds
         .expect("pop header");
-    // Single-tab PopOut action buttons in LTR order: [DockBack, Float, Zoom] (each 20pt wide).
+    // Single-tab pop-out trailing actions: Dock Back, Zoom, and Panel Actions.
     let dock_back_btn = Pos2::new(
         (pop_hdr.max().x() - 50.0) as f32,
         pop_hdr.center().y() as f32,
@@ -2115,11 +2778,8 @@ fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
     // 1. Right-click `t3` -> click "Close Tabs to the Right" -> closes t4 & t5, keeps t1, t2, t3.
     let t3_pos = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(t3));
     h.right_click(&mut ws, &mut viewer, t3_pos);
-    h.step_idle(&mut ws, &mut viewer);
-    // Context menu buttons for normal tab in order:
-    // Float in Window, Pop Out to OS Window, separator, Close, Close Other Tabs, Close Tabs to the Right.
-    // Click near the bottom button of the popup menu!
-    let close_right_pos = Pos2::new(t3_pos.x + 60.0, t3_pos.y + 118.0);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let close_right_pos = text_center(&menu, "Close Tabs to the Right").unwrap();
     h.click(&mut ws, &mut viewer, close_right_pos);
     h.step_idle(&mut ws, &mut viewer);
     assert!(ws.dockspace().is_item_open(t1));
@@ -2137,9 +2797,8 @@ fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
     // 2. Right-click `t3` again -> click "Close Other Tabs" -> closes t1 while keeping t3 and non-closable t2!
     let t3_pos2 = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(t3));
     h.right_click(&mut ws, &mut viewer, t3_pos2);
-    h.step_idle(&mut ws, &mut viewer);
-    // Buttons now: Float, Pop Out, separator, Close, Close Other Tabs (no right tabs left).
-    let close_other_pos = Pos2::new(t3_pos2.x + 60.0, t3_pos2.y + 96.0);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let close_other_pos = text_center(&menu, "Close Other Tabs").unwrap();
     h.click(&mut ws, &mut viewer, close_other_pos);
     h.step_idle(&mut ws, &mut viewer);
     assert!(
@@ -2988,6 +3647,10 @@ fn tab_close_and_pop_out_are_applied_before_pane_bodies() {
         DockPolicy::default(),
     )
     .unwrap();
+    ws.set_style(EguiDockStyle {
+        show_inline_float_buttons: true,
+        ..EguiDockStyle::default()
+    });
     let mut viewer =
         TestViewer::new(&[(closed, "Close"), (detached, "Detach"), (remaining, "Stay")]);
     let mut h = HeadlessHarness::new(950.0, 650.0);
@@ -3020,7 +3683,7 @@ fn tab_close_and_pop_out_are_applied_before_pane_bodies() {
         .unwrap();
     h.step_idle(&mut ws, &mut viewer);
     let header = main_tree(&ws).tabs[0].header_bounds.unwrap();
-    let pop = Pos2::new((header.max().x() - 30.0) as f32, header.center().y() as f32);
+    let pop = Pos2::new((header.max().x() - 50.0) as f32, header.center().y() as f32);
     h.click(&mut ws, &mut viewer, pop);
     assert_ne!(
         ws.dockspace().item_location(detached).unwrap().surface,
@@ -3262,7 +3925,7 @@ fn unzoom_action_survives_selecting_a_non_zoomable_tab() {
     h.click(&mut ws, &mut viewer, sibling);
     assert_eq!(viewer.rendered_items, [fixed]);
     let header = main_tree(&ws).tabs[0].header_bounds.unwrap();
-    let unzoom = Pos2::new((header.max().x() - 10.0) as f32, header.center().y() as f32);
+    let unzoom = Pos2::new((header.max().x() - 30.0) as f32, header.center().y() as f32);
     h.click(&mut ws, &mut viewer, unzoom);
     assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
 }
@@ -3286,12 +3949,30 @@ fn embedded_bare_panes_have_window_close_and_dock_back() {
     };
     for action in ["Dock Back", "Close"] {
         let mut ws = EguiDockWorkspace::new(build(), DockPolicy::default()).unwrap();
+        let style = EguiDockStyle::default();
+        ws.set_style(style.clone());
         let mut viewer = TestViewer::new(&[(main, "Main"), (bare, "Bare")]);
         let mut h = HeadlessHarness::new(940.0, 680.0);
         h.ctx.set_embed_viewports(true);
         h.step_idle(&mut ws, &mut viewer);
-        let frame = h.step_idle(&mut ws, &mut viewer);
-        let pos = text_center(&frame, action).unwrap();
+        let frame = h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.3);
+        let header = frame
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.fill == style.floating_title_bg => {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(header.min.x >= 48.0 && header.min.y >= 48.0, "{header:?}");
+        assert!(text_center(&frame, "Bare").is_some());
+        assert!(text_center(&frame, action).is_none());
+        let pos = Pos2::new(
+            header.max.x - if action == "Dock Back" { 30.0 } else { 10.0 },
+            header.center().y,
+        );
         h.click(&mut ws, &mut viewer, pos);
         assert_eq!(ws.dockspace().surfaces(), [MAIN_SURFACE]);
         assert_eq!(

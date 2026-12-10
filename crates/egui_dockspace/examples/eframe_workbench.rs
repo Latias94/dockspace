@@ -9,6 +9,8 @@
 //! - `--theme dark|light`
 //! - `--exit-after-ms <ms>`
 //! - `--screenshot <path.png>` (captures the rendered viewport to PNG and exits cleanly)
+//! - `--demo-drag`, `--demo-float-preview`, `--demo-context-menu` (script a pointer interaction)
+//! - `--demo-collapsed` (start with the left and bottom drawers collapsed)
 
 #![forbid(unsafe_code)]
 
@@ -22,10 +24,13 @@ use std::time::{Duration, Instant};
 use dockspace::{
     Axis, CloseDecision, ClosePolicy, CloseToken, DockDocument, DockLayout, DockNode, DockPolicy,
     DockRoot, DockSide, DockSurface, DragSource, EdgeDockSpec, ExternalKey, FloatingId,
-    FloatingSpec, GridShape, ItemId, ItemKeyMap, LayoutDirection, LogicalRect, MAIN_ROOT,
-    MAIN_SURFACE, RootId, SurfaceKind, TabDecl, TabKey,
+    FloatingSpec, GridShape, GuideClusterScope, ItemId, ItemKeyMap, LayoutDirection, LogicalPoint,
+    LogicalRect, MAIN_ROOT, MAIN_SURFACE, RootId, SurfaceKind, TabDecl, TabKey,
 };
-use egui::{Color32, RichText, Vec2, ViewportCommand, Visuals, WidgetText};
+use egui::{
+    Color32, Event, Modifiers, PointerButton, Pos2, RichText, Vec2, ViewportCommand, Visuals,
+    WidgetText,
+};
 use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
 
 // Stable application item identifiers.
@@ -53,6 +58,15 @@ struct CliOptions {
     empty_central: bool,
     exit_after_ms: Option<u64>,
     screenshot_path: Option<PathBuf>,
+    scene: Option<DemoScene>,
+    collapsed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DemoScene {
+    Drag,
+    FloatPreview,
+    ContextMenu,
 }
 
 impl CliOptions {
@@ -63,6 +77,8 @@ impl CliOptions {
             empty_central: false,
             exit_after_ms: None,
             screenshot_path: None,
+            scene: None,
+            collapsed: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -89,6 +105,10 @@ impl CliOptions {
                         opts.screenshot_path = Some(PathBuf::from(v));
                     }
                 }
+                "--demo-drag" => opts.scene = Some(DemoScene::Drag),
+                "--demo-float-preview" => opts.scene = Some(DemoScene::FloatPreview),
+                "--demo-context-menu" => opts.scene = Some(DemoScene::ContextMenu),
+                "--demo-collapsed" => opts.collapsed = true,
                 _ => {}
             }
         }
@@ -113,7 +133,7 @@ impl WorkbenchViewer {
         titles.insert(ITEM_OUTLINE, "Outline");
         titles.insert(ITEM_MAIN_RS, "main.rs");
         titles.insert(ITEM_README, "README.md");
-        titles.insert(ITEM_UNSAVED, "unsaved.rs *");
+        titles.insert(ITEM_UNSAVED, "unsaved.rs");
         titles.insert(ITEM_DIFF_LEFT, "v0.2.rs");
         titles.insert(ITEM_DIFF_RIGHT, "v0.3.rs");
         titles.insert(ITEM_GRID_CPU, "CPU Frame");
@@ -140,15 +160,15 @@ impl WorkbenchViewer {
                 "// - Drag any tab past 5pt to dock via the 5-way compass\n",
                 "// - Hold Shift while dragging to float inside the window\n",
                 "// - Hold Alt while dragging a floating titlebar to redock\n",
-                "// - Click the header pop-out button to open a native OS viewport\n",
+                "// - Use Panel Actions on a tab to pop out to a native OS viewport\n",
                 "// - Double-click any splitter to equalize weights\n",
                 "fn main() {\n",
-                "    println!(\"dockspace v0.3.0 + egui 0.38.0\");\n",
+                "    println!(\"dockspace v0.4.0 + egui 0.38.0\");\n",
                 "}\n",
             )
             .to_owned(),
             notes_text: concat!(
-                "# egui_dockspace v0.3.0\n\n",
+                "# egui_dockspace v0.4.0\n\n",
                 "egui/eframe adapter for dockspace:\n",
                 "- Single-window docking, N-ary splits, 2x2 Grid + 4-way Junction\n",
                 "- Collapsible Left & Bottom EdgeDocks with drag resize\n",
@@ -164,7 +184,7 @@ impl WorkbenchViewer {
             .to_owned(),
             palette_filter: String::new(),
             command_log: vec![
-                "[info] dockspace v0.3.0 initialized (Schema v4 flat arena)".to_owned(),
+                "[info] dockspace v0.4.0 initialized (Schema v4 flat arena)".to_owned(),
                 "[info] egui 0.38.0 / eframe 0.38.0 desktop mode".to_owned(),
                 "[tip]  drag tabs onto compass guides, Shift+drag to float, Alt+drag float to redock"
                     .to_owned(),
@@ -180,6 +200,10 @@ impl WorkbenchViewer {
 impl PaneViewer for WorkbenchViewer {
     fn title(&mut self, item: ItemId) -> WidgetText {
         self.title_of(item).into()
+    }
+
+    fn is_dirty(&self, item: ItemId) -> bool {
+        self.dirty_items.contains(&item)
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
@@ -287,7 +311,7 @@ impl PaneViewer for WorkbenchViewer {
                     ui.add_space(6.0);
                     egui::Grid::new("inspector_kv").num_columns(2).show(ui, |ui| {
                         for (k, v) in [
-                            ("Engine", "dockspace v0.3.0"),
+                            ("Engine", "dockspace v0.4.0"),
                             ("Adapter", "egui_dockspace"),
                             ("Toolkit", "egui 0.38 / eframe"),
                             ("Unsafe", "#![forbid(unsafe_code)]"),
@@ -355,7 +379,11 @@ impl PaneViewer for WorkbenchViewer {
     }
 }
 
-fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLayout {
+fn build_demo_layout(
+    central_anchor: bool,
+    start_empty_central: bool,
+    collapsed: bool,
+) -> DockLayout {
     let compare_split = DockNode::equal_split(
         Axis::Horizontal,
         [
@@ -419,6 +447,7 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
         ),
         276.0,
     )
+    .with_open(!collapsed)
     .with_collapsed_strip(26.0);
 
     let bottom_edge = EdgeDockSpec::new(
@@ -429,6 +458,7 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
         ),
         165.0,
     )
+    .with_open(!collapsed)
     .with_collapsed_strip(26.0);
 
     let floating = FloatingSpec::new(
@@ -486,17 +516,27 @@ struct WorkbenchApp {
     screenshot_requested: bool,
     screenshot_saved: Arc<AtomicBool>,
     frames: u32,
+    scene: Option<DemoScene>,
+    collapsed: bool,
+    dock_origin: Pos2,
 }
 
 impl WorkbenchApp {
     fn new(opts: CliOptions) -> Self {
         let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
         let mut workspace = EguiDockWorkspace::new(
-            build_demo_layout(opts.central_anchor, opts.empty_central),
+            build_demo_layout(opts.central_anchor, opts.empty_central, opts.collapsed),
             policy,
         )
         .expect("workspace");
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
+        #[cfg(feature = "motion")]
+        if opts.scene.is_some() || opts.collapsed {
+            workspace.set_motion_settings(dockspace::MotionSettings {
+                mode: dockspace::MotionMode::Off,
+                ..dockspace::MotionSettings::default()
+            });
+        }
         Self {
             workspace,
             viewer: WorkbenchViewer::new(),
@@ -511,14 +551,18 @@ impl WorkbenchApp {
             screenshot_requested: false,
             screenshot_saved: Arc::new(AtomicBool::new(false)),
             frames: 0,
+            scene: opts.scene,
+            collapsed: opts.collapsed,
+            dock_origin: Pos2::ZERO,
         }
     }
 
     fn reset_workspace(&mut self) {
         let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
-        if let Ok(mut fresh) =
-            EguiDockWorkspace::new(build_demo_layout(self.central_anchor, false), policy)
-        {
+        if let Ok(mut fresh) = EguiDockWorkspace::new(
+            build_demo_layout(self.central_anchor, false, self.collapsed),
+            policy,
+        ) {
             fresh.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
             fresh.set_direction(self.workspace.direction());
             fresh.set_docking_with_shift(self.workspace.docking_with_shift());
@@ -526,9 +570,103 @@ impl WorkbenchApp {
             self.keys = build_key_map();
         }
     }
+
+    fn demo_pointer(&self, scene: DemoScene) -> Option<Pos2> {
+        let loc = self.workspace.dockspace().item_location(ITEM_MAIN_RS)?;
+        let node = loc.node;
+        let layout = self.workspace.last_layout(MAIN_SURFACE)?;
+        let tabs = layout.all_tabs().find(|tabs| tabs.node == node)?;
+        let to_screen =
+            |point: LogicalPoint| self.dock_origin + Vec2::new(point.x() as f32, point.y() as f32);
+        if self.frames == 2 || scene == DemoScene::ContextMenu {
+            let strip = self.workspace.last_tab_strip(MAIN_SURFACE, node)?;
+            let source = strip
+                .tabs
+                .iter()
+                .find(|tab| tab.key == TabKey::Item(ITEM_MAIN_RS))?;
+            return Some(to_screen(source.text_bounds.center()));
+        }
+        if scene == DemoScene::Drag
+            && self.frames >= 4
+            && let Some(overlay) = &layout.overlay
+            && let Some(guide) = overlay
+                .guide_clusters
+                .iter()
+                .filter(|cluster| cluster.scope == GuideClusterScope::OuterRoot(loc.root))
+                .flat_map(|cluster| &cluster.buttons)
+                .find(|guide| {
+                    guide.enabled
+                        && guide.physical_side == Some(DockSide::Left)
+                        && !layout
+                            .contained
+                            .iter()
+                            .any(|frame| frame.clip_bounds.contains(guide.bounds.center()))
+                })
+        {
+            return Some(to_screen(guide.bounds.center()));
+        }
+        let body = tabs.content_bounds;
+        LogicalPoint::new(
+            body.x() + body.width() * 0.18,
+            body.y() + body.height() * 0.36,
+        )
+        .ok()
+        .map(to_screen)
+    }
 }
 
 impl eframe::App for WorkbenchApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let Some(scene) = self
+            .scene
+            .filter(|_| self.frames >= 2 && input.viewport_id == egui::ViewportId::ROOT)
+        else {
+            return;
+        };
+        if scene == DemoScene::ContextMenu && self.frames > 3 {
+            return;
+        }
+        let Some(pos) = self.demo_pointer(scene) else {
+            return;
+        };
+        let modifiers = if scene == DemoScene::FloatPreview && self.frames >= 3 {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        input.focused = true;
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .focused = Some(true);
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::PointerMoved(_)
+                    | Event::PointerGone
+                    | Event::PointerButton { .. }
+                    | Event::MouseWheel { .. }
+                    | Event::ModifiersChanged(_)
+                    | Event::WindowFocused(_)
+            )
+        });
+        input.events.push(Event::ModifiersChanged(modifiers));
+        input.events.push(Event::PointerMoved(pos));
+        if self.frames == 2 || scene == DemoScene::ContextMenu {
+            input.events.push(Event::PointerButton {
+                pos,
+                modifiers,
+                pressed: self.frames == 2,
+                button: if scene == DemoScene::ContextMenu {
+                    PointerButton::Secondary
+                } else {
+                    PointerButton::Primary
+                },
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -541,6 +679,9 @@ impl eframe::App for WorkbenchApp {
                 Visuals::dark()
             });
             self.theme_applied = true;
+        }
+        if self.scene.is_some() && self.frames < 6 {
+            ctx.request_repaint();
         }
 
         // Capture screenshot if requested via `--screenshot <path.png>`.
@@ -573,7 +714,7 @@ impl eframe::App for WorkbenchApp {
         // Top toolbar.
         egui::Panel::top("workbench_toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("dockspace v0.3.0").strong());
+                ui.label(RichText::new("dockspace v0.4.0").strong());
                 ui.label(RichText::new("egui 0.38 / eframe").weak().size(11.0));
                 ui.separator();
 
@@ -724,6 +865,7 @@ impl eframe::App for WorkbenchApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                self.dock_origin = ui.available_rect_before_wrap().min;
                 self.workspace.show(ui, &mut self.viewer);
             });
 
@@ -815,7 +957,7 @@ fn main() -> eframe::Result {
     let opts = CliOptions::parse();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dockspace v0.3.0 — egui / eframe Workbench")
+            .with_title("dockspace v0.4.0 — egui / eframe Workbench")
             .with_inner_size(Vec2::new(1280.0, 780.0))
             .with_min_inner_size(Vec2::new(640.0, 420.0)),
         ..Default::default()

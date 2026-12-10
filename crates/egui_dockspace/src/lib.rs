@@ -6,9 +6,9 @@
 //!
 //! - **Standard `egui` / `eframe` (default)**: full single-window docking (5-way
 //!   compass guides, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible
-//!   edge docks with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained
+//!   edge docks with labeled rails, nested layout tabs, temporary zoom, contained
 //!   floating windows with draggable internal splitters & 4-way junctions, vector `Painter` icons,
-//!   wheel-scrollable overflow menus, rich right-click tab context menus, `arm_pane_drag` &
+//!   keyboard- and wheel-accessible overflow menus, panel action menus, `arm_pane_drag` &
 //!   external data drag, active-gesture scroll/zoom blocking, spring motion, Schema v4 flat-arena
 //!   persistence) plus programmatic multi-window OS Pop-Out & one-click `Dock Back` via
 //!   `show_viewport_immediate` and full `wasm32` support.

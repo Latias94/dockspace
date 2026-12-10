@@ -21,6 +21,8 @@ pub struct EguiDockStyle {
     pub floating_corner_radius: CornerRadius,
     /// Horizontal tab strip sizing passed to `dockspace_chrome::SolvedTabStrip`.
     pub tab_strip: TabStripConfig,
+    /// Show quick Float and Pop Out buttons in addition to the panel actions menu.
+    pub show_inline_float_buttons: bool,
     /// Background color of the workspace backdrop behind splits and empty surfaces.
     pub workspace_bg: Color32,
     /// Pane content background color.
@@ -35,6 +37,8 @@ pub struct EguiDockStyle {
     pub text_active: Color32,
     /// Secondary text color (inactive tabs, subtle buttons).
     pub text_inactive: Color32,
+    /// Unsaved-changes indicator on a tab.
+    pub dirty_indicator_color: Color32,
     /// Accent color (selected tab indicator bar, drop preview, active guide button).
     pub accent: Color32,
     /// Subtle divider & container border stroke.
@@ -78,10 +82,11 @@ impl EguiDockStyle {
                     max_tab_width: 210.0,
                     tab_horizontal_padding: 20.0,
                     close_button_extent: 18.0,
-                    reserve_close_slot: false,
+                    reserve_close_slot: true,
                     overflow_button_extent: 22.0,
                     spacing: 2.0,
                 },
+                show_inline_float_buttons: false,
                 workspace_bg: Color32::from_rgb(18, 20, 26),
                 pane_bg: Color32::from_rgb(24, 27, 34),
                 tab_bar_bg: Color32::from_rgb(20, 23, 30),
@@ -89,6 +94,7 @@ impl EguiDockStyle {
                 tab_hover_bg: Color32::from_rgb(36, 41, 52),
                 text_active: Color32::from_rgb(235, 239, 248),
                 text_inactive: Color32::from_rgb(154, 163, 180),
+                dirty_indicator_color: Color32::from_rgb(248, 184, 81),
                 accent: if accent == Color32::TRANSPARENT {
                     Color32::from_rgb(86, 156, 255)
                 } else {
@@ -96,7 +102,7 @@ impl EguiDockStyle {
                 },
                 border_color: Color32::from_rgb(44, 49, 62),
                 focused_border_color: Color32::from_rgb(86, 156, 255),
-                splitter_hover: Color32::from_rgba_unmultiplied(86, 156, 255, 160),
+                splitter_hover: Color32::from_rgb(86, 156, 255),
                 floating_title_bg: Color32::from_rgb(34, 38, 49),
                 floating_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 collapsed_strip_bg: Color32::from_rgb(22, 25, 33),
@@ -118,10 +124,11 @@ impl EguiDockStyle {
                     max_tab_width: 210.0,
                     tab_horizontal_padding: 20.0,
                     close_button_extent: 18.0,
-                    reserve_close_slot: false,
+                    reserve_close_slot: true,
                     overflow_button_extent: 22.0,
                     spacing: 2.0,
                 },
+                show_inline_float_buttons: false,
                 workspace_bg: Color32::from_rgb(232, 236, 243),
                 pane_bg: Color32::from_rgb(250, 251, 253),
                 tab_bar_bg: Color32::from_rgb(238, 241, 247),
@@ -129,10 +136,11 @@ impl EguiDockStyle {
                 tab_hover_bg: Color32::from_rgb(226, 232, 242),
                 text_active: Color32::from_rgb(24, 30, 42),
                 text_inactive: Color32::from_rgb(95, 105, 124),
+                dirty_indicator_color: Color32::from_rgb(170, 98, 23),
                 accent: Color32::from_rgb(37, 99, 235),
                 border_color: Color32::from_rgb(206, 213, 226),
                 focused_border_color: Color32::from_rgb(37, 99, 235),
-                splitter_hover: Color32::from_rgba_unmultiplied(37, 99, 235, 145),
+                splitter_hover: Color32::from_rgb(37, 99, 235),
                 floating_title_bg: Color32::from_rgb(233, 237, 245),
                 floating_shadow: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
                 collapsed_strip_bg: Color32::from_rgb(236, 240, 247),
@@ -151,6 +159,17 @@ impl EguiDockStyle {
         Stroke {
             width: self.border_width,
             color: self.border_color,
+        }
+    }
+
+    pub(crate) fn selected_tab_colors(&self, focused: bool) -> (Color32, Color32) {
+        if focused {
+            (self.tab_active_bg, self.text_active)
+        } else {
+            (
+                self.tab_bar_bg.lerp_to_gamma(self.tab_active_bg, 0.55),
+                self.text_inactive.lerp_to_gamma(self.text_active, 0.36),
+            )
         }
     }
 }
