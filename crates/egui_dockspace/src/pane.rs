@@ -14,6 +14,12 @@ pub trait PaneViewer {
     /// Renders the body UI of `item` inside its clipped pane rectangle.
     fn ui(&mut self, ui: &mut Ui, item: ItemId);
 
+    /// Handles a focus request once `item` has mounted in its pane UI.
+    ///
+    /// Called after [`Self::ui`] so the viewer can transfer keyboard focus to a widget it
+    /// just rendered, for example by requesting focus for the pane's text editor.
+    fn on_focus(&mut self, _ui: &mut Ui, _item: ItemId) {}
+
     /// Returns a stable `egui::Id` salt for `item` (defaults to `("dockspace_pane", item)`).
     ///
     /// The workspace namespaces this ID and keeps it stable across mounts.

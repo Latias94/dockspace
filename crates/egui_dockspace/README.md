@@ -54,10 +54,10 @@ impl PaneViewer for MyViewer {
 
 ## Key capabilities
 
-- **Pop-Out lifecycle.** `PopOutCloseBehavior::CloseWithMain` (default) cascades `ViewportCommand::Close` when the main viewport closes. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` route `ViewportCommand::Focus` to the target viewport.
+- **Pop-Out lifecycle.** `PopOutCloseBehavior::CloseWithMain` (default) cascades `ViewportCommand::Close` when the main viewport closes. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` focus the native viewport or raise the embedded window. `PaneViewer::on_focus` can give the affected pane's keyboard focus to a widget after it mounts.
 - **Custom drag & external data drops**: call `arm_pane_drag` from custom bare-pane headers, or bracket external drag-and-drop gestures with `begin_external_drag` / `last_external_drop_target` / `finish_external_drag` to project live 5-way docking guides without mutating workspace topology.
-- **Tabs and focus.** Only the focused container shows the accent indicator. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle its tabs. `Ctrl+W` closes the active tab when egui does not need keyboard input.
-- **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
+- **Tabs and focus.** Only one workspace per viewport owns the keyboard and shows the focused accent. A pointer press or programmatic item activation can transfer ownership. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the focused container. `Ctrl+W` (or `⌘W` on macOS) closes the active tab when egui does not need keyboard input.
+- **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Use `↑` and `↓` to navigate, `Enter` to apply an action, and `Esc` to return focus. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
 - **Tab metadata.** Implement `PaneViewer::is_dirty` for an unsaved-changes dot and `PaneViewer::tab_tooltip` for additional hover details.
 
 ## Feature flags
