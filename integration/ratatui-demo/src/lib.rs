@@ -1,22 +1,28 @@
-//! Third-party terminal UI adapter proving `dockspace` v0.3.0 + `dockspace_chrome`
+//! Third-party terminal UI adapter proving `dockspace` v0.4.0 + `dockspace_chrome`
 //! work effortlessly outside GPU UI toolkits with `#![forbid(unsafe_code)]`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, ChromeInsets, CloseScope, ContainerChromeKind, ContainerChromeQuery, DockError,
-    DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace, DragModifiers,
-    DragSource, DragUpdate, DropZone, EdgeDockSpec, ItemId, LayoutConfig, LayoutDirection,
-    LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize, MAIN_ROOT, MAIN_SURFACE, NodeId, RootId,
-    SolvedTabs, SolvedTree, SurfaceLayout, TabDropSlot, TabKey, TabMemberInfo,
+    Axis, ChromeInsets, CloseDecision, ClosePolicy, CloseScope, ContainerChromeKind,
+    ContainerChromeQuery, DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide,
+    DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, DropZone, EdgeDockSpec, ItemId,
+    LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize,
+    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceLayout, TabDropSlot, TabKey,
+    TabMemberInfo,
 };
 use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripHit};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::text::Span;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 
 /// Logical width allocated per terminal column.
 pub const CELL_WIDTH: f64 = 20.0;
@@ -57,7 +63,8 @@ pub fn terminal_layout_config() -> LayoutConfig {
             .expect("fmin"),
         floating_title_height: CELL_HEIGHT,
         floating_border_width: CELL_WIDTH,
-        floating_resize_extent: CELL_WIDTH,
+        floating_resize_extent: CELL_WIDTH * 2.0,
+        edge_dock_resize_hit_extent: CELL_WIDTH,
         guide_button_extent: CELL_WIDTH * 3.0,
         guide_gap: CELL_WIDTH,
         ..LayoutConfig::default()
@@ -96,24 +103,20 @@ pub fn rect_to_logical(rect: Rect) -> LogicalRect {
 /// including half-cell coordinates produced by fractional split weights.
 #[must_use]
 pub fn logical_to_rect(logical: LogicalRect, clip: Rect) -> Option<Rect> {
-    let x0 = (logical.x() / CELL_WIDTH - 0.5)
-        .ceil()
-        .max(f64::from(clip.left()));
-    let y0 = (logical.y() / CELL_HEIGHT - 0.5)
-        .ceil()
-        .max(f64::from(clip.top()));
-    let x1 = (logical.max().x() / CELL_WIDTH - 0.5)
-        .ceil()
-        .min(f64::from(clip.right()));
-    let y1 = (logical.max().y() / CELL_HEIGHT - 0.5)
-        .ceil()
-        .min(f64::from(clip.bottom()));
+    let x0 = cell_edge(logical.x(), CELL_WIDTH).max(f64::from(clip.left()));
+    let y0 = cell_edge(logical.y(), CELL_HEIGHT).max(f64::from(clip.top()));
+    let x1 = cell_edge(logical.max().x(), CELL_WIDTH).min(f64::from(clip.right()));
+    let y1 = cell_edge(logical.max().y(), CELL_HEIGHT).min(f64::from(clip.bottom()));
     let width = x1 - x0;
     let height = y1 - y0;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
     Some(Rect::new(x0 as u16, y0 as u16, width as u16, height as u16))
+}
+
+fn cell_edge(logical_edge: f64, cell_size: f64) -> f64 {
+    (logical_edge / cell_size - 0.5).ceil()
 }
 
 /// Converts a terminal cell coordinate `(column, row)` into its logical center.
@@ -134,7 +137,7 @@ pub fn logical_point_to_cell(point: LogicalPoint) -> (u16, u16) {
     (col, row)
 }
 
-/// Complete `ratatui` docking application powered by `dockspace` v0.3.0 + `dockspace_chrome`.
+/// Complete `ratatui` docking application powered by `dockspace` v0.4.0 + `dockspace_chrome`.
 pub struct RatatuiDockApp {
     dockspace: Dockspace,
     panes: BTreeMap<ItemId, DemoPane>,
@@ -146,7 +149,6 @@ pub struct RatatuiDockApp {
     redraw_requested: bool,
     modal_open: bool,
     overflow_popup: Option<(NodeId, SolvedPopupMenu)>,
-    overflow_popup_scroll: f64,
     status_note: String,
     armed_tab: Option<(NodeId, TabKey, LogicalPoint)>,
 }
@@ -174,8 +176,9 @@ impl RatatuiDockApp {
             EdgeDockSpec::new(
                 DockSide::Bottom,
                 DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([logs])),
-                CELL_HEIGHT * 6.0,
+                CELL_HEIGHT * 7.0,
             )
+            .with_collapsed_strip(CELL_HEIGHT)
             .with_open(false),
         );
         let layout = DockLayout::new([surface])?;
@@ -185,7 +188,7 @@ impl RatatuiDockApp {
             editor,
             DemoPane {
                 title: "editor.rs".into(),
-                body: "fn main() {\n    println!(\"dockspace v0.3.0 + ratatui\");\n}\n\nDrag tabs or splitters; press [b] to toggle bottom drawer.".into(),
+                body: "fn main() {\n    println!(\"dockspace v0.4.0 + ratatui\");\n}\n\nDrag tabs or splitters; press [b] to toggle bottom drawer.".into(),
                 accent: Color::Cyan,
             },
         );
@@ -193,7 +196,7 @@ impl RatatuiDockApp {
             manifest,
             DemoPane {
                 title: "Cargo.toml".into(),
-                body: "[dependencies]\ndockspace = \"0.3.0\"\ndockspace_chrome = \"0.3.0\"\nratatui = \"0.30\"".into(),
+                body: "[dependencies]\ndockspace = \"0.4.0\"\ndockspace_chrome = \"0.4.0\"\nratatui = \"0.30\"".into(),
                 accent: Color::Yellow,
             },
         );
@@ -247,7 +250,6 @@ impl RatatuiDockApp {
             redraw_requested: true,
             modal_open: false,
             overflow_popup: None,
-            overflow_popup_scroll: 0.0,
             status_note:
                 "Click/drag tabs & splitters | [b] bottom dock [m] modal [r] reset [q] quit".into(),
             armed_tab: None,
@@ -313,7 +315,7 @@ impl RatatuiDockApp {
     pub fn toggle_bottom_dock(&mut self) {
         let _ = self
             .dockspace
-            .toggle_edge_dock(MAIN_SURFACE, DockSide::Bottom);
+            .toggle_edge_dock(self.dockspace.primary_surface(), DockSide::Bottom);
         self.redraw_requested = true;
         self.drain_sync();
     }
@@ -341,7 +343,7 @@ impl RatatuiDockApp {
         Some(deadline.saturating_sub(self.epoch.elapsed()))
     }
 
-    /// Advances core timers (hover-tab dwell / edge-dock auto-expand) at the current wall clock.
+    /// Advances core hover-tab dwell timers at the current wall clock.
     pub fn tick(&mut self) -> bool {
         self.poll_timers_at(self.epoch.elapsed())
     }
@@ -360,9 +362,12 @@ impl RatatuiDockApp {
     pub fn solve(&mut self, dock_area: Rect) -> Result<SurfaceLayout, DockError> {
         self.last_dock_area = dock_area;
         let bounds = rect_to_logical(dock_area);
-        let solved =
-            self.dockspace
-                .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &TerminalMetrics)?;
+        let solved = self.dockspace.solve_frame(
+            self.dockspace.primary_surface(),
+            bounds,
+            LayoutDirection::Ltr,
+            &TerminalMetrics,
+        )?;
         let strip_cfg = terminal_tab_strip_config();
         let mut strips = BTreeMap::new();
         for tabs in solved.all_tabs() {
@@ -374,8 +379,8 @@ impl RatatuiDockApp {
                     offset,
                     LayoutDirection::Ltr,
                     strip_cfg,
-                    |_| true,
-                    |m| (self.member_title(m).chars().count() as f64) * CELL_WIDTH,
+                    |m| self.tab_can_close(m.key),
+                    |m| label_width(&self.member_title(m)) as f64 * CELL_WIDTH,
                 );
                 self.tab_scrolls.insert(tabs.node, strip.scroll_offset);
                 strips.insert(tabs.node, strip);
@@ -383,10 +388,9 @@ impl RatatuiDockApp {
         }
         self.last_strips = strips;
 
-        // Re-solve or drop the overflow popup if the owning tab strip disappeared or shrank.
-        if let Some((popup_node, _)) = self.overflow_popup.take() {
-            self.overflow_popup = self.build_overflow_popup(&solved, popup_node, bounds);
-        }
+        self.overflow_popup = self.overflow_popup.take().and_then(|(node, popup)| {
+            self.build_overflow_popup(&solved, node, popup.scroll_offset)
+        });
 
         self.last_layout = Some(solved.clone());
         self.redraw_requested = false;
@@ -400,6 +404,27 @@ impl RatatuiDockApp {
         &self.last_strips
     }
 
+    /// Routes terminal input shared by the interactive loop and headless hosts.
+    pub fn handle_event(&mut self, event: Event) -> Result<(), DockError> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => {
+                    self.overflow_popup = None;
+                    self.cancel_active_gestures();
+                }
+                KeyCode::Char('m' | 'M') => self.toggle_modal(),
+                KeyCode::Char('b' | 'B') => self.toggle_bottom_dock(),
+                KeyCode::Char('y' | 'Y') => self.resolve_pending_close(CloseDecision::Approve),
+                KeyCode::Char('n' | 'N') => self.resolve_pending_close(CloseDecision::Veto),
+                _ => {}
+            },
+            Event::FocusLost => self.cancel_active_gestures(),
+            Event::Mouse(mouse) => return self.handle_mouse(mouse),
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Routes a `crossterm` mouse event into `dockspace` at the current wall clock.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<(), DockError> {
         self.handle_mouse_at(event, self.epoch.elapsed())
@@ -407,150 +432,61 @@ impl RatatuiDockApp {
 
     /// Routes a `crossterm` mouse event into `dockspace` using an explicit timestamp `now`.
     pub fn handle_mouse_at(&mut self, event: MouseEvent, now: Duration) -> Result<(), DockError> {
-        let dock_area = self.last_dock_area;
+        let cell = Position::new(event.column, event.row);
         let pos = cell_to_logical_point(event.column, event.row);
-        let bounds = rect_to_logical(dock_area);
-
-        // 1. Modal occlusion: fail closed on hits, but ALWAYS terminate gestures on mouse release.
-        if let Some(modal) = self.modal_rect(dock_area)
-            && event.column >= modal.left()
-            && event.column < modal.right()
-            && event.row >= modal.top()
-            && event.row < modal.bottom()
-        {
-            if matches!(event.kind, MouseEventKind::Up(_)) {
-                self.cancel_active_gestures();
-            }
-            return Ok(());
-        }
-
-        // 2. Open tab-overflow popup: intercept clicks and scroll, terminate gestures on release.
-        if let Some((popup_node, popup)) = self.overflow_popup.clone() {
-            match event.kind {
-                MouseEventKind::Up(_) => {
-                    if self.armed_tab.is_some()
-                        || self.dockspace.is_dragging()
-                        || self.dockspace.is_resizing()
-                    {
-                        self.cancel_active_gestures();
-                    }
-                    return Ok(());
-                }
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if popup.bounds.contains(pos) {
-                        if let Some(row) = popup
-                            .rows
-                            .iter()
-                            .find(|r| r.visible_bounds.is_some_and(|vb| vb.contains(pos)))
-                        {
-                            let _ = self.dockspace.select_tab(popup_node, row.key);
-                            self.overflow_popup = None;
-                            self.redraw_requested = true;
-                            self.drain_sync();
-                        }
-                        return Ok(());
-                    }
-                    self.overflow_popup = None;
-                    self.redraw_requested = true;
-                    return Ok(());
-                }
-                MouseEventKind::ScrollUp if popup.bounds.contains(pos) => {
-                    self.overflow_popup_scroll =
-                        (self.overflow_popup_scroll - CELL_HEIGHT).max(0.0);
-                    if let Some(layout) = self.last_layout.clone() {
-                        self.overflow_popup =
-                            self.build_overflow_popup(&layout, popup_node, bounds);
-                    }
-                    self.redraw_requested = true;
-                    return Ok(());
-                }
-                MouseEventKind::ScrollDown if popup.bounds.contains(pos) => {
-                    self.overflow_popup_scroll =
-                        (self.overflow_popup_scroll + CELL_HEIGHT).min(popup.max_scroll_offset);
-                    if let Some(layout) = self.last_layout.clone() {
-                        self.overflow_popup =
-                            self.build_overflow_popup(&layout, popup_node, bounds);
-                    }
-                    self.redraw_requested = true;
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
-        }
+        let dock_area = self.last_dock_area;
+        let visible = dock_area.contains(cell)
+            && !self
+                .modal_rect(dock_area)
+                .is_some_and(|modal| modal.contains(cell));
 
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.handle_left_down(pos, bounds);
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let delta = if matches!(event.kind, MouseEventKind::ScrollUp) {
-                    -(CELL_WIDTH * 4.0)
-                } else {
-                    CELL_WIDTH * 4.0
-                };
-                if let Some((node, max_scroll)) = self
-                    .hit_topmost_tab_strip(pos)
-                    .map(|(node, strip)| (node, strip.max_scroll_offset))
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                let released = matches!(event.kind, MouseEventKind::Up(_));
+                let available = visible && self.overflow_popup.is_none();
+                if let Err(error) = self.observe_left_pointer(pos, available, event.modifiers, now)
                 {
-                    let cur = self.tab_scrolls.entry(node).or_insert(0.0);
-                    *cur = (*cur + delta).clamp(0.0, max_scroll);
-                    self.redraw_requested = true;
+                    self.cancel_active_gestures();
+                    return Err(error);
+                }
+                if released && self.has_active_gesture() {
+                    if available {
+                        self.armed_tab = None;
+                        let result = if self.dockspace.is_resizing() {
+                            self.dockspace.commit_resize().map(|_| ())
+                        } else if self.dockspace.is_dragging() {
+                            self.dockspace.commit_drag().map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(error) = result {
+                            self.cancel_active_gestures();
+                            return Err(error);
+                        }
+                        self.redraw_requested = true;
+                    } else {
+                        self.cancel_active_gestures();
+                    }
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if self.dockspace.is_resizing() {
-                    let _ = self.dockspace.update_resize(pos, &TerminalMetrics);
-                    self.redraw_requested = true;
-                    self.drain_sync();
-                    return Ok(());
-                }
-                if let Some((node, key, start)) = self.armed_tab
-                    && (pos.x() - start.x()).hypot(pos.y() - start.y()) >= CELL_WIDTH
-                {
-                    self.armed_tab = None;
-                    let _ = self.dockspace.begin_drag(
-                        DragSource::Tab { tabs: node, key },
-                        LogicalPoint::ZERO,
-                        Some((CELL_WIDTH * 24.0, CELL_HEIGHT * 10.0)),
-                    );
-                }
-                if self.dockspace.is_dragging() {
-                    let tab_slot = self.resolve_drag_tab_slot(pos);
-                    let update = DragUpdate {
-                        surface: Some(MAIN_SURFACE),
-                        local_pos: Some(pos),
-                        surface_bounds: Some(bounds),
-                        direction: LayoutDirection::Ltr,
-                        tab_slot,
-                        modifiers: DragModifiers {
-                            suppress_docking: event.modifiers.contains(KeyModifiers::SHIFT),
-                            preserve_group_as_layout_tab: event
-                                .modifiers
-                                .contains(KeyModifiers::ALT),
-                        },
-                        now,
-                    };
-                    let _ = self.dockspace.update_drag(&update, &TerminalMetrics);
-                    let _ = self.dockspace.poll_timers(now);
-                    self.redraw_requested = true;
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.armed_tab = None;
-                if self.dockspace.is_resizing() {
-                    let _ = self.dockspace.commit_resize();
-                    self.redraw_requested = true;
-                } else if self.dockspace.is_dragging() {
-                    let _ = self.dockspace.commit_drag();
-                    self.redraw_requested = true;
-                }
-            }
-            MouseEventKind::Up(_)
-                if self.armed_tab.is_some()
-                    || self.dockspace.is_dragging()
-                    || self.dockspace.is_resizing() =>
-            {
+            MouseEventKind::Moved | MouseEventKind::Up(_) if self.has_active_gesture() => {
                 self.cancel_active_gestures();
+            }
+            // Consume wheel events and new presses while a gesture owns the pointer.
+            _ if !visible || self.has_active_gesture() => {}
+            _ if self.overflow_popup.is_some() => self.handle_popup_mouse(event.kind, pos)?,
+            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(pos),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if event.kind == MouseEventKind::ScrollUp {
+                    -4.0 * CELL_WIDTH
+                } else {
+                    4.0 * CELL_WIDTH
+                };
+                if let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
+                    let offset = (strip.scroll_offset + delta).clamp(0.0, strip.max_scroll_offset);
+                    self.tab_scrolls.insert(node, offset);
+                    self.redraw_requested = true;
+                }
             }
             _ => {}
         }
@@ -558,36 +494,196 @@ impl RatatuiDockApp {
         Ok(())
     }
 
-    fn handle_left_down(&mut self, pos: LogicalPoint, bounds: LogicalRect) {
+    fn has_active_gesture(&self) -> bool {
+        self.armed_tab.is_some() || self.dockspace.is_dragging() || self.dockspace.is_resizing()
+    }
+
+    fn observe_left_pointer(
+        &mut self,
+        pos: LogicalPoint,
+        available: bool,
+        modifiers: KeyModifiers,
+        now: Duration,
+    ) -> Result<(), DockError> {
+        if self.dockspace.is_resizing() {
+            if available {
+                self.dockspace.update_resize(pos, &TerminalMetrics)?;
+                self.redraw_requested = true;
+            }
+            return Ok(());
+        }
+        if available
+            && let Some((node, key, start)) = self.armed_tab
+            && (pos.x() - start.x()).hypot(pos.y() - start.y()) >= CELL_WIDTH
+        {
+            self.armed_tab = None;
+            let _ = self.dockspace.begin_drag(
+                DragSource::Tab { tabs: node, key },
+                LogicalPoint::ZERO,
+                Some((CELL_WIDTH * 24.0, CELL_HEIGHT * 10.0)),
+            );
+        }
+        if self.dockspace.is_dragging() {
+            let surface = self.dockspace.primary_surface();
+            let mut dock_hit = available;
+            let mut tab_slot = None;
+            if available && let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
+                match strip.hit_test(pos) {
+                    Some(
+                        TabStripHit::ScrollBackward
+                        | TabStripHit::ScrollForward
+                        | TabStripHit::OverflowMenu,
+                    ) => {
+                        dock_hit = false;
+                    }
+                    hit => {
+                        tab_slot = Some(TabDropSlot {
+                            surface,
+                            tabs_node: node,
+                            index: strip.drop_index_at(pos),
+                            hovered_tab: match hit {
+                                Some(TabStripHit::TabBody(key)) => Some(key),
+                                _ => None,
+                            },
+                        });
+                    }
+                }
+            }
+            // An occluded observation clears both the core drop target and the dwell timer.
+            self.dockspace.update_drag(
+                &DragUpdate {
+                    surface: dock_hit.then_some(surface),
+                    local_pos: Some(pos),
+                    surface_bounds: Some(rect_to_logical(self.last_dock_area)),
+                    direction: LayoutDirection::Ltr,
+                    tab_slot,
+                    modifiers: DragModifiers {
+                        suppress_docking: modifiers.contains(KeyModifiers::SHIFT),
+                        preserve_group_as_layout_tab: modifiers.contains(KeyModifiers::ALT),
+                    },
+                    now,
+                },
+                &TerminalMetrics,
+            )?;
+            self.redraw_requested = true;
+        }
+        Ok(())
+    }
+
+    fn handle_popup_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        pos: LogicalPoint,
+    ) -> Result<(), DockError> {
+        let Some((node, popup)) = &self.overflow_popup else {
+            return Ok(());
+        };
+        let node = *node;
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if popup.bounds.contains(pos) {
+                    let Some(row) = popup.rows.iter().find(|row| {
+                        row.visible_bounds
+                            .is_some_and(|bounds| bounds.contains(pos))
+                    }) else {
+                        return Ok(());
+                    };
+                    self.dockspace.select_tab(node, row.key)?;
+                    if let Some(strip) = self.last_strips.get(&node) {
+                        self.tab_scrolls
+                            .insert(node, strip.ensure_tab_visible(row.key));
+                    }
+                }
+                self.overflow_popup = None;
+                self.redraw_requested = true;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if popup.bounds.contains(pos) => {
+                let delta = if kind == MouseEventKind::ScrollUp {
+                    -CELL_HEIGHT
+                } else {
+                    CELL_HEIGHT
+                };
+                let offset = popup.scroll_offset + delta;
+                self.overflow_popup = self
+                    .last_layout
+                    .as_ref()
+                    .and_then(|layout| self.build_overflow_popup(layout, node, offset));
+                self.redraw_requested = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_left_down(&mut self, pos: LogicalPoint) {
         let Some(layout) = self.last_layout.clone() else {
             return;
         };
+        let surface = layout.surface;
 
         // Front-to-back contained floating windows occlude lower layers completely.
         for fl in layout.contained.iter().rev() {
             if fl.clip_bounds.contains(pos) {
-                let _ = self.dockspace.bring_floating_to_front(MAIN_SURFACE, fl.id);
+                let _ = self.dockspace.bring_floating_to_front(surface, fl.id);
                 self.redraw_requested = true;
-                if self.handle_tree_left_down(&layout, &fl.tree, pos, bounds) {
-                    return;
-                }
-                if fl.title_bounds.contains(pos) {
-                    let _ = self.dockspace.begin_floating_move(MAIN_SURFACE, fl.id, pos);
+                if let Some(slot) = fl
+                    .resize_edges
+                    .iter()
+                    .find(|slot| slot.operable && slot.hit_bounds.contains(pos))
+                {
+                    let _ = self
+                        .dockspace
+                        .begin_floating_resize(surface, fl.id, slot.edge, pos);
+                } else if fl.title_bounds.contains(pos) {
+                    let _ = self.dockspace.begin_floating_move(surface, fl.id, pos);
+                } else if fl.content_bounds.contains(pos) {
+                    self.handle_tree_left_down(&layout, &fl.tree, pos);
                 }
                 return;
             }
         }
 
-        // Open edge docks, then main tree.
+        // Edge controls sit on top of the boundary shared by the drawer and the main tree.
         for dock in &layout.edge_docks {
-            if let Some(tree) = &dock.tree
-                && self.handle_tree_left_down(&layout, tree, pos, bounds)
+            if dock
+                .collapsed_strip_bounds
+                .is_some_and(|strip| strip.contains(pos))
+            {
+                if dock.collapsible && !dock.auto_collapsed {
+                    let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
+                    self.redraw_requested = true;
+                }
+                return;
+            }
+            if dock.open
+                && dock
+                    .resize_handle
+                    .is_some_and(|handle| handle.contains(pos))
+            {
+                let _ = self.dockspace.begin_edge_dock_resize(
+                    surface,
+                    dock.side,
+                    pos,
+                    layout.bounds,
+                    layout.direction,
+                    &TerminalMetrics,
+                );
+                self.redraw_requested = true;
+                return;
+            }
+        }
+        for dock in &layout.edge_docks {
+            if dock.bounds.contains(pos)
+                && let Some(tree) = &dock.tree
+                && self.handle_tree_left_down(&layout, tree, pos)
             {
                 return;
             }
         }
-        if let Some(main) = &layout.main {
-            let _ = self.handle_tree_left_down(&layout, main, pos, bounds);
+        if layout.main_bounds.contains(pos)
+            && let Some(main) = &layout.main
+        {
+            self.handle_tree_left_down(&layout, main, pos);
         }
     }
 
@@ -596,11 +692,26 @@ impl RatatuiDockApp {
         layout: &SurfaceLayout,
         tree: &SolvedTree,
         pos: LogicalPoint,
-        bounds: LogicalRect,
     ) -> bool {
-        // 1. Tab strips inside this tree.
+        if let Some(junction) = tree
+            .junctions
+            .iter()
+            .find(|j| j.operable && j.hit_bounds.contains(pos))
+        {
+            let _ = self.dockspace.begin_junction_resize(
+                layout.surface,
+                junction.id.clone(),
+                pos,
+                layout.bounds,
+                layout.direction,
+                &TerminalMetrics,
+            );
+            self.redraw_requested = true;
+            return true;
+        }
+
         for tabs in &tree.tabs {
-            let Some(strip) = self.last_strips.get(&tabs.node).cloned() else {
+            let Some(strip) = self.last_strips.get(&tabs.node) else {
                 continue;
             };
             let Some(hit) = strip.hit_test(pos) else {
@@ -614,11 +725,10 @@ impl RatatuiDockApp {
                     return true;
                 }
                 TabStripHit::TabClose(key) => {
-                    let scope = match key {
+                    let _ = self.dockspace.request_close(match key {
                         TabKey::Item(id) => CloseScope::Item(id),
-                        TabKey::Layout(nid) => CloseScope::Node(nid),
-                    };
-                    let _ = self.dockspace.request_close(scope);
+                        TabKey::Layout(node) => CloseScope::Node(node),
+                    });
                     self.redraw_requested = true;
                     return true;
                 }
@@ -635,8 +745,7 @@ impl RatatuiDockApp {
                     return true;
                 }
                 TabStripHit::OverflowMenu => {
-                    self.overflow_popup_scroll = 0.0;
-                    self.overflow_popup = self.build_overflow_popup(layout, tabs.node, bounds);
+                    self.overflow_popup = self.build_overflow_popup(layout, tabs.node, 0.0);
                     self.redraw_requested = true;
                     return true;
                 }
@@ -644,15 +753,14 @@ impl RatatuiDockApp {
             }
         }
 
-        // 2. Splitters inside this tree.
         for sp in &tree.splitters {
             if sp.operable && sp.hit_bounds.contains(pos) {
                 let _ = self.dockspace.begin_splitter_resize(
-                    MAIN_SURFACE,
+                    layout.surface,
                     sp.id,
                     pos,
-                    bounds,
-                    LayoutDirection::Ltr,
+                    layout.bounds,
+                    layout.direction,
                     &TerminalMetrics,
                 );
                 self.redraw_requested = true;
@@ -665,97 +773,86 @@ impl RatatuiDockApp {
 
     fn hit_topmost_tab_strip(&self, pos: LogicalPoint) -> Option<(NodeId, &SolvedTabStrip)> {
         let layout = self.last_layout.as_ref()?;
-        for fl in layout.contained.iter().rev() {
-            if fl.clip_bounds.contains(pos) {
-                return fl.tree.tabs.iter().find_map(|t| {
-                    let strip = self.last_strips.get(&t.node)?;
-                    strip.header_bounds.contains(pos).then_some((t.node, strip))
-                });
-            }
-        }
-        for dock in &layout.edge_docks {
-            if let Some(tree) = &dock.tree
-                && let Some(hit) = tree.tabs.iter().find_map(|t| {
-                    let strip = self.last_strips.get(&t.node)?;
-                    strip.header_bounds.contains(pos).then_some((t.node, strip))
-                })
-            {
-                return Some(hit);
-            }
-        }
-        layout.main.as_ref()?.tabs.iter().find_map(|t| {
-            let strip = self.last_strips.get(&t.node)?;
-            strip.header_bounds.contains(pos).then_some((t.node, strip))
-        })
-    }
-
-    fn resolve_drag_tab_slot(&self, pos: LogicalPoint) -> Option<TabDropSlot> {
-        let layout = self.last_layout.as_ref()?;
-        let find_in_tree = |tree: &SolvedTree| -> Option<TabDropSlot> {
-            tree.tabs.iter().find_map(|tabs| {
-                let strip = self.last_strips.get(&tabs.node)?;
-                if !strip.header_bounds.contains(pos) {
-                    return None;
-                }
-                let hit = strip.hit_test(pos);
-                if matches!(
-                    hit,
-                    Some(
-                        TabStripHit::OverflowMenu
-                            | TabStripHit::ScrollBackward
-                            | TabStripHit::ScrollForward
-                    )
-                ) {
-                    return None;
-                }
-                let hovered_tab = match hit {
-                    Some(TabStripHit::TabBody(key)) if tabs.selected != Some(key) => Some(key),
-                    _ => None,
-                };
-                Some(TabDropSlot {
-                    surface: MAIN_SURFACE,
-                    tabs_node: tabs.node,
-                    index: strip.drop_index_at(pos),
-                    hovered_tab,
-                })
+        let find = |tree: &SolvedTree| {
+            tree.tabs.iter().find_map(|tab| {
+                let strip = self.last_strips.get(&tab.node)?;
+                strip
+                    .header_bounds
+                    .contains(pos)
+                    .then_some((tab.node, strip))
             })
         };
-
-        for fl in layout.contained.iter().rev() {
-            if fl.clip_bounds.contains(pos) {
-                return find_in_tree(&fl.tree);
-            }
+        if let Some(fl) = layout
+            .contained
+            .iter()
+            .rev()
+            .find(|fl| fl.clip_bounds.contains(pos))
+        {
+            return fl
+                .content_bounds
+                .contains(pos)
+                .then(|| find(&fl.tree))
+                .flatten();
         }
-        for dock in &layout.edge_docks {
-            if let Some(tree) = &dock.tree
-                && let Some(slot) = find_in_tree(tree)
-            {
-                return Some(slot);
-            }
+        if let Some(dock) = layout
+            .edge_docks
+            .iter()
+            .find(|dock| dock.bounds.contains(pos))
+        {
+            return dock.tree.as_ref().and_then(find);
         }
-        layout.main.as_ref().and_then(find_in_tree)
+        layout.main.as_ref().and_then(find)
     }
 
     fn build_overflow_popup(
         &self,
         layout: &SurfaceLayout,
         tabs_node: NodeId,
-        popup_plane: LogicalRect,
+        scroll_offset: f64,
     ) -> Option<(NodeId, SolvedPopupMenu)> {
-        let tabs: &SolvedTabs = layout.all_tabs().find(|t| t.node == tabs_node)?;
-        let strip = self.last_strips.get(&tabs_node)?;
-        let anchor = strip.overflow_menu.unwrap_or(strip.header_bounds);
+        let tabs = layout.all_tabs().find(|t| t.node == tabs_node)?;
+        let anchor = self.last_strips.get(&tabs_node)?.overflow_menu?;
+        let label_columns = tabs
+            .members
+            .iter()
+            .filter(|m| m.visible)
+            .map(|m| label_width(&self.member_title(m)))
+            .max()?;
         let menu = SolvedPopupMenu::solve(
             anchor,
-            popup_plane,
+            layout.bounds,
             &tabs.members,
             CELL_HEIGHT,
-            CELL_WIDTH * 24.0,
+            (label_columns as f64 + 3.0) * CELL_WIDTH,
             CELL_HEIGHT * 10.0,
             CELL_HEIGHT,
-            self.overflow_popup_scroll,
+            scroll_offset,
         );
         Some((tabs_node, menu))
+    }
+
+    fn tab_can_close(&self, key: TabKey) -> bool {
+        let allowed = |item| self.dockspace.policy().effective_close(item) != ClosePolicy::Disabled;
+        match key {
+            TabKey::Item(item) => allowed(item),
+            TabKey::Layout(node) => {
+                let items = self.dockspace.items_in_node(node);
+                !items.is_empty() && items.into_iter().all(allowed)
+            }
+        }
+    }
+
+    fn resolve_pending_close(&mut self, decision: CloseDecision) {
+        if let Some(plan) = self.dockspace.pending_close_plans().into_iter().next() {
+            for item in plan.pending_items {
+                self.dockspace.resolve_close(item.token, decision);
+                if decision == CloseDecision::Veto {
+                    break;
+                }
+            }
+            self.redraw_requested = true;
+            self.drain_sync();
+        }
     }
 
     fn drain_sync(&mut self) {
@@ -769,32 +866,55 @@ impl RatatuiDockApp {
         let (dock_area, status_area) = split_status_bar(frame.area());
 
         // 1. Background layers: main tree and open edge docks.
-        if let Some(main) = &layout.main {
-            self.render_tree(frame, dock_area, main);
+        if let Some(main) = &layout.main
+            && let Some(clip) = logical_to_rect(layout.main_bounds, dock_area)
+        {
+            self.render_tree(frame, clip, main);
         }
         for dock in &layout.edge_docks {
-            if let Some(tree) = &dock.tree {
-                self.render_tree(frame, dock_area, tree);
+            if let Some(tree) = &dock.tree
+                && let Some(clip) = logical_to_rect(dock.bounds, dock_area)
+            {
+                self.render_tree(frame, clip, tree);
+            }
+        }
+        for dock in &layout.edge_docks {
+            if let Some(strip) = dock.collapsed_strip_bounds
+                && let Some(rect) = logical_to_rect(strip, dock_area)
+            {
+                let style = Style::default().bg(Color::DarkGray).fg(Color::White);
+                let label = match dock.physical_side {
+                    DockSide::Left | DockSide::Right => "+",
+                    DockSide::Top => "[+] Top dock",
+                    DockSide::Bottom => "[+] Bottom dock",
+                };
+                fill_rect(frame, rect, ' ', style);
+                write_clipped(frame, rect, label, style);
+            } else if dock.open
+                && let Some(handle) = dock.resize_handle
+                && let Some(rect) = logical_to_rect(handle, dock_area)
+            {
+                let line = match dock.physical_side.axis() {
+                    Axis::Horizontal => '│',
+                    Axis::Vertical => '─',
+                };
+                fill_rect(frame, rect, line, Style::default().fg(Color::LightBlue));
             }
         }
 
-        // 2. Contained floating windows back-to-front (each clears and renders its complete subtree).
+        // 2. Contained floating windows back-to-front.
         for fl in &layout.contained {
-            if let Some(frame_rect) = logical_to_rect(fl.clip_bounds, dock_area) {
-                frame.render_widget(Clear, frame_rect);
-                let border_style = if fl.is_frontmost {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                frame.render_widget(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(border_style),
-                    frame_rect,
-                );
-            }
-            if let Some(title_rect) = logical_to_rect(fl.title_bounds, dock_area) {
+            let Some(clip) = logical_to_rect(fl.clip_bounds, dock_area) else {
+                continue;
+            };
+            frame.render_widget(Clear, clip);
+            let border_style = if fl.is_frontmost {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            render_border(frame, fl.outer_bounds, clip, None, border_style);
+            if let Some(title_rect) = logical_to_rect(fl.title_bounds, clip) {
                 let title_style = if fl.is_frontmost {
                     Style::default()
                         .bg(Color::Yellow)
@@ -805,9 +925,17 @@ impl RatatuiDockApp {
                 };
                 fill_rect(frame, title_rect, ' ', title_style);
                 let label = fl.title.as_deref().unwrap_or("Floating");
-                write_clipped(frame, title_rect, &format!(" {label}"), title_style);
+                write_label(
+                    frame,
+                    fl.title_bounds,
+                    clip,
+                    &format!(" {label}"),
+                    title_style,
+                );
             }
-            self.render_tree(frame, dock_area, &fl.tree);
+            if let Some(content_clip) = logical_to_rect(fl.content_bounds, clip) {
+                self.render_tree(frame, content_clip, &fl.tree);
+            }
         }
 
         // 3. Active drag overlay (drop preview, tab gap marker, 5-way DropGuides).
@@ -879,8 +1007,9 @@ impl RatatuiDockApp {
         }
 
         // 4. Open tab-overflow popup menu.
-        if let Some((_, popup)) = &self.overflow_popup
+        if let Some((node, popup)) = &self.overflow_popup
             && let Some(popup_rect) = logical_to_rect(popup.bounds, dock_area)
+            && let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == *node)
         {
             frame.render_widget(Clear, popup_rect);
             frame.render_widget(
@@ -890,7 +1019,11 @@ impl RatatuiDockApp {
                     .border_style(Style::default().fg(Color::Cyan)),
                 popup_rect,
             );
-            for row in &popup.rows {
+            for (row, member) in popup
+                .rows
+                .iter()
+                .zip(tabs.members.iter().filter(|m| m.visible))
+            {
                 let Some(vis) = row.visible_bounds else {
                     continue;
                 };
@@ -906,7 +1039,13 @@ impl RatatuiDockApp {
                     Style::default().bg(Color::Black).fg(Color::White)
                 };
                 fill_rect(frame, rect, ' ', style);
-                write_clipped(frame, rect, &format!(" {}", self.key_title(row.key)), style);
+                write_label(
+                    frame,
+                    row.bounds,
+                    rect,
+                    &format!(" {}", self.member_title(member)),
+                    style,
+                );
             }
         }
 
@@ -927,42 +1066,56 @@ impl RatatuiDockApp {
         }
 
         // 6. Status bar.
-        if let Some(status) = status_area {
-            let style = Style::default().bg(Color::Blue).fg(Color::White);
+        let confirm = self.dockspace.has_pending_closes();
+        if let Some(status) = status_area.or(confirm.then_some(dock_area)) {
+            let (text, style) = if confirm {
+                (
+                    "Close tab? [y] Approve [n] Veto",
+                    Style::default().bg(Color::Yellow).fg(Color::Black),
+                )
+            } else {
+                (
+                    self.status_note.as_str(),
+                    Style::default().bg(Color::Blue).fg(Color::White),
+                )
+            };
             fill_rect(frame, status, ' ', style);
-            write_clipped(frame, status, &self.status_note, style);
+            write_clipped(frame, status, text, style);
         }
     }
 
-    fn render_tree(&self, frame: &mut Frame<'_>, dock_area: Rect, tree: &SolvedTree) {
+    fn render_tree(&self, frame: &mut Frame<'_>, clip: Rect, tree: &SolvedTree) {
         for tabs in &tree.tabs {
             if let Some(strip) = self.last_strips.get(&tabs.node) {
-                self.render_tab_strip(frame, dock_area, strip);
+                self.render_tab_strip(frame, clip, strip, &tabs.members);
             }
         }
         for pane in &tree.panes {
-            if let Some(rect) = logical_to_rect(pane.clip_bounds, dock_area) {
-                let (title, body, accent) = self.panes.get(&pane.item).map_or_else(
-                    || {
-                        (
-                            format!("Pane {}", pane.item.get()),
-                            String::new(),
-                            Color::White,
-                        )
-                    },
-                    |p| (p.title.clone(), p.body.clone(), p.accent),
-                );
-                let block = Block::default()
-                    .title(format!(" {title} "))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(accent));
-                let widget = Paragraph::new(body).block(block).wrap(Wrap { trim: false });
-                frame.render_widget(Clear, rect);
-                frame.render_widget(widget, rect);
-            }
+            let Some(visible) = logical_to_rect(pane.clip_bounds, clip) else {
+                continue;
+            };
+            let (title, body, accent) = self.panes.get(&pane.item).map_or_else(
+                || {
+                    (
+                        Cow::Owned(format!("Pane {}", pane.item.get())),
+                        "",
+                        Color::White,
+                    )
+                },
+                |p| (Cow::Borrowed(p.title.as_str()), p.body.as_str(), p.accent),
+            );
+            frame.render_widget(Clear, visible);
+            render_border(
+                frame,
+                pane.layout_bounds,
+                visible,
+                Some(&title),
+                Style::default().fg(accent),
+            );
+            render_pane_body(frame, pane.layout_bounds, visible, body);
         }
         for sp in &tree.splitters {
-            if let Some(rect) = logical_to_rect(sp.draw_bounds, dock_area) {
+            if let Some(rect) = logical_to_rect(sp.draw_bounds, clip) {
                 let sym = match sp.axis {
                     Axis::Horizontal => '│',
                     Axis::Vertical => '─',
@@ -970,17 +1123,34 @@ impl RatatuiDockApp {
                 fill_rect(frame, rect, sym, Style::default().fg(Color::DarkGray));
             }
         }
+        for junction in &tree.junctions {
+            if junction.operable
+                && let Some(rect) = logical_to_rect(junction.hit_bounds, clip)
+            {
+                write_clipped(
+                    frame,
+                    Rect::new(rect.x + rect.width / 2, rect.y + rect.height / 2, 1, 1),
+                    "┼",
+                    Style::default().fg(Color::LightBlue),
+                );
+            }
+        }
     }
 
-    fn render_tab_strip(&self, frame: &mut Frame<'_>, dock_area: Rect, strip: &SolvedTabStrip) {
-        if let Some(bar_rect) = logical_to_rect(strip.header_bounds, dock_area) {
+    fn render_tab_strip(
+        &self,
+        frame: &mut Frame<'_>,
+        clip: Rect,
+        strip: &SolvedTabStrip,
+        members: &[TabMemberInfo],
+    ) {
+        if let Some(bar_rect) = logical_to_rect(strip.header_bounds, clip) {
             fill_rect(frame, bar_rect, ' ', Style::default().bg(Color::DarkGray));
         }
         for tab in &strip.tabs {
-            let Some(rect) = logical_to_rect(tab.visible_bounds, dock_area) else {
+            let Some(rect) = logical_to_rect(tab.visible_bounds, clip) else {
                 continue;
             };
-            let label = self.key_title(tab.key);
             let style = if tab.selected {
                 Style::default()
                     .bg(Color::Cyan)
@@ -990,54 +1160,48 @@ impl RatatuiDockApp {
                 Style::default().bg(Color::Black).fg(Color::Gray)
             };
             fill_rect(frame, rect, ' ', style);
-            write_clipped(frame, rect, &format!(" {label}"), style);
-            if let Some(close_bounds) = tab.close_bounds
-                && let Some(close_rect) = logical_to_rect(close_bounds, dock_area)
-            {
-                write_clipped(frame, close_rect, "×", style);
+            let close = tab
+                .close_bounds
+                .and_then(|bounds| logical_to_rect(bounds, rect));
+            let label_clip = close.map_or(rect, |close| {
+                Rect::new(rect.x, rect.y, close.x - rect.x, rect.height)
+            });
+            write_label(
+                frame,
+                tab.text_layout_bounds,
+                label_clip,
+                &self.member_title(&members[tab.ordinal]),
+                style,
+            );
+            if let Some(close) = close {
+                write_clipped(frame, close, "×", style);
             }
         }
         let nav_style = Style::default()
             .bg(Color::DarkGray)
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
-        if let Some(back) = strip.scroll_backward
-            && let Some(rect) = logical_to_rect(back, dock_area)
-        {
-            write_clipped(frame, rect, "◀", nav_style);
-        }
-        if let Some(fwd) = strip.scroll_forward
-            && let Some(rect) = logical_to_rect(fwd, dock_area)
-        {
-            write_clipped(frame, rect, "▶", nav_style);
-        }
-        if let Some(menu) = strip.overflow_menu
-            && let Some(rect) = logical_to_rect(menu, dock_area)
-        {
-            write_clipped(frame, rect, "▼", nav_style);
+        for (control, label) in [
+            (strip.scroll_backward, "<"),
+            (strip.scroll_forward, ">"),
+            (strip.overflow_menu, "v"),
+        ] {
+            if let Some(rect) = control.and_then(|bounds| logical_to_rect(bounds, clip)) {
+                write_clipped(frame, rect, label, nav_style);
+            }
         }
     }
 
-    fn member_title(&self, member: &TabMemberInfo) -> String {
+    fn member_title<'a>(&'a self, member: &'a TabMemberInfo) -> Cow<'a, str> {
         match member.key {
-            TabKey::Item(id) => self
-                .panes
-                .get(&id)
-                .map_or_else(|| format!("Tab {}", id.get()), |p| p.title.clone()),
-            TabKey::Layout(nid) => member
-                .layout_title
-                .clone()
-                .unwrap_or_else(|| format!("Group {}", nid.get())),
-        }
-    }
-
-    fn key_title(&self, key: TabKey) -> String {
-        match key {
-            TabKey::Item(id) => self
-                .panes
-                .get(&id)
-                .map_or_else(|| format!("Tab {}", id.get()), |p| p.title.clone()),
-            TabKey::Layout(nid) => format!("Group {}", nid.get()),
+            TabKey::Item(id) => self.panes.get(&id).map_or_else(
+                || Cow::Owned(format!("Tab {}", id.get())),
+                |pane| Cow::Borrowed(pane.title.as_str()),
+            ),
+            TabKey::Layout(node) => member.layout_title.as_deref().map_or_else(
+                || Cow::Owned(format!("Group {}", node.get())),
+                Cow::Borrowed,
+            ),
         }
     }
 }
@@ -1051,6 +1215,135 @@ pub fn split_status_bar(area: Rect) -> (Rect, Option<Rect>) {
     let dock = Rect::new(area.x, area.y, area.width, area.height - 1);
     let status = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
     (dock, Some(status))
+}
+
+fn render_border(
+    frame: &mut Frame<'_>,
+    bounds: LogicalRect,
+    clip: Rect,
+    title: Option<&str>,
+    style: Style,
+) {
+    let Some(visible) = logical_to_rect(bounds, clip) else {
+        return;
+    };
+    // Only the true outer edges may paint a border or corner in the visible rectangle.
+    let mut borders = Borders::NONE;
+    borders.set(
+        Borders::LEFT,
+        f64::from(visible.left()) == cell_edge(bounds.x(), CELL_WIDTH),
+    );
+    borders.set(
+        Borders::RIGHT,
+        f64::from(visible.right()) == cell_edge(bounds.max().x(), CELL_WIDTH),
+    );
+    borders.set(
+        Borders::TOP,
+        f64::from(visible.top()) == cell_edge(bounds.y(), CELL_HEIGHT),
+    );
+    borders.set(
+        Borders::BOTTOM,
+        f64::from(visible.bottom()) == cell_edge(bounds.max().y(), CELL_HEIGHT),
+    );
+    frame.render_widget(
+        Block::default().borders(borders).border_style(style),
+        visible,
+    );
+    if let Some(title) = title
+        && borders.contains(Borders::TOP)
+        && let Ok(row) = LogicalRect::new(
+            bounds.x() + CELL_WIDTH,
+            bounds.y(),
+            (bounds.width() - 2.0 * CELL_WIDTH).max(0.0),
+            CELL_HEIGHT.min(bounds.height()),
+        )
+    {
+        write_label(frame, row, visible, &format!(" {title} "), style);
+    }
+}
+
+fn render_pane_body(frame: &mut Frame<'_>, bounds: LogicalRect, clip: Rect, body: &str) {
+    if body.is_empty() {
+        return;
+    }
+    let Ok(inner) = LogicalRect::new(
+        bounds.x() + CELL_WIDTH,
+        bounds.y() + CELL_HEIGHT,
+        (bounds.width() - 2.0 * CELL_WIDTH).max(0.0),
+        (bounds.height() - 2.0 * CELL_HEIGHT).max(0.0),
+    ) else {
+        return;
+    };
+    let Some(visible) = logical_to_rect(inner, clip) else {
+        return;
+    };
+    let x = cell_edge(inner.x(), CELL_WIDTH);
+    let columns = (cell_edge(inner.max().x(), CELL_WIDTH) - x) as usize;
+    let hidden_columns = (f64::from(visible.x) - x) as usize;
+    let hidden_rows = (f64::from(visible.y) - cell_edge(inner.y(), CELL_HEIGHT)) as usize;
+    let Ok(scroll_y) = u16::try_from(hidden_rows) else {
+        return;
+    };
+    let paragraph = Paragraph::new(body)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    if columns == usize::from(visible.width) {
+        frame.render_widget(paragraph, visible);
+        return;
+    }
+
+    // Wrap at the pane's own width and draw only the visible rows. Width beyond the longest
+    // line has no effect on wrapping or left-aligned output.
+    let longest_line = body.lines().map(label_width).max().unwrap_or(0);
+    let width = columns.min(longest_line).min(usize::from(u16::MAX));
+    if hidden_columns >= width {
+        return;
+    }
+    let area = Rect::new(0, 0, width as u16, visible.height);
+    let mut scratch = Buffer::empty(area);
+    paragraph.render(area, &mut scratch);
+    let copy_width = (width - hidden_columns).min(usize::from(visible.width)) as u16;
+    for y in 0..visible.height {
+        for x in 0..copy_width {
+            let cell = &scratch[(hidden_columns as u16 + x, y)];
+            if cell.cell_width() <= visible.width - x {
+                frame.buffer_mut()[(visible.x + x, visible.y + y)] = cell.clone();
+            }
+        }
+    }
+}
+
+fn label_width(text: &str) -> usize {
+    Span::raw(text)
+        .styled_graphemes(Style::default())
+        .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+        .sum()
+}
+
+fn write_label(frame: &mut Frame<'_>, bounds: LogicalRect, clip: Rect, text: &str, style: Style) {
+    let Some(visible) = logical_to_rect(bounds, clip) else {
+        return;
+    };
+    if cell_edge(bounds.y(), CELL_HEIGHT) != f64::from(visible.y) {
+        return;
+    }
+    let mut x = cell_edge(bounds.x(), CELL_WIDTH);
+    for grapheme in Span::raw(text).styled_graphemes(style) {
+        let width = grapheme.symbol.cell_width();
+        if width == 0 {
+            continue;
+        }
+        let end = x + f64::from(width);
+        if end > f64::from(visible.right()) {
+            break;
+        }
+        if x >= f64::from(visible.left()) {
+            frame.buffer_mut()[(x as u16, visible.y)]
+                .set_symbol(grapheme.symbol)
+                .set_style(grapheme.style);
+        }
+        x = end;
+    }
 }
 
 fn fill_rect(frame: &mut Frame<'_>, rect: Rect, symbol: char, style: Style) {

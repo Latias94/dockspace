@@ -51,12 +51,13 @@ proptest! {
         let widths: Vec<f64> = member_specs.iter().map(|&(w, _, _)| w).collect();
         let closable: Vec<bool> = member_specs.iter().map(|&(_, _, c)| c).collect();
 
+        let config = TabStripConfig::default();
         let strip = SolvedTabStrip::solve(
             header,
             &members,
             scroll_offset,
             dir,
-            TabStripConfig::default(),
+            config,
             |m| {
                 let idx = (m.key.item().expect("item").get() as usize) - 1;
                 closable[idx]
@@ -89,19 +90,63 @@ proptest! {
             assert!(tab.visible_bounds.x() >= strip.viewport.x() - eps);
             assert!(tab.visible_bounds.max().x() <= strip.viewport.max().x() + eps);
 
-            if let Some(close) = tab.close_bounds {
-                assert!(close.width() > 0.0 && close.height() > 0.0);
-                let hit = strip.hit_test(close.center());
-                assert_eq!(hit, Some(TabStripHit::TabClose(tab.key)));
+            let expected_close = closable[tab.ordinal].then(|| {
+                let x = if rtl {
+                    tab.full_bounds.x() + 4.0
+                } else {
+                    tab.full_bounds.max().x() - config.close_button_extent - 4.0
+                };
+                LogicalRect::new(x, header.y(), config.close_button_extent, header.height()).unwrap()
+            }).and_then(|close| close.intersect(tab.visible_bounds));
+            prop_assert_eq!(tab.close_bounds, expected_close);
+
+            // Probe the half-open close interval and its adjacent body cells, including clipping.
+            let visible = tab.visible_bounds;
+            let close_probes = expected_close.into_iter().flat_map(|close| [
+                close.x().next_down(), close.x(), close.center().x(),
+                close.max().x().next_down(), close.max().x(),
+            ]);
+            for x in [visible.x(), visible.center().x(), visible.max().x().next_down()]
+                .into_iter().chain(close_probes)
+            {
+                let point = LogicalPoint::new(x, header.center().y()).unwrap();
+                if visible.contains(point) {
+                    let expected = if expected_close.is_some_and(|close| close.contains(point)) {
+                        TabStripHit::TabClose(tab.key)
+                    } else {
+                        TabStripHit::TabBody(tab.key)
+                    };
+                    prop_assert_eq!(strip.hit_test(point), Some(expected));
+                }
             }
         }
 
-        // Sample points across header: `drop_index_at` is always in `0..=members.len()`.
-        for step in 0..=8 {
-            let x = header.x() + header.width() * f64::from(step) / 8.0;
-            let pt = LogicalPoint::new(x, header.center().y()).expect("pt");
-            let idx = strip.drop_index_at(pt);
-            assert!(idx <= members.len(), "drop index {idx} out of 0..={}", members.len());
+        // Build midpoints for the entire strip from the input, preserving full-member ordinals
+        // for tabs offscreen and gaps where hidden members occur.
+        let mut start = 0.0;
+        let mut midpoints = Vec::new();
+        for (ordinal, &(label_width, visible, can_close)) in member_specs.iter().enumerate() {
+            if visible {
+                let close = if can_close { config.close_button_extent } else { 0.0 };
+                let width = (label_width + config.tab_horizontal_padding + close)
+                    .clamp(config.min_tab_width, config.max_tab_width);
+                midpoints.push((ordinal, start + width * 0.5));
+                start += width + config.spacing;
+            }
+        }
+        for step in 0..=16 {
+            let x = header.x() + header.width() * f64::from(step) / 16.0;
+            let pt = LogicalPoint::new(x, header.center().y()).expect("point");
+            let from_leading_edge = if rtl {
+                strip.viewport.max().x() - x
+            } else {
+                x - strip.viewport.x()
+            };
+            let unscrolled_x = strip.scroll_offset + from_leading_edge.clamp(0.0, strip.viewport.width());
+            let expected = midpoints.iter()
+                .find(|&&(_, midpoint)| midpoint > unscrolled_x)
+                .map_or(members.len(), |&(ordinal, _)| ordinal);
+            prop_assert_eq!(strip.drop_index_at(pt), expected, "wrong full-member gap at {:?}", pt);
         }
     }
 

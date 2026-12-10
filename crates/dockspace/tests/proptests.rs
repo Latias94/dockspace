@@ -1111,13 +1111,12 @@ proptest! {
     }
 
     #[test]
-    fn resize_and_junction_cancel_restores_exact_geometry_and_weights(
+    fn splitter_cancel_restores_exact_geometry_and_weights(
         shape in arb_shape(2),
         deltas in prop::collection::vec((-1500.0f64..1500.0, -1500.0f64..1500.0), 1..6),
         rtl in any::<bool>(),
         outward in any::<bool>(),
         pick in 0usize..16,
-        try_junction in any::<bool>(),
     ) {
         let mut next_id = 1u64;
         let root = materialize(&shape, &mut next_id);
@@ -1134,52 +1133,63 @@ proptest! {
         let m = DefaultMetrics;
         let before_layout = ds.to_layout();
         let before_solved = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("before");
-
-        let junctions: Vec<_> = before_solved.all_junctions().filter(|j| j.operable).collect();
         let splitters: Vec<_> = before_solved.all_splitters().filter(|s| s.operable).collect();
-
-        let started = if try_junction && !junctions.is_empty() {
-            let j = junctions[pick % junctions.len()];
-            let start = j.hit_bounds.center();
-            ds.begin_junction_resize(MAIN_SURFACE, j.id.clone(), start, bounds, dir, &m)
-                .ok()
-                .map(|()| start)
-        } else if !splitters.is_empty() {
-            let sp = splitters[pick % splitters.len()];
-            let start = sp.hit_bounds.center();
-            ds.begin_splitter_resize(MAIN_SURFACE, sp.id, start, bounds, dir, &m)
-                .ok()
-                .map(|()| start)
-        } else {
-            None
-        };
-
-        if let Some(start) = started {
+        if !splitters.is_empty() {
+            let splitter = splitters[pick % splitters.len()];
+            let start = splitter.hit_bounds.center();
+            ds.begin_splitter_resize(MAIN_SURFACE, splitter.id, start, bounds, dir, &m)
+                .expect("operable splitter starts a resize");
             for (dx, dy) in deltas {
-                if let Ok(pt) = LogicalPoint::new(start.x() + dx, start.y() + dy) {
-                    let _ = ds.update_resize(pt, &m);
-                }
+                let pointer = LogicalPoint::new(start.x() + dx, start.y() + dy).expect("pointer");
+                ds.update_resize(pointer, &m).expect("update splitter");
             }
             assert!(ds.cancel_resize());
-            assert_eq!(
-                ds.to_layout(),
-                before_layout,
-                "cancel_resize MUST restore exact pre-gesture layout and weights"
-            );
-            let after_solved = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("after");
-            let map1: BTreeMap<ItemId, LogicalRect> =
-                before_solved.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
-            let map2: BTreeMap<ItemId, LogicalRect> =
-                after_solved.all_panes().map(|p| (p.item, p.layout_bounds)).collect();
-            assert_eq!(map1.len(), map2.len());
-            for (id, r1) in &map1 {
-                let r2 = map2.get(id).expect("pane");
-                assert!((r1.x() - r2.x()).abs() < 1e-9);
-                assert!((r1.y() - r2.y()).abs() < 1e-9);
-                assert!((r1.width() - r2.width()).abs() < 1e-9);
-                assert!((r1.height() - r2.height()).abs() < 1e-9);
-            }
+            assert_eq!(ds.to_layout(), before_layout);
+            assert_eq!(ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("after"), before_solved);
         }
+    }
+
+    #[test]
+    fn junction_cancel_restores_exact_geometry_and_weights_after_moving_both_tracks(
+        row_weight in 0.8f64..1.8,
+        column_weight in 0.8f64..1.8,
+        dx in 20.0f64..180.0,
+        dy in 20.0f64..120.0,
+        rtl in any::<bool>(),
+    ) {
+        // Every case has an operable junction with room to move on both axes.
+        let two = NonZeroUsize::new(2).unwrap();
+        let root = DockNode::grid_with_weights(
+            GridShape::Fixed { rows: two, columns: two },
+            [row_weight, 1.0],
+            [column_weight, 1.0],
+            (1..=4).map(|id| DockNode::pane(ItemId::try_from(id).unwrap())),
+        ).expect("weighted 2x2 grid");
+        let mut ds = Dockspace::from_layout(DockLayout::single(root), DockPolicy::default())
+            .expect("valid");
+        let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
+        let bounds = LogicalRect::new(0.0, 0.0, 1280.0, 800.0).expect("bounds");
+        let m = DefaultMetrics;
+        let before_layout = ds.to_layout();
+        let before_solved = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("before");
+        let junction = before_solved.all_junctions().find(|j| j.operable).expect("operable junction");
+        let start = junction.hit_bounds.center();
+        let pointer = LogicalPoint::new(start.x() + dx, start.y() + dy).expect("pointer");
+        ds.begin_junction_resize(MAIN_SURFACE, junction.id.clone(), start, bounds, dir, &m)
+            .expect("begin junction resize");
+        assert!(ds.update_resize(pointer, &m).expect("update junction"));
+
+        let during = ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("resize preview");
+        let first = ItemId::const_new::<1>();
+        let old = before_solved.all_panes().find(|pane| pane.item == first).unwrap().layout_bounds;
+        let new = during.all_panes().find(|pane| pane.item == first).unwrap().layout_bounds;
+        let expected_dx = if rtl { -dx } else { dx };
+        prop_assert!((new.width() - old.width() - expected_dx).abs() < 1e-6);
+        prop_assert!((new.height() - old.height() - dy).abs() < 1e-6);
+
+        assert!(ds.cancel_resize());
+        assert_eq!(ds.to_layout(), before_layout);
+        assert_eq!(ds.solve(MAIN_SURFACE, bounds, dir, &m).expect("after"), before_solved);
     }
 
     #[cfg(feature = "motion")]

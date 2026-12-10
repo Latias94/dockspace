@@ -119,11 +119,32 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
 
-                // Round-trip save must never panic when keys are complete or incomplete.
-                if let Ok(saved) = ds.save_document(&keys, Some(1)) {
-                    let json = serde_json::to_string(&saved).expect("serialize saved doc");
-                    let _: DockDocument = serde_json::from_str(&json).expect("re-parse saved doc");
-                }
+                assert!(
+                    all.iter().all(|&item| keys.key_of(item).is_some()),
+                    "loaded items must have keys"
+                );
+                let saved = ds
+                    .save_document(&keys, Some(1))
+                    .expect("save with complete keys");
+                let json = serde_json::to_string(&saved).expect("serialize saved doc");
+                let document: DockDocument =
+                    serde_json::from_str(&json).expect("re-parse saved doc");
+                let mut restored = Dockspace::from_layout(
+                    DockLayout::single(DockNode::central_tabs([])),
+                    DockPolicy::default(),
+                )
+                .expect("fresh workspace");
+                let mut restored_keys = keys.clone();
+                // The first load already applied its unknown-key policy. All saved keys are known
+                // here so this load must preserve that exact visibility and structure.
+                restored
+                    .load_document(document, &mut restored_keys, |_| true)
+                    .expect("reload saved doc");
+                assert_eq!(restored.all_items(), all);
+                let expected = ds.to_layout();
+                let actual = restored.to_layout();
+                assert_eq!(actual.hidden_items, expected.hidden_items);
+                assert_eq!(actual.surfaces, expected.surfaces);
             } else {
                 // Atomic rollback guarantee on every rejected document!
                 assert_eq!(ds.to_layout(), before_layout);

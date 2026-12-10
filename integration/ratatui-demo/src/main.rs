@@ -7,8 +7,8 @@ use dockspace_ratatui_demo::{RatatuiDockApp, split_status_bar};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -20,7 +20,12 @@ struct TerminalCleanupGuard;
 impl Drop for TerminalCleanupGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -56,7 +61,7 @@ fn run_headless_smoke() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rendered.contains("editor.rs"));
     assert!(rendered.contains("Cargo.toml"));
     assert!(rendered.contains("Terminal"));
-    println!("ratatui-demo v0.3.0 headless smoke passed (100x30 buffer rendered).");
+    println!("ratatui-demo v0.4.0 headless smoke passed (100x30 buffer rendered).");
     Ok(())
 }
 
@@ -65,7 +70,12 @@ fn run_interactive_terminal() -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let _cleanup = TerminalCleanupGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableFocusChange
+    )?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -85,6 +95,7 @@ where
 {
     let mut resized = true;
     loop {
+        app.tick();
         if resized || app.needs_redraw() {
             resized = false;
             let sz = terminal.size()?;
@@ -99,20 +110,18 @@ where
                 d.min(Duration::from_millis(50))
             });
         if !poll_event(wait)? {
-            let _ = app.tick();
             continue;
         }
         match read_event()? {
             Event::Key(key) if should_quit(key) => break,
-            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Char('m' | 'M') => app.toggle_modal(),
-                KeyCode::Char('b' | 'B') => app.toggle_bottom_dock(),
-                KeyCode::Char('r' | 'R') => app = RatatuiDockApp::demo()?,
-                _ => {}
-            },
-            Event::Mouse(mouse) => app.handle_mouse(mouse)?,
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    && matches!(key.code, KeyCode::Char('r' | 'R')) =>
+            {
+                app = RatatuiDockApp::demo()?;
+            }
             Event::Resize(_, _) => resized = true,
-            _ => {}
+            event => app.handle_event(event)?,
         }
     }
     Ok(())
@@ -127,4 +136,62 @@ fn buffer_to_text(buf: &ratatui::buffer::Buffer) -> String {
         text.push('\n');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{ItemId, TabKey};
+    use dockspace_ratatui_demo::logical_point_to_cell;
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn run_loop_polls_dwell_while_the_event_queue_stays_ready() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut app = RatatuiDockApp::demo().unwrap();
+        app.dockspace_mut().config_mut().hover_tab_dwell = Duration::ZERO;
+        app.solve(split_status_bar(terminal.get_frame().area()).0)
+            .unwrap();
+        let mouse = |id, kind| {
+            let tab = app
+                .last_strips()
+                .values()
+                .flat_map(|strip| &strip.tabs)
+                .find(|tab| tab.key == TabKey::Item(id))
+                .unwrap();
+            let (column, row) = logical_point_to_cell(tab.visible_bounds.center());
+            MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }
+        };
+        let outline = ItemId::const_new::<4>();
+        let press = mouse(
+            ItemId::const_new::<1>(),
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        let drag = mouse(outline, MouseEventKind::Drag(MouseButton::Left));
+        app.handle_mouse_at(press, Duration::ZERO).unwrap();
+        app.handle_mouse_at(drag, Duration::ZERO).unwrap();
+        assert_eq!(app.dockspace().next_timer_deadline(), Some(Duration::ZERO));
+        assert!(!app.dockspace().item_location(outline).unwrap().active);
+
+        let mut events = [' ', 'q']
+            .map(|ch| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)))
+            .into_iter();
+        run_loop(
+            &mut terminal,
+            app,
+            |_| Ok(true),
+            || {
+                events
+                    .next()
+                    .ok_or_else(|| io::Error::other("unexpected extra event read"))
+            },
+        )
+        .unwrap();
+        assert!(buffer_to_text(terminal.backend().buffer()).contains("- RatatuiDockApp"));
+    }
 }
