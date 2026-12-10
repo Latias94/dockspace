@@ -431,6 +431,13 @@ impl DockWorkspace {
         self.surface_geometries.remove(&surface);
         self.measured_tab_bars.remove(&surface);
         self.focused_nodes.remove(&surface);
+        if self
+            .resize_hover
+            .as_ref()
+            .is_some_and(|hover| hover.instance == instance)
+        {
+            self.resize_hover = None;
+        }
     }
 
     fn report_window_error(

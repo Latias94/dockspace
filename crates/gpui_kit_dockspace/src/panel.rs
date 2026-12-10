@@ -25,7 +25,7 @@ pub trait DockPanel: Render + 'static {
     fn title_text(&self, cx: &App) -> SharedString;
 
     /// Arbitrary GPUI title element rendered inside native `gpui-component` tab bars
-    /// (supports icons, dirty dots, badges, or rich inline labels).
+    /// (supports icons, badges, or rich inline labels).
     fn title(&self, _window: &Window, cx: &App) -> AnyElement {
         self.title_text(cx).into_any_element()
     }
@@ -55,6 +55,11 @@ pub trait DockPanel: Render + 'static {
     /// Whether this panel displays a close affordance and can be closed by the user.
     fn closable(&self, _cx: &App) -> bool {
         true
+    }
+
+    /// Whether the default skin should show an unsaved-changes dot in the tab's close slot.
+    fn is_dirty(&self, _cx: &App) -> bool {
+        false
     }
 
     /// Whether this panel's tab container may be temporarily zoomed.
@@ -128,6 +133,11 @@ pub trait DockPanelView: 'static {
     /// Whether the panel allows user close.
     fn closable(&self, cx: &App) -> bool;
 
+    /// Whether this panel has unsaved changes.
+    fn is_dirty(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// Whether the panel allows zooming.
     fn zoomable(&self, cx: &App) -> bool;
 
@@ -186,6 +196,10 @@ impl<P: DockPanel> DockPanelView for EntityPanelView<P> {
 
     fn closable(&self, cx: &App) -> bool {
         self.entity.read(cx).closable(cx)
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.entity.read(cx).is_dirty(cx)
     }
 
     fn zoomable(&self, cx: &App) -> bool {
@@ -250,6 +264,12 @@ impl DockPanelHandle {
     #[must_use]
     pub fn title(&self, window: &Window, cx: &App) -> AnyElement {
         self.0.title(window, cx)
+    }
+
+    /// Whether this panel has unsaved changes.
+    #[must_use]
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.0.is_dirty(cx)
     }
 
     /// Optional compact tab icon.

@@ -5,6 +5,8 @@ use gpui::{
     Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, WindowId, div,
 };
+#[cfg(feature = "native-multiview")]
+use gpui_kit::component::{ActiveTheme as _, Theme};
 
 use crate::element::DockspaceElement;
 use crate::panel::DockPanelHandle;
@@ -21,7 +23,17 @@ pub struct DockSurfaceView {
     instance: Option<SurfaceInstance>,
     focus_handle: FocusHandle,
     _subscription: Subscription,
-    window_subscriptions: Option<(WindowId, Subscription, Subscription, Subscription)>,
+    window_subscriptions: Option<(
+        WindowId,
+        Subscription,
+        Subscription,
+        Subscription,
+        Subscription,
+    )>,
+    #[cfg(feature = "native-multiview")]
+    _theme_subscription: Subscription,
+    #[cfg(feature = "native-multiview")]
+    native_titlebar_theme: Option<(WindowId, bool)>,
 }
 
 impl DockSurfaceView {
@@ -59,6 +71,10 @@ impl DockSurfaceView {
             focus_handle: cx.focus_handle().tab_stop(false),
             _subscription: subscription,
             window_subscriptions: None,
+            #[cfg(feature = "native-multiview")]
+            _theme_subscription: cx.observe_global::<Theme>(|_, cx| cx.notify()),
+            #[cfg(feature = "native-multiview")]
+            native_titlebar_theme: None,
         }
     }
 
@@ -114,8 +130,39 @@ impl Render for DockSurfaceView {
             let visibility = cx.observe_window_visibility(window, |view, _, window, cx| {
                 view.record_viewport_placement(window, cx);
             });
-            self.window_subscriptions = Some((window_id, activation, bounds, visibility));
+            let focus_lost = cx.on_focus_lost(window, |view, window, cx| {
+                if window.focus_lost_restore_target(cx).as_ref() == Some(&view.focus_handle)
+                    && window
+                        .focused(cx)
+                        .is_some_and(|focus| !focus.is_rendered(window))
+                {
+                    // Keep the surface on the keyboard dispatch path when its focused pane closes.
+                    let scope = view.focus_handle.clone();
+                    window.defer(cx, move |window, cx| {
+                        if !window.has_active_prompt()
+                            && window
+                                .focused(cx)
+                                .is_none_or(|focus| !focus.is_rendered(window))
+                        {
+                            window.focus(&scope, cx);
+                        }
+                    });
+                }
+            });
+            self.window_subscriptions =
+                Some((window_id, activation, bounds, visibility, focus_lost));
             self.record_viewport_placement(window, cx);
+        }
+
+        #[cfg(feature = "native-multiview")]
+        {
+            let dark = cx.theme().mode.is_dark();
+            if self.native_titlebar_theme != Some((window_id, dark))
+                && let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+            {
+                dockspace_os::set_window_dark_mode(handle, dark);
+                self.native_titlebar_theme = Some((window_id, dark));
+            }
         }
 
         // DockspaceElement registers the focus scope passively. A Div tracking focus would take

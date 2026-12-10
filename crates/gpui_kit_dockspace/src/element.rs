@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use dockspace::{
     ActiveResizeTarget, CloseScope, DockSide, DragSource, FloatingId, ItemId, JunctionId,
-    LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedFloating, SolvedTree, SplitterId,
-    SurfaceId, SurfaceKind, TabKey,
+    LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedFloating, SolvedOverlay, SolvedTree,
+    SplitterId, SurfaceId, SurfaceKind, TabDwellIndicator, TabKey,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
@@ -90,6 +90,13 @@ struct OwnedJunctionHitbox {
 }
 
 #[derive(Clone)]
+struct PaneHitbox {
+    node: NodeId,
+    floating_owner: Option<FloatingId>,
+    hitbox: Hitbox,
+}
+
+#[derive(Clone)]
 struct SurfaceChrome {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
@@ -100,10 +107,9 @@ struct SurfaceChrome {
     detached_panel: Option<EntityId>,
     focused_node: Option<NodeId>,
     hovered_tab: Option<(NodeId, TabKey)>,
+    hovered_tab_dwell: Option<TabDwellIndicator>,
     active_drag_source: Option<DragSource>,
-    hovered_splitter: Option<SplitterId>,
-    hovered_junction: Option<JunctionId>,
-    hovered_edge_dock: Option<DockSide>,
+    resize_hover: Option<ActiveResizeTarget>,
     active_resize: Option<ActiveResizeTarget>,
     floating_border_width: Pixels,
 }
@@ -112,6 +118,7 @@ struct SurfaceChrome {
 struct TreeGeometry {
     splitters: Vec<OwnedSplitterHitbox>,
     junctions: Vec<OwnedJunctionHitbox>,
+    panes: Vec<PaneHitbox>,
     tab_bars: Vec<MeasuredTabBar>,
 }
 
@@ -151,7 +158,8 @@ pub struct DockspacePrepaintState {
     junction_hitboxes: Vec<OwnedJunctionHitbox>,
     edge_handle_hitboxes: Vec<(DockSide, Hitbox)>,
     floating_hitboxes: Vec<FloatingHitboxes>,
-    motion_active: bool,
+    pane_hitboxes: Vec<PaneHitbox>,
+    needs_animation_frame: bool,
 }
 
 fn prepaint_mounted(
@@ -195,6 +203,36 @@ fn cursor_for_resize_edge(edge: ResizeEdge) -> CursorStyle {
         ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
         ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
     }
+}
+
+fn resize_target_under_pointer(
+    surface: SurfaceId,
+    junctions: &[OwnedJunctionHitbox],
+    splitters: &[OwnedSplitterHitbox],
+    edges: &[(DockSide, Hitbox)],
+    hovered: impl Fn(&Hitbox) -> bool,
+) -> Option<ActiveResizeTarget> {
+    junctions
+        .iter()
+        .rev()
+        .find(|junction| hovered(&junction.hitbox))
+        .map(|junction| ActiveResizeTarget::Junction(junction.id.clone()))
+        .or_else(|| {
+            splitters
+                .iter()
+                .rev()
+                .find(|splitter| hovered(&splitter.hitbox))
+                .map(|splitter| ActiveResizeTarget::Splitter(splitter.id))
+        })
+        .or_else(|| {
+            edges
+                .iter()
+                .find(|(_, hitbox)| hovered(hitbox))
+                .map(|(side, _)| ActiveResizeTarget::EdgeDock {
+                    surface,
+                    side: *side,
+                })
+        })
 }
 
 fn build_tree_layers(
@@ -295,6 +333,9 @@ fn build_tree_layers(
                     hovered_tab: chrome
                         .hovered_tab
                         .and_then(|(node, key)| (node == tabs.node).then_some(key)),
+                    hovered_tab_dwell: chrome
+                        .hovered_tab_dwell
+                        .filter(|dwell| dwell.tabs_node == tabs.node),
                     active_drag_source: chrome.active_drag_source,
                     collapsible_edge_dock,
                     scroll_handle,
@@ -363,13 +404,21 @@ fn build_tree_layers(
             skin.render_missing_panel(pane.item, cx)
         };
         layers.mount(pane_el, layout_bounds, clip_bounds, window, cx);
+        // Register after the pane's widgets so their own hitboxes cannot block pane focus.
+        // Later siblings, floating frames and root overlays can still occlude this probe.
+        layers.geometry.panes.push(PaneHitbox {
+            node: pane.tabs_node.unwrap_or(pane.node),
+            floating_owner,
+            hitbox: window.insert_hitbox(clip_bounds, HitboxBehavior::Normal),
+        });
     }
 
     // 3. Split / Grid dividers.
     for sp in &tree.splitters {
         let hit_bounds = logical_to_bounds(sp.hit_bounds, origin);
-        let hovered = chrome.hovered_splitter == Some(sp.id);
-        let active = chrome.active_resize == Some(ActiveResizeTarget::Splitter(sp.id));
+        let target = ActiveResizeTarget::Splitter(sp.id);
+        let hovered = chrome.resize_hover.as_ref() == Some(&target);
+        let active = chrome.active_resize.as_ref() == Some(&target);
         let el = skin.render_splitter(sp, hovered, active, cx);
         layers.mount(el, hit_bounds, hit_bounds, window, cx);
         if sp.operable {
@@ -385,7 +434,8 @@ fn build_tree_layers(
     // 4. Multi-arm orthogonal junctions.
     for j in &tree.junctions {
         let hit_bounds = logical_to_bounds(j.hit_bounds, origin);
-        let hovered = chrome.hovered_junction.as_ref() == Some(&j.id);
+        let hovered =
+            matches!(&chrome.resize_hover, Some(ActiveResizeTarget::Junction(id)) if id == &j.id);
         let active =
             matches!(&chrome.active_resize, Some(ActiveResizeTarget::Junction(id)) if id == &j.id);
         let el = skin.render_junction(j, hovered, active, cx);
@@ -470,6 +520,7 @@ fn build_floating_layer(
     let geometry = std::mem::take(&mut *geometry.borrow_mut());
     layers.geometry.splitters.extend(geometry.splitters);
     layers.geometry.junctions.extend(geometry.junctions);
+    layers.geometry.panes.extend(geometry.panes);
     layers.geometry.tab_bars.extend(geometry.tab_bars);
 
     let mut edge_hitboxes = Vec::with_capacity(8);
@@ -563,10 +614,13 @@ impl Element for DockspaceElement {
                 detached_panel: ws.live_preview_entity(),
                 focused_node: ws.focused_node(self.surface),
                 hovered_tab: ws.hovered_tab(),
+                hovered_tab_dwell: solved
+                    .as_ref()
+                    .and_then(|layout| layout.overlay.as_ref()?.hovered_tab_dwell),
                 active_drag_source: ws.dockspace().active_drag_source(),
-                hovered_splitter: ws.hovered_splitter(),
-                hovered_junction: ws.hovered_junction(),
-                hovered_edge_dock: ws.hovered_edge_dock(self.surface),
+                resize_hover: instance
+                    .and_then(|instance| ws.resize_hover(instance))
+                    .cloned(),
                 active_resize: ws.dockspace().active_resize_target(),
                 floating_border_width: px(
                     ws.dockspace().config().floating_border_width.max(0.0) as f32
@@ -579,11 +633,15 @@ impl Element for DockspaceElement {
         let mut layers = Layers::default();
         let mut edge_handle_hitboxes = Vec::new();
         let mut floating_hitboxes = Vec::new();
-        let motion_active = solved.as_ref().is_some_and(|layout| layout.motion_active);
+        let needs_animation_frame = solved.as_ref().is_some_and(|layout| layout.motion_active)
+            || (!cx.reduce_motion()
+                && chrome
+                    .hovered_tab_dwell
+                    .is_some_and(|dwell| dwell.progress < 1.0));
         let origin = bounds.origin;
         let skin = &chrome.skin;
 
-        if let Some(layout) = solved {
+        if let Some(mut layout) = solved {
             // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
             // any panel, skin, or overlay can occlude it.
             drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
@@ -623,12 +681,12 @@ impl Element for DockspaceElement {
 
                 if let Some(handle_rect) = dock.resize_handle {
                     let hb_bounds = logical_to_bounds(handle_rect, origin);
-                    let hovered = chrome.hovered_edge_dock == Some(dock.side);
-                    let active = chrome.active_resize
-                        == Some(ActiveResizeTarget::EdgeDock {
-                            surface: self.surface,
-                            side: dock.side,
-                        });
+                    let target = ActiveResizeTarget::EdgeDock {
+                        surface: self.surface,
+                        side: dock.side,
+                    };
+                    let hovered = chrome.resize_hover.as_ref() == Some(&target);
+                    let active = chrome.active_resize.as_ref() == Some(&target);
                     let handle = skin.render_edge_dock_handle(dock, hovered, active, cx);
                     layers.mount(handle, hb_bounds, hb_bounds, window, cx);
                     let hitbox = window.insert_hitbox(hb_bounds, HitboxBehavior::Normal);
@@ -636,14 +694,60 @@ impl Element for DockspaceElement {
                 }
             }
 
+            let mut preview_layer = None;
+            let foreground = layout.overlay.as_mut().map(|overlay| {
+                let (drag_source, drag_title, pointer_pos, drag_modifiers) =
+                    self.workspace.read(cx).overlay_drag(self.surface, cx);
+                if let Some(rect) = overlay.drop_preview.take() {
+                    let preview = SolvedOverlay {
+                        drop_preview: Some(rect),
+                        target_floating: overlay.target_floating,
+                        is_external_drag: overlay.is_external_drag,
+                        drop_allowed: overlay.drop_allowed,
+                        ..SolvedOverlay::default()
+                    };
+                    let element = skin.render_drop_preview(
+                        OverlayRenderContext {
+                            surface: self.surface,
+                            drag_source,
+                            drag_title: drag_title.clone(),
+                            pointer_pos: None,
+                            drag_modifiers,
+                            overlay: &preview,
+                            measured_tab_gap_x: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    preview_layer = Some((preview.target_floating, element));
+                }
+                OverlayRenderContext {
+                    surface: self.surface,
+                    drag_source,
+                    drag_title,
+                    pointer_pos,
+                    drag_modifiers,
+                    overlay,
+                    measured_tab_gap_x: None,
+                }
+            });
+            if let Some((_, preview)) = preview_layer.take_if(|(owner, _)| owner.is_none()) {
+                layers.mount(preview, bounds, bounds, window, cx);
+            }
+
             for floating in &layout.contained {
                 let floating = build_floating_layer(&chrome, floating, &mut layers, window, cx);
                 drop_hitboxes.push(floating.drop_hitbox.clone());
+                if let Some((_, preview)) =
+                    preview_layer.take_if(|(owner, _)| *owner == Some(floating.id))
+                {
+                    layers.mount(preview, bounds, bounds, window, cx);
+                }
                 floating_hitboxes.push(floating);
             }
 
-            if let Some(overlay) = &layout.overlay {
-                let measured_tab_gap_x = overlay.tab_gap.and_then(|gap| {
+            if let Some(mut foreground) = foreground {
+                foreground.measured_tab_gap_x = foreground.overlay.tab_gap.and_then(|gap| {
                     layers
                         .geometry
                         .tab_bars
@@ -651,21 +755,7 @@ impl Element for DockspaceElement {
                         .find(|bar| bar.node == gap.tabs_node)
                         .and_then(|bar| bar.measured_gap_x(gap.index))
                 });
-                let (drag_source, drag_title, pointer_pos, drag_modifiers) =
-                    self.workspace.read(cx).overlay_drag(self.surface, cx);
-                let element = skin.render_overlay(
-                    OverlayRenderContext {
-                        surface: self.surface,
-                        drag_source,
-                        drag_title,
-                        pointer_pos,
-                        drag_modifiers,
-                        overlay,
-                        measured_tab_gap_x,
-                    },
-                    window,
-                    cx,
-                );
+                let element = skin.render_overlay(foreground, window, cx);
                 layers.mount(element, bounds, bounds, window, cx);
             }
         }
@@ -673,6 +763,7 @@ impl Element for DockspaceElement {
         let TreeGeometry {
             splitters,
             junctions,
+            panes,
             tab_bars,
         } = layers.geometry;
         if let Some(instance) = instance {
@@ -688,7 +779,8 @@ impl Element for DockspaceElement {
             junction_hitboxes: junctions,
             edge_handle_hitboxes,
             floating_hitboxes,
-            motion_active,
+            pane_hitboxes: panes,
+            needs_animation_frame,
         }
     }
 
@@ -711,15 +803,48 @@ impl Element for DockspaceElement {
         // `DockspaceElement`'s own ancestor dispatch node (where `self.focus_handle` was set in
         // `prepaint`), rather than whichever leaf child painted last.
         let ws_key = self.workspace.clone();
+        let focus_scope = self.focus_handle.clone();
         window.on_key_event(move |ev: &KeyDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture
-                && ev.keystroke.key == "escape"
-                && ws_key.read(cx).matches_window(instance, window)
-            {
+            if !ws_key.read(cx).matches_window(instance, window) {
+                return;
+            }
+            if phase == DispatchPhase::Capture && ev.keystroke.key == "escape" {
                 let cancelled = ws_key.update(cx, DockWorkspace::cancel_active_gestures);
                 if cancelled {
                     cx.stop_propagation();
                 }
+                return;
+            }
+            let modifiers = ev.keystroke.modifiers;
+            if phase != DispatchPhase::Bubble
+                || !modifiers.control
+                || modifiers.alt
+                || modifiers.platform
+                || modifiers.function
+                || !matches!(ev.keystroke.key.as_str(), "tab" | "w")
+                || ws_key.read(cx).has_active_gesture()
+                || window.has_active_prompt()
+                || window.context_stack().iter().any(|ctx| {
+                    ["Input", "Dialog", "Sheet", "PopupMenu"]
+                        .iter()
+                        .any(|key| ctx.contains(key))
+                })
+            {
+                return;
+            }
+            let handled = ws_key.update(cx, |ws, cx| match ev.keystroke.key.as_str() {
+                "tab" => ws.cycle_focused_tab(surface, if modifiers.shift { -1 } else { 1 }, cx),
+                "w" if !modifiers.shift => ws.close_focused_tab(surface, window, cx),
+                _ => false,
+            });
+            if handled {
+                if let Some(scope) = &focus_scope
+                    && ev.keystroke.key == "tab"
+                {
+                    // Retain a keyboard target while the previous pane is being unmounted.
+                    window.focus(scope, cx);
+                }
+                cx.stop_propagation();
             }
         });
 
@@ -735,10 +860,34 @@ impl Element for DockspaceElement {
         });
 
         paint_children(&mut prepaint.children, window, cx);
+        if self
+            .workspace
+            .read(cx)
+            .resize_hover_target(instance)
+            .is_some_and(|target| {
+                Some(target)
+                    != resize_target_under_pointer(
+                        surface,
+                        &prepaint.junction_hitboxes,
+                        &prepaint.splitter_hitboxes,
+                        &prepaint.edge_handle_hitboxes,
+                        |hitbox| hitbox.is_hovered(window),
+                    )
+                    .as_ref()
+            })
+        {
+            // A new frame can occlude a pending or visible highlight without a mouse move.
+            let workspace = self.workspace.downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = workspace.update(cx, |ws, cx| ws.clear_resize_hover(instance, cx));
+            });
+        }
         let (owns_active_gesture, active_cursor) = {
             let ws = self.workspace.read(cx);
             let owns = ws.owns_gesture(instance);
-            let cursor = owns.then(|| ws.active_gesture_cursor()).flatten();
+            let cursor = (owns || ws.drag_pointer_on(surface))
+                .then(|| ws.active_gesture_cursor())
+                .flatten();
             (owns, cursor)
         };
         if self
@@ -769,7 +918,7 @@ impl Element for DockspaceElement {
         if let Some(cursor) = active_cursor {
             window.set_window_cursor_style(cursor);
         }
-        if prepaint.motion_active {
+        if prepaint.needs_animation_frame {
             window.request_animation_frame();
         }
 
@@ -778,15 +927,51 @@ impl Element for DockspaceElement {
         let splitters_down = prepaint.splitter_hitboxes.clone();
         let edges_down = prepaint.edge_handle_hitboxes.clone();
         let floats_down = prepaint.floating_hitboxes.clone();
+        let panes_down = prepaint.pane_hitboxes.clone();
+        let focus_scope = self.focus_handle.clone();
 
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
             if !ws_down.read(cx).matches_window(instance, window) {
                 return;
             }
-            if phase == DispatchPhase::Capture && ws_down.read(cx).has_active_gesture() {
-                ws_down.update(cx, DockWorkspace::cancel_active_gestures);
-                if ev.button != MouseButton::Left {
-                    cx.stop_propagation();
+            if phase == DispatchPhase::Capture {
+                if ws_down.read(cx).has_active_gesture() {
+                    ws_down.update(cx, DockWorkspace::cancel_active_gestures);
+                    if ev.button != MouseButton::Left {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if matches!(ev.button, MouseButton::Left | MouseButton::Right) {
+                    let front_float = floats_down
+                        .iter()
+                        .rev()
+                        .find(|frame| frame.frame_hitbox.bounds.contains(&ev.position))
+                        .map(|frame| frame.id);
+                    if let Some(pane) = panes_down.iter().rev().find(|pane| {
+                        pane.floating_owner == front_float
+                            && pane.hitbox.is_hovered_at(ev.position, window)
+                    }) {
+                        let changed =
+                            ws_down.update(cx, |ws, cx| ws.focus_pane(surface, pane.node, cx));
+                        let previous_focus = window.focused(cx);
+                        if let Some(scope) = &focus_scope
+                            && (changed
+                                || previous_focus
+                                    .as_ref()
+                                    .is_none_or(|focus| !scope.contains(focus, window)))
+                        {
+                            let scope = scope.clone();
+                            window.defer(cx, move |window, cx| {
+                                // A widget that took focus during this click keeps it.
+                                if window.focused(cx) == previous_focus
+                                    && !window.has_active_prompt()
+                                {
+                                    window.focus(&scope, cx);
+                                }
+                            });
+                        }
+                    }
                 }
                 return;
             }
@@ -946,36 +1131,19 @@ impl Element for DockspaceElement {
             let surface_unoccluded = hitbox_move
                 .iter()
                 .any(|hitbox| hitbox.is_hovered_at(pos, window));
-            let (hovered_splitter, hovered_junction, hovered_edge) = if surface_unoccluded {
-                let hovered_junction = junctions_move
-                    .iter()
-                    .find(|j| j.hitbox.is_hovered_at(pos, window))
-                    .map(|j| j.id.clone());
-                let hovered_splitter = if hovered_junction.is_none() {
-                    splitters_move
-                        .iter()
-                        .find(|s| s.hitbox.is_hovered_at(pos, window))
-                        .map(|s| s.id)
-                } else {
-                    None
-                };
-                let hovered_edge = edges_move
-                    .iter()
-                    .find(|(_, hb)| hb.is_hovered_at(pos, window))
-                    .map(|(side, _)| *side);
-                (hovered_splitter, hovered_junction, hovered_edge)
-            } else {
-                // Clear hover highlights immediately when cursor leaves surface or enters a modal/toolbar.
-                (None, None, None)
-            };
+            let resize_hover = resize_target_under_pointer(
+                surface,
+                &junctions_move,
+                &splitters_move,
+                &edges_move,
+                |hitbox| hitbox.bounds.contains(&pos) && hitbox.is_hovered_at(pos, window),
+            );
             ws_move.update(cx, |ws, cx| {
                 ws.handle_pointer_move(
-                    surface,
+                    instance,
                     pos,
                     ev.modifiers,
-                    hovered_splitter,
-                    hovered_junction,
-                    hovered_edge,
+                    resize_hover,
                     surface_unoccluded,
                     window,
                     cx,
@@ -986,13 +1154,16 @@ impl Element for DockspaceElement {
         let ws_exit = self.workspace.clone();
         window.on_mouse_event(move |ev: &MouseExitEvent, phase, window, cx| {
             let ws = ws_exit.read(cx);
-            if phase == DispatchPhase::Capture
-                && ws.owns_gesture(instance)
-                && ws.matches_window(instance, window)
-                && (ev.pressed_button != Some(MouseButton::Left)
-                    || ws.gesture_capture_lost(instance, window))
-            {
-                ws_exit.update(cx, DockWorkspace::cancel_active_gestures);
+            if phase == DispatchPhase::Capture && ws.matches_window(instance, window) {
+                let lost_gesture = ws.owns_gesture(instance)
+                    && (ev.pressed_button != Some(MouseButton::Left)
+                        || ws.gesture_capture_lost(instance, window));
+                ws_exit.update(cx, |ws, cx| {
+                    ws.clear_resize_hover(instance, cx);
+                    if lost_gesture {
+                        ws.cancel_active_gestures(cx);
+                    }
+                });
             }
         });
 

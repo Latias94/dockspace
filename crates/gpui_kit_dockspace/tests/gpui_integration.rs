@@ -16,9 +16,10 @@ use dockspace::{
 #[cfg(feature = "serde")]
 use dockspace::{ExternalKey, ItemKeyMap, UnknownKeyPolicy};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point,
+    px,
 };
 use gpui_kit_dockspace::{
     DockChromeSkin, DockPanel, DockSurfaceView, DockWorkspace, PopOutWindowCustomizer,
@@ -115,6 +116,457 @@ impl DockPanel for DemoPanel {
 fn logical_center(rect: LogicalRect, origin: Point<Pixels>) -> Point<Pixels> {
     let c = rect.center();
     point(origin.x + px(c.x() as f32), origin.y + px(c.y() as f32))
+}
+
+#[gpui_kit::test]
+fn pane_body_click_routes_tab_shortcuts_without_consuming_widget_clicks(cx: &mut TestAppContext) {
+    struct BodyPanel(Rc<Cell<usize>>);
+
+    impl Render for BodyPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.0.clone();
+            div()
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                    clicks.set(clicks.get() + 1);
+                    cx.stop_propagation();
+                })
+        }
+    }
+
+    impl DockPanel for BodyPanel {
+        fn title_text(&self, _: &App) -> SharedString {
+            "Clickable panel".into()
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let left = ItemId::const_new::<1>();
+    let first = ItemId::const_new::<2>();
+    let second = ItemId::const_new::<3>();
+    let third = ItemId::const_new::<4>();
+    let clicks = Rc::new(Cell::new(0));
+    let token = Rc::new(Cell::new(None));
+    let workspace = cx.update(|cx| {
+        let layout = DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::central_tabs([left]),
+                    DockNode::tabs([first, second, third]),
+                ],
+            )
+            .unwrap(),
+        );
+        let policy = DockPolicy::default().with_item_rule(
+            second,
+            ItemPolicyRule {
+                close: Some(ClosePolicy::Confirm),
+                ..ItemPolicyRule::default()
+            },
+        );
+        let workspace = DockWorkspace::new(layout, policy, cx).unwrap();
+        let editor = cx.new(|cx| DemoPanel::new("Editor", "Left pane", cx));
+        let body = cx.new(|_| BodyPanel(clicks.clone()));
+        let confirm = cx.new(|cx| {
+            let mut panel = DemoPanel::new("Confirm", "Right pane", cx);
+            panel.defer_close = true;
+            panel.last_token = token.clone();
+            panel
+        });
+        let other = cx.new(|cx| DemoPanel::new("Other", "Right pane", cx));
+        workspace.update(cx, |ws, cx| {
+            ws.register_panel(left, editor, cx);
+            ws.register_panel(first, body, cx);
+            ws.register_panel(second, confirm, cx);
+            ws.register_panel(third, other, cx);
+        });
+        workspace
+    });
+    let window = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| workspace.update(cx, |ws, cx| ws.activate_item(left, cx).unwrap()));
+    vcx.run_until_parked();
+
+    let target = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let pane = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .all_panes()
+            .find(|pane| pane.item == first)
+            .unwrap();
+        logical_center(pane.clip_bounds, ws.surface_origin(MAIN_SURFACE).unwrap())
+    });
+    vcx.simulate_mouse_down(target, MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(target, MouseButton::Right, Modifiers::none());
+    assert_eq!(clicks.get(), 1);
+    vcx.simulate_keystrokes("ctrl-tab");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(second)
+            .unwrap()
+            .active
+    }));
+    vcx.simulate_keystrokes("ctrl-shift-tab");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(first)
+            .unwrap()
+            .active
+    }));
+    vcx.simulate_keystrokes("ctrl-tab ctrl-w");
+    vcx.run_until_parked();
+    let token = token
+        .get()
+        .expect("keyboard close must request confirmation");
+    assert!(vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(second)
+            .is_some()
+    }));
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(matches!(
+                ws.resolve_close(token, CloseDecision::Approve, cx),
+                CloseResolution::Completed { .. }
+            ));
+        });
+    });
+    vcx.run_until_parked();
+    let first_is_active = |_: &mut Window, cx: &mut App| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(first)
+            .unwrap()
+            .active
+    };
+    let was_active = vcx.update(first_is_active);
+    vcx.simulate_keystrokes("ctrl-tab");
+    vcx.run_until_parked();
+    assert_ne!(
+        vcx.update(first_is_active),
+        was_active,
+        "tab shortcuts must still work after the focused panel closes"
+    );
+}
+
+#[gpui_kit::test]
+fn splitter_highlight_waits_and_cancels_but_active_resize_is_immediate(cx: &mut TestAppContext) {
+    struct SurfaceWithCover {
+        surface: Entity<DockSurfaceView>,
+        covered: Rc<Cell<bool>>,
+    }
+
+    impl Render for SurfaceWithCover {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.surface.clone())
+                .children(
+                    self.covered
+                        .get()
+                        .then(|| div().absolute().inset_0().occlude()),
+                )
+        }
+    }
+
+    struct SplitterSkin(Rc<Cell<(bool, bool)>>);
+
+    impl DockChromeSkin for SplitterSkin {
+        fn render_splitter(
+            &self,
+            _: &dockspace::SolvedSplitter,
+            hovered: bool,
+            active: bool,
+            _: &App,
+        ) -> AnyElement {
+            self.0.set((hovered, active));
+            div().into_any_element()
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let left = ItemId::const_new::<1>();
+    let right = ItemId::const_new::<2>();
+    let highlight = Rc::new(Cell::new((false, false)));
+    let workspace = cx.update(|cx| {
+        let layout = DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::central_tabs([left]), DockNode::tabs([right])],
+            )
+            .unwrap(),
+        );
+        let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        workspace.update(cx, |ws, cx| {
+            ws.set_skin(SplitterSkin(highlight.clone()), cx);
+        });
+        workspace
+    });
+    let covered = Rc::new(Cell::new(false));
+    let window = cx.add_window(|_, cx| SurfaceWithCover {
+        surface: cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)),
+        covered: covered.clone(),
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let splitter = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let bounds = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .main
+            .as_ref()
+            .unwrap()
+            .splitters[0]
+            .hit_bounds;
+        logical_center(bounds, ws.surface_origin(MAIN_SURFACE).unwrap())
+    });
+    let away = point(splitter.x + px(40.0), splitter.y);
+    let move_to = |vcx: &mut VisualTestContext, position| {
+        vcx.simulate_mouse_move(position, None, Modifiers::none());
+        vcx.run_until_parked();
+    };
+    let advance = |vcx: &mut VisualTestContext, ms| {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        vcx.run_until_parked();
+    };
+    move_to(&mut vcx, splitter);
+    advance(&mut vcx, 129);
+    assert_eq!(highlight.get(), (false, false));
+    move_to(&mut vcx, away);
+    advance(&mut vcx, 130);
+    assert_eq!(highlight.get(), (false, false));
+
+    let set_covered = |vcx: &mut VisualTestContext, value| {
+        covered.set(value);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+    };
+    move_to(&mut vcx, splitter);
+    advance(&mut vcx, 100);
+    set_covered(&mut vcx, true);
+    set_covered(&mut vcx, false);
+    advance(&mut vcx, 30);
+    assert_eq!(highlight.get(), (false, false));
+
+    move_to(&mut vcx, splitter);
+    advance(&mut vcx, 130);
+    assert_eq!(highlight.get(), (true, false));
+    set_covered(&mut vcx, true);
+    assert_eq!(highlight.get(), (false, false));
+    set_covered(&mut vcx, false);
+
+    move_to(&mut vcx, splitter);
+    advance(&mut vcx, 130);
+    assert_eq!(highlight.get(), (true, false));
+    move_to(&mut vcx, away);
+    assert_eq!(highlight.get(), (false, false));
+
+    vcx.simulate_mouse_down(splitter, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(highlight.get().1);
+}
+
+#[gpui_kit::test]
+fn drop_preview_paints_above_its_target_but_below_higher_floats(cx: &mut TestAppContext) {
+    use dockspace::{DragModifiers, DragSource, DragUpdate, LayoutMetrics, LogicalPoint};
+    use gpui_kit_dockspace::{FloatingChromeContext, OverlayRenderContext};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Layer {
+        DropPreview,
+        Float(FloatingId),
+        Foreground,
+    }
+
+    struct LayerSkin(Rc<RefCell<Vec<Layer>>>);
+
+    impl LayerSkin {
+        fn marker(&self, layer: Layer) -> AnyElement {
+            let order = self.0.clone();
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |_, (), _, _| order.borrow_mut().push(layer),
+            )
+            .size_full()
+            .into_any_element()
+        }
+    }
+
+    impl DockChromeSkin for LayerSkin {
+        fn render_floating_frame(
+            &self,
+            ctx: FloatingChromeContext<'_>,
+            content: AnyElement,
+            _: &App,
+        ) -> AnyElement {
+            let id = ctx.floating.id;
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(self.marker(Layer::Float(id))),
+                )
+                .child(content)
+                .into_any_element()
+        }
+
+        fn render_overlay(
+            &self,
+            ctx: OverlayRenderContext<'_>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> AnyElement {
+            if ctx.overlay.drop_preview.is_some() {
+                assert!(ctx.pointer_pos.is_none());
+                assert!(ctx.overlay.tab_gap.is_none());
+                assert_eq!(ctx.overlay.guide_clusters.as_slice(), &[]);
+                assert!(ctx.overlay.floating_preview.is_none());
+                self.marker(Layer::DropPreview)
+            } else {
+                self.marker(Layer::Foreground)
+            }
+        }
+    }
+
+    struct Metrics;
+    impl LayoutMetrics for Metrics {}
+
+    cx.update(gpui_kit::init);
+    let source = ItemId::const_new::<1>();
+    let other = ItemId::const_new::<2>();
+    let rear = FloatingId::const_new::<1>();
+    let front = FloatingId::const_new::<2>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([source, other])),
+    )
+    .with_floating(FloatingSpec::new(
+        rear,
+        DockRoot::new(
+            RootId::const_new::<10>(),
+            DockNode::tabs([ItemId::const_new::<3>()]),
+        ),
+        LogicalRect::new(110.0, 100.0, 300.0, 250.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        front,
+        DockRoot::new(
+            RootId::const_new::<11>(),
+            DockNode::tabs([ItemId::const_new::<4>()]),
+        ),
+        LogicalRect::new(270.0, 140.0, 300.0, 250.0).unwrap(),
+    ));
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let workspace = cx.update(|cx| {
+        let workspace = DockWorkspace::new(
+            DockLayout::new([surface]).unwrap(),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap();
+        workspace.update(cx, |ws, cx| ws.set_skin(LayerSkin(order.clone()), cx));
+        workspace
+    });
+    let window = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        for (x, expected, expected_order) in [
+            (
+                45.0,
+                None,
+                [
+                    Layer::DropPreview,
+                    Layer::Float(rear),
+                    Layer::Float(front),
+                    Layer::Foreground,
+                ],
+            ),
+            (
+                190.0,
+                Some(rear),
+                [
+                    Layer::Float(rear),
+                    Layer::DropPreview,
+                    Layer::Float(front),
+                    Layer::Foreground,
+                ],
+            ),
+            (
+                340.0,
+                Some(front),
+                [
+                    Layer::Float(rear),
+                    Layer::Float(front),
+                    Layer::DropPreview,
+                    Layer::Foreground,
+                ],
+            ),
+        ] {
+            workspace.update(cx, |ws, cx| {
+                let bounds = ws.last_layout(MAIN_SURFACE).unwrap().bounds;
+                let direction = ws.direction();
+                let dockspace = ws.dockspace_mut();
+                let tabs = dockspace.item_location(source).unwrap().node;
+                dockspace
+                    .begin_drag(
+                        DragSource::Tab {
+                            tabs,
+                            key: TabKey::Item(source),
+                        },
+                        LogicalPoint::ZERO,
+                        None,
+                    )
+                    .unwrap();
+                dockspace
+                    .update_drag(
+                        &DragUpdate {
+                            surface: Some(MAIN_SURFACE),
+                            local_pos: Some(LogicalPoint::new(x, 205.0).unwrap()),
+                            surface_bounds: Some(bounds),
+                            direction,
+                            tab_slot: None,
+                            modifiers: DragModifiers::default(),
+                            now: std::time::Duration::ZERO,
+                            desktop: None,
+                        },
+                        &Metrics,
+                    )
+                    .unwrap();
+                ws.flush_effects(cx);
+            });
+            order.borrow_mut().clear();
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let layout = workspace.read(cx).last_layout(MAIN_SURFACE).unwrap();
+            assert_eq!(layout.overlay.as_ref().unwrap().target_floating, expected);
+            assert_eq!(*order.borrow(), expected_order);
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -1664,10 +2116,26 @@ fn real_mouse_drag_over_inactive_tab_triggers_hover_dwell_activation(cx: &mut Te
         "inactive tab must wait for hover_tab_dwell before activating"
     );
 
-    // Advance GPUI's clock while delivering no animation frames or pointer events.
     vcx.run_until_parked();
     vcx.executor()
-        .advance_clock(std::time::Duration::from_millis(24));
+        .advance_clock(std::time::Duration::from_millis(12));
+    vcx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.run_until_parked();
+    let dwell = vcx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .last_layout(MAIN_SURFACE)
+            .and_then(|layout| layout.overlay.as_ref()?.hovered_tab_dwell)
+            .expect("inactive tab should show dwell progress with the pointer stationary")
+    });
+    assert_eq!(dwell.tab, TabKey::Item(right_inactive));
+    assert!((0.3..0.7).contains(&dwell.progress));
+
+    // The deadline still activates the tab without any additional frames or pointer events.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(12));
     vcx.run_until_parked();
     assert!(!vcx.update(|_, cx| {
         workspace

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution,
-    CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect, DockError,
-    DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource, DragStatus,
-    DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
+    ActiveResizeTarget, Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy,
+    CloseResolution, CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect,
+    DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource,
+    DragStatus, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection,
     LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect,
     ResizeEdge, RootId, SolvedOverlay, SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId,
@@ -41,6 +41,19 @@ use surface_windows::{LivePreviewMount, SurfaceWindowState};
 
 /// Minimum pointer travel in logical pixels before a tab or pane press becomes a docking drag.
 const DRAG_THRESHOLD_PX: f32 = 5.0;
+const RESIZE_HOVER_DELAY: Duration = Duration::from_millis(130);
+
+#[derive(Default)]
+struct SurfaceFocus {
+    node: Option<NodeId>,
+    observed_panel_focus: Option<(FocusHandle, NodeId)>,
+}
+
+struct ResizeHover {
+    instance: SurfaceInstance,
+    target: ActiveResizeTarget,
+    timer: Option<Task<()>>,
+}
 
 #[derive(Clone)]
 struct PendingDrag {
@@ -284,7 +297,7 @@ pub struct DockWorkspace {
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
-    focused_nodes: BTreeMap<SurfaceId, NodeId>,
+    focused_nodes: BTreeMap<SurfaceId, SurfaceFocus>,
     hovered_tab: Option<(NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
     pending_drag: Option<PendingDrag>,
@@ -295,10 +308,9 @@ pub struct DockWorkspace {
     active_drag_title: SharedString,
     active_drag_modifiers: DragModifiers,
     drag_pointer: Option<(SurfaceId, Point<Pixels>)>,
+    drag_drop_allowed: bool,
     last_pointer_state: Option<(SurfaceInstance, Point<Pixels>)>,
-    hovered_splitter: Option<SplitterId>,
-    hovered_junction: Option<JunctionId>,
-    hovered_edge_dock: Option<(SurfaceId, DockSide)>,
+    resize_hover: Option<ResizeHover>,
     close_plan_handler: Option<ClosePlanHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
     external_drag_pointer: Option<ExternalDragPointer>,
@@ -412,10 +424,9 @@ impl DockWorkspace {
                 active_drag_title: SharedString::default(),
                 active_drag_modifiers: DragModifiers::default(),
                 drag_pointer: None,
+                drag_drop_allowed: true,
                 last_pointer_state: None,
-                hovered_splitter: None,
-                hovered_junction: None,
-                hovered_edge_dock: None,
+                resize_hover: None,
                 close_plan_handler: None,
                 external_drop_handler: None,
                 external_drag_pointer: None,
@@ -835,7 +846,7 @@ impl DockWorkspace {
     ) -> Result<bool, DockError> {
         let changed = self.dockspace.activate_item(item)?;
         if let Some(loc) = self.dockspace.item_location(item) {
-            self.focused_nodes.insert(loc.surface, loc.node);
+            self.focused_nodes.entry(loc.surface).or_default().node = Some(loc.node);
             self.reveal_tab_in_scroll(loc.node, TabKey::Item(item));
         }
         self.sync_and_notify(cx);
@@ -852,8 +863,87 @@ impl DockWorkspace {
                 .and_then(|&item| self.dockspace.item_location(item).map(|loc| loc.surface)),
         };
         if let Some(surface) = surface {
-            self.focused_nodes.insert(surface, tabs_node);
+            self.focused_nodes.entry(surface).or_default().node = Some(tabs_node);
         }
+    }
+
+    pub(crate) fn cycle_focused_tab(
+        &mut self,
+        surface: SurfaceId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tabs) = self.focused_tabs(surface) else {
+            return false;
+        };
+        let node = tabs.node;
+        let previous = self.dockspace.tabs_members(node).and_then(|members| {
+            members
+                .into_iter()
+                .find(|member| member.selected)
+                .map(|member| member.key)
+        });
+        let Ok(Some(key)) = self.dockspace.cycle_tab(node, delta) else {
+            return false;
+        };
+        if Some(key) == previous {
+            return false;
+        }
+        self.reveal_tab_in_scroll(node, key);
+        self.sync_and_notify(cx);
+        true
+    }
+
+    pub(crate) fn close_focused_tab(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(member) = self
+            .focused_tabs(surface)
+            .and_then(|tabs| self.dockspace.tabs_members(tabs.node))
+            .and_then(|members| {
+                members
+                    .into_iter()
+                    .find(|member| member.visible && member.selected)
+            })
+        else {
+            return false;
+        };
+        self.request_close_tab_key(member.key, window, cx);
+        true
+    }
+
+    /// Moves a tab into a new container in `zone` and requests focus for the moved tab.
+    pub fn split_tab(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        zone: DropZone,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, DockError> {
+        let changed = self.dockspace.split_tab(tabs_node, key, zone)?;
+        if changed {
+            let item = match key {
+                TabKey::Item(item) => Some(item),
+                TabKey::Layout(node) => {
+                    self.dockspace
+                        .items_in_node(node)
+                        .into_iter()
+                        .find(|&item| {
+                            self.dockspace
+                                .item_location(item)
+                                .is_some_and(|loc| loc.active)
+                        })
+                }
+            };
+            if let Some(loc) = item.and_then(|item| self.dockspace.item_location(item)) {
+                self.focused_nodes.entry(loc.surface).or_default().node = Some(loc.node);
+            }
+            self.sync_and_notify(cx);
+        }
+        Ok(changed)
     }
 
     /// Returns whether live cross-window OS tear-off is supported on the current runtime platform.
@@ -1271,6 +1361,20 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_tab_batch(tabs_node, anchor, true, window, cx);
+    }
+
+    /// Requests closing every visible closable tab in `tabs_node`.
+    pub fn close_all_tabs(
+        &mut self,
+        tabs_node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(members) = self.dockspace.tabs_members(tabs_node) {
+            for member in members.into_iter().filter(|member| member.visible) {
+                self.request_close_tab_key(member.key, window, cx);
+            }
+        }
     }
 
     fn close_tab_batch(
@@ -1832,6 +1936,7 @@ impl DockWorkspace {
         self.active_floating_move = None;
         self.active_resize_cursor = None;
         self.drag_pointer = None;
+        self.drag_drop_allowed = true;
         self.last_pointer_state = None;
         self.active_drag_modifiers = DragModifiers::default();
         self.active_drag_title = SharedString::default();
@@ -1840,9 +1945,7 @@ impl DockWorkspace {
     fn reset_interaction_state(&mut self) {
         self.cancel_gestures();
         self.hovered_tab = None;
-        self.hovered_splitter = None;
-        self.hovered_junction = None;
-        self.hovered_edge_dock = None;
+        self.resize_hover = None;
         self.measured_tab_bars.clear();
     }
 
@@ -1893,7 +1996,11 @@ impl DockWorkspace {
 
     pub(crate) fn active_gesture_cursor(&self) -> Option<CursorStyle> {
         if self.dockspace.is_dragging() {
-            Some(CursorStyle::ClosedHand)
+            Some(if self.drag_drop_allowed {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OperationNotAllowed
+            })
         } else if self.dockspace.is_resizing() {
             self.active_resize_cursor
         } else {
@@ -1901,8 +2008,36 @@ impl DockWorkspace {
         }
     }
 
+    pub(crate) fn drag_pointer_on(&self, surface: SurfaceId) -> bool {
+        self.drag_pointer
+            .is_some_and(|(target, _)| target == surface)
+    }
+
     pub(crate) fn focused_node(&self, surface: SurfaceId) -> Option<NodeId> {
-        self.focused_nodes.get(&surface).copied()
+        self.focused_nodes.get(&surface)?.node
+    }
+
+    fn focused_tabs(&self, surface: SurfaceId) -> Option<&SolvedTabs> {
+        let node = self.focused_node(surface)?;
+        self.last_layouts
+            .get(&surface)?
+            .all_tabs()
+            .find(|tabs| tabs.node == node)
+    }
+
+    pub(crate) fn focus_pane(
+        &mut self,
+        surface: SurfaceId,
+        node: NodeId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focus = self.focused_nodes.entry(surface).or_default();
+        if focus.node == Some(node) {
+            return false;
+        }
+        focus.node = Some(node);
+        cx.notify();
+        true
     }
 
     pub(crate) const fn hovered_tab(&self) -> Option<(NodeId, TabKey)> {
@@ -2046,17 +2181,72 @@ impl DockWorkspace {
         }
     }
 
-    pub(crate) fn hovered_splitter(&self) -> Option<SplitterId> {
-        self.hovered_splitter
+    pub(crate) fn resize_hover(&self, instance: SurfaceInstance) -> Option<&ActiveResizeTarget> {
+        let hover = self.resize_hover.as_ref()?;
+        (hover.instance == instance && hover.timer.is_none()).then_some(&hover.target)
     }
 
-    pub(crate) fn hovered_junction(&self) -> Option<JunctionId> {
-        self.hovered_junction.clone()
+    pub(crate) fn resize_hover_target(
+        &self,
+        instance: SurfaceInstance,
+    ) -> Option<&ActiveResizeTarget> {
+        let hover = self.resize_hover.as_ref()?;
+        (hover.instance == instance).then_some(&hover.target)
     }
 
-    pub(crate) fn hovered_edge_dock(&self, surface: SurfaceId) -> Option<DockSide> {
-        self.hovered_edge_dock
-            .and_then(|(s, side)| (s == surface).then_some(side))
+    fn update_resize_hover(
+        &mut self,
+        instance: SurfaceInstance,
+        target: Option<ActiveResizeTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .resize_hover
+            .as_ref()
+            .map(|hover| (hover.instance, &hover.target))
+            == target.as_ref().map(|target| (instance, target))
+        {
+            return;
+        }
+        let was_revealed = self
+            .resize_hover
+            .as_ref()
+            .is_some_and(|hover| hover.timer.is_none());
+        self.resize_hover = target.map(|target| {
+            let expected = target.clone();
+            let timer = cx.background_executor().timer(RESIZE_HOVER_DELAY);
+            let task = cx.spawn(async move |ws, cx| {
+                timer.await;
+                let _ = ws.update(cx, |ws, cx| {
+                    if ws.live_surface_instance(instance)
+                        && let Some(hover) = &mut ws.resize_hover
+                        && hover.instance == instance
+                        && hover.target == expected
+                    {
+                        hover.timer = None;
+                        cx.notify();
+                    }
+                });
+            });
+            ResizeHover {
+                instance,
+                target,
+                timer: Some(task),
+            }
+        });
+        if was_revealed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_resize_hover(&mut self, instance: SurfaceInstance, cx: &mut Context<Self>) {
+        if self
+            .resize_hover
+            .as_ref()
+            .is_some_and(|hover| hover.instance == instance)
+        {
+            self.update_resize_hover(instance, None, cx);
+        }
     }
 
     pub(crate) fn is_resizing(&self) -> bool {
@@ -2088,8 +2278,11 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.matches_window(instance, window) && self.active_gesture_surface == Some(instance) {
-            self.cancel_active_gestures(cx);
+        if self.matches_window(instance, window) {
+            self.clear_resize_hover(instance, cx);
+            if self.active_gesture_surface == Some(instance) {
+                self.cancel_active_gestures(cx);
+            }
         }
     }
 
@@ -2129,6 +2322,14 @@ impl DockWorkspace {
         )
         .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 1.0, 1.0).expect("valid"));
 
+        #[cfg(not(feature = "motion"))]
+        if let Some(deadline) = self.dockspace.next_timer_deadline() {
+            let now = self.now(cx);
+            if now < deadline {
+                self.dockspace.poll_timers(now);
+            }
+        }
+
         let metrics = WorkspaceMetrics {
             panels: &self.panels,
             skin: &self.skin,
@@ -2154,17 +2355,28 @@ impl DockWorkspace {
                 .solve_frame(surface, logical_bounds, self.direction, &metrics)?;
 
         self.last_layouts.insert(surface, solved.clone());
-        // Sync focused container from live GPUI focus handles when any panel inside this surface holds focus.
-        for pane in solved.all_panes() {
-            if self.detached_panel(pane.item).is_none()
-                && let Some(panel) = self.panels.get(&pane.item)
-                && let Some(fh) = panel.focus_handle(cx)
-                && fh.contains_focused(window, cx)
-            {
-                self.focused_nodes
-                    .insert(surface, pane.tabs_node.unwrap_or(pane.node));
-                break;
+        // A pointer-focused pane can leave GPUI focus in the previous panel. Only a new
+        // panel focus overrides the container recorded by the pointer.
+        let panel_focus = window.focused(cx).and_then(|focused| {
+            solved
+                .all_panes()
+                .find_map(|pane| {
+                    if self.detached_panel(pane.item).is_some() {
+                        return None;
+                    }
+                    let handle = self.panels.get(&pane.item)?.focus_handle(cx)?;
+                    handle
+                        .contains(&focused, window)
+                        .then_some(pane.tabs_node.unwrap_or(pane.node))
+                })
+                .map(|node| (focused, node))
+        });
+        let focus = self.focused_nodes.entry(surface).or_default();
+        if focus.observed_panel_focus != panel_focus {
+            if let Some((_, node)) = &panel_focus {
+                focus.node = Some(*node);
             }
+            focus.observed_panel_focus = panel_focus;
         }
         // Keep scroll handle map pruned to live tab containers across surfaces.
         if self.tab_scroll_handles.len() > 64 {
@@ -2309,19 +2521,16 @@ impl DockWorkspace {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_pointer_move(
         &mut self,
-        surface: SurfaceId,
+        instance: SurfaceInstance,
         window_pos: Point<Pixels>,
         modifiers: Modifiers,
-        hovered_splitter: Option<SplitterId>,
-        hovered_junction: Option<JunctionId>,
-        hovered_edge: Option<DockSide>,
+        resize_hover: Option<ActiveResizeTarget>,
         surface_unoccluded: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_pointer_state = self
-            .current_surface_instance(surface)
-            .map(|instance| (instance, window_pos));
+        let surface = instance.surface;
+        self.last_pointer_state = Some((instance, window_pos));
 
         // 1. Active resize gesture (with mid-drag Alt transition for floating moves!).
         if self.dockspace.is_resizing() {
@@ -2396,17 +2605,7 @@ impl DockWorkspace {
             return;
         }
 
-        // 4. Idle hover feedback (repaint only on state transition).
-        let next_edge = hovered_edge.map(|side| (surface, side));
-        if self.hovered_splitter != hovered_splitter
-            || self.hovered_junction != hovered_junction
-            || self.hovered_edge_dock != next_edge
-        {
-            self.hovered_splitter = hovered_splitter;
-            self.hovered_junction = hovered_junction;
-            self.hovered_edge_dock = next_edge;
-            cx.notify();
-        }
+        self.update_resize_hover(instance, resize_hover, cx);
     }
 
     pub(crate) fn handle_modifiers_changed(
@@ -2576,8 +2775,6 @@ impl DockWorkspace {
             preserve_group_as_layout_tab: modifiers.alt,
         };
         self.active_drag_modifiers = drag_modifiers;
-        self.drag_pointer =
-            target.map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32))));
         let tab_slot = target.and_then(|(s, pos)| {
             let slot = self.tab_slot_at(s, pos);
             if let Some(slot) = slot {
@@ -2601,7 +2798,13 @@ impl DockWorkspace {
             cx,
             detached: self.live_preview_mount.as_ref(),
         };
-        self.dockspace.update_drag(&update, &metrics)
+        let result = self.dockspace.update_drag(&update, &metrics);
+        self.drag_pointer =
+            target.map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32))));
+        // Wave A reports a target whenever the surface overlay allows the drop. Keeping this
+        // independently of the pill position also covers releasing over occluding host chrome.
+        self.drag_drop_allowed = result.as_ref().is_ok_and(|status| status.target.is_some());
+        result
     }
 
     fn auto_scroll_tab_bar_at(&self, surface: SurfaceId, node: NodeId, local: LogicalPoint) {
@@ -2833,6 +3036,9 @@ impl DockWorkspace {
 
     /// Publishes semantic events and queues window effects against their exact surface instance.
     fn sync_and_notify(&mut self, cx: &mut Context<Self>) {
+        if self.has_active_gesture() {
+            self.resize_hover = None;
+        }
         self.sync_gesture_capture(cx);
         self.schedule_hover_timer(cx);
         let effects = self.dockspace.drain_effects();
