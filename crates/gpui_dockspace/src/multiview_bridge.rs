@@ -405,6 +405,13 @@ impl DockWorkspace {
                 self.change_window(surface, cx, |slot| slot.activate = true);
             }
             DockEffect::FocusItem { surface, item } => {
+                if let Some(location) = self
+                    .core
+                    .item_location(item)
+                    .filter(|location| location.active)
+                {
+                    self.focus_node(surface, location.node, cx);
+                }
                 if let Some(stamp) = self.stamp_for(surface) {
                     let weak = cx.weak_entity();
                     cx.defer(move |cx| {
@@ -473,6 +480,10 @@ impl DockWorkspace {
         if let Some(existing) = slot.handle {
             return existing == handle;
         }
+        #[cfg(feature = "native-multiview")]
+        if slot.ghost.is_none() {
+            sync_dark_titlebar(window, self.theme.is_dark());
+        }
         slot.handle = Some(handle);
         let weak = cx.weak_entity();
         slot.closed_observer = Some(cx.on_window_closed(move |cx, id| {
@@ -481,6 +492,28 @@ impl DockWorkspace {
             }
         }));
         true
+    }
+
+    #[cfg(feature = "native-multiview")]
+    pub(crate) fn sync_native_theme(cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(workspace) = weak.upgrade() else {
+                return;
+            };
+            let ws = workspace.read(cx);
+            let is_dark = ws.theme.is_dark();
+            let handles: Vec<_> = ws
+                .windows
+                .slots
+                .values()
+                .filter(|slot| slot.ghost.is_none() && !slot.closing)
+                .filter_map(|slot| slot.handle)
+                .collect();
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| sync_dark_titlebar(window, is_dark));
+            }
+        });
     }
 
     pub(crate) fn observe_placement(
@@ -539,6 +572,13 @@ impl DockWorkspace {
             cx.defer(move |cx| handler(stamp.surface, message, cx));
         }
         self.flush_effects(cx);
+    }
+}
+
+#[cfg(feature = "native-multiview")]
+fn sync_dark_titlebar(window: &Window, is_dark: bool) {
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        let _ = dockspace_os::set_window_dark_mode(handle, is_dark);
     }
 }
 

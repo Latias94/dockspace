@@ -1,7 +1,7 @@
 use dockspace::{
     Axis, DockError, DockSide, DragModifiers, DragSource, DragUpdate, ExternalDragPreview,
-    ExternalDropTarget, FloatingId, JunctionId, LogicalPoint, LogicalRect, ResizeEdge,
-    SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId, TabDropSlot,
+    ExternalDropTarget, FloatingId, JunctionId, LogicalPoint, LogicalRect, NodeId, ResizeEdge,
+    SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId, TabDropSlot, TabKey,
 };
 use gpui::{
     App, Context, CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -11,6 +11,9 @@ use gpui::{
 use super::{DockWorkspace, Metrics, offset_in};
 use crate::element::local_point;
 use crate::multiview_bridge::{Stamp, sample_desktop};
+
+const CHROME_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(130);
+const DRAG_SCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 #[derive(Clone)]
 pub(crate) enum ResizeControl {
@@ -27,7 +30,7 @@ impl ResizeControl {
             Self::Splitter(_, axis) => axis_cursor(*axis),
             Self::Junction(_, cursor) => *cursor,
             Self::Drawer(side) => axis_cursor(side.axis()),
-            Self::FloatingMove(_) => CursorStyle::ClosedHand,
+            Self::FloatingMove(_) => CursorStyle::OpenHand,
             Self::FloatingEdge(_, edge) => match edge {
                 ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
                 ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
@@ -36,6 +39,30 @@ impl ResizeControl {
             },
         }
     }
+
+    pub(crate) fn hover_target(&self) -> Option<ResizeHover> {
+        match self {
+            Self::Splitter(id, _) => Some(ResizeHover::Splitter(*id)),
+            Self::Junction(id, _) => Some(ResizeHover::Junction(id.clone())),
+            Self::Drawer(side) => Some(ResizeHover::EdgeDock(*side)),
+            Self::FloatingEdge(..) | Self::FloatingMove(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ResizeHover {
+    Splitter(SplitterId),
+    Junction(JunctionId),
+    EdgeDock(DockSide),
+}
+
+pub(super) struct ChromeHover {
+    stamp: Stamp,
+    tab: Option<(NodeId, TabKey)>,
+    target: Option<ResizeHover>,
+    revealed: bool,
+    _delay: Option<Task<()>>,
 }
 
 pub(crate) const fn axis_cursor(axis: Axis) -> CursorStyle {
@@ -73,6 +100,7 @@ impl Gesture {
 pub(super) struct DragHover {
     stamp: Stamp,
     at: Point<Pixels>,
+    local: LogicalPoint,
     tab: Option<TabDropSlot>,
     external: bool,
 }
@@ -97,8 +125,10 @@ impl DockWorkspace {
     pub(crate) fn clear_interaction(&mut self) {
         self.gesture = None;
         self.menu = None;
+        self.chrome_hover = None;
         self.hover = None;
         self.hover_timer = None;
+        self.drag_scroll_task = None;
         self.core.cancel_all_gestures();
     }
 
@@ -106,9 +136,95 @@ impl DockWorkspace {
         if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
             || self.menu.is_some_and(|menu| menu.stamp == stamp)
             || self.hover.is_some_and(|hover| hover.stamp == stamp)
+            || self
+                .chrome_hover
+                .as_ref()
+                .is_some_and(|hover| hover.stamp == stamp)
         {
             self.cancel_active_gestures(cx);
         }
+    }
+
+    pub(crate) fn hover_chrome(
+        &mut self,
+        stamp: Stamp,
+        tab: Option<(NodeId, TabKey)>,
+        target: Option<ResizeHover>,
+        cx: &mut Context<Self>,
+    ) {
+        if tab.is_none() && target.is_none() {
+            if self
+                .chrome_hover
+                .as_ref()
+                .is_some_and(|hover| hover.stamp == stamp)
+            {
+                self.chrome_hover = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .chrome_hover
+            .as_ref()
+            .is_some_and(|hover| hover.stamp == stamp && hover.target == target)
+        {
+            if let Some(hover) = self.chrome_hover.as_mut()
+                && hover.tab != tab
+            {
+                hover.tab = tab;
+                cx.notify();
+            }
+            return;
+        }
+        let delay = target.as_ref().map(|_| {
+            let timer = cx.background_executor().timer(CHROME_HOVER_DELAY);
+            cx.spawn(async move |weak, cx| {
+                timer.await;
+                let _ = weak.update(cx, |ws, cx| {
+                    if let Some(hover) = ws
+                        .chrome_hover
+                        .as_mut()
+                        .filter(|hover| hover.stamp == stamp)
+                    {
+                        hover.revealed = true;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+        self.chrome_hover = Some(ChromeHover {
+            stamp,
+            tab,
+            target,
+            revealed: false,
+            _delay: delay,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn hovered_tab(&self, stamp: Stamp) -> Option<(NodeId, TabKey)> {
+        self.chrome_hover
+            .as_ref()
+            .filter(|hover| hover.stamp == stamp)?
+            .tab
+    }
+
+    pub(crate) fn resize_hovered(&self, stamp: Stamp, target: &ResizeHover) -> bool {
+        self.chrome_hover.as_ref().is_some_and(|hover| {
+            hover.stamp == stamp && hover.revealed && hover.target.as_ref() == Some(target)
+        })
+    }
+
+    pub(crate) fn drag_position(&self, stamp: Stamp) -> Option<LogicalPoint> {
+        self.hover
+            .filter(|hover| hover.stamp == stamp)
+            .map(|hover| hover.local)
+    }
+
+    pub(crate) fn blocks_canvas_input(&self, stamp: Stamp) -> bool {
+        self.gesture.is_some_and(|gesture| {
+            gesture.stamp() == stamp && !matches!(gesture, Gesture::Armed { .. })
+        }) || self.hover.is_some_and(|hover| hover.stamp == stamp)
     }
 
     /// Arms an application-rendered drag handle for a bare pane, tab group, or root.
@@ -261,9 +377,14 @@ impl DockWorkspace {
         self.gesture = Some(Gesture::Resize {
             stamp,
             moving,
-            cursor: control.cursor(),
+            cursor: if moving.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                control.cursor()
+            },
         });
         self.hover = None;
+        self.chrome_hover = None;
         self.menu = None;
         self.flush_effects(cx);
         Ok(())
@@ -514,7 +635,12 @@ impl DockWorkspace {
             self.core.policy_mut().allow_contained_floating = floating_policy;
             self.core.policy_mut().allow_multiview = multiview_policy;
         }
-        self.hover = accepted;
+        self.hover = accepted.map(|mut hover| {
+            if modifiers.shift {
+                hover.tab = None;
+            }
+            hover
+        });
     }
 
     fn drag_update(
@@ -527,8 +653,7 @@ impl DockWorkspace {
         let surface = hover.map(|hover| hover.stamp.surface);
         DragUpdate {
             surface,
-            local_pos: hover
-                .and_then(|hover| local_point(hover.at, self.frame(hover.stamp)?.bounds.origin)),
+            local_pos: hover.map(|hover| hover.local),
             surface_bounds: surface
                 .and_then(|surface| self.last_layout(surface).map(|layout| layout.bounds)),
             tab_slot: hover.and_then(|hover| hover.tab),
@@ -568,6 +693,7 @@ impl DockWorkspace {
         Some(DragHover {
             stamp,
             at,
+            local: local_point(at, frame.bounds.origin)?,
             tab: tab.tab,
             external,
         })
@@ -598,13 +724,6 @@ impl DockWorkspace {
             .last_layout(surface)
             .ok_or(DockError::UnknownSurface(surface))?
             .bounds;
-        let origin = self
-            .frame(stamp)
-            .ok_or(DockError::UnknownSurface(surface))?
-            .bounds
-            .origin;
-        let at = local_point(position, origin)
-            .ok_or(DockError::InvalidMove("invalid pointer position"))?;
         let metrics = Metrics {
             skin: self.skin.as_ref(),
             panels: &self.panels,
@@ -612,7 +731,7 @@ impl DockWorkspace {
         };
         let preview = self.core.update_external_drag(
             surface,
-            at,
+            hover.local,
             bounds,
             self.direction,
             hover.tab,
@@ -686,6 +805,56 @@ impl DockWorkspace {
         });
     }
 
+    pub(super) fn schedule_drag_scroll(&mut self, cx: &Context<Self>) {
+        let near_tab_edge = self.core.is_dragging()
+            && self.hover.is_some_and(|hover| {
+                hover.tab.is_some()
+                    && self
+                        .frame(hover.stamp)
+                        .and_then(|frame| frame.drag_scroll(hover.local))
+                        .is_some()
+            });
+        if !near_tab_edge {
+            self.drag_scroll_task = None;
+        } else if self.drag_scroll_task.is_none() {
+            let timer = cx.background_executor().timer(DRAG_SCROLL_INTERVAL);
+            self.drag_scroll_task = Some(cx.spawn(async move |weak, cx| {
+                timer.await;
+                let _ = weak.update(cx, Self::poll_drag_scroll);
+            }));
+        }
+    }
+
+    fn poll_drag_scroll(&mut self, cx: &mut Context<Self>) {
+        self.drag_scroll_task = None;
+        let Some(hover) = self
+            .hover
+            .filter(|hover| !hover.external && self.core.is_dragging())
+        else {
+            return;
+        };
+        let Some(handle) = self.windows.get(hover.stamp).and_then(|slot| slot.handle) else {
+            return;
+        };
+        let step = handle
+            .update(cx, |_, window, cx| {
+                let frame = self.frame(hover.stamp)?;
+                let (bar, step) = frame.drag_scroll(hover.local)?;
+                if !bar.hitbox.is_hovered_at(hover.at, window) || window.modifiers().shift {
+                    return None;
+                }
+                let (node, limit) = (bar.node, bar.strip.max_scroll_offset);
+                self.update_drag(hover.stamp, hover.at, window.modifiers(), window, cx);
+                Some((node, step, limit))
+            })
+            .ok()
+            .flatten();
+        if let Some((node, delta, limit)) = step {
+            self.scroll_tabs(node, delta, limit, cx);
+            self.flush_effects(cx);
+        }
+    }
+
     fn poll_hover(&mut self, cx: &mut Context<Self>) {
         self.hover_timer = None;
         let valid = self.hover.is_some_and(|hover| {
@@ -720,6 +889,14 @@ impl DockWorkspace {
     }
 
     pub(crate) fn gesture_cursor(&self, stamp: Stamp) -> Option<CursorStyle> {
+        if self.hover.is_some_and(|hover| hover.stamp == stamp)
+            && self
+                .last_layout(stamp.surface)
+                .and_then(|layout| layout.overlay.as_ref())
+                .is_some_and(|overlay| !overlay.drop_allowed)
+        {
+            return Some(CursorStyle::OperationNotAllowed);
+        }
         match self.gesture.filter(|gesture| gesture.stamp() == stamp)? {
             Gesture::Drag(_) => Some(CursorStyle::ClosedHand),
             Gesture::Resize { cursor, .. } => Some(cursor),

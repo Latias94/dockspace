@@ -3,22 +3,27 @@
 mod panels;
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use dockspace::{
-    Axis, DockDocument, DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide,
-    DockSurface, Dockspace, DragSource, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
-    ItemKeyMap, LogicalRect, MAIN_ROOT, MAIN_SURFACE, RootId, TabKey,
+    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseToken, DockDocument, DockError,
+    DockEvent, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace,
+    DragSource, DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope,
+    ItemId, ItemKeyMap, ItemPolicyRule, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
+    MAIN_SURFACE, RootId, TabKey,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, PlatformInput, Point, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
-use gpui_dockspace::{DockSurfaceView, DockTheme, DockWorkspace};
+use gpui_dockspace::{DockIcon, DockSurfaceView, DockTheme, DockWorkspace};
 
 use panels::{Panel, PanelKind};
 
@@ -31,8 +36,10 @@ const FLEET: ItemId = ItemId::const_new::<6>();
 const FILES: ItemId = ItemId::const_new::<7>();
 const DIAGNOSTICS: ItemId = ItemId::const_new::<8>();
 const PALETTE: ItemId = ItemId::const_new::<9>();
+const BASELINE: ItemId = ItemId::const_new::<10>();
+const CANDIDATE: ItemId = ItemId::const_new::<11>();
 
-const PANELS: [(ItemId, &str, PanelKind); 9] = [
+const PANELS: [(ItemId, &str, PanelKind); 11] = [
     (EDITOR, "relay.rs", PanelKind::Editor),
     (RUNBOOK, "runbook.md", PanelKind::Runbook),
     (THROUGHPUT, "Throughput", PanelKind::Throughput),
@@ -42,6 +49,8 @@ const PANELS: [(ItemId, &str, PanelKind); 9] = [
     (FILES, "Explorer", PanelKind::Files),
     (DIAGNOSTICS, "Diagnostics", PanelKind::Diagnostics),
     (PALETTE, "Command palette", PanelKind::Palette),
+    (BASELINE, "Baseline", PanelKind::Baseline),
+    (CANDIDATE, "Candidate", PanelKind::Candidate),
 ];
 
 fn initial_layout() -> Result<DockLayout, DockError> {
@@ -53,32 +62,42 @@ fn initial_layout() -> Result<DockLayout, DockError> {
         },
         [THROUGHPUT, LATENCY, BACKLOG, FLEET].map(|item| DockNode::tabs([item])),
     )?;
+    let compare =
+        DockNode::equal_split(Axis::Horizontal, [BASELINE, CANDIDATE].map(DockNode::pane))?;
     let main = DockNode::split(
         Axis::Horizontal,
         [
-            (DockNode::central_tabs([EDITOR, RUNBOOK]), 0.53),
+            (
+                DockNode::central_composed_tabs([
+                    EDITOR.into(),
+                    RUNBOOK.into(),
+                    compare.named_tab("Compare Split"),
+                ]),
+                0.53,
+            ),
             (grid, 0.47),
         ],
     )?;
     let explorer = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([FILES])),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([FILES])).with_title("Explorer"),
         180.0,
     )
-    .with_collapsed_strip(18.0)
+    .with_collapsed_strip(28.0)
     .with_limits(120.0, Some(300.0));
     let diagnostics = EdgeDockSpec::new(
         DockSide::Bottom,
-        DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([DIAGNOSTICS])),
+        DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([DIAGNOSTICS]))
+            .with_title("Diagnostics"),
         132.0,
     )
-    .with_collapsed_strip(18.0)
+    .with_collapsed_strip(28.0)
     .with_limits(64.0, Some(300.0));
     let palette = FloatingSpec::new(
         FloatingId::const_new::<1>(),
         DockRoot::new(RootId::const_new::<4>(), DockNode::pane(PALETTE))
             .with_title("Command palette"),
-        LogicalRect::new(230.0, 337.0, 305.0, 138.0)?,
+        LogicalRect::new(230.0, 365.0, 305.0, 138.0)?,
     );
     DockLayout::new([
         DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main))
@@ -94,12 +113,43 @@ struct Workbench {
     keys: ItemKeyMap,
     path: PathBuf,
     message: SharedString,
-    light: bool,
+    theme: Theme,
+    direction: LayoutDirection,
+    capture_on_paint: Option<CaptureScene>,
+    synthetic_tab_drag: bool,
+    _close_updates: Subscription,
 }
 
 impl Workbench {
-    fn new(core: Dockspace, path: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(
+        core: Dockspace,
+        path: PathBuf,
+        theme: Theme,
+        capture: Option<CaptureScene>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        let synthetic_tab_drag = capture.is_some_and(CaptureScene::is_tab_drag);
+        workspace.update(cx, |ws, cx| {
+            ws.set_theme(theme.colors(), cx);
+            if capture.is_some() {
+                ws.set_motion(None, cx);
+            }
+            if synthetic_tab_drag {
+                ws.set_desktop_drag_sampler(|_, _| None);
+            }
+        });
+        let close_updates = cx.subscribe(&workspace, |_, _, event: &DockEvent, cx| {
+            if matches!(
+                event,
+                DockEvent::LayoutChanged { .. }
+                    | DockEvent::ClosePending { .. }
+                    | DockEvent::CloseCancelled { .. }
+                    | DockEvent::ItemsClosed { .. }
+            ) {
+                cx.notify();
+            }
+        });
         let mut keys = ItemKeyMap::new();
         for (item, title, kind) in PANELS {
             keys.bind(item, title).expect("distinct demo panel keys");
@@ -113,7 +163,11 @@ impl Workbench {
             keys,
             path,
             message: "Sample telemetry · 10:42 UTC".into(),
-            light: false,
+            theme,
+            direction: LayoutDirection::Ltr,
+            capture_on_paint: capture,
+            synthetic_tab_drag,
+            _close_updates: close_updates,
         }
     }
 
@@ -140,13 +194,36 @@ impl Workbench {
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let result = match command {
             Command::Theme => {
-                self.light = !self.light;
-                let theme = if self.light {
-                    DockTheme::light()
-                } else {
-                    DockTheme::dark()
+                self.theme = match self.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
                 };
-                self.workspace.update(cx, |ws, cx| ws.set_theme(theme, cx));
+                self.workspace
+                    .update(cx, |ws, cx| ws.set_theme(self.theme.colors(), cx));
+                cx.notify();
+                return;
+            }
+            Command::Direction => {
+                self.direction = match self.direction {
+                    LayoutDirection::Ltr => LayoutDirection::Rtl,
+                    LayoutDirection::Rtl => LayoutDirection::Ltr,
+                };
+                self.workspace
+                    .update(cx, |ws, cx| ws.set_direction(self.direction, cx));
+                cx.notify();
+                return;
+            }
+            Command::ResolveClose(token, decision) => {
+                let result = self
+                    .workspace
+                    .update(cx, |ws, cx| ws.resolve_close(token, decision, cx));
+                self.message = match result {
+                    CloseResolution::Completed { .. } => "Closed runbook.md",
+                    CloseResolution::Cancelled { .. } => "Kept runbook.md open",
+                    CloseResolution::Stale => "The close request is no longer active",
+                    CloseResolution::Waiting { .. } => "Waiting for other close decisions",
+                }
+                .into();
                 cx.notify();
                 return;
             }
@@ -192,6 +269,8 @@ fn file_label(path: &Path) -> String {
 #[derive(Clone, Copy)]
 enum Command {
     Theme,
+    Direction,
+    ResolveClose(CloseToken, CloseDecision),
     Save,
     Restore,
     PopOut,
@@ -201,24 +280,53 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let theme = ws.theme();
-        let tear_off = if ws.supports_live_tear_off(window) {
+        let pending_close = ws
+            .dockspace()
+            .pending_close_plans()
+            .into_iter()
+            .flat_map(|plan| plan.pending_items)
+            .find(|approval| approval.item == RUNBOOK)
+            .map(|approval| approval.token);
+        let tear_off = if !self.synthetic_tab_drag && ws.supports_live_tear_off(window) {
             "Drag outside to tear off · Shift to float · Alt to redock"
         } else {
             "Shift to float · Alt to redock"
         };
+        let capture = self.capture_on_paint.take().map(|scene| {
+            let workspace = self.workspace.clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        if scene.stage(workspace, bounds.origin, window, cx).is_none() {
+                            eprintln!("Could not stage {scene:?}: docking target was not ready");
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         let buttons = [
             ("save", "Save layout", Command::Save),
             ("restore", "Restore", Command::Restore),
             (
                 "theme",
-                if self.light {
-                    "Dark mode"
-                } else {
-                    "Light mode"
+                match self.theme {
+                    Theme::Light => "Dark mode",
+                    Theme::Dark => "Light mode",
                 },
                 Command::Theme,
             ),
-            ("pop-out", "↗  Pop out editor", Command::PopOut),
+            (
+                "direction",
+                match self.direction {
+                    LayoutDirection::Ltr => "Switch to RTL",
+                    LayoutDirection::Rtl => "Switch to LTR",
+                },
+                Command::Direction,
+            ),
+            ("pop-out", "Pop out editor", Command::PopOut),
         ];
         let header = div()
             .flex()
@@ -226,6 +334,7 @@ impl Render for Workbench {
             .justify_between()
             .h(px(62.0))
             .flex_none()
+            .gap_3()
             .px_4()
             .bg(theme.chrome)
             .border_b_1()
@@ -235,9 +344,11 @@ impl Render for Workbench {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .min_w_0()
                     .child(
                         div()
                             .size(px(32.0))
+                            .flex_none()
                             .rounded_md()
                             .bg(theme.accent)
                             .text_color(theme.on_accent)
@@ -251,48 +362,34 @@ impl Render for Workbench {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_size(px(17.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Relay Workbench"),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_size(px(11.0))
                                     .text_color(theme.muted)
                                     .child("Pipeline configuration and telemetry"),
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(buttons.into_iter().map(|(id, label, command)| {
-                        let primary = matches!(command, Command::PopOut);
-                        div()
-                            .id(id)
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(if primary {
-                                theme.selected
-                            } else {
-                                theme.chrome
-                            })
-                            .hover(move |el| el.bg(theme.hover))
-                            .text_size(px(12.0))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.command(command, window, cx)
-                            }))
-                    })),
-            );
+            .child(div().flex().items_center().flex_none().gap_2().children(
+                buttons.into_iter().map(|(id, label, command)| {
+                    let pop_out = matches!(command, Command::PopOut);
+                    chrome_button(id, theme, pop_out)
+                        .children(pop_out.then(|| DockIcon::PopOut.render(theme.accent)))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.command(command, window, cx);
+                        }))
+                }),
+            ));
         div()
             .size_full()
             .flex()
@@ -300,12 +397,15 @@ impl Render for Workbench {
             .bg(theme.surface)
             .text_color(theme.text)
             .child(header)
+            .children(pending_close.map(|token| close_banner(token, theme, cx)))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.surface.clone()),
+                    .child(self.surface.clone())
+                    .children(capture),
             )
             .child(
                 div()
@@ -317,6 +417,8 @@ impl Render for Workbench {
                     .px_3()
                     .gap_3()
                     .bg(theme.chrome)
+                    .border_t_1()
+                    .border_color(theme.border)
                     .text_size(px(11.0))
                     .text_color(theme.muted)
                     .child(div().min_w_0().truncate().child(self.message.clone()))
@@ -325,42 +427,341 @@ impl Render for Workbench {
     }
 }
 
+fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if highlighted {
+            theme.accent.opacity(0.55)
+        } else {
+            theme.border
+        })
+        .bg(if highlighted {
+            theme.selected
+        } else {
+            theme.chrome
+        })
+        .hover(move |el| el.bg(theme.hover))
+        .text_size(px(12.0))
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .gap_2()
+}
+
+fn close_banner(token: CloseToken, theme: DockTheme, cx: &Context<Workbench>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py_2()
+        .bg(theme.selected)
+        .border_b_1()
+        .border_color(theme.accent.opacity(0.55))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.0))
+                        .child("Discard unsaved changes to runbook.md?"),
+                )
+                .child(
+                    div()
+                        .text_color(theme.muted)
+                        .text_size(px(11.0))
+                        .child("The draft will be lost if you close it."),
+                ),
+        )
+        .child(
+            div().flex().flex_none().gap_2().children(
+                [
+                    ("keep-open", "Keep open", CloseDecision::Veto),
+                    ("discard", "Discard and close", CloseDecision::Approve),
+                ]
+                .into_iter()
+                .map(|(id, label, decision)| {
+                    chrome_button(id, theme, decision == CloseDecision::Veto)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.command(Command::ResolveClose(token, decision), window, cx);
+                        }))
+                }),
+            ),
+        )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Theme {
+    fn colors(self) -> DockTheme {
+        match self {
+            Self::Dark => DockTheme::dark(),
+            Self::Light => DockTheme::light(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureScene {
+    Drag,
+    FloatPreview,
+    ContextMenu,
+    Collapsed,
+}
+
+impl CaptureScene {
+    fn is_tab_drag(self) -> bool {
+        matches!(self, Self::Drag | Self::FloatPreview)
+    }
+
+    fn stage(
+        self,
+        workspace: Entity<DockWorkspace>,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<()> {
+        match self {
+            Self::ContextMenu => {
+                let at = workspace
+                    .read(cx)
+                    .tab_bounds(MAIN_SURFACE, TabKey::Item(RUNBOOK))?
+                    .center();
+                mouse_down(at, MouseButton::Right, window, cx);
+                mouse_up(at, MouseButton::Right, window, cx);
+            }
+            Self::Collapsed => {
+                collapse_drawer(&workspace, DockSide::Left, origin, window, cx)?;
+                window.on_next_frame(move |window, cx| {
+                    if collapse_drawer(&workspace, DockSide::Bottom, origin, window, cx).is_none() {
+                        eprintln!("Could not collapse the Diagnostics drawer");
+                    }
+                });
+            }
+            Self::Drag | Self::FloatPreview => {
+                let ws = workspace.read(cx);
+                let from = ws.tab_bounds(MAIN_SURFACE, TabKey::Item(EDITOR))?.center();
+                let layout = ws.last_layout(MAIN_SURFACE)?;
+                let destination = if self == Self::FloatPreview {
+                    let main = layout.main_bounds;
+                    LogicalPoint::new(
+                        main.x() + main.width() / 3.0,
+                        main.y() + main.height() / 3.0,
+                    )
+                    .ok()?
+                } else {
+                    layout
+                        .main
+                        .as_ref()?
+                        .panes
+                        .iter()
+                        .find(|pane| pane.item == THROUGHPUT)?
+                        .clip_bounds
+                        .center()
+                };
+                mouse_down(from, MouseButton::Left, window, cx);
+                mouse_drag(
+                    to_window(origin, destination),
+                    Modifiers {
+                        shift: self == Self::FloatPreview,
+                        ..Modifiers::none()
+                    },
+                    window,
+                    cx,
+                );
+                workspace.read(cx).dockspace().active_drag_source()?;
+                if self == Self::Drag {
+                    window.on_next_frame(move |window, cx| {
+                        let guide = workspace
+                            .read(cx)
+                            .last_layout(MAIN_SURFACE)
+                            .and_then(|layout| layout.overlay.as_ref())
+                            .and_then(|overlay| {
+                                overlay
+                                    .guide_clusters
+                                    .iter()
+                                    .filter(|cluster| {
+                                        matches!(cluster.scope, GuideClusterScope::LocalNode(_))
+                                    })
+                                    .flat_map(|cluster| &cluster.buttons)
+                                    .find(|button| {
+                                        button.enabled && button.zone == DropZone::Center
+                                    })
+                            });
+                        if let Some(guide) = guide {
+                            mouse_drag(
+                                to_window(origin, guide.bounds.center()),
+                                Modifiers::none(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            eprintln!("Could not find the center drop guide");
+                        }
+                    });
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn to_window(origin: Point<Pixels>, local: LogicalPoint) -> Point<Pixels> {
+    origin + point(px(local.x() as f32), px(local.y() as f32))
+}
+
+fn collapse_drawer(
+    workspace: &Entity<DockWorkspace>,
+    side: DockSide,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<()> {
+    let layout = workspace.read(cx).last_layout(MAIN_SURFACE)?;
+    let drawer = layout
+        .edge_docks
+        .iter()
+        .find(|dock| dock.side == side && dock.open)?;
+    let start = to_window(origin, drawer.resize_handle?.center());
+    let far = to_window(origin, layout.bounds.max());
+    let inset = px(4.0);
+    let end = match drawer.physical_side {
+        DockSide::Left => point(origin.x + inset, start.y),
+        DockSide::Right => point(far.x - inset, start.y),
+        DockSide::Top => point(start.x, origin.y + inset),
+        DockSide::Bottom => point(start.x, far.y - inset),
+    };
+    mouse_down(start, MouseButton::Left, window, cx);
+    mouse_drag(end, Modifiers::none(), window, cx);
+    mouse_up(end, MouseButton::Left, window, cx);
+    let still_open = workspace
+        .read(cx)
+        .dockspace()
+        .is_edge_dock_open(MAIN_SURFACE, side);
+    (!still_open).then_some(())
+}
+
+fn mouse_down(position: Point<Pixels>, button: MouseButton, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+fn mouse_up(position: Point<Pixels>, button: MouseButton, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+fn mouse_drag(position: Point<Pixels>, modifiers: Modifiers, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers,
+        }),
+        cx,
+    );
+}
+
+#[derive(Debug)]
 struct Options {
     exit_after: Option<Duration>,
     path: PathBuf,
+    theme: Theme,
+    capture: Option<CaptureScene>,
 }
 
-fn options() -> Result<Options, String> {
-    let mut args = std::env::args_os().skip(1);
-    let mut out = Options {
-        exit_after: None,
-        path: PathBuf::from("relay-layout.json"),
-    };
-    while let Some(flag) = args.next() {
-        match flag.to_str() {
-            Some("--smoke") => out.exit_after = Some(Duration::from_secs(2)),
-            Some("--exit-after-ms") => {
-                let ms = args
-                    .next()
-                    .and_then(|value| value.to_str()?.parse().ok())
-                    .ok_or("--exit-after-ms requires milliseconds")?;
-                out.exit_after = Some(Duration::from_millis(ms));
+impl Options {
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut args = args.into_iter();
+        let mut options = Self {
+            exit_after: None,
+            path: PathBuf::from("relay-layout.json"),
+            theme: Theme::default(),
+            capture: None,
+        };
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--smoke") => options.exit_after = Some(Duration::from_secs(2)),
+                Some("--exit-after-ms") => {
+                    let ms = args
+                        .next()
+                        .and_then(|value| value.to_str()?.parse().ok())
+                        .ok_or("--exit-after-ms requires milliseconds")?;
+                    options.exit_after = Some(Duration::from_millis(ms));
+                }
+                Some("--layout") => {
+                    options.path = args
+                        .next()
+                        .map(PathBuf::from)
+                        .ok_or("--layout requires a path")?;
+                }
+                Some("--theme") => {
+                    options.theme = match args.next().as_deref().and_then(|value| value.to_str()) {
+                        Some("light") => Theme::Light,
+                        Some("dark") => Theme::Dark,
+                        _ => return Err("--theme requires light or dark".into()),
+                    };
+                }
+                Some("--demo-drag") => options.set_capture(CaptureScene::Drag)?,
+                Some("--demo-float-preview") => options.set_capture(CaptureScene::FloatPreview)?,
+                Some("--demo-context-menu") => options.set_capture(CaptureScene::ContextMenu)?,
+                Some("--demo-collapsed") => options.set_capture(CaptureScene::Collapsed)?,
+                _ => return Err(format!("Unknown option {}", flag.to_string_lossy())),
             }
-            Some("--layout") => {
-                out.path = args
-                    .next()
-                    .map(PathBuf::from)
-                    .ok_or("--layout requires a path")?
-            }
-            _ => return Err(format!("Unknown option {}", flag.to_string_lossy())),
         }
+        Ok(options)
     }
-    Ok(out)
+
+    fn set_capture(&mut self, scene: CaptureScene) -> Result<(), String> {
+        if self.capture.replace(scene).is_some() {
+            return Err("Choose only one --demo-* capture flag".into());
+        }
+        Ok(())
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Options { exit_after, path } = options()?;
-    let core = Dockspace::from_layout(initial_layout()?, DockPolicy::default())?;
+    let Options {
+        exit_after,
+        path,
+        theme,
+        capture,
+    } = Options::parse(std::env::args_os().skip(1))?;
+    let policy = DockPolicy::default().with_item_rule(
+        RUNBOOK,
+        ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+    );
+    let core = Dockspace::from_layout(initial_layout()?, policy)?;
     let startup_error = Rc::new(RefCell::new(None));
     let report_error = startup_error.clone();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -375,7 +776,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_min_size: Some(size(px(680.0), px(460.0))),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| Workbench::new(core, path, cx)),
+            move |_, cx| cx.new(|cx| Workbench::new(core, path, theme, capture, cx)),
         );
         cx.spawn(async move |cx| {
             match opening.await {
@@ -404,4 +805,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        Options::parse(args.iter().copied().map(OsString::from))
+    }
+
+    #[test]
+    fn defaults_to_dark_interactive_workbench() {
+        let options = parse(&[]).expect("default options");
+        assert_eq!(options.theme, Theme::Dark);
+        assert_eq!(options.capture, None);
+        assert_eq!(options.exit_after, None);
+        assert_eq!(options.path, PathBuf::from("relay-layout.json"));
+    }
+
+    #[test]
+    fn combines_each_capture_scene_with_launch_settings() {
+        for (flag, scene) in [
+            ("--demo-drag", CaptureScene::Drag),
+            ("--demo-float-preview", CaptureScene::FloatPreview),
+            ("--demo-context-menu", CaptureScene::ContextMenu),
+            ("--demo-collapsed", CaptureScene::Collapsed),
+        ] {
+            let options = parse(&["--theme", "light", flag, "--exit-after-ms", "4500"])
+                .expect("capture options");
+            assert_eq!(options.theme, Theme::Light);
+            assert_eq!(options.capture, Some(scene));
+            assert_eq!(options.exit_after, Some(Duration::from_millis(4500)));
+        }
+        let options = parse(&["--theme", "dark", "--smoke", "--layout", "saved.json"])
+            .expect("smoke options");
+        assert_eq!(options.theme, Theme::Dark);
+        assert_eq!(options.exit_after, Some(Duration::from_secs(2)));
+        assert_eq!(options.path, PathBuf::from("saved.json"));
+    }
+
+    #[test]
+    fn rejects_invalid_themes_and_competing_scenes() {
+        assert!(parse(&["--theme"]).is_err());
+        assert!(parse(&["--theme", "system"]).is_err());
+        assert!(parse(&["--demo-drag", "--demo-collapsed"]).is_err());
+    }
 }

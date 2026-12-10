@@ -1,10 +1,10 @@
 use dockspace::{ItemId, PaneSizing};
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, div, px, rgb,
+    AnyElement, App, AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, px, rgb,
 };
-use gpui_dockspace::{DockPanel, DockTheme, DockWorkspace};
+use gpui_dockspace::{DockIcon, DockPanel, DockTheme, DockWorkspace, PanelMenuItem};
 
 use crate::{EDITOR, RUNBOOK};
 
@@ -19,6 +19,8 @@ pub(crate) enum PanelKind {
     Files,
     Diagnostics,
     Palette,
+    Baseline,
+    Candidate,
 }
 
 pub(crate) struct Panel {
@@ -43,6 +45,26 @@ impl Panel {
         }
     }
 
+    fn theme(&self, cx: &App) -> DockTheme {
+        self.workspace
+            .upgrade()
+            .map_or_else(DockTheme::dark, |ws| ws.read(cx).theme())
+    }
+
+    fn companion(&self, cx: &App) -> Option<(ItemId, &'static str, &'static str)> {
+        let (item, shortcut, label) = match self.kind {
+            PanelKind::Editor => (RUNBOOK, "MD", "Open runbook.md"),
+            PanelKind::Runbook => (EDITOR, "RS", "Open relay.rs"),
+            _ => return None,
+        };
+        self.workspace
+            .upgrade()?
+            .read(cx)
+            .dockspace()
+            .is_item_open(item)
+            .then_some((item, shortcut, label))
+    }
+
     fn open_file(
         &self,
         id: &'static str,
@@ -64,9 +86,16 @@ impl Panel {
             .text_size(px(12.0))
             .child(title)
             .on_click(move |_, _, cx| {
-                let _ = workspace.update(cx, |ws, cx| ws.activate_item(item, cx));
+                activate_file(&workspace, item, cx);
             })
     }
+}
+
+fn activate_file(workspace: &WeakEntity<DockWorkspace>, item: ItemId, cx: &mut App) {
+    let workspace = workspace.clone();
+    cx.defer(move |cx| {
+        let _ = workspace.update(cx, |ws, cx| ws.activate_item(item, cx));
+    });
 }
 
 impl DockPanel for Panel {
@@ -75,13 +104,9 @@ impl DockPanel for Panel {
     }
 
     fn tab_icon(&self, cx: &App) -> Option<AnyElement> {
-        let theme = self
-            .workspace
-            .upgrade()
-            .map_or_else(DockTheme::dark, |ws| ws.read(cx).theme());
         let color = match self.kind {
             PanelKind::Editor => rgb(0xeca970).into(),
-            PanelKind::Runbook => theme.accent,
+            PanelKind::Runbook => self.theme(cx).accent,
             _ => return None,
         };
         Some(
@@ -92,6 +117,54 @@ impl DockPanel for Panel {
                 .bg(color)
                 .into_any_element(),
         )
+    }
+
+    fn is_dirty(&self, _: &App) -> bool {
+        matches!(self.kind, PanelKind::Runbook)
+    }
+
+    fn tab_tooltip(&self, _: &App) -> Option<SharedString> {
+        match self.kind {
+            PanelKind::Editor => Some("src/relay.rs · Ingress configuration".into()),
+            PanelKind::Runbook => Some("runbook.md · Unsaved changes".into()),
+            _ => None,
+        }
+    }
+
+    fn toolbar_buttons(&self, _: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        let Some((item, shortcut, label)) = self.companion(cx) else {
+            return Vec::new();
+        };
+        let workspace = self.workspace.clone();
+        let theme = self.theme(cx);
+        vec![
+            div()
+                .id(("companion-file", item.get()))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.accent)
+                .hover(move |style| style.bg(theme.hover))
+                .child(shortcut)
+                .tooltip(move |_, cx| cx.new(|_| FileShortcutTip { label, theme }).into())
+                .on_click(move |_, _, cx| activate_file(&workspace, item, cx))
+                .into_any_element(),
+        ]
+    }
+
+    fn context_menu_actions(&self, cx: &App) -> Vec<PanelMenuItem> {
+        let Some((item, _, label)) = self.companion(cx) else {
+            return Vec::new();
+        };
+        let workspace = self.workspace.clone();
+        vec![PanelMenuItem::new(label, None, move |_, cx| {
+            activate_file(&workspace, item, cx);
+        })]
     }
 
     fn sizing(&self, _: &App) -> PaneSizing {
@@ -114,102 +187,128 @@ impl DockPanel for Panel {
     }
 }
 
+struct FileShortcutTip {
+    label: &'static str,
+    theme: DockTheme,
+}
+
+impl Render for FileShortcutTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.chrome)
+            .text_color(self.theme.text)
+            .text_size(px(11.0))
+            .child(self.label)
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self
-            .workspace
-            .upgrade()
-            .map_or_else(DockTheme::dark, |ws| ws.read(cx).theme());
-        let panel = match self.kind {
-            PanelKind::Editor => editor(theme),
-            PanelKind::Runbook => runbook(theme),
-            PanelKind::Throughput => metric(
-                theme,
-                "Events per second",
-                "8.42k",
-                "+12.8%",
-                &[14, 20, 25, 18, 32, 28, 35, 38, 30, 37, 44, 49],
-            ),
-            PanelKind::Latency => metric(
-                theme,
-                "P95 delivery latency",
-                "18 ms",
-                "−3.1 ms",
-                &[37, 28, 34, 24, 30, 29, 22, 16, 25, 18, 22, 18],
-            ),
-            PanelKind::Backlog => metric(
-                theme,
-                "Pending messages",
-                "126",
-                "2 partitions",
-                &[25, 22, 30, 26, 29, 18, 19, 16, 20, 13, 10, 14],
-            ),
-            PanelKind::Fleet => metric(
-                theme,
-                "Healthy workers",
-                "24 / 24",
-                "All healthy",
-                &[31, 32, 32, 32, 32, 37, 37, 37, 45, 45, 45, 45],
-            ),
-            PanelKind::Files => div()
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_size(px(11.0))
-                        .text_color(theme.muted)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("RELAY SERVICE"),
-                )
-                .child(self.open_file("files-relay", "◇   relay.rs", EDITOR, theme))
-                .child(self.open_file("files-runbook", "▤   runbook.md", RUNBOOK, theme))
-                .into_any_element(),
-            PanelKind::Diagnostics => div()
-                .flex()
-                .flex_col()
-                .p_3()
-                .gap_2()
-                .text_size(px(12.0))
-                .children(
-                    [
-                        ("10:42:07", "✓", "All worker health checks passed"),
-                        ("10:42:03", "·", "Consumer group relay/ingest resumed"),
-                        ("10:41:58", "·", "Configuration revision 23 loaded"),
-                    ]
-                    .map(|(time, icon, line)| {
+        let theme = self.theme(cx);
+        let panel =
+            match self.kind {
+                PanelKind::Editor => editor(theme),
+                PanelKind::Runbook => runbook(theme),
+                PanelKind::Throughput => metric(
+                    theme,
+                    "Events per second",
+                    "8.42k",
+                    "+12.8%",
+                    &[14, 20, 25, 18, 32, 28, 35, 38, 30, 37, 44, 49],
+                ),
+                PanelKind::Latency => metric(
+                    theme,
+                    "P95 delivery latency",
+                    "18 ms",
+                    "−3.1 ms",
+                    &[37, 28, 34, 24, 30, 29, 22, 16, 25, 18, 22, 18],
+                ),
+                PanelKind::Backlog => metric(
+                    theme,
+                    "Pending messages",
+                    "126",
+                    "2 partitions",
+                    &[25, 22, 30, 26, 29, 18, 19, 16, 20, 13, 10, 14],
+                ),
+                PanelKind::Fleet => metric(
+                    theme,
+                    "Healthy workers",
+                    "24 / 24",
+                    "All healthy",
+                    &[31, 32, 32, 32, 32, 37, 37, 37, 45, 45, 45, 45],
+                ),
+                PanelKind::Files => div()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().text_color(theme.muted).child(time))
-                            .child(div().text_color(theme.accent).child(icon))
-                            .child(line)
-                    }),
-                )
-                .into_any_element(),
-            PanelKind::Palette => div()
-                .flex()
-                .flex_col()
-                .p_2()
-                .gap_1()
-                .child(self.open_file("palette-relay", "↳   Open relay.rs", EDITOR, theme))
-                .child(self.open_file("palette-runbook", "↳   Open runbook.md", RUNBOOK, theme))
-                .child(
-                    div()
-                        .px_2()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_color(theme.muted)
-                        .text_size(px(11.0))
-                        .child("Alt + drag the title bar to redock"),
-                )
-                .into_any_element(),
-        };
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("RELAY SERVICE"),
+                    )
+                    .child(self.open_file("files-relay", "relay.rs", EDITOR, theme))
+                    .child(self.open_file("files-runbook", "runbook.md", RUNBOOK, theme))
+                    .into_any_element(),
+                PanelKind::Diagnostics => div()
+                    .flex()
+                    .flex_col()
+                    .p_3()
+                    .gap_2()
+                    .text_size(px(12.0))
+                    .children(
+                        [
+                            ("10:42:07", true, "All worker health checks passed"),
+                            ("10:42:03", false, "Consumer group relay/ingest resumed"),
+                            ("10:41:58", false, "Configuration revision 23 loaded"),
+                        ]
+                        .map(|(time, checked, line)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(div().text_color(theme.muted).child(time))
+                                .child(div().w(px(16.0)).flex_none().children(
+                                    checked.then(|| DockIcon::Check.render(theme.accent)),
+                                ))
+                                .child(line)
+                        }),
+                    )
+                    .into_any_element(),
+                PanelKind::Palette => div()
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .gap_1()
+                    .child(self.open_file("palette-relay", "Open relay.rs", EDITOR, theme))
+                    .child(self.open_file("palette-runbook", "Open runbook.md", RUNBOOK, theme))
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_color(theme.muted)
+                            .text_size(px(11.0))
+                            .child("Alt + drag the title bar to redock"),
+                    )
+                    .into_any_element(),
+                PanelKind::Baseline => {
+                    configuration(theme, "Baseline", "DEPLOYED · REV 23", "256", "12")
+                }
+                PanelKind::Candidate => {
+                    configuration(theme, "Candidate", "PROPOSED · REV 24", "512", "16")
+                }
+            };
         div()
             .size_full()
             .track_focus(&self.focus)
@@ -294,11 +393,101 @@ fn editor(theme: DockTheme) -> AnyElement {
 }
 
 fn runbook(theme: DockTheme) -> AnyElement {
-    div().flex().flex_col().gap_3().p_4().text_size(px(13.0))
-        .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child("Relay runbook"))
-        .child(div().text_color(theme.muted).child("Ingress · Consumer group relay/ingest"))
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .text_size(px(13.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Relay runbook"),
+                )
+                .child(
+                    div()
+                        .rounded_sm()
+                        .px_2()
+                        .py_1()
+                        .bg(theme.selected)
+                        .text_color(theme.accent)
+                        .text_size(px(11.0))
+                        .child("Unsaved changes"),
+                ),
+        )
+        .child(
+            div()
+                .text_color(theme.muted)
+                .child("Ingress · Consumer group relay/ingest"),
+        )
         .child("Check delivery latency and queue depth before rolling out a new consumer revision.")
         .child("Resume one partition at a time after a pause. Compare the fleet health panel with recent diagnostics.")
+        .into_any_element()
+}
+
+fn configuration(
+    theme: DockTheme,
+    title: &'static str,
+    revision: &'static str,
+    batch: &'static str,
+    inflight: &'static str,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .child(revision),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.chrome)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_size(px(12.0))
+                .children([("Batch size", batch), ("In-flight limit", inflight)].map(
+                    |(label, value)| {
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_color(theme.muted).child(label))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(value),
+                            )
+                    },
+                )),
+        )
         .into_any_element()
 }
 

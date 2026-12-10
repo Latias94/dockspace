@@ -28,9 +28,16 @@ let surface = cx.new(|cx| DockSurfaceView::new(workspace.clone(), cx));
 
 - **Pure official `gpui 0.3`**: depends directly on crates.io `gpui` + `dockspace` + `dockspace_chrome` (+ optional `dockspace_os`), keeping your dependency graph lean.
 - **Built-in dark/light skin + full customization**: ships with `DefaultGpuiDockSkin`, `DockTheme::dark()` / `DockTheme::light()`, localizable `DockSkinLabels`, RTL support (`set_direction`), and a pluggable `DockChromeSkin` trait.
+- **IDE-style chrome with no asset setup**: `DockIcon` uses native GPUI vector paths. Panels can supply a dirty indicator, tooltip, toolbar buttons, and custom entries in the tab context and panel actions menus.
 - **Complete editor docking**: bare panes, tab strips with overflow scrolling & context menus, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers, contained floating windows, 5-way drop guides, and temporary container/item zoom.
 - **Instance-guarded async pop-outs & exclusive live tear-off**: `SurfaceInstanceId`-guarded `cx.open_window`, `PopOutWindowCustomizer` for custom `WindowOptions`/root wrappers, distinct `close_all_pop_out_windows` (recovers panels to primary) vs `shutdown_pop_out_windows` (app exit), and exclusive single-panel live preview in transparent passthrough ghost windows (or custom `DockPanel::render_drag_preview`).
 - **Deferred close approval & Schema v4 persistence**: `DockPanel::on_close_request`, `DockWorkspace::resolve_close`, `DockEvent` subscriptions, and `save_document` / `load_document` round-trips.
+
+## Desktop interactions
+
+Click a pane to make it the target of **Ctrl+Tab** / **Ctrl+Shift+Tab** (cycle) and **Ctrl+W** (close the selected tab). Middle-click also requests a tab close. Both honor the panel's close policy. Double-click a tab or empty tab-bar space to toggle zoom.
+
+Scroll the mouse wheel over an overflowing tab bar, or use its tab list to jump directly to a tab. Use **Up** / **Down**, **Enter**, and **Esc** in the tab list and action menus. Split, float, and pop-out commands live in the panel actions menu and the tab's context menu.
 
 ## Cargo features
 
