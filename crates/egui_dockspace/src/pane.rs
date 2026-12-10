@@ -31,6 +31,16 @@ pub trait PaneViewer {
         true
     }
 
+    /// Returns whether the tab should show an unsaved-changes indicator when not hovered.
+    fn is_dirty(&self, _item: ItemId) -> bool {
+        false
+    }
+
+    /// Supplies an optional tooltip for the tab body.
+    fn tab_tooltip(&self, _item: ItemId) -> Option<String> {
+        None
+    }
+
     /// Returns whether `item` allows temporary zoom-to-maximize.
     fn zoomable(&self, _item: ItemId) -> bool {
         true

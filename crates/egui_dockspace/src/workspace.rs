@@ -10,11 +10,11 @@ use dockspace::{
     Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution,
     CloseScope, CloseToken, ContainerChromeKind, ContainerChromeQuery, DesktopDragInput,
     DockEffect, DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers,
-    DragSource, DragUpdate, DropGuideButton, ExternalDropTarget, FloatingChromeQuery, FloatingId,
-    GuideClusterScope, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect, ResizeEdge, SolvedEdgeDock,
-    SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs, SolvedTree,
-    SplitterAdjustment, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
+    DragSource, DragUpdate, DropGuideButton, DropZone, ExternalDropTarget, FloatingChromeQuery,
+    FloatingId, GuideClusterScope, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
+    LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect, ResizeEdge,
+    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs,
+    SolvedTree, SplitterAdjustment, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
     ViewportPlacement, ViewportWindowState, ZoomTarget,
 };
 #[cfg(feature = "serde")]
@@ -43,7 +43,9 @@ use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 
 const DRAG_THRESHOLD_PT: f32 = 5.0;
-const ACTION_BUTTON_WIDTH: f64 = 20.0;
+const ACTION_BUTTON_WIDTH: f32 = 20.0;
+const LAYOUT_ICON_WIDTH: f32 = 16.0;
+const DIVIDER_HOVER_DELAY: Duration = Duration::from_millis(130);
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -59,6 +61,7 @@ enum Gesture {
         surface: SurfaceId,
         cursor: CursorIcon,
         moving: Option<FloatingId>,
+        divider: Option<Id>,
     },
     External {
         surface: SurfaceId,
@@ -148,6 +151,7 @@ struct OverflowMenuState {
     tabs_node: NodeId,
     anchor: LogicalRect,
     scroll_offset: f64,
+    highlighted: Option<TabKey>,
     just_opened: bool,
 }
 
@@ -157,6 +161,45 @@ struct TabContextMenuState {
     tabs_node: NodeId,
     key: TabKey,
     pos: Pos2,
+    pivot: Align2,
+    just_opened: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CloseTabs {
+    Others,
+    Right,
+    All,
+}
+
+#[derive(Clone, Copy)]
+enum PanelAction {
+    SplitRight,
+    SplitDown,
+    Zoom(ActionIcon),
+    Float,
+    PopOut,
+    DockBack(Option<FloatingId>),
+    Close,
+    CloseTabs(CloseTabs),
+}
+
+impl PanelAction {
+    const fn presentation(self) -> (&'static str, Option<ActionIcon>) {
+        match self {
+            Self::SplitRight => ("Split Right", Some(ActionIcon::SplitRight)),
+            Self::SplitDown => ("Split Down", Some(ActionIcon::SplitDown)),
+            Self::Zoom(ActionIcon::Unzoom) => ("Restore", Some(ActionIcon::Unzoom)),
+            Self::Zoom(_) => ("Zoom", Some(ActionIcon::Zoom)),
+            Self::Float => ("Float in Window", Some(ActionIcon::Float)),
+            Self::PopOut => ("Pop Out to OS Window", Some(ActionIcon::PopOut)),
+            Self::DockBack(_) => ("Dock Back", Some(ActionIcon::DockBack)),
+            Self::Close => ("Close", Some(ActionIcon::Close)),
+            Self::CloseTabs(CloseTabs::Others) => ("Close Other Tabs", None),
+            Self::CloseTabs(CloseTabs::Right) => ("Close Tabs to the Right", None),
+            Self::CloseTabs(CloseTabs::All) => ("Close All Tabs", None),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -183,22 +226,54 @@ struct TabBarActions {
     float: bool,
     pop_out: bool,
     zoom: Option<ActionIcon>,
+    menu: bool,
 }
 
 impl TabBarActions {
-    fn width(self, header: LogicalRect) -> f64 {
+    fn width(self) -> f64 {
         let count = usize::from(self.collapse.is_some())
             + usize::from(self.dock_back)
             + usize::from(self.float)
             + usize::from(self.pop_out)
-            + usize::from(self.zoom.is_some());
-        let width = count as f64 * ACTION_BUTTON_WIDTH;
-        if header.width() > width + 40.0 {
-            width
-        } else {
-            0.0
-        }
+            + usize::from(self.zoom.is_some())
+            + usize::from(self.menu);
+        count as f64 * f64::from(ACTION_BUTTON_WIDTH)
     }
+
+    fn fit(mut self, header: LogicalRect) -> Self {
+        let room = (header.width() - 40.0).max(f64::from(ACTION_BUTTON_WIDTH));
+        if self.width() > room {
+            self.pop_out = false;
+        }
+        if self.width() > room {
+            self.float = false;
+        }
+        if self.width() > room {
+            self.zoom = None;
+        }
+        if self.width() > room {
+            self.dock_back = false;
+        }
+        if self.width() > room {
+            self.collapse = None;
+        }
+        self.menu &= header.width() >= f64::from(ACTION_BUTTON_WIDTH);
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DividerHover {
+    id: Id,
+    start: Duration,
+    pass: u64,
+}
+
+#[derive(Clone, Copy)]
+struct KeyboardOwner {
+    instance: u64,
+    surface: SurfaceId,
+    pass: u64,
 }
 
 type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
@@ -255,6 +330,8 @@ pub struct EguiDockWorkspace {
     motion_preference: MotionPreference,
     tab_scroll_offsets: BTreeMap<NodeId, f64>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
+    last_tab_click: Option<(SurfaceId, NodeId, Option<TabKey>)>,
+    divider_hovers: BTreeMap<SurfaceId, DividerHover>,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_mounts: BTreeMap<SurfaceId, SurfaceMount>,
     floating_layers: BTreeMap<SurfaceId, Vec<LayerId>>,
@@ -296,6 +373,8 @@ impl EguiDockWorkspace {
             motion_preference: MotionPreference::Full,
             tab_scroll_offsets: BTreeMap::new(),
             focused_nodes: BTreeMap::new(),
+            last_tab_click: None,
+            divider_hovers: BTreeMap::new(),
             last_layouts: BTreeMap::new(),
             surface_mounts: BTreeMap::new(),
             floating_layers: BTreeMap::new(),
@@ -540,6 +619,8 @@ impl EguiDockWorkspace {
         self.last_tab_strips.clear();
         self.tab_scroll_offsets.clear();
         self.focused_nodes.clear();
+        self.last_tab_click = None;
+        self.divider_hovers.clear();
         invalidate_monitor_cache();
         self.drain_core_outputs();
     }
@@ -681,24 +762,52 @@ impl EguiDockWorkspace {
             #[cfg(feature = "native-multiview")]
             handles,
         );
-        for sid in self.dockspace.surfaces() {
-            if self.dockspace.surface_kind(sid) != Some(SurfaceKind::PopOut) {
-                continue;
-            }
+        let pop_outs = self
+            .dockspace
+            .surfaces()
+            .into_iter()
+            .filter(|&sid| self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut))
+            .collect::<Vec<_>>();
+        for (index, sid) in pop_outs.into_iter().enumerate() {
             let vid = self.viewport_id(sid);
             let title = self
                 .pop_out_titles
                 .get(&sid)
                 .cloned()
+                .or_else(|| {
+                    self.last_layouts
+                        .get(&sid)
+                        .and_then(|layout| layout.all_panes().next())
+                        .map(|pane| viewer.title(pane.item).text().to_owned())
+                })
                 .unwrap_or_else(|| format!("Window {}", sid.get()));
             let initial_placement = self.initial_pop_out_placements.remove(&sid);
             let builder =
                 pop_out_viewport_builder(&title, initial_placement, ctx.pixels_per_point());
-            ctx.show_viewport_immediate(vid, builder, |pop_ui, class| {
+            let content = ctx.content_rect();
+            let offset = 56.0 + (index % 8) as f32 * 28.0;
+            let position = content.min + Vec2::splat(offset);
+            let embed = ctx.embed_viewports();
+            if !embed
+                && initial_placement.is_some()
+                && egui::AreaState::load(&ctx, Id::unique(vid)).is_none()
+            {
+                ctx.memory_mut(|memory| {
+                    memory.areas_mut().set_state(
+                        LayerId::new(Order::Middle, Id::unique(vid)),
+                        egui::AreaState {
+                            pivot_pos: Some(position),
+                            interactable: false,
+                            ..Default::default()
+                        },
+                    );
+                });
+            }
+            let render = |pop_ui: &mut Ui, class| {
                 let embedded = class == egui::ViewportClass::EmbeddedWindow;
                 if embedded {
                     self.pending_placement_updates.remove(&sid);
-                    self.render_embedded_header(sid, pop_ui, viewer);
+                    self.render_embedded_header(sid, &title, pop_ui, viewer);
                 } else {
                     self.handle_pop_out_close_request(sid, pop_ui.ctx(), viewer);
                     if !self.apply_pending_pop_out_placement(sid, vid, pop_ui.ctx()) {
@@ -721,7 +830,22 @@ impl EguiDockWorkspace {
                         handles,
                     );
                 }
-            });
+            };
+            if embed {
+                let size = Vec2::new(560.0, 420.0)
+                    .min((content.size() - Vec2::splat(82.0)).max(Vec2::splat(1.0)));
+                let mut render = render;
+                let _ = egui::Window::from_viewport(vid, builder)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .default_size(size)
+                    .default_pos(position)
+                    .show(&ctx, |pop_ui| {
+                        render(pop_ui, egui::ViewportClass::EmbeddedWindow);
+                    });
+            } else {
+                ctx.show_viewport_immediate(vid, builder, render);
+            }
         }
 
         if let Some(prov) = self.provisional.clone() {
@@ -843,36 +967,62 @@ impl EguiDockWorkspace {
     fn render_embedded_header(
         &mut self,
         surface: SurfaceId,
+        title: &str,
         ui: &mut Ui,
         viewer: &mut impl PaneViewer,
     ) {
         let scope = CloseScope::Surface(surface);
-        ui.scope_builder(
-            UiBuilder::new().id_salt(self.widget_id(("embedded_header", surface))),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let policy = self.dockspace.policy();
-                    if ui
-                        .add_enabled(
-                            policy.allow_docking && !policy.locked,
-                            egui::Button::new("Dock Back"),
-                        )
-                        .clicked()
-                    {
-                        let _ = self.dock_surface_back(surface);
-                    } else if ui
-                        .add_enabled(
-                            self.can_close_scope(scope, viewer),
-                            egui::Button::new("Close"),
-                        )
-                        .clicked()
-                    {
-                        let _ = self.request_close(scope, viewer);
-                    }
-                });
-                ui.separator();
-            },
+        let style = self.resolve_style(ui.visuals());
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), style.floating_title_height),
+            Sense::hover(),
         );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            top_corners(style.floating_corner_radius),
+            style.floating_title_bg,
+        );
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            style.border_stroke(),
+        );
+        let close = Rect::from_min_size(
+            rect.right_top() - Vec2::X * ACTION_BUTTON_WIDTH,
+            Vec2::new(ACTION_BUTTON_WIDTH, rect.height()),
+        );
+        let dock_back = close.translate(-Vec2::X * ACTION_BUTTON_WIDTH);
+        let label_rect = Rect::from_min_max(rect.min, Pos2::new(dock_back.min.x, rect.max.y));
+        painter.with_clip_rect(label_rect).text(
+            Pos2::new(rect.min.x + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.0),
+            style.text_active,
+        );
+        let id = self.widget_id(("embedded_header", surface));
+        let policy = self.dockspace.policy();
+        if action_button(
+            ui,
+            dock_back,
+            id,
+            ActionIcon::DockBack,
+            "Dock Back",
+            policy.allow_docking && !policy.locked,
+            &style,
+        ) {
+            let _ = self.dock_surface_back(surface);
+        } else if action_button(
+            ui,
+            close,
+            id,
+            ActionIcon::Close,
+            "Close window",
+            self.can_close_scope(scope, viewer),
+            &style,
+        ) {
+            let _ = self.request_close(scope, viewer);
+        }
     }
 
     /// Cascades close commands after the host has decided not to cancel the primary close.
@@ -1001,6 +1151,8 @@ impl EguiDockWorkspace {
                 DockEffect::CloseSurface { surface } => {
                     self.last_layouts.remove(&surface);
                     self.surface_mounts.remove(&surface);
+                    self.focused_nodes.remove(&surface);
+                    self.divider_hovers.remove(&surface);
                     self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
                     self.pending_activate_surfaces.retain(|sid| *sid != surface);
                     self.pop_out_titles.remove(&surface);
@@ -1063,11 +1215,7 @@ impl EguiDockWorkspace {
                 DockEffect::FocusItem { surface, item } => {
                     self.queue_managed_focus(surface);
                     if let Some(loc) = self.dockspace.item_location(item) {
-                        self.focused_nodes.insert(surface, loc.node);
-                        if let Some(strip) = self.last_tab_strips.get(&(surface, loc.node)) {
-                            let revealed = strip.ensure_tab_visible(TabKey::Item(item));
-                            self.tab_scroll_offsets.insert(loc.node, revealed);
-                        }
+                        self.focus_tab(surface, loc.node, TabKey::Item(item));
                         if let Some(fid) = loc.floating {
                             let _ = self.dockspace.bring_floating_to_front(surface, fid);
                         }
@@ -1312,9 +1460,9 @@ impl EguiDockWorkspace {
         };
         let mut tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
 
-        let press = pointer_press(&ctx, PointerButton::Primary);
+        let any_press = any_pointer_press(&ctx);
         let lifted = matches!(self.gesture, Gesture::Idle)
-            && press
+            && any_press
                 .and_then(|pos| self.dock_point(surface, pos, &ctx))
                 .and_then(|point| {
                     solved
@@ -1360,7 +1508,7 @@ impl EguiDockWorkspace {
         }
 
         let pointer_pos = PointerSample::read(&ctx).pos;
-        let interaction_pos = press.or(pointer_pos);
+        let interaction_pos = any_press.or(pointer_pos);
         let top_floating_at_pointer = interaction_pos.and_then(|pos| {
             let point = to_local_point(pos, avail);
             solved
@@ -1373,6 +1521,7 @@ impl EguiDockWorkspace {
         let occluded =
             interaction_pos.is_some_and(|pos| self.dock_point(surface, pos, &ctx).is_none());
         let popup_occludes = pointer_pos.is_some_and(|pos| self.popup_covers(surface, pos));
+        self.update_focus(&solved, any_press, top_floating_at_pointer, &ctx);
 
         // Block scroll & zoom gestures from leaking into underlying pane scroll areas during active
         // gestures or when an open popup menu sits under the pointer (preserving wheel delta for
@@ -1397,6 +1546,7 @@ impl EguiDockWorkspace {
 
         let version = self.dockspace.version();
         let was_resizing = self.dockspace.is_resizing();
+        self.handle_tab_shortcuts(&solved, ui, viewer);
         if let Some(main_tree) = &solved.main {
             self.render_tree_chrome(
                 surface,
@@ -1423,11 +1573,14 @@ impl EguiDockWorkspace {
             );
         }
 
-        if !occluded && top_floating_at_pointer.is_none() && !self.gesture.blocks_widgets() {
-            self.render_surface_splitters_and_junctions(
-                surface, avail, &solved, ui, &style, viewer,
-            );
-        }
+        self.render_surface_splitters_and_junctions(
+            avail,
+            &solved,
+            occluded || top_floating_at_pointer.is_some(),
+            ui,
+            &style,
+            viewer,
+        );
 
         for (rank, fl) in solved.contained.iter().enumerate() {
             let blocked = occluded || top_floating_at_pointer.is_some_and(|top| top != fl.id);
@@ -1437,7 +1590,7 @@ impl EguiDockWorkspace {
         }
 
         self.render_overflow_menu(surface, avail, &solved, popup_wheel_y, ui, &style, viewer);
-        self.render_context_menu(surface, &solved, ui, viewer);
+        self.render_context_menu(surface, &solved, ui, &style, viewer);
         self.drain_core_outputs();
         if self.dockspace.version() != version || self.dockspace.is_resizing() != was_resizing {
             ctx.request_repaint();
@@ -1448,14 +1601,172 @@ impl EguiDockWorkspace {
             self.prepare_surface(&current, ui, &style, viewer);
             solved = current;
         }
-        self.render_surface_contents(&solved, avail, press, ui, &style, viewer);
-        if let Some(overlay) = &solved.overlay {
-            self.render_overlay(surface, avail, overlay, ui, &style);
-        }
-
+        self.render_surface_contents(&solved, avail, ui, &style, viewer);
         match self.gesture {
             Gesture::Drag { .. } => ctx.set_cursor_icon(CursorIcon::Grabbing),
             Gesture::Resize { cursor, .. } => ctx.set_cursor_icon(cursor),
+            _ => {}
+        }
+        if let Some(overlay) = &solved.overlay {
+            self.render_overlay(&solved, avail, overlay, ui, &style);
+        }
+        if self
+            .divider_hovers
+            .get(&surface)
+            .is_some_and(|hover| hover.pass != ctx.cumulative_pass_nr())
+        {
+            self.divider_hovers.remove(&surface);
+        }
+    }
+
+    fn update_focus(
+        &mut self,
+        solved: &SurfaceLayout,
+        press: Option<Pos2>,
+        top_floating: Option<FloatingId>,
+        ctx: &Context,
+    ) {
+        let surface = solved.surface;
+        if !self.gesture.blocks_widgets()
+            && let Some(point) = press.and_then(|pos| self.dock_point(surface, pos, ctx))
+        {
+            let hit = if let Some(floating) = top_floating {
+                solved
+                    .contained
+                    .iter()
+                    .find(|frame| frame.id == floating)
+                    .and_then(|frame| focus_at(&frame.tree, point))
+            } else {
+                solved
+                    .main
+                    .iter()
+                    .chain(
+                        solved
+                            .edge_docks
+                            .iter()
+                            .filter_map(|dock| dock.tree.as_ref()),
+                    )
+                    .find_map(|tree| focus_at(tree, point))
+            };
+            if let Some(node) = hit {
+                self.focused_nodes.insert(surface, node);
+                let id = keyboard_owner_id(ctx.viewport_id());
+                let pass = ctx.cumulative_pass_nr();
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        id,
+                        KeyboardOwner {
+                            instance: self.instance_id,
+                            surface,
+                            pass,
+                        },
+                    );
+                });
+                return;
+            }
+        }
+        if self.focused_nodes.get(&surface).is_some_and(|node| {
+            solved.all_tabs().any(|tabs| tabs.node == *node)
+                || solved.all_panes().any(|pane| pane.node == *node)
+        }) {
+            return;
+        }
+        let default_focus = solved
+            .main
+            .iter()
+            .flat_map(|tree| &tree.tabs)
+            .find(|tabs| tabs.is_central)
+            .or_else(|| solved.main.iter().flat_map(|tree| &tree.tabs).next())
+            .or_else(|| solved.all_tabs().next());
+        if let Some(tabs) = default_focus {
+            self.focused_nodes.insert(surface, tabs.node);
+        } else {
+            self.focused_nodes.remove(&surface);
+        }
+    }
+
+    fn focus_tab(&mut self, surface: SurfaceId, node: NodeId, key: TabKey) {
+        self.focused_nodes.insert(surface, node);
+        if let Some(strip) = self.last_tab_strips.get(&(surface, node)) {
+            self.tab_scroll_offsets
+                .insert(node, strip.ensure_tab_visible(key));
+        }
+    }
+
+    fn handle_tab_shortcuts(
+        &mut self,
+        solved: &SurfaceLayout,
+        ui: &Ui,
+        viewer: &mut impl PaneViewer,
+    ) {
+        let surface = solved.surface;
+        let ctx = ui.ctx();
+        let owner_id = keyboard_owner_id(ctx.viewport_id());
+        let pass = ctx.cumulative_pass_nr();
+        let owns_keyboard = ctx.data_mut(|data| {
+            let Some(mut owner) = data.get_temp::<KeyboardOwner>(owner_id) else {
+                return true;
+            };
+            if owner.instance == self.instance_id && owner.surface == surface {
+                owner.pass = pass;
+                data.insert_temp(owner_id, owner);
+                true
+            } else {
+                pass.saturating_sub(owner.pass) > 1
+                    || (owner.instance == self.instance_id
+                        && self.dockspace.surface_kind(owner.surface).is_none())
+            }
+        });
+        if !ui.is_enabled()
+            || !owns_keyboard
+            || self.gesture.blocks_widgets()
+            || self
+                .overflow_menu
+                .as_ref()
+                .is_some_and(|menu| menu.surface == surface)
+            || self
+                .context_menu
+                .as_ref()
+                .is_some_and(|menu| menu.surface == surface)
+            || !ctx.input(|input| input.focused && input.viewport().focused != Some(false))
+        {
+            return;
+        }
+        let Some(tabs) = solved
+            .all_tabs()
+            .find(|tabs| self.focused_nodes.get(&surface) == Some(&tabs.node))
+        else {
+            return;
+        };
+        let wants_keyboard = ctx.egui_wants_keyboard_input();
+        let shortcut = ctx.input_mut(|input| {
+            let index = input.events.iter().position(|event| {
+                matches!(event, Event::Key { key, modifiers, pressed: true, .. }
+                    if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd
+                        && (*key == Key::Tab || (*key == Key::W && !modifiers.shift && !wants_keyboard)))
+            })?;
+            match input.events.remove(index) {
+                Event::Key { key, modifiers, .. } => Some((key, modifiers.shift)),
+                _ => None,
+            }
+        });
+        match shortcut {
+            Some((Key::Tab, reverse)) => {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                if let Ok(Some(key)) = self
+                    .dockspace
+                    .cycle_tab(tabs.node, if reverse { -1 } else { 1 })
+                {
+                    self.drain_core_outputs();
+                    self.focus_tab(surface, tabs.node, key);
+                    ctx.request_repaint();
+                }
+            }
+            Some((Key::W, _)) => {
+                if let Some(key) = tabs.selected {
+                    let _ = self.request_close(tab_close_scope(key), viewer);
+                }
+            }
             _ => {}
         }
     }
@@ -2037,14 +2348,13 @@ impl EguiDockWorkspace {
         &mut self,
         solved: &SurfaceLayout,
         avail: Rect,
-        press: Option<Pos2>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) {
         let surface = solved.surface;
         if let Some(tree) = &solved.main {
-            self.render_tree_contents(surface, avail, tree, press, ui, style, viewer);
+            self.render_tree_contents(surface, avail, tree, ui, style, viewer);
         } else {
             let empty_rect = to_egui_rect(solved.main_bounds, avail);
             let mut child = ui.new_child(
@@ -2057,7 +2367,7 @@ impl EguiDockWorkspace {
         }
         for dock in &solved.edge_docks {
             if let Some(tree) = &dock.tree {
-                self.render_tree_contents(surface, avail, tree, press, ui, style, viewer);
+                self.render_tree_contents(surface, avail, tree, ui, style, viewer);
             }
         }
         for (rank, floating) in solved.contained.iter().enumerate() {
@@ -2070,25 +2380,15 @@ impl EguiDockWorkspace {
                     .max_rect(outer),
             );
             content.set_clip_rect(clip);
-            self.render_tree_contents(
-                surface,
-                avail,
-                &floating.tree,
-                press,
-                &mut content,
-                style,
-                viewer,
-            );
+            self.render_tree_contents(surface, avail, &floating.tree, &mut content, style, viewer);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_tree_contents(
         &mut self,
         surface: SurfaceId,
         avail: Rect,
         tree: &SolvedTree,
-        press: Option<Pos2>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -2150,15 +2450,6 @@ impl EguiDockWorkspace {
             );
             pane_ui.set_clip_rect(clip_rect);
             viewer.ui(&mut pane_ui, pane.item);
-
-            if press.is_some_and(|pos| {
-                clip_rect.contains(pos)
-                    && !self.popup_covers(surface, pos)
-                    && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-            }) {
-                self.focused_nodes
-                    .insert(surface, pane.tabs_node.unwrap_or(pane.node));
-            }
         }
     }
 
@@ -2176,33 +2467,24 @@ impl EguiDockWorkspace {
         let policy = self.dockspace.policy();
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
         let source = tabs.selected.map(|key| tab_source(tabs.node, key));
-        let zoom = if self.dockspace.can_unzoom(surface) {
-            Some(ActionIcon::Unzoom)
-        } else {
-            (tabs
-                .selected
-                .and_then(TabKey::item)
-                .is_none_or(|id| viewer.zoomable(id))
-                && self
-                    .dockspace
-                    .can_zoom(surface, ZoomTarget::Node(tabs.node))
-                    .is_ok())
-            .then_some(ActionIcon::Zoom)
-        };
         let actions = TabBarActions {
             collapse: collapsible_edge.filter(|_| !policy.locked),
             dock_back: is_pop_out_surface
                 && !tabs.is_floating
                 && policy.allow_docking
                 && !policy.locked,
-            float: !tabs.is_floating
+            float: style.show_inline_float_buttons
+                && !tabs.is_floating
                 && source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
-            pop_out: !tabs.is_floating
+            pop_out: style.show_inline_float_buttons
+                && !tabs.is_floating
                 && (!is_pop_out_surface || tabs.members.iter().filter(|m| m.visible).count() > 1)
                 && source.is_some_and(|source| self.dockspace.can_pop_out(source).is_ok()),
-            zoom,
-        };
-        let action_w = actions.width(header_logical);
+            zoom: self.zoom_action(surface, tabs.node, tabs.selected, viewer),
+            menu: tabs.selected.is_some(),
+        }
+        .fit(header_logical);
+        let action_w = actions.width();
         let strip_logical = if action_w > 0.0 {
             match self.direction {
                 LayoutDirection::Ltr => LogicalRect::new(
@@ -2256,7 +2538,13 @@ impl EguiDockWorkspace {
                         .size()
                         .x
                 });
-                f64::from(w)
+                f64::from(
+                    w + if matches!(m.key, TabKey::Layout(_)) {
+                        LAYOUT_ICON_WIDTH
+                    } else {
+                        0.0
+                    },
+                )
             },
         );
         TabBar {
@@ -2264,6 +2552,35 @@ impl EguiDockWorkspace {
             labels,
             actions,
         }
+    }
+
+    fn zoom_action(
+        &self,
+        surface: SurfaceId,
+        node: NodeId,
+        key: Option<TabKey>,
+        viewer: &impl PaneViewer,
+    ) -> Option<ActionIcon> {
+        if self.dockspace.can_unzoom(surface) {
+            Some(ActionIcon::Unzoom)
+        } else {
+            (key.and_then(TabKey::item)
+                .is_none_or(|id| viewer.zoomable(id))
+                && self
+                    .dockspace
+                    .can_zoom(surface, ZoomTarget::Node(node))
+                    .is_ok())
+            .then_some(ActionIcon::Zoom)
+        }
+    }
+
+    fn toggle_zoom(&mut self, surface: SurfaceId, node: NodeId, action: ActionIcon) {
+        if action == ActionIcon::Unzoom {
+            let _ = self.dockspace.unzoom(surface);
+        } else {
+            let _ = self.dockspace.zoom(surface, ZoomTarget::Node(node));
+        }
+        self.drain_core_outputs();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2291,7 +2608,6 @@ impl EguiDockWorkspace {
             [header_rect.left_bottom(), header_rect.right_bottom()],
             style.border_stroke(),
         );
-        let font_id = FontId::proportional(13.0);
         let pointer_pos = ui.ctx().input(|input| input.pointer.hover_pos());
         let pointer_local = pointer_pos.map(|p| to_local_point(p, avail));
         let hover_hit = if occluded {
@@ -2300,48 +2616,88 @@ impl EguiDockWorkspace {
             pointer_local.and_then(|pt| strip.hit_test(pt))
         };
 
-        // Paint visible tabs using `text_layout_bounds` clipped to `text_bounds` (zero left-edge jump!).
         let viewport_rect = to_egui_rect(strip.viewport, avail).intersect(ui.clip_rect());
         let strip_painter = ui.painter_at(viewport_rect);
+        let focused = self.focused_nodes.get(&surface) == Some(&tabs.node);
+        let (selected_bg, selected_text) = style.selected_tab_colors(focused);
+        let drag_source = self.dockspace.active_drag_source();
+        let dwell = self
+            .last_layouts
+            .get(&surface)
+            .and_then(|layout| layout.overlay.as_ref())
+            .and_then(|overlay| overlay.hovered_tab_dwell)
+            .filter(|indicator| indicator.tabs_node == tabs.node);
+        for pair in strip.tabs.windows(2) {
+            if pair[0].selected || pair[1].selected {
+                continue;
+            }
+            let (first, second) = (pair[0].full_bounds, pair[1].full_bounds);
+            let x = match strip.direction {
+                LayoutDirection::Ltr => first.max().x().midpoint(second.x()),
+                LayoutDirection::Rtl => first.x().midpoint(second.max().x()),
+            };
+            let center = Pos2::new(avail.min.x + x as f32, header_rect.center().y);
+            let half = (header_rect.height() * 0.24).min(8.0);
+            strip_painter.line_segment(
+                [center - Vec2::Y * half, center + Vec2::Y * half],
+                style.border_stroke(),
+            );
+        }
         for tab in &strip.tabs {
             let vis = to_egui_rect(tab.visible_bounds, avail);
+            let dragging = matches!(drag_source,
+                Some(DragSource::Tab { tabs: node, key }) if node == tabs.node && key == tab.key)
+                || drag_source == Some(DragSource::Tabs(tabs.node));
+            let opacity = if dragging { 0.42 } else { 1.0 };
+            let mut tab_painter = strip_painter.clone();
+            tab_painter.multiply_opacity(opacity);
             let hovered = matches!(
                 hover_hit,
                 Some(TabStripHit::TabBody(k) | TabStripHit::TabClose(k)) if k == tab.key
             );
             let bg = if tab.selected {
-                style.tab_active_bg
+                selected_bg
             } else if hovered {
                 style.tab_hover_bg
             } else {
                 Color32::TRANSPARENT
             };
             if bg != Color32::TRANSPARENT {
-                strip_painter.rect_filled(vis, CornerRadius::same(3), bg);
+                tab_painter.rect_filled(vis, CornerRadius::same(3), bg);
             }
-            if tab.selected {
+            if tab.selected && focused {
                 let accent_rect = Rect::from_min_max(
                     Pos2::new(vis.min.x, vis.min.y),
                     Pos2::new(vis.max.x, (vis.min.y + 2.0).min(vis.max.y)),
                 );
-                strip_painter.rect_filled(accent_rect, CornerRadius::ZERO, style.accent);
+                tab_painter.rect_filled(accent_rect, CornerRadius::ZERO, style.accent);
             }
 
             let text_clip = to_egui_rect(tab.text_bounds, avail).intersect(viewport_rect);
             let text_origin = to_egui_rect(tab.text_layout_bounds, avail);
             if text_clip.width() > 1.0 {
-                let text_painter = ui.painter_at(text_clip);
+                let text_painter = tab_painter.with_clip_rect(text_clip);
                 let label = labels.get(&tab.key).map_or("", String::as_str);
                 let color = if tab.selected {
-                    style.text_active
+                    selected_text
                 } else {
                     style.text_inactive
                 };
+                let mut label_x = text_origin.min.x;
+                if matches!(tab.key, TabKey::Layout(_)) {
+                    paint_action_icon(
+                        &text_painter,
+                        Pos2::new(label_x + 5.0, text_origin.center().y),
+                        ActionIcon::LayoutGrid,
+                        color,
+                    );
+                    label_x += LAYOUT_ICON_WIDTH;
+                }
                 text_painter.text(
-                    Pos2::new(text_origin.min.x, text_origin.center().y),
+                    Pos2::new(label_x, text_origin.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    font_id.clone(),
+                    FontId::proportional(13.0),
                     color,
                 );
             }
@@ -2351,7 +2707,7 @@ impl EguiDockWorkspace {
                 let close_hovered =
                     matches!(hover_hit, Some(TabStripHit::TabClose(k)) if k == tab.key);
                 if close_hovered {
-                    strip_painter.rect_filled(
+                    tab_painter.rect_filled(
                         close_rect.shrink(3.0),
                         CornerRadius::same(3),
                         style.tab_hover_bg,
@@ -2362,43 +2718,100 @@ impl EguiDockWorkspace {
                 } else {
                     style.text_inactive
                 };
-                paint_action_icon(
-                    &strip_painter,
-                    close_rect.center(),
-                    ActionIcon::Close,
-                    color,
+                if tab.key.item().is_some_and(|item| viewer.is_dirty(item)) {
+                    let morph = ui.ctx().animate_bool_with_time(
+                        self.widget_id(("dirty_close", tabs.node, tab.key)),
+                        hovered,
+                        ui.style().animation_time.min(0.12),
+                    );
+                    if morph < 1.0 {
+                        tab_painter.circle_filled(
+                            close_rect.center(),
+                            3.2 - 1.6 * morph,
+                            style.dirty_indicator_color.gamma_multiply(1.0 - morph),
+                        );
+                    }
+                    if morph > 0.0 {
+                        paint_action_icon(
+                            &tab_painter,
+                            close_rect.center(),
+                            ActionIcon::Close,
+                            color.gamma_multiply(morph),
+                        );
+                    }
+                } else if tab.selected || hovered {
+                    paint_action_icon(&tab_painter, close_rect.center(), ActionIcon::Close, color);
+                }
+            }
+            if let Some(indicator) =
+                dwell.filter(|indicator| !tab.selected && indicator.tab == tab.key)
+            {
+                let full = to_egui_rect(tab.full_bounds, avail);
+                let width = full.width() * indicator.progress.clamp(0.0, 1.0);
+                let start = if strip.direction == LayoutDirection::Rtl {
+                    full.max.x - width
+                } else {
+                    full.min.x
+                };
+                tab_painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(start, full.max.y - 2.0), Vec2::new(width, 2.0)),
+                    CornerRadius::ZERO,
+                    style.accent,
                 );
+            }
+            if hovered && !self.gesture.blocks_widgets() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                if hover_hit == Some(TabStripHit::TabBody(tab.key))
+                    && let Some(tip) = tab.key.item().and_then(|item| viewer.tab_tooltip(item))
+                {
+                    ui.interact(
+                        vis,
+                        self.widget_id(("tab_tooltip", tabs.node, tab.key)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(tip);
+                }
             }
         }
 
-        // Paint overflow controls (`<`, `>`, `v`) as crisp vector chevrons.
-        for (opt_rect, hit_kind, icon) in [
+        let arrows = match strip.direction {
+            LayoutDirection::Ltr => (ActionIcon::ChevronLeft, ActionIcon::ChevronRight),
+            LayoutDirection::Rtl => (ActionIcon::ChevronRight, ActionIcon::ChevronLeft),
+        };
+        for (opt_rect, hit_kind, icon, enabled) in [
             (
                 strip.scroll_backward,
                 TabStripHit::ScrollBackward,
-                ActionIcon::ChevronLeft,
+                arrows.0,
+                strip.can_scroll_backward,
             ),
             (
                 strip.scroll_forward,
                 TabStripHit::ScrollForward,
-                ActionIcon::ChevronRight,
+                arrows.1,
+                strip.can_scroll_forward,
             ),
             (
                 strip.overflow_menu,
                 TabStripHit::OverflowMenu,
                 ActionIcon::ChevronDown,
+                true,
             ),
         ] {
             if let Some(btn_logical) = opt_rect {
                 let r = to_egui_rect(btn_logical, avail);
-                let hovered = hover_hit == Some(hit_kind);
+                let hovered =
+                    hover_hit == Some(hit_kind) && enabled && !self.gesture.blocks_widgets();
                 if hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     painter.rect_filled(r.shrink(2.0), CornerRadius::same(3), style.tab_hover_bg);
                 }
                 let color = if hovered {
                     style.text_active
-                } else {
+                } else if enabled {
                     style.text_inactive
+                } else {
+                    style.text_inactive.gamma_multiply(0.38)
                 };
                 paint_action_icon(&painter, r.center(), icon, color);
             }
@@ -2424,101 +2837,112 @@ impl EguiDockWorkspace {
             }
         }
 
-        // Paint & handle container action buttons (Collapse, Dock Back, Float, Pop Out, Zoom).
-        let action_w = actions.width(header_logical);
+        let action_w = actions.width() as f32;
         if action_w > 0.0 {
             let actions_id = self.widget_id(("tab_actions", tabs.node));
             let blocked = occluded || self.gesture.blocks_widgets();
             let mut cursor_x = match self.direction {
-                LayoutDirection::Ltr => header_logical.max().x() - action_w,
-                LayoutDirection::Rtl => header_logical.x(),
+                LayoutDirection::Ltr => header_rect.max.x - action_w,
+                LayoutDirection::Rtl => header_rect.min.x + action_w,
             };
-            let mut next_btn = |icon: ActionIcon, tooltip: &str| -> bool {
-                let r = to_egui_rect(
-                    LogicalRect::new(
-                        cursor_x,
-                        header_logical.y(),
-                        ACTION_BUTTON_WIDTH,
-                        header_logical.height(),
-                    )
-                    .unwrap_or(header_logical),
-                    avail,
-                );
-                cursor_x += ACTION_BUTTON_WIDTH;
-                let resp = ui.interact(r, actions_id.with(icon), Sense::click());
-                if resp.hovered() && !occluded {
-                    painter.rect_filled(r.shrink(2.0), CornerRadius::same(3), style.tab_hover_bg);
-                }
-                let color = if resp.hovered() && !occluded {
-                    style.text_active
-                } else {
-                    style.text_inactive
+            let mut next_btn = |icon: ActionIcon, tooltip: &str| -> Option<Rect> {
+                let x = match strip.direction {
+                    LayoutDirection::Ltr => {
+                        cursor_x += ACTION_BUTTON_WIDTH;
+                        cursor_x - ACTION_BUTTON_WIDTH
+                    }
+                    LayoutDirection::Rtl => {
+                        cursor_x -= ACTION_BUTTON_WIDTH;
+                        cursor_x
+                    }
                 };
-                paint_action_icon(&painter, r.center(), icon, color);
-                let resp = resp.on_hover_text(tooltip);
-                !blocked && resp.clicked()
+                let rect = Rect::from_min_size(
+                    Pos2::new(x, header_rect.min.y),
+                    Vec2::new(ACTION_BUTTON_WIDTH, header_rect.height()),
+                );
+                let clicked = action_button(ui, rect, actions_id, icon, tooltip, !blocked, style);
+                let activated = if icon == ActionIcon::Ellipsis && !blocked {
+                    pointer_press(ui.ctx(), PointerButton::Primary).is_some_and(|pos| {
+                        rect.intersect(ui.clip_rect()).contains(pos)
+                            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                    }) || (clicked
+                        && !ui
+                            .ctx()
+                            .input(|input| input.pointer.button_clicked(PointerButton::Primary)))
+                } else {
+                    clicked
+                };
+                activated.then_some(rect)
             };
 
-            if let Some((logical_side, physical_side)) = actions.collapse {
-                let collapse_icon = match physical_side {
-                    DockSide::Left => ActionIcon::ChevronLeft,
-                    DockSide::Right => ActionIcon::ChevronRight,
-                    DockSide::Top => ActionIcon::ChevronUp,
-                    DockSide::Bottom => ActionIcon::ChevronDown,
-                };
-                if next_btn(collapse_icon, "Collapse drawer") {
-                    let _ = self.dockspace.toggle_edge_dock(surface, logical_side);
-                    self.drain_core_outputs();
-                }
+            if let Some((logical_side, physical_side)) = actions.collapse
+                && next_btn(ActionIcon::panel(physical_side, false), "Collapse drawer").is_some()
+            {
+                let _ = self.dockspace.toggle_edge_dock(surface, logical_side);
+                self.drain_core_outputs();
             }
             if actions.dock_back
-                && next_btn(ActionIcon::DockBack, "Dock window back into main workspace")
+                && next_btn(ActionIcon::DockBack, "Dock window back into main workspace").is_some()
             {
-                let _ = self.dockspace.dock_back_to_primary(surface);
-                self.drain_core_outputs();
+                let _ = self.dock_surface_back(surface);
             }
             if actions.float
-                && next_btn(ActionIcon::Float, "Float active tab in window")
+                && next_btn(ActionIcon::Float, "Float active tab in window").is_some()
                 && let Some(key) = tabs.selected
             {
                 let title = labels.get(&key).cloned().unwrap_or_default();
-                let bounds =
-                    LogicalRect::new(96.0, 72.0, 460.0, 320.0).expect("valid float bounds");
-                let _ = self.dockspace.float_source(
-                    DragSource::Tab {
-                        tabs: tabs.node,
-                        key,
-                    },
-                    surface,
-                    bounds,
-                    Some(title),
-                );
-                self.drain_core_outputs();
+                self.float_tab(surface, tab_source(tabs.node, key), title);
             }
             if actions.pop_out
-                && next_btn(ActionIcon::PopOut, "Pop out active tab to OS window")
+                && next_btn(ActionIcon::PopOut, "Pop out active tab to OS window").is_some()
                 && let Some(key) = tabs.selected
             {
                 let title = labels.get(&key).cloned().unwrap_or_default();
-                let _ = self.dockspace.pop_out(
-                    DragSource::Tab {
-                        tabs: tabs.node,
-                        key,
-                    },
-                    None,
-                    Some(title),
-                );
+                let _ = self
+                    .dockspace
+                    .pop_out(tab_source(tabs.node, key), None, Some(title));
                 self.drain_core_outputs();
             }
             if let Some(icon) = actions.zoom
-                && next_btn(icon, "Toggle zoom")
+                && next_btn(
+                    icon,
+                    if icon == ActionIcon::Unzoom {
+                        "Restore container"
+                    } else {
+                        "Zoom container"
+                    },
+                )
+                .is_some()
             {
-                if icon == ActionIcon::Unzoom {
-                    let _ = self.dockspace.unzoom(surface);
+                self.toggle_zoom(surface, tabs.node, icon);
+            }
+            if actions.menu
+                && let Some(rect) = next_btn(ActionIcon::Ellipsis, "Panel actions")
+                && let Some(key) = tabs.selected
+            {
+                if self
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.surface == surface && menu.tabs_node == tabs.node)
+                {
+                    self.dismiss_context_menu(ui.ctx());
                 } else {
-                    let _ = self.dockspace.zoom(surface, ZoomTarget::Node(tabs.node));
+                    let (pos, pivot) = match strip.direction {
+                        LayoutDirection::Ltr => (rect.right_bottom(), Align2::RIGHT_TOP),
+                        LayoutDirection::Rtl => (rect.left_bottom(), Align2::LEFT_TOP),
+                    };
+                    self.open_context_menu(
+                        TabContextMenuState {
+                            surface,
+                            tabs_node: tabs.node,
+                            key,
+                            pos,
+                            pivot,
+                            just_opened: true,
+                        },
+                        ui.ctx(),
+                    );
                 }
-                self.drain_core_outputs();
             }
         }
 
@@ -2550,17 +2974,15 @@ impl EguiDockWorkspace {
         if let Some(pos) = pointer_press(ui.ctx(), PointerButton::Primary)
             && let Some(hit) = hit_at(pos)
         {
-            self.context_menu = None;
+            self.dismiss_context_menu(ui.ctx());
             match hit {
                 TabStripHit::TabClose(key) => {
                     let _ = self.request_close(tab_close_scope(key), viewer);
                 }
                 TabStripHit::TabBody(key) => {
                     let _ = self.dockspace.select_tab(tabs.node, key);
-                    self.focused_nodes.insert(surface, tabs.node);
-                    let revealed = strip.ensure_tab_visible(key);
-                    self.tab_scroll_offsets.insert(tabs.node, revealed);
                     self.drain_core_outputs();
+                    self.focus_tab(surface, tabs.node, key);
                     let title = labels.get(&key).cloned().unwrap_or_default();
                     self.arm_drag(surface, tab_source(tabs.node, key), pos, title);
                 }
@@ -2578,13 +3000,14 @@ impl EguiDockWorkspace {
                         .as_ref()
                         .is_some_and(|m| m.surface == surface && m.tabs_node == tabs.node);
                     if already {
-                        self.overflow_menu = None;
+                        self.dismiss_overflow_menu(ui.ctx());
                     } else if let Some(anchor) = strip.overflow_menu {
                         self.overflow_menu = Some(OverflowMenuState {
                             surface,
                             tabs_node: tabs.node,
                             anchor,
                             scroll_offset: 0.0,
+                            highlighted: None,
                             just_opened: true,
                         });
                     }
@@ -2604,13 +3027,48 @@ impl EguiDockWorkspace {
         } else if let Some(pos) = pointer_press(ui.ctx(), PointerButton::Secondary)
             && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) = hit_at(pos)
         {
-            self.context_menu = Some(TabContextMenuState {
-                surface,
-                tabs_node: tabs.node,
-                key,
-                pos,
-            });
+            self.open_context_menu(
+                TabContextMenuState {
+                    surface,
+                    tabs_node: tabs.node,
+                    key,
+                    pos,
+                    pivot: Align2::LEFT_TOP,
+                    just_opened: true,
+                },
+                ui.ctx(),
+            );
         }
+
+        if let Some(pos) = pointer_click(ui.ctx(), PointerButton::Primary)
+            && let Some(hit) = hit_at(pos)
+        {
+            let key = match hit {
+                TabStripHit::TabBody(key) => Some(key),
+                TabStripHit::EmptySpace => None,
+                _ => return,
+            };
+            let target = (surface, tabs.node, key);
+            let repeated = self.last_tab_click.replace(target) == Some(target)
+                && ui
+                    .ctx()
+                    .input(|input| input.pointer.button_double_clicked(PointerButton::Primary));
+            if repeated
+                && let Some(action) =
+                    self.zoom_action(surface, tabs.node, key.or(tabs.selected), viewer)
+            {
+                self.gesture = Gesture::Idle;
+                self.toggle_zoom(surface, tabs.node, action);
+            }
+        }
+    }
+
+    fn float_tab(&mut self, surface: SurfaceId, source: DragSource, title: String) {
+        let bounds = LogicalRect::new(96.0, 72.0, 460.0, 320.0).expect("valid float bounds");
+        let _ = self
+            .dockspace
+            .float_source(source, surface, bounds, Some(title));
+        self.drain_core_outputs();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2629,31 +3087,23 @@ impl EguiDockWorkspace {
             if let Some(tree) = &dock.tree {
                 self.render_tree_chrome(surface, avail, tree, occluded, ui, style, viewer, bars);
             }
-            if let Some(handle_logical) = dock.resize_handle
-                && !occluded
-                && !self.gesture.blocks_widgets()
-            {
+            if let Some(handle_logical) = dock.resize_handle {
                 let r = to_egui_rect(handle_logical, avail);
-                let resp = ui.interact(
-                    r,
-                    self.widget_id(("edge_resize", surface, dock.side)),
-                    Sense::click_and_drag(),
-                );
-                let cursor = match dock.side.physical(self.direction) {
-                    DockSide::Left | DockSide::Right => CursorIcon::ResizeHorizontal,
-                    DockSide::Top | DockSide::Bottom => CursorIcon::ResizeVertical,
+                let id = self.widget_id(("edge_resize", surface, dock.side));
+                let axis = match dock.physical_side {
+                    DockSide::Left | DockSide::Right => Axis::Horizontal,
+                    DockSide::Top | DockSide::Bottom => Axis::Vertical,
                 };
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(cursor);
-                    ui.painter()
-                        .rect_filled(r, CornerRadius::ZERO, style.splitter_hover);
-                }
-                if resp.drag_started_by(PointerButton::Primary)
-                    && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+                let cursor = splitter_cursor(axis);
+                let response = (!occluded && !self.gesture.blocks_widgets())
+                    .then(|| ui.interact(r, id, Sense::click_and_drag()));
+                let highlight =
+                    self.divider_highlight(surface, id, response.as_ref(), cursor, ui.ctx());
+                paint_divider(ui.painter(), r, axis, highlight, style);
+                if let Some((start_local, cur_local)) = response
+                    .as_ref()
+                    .and_then(|resp| resize_drag_points(resp, avail))
                 {
-                    let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                    let start_local = to_local_point(origin, avail);
-                    let cur_local = to_local_point(pos, avail);
                     let metrics = ViewerMetrics { viewer, style };
                     if self
                         .dockspace
@@ -2672,6 +3122,7 @@ impl EguiDockWorkspace {
                             surface,
                             moving: None,
                             cursor,
+                            divider: Some(id),
                         };
                         self.drain_core_outputs();
                     }
@@ -2679,32 +3130,46 @@ impl EguiDockWorkspace {
             }
         } else if let Some(strip_logical) = dock.collapsed_strip_bounds {
             let r = to_egui_rect(strip_logical, avail);
-            let resp = ui.interact(
+            let response = ui.interact(
                 r,
                 self.widget_id(("edge_strip", surface, dock.side)),
                 Sense::click(),
             );
-            let bg = if resp.hovered() && !occluded {
-                style.tab_hover_bg
-            } else {
-                style.collapsed_strip_bg
-            };
-            ui.painter().rect(
+            let interactive = !occluded && !self.gesture.blocks_widgets();
+            let hovered = interactive && response.hovered();
+            let titles: Vec<_> = self
+                .dockspace
+                .items_in_root(dock.root)
+                .into_iter()
+                .filter(|&item| {
+                    self.dockspace
+                        .item_location(item)
+                        .is_some_and(|location| location.visible)
+                })
+                .map(|item| viewer.title(item).text().to_owned())
+                .collect();
+            paint_edge_strip(
+                &ui.painter_at(r),
                 r,
-                CornerRadius::same(2),
-                bg,
-                style.border_stroke(),
-                StrokeKind::Inside,
+                dock.physical_side,
+                &titles,
+                hovered,
+                style,
             );
-            let icon = match dock.side.physical(self.direction) {
-                DockSide::Left => ActionIcon::ChevronRight,
-                DockSide::Right => ActionIcon::ChevronLeft,
-                DockSide::Top => ActionIcon::ChevronDown,
-                DockSide::Bottom => ActionIcon::ChevronUp,
-            };
-            paint_action_icon(ui.painter(), r.center(), icon, style.text_active);
-            if !occluded && !self.gesture.blocks_widgets() && !dock.auto_collapsed && resp.clicked()
-            {
+            if hovered {
+                let tip = if dock.auto_collapsed {
+                    "Temporarily collapsed while window is narrow".to_owned()
+                } else if titles.is_empty() {
+                    "Expand drawer".to_owned()
+                } else {
+                    format!("Expand drawer\n{}", titles.join("\n"))
+                };
+                let _ = response
+                    .clone()
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            }
+            if interactive && !dock.auto_collapsed && response.clicked() {
                 let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
                 self.drain_core_outputs();
             }
@@ -2713,9 +3178,9 @@ impl EguiDockWorkspace {
 
     fn render_surface_splitters_and_junctions(
         &mut self,
-        surface: SurfaceId,
         avail: Rect,
         solved: &SurfaceLayout,
+        occluded: bool,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
@@ -2745,7 +3210,15 @@ impl EguiDockWorkspace {
             )
             .collect();
         self.render_splitters_and_junctions_slice(
-            surface, avail, None, &splitters, &junctions, ui, style, viewer,
+            solved.surface,
+            avail,
+            None,
+            &splitters,
+            &junctions,
+            occluded,
+            ui,
+            style,
+            viewer,
         );
     }
 
@@ -2757,40 +3230,47 @@ impl EguiDockWorkspace {
         floating_owner: Option<FloatingId>,
         splitters: &[SolvedSplitter],
         junctions: &[SolvedJunction],
+        occluded: bool,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
     ) {
         let logical_bounds = logical_bounds(avail);
 
-        // 1. Standard horizontal / vertical Splitters register BEFORE 4-way Junctions because
-        // `egui` hit-testing prefers the last-registered widget on the same layer, giving
-        // 4-way Junctions automatic top priority wherever splitter arms intersect.
         let pointer_over_junction = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|p| {
             junctions
                 .iter()
                 .any(|j| j.operable && to_egui_rect(j.hit_bounds, avail).contains(p))
         });
         for splitter in splitters {
-            if !splitter.operable {
-                continue;
-            }
-            let r = to_egui_rect(splitter.hit_bounds, avail);
-            let resp = ui.interact(
-                r,
-                self.widget_id(("splitter", surface, floating_owner, splitter.id)),
-                Sense::click_and_drag(),
+            let id = self.widget_id(("splitter", surface, floating_owner, splitter.id));
+            let response =
+                (!occluded && splitter.operable && !self.gesture.blocks_widgets()).then(|| {
+                    ui.interact(
+                        to_egui_rect(splitter.hit_bounds, avail),
+                        id,
+                        Sense::click_and_drag(),
+                    )
+                });
+            let cursor = splitter_cursor(splitter.axis);
+            let highlight = self.divider_highlight(
+                surface,
+                id,
+                response.as_ref().filter(|_| !pointer_over_junction),
+                cursor,
+                ui.ctx(),
             );
-            let cursor = match splitter.axis {
-                Axis::Horizontal => CursorIcon::ResizeHorizontal,
-                Axis::Vertical => CursorIcon::ResizeVertical,
-            };
-            if !pointer_over_junction && (resp.hovered() || resp.dragged()) {
-                ui.ctx().set_cursor_icon(cursor);
-                ui.painter()
-                    .rect_filled(r, CornerRadius::ZERO, style.splitter_hover);
-            }
-            if !self.gesture.blocks_widgets() && resp.double_clicked() {
+            paint_divider(
+                ui.painter(),
+                to_egui_rect(splitter.draw_bounds, avail),
+                splitter.axis,
+                highlight,
+                style,
+            );
+            if response
+                .as_ref()
+                .is_some_and(egui::Response::double_clicked)
+            {
                 let metrics = ViewerMetrics { viewer, style };
                 let _ = self.dockspace.adjust_splitter(
                     surface,
@@ -2801,13 +3281,10 @@ impl EguiDockWorkspace {
                     &metrics,
                 );
                 self.drain_core_outputs();
-            } else if !self.gesture.blocks_widgets()
-                && resp.drag_started_by(PointerButton::Primary)
-                && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+            } else if let Some((start_local, cur_local)) = response
+                .as_ref()
+                .and_then(|resp| resize_drag_points(resp, avail))
             {
-                let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let start_local = to_local_point(origin, avail);
-                let cur_local = to_local_point(pos, avail);
                 let metrics = ViewerMetrics { viewer, style };
                 if self
                     .dockspace
@@ -2826,6 +3303,7 @@ impl EguiDockWorkspace {
                         surface,
                         moving: None,
                         cursor,
+                        divider: Some(id),
                     };
                     self.drain_core_outputs();
                 }
@@ -2838,23 +3316,28 @@ impl EguiDockWorkspace {
                 continue;
             }
             let r = to_egui_rect(junction.hit_bounds, avail);
-            let resp = ui.interact(
-                r,
-                self.widget_id(("junction", surface, floating_owner, &junction.id)),
-                Sense::click_and_drag(),
-            );
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
-                ui.painter()
-                    .circle_filled(r.center(), 4.5, style.splitter_hover);
+            let id = self.widget_id(("junction", surface, floating_owner, &junction.id));
+            let response = (!occluded && !self.gesture.blocks_widgets())
+                .then(|| ui.interact(r, id, Sense::click_and_drag()));
+            if let Some(length) = self.divider_highlight(
+                surface,
+                id,
+                response.as_ref(),
+                CursorIcon::AllScroll,
+                ui.ctx(),
+            ) {
+                for size in [Vec2::new(length, 2.5), Vec2::new(2.5, length)] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(r.center(), size),
+                        CornerRadius::same(2),
+                        style.splitter_hover,
+                    );
+                }
             }
-            if !self.gesture.blocks_widgets()
-                && resp.drag_started_by(PointerButton::Primary)
-                && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+            if let Some((start_local, cur_local)) = response
+                .as_ref()
+                .and_then(|resp| resize_drag_points(resp, avail))
             {
-                let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let start_local = to_local_point(origin, avail);
-                let cur_local = to_local_point(pos, avail);
                 let metrics = ViewerMetrics { viewer, style };
                 if self
                     .dockspace
@@ -2873,10 +3356,52 @@ impl EguiDockWorkspace {
                         surface,
                         moving: None,
                         cursor: CursorIcon::AllScroll,
+                        divider: Some(id),
                     };
                     self.drain_core_outputs();
                 }
             }
+        }
+    }
+
+    fn divider_highlight(
+        &mut self,
+        surface: SurfaceId,
+        id: Id,
+        response: Option<&egui::Response>,
+        cursor: CursorIcon,
+        ctx: &Context,
+    ) -> Option<f32> {
+        if matches!(self.gesture, Gesture::Resize { surface: owner, divider: Some(active), .. } if owner == surface && active == id)
+            || response.is_some_and(|response| response.dragged_by(PointerButton::Primary))
+        {
+            return Some(44.0);
+        }
+        if !response.is_some_and(egui::Response::hovered) {
+            return None;
+        }
+        ctx.set_cursor_icon(cursor);
+        let now = Duration::from_secs_f64(ctx.input(|input| input.time.max(0.0)));
+        let pass = ctx.cumulative_pass_nr();
+        let hover = self.divider_hovers.entry(surface).or_insert(DividerHover {
+            id,
+            start: now,
+            pass,
+        });
+        if hover.id != id {
+            *hover = DividerHover {
+                id,
+                start: now,
+                pass,
+            };
+        }
+        hover.pass = pass;
+        let elapsed = now.saturating_sub(hover.start);
+        if elapsed < DIVIDER_HOVER_DELAY {
+            ctx.request_repaint_after(DIVIDER_HOVER_DELAY.saturating_sub(elapsed));
+            None
+        } else {
+            Some(28.0)
         }
     }
 
@@ -2902,33 +3427,39 @@ impl EguiDockWorkspace {
                 .layer_id(layer_id)
                 .max_rect(outer),
         );
-        fl_ui.set_clip_rect(clip.expand(10.0).intersect(ui.clip_rect()));
+        fl_ui.set_clip_rect(avail.intersect(ui.clip_rect()));
+        paint_floating_shadow(fl_ui.painter(), outer, fl.is_frontmost, style);
+        fl_ui
+            .painter()
+            .rect_filled(outer, style.floating_corner_radius, style.pane_bg);
 
-        // Elevation shadow + rounded floating frame.
-        let shadow_rect = outer.translate(Vec2::new(0.0, 4.0)).expand(3.0);
-        fl_ui.painter().rect_filled(
-            shadow_rect,
-            style.floating_corner_radius,
-            style.floating_shadow,
-        );
-        fl_ui.painter().rect(
-            outer,
-            style.floating_corner_radius,
-            style.pane_bg,
-            Stroke::new(style.border_width, style.focused_border_color),
-            StrokeKind::Inside,
-        );
-
-        // Title bar.
         let title_rect = to_egui_rect(fl.title_bounds, avail);
+        let title_bg = if fl.is_frontmost {
+            style.floating_title_bg.lerp_to_gamma(style.accent, 0.09)
+        } else {
+            style
+                .floating_title_bg
+                .lerp_to_gamma(style.tab_bar_bg, 0.48)
+        };
         fl_ui.painter().rect_filled(
             title_rect,
-            style.floating_corner_radius,
-            style.floating_title_bg,
+            top_corners(style.floating_corner_radius),
+            title_bg,
         );
         fl_ui.painter().line_segment(
             [title_rect.left_bottom(), title_rect.right_bottom()],
             style.border_stroke(),
+        );
+        let border = if fl.is_frontmost {
+            style.focused_border_color
+        } else {
+            style.border_color
+        };
+        fl_ui.painter().rect_stroke(
+            outer,
+            style.floating_corner_radius,
+            Stroke::new(style.border_width, border),
+            StrokeKind::Inside,
         );
 
         let title = fl
@@ -2957,7 +3488,7 @@ impl EguiDockWorkspace {
         let can_close = self.can_close_scope(CloseScope::Root(fl.root), viewer);
         let btn_count =
             usize::from(can_dock_back) + usize::from(can_pop_out) + usize::from(can_close);
-        let buttons_w = (btn_count as f32) * (ACTION_BUTTON_WIDTH as f32);
+        let buttons_w = btn_count as f32 * ACTION_BUTTON_WIDTH;
 
         let drag_rect = Rect::from_min_max(
             title_rect.min,
@@ -2971,22 +3502,23 @@ impl EguiDockWorkspace {
             Align2::LEFT_CENTER,
             &title,
             FontId::proportional(13.0),
-            style.text_active,
+            if fl.is_frontmost {
+                style.text_active
+            } else {
+                style.text_inactive
+            },
         );
 
         let floating_id = self.widget_id(("float", surface, fl.id));
         if !occluded && !self.gesture.blocks_widgets() {
-            let drag_resp = fl_ui.interact(
-                drag_rect,
-                floating_id.with("title"),
-                Sense::click_and_drag(),
-            );
-            if drag_resp.drag_started_by(PointerButton::Primary)
-                && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-            {
-                let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let start_local = to_local_point(origin, avail);
-                let cur_local = to_local_point(pos, avail);
+            let drag_resp = fl_ui
+                .interact(
+                    drag_rect,
+                    floating_id.with("title"),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::Grab);
+            if let Some((start_local, cur_local)) = resize_drag_points(&drag_resp, avail) {
                 let alt = ui.ctx().input(|i| i.modifiers.alt);
                 if alt && allow_docking {
                     let (grab_offset, size) = self.drag_geometry_for_source(
@@ -3016,6 +3548,7 @@ impl EguiDockWorkspace {
                         surface,
                         moving: Some(fl.id),
                         cursor: CursorIcon::Grabbing,
+                        divider: None,
                     };
                 }
                 self.drain_core_outputs();
@@ -3025,25 +3558,20 @@ impl EguiDockWorkspace {
         let interactive = !occluded && !self.gesture.blocks_widgets();
         let mut bx = drag_rect.max.x;
         let mut fl_btn = |icon: ActionIcon, tip: &str| -> bool {
-            let r = Rect::from_min_max(
+            let rect = Rect::from_min_max(
                 Pos2::new(bx, title_rect.min.y),
-                Pos2::new(bx + ACTION_BUTTON_WIDTH as f32, title_rect.max.y),
+                Pos2::new(bx + ACTION_BUTTON_WIDTH, title_rect.max.y),
             );
-            bx += ACTION_BUTTON_WIDTH as f32;
-            let response =
-                interactive.then(|| fl_ui.interact(r, floating_id.with(icon), Sense::click()));
-            let color = if response.as_ref().is_some_and(egui::Response::hovered) {
-                fl_ui.painter().rect_filled(
-                    r.shrink(2.0),
-                    CornerRadius::same(3),
-                    style.tab_hover_bg,
-                );
-                style.text_active
-            } else {
-                style.text_inactive
-            };
-            paint_action_icon(fl_ui.painter(), r.center(), icon, color);
-            response.is_some_and(|resp| resp.on_hover_text(tip).clicked())
+            bx += ACTION_BUTTON_WIDTH;
+            action_button(
+                &fl_ui,
+                rect.intersect(clip),
+                floating_id,
+                icon,
+                tip,
+                interactive,
+                style,
+            )
         };
 
         if can_dock_back && fl_btn(ActionIcon::DockBack, "Dock back into main workspace") {
@@ -3065,18 +3593,17 @@ impl EguiDockWorkspace {
         self.render_tree_chrome(
             surface, avail, &fl.tree, occluded, &mut fl_ui, style, viewer, bars,
         );
-        if !occluded && !self.gesture.blocks_widgets() {
-            self.render_splitters_and_junctions_slice(
-                surface,
-                avail,
-                Some(fl.id),
-                &fl.tree.splitters,
-                &fl.tree.junctions,
-                &mut fl_ui,
-                style,
-                viewer,
-            );
-        }
+        self.render_splitters_and_junctions_slice(
+            surface,
+            avail,
+            Some(fl.id),
+            &fl.tree.splitters,
+            &fl.tree.junctions,
+            occluded,
+            &mut fl_ui,
+            style,
+            viewer,
+        );
 
         // 8-way edge/corner resize slots.
         if !occluded && !self.gesture.blocks_widgets() {
@@ -3117,6 +3644,7 @@ impl EguiDockWorkspace {
                             surface,
                             moving: None,
                             cursor,
+                            divider: None,
                         };
                         self.drain_core_outputs();
                     }
@@ -3136,155 +3664,231 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) {
-        let Some(menu_state) = self.overflow_menu.clone() else {
-            if self
-                .last_overflow_menu_rect
-                .is_some_and(|(s, _)| s == surface)
-            {
-                self.last_overflow_menu_rect = None;
-            }
+        let Some(mut state) = self
+            .overflow_menu
+            .clone()
+            .filter(|state| state.surface == surface)
+        else {
             return;
         };
-        if menu_state.surface != surface {
-            return;
-        }
-        let Some(tabs) = solved.all_tabs().find(|t| t.node == menu_state.tabs_node) else {
-            self.overflow_menu = None;
-            self.last_overflow_menu_rect = None;
+        let ctx = ui.ctx();
+        let Some(tabs) = solved.all_tabs().find(|tabs| tabs.node == state.tabs_node) else {
+            self.dismiss_overflow_menu(ctx);
             return;
         };
-        let popup_plane = LogicalRect::new(
-            0.0,
-            0.0,
-            f64::from(avail.width()).max(1.0),
-            f64::from(avail.height()).max(1.0),
-        )
-        .unwrap_or(solved.bounds);
-        let mut menu = SolvedPopupMenu::solve_in_direction(
-            menu_state.anchor,
-            popup_plane,
-            &tabs.members,
-            26.0,
-            220.0,
-            260.0,
-            4.0,
-            menu_state.scroll_offset,
-            self.direction,
-        );
+        let solve_menu = |offset| {
+            SolvedPopupMenu::solve_in_direction(
+                state.anchor,
+                logical_bounds(avail),
+                &tabs.members,
+                26.0,
+                220.0,
+                260.0,
+                4.0,
+                offset,
+                self.direction,
+            )
+        };
+        let mut menu = solve_menu(state.scroll_offset);
         let bounds = to_egui_rect(menu.bounds, avail);
-        self.last_overflow_menu_rect = Some((surface, bounds));
-        // Support mouse-wheel scrolling inside tall overflow menus without leaking scroll to panes below.
-        if menu.max_scroll_offset > 0.0 {
-            let (in_bounds, raw_wheel_y) = ui.ctx().input(|i| {
-                let over = i.pointer.latest_pos().is_some_and(|p| bounds.contains(p));
-                (over, i.smooth_scroll_delta.y)
-            });
-            let wheel_y = if popup_wheel_y.abs() > 0.1 {
-                popup_wheel_y
-            } else {
-                raw_wheel_y
-            };
-            if in_bounds
-                && wheel_y.abs() > 0.1
-                && let Some(state) = &mut self.overflow_menu
+        if (!state.just_opened && any_pointer_press(ctx).is_some_and(|pos| !bounds.contains(pos)))
+            || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.dismiss_overflow_menu(ctx);
+            return;
+        }
+        let wheel_y = ctx.input(|input| {
+            if input
+                .pointer
+                .latest_pos()
+                .is_some_and(|pos| bounds.contains(pos))
             {
-                let next_offset =
-                    (state.scroll_offset - f64::from(wheel_y)).clamp(0.0, menu.max_scroll_offset);
-                if (next_offset - state.scroll_offset).abs() > 0.01 {
-                    state.scroll_offset = next_offset;
-                    menu = SolvedPopupMenu::solve_in_direction(
-                        menu_state.anchor,
-                        popup_plane,
-                        &tabs.members,
-                        26.0,
-                        220.0,
-                        260.0,
-                        4.0,
-                        next_offset,
-                        self.direction,
-                    );
+                if popup_wheel_y.abs() > 0.1 {
+                    popup_wheel_y
+                } else {
+                    input.smooth_scroll_delta.y
                 }
+            } else {
+                0.0
+            }
+        });
+        let navigation = if ctx.egui_wants_keyboard_input() {
+            None
+        } else {
+            ctx.input_mut(|input| {
+                [Key::ArrowUp, Key::ArrowDown, Key::Enter]
+                    .into_iter()
+                    .find(|key| input.consume_key(Modifiers::NONE, *key))
+            })
+        };
+        let current = menu
+            .rows
+            .iter()
+            .position(|row| Some(row.key) == state.highlighted)
+            .or_else(|| menu.rows.iter().position(|row| row.selected));
+        let mut clicked_row = None;
+        let mut offset = menu.scroll_offset - f64::from(wheel_y);
+        if !menu.rows.is_empty() {
+            let last = menu.rows.len() - 1;
+            let next = match navigation {
+                Some(Key::ArrowDown) => {
+                    Some(current.map_or(0, |index| if index == last { 0 } else { index + 1 }))
+                }
+                Some(Key::ArrowUp) => {
+                    Some(current.map_or(last, |index| if index == 0 { last } else { index - 1 }))
+                }
+                Some(Key::Enter) => {
+                    clicked_row = Some(menu.rows[current.unwrap_or(0)].key);
+                    None
+                }
+                _ if state.just_opened => current,
+                _ => None,
+            };
+            if let Some(index) = next {
+                let row = &menu.rows[index];
+                if !state.just_opened || navigation.is_some() {
+                    state.highlighted = Some(row.key);
+                }
+                offset = menu.scroll_offset
+                    + (row.bounds.y() - menu.viewport.y()).min(0.0)
+                    + (row.bounds.max().y() - menu.viewport.max().y()).max(0.0);
             }
         }
-        let mut clicked_row: Option<TabKey> = None;
+        state.scroll_offset = offset.clamp(0.0, menu.max_scroll_offset);
+        if (state.scroll_offset - menu.scroll_offset).abs() > 0.01 {
+            menu = solve_menu(state.scroll_offset);
+        }
+        state.just_opened = false;
+        self.last_overflow_menu_rect = Some((surface, bounds));
+        let mut clicked_close = None;
         egui::Area::new(self.popup_layer(surface, "overflow").id)
             .order(Order::Foreground)
             .fixed_pos(bounds.min)
             .constrain(false)
             .show(ui.ctx(), |popup_ui| {
-                popup_ui.set_clip_rect(bounds);
+                popup_ui.set_clip_rect(bounds.intersect(ui.clip_rect()));
                 let _ = popup_ui.allocate_exact_size(bounds.size(), Sense::hover());
                 popup_ui.painter().rect(
                     bounds,
                     CornerRadius::same(6),
                     style.tab_active_bg,
-                    Stroke::new(1.0, style.focused_border_color),
+                    style.border_stroke(),
                     StrokeKind::Inside,
                 );
                 for row in &menu.rows {
                     let Some(vis) = row.visible_bounds else {
                         continue;
                     };
-                    let r = to_egui_rect(vis, avail);
-                    let resp = popup_ui.interact(
-                        r,
+                    let rect = to_egui_rect(row.bounds, avail);
+                    let visible = to_egui_rect(vis, avail);
+                    let can_close = self.can_close_scope(tab_close_scope(row.key), viewer);
+                    let close_rect = Rect::from_min_max(
+                        Pos2::new((rect.max.x - 24.0).max(rect.min.x), rect.min.y),
+                        rect.max,
+                    );
+                    let body = if can_close {
+                        Rect::from_min_max(rect.min, Pos2::new(close_rect.min.x, rect.max.y))
+                    } else {
+                        rect
+                    };
+                    let response = popup_ui.interact(
+                        body.intersect(visible),
                         self.widget_id(("overflow_row", surface, tabs.node, row.key)),
                         Sense::click(),
                     );
-                    if resp.hovered() || row.selected {
-                        popup_ui.painter().rect_filled(
-                            r.shrink(2.0),
-                            CornerRadius::same(3),
+                    let row_hovered = popup_ui.rect_contains_pointer(visible);
+                    let row_painter = popup_ui.painter_at(visible);
+                    if row_hovered || state.highlighted == Some(row.key) {
+                        row_painter.rect_filled(
+                            rect.shrink(2.0),
+                            CornerRadius::same(4),
                             style.tab_hover_bg,
                         );
+                    } else if row.selected {
+                        popup_ui.painter().rect_filled(
+                            visible.shrink(2.0),
+                            CornerRadius::same(4),
+                            style.tab_bar_bg,
+                        );
                     }
-                    let title = match row.key {
-                        TabKey::Item(id) => viewer.title(id).text().to_owned(),
-                        TabKey::Layout(_) => tabs
-                            .members
-                            .iter()
-                            .find(|m| m.key == row.key)
-                            .and_then(|m| m.layout_title.clone())
-                            .unwrap_or_else(|| "Layout".to_owned()),
-                    };
-                    popup_ui.painter().text(
-                        Pos2::new(r.min.x + 8.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        title,
-                        FontId::proportional(13.0),
-                        if row.selected {
-                            style.accent
-                        } else {
-                            style.text_active
-                        },
-                    );
-                    if resp.clicked() {
+                    if row.selected {
+                        paint_action_icon(
+                            &row_painter,
+                            Pos2::new(rect.min.x + 13.0, rect.center().y),
+                            ActionIcon::Check,
+                            style.accent,
+                        );
+                    }
+                    row_painter
+                        .with_clip_rect(body.shrink2(Vec2::new(4.0, 0.0)))
+                        .text(
+                            Pos2::new(rect.min.x + 26.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            Self::tab_label(tabs, row.key, viewer),
+                            FontId::proportional(13.0),
+                            style.text_active,
+                        );
+                    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         clicked_row = Some(row.key);
+                    }
+                    if can_close {
+                        let close_response = popup_ui
+                            .interact(
+                                close_rect.intersect(visible),
+                                self.widget_id(("overflow_close", surface, tabs.node, row.key)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if row_hovered || close_response.has_focus() {
+                            paint_action_icon(
+                                &row_painter,
+                                close_rect.center(),
+                                ActionIcon::Close,
+                                style.text_inactive,
+                            );
+                        }
+                        if close_response.clicked() {
+                            clicked_close = Some(row.key);
+                        }
                     }
                 }
             });
-        if let Some(key) = clicked_row {
+        if let Some(key) = clicked_close {
+            let _ = self.request_close(tab_close_scope(key), viewer);
+            self.overflow_menu = Some(state);
+            ctx.request_repaint();
+        } else if let Some(key) = clicked_row {
             let _ = self.dockspace.select_tab(tabs.node, key);
-            if let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) {
-                let revealed = strip.ensure_tab_visible(key);
-                self.tab_scroll_offsets.insert(tabs.node, revealed);
-            }
-            self.overflow_menu = None;
-            self.last_overflow_menu_rect = None;
             self.drain_core_outputs();
-            return;
+            self.focus_tab(surface, tabs.node, key);
+            self.dismiss_overflow_menu(ctx);
+            ctx.request_repaint();
+        } else {
+            self.overflow_menu = Some(state);
         }
-        // Close popup if clicked outside (skip the opening press frame itself).
-        if menu_state.just_opened {
-            if let Some(state) = &mut self.overflow_menu {
-                state.just_opened = false;
-            }
-        } else if pointer_press(ui.ctx(), PointerButton::Primary)
-            .is_some_and(|pos| !bounds.contains(pos))
-        {
-            self.overflow_menu = None;
-            self.last_overflow_menu_rect = None;
+    }
+
+    fn dismiss_overflow_menu(&mut self, ctx: &Context) {
+        if let Some(menu) = self.overflow_menu.take() {
+            Self::clear_area(ctx, self.popup_layer(menu.surface, "overflow"));
+            ctx.request_repaint();
         }
+        self.last_overflow_menu_rect = None;
+    }
+
+    fn dismiss_context_menu(&mut self, ctx: &Context) {
+        if let Some(menu) = self.context_menu.take() {
+            Self::clear_area(ctx, self.popup_layer(menu.surface, "context_menu"));
+            ctx.request_repaint();
+        }
+        self.last_context_menu_rect = None;
+    }
+
+    fn open_context_menu(&mut self, menu: TabContextMenuState, ctx: &Context) {
+        self.dismiss_overflow_menu(ctx);
+        self.dismiss_context_menu(ctx);
+        self.context_menu = Some(menu);
+        ctx.request_repaint();
     }
 
     fn render_context_menu(
@@ -3292,18 +3896,24 @@ impl EguiDockWorkspace {
         surface: SurfaceId,
         solved: &SurfaceLayout,
         ui: &mut Ui,
+        style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) {
-        let Some(menu) = self.context_menu.clone() else {
-            if self
-                .last_context_menu_rect
-                .is_some_and(|(s, _)| s == surface)
-            {
-                self.last_context_menu_rect = None;
-            }
+        let Some(mut menu) = self
+            .context_menu
+            .clone()
+            .filter(|menu| menu.surface == surface)
+        else {
             return;
         };
-        if menu.surface != surface {
+        let ctx = ui.ctx();
+        if (!menu.just_opened
+            && self.last_context_menu_rect.is_some_and(|(_, rect)| {
+                any_pointer_press(ctx).is_some_and(|pos| !rect.contains(pos))
+            }))
+            || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.dismiss_context_menu(ctx);
             return;
         }
         let tabs = solved.all_tabs().find(|tabs| tabs.node == menu.tabs_node);
@@ -3313,99 +3923,143 @@ impl EguiDockWorkspace {
                 .iter()
                 .any(|member| member.key == menu.key && member.visible)
         }) else {
-            self.context_menu = None;
-            self.last_context_menu_rect = None;
-            Self::clear_area(ui.ctx(), self.popup_layer(surface, "context_menu"));
+            self.dismiss_context_menu(ctx);
             return;
         };
 
-        let has_others = !self.sibling_close_keys(&menu, false, viewer).is_empty();
-        let has_right = !self.sibling_close_keys(&menu, true, viewer).is_empty();
+        let floating = solved
+            .contained
+            .iter()
+            .find(|frame| {
+                frame
+                    .tree
+                    .tabs
+                    .iter()
+                    .any(|tabs| tabs.node == menu.tabs_node)
+            })
+            .map(|frame| frame.id);
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
         let source = tab_source(menu.tabs_node, menu.key);
-
+        let policy = self.dockspace.policy();
+        let can_split = self
+            .dockspace
+            .can_split_tab(menu.tabs_node, menu.key)
+            .is_ok();
+        let layout_actions = [
+            can_split.then_some(PanelAction::SplitRight),
+            can_split.then_some(PanelAction::SplitDown),
+            self.zoom_action(surface, menu.tabs_node, Some(menu.key), viewer)
+                .map(PanelAction::Zoom),
+        ];
+        let window_actions = [
+            (!tabs.is_floating && self.dockspace.can_float(source).is_ok())
+                .then_some(PanelAction::Float),
+            ((!is_pop_out_surface
+                || tabs.is_floating
+                || members.iter().filter(|member| member.visible).count() > 1)
+                && self.dockspace.can_pop_out(source).is_ok())
+            .then_some(PanelAction::PopOut),
+            ((floating.is_some() || is_pop_out_surface) && policy.allow_docking && !policy.locked)
+                .then_some(PanelAction::DockBack(floating)),
+        ];
+        let close_actions = [
+            self.can_close_scope(tab_close_scope(menu.key), viewer)
+                .then_some(PanelAction::Close),
+            (!self
+                .batch_close_keys(&menu, CloseTabs::Others, viewer)
+                .is_empty())
+            .then_some(PanelAction::CloseTabs(CloseTabs::Others)),
+            (!self
+                .batch_close_keys(&menu, CloseTabs::Right, viewer)
+                .is_empty())
+            .then_some(PanelAction::CloseTabs(CloseTabs::Right)),
+            (!self
+                .batch_close_keys(&menu, CloseTabs::All, viewer)
+                .is_empty())
+            .then_some(PanelAction::CloseTabs(CloseTabs::All)),
+        ];
+        let mut command = None;
         let area_resp = egui::Area::new(self.popup_layer(surface, "context_menu").id)
             .order(Order::Foreground)
+            .pivot(menu.pivot)
             .fixed_pos(menu.pos)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(165.0);
-                    let policy = self.dockspace.policy();
-                    if is_pop_out_surface
-                        && policy.allow_docking
-                        && !policy.locked
-                        && ui.button("Dock Back to Main Window").clicked()
-                    {
-                        let _ = self.dockspace.dock_back_to_primary(surface);
-                        self.drain_core_outputs();
-                        self.context_menu = None;
-                    }
-                    if self.dockspace.can_unzoom(surface) && ui.button("Unzoom Container").clicked()
-                    {
-                        let _ = self.dockspace.unzoom(surface);
-                        self.drain_core_outputs();
-                        self.context_menu = None;
-                    }
-                    if !tabs.is_floating
-                        && self.dockspace.can_float(source).is_ok()
-                        && ui.button("Float in Window").clicked()
-                    {
-                        let title = Self::title_for_tab_key(menu.key, viewer);
-                        let bounds =
-                            LogicalRect::new(96.0, 72.0, 460.0, 320.0).expect("valid float bounds");
-                        let _ = self
-                            .dockspace
-                            .float_source(source, surface, bounds, Some(title));
-                        self.drain_core_outputs();
-                        self.context_menu = None;
-                    }
-                    if self.dockspace.can_pop_out(source).is_ok()
-                        && (!is_pop_out_surface
-                            || members.iter().filter(|member| member.visible).count() > 1)
-                        && ui.button("Pop Out to OS Window").clicked()
-                    {
-                        let title = Self::title_for_tab_key(menu.key, viewer);
-                        let _ = self.dockspace.pop_out(source, None, Some(title));
-                        self.drain_core_outputs();
-                        self.context_menu = None;
-                    }
-                    let scope = tab_close_scope(menu.key);
-                    let can_close_self = self.can_close_scope(scope, viewer);
-                    if can_close_self || has_others || has_right {
-                        ui.separator();
-                    }
-                    if can_close_self && ui.button("Close").clicked() {
-                        let _ = self.request_close(scope, viewer);
-                        self.context_menu = None;
-                    }
-                    if has_others && ui.button("Close Other Tabs").clicked() {
-                        self.close_sibling_tabs(&menu, false, viewer);
-                        self.context_menu = None;
-                    }
-                    if has_right && ui.button("Close Tabs to the Right").clicked() {
-                        self.close_sibling_tabs(&menu, true, viewer);
-                        self.context_menu = None;
-                    }
-                });
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(style.tab_active_bg)
+                    .stroke(style.border_stroke())
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut first = true;
+                        for group in [&layout_actions[..], &window_actions, &close_actions] {
+                            if group.iter().all(Option::is_none) {
+                                continue;
+                            }
+                            if !first {
+                                ui.add_space(3.0);
+                                ui.separator();
+                                ui.add_space(3.0);
+                            }
+                            first = false;
+                            for action in group.iter().flatten() {
+                                if panel_menu_row(ui, *action, style) {
+                                    command = Some(*action);
+                                }
+                            }
+                        }
+                        if first {
+                            ui.weak("No panel actions available");
+                        }
+                    });
             });
-        let menu_rect = area_resp.response.rect;
-        if self.context_menu.is_some() {
-            self.last_context_menu_rect = Some((surface, menu_rect));
+        if let Some(action) = command {
+            self.dismiss_context_menu(ctx);
+            match action {
+                PanelAction::SplitRight | PanelAction::SplitDown => {
+                    let zone = match (action, self.direction) {
+                        (PanelAction::SplitDown, _) => DropZone::Bottom,
+                        (_, LayoutDirection::Rtl) => DropZone::Left,
+                        _ => DropZone::Right,
+                    };
+                    let _ = self.dockspace.split_tab(menu.tabs_node, menu.key, zone);
+                }
+                PanelAction::Zoom(icon) => self.toggle_zoom(surface, menu.tabs_node, icon),
+                PanelAction::Float => {
+                    self.float_tab(surface, source, Self::tab_label(tabs, menu.key, viewer));
+                }
+                PanelAction::PopOut => {
+                    let _ = self.dockspace.pop_out(
+                        source,
+                        None,
+                        Some(Self::tab_label(tabs, menu.key, viewer)),
+                    );
+                }
+                PanelAction::DockBack(Some(floating)) => {
+                    let _ = self.dockspace.dock_floating_back(surface, floating, None);
+                }
+                PanelAction::DockBack(None) => {
+                    let _ = self.dock_surface_back(surface);
+                }
+                PanelAction::Close => {
+                    let _ = self.request_close(tab_close_scope(menu.key), viewer);
+                }
+                PanelAction::CloseTabs(batch) => {
+                    for key in self.batch_close_keys(&menu, batch, viewer) {
+                        let _ = self.request_close(tab_close_scope(key), viewer);
+                    }
+                }
+            }
+            self.drain_core_outputs();
         } else {
-            self.last_context_menu_rect = None;
-        }
-        if pointer_press(ui.ctx(), PointerButton::Primary)
-            .is_some_and(|pos| !menu_rect.contains(pos))
-        {
-            self.context_menu = None;
-            self.last_context_menu_rect = None;
+            self.last_context_menu_rect = Some((surface, area_resp.response.rect));
+            menu.just_opened = false;
+            self.context_menu = Some(menu);
         }
     }
 
-    fn sibling_close_keys(
+    fn batch_close_keys(
         &self,
         menu: &TabContextMenuState,
-        right_only: bool,
+        batch: CloseTabs,
         viewer: &impl PaneViewer,
     ) -> Vec<TabKey> {
         let Some(members) = self.dockspace.tabs_members(menu.tabs_node) else {
@@ -3425,53 +4079,60 @@ impl EguiDockWorkspace {
                     LayoutDirection::Ltr => index > anchor,
                     LayoutDirection::Rtl => index < anchor,
                 };
+                let included = match batch {
+                    CloseTabs::Others => index != anchor,
+                    CloseTabs::Right => on_right,
+                    CloseTabs::All => true,
+                };
                 (member.visible
-                    && index != anchor
-                    && (!right_only || on_right)
+                    && included
                     && self.can_close_scope(tab_close_scope(member.key), viewer))
                 .then_some(member.key)
             })
             .collect()
     }
 
-    fn close_sibling_tabs(
-        &mut self,
-        menu: &TabContextMenuState,
-        right_only: bool,
-        viewer: &mut impl PaneViewer,
-    ) {
-        for key in self.sibling_close_keys(menu, right_only, viewer) {
-            if self
-                .sibling_close_keys(menu, right_only, viewer)
-                .contains(&key)
-            {
-                let _ = self.request_close(tab_close_scope(key), viewer);
-            }
-        }
-    }
-
     fn render_overlay(
         &self,
-        surface: SurfaceId,
+        solved: &SurfaceLayout,
         avail: Rect,
         overlay: &SolvedOverlay,
         ui: &Ui,
         style: &EguiDockStyle,
     ) {
-        let painter = ui.ctx().layer_painter(LayerId::new(
-            Order::Foreground,
-            self.widget_id(("overlay", surface)),
-        ));
+        let surface = solved.surface;
+        let clip = avail.intersect(ui.clip_rect());
+        let painter = ui
+            .ctx()
+            .layer_painter(LayerId::new(
+                Order::Tooltip,
+                self.widget_id(("overlay", surface)),
+            ))
+            .with_clip_rect(clip);
 
         if let Some(preview) = overlay.drop_preview {
-            let r = to_egui_rect(preview, avail);
-            painter.rect(
-                r.shrink(1.0),
-                CornerRadius::same(4),
-                style.drop_preview_fill,
-                Stroke::new(2.0, style.accent),
-                StrokeKind::Inside,
-            );
+            let preview_painter = match overlay.target_floating {
+                None => Some(ui.painter_at(clip)),
+                Some(target) => solved
+                    .contained
+                    .iter()
+                    .enumerate()
+                    .find(|(_, frame)| frame.id == target)
+                    .map(|(rank, frame)| {
+                        ui.ctx()
+                            .layer_painter(self.floating_layer(surface, rank, ui.layer_id()))
+                            .with_clip_rect(to_egui_rect(frame.clip_bounds, avail).intersect(clip))
+                    }),
+            };
+            if let Some(preview_painter) = preview_painter {
+                preview_painter.rect(
+                    to_egui_rect(preview, avail).shrink(1.0),
+                    CornerRadius::same(4),
+                    style.drop_preview_fill,
+                    Stroke::new(1.5, style.accent),
+                    StrokeKind::Inside,
+                );
+            }
         }
 
         if let Some(gap) = overlay.tab_gap
@@ -3489,42 +4150,28 @@ impl EguiDockWorkspace {
                     .or_else(|| last.map(|tab| tab.full_bounds.x()))
                     .unwrap_or(strip.viewport.max().x()),
             };
-            let clamped_x = gap_x.clamp(
-                strip.viewport.x(),
-                (strip.viewport.max().x() - 3.0).max(strip.viewport.x()),
+            let viewport = to_egui_rect(strip.viewport, avail);
+            painter.rect_filled(
+                to_egui_rect(gap.header_bounds, avail),
+                CornerRadius::same(3),
+                style.accent.gamma_multiply(0.085),
             );
-            let bar_h = (gap.header_bounds.height() - 6.0).max(10.0);
-            let bar_rect = LogicalRect::new(
-                clamped_x,
-                gap.header_bounds.y() + (gap.header_bounds.height() - bar_h) * 0.5,
-                3.0,
-                bar_h,
-            )
-            .unwrap_or(gap.header_bounds);
-            let r = to_egui_rect(bar_rect, avail);
-            painter.rect_filled(r, CornerRadius::same(1), style.accent);
+            let inset = 3.0_f32.min(viewport.width() * 0.5);
+            let hat_x =
+                (avail.min.x + gap_x as f32).clamp(viewport.min.x + inset, viewport.max.x - inset);
+            let top = Pos2::new(hat_x, viewport.min.y + 4.0);
+            let bottom = Pos2::new(hat_x, viewport.max.y - 4.0);
+            painter.line_segment([top, bottom], Stroke::new(2.0, style.accent));
+            painter.circle_filled(top, 2.8, style.accent);
+            painter.circle_filled(bottom, 2.8, style.accent);
         }
 
         if let Some(float_bounds) = overlay.floating_preview {
-            let r = to_egui_rect(float_bounds, avail);
-            painter.rect(
-                r,
-                style.floating_corner_radius,
-                style.float_preview_fill,
-                Stroke::new(2.0, style.float_preview_stroke),
-                StrokeKind::Inside,
-            );
             let title = match &self.gesture {
-                Gesture::Drag { title, .. } if !title.is_empty() => title,
+                Gesture::Drag { title, .. } if !title.is_empty() => title.as_str(),
                 _ => "Floating Panel",
             };
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                title,
-                FontId::proportional(14.0),
-                style.text_active,
-            );
+            paint_float_preview(&painter, to_egui_rect(float_bounds, avail), title, style);
         }
 
         for cluster in &overlay.guide_clusters {
@@ -3549,7 +4196,30 @@ impl EguiDockWorkspace {
                 );
             }
             for btn in &cluster.buttons {
-                paint_guide_button(&painter, avail, btn, style);
+                paint_guide_button(&painter, avail, btn, cluster.scope, style);
+            }
+        }
+        if overlay.floating_preview.is_none()
+            && let Some(pointer) = ui.ctx().input(|input| input.pointer.latest_pos())
+            && self.dock_point(surface, pointer, ui.ctx()).is_some()
+        {
+            if !overlay.drop_allowed {
+                ui.ctx().set_cursor_icon(CursorIcon::NoDrop);
+                paint_drag_pill(&painter, clip, pointer, "Drop not allowed", true, style);
+            } else if let Gesture::Drag { title, .. } = &self.gesture {
+                let hint = if self.docking_with_shift {
+                    "Shift: Dock"
+                } else {
+                    "Shift: Float"
+                };
+                paint_drag_pill(
+                    &painter,
+                    clip,
+                    pointer,
+                    &format!("{title} · {hint}"),
+                    false,
+                    style,
+                );
             }
         }
     }
@@ -3611,10 +4281,15 @@ impl EguiDockWorkspace {
         (grab, (w, h))
     }
 
-    fn title_for_tab_key(key: TabKey, viewer: &mut impl PaneViewer) -> String {
+    fn tab_label(tabs: &SolvedTabs, key: TabKey, viewer: &mut impl PaneViewer) -> String {
         match key {
             TabKey::Item(id) => viewer.title(id).text().to_owned(),
-            TabKey::Layout(node) => format!("Group {}", node.get()),
+            TabKey::Layout(_) => tabs
+                .members
+                .iter()
+                .find(|member| member.key == key)
+                .and_then(|member| member.layout_title.clone())
+                .unwrap_or_else(|| "Layout".to_owned()),
         }
     }
 
@@ -3652,6 +4327,46 @@ fn pointer_press(ctx: &Context, button: PointerButton) -> Option<Pos2> {
             _ => None,
         })
     })
+}
+
+fn any_pointer_press(ctx: &Context) -> Option<Pos2> {
+    ctx.input(|input| {
+        input.events.iter().rev().find_map(|event| match *event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary | PointerButton::Secondary | PointerButton::Middle,
+                pressed: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+    })
+}
+
+fn keyboard_owner_id(viewport: ViewportId) -> Id {
+    Id::unique(("dockspace_keyboard_owner", viewport))
+}
+
+fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<NodeId> {
+    tree.tabs
+        .iter()
+        .find(|tabs| {
+            tabs.header_bounds
+                .is_some_and(|bounds| bounds.contains(point))
+        })
+        .map(|tabs| tabs.node)
+        .or_else(|| {
+            tree.panes
+                .iter()
+                .find(|pane| pane.clip_bounds.contains(point))
+                .map(|pane| pane.node)
+        })
+        .or_else(|| {
+            tree.tabs
+                .iter()
+                .find(|tabs| tabs.is_central && tabs.content_clip.contains(point))
+                .map(|tabs| tabs.node)
+        })
 }
 
 fn pointer_click(ctx: &Context, button: PointerButton) -> Option<Pos2> {
@@ -3692,14 +4407,289 @@ fn tab_close_scope(key: TabKey) -> CloseScope {
     }
 }
 
+fn panel_menu_row(ui: &mut Ui, action: PanelAction, style: &EguiDockStyle) -> bool {
+    let (label, icon) = action.presentation();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(205.0, 25.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, CornerRadius::same(4), style.tab_hover_bg);
+    }
+    if let Some(icon) = icon {
+        paint_action_icon(
+            &painter,
+            Pos2::new(rect.min.x + 13.0, rect.center().y),
+            icon,
+            style.text_inactive,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.min.x + 27.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        style.text_active,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn resize_drag_points(
+    response: &egui::Response,
+    avail: Rect,
+) -> Option<(LogicalPoint, LogicalPoint)> {
+    if !response.drag_started_by(PointerButton::Primary) {
+        return None;
+    }
+    response.ctx.input(|input| {
+        let position = input.pointer.interact_pos()?;
+        let origin = input.pointer.press_origin().unwrap_or(position);
+        Some((
+            to_local_point(origin, avail),
+            to_local_point(position, avail),
+        ))
+    })
+}
+
+const fn splitter_cursor(axis: Axis) -> CursorIcon {
+    match axis {
+        Axis::Horizontal => CursorIcon::ResizeHorizontal,
+        Axis::Vertical => CursorIcon::ResizeVertical,
+    }
+}
+
+fn paint_divider(
+    painter: &Painter,
+    rect: Rect,
+    axis: Axis,
+    highlight: Option<f32>,
+    style: &EguiDockStyle,
+) {
+    let (length, size) = match axis {
+        Axis::Horizontal => (rect.height(), Vec2::new(1.0, rect.height())),
+        Axis::Vertical => (rect.width(), Vec2::new(rect.width(), 1.0)),
+    };
+    painter.rect_filled(
+        Rect::from_center_size(rect.center(), size),
+        CornerRadius::ZERO,
+        style.border_color,
+    );
+    if let Some(extent) = highlight {
+        let extent = extent.min(length);
+        let size = match axis {
+            Axis::Horizontal => Vec2::new(2.5, extent),
+            Axis::Vertical => Vec2::new(extent, 2.5),
+        };
+        painter.rect_filled(
+            Rect::from_center_size(rect.center(), size),
+            CornerRadius::same(2),
+            style.splitter_hover,
+        );
+    }
+}
+
+fn paint_edge_strip(
+    painter: &Painter,
+    rect: Rect,
+    side: DockSide,
+    titles: &[String],
+    hovered: bool,
+    style: &EguiDockStyle,
+) {
+    let background = if hovered {
+        style.tab_hover_bg
+    } else {
+        style.collapsed_strip_bg
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, background);
+    let edge = match side {
+        DockSide::Left => [rect.right_top(), rect.right_bottom()],
+        DockSide::Right => [rect.left_top(), rect.left_bottom()],
+        DockSide::Top => [rect.left_bottom(), rect.right_bottom()],
+        DockSide::Bottom => [rect.left_top(), rect.right_top()],
+    };
+    painter.line_segment(edge, style.border_stroke());
+    let icon = ActionIcon::panel(side, true);
+    if matches!(side, DockSide::Top | DockSide::Bottom) {
+        let icon_center = Pos2::new((rect.min.x + 15.0).min(rect.center().x), rect.center().y);
+        paint_action_icon(painter, icon_center, icon, style.text_active);
+        painter.text(
+            Pos2::new(icon_center.x + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            titles.join("  ·  "),
+            FontId::proportional(12.0),
+            style.text_inactive,
+        );
+    } else {
+        let icon_center = Pos2::new(rect.center().x, (rect.min.y + 15.0).min(rect.center().y));
+        paint_action_icon(painter, icon_center, icon, style.text_active);
+        let width = (rect.width() - 6.0).clamp(0.0, 19.0);
+        if width < 10.0 {
+            return;
+        }
+        for (index, title) in titles.iter().enumerate() {
+            let y = icon_center.y + 24.0 + index as f32 * 22.0;
+            if y + 9.0 >= rect.max.y {
+                break;
+            }
+            let center = Pos2::new(icon_center.x, y);
+            let badge = Rect::from_center_size(center, Vec2::new(width, 18.0));
+            painter.rect_filled(badge, CornerRadius::same(4), style.tab_active_bg);
+            if let Some(initial) = title.chars().find(|character| character.is_alphanumeric()) {
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    initial.to_uppercase().to_string(),
+                    FontId::proportional(10.0),
+                    style.text_inactive,
+                );
+            }
+        }
+    }
+}
+
+const fn top_corners(radius: CornerRadius) -> CornerRadius {
+    CornerRadius {
+        nw: radius.nw,
+        ne: radius.ne,
+        sw: 0,
+        se: 0,
+    }
+}
+
+fn paint_floating_shadow(painter: &Painter, rect: Rect, frontmost: bool, style: &EguiDockStyle) {
+    let elevation = if frontmost { 1.0 } else { 0.58 };
+    for (spread, offset, blur, alpha) in [
+        (7.5, 6.0, 13.0, 0.24),
+        (4.5, 4.0, 8.0, 0.33),
+        (1.5, 2.0, 4.0, 0.49),
+    ] {
+        let bounds = rect
+            .translate(Vec2::new(0.0, offset * elevation))
+            .expand(spread * elevation);
+        painter.add(
+            egui::epaint::RectShape::filled(
+                bounds,
+                style.floating_corner_radius,
+                style.floating_shadow.gamma_multiply(alpha * elevation),
+            )
+            .with_blur_width(blur * elevation),
+        );
+    }
+}
+
+fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiDockStyle) {
+    paint_floating_shadow(painter, rect, true, style);
+    painter.rect_filled(rect, style.floating_corner_radius, style.float_preview_fill);
+    let title_rect =
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().min(29.0)));
+    painter.rect_filled(
+        title_rect,
+        top_corners(style.floating_corner_radius),
+        style.floating_title_bg.gamma_multiply(0.94),
+    );
+    painter.line_segment(
+        [title_rect.left_bottom(), title_rect.right_bottom()],
+        style.border_stroke(),
+    );
+    let badge = Rect::from_center_size(
+        Pos2::new(title_rect.max.x - 29.0, title_rect.center().y),
+        Vec2::new(43.0, 17.0),
+    );
+    painter.with_clip_rect(title_rect).rect_filled(
+        badge,
+        CornerRadius::same(5),
+        style.drop_preview_fill,
+    );
+    painter.with_clip_rect(title_rect).text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        "Float",
+        FontId::proportional(11.0),
+        style.text_active,
+    );
+    let label_clip = Rect::from_min_max(
+        title_rect.min,
+        Pos2::new(badge.min.x - 5.0, title_rect.max.y),
+    );
+    painter.with_clip_rect(label_clip).text(
+        Pos2::new(title_rect.min.x + 10.0, title_rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.0),
+        style.text_active,
+    );
+    painter.rect_stroke(
+        rect,
+        style.floating_corner_radius,
+        Stroke::new(1.5, style.float_preview_stroke),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_drag_pill(
+    painter: &Painter,
+    clip: Rect,
+    cursor: Pos2,
+    label: &str,
+    invalid: bool,
+    style: &EguiDockStyle,
+) {
+    let font = FontId::proportional(12.0);
+    let text = painter.layout_no_wrap(label.to_owned(), font, style.text_active);
+    let icon_width = if invalid { 16.0 } else { 0.0 };
+    let size = Vec2::new(
+        (text.size().x + 20.0 + icon_width).min(clip.width()),
+        25.0_f32.min(clip.height()),
+    );
+    let x = (cursor.x + 15.0).min(clip.max.x - size.x).max(clip.min.x);
+    let y = if cursor.y + 20.0 + size.y <= clip.max.y {
+        cursor.y + 20.0
+    } else {
+        cursor.y - size.y - 8.0
+    };
+    let rect = Rect::from_min_size(Pos2::new(x, y.max(clip.min.y)), size);
+    let border = if invalid {
+        style.dirty_indicator_color
+    } else {
+        style.focused_border_color
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        style.tab_active_bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    if invalid {
+        paint_action_icon(
+            painter,
+            Pos2::new(rect.min.x + 12.0, rect.center().y),
+            ActionIcon::Ban,
+            border,
+        );
+    }
+    painter
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .galley(
+            Pos2::new(
+                rect.min.x + 10.0 + icon_width,
+                rect.center().y - text.size().y * 0.5,
+            ),
+            text,
+            style.text_active,
+        );
+}
+
 fn paint_guide_button(
     painter: &Painter,
     avail: Rect,
     btn: &DropGuideButton,
+    scope: GuideClusterScope,
     style: &EguiDockStyle,
 ) {
     let r = to_egui_rect(btn.bounds, avail);
-    let bg = if btn.active {
+    let bg = if !btn.enabled {
+        style.guide_bg.gamma_multiply(0.63)
+    } else if btn.active {
         style.guide_hover_bg
     } else {
         style.guide_bg
@@ -3711,13 +4701,25 @@ fn paint_guide_button(
     };
     painter.rect(r, CornerRadius::same(5), bg, stroke, StrokeKind::Inside);
 
-    // Draw crisp geometric directional preview glyph inside each compass button.
-    let inner = r.shrink((r.width().min(r.height()) * 0.24).clamp(4.0, 7.0));
-    let fg = if btn.active {
+    let fg = if !btn.enabled {
+        style.text_inactive.gamma_multiply(0.55)
+    } else if btn.active {
         Color32::WHITE
     } else {
         style.accent
     };
+    if matches!(scope, GuideClusterScope::OuterRoot(_))
+        && let Some(side) = btn.physical_side
+    {
+        let outward = side_normal(side);
+        let edge = r.center() + outward * 5.7;
+        let tangent = outward.rot90() * 5.0;
+        let stroke = Stroke::new(1.5, fg);
+        painter.line_segment([edge - tangent, edge + tangent], stroke);
+        paint_arrow(painter, edge - outward * 2.7, edge - outward * 11.0, stroke);
+        return;
+    }
+    let inner = r.shrink((r.width().min(r.height()) * 0.24).clamp(4.0, 7.0));
     painter.rect_stroke(
         inner,
         CornerRadius::same(2),
@@ -3739,7 +4741,11 @@ fn paint_guide_button(
             Rect::from_min_max(Pos2::new(inner.min.x, inner.center().y), inner.max)
         }
     };
-    painter.rect_filled(fill, CornerRadius::same(1), fg);
+    painter.rect_filled(
+        fill.intersect(inner.shrink(1.0)),
+        CornerRadius::same(1),
+        fg.gamma_multiply(0.75),
+    );
 }
 
 #[must_use]
@@ -3775,7 +4781,98 @@ enum ActionIcon {
     ChevronLeft,
     ChevronRight,
     ChevronDown,
-    ChevronUp,
+    Ellipsis,
+    LayoutGrid,
+    Check,
+    SplitRight,
+    SplitDown,
+    Ban,
+    PanelLeftClose,
+    PanelLeftOpen,
+    PanelRightClose,
+    PanelRightOpen,
+    PanelTopClose,
+    PanelTopOpen,
+    PanelBottomClose,
+    PanelBottomOpen,
+}
+
+impl ActionIcon {
+    const fn panel(side: DockSide, open: bool) -> Self {
+        match (side, open) {
+            (DockSide::Left, false) => Self::PanelLeftClose,
+            (DockSide::Left, true) => Self::PanelLeftOpen,
+            (DockSide::Right, false) => Self::PanelRightClose,
+            (DockSide::Right, true) => Self::PanelRightOpen,
+            (DockSide::Top, false) => Self::PanelTopClose,
+            (DockSide::Top, true) => Self::PanelTopOpen,
+            (DockSide::Bottom, false) => Self::PanelBottomClose,
+            (DockSide::Bottom, true) => Self::PanelBottomOpen,
+        }
+    }
+}
+
+fn action_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    icon: ActionIcon,
+    tooltip: &str,
+    enabled: bool,
+    style: &EguiDockStyle,
+) -> bool {
+    if !rect.is_positive() {
+        return false;
+    }
+    let response = enabled.then(|| ui.interact(rect, id.with(icon), Sense::click()));
+    let painter = ui.painter_at(rect);
+    let color = if response.as_ref().is_some_and(egui::Response::hovered) {
+        painter.rect_filled(rect.shrink(2.0), CornerRadius::same(4), style.tab_hover_bg);
+        style.text_active
+    } else {
+        style.text_inactive
+    };
+    paint_action_icon(&painter, rect.center(), icon, color);
+    response.is_some_and(|resp| {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+            .clicked()
+    })
+}
+
+fn side_normal(side: DockSide) -> Vec2 {
+    match side {
+        DockSide::Left => -Vec2::X,
+        DockSide::Right => Vec2::X,
+        DockSide::Top => -Vec2::Y,
+        DockSide::Bottom => Vec2::Y,
+    }
+}
+
+fn paint_arrow(painter: &Painter, start: Pos2, end: Pos2, stroke: Stroke) {
+    let direction = (end - start).normalized();
+    let arms = direction.rot90() * 2.1;
+    let base = end - direction * 2.6;
+    painter.line_segment([start, end], stroke);
+    painter.line_segment([base + arms, end], stroke);
+    painter.line_segment([base - arms, end], stroke);
+}
+
+fn paint_panel_icon(painter: &Painter, center: Pos2, side: DockSide, open: bool, stroke: Stroke) {
+    let normal = side_normal(side);
+    let tangent = normal.rot90();
+    let frame = Rect::from_center_size(center, Vec2::splat(12.0));
+    painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let divider = center + normal * 2.4;
+    painter.line_segment([divider - tangent * 4.7, divider + tangent * 4.7], stroke);
+    let direction = if open { -normal } else { normal };
+    let arrow = center - normal * 1.6;
+    paint_arrow(
+        painter,
+        arrow - direction * 2.3,
+        arrow + direction * 2.3,
+        stroke,
+    );
 }
 
 /// Paints crisp font-independent geometric chrome icons (zero tofu boxes on any OS/font/DPI).
@@ -3914,13 +5011,81 @@ fn paint_action_icon(painter: &Painter, c: Pos2, icon: ActionIcon, color: Color3
                 s,
             );
         }
-        ActionIcon::ChevronUp => {
-            painter.line_segment(
-                [Pos2::new(c.x - 3.2, c.y + 1.5), Pos2::new(c.x, c.y - 1.8)],
+        ActionIcon::Ellipsis => {
+            for offset in [-3.8, 0.0, 3.8] {
+                painter.circle_filled(c + Vec2::X * offset, 1.05, color);
+            }
+        }
+        ActionIcon::LayoutGrid => {
+            for x in [-2.8, 2.8] {
+                for y in [-2.8, 2.8] {
+                    let tile = Rect::from_center_size(c + Vec2::new(x, y), Vec2::splat(4.1));
+                    painter.rect_stroke(
+                        tile,
+                        CornerRadius::same(1),
+                        Stroke::new(1.0, color),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        ActionIcon::Check => {
+            let elbow = c + Vec2::new(-1.0, 2.6);
+            painter.line_segment([c + Vec2::new(-4.0, -0.3), elbow], s);
+            painter.line_segment([elbow, c + Vec2::new(4.2, -3.0)], s);
+        }
+        ActionIcon::SplitRight | ActionIcon::SplitDown => {
+            let frame = Rect::from_center_size(c, Vec2::new(12.0, 10.0));
+            painter.rect_stroke(frame, CornerRadius::same(1), s, StrokeKind::Inside);
+            let min = if icon == ActionIcon::SplitRight {
+                Pos2::new(c.x + 0.5, frame.min.y + 2.0)
+            } else {
+                Pos2::new(frame.min.x + 2.0, c.y + 0.5)
+            };
+            painter.rect_filled(
+                Rect::from_min_max(min, frame.max - Vec2::splat(2.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        ActionIcon::Ban => {
+            painter.circle_stroke(c, 4.9, s);
+            let diagonal = Vec2::splat(3.4);
+            painter.line_segment([c - diagonal, c + diagonal], s);
+        }
+        ActionIcon::PanelLeftClose | ActionIcon::PanelLeftOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Left,
+                icon == ActionIcon::PanelLeftOpen,
                 s,
             );
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - 1.8), Pos2::new(c.x + 3.2, c.y + 1.5)],
+        }
+        ActionIcon::PanelRightClose | ActionIcon::PanelRightOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Right,
+                icon == ActionIcon::PanelRightOpen,
+                s,
+            );
+        }
+        ActionIcon::PanelTopClose | ActionIcon::PanelTopOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Top,
+                icon == ActionIcon::PanelTopOpen,
+                s,
+            );
+        }
+        ActionIcon::PanelBottomClose | ActionIcon::PanelBottomOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Bottom,
+                icon == ActionIcon::PanelBottomOpen,
                 s,
             );
         }

@@ -14,7 +14,7 @@ Official [`egui`](https://crates.io/crates/egui) / `eframe` adapter for [`docksp
 
 | Mode | Setup | What you get |
 | --- | --- | --- |
-| **Standard `egui` / `eframe` (default)** | `egui_dockspace` (default features) | Full single-window docking (5-way compass guides, N-ary splits, 2×2+ shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with click-to-collapse chevrons, nested layout tabs, temporary zoom, contained floating windows with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, crisp vector `Painter` icons, `egui::Area`-backed wheel-scrollable overflow menus, rich right-click tab context menu, `arm_pane_drag` & external data drag, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 flat-arena persistence, `wasm32` support) **plus** programmatic multi-window OS Pop-Out & one-click `Dock Back` via `egui::Context::show_viewport_immediate` |
+| **Standard `egui` / `eframe` (default)** | `egui_dockspace` (default features) | Full single-window docking (5-way compass guides, N-ary splits, 2×2+ shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with labeled rails, nested layout tabs, temporary zoom, contained floating windows with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, vector chrome icons, keyboard- and wheel-accessible overflow menus, panel actions menus, `arm_pane_drag` & external data drag, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 flat-arena persistence, `wasm32` support) **plus** programmatic multi-window OS Pop-Out & one-click `Dock Back` via `egui::Context::show_viewport_immediate` |
 | **Live OS tear-off (`feature = "native-multiview"`)** | Enable `native-multiview` + implement `NativeViewportHandles` | Adds live desktop drag tear-off with real-time single-panel preview (`PaneViewer::provisional_preview_ui`), cross-window docking, foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`. Works directly with **`winit` + `egui-winit`**, or with `eframe 0.38` via the optional ~85-line (`+83/-2`) [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch) |
 
 ## Quick start (`eframe 0.38`)
@@ -27,7 +27,10 @@ egui_dockspace = "0.4"
 ```sh
 cargo run -p egui_dockspace --example eframe_workbench
 # Optional flags: --theme light | --no-central | --empty-central
+cargo run -p egui_dockspace --example eframe_workbench -- --demo-drag --screenshot drag.png
 ```
+
+Use `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed` to capture other workbench states.
 
 ```rust
 use dockspace::{DockLayout, DockNode, DockPolicy, ItemId};
@@ -51,9 +54,11 @@ impl PaneViewer for MyViewer {
 
 ## Key capabilities
 
-- **Pop-Out lifecycle**: `PopOutCloseBehavior::CloseWithMain` (default) cascades `ViewportCommand::Close` to open pop-outs when the main viewport closes; every pop-out tab bar and context menu offers a one-click **Dock Back to Main Window** action (`dock_surface_back`), and `DockEffect::ActivateSurface` / `FocusItem` route `ViewportCommand::Focus` to the target viewport.
+- **Pop-Out lifecycle.** `PopOutCloseBehavior::CloseWithMain` (default) cascades `ViewportCommand::Close` when the main viewport closes. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` route `ViewportCommand::Focus` to the target viewport.
 - **Custom drag & external data drops**: call `arm_pane_drag` from custom bare-pane headers, or bracket external drag-and-drop gestures with `begin_external_drag` / `last_external_drop_target` / `finish_external_drag` to project live 5-way docking guides without mutating workspace topology.
-- **Tab context menu**: `Dock Back to Main Window` (on pop-outs), `Unzoom Container` (when zoomed), `Float in Window`, `Pop Out to OS Window`, `Close`, `Close Other Tabs`, and `Close Tabs to the Right` — all respecting `ClosePolicy` and `PaneViewer::closable`.
+- **Tabs and focus.** Only the focused container shows the accent indicator. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle its tabs. `Ctrl+W` closes the active tab when egui does not need keyboard input.
+- **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
+- **Tab metadata.** Implement `PaneViewer::is_dirty` for an unsaved-changes dot and `PaneViewer::tab_tooltip` for additional hover details.
 
 ## Feature flags
 
