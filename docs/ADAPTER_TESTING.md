@@ -1,11 +1,12 @@
-# UI Adapter Integration and Testing (`v0.3.0`)
+# UI Adapter Integration and Testing (`v0.4.0`)
 
-`dockspace` v0.3.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
+`dockspace` v0.4.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
 
-Three reference adapters live in this repository:
+Four reference adapters live in this repository:
 
-- **`gpui_kit_dockspace`** (`crates/gpui_kit_dockspace`): Flagship retained GPU adapter over `gpui-kit` supporting both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome, custom skins, and zero-fork multi-window tear-off via `dockspace_os`.
-- **`egui_dockspace`** (`crates/egui_dockspace`): Official zero-fork `egui 0.38` / `eframe 0.38` immediate-mode adapter over `dockspace` + `dockspace_chrome`, supporting pure crates.io docking + `show_viewport_immediate` OS pop-outs (`wasm32`-compatible) plus optional `NativeViewportHandles` live OS tear-off via `dockspace_os`.
+- **`gpui_dockspace`** (`crates/gpui_dockspace`): Standalone `gpui 0.3` adapter over `dockspace` + `dockspace_chrome` with built-in vector icons, `DefaultGpuiDockSkin`, and native multi-window tear-off via `dockspace_os`.
+- **`gpui_kit_dockspace`** (`crates/gpui_kit_dockspace`): Retained GPU adapter over `gpui-kit` supporting both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome, custom skins, and multi-window tear-off via `dockspace_os`.
+- **`egui_dockspace`** (`crates/egui_dockspace`): Immediate-mode `egui 0.38` / `eframe 0.38` adapter over `dockspace` + `dockspace_chrome`, supporting single-window docking + `show_viewport_immediate` OS pop-outs (`wasm32`-compatible) plus optional `NativeViewportHandles` live OS tear-off via `dockspace_os`.
 - **`dockspace-ratatui-demo`** (`integration/ratatui-demo`): Standalone character-cell terminal adapter built on `dockspace` + `dockspace_chrome`, proving the core stays 100% toolkit-agnostic.
 
 ## Adapter responsibilities
@@ -59,7 +60,7 @@ cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-
 # Flagship GPUI adapter on gpui-fast backend
 cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
 
-# Official zero-fork egui 0.38 adapter (full features & minimal no-default-features)
+# Official egui 0.38 adapter (full features & minimal no-default-features)
 cargo nextest run -p egui_dockspace --all-features
 cargo nextest run -p egui_dockspace --no-default-features
 

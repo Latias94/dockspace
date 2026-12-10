@@ -1,16 +1,18 @@
-# Maintaining Dockspace (`v0.3.0`)
+# Maintaining Dockspace (`v0.4.0`)
 
 ## Workspace layout and crate ownership
 
-Dockspace lives in a single Rust 2024 workspace (`rust-version = "1.88"` for core/GPUI crates, `"1.95"` for `egui_dockspace`, dual-licensed `MIT OR Apache-2.0`) with five focused workspace crates plus two standalone verification workspaces:
+Dockspace lives in a single Rust 2024 workspace (`rust-version = "1.88"` for core/chrome/os, `"1.91"` for `gpui_kit_dockspace`, `"1.95"` for `gpui_dockspace` & `egui_dockspace`, dual-licensed `MIT OR Apache-2.0`) with six focused workspace crates plus three standalone verification workspaces:
 
 | Crate | Path | Safety & Dependency Boundary | Role |
 | --- | --- | --- | --- |
 | `dockspace` | `crates/dockspace` | `#![forbid(unsafe_code)]`; only `thiserror` (+ optional `serde`/`serde_json`) | Renderer-neutral layout solver, gesture engine, policy/close plans, analytic `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol |
 | `dockspace_chrome` | `crates/dockspace_chrome` | `#![forbid(unsafe_code)]`; only `dockspace` | Pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver |
-| `dockspace_os` | `crates/dockspace_os` | Isolated FFI leaf (`unsafe_code = "warn"`, every `unsafe` block justified with `// SAFETY:` and lifetime-bound `WindowHandle<'_>`) | Minimal zero-fork OS desktop cursor, monitor DPI, Z-order hit-test, and passthrough window control (`Win32`, `AppKit`, optional `X11`) |
-| `egui_dockspace` | `crates/egui_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `dockspace_chrome`, `egui`, optional `eframe` / `dockspace_os` / `raw-window-handle` | Official zero-fork `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `NativeViewportHandles` live tear-off) |
-| `gpui_kit_dockspace` | `crates/gpui_kit_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `gpui-kit 0.13`, `raw-window-handle`, optional `dockspace_os` / `serde` | Flagship dual-backend (`gpui-pre` / `gpui-fast`) GPUI + `gpui-component` adapter |
+| `dockspace_os` | `crates/dockspace_os` | Isolated FFI leaf (`unsafe_code = "warn"`, every `unsafe` block justified with `// SAFETY:` and lifetime-bound `WindowHandle<'_>`) | Minimal OS desktop cursor, monitor DPI, Z-order hit-test, dark titlebar sync, and passthrough window control (`Win32`, `AppKit`, optional `X11`) |
+| `gpui_dockspace` | `crates/gpui_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `dockspace_chrome`, `gpui 0.3`, optional `dockspace_os` / `serde` | Official standalone `gpui 0.3` adapter with vector icons, `DefaultGpuiDockSkin`, and native multi-window pop-outs |
+| `egui_dockspace` | `crates/egui_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `dockspace_chrome`, `egui`, optional `eframe` / `dockspace_os` / `raw-window-handle` | Official `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `NativeViewportHandles` live tear-off) |
+| `gpui_kit_dockspace` | `crates/gpui_kit_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `gpui-kit 0.13`, `raw-window-handle`, optional `dockspace_os` / `serde` | Dual-backend (`gpui-pre` / `gpui-fast`) GPUI + `gpui-component` adapter |
+| `dockspace-gpui-demo` | `integration/gpui-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Relay Workbench showcasing `gpui_dockspace` on `gpui 0.3` + `gpui_platform 0.3` |
 | `dockspace-eframe-multiview-demo` | `integration/eframe-multiview-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Optional local ~85-line `eframe` patch verification without modifying root `Cargo.lock` |
 | `dockspace-ratatui-demo` | `integration/ratatui-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Independent third-party TUI integration proof |
 
@@ -20,7 +22,7 @@ Dockspace lives in a single Rust 2024 workspace (`rust-version = "1.88"` for cor
 2. **Single writer & atomic staging**: `dockspace::Dockspace` owns the authoritative `WorkspaceTree`; fallible mutations (`add_item`, `swap_nodes`, `float_source`, `pop_out`, `dock_back`, `dock_back_to_primary`, `commit_drag`, `set_edge_dock`, `load_document_with_policy`) stage changes on a clone and commit atomically on success.
 3. **Zero cached raw OS handles**: adapters never store `RawWindowHandle` across frames; `gpui_kit_dockspace` tracks GPUI `AnyWindowHandle` + `WindowId` (cleaning up via `cx.on_window_closed`), `egui_dockspace` queries `NativeViewportHandles::window_handle` on demand, and `dockspace_os` accepts only lifetime-bound `WindowHandle<'_>`.
 4. **Dual GPUI backend parity**: every feature and integration test in `gpui_kit_dockspace` must compile cleanly and pass on both `gpui-pre` and `--no-default-features --features gpui-fast,...` without leaking `gpui-pre` into `gpui-fast` dependency trees.
-5. **Pure crates.io root lockfile**: the root `Cargo.lock` never references forked crates; optional `eframe` live-tear-off patching stays strictly opt-in via `patches/eframe-0.38-viewport-handles.patch` and `scripts/apply_eframe_patch.py`.
+5. **Clean crates.io root lockfile**: the root `Cargo.lock` depends exclusively on published crates.io releases; optional `eframe` live-tear-off patching stays isolated under `patches/eframe-0.38-viewport-handles.patch` and `scripts/apply_eframe_patch.py`.
 
 ## Pre-release verification checklist
 

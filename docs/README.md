@@ -2,11 +2,12 @@
 
 ## Start here
 
-- [Project overview](../README.md): what Dockspace `v0.3.0` does, the 5-crate architecture, and quickstart snippets (`gpui_kit_dockspace` & `egui_dockspace`).
-- [Examples](EXAMPLES.md): runnable `gpui_kit_dockspace` desktop workbench (`gpui-pre` & `gpui-fast`), zero-fork `eframe_workbench`, optional patched `eframe-multiview-demo`, and `ratatui` terminal workbench commands.
+- [Project overview](../README.md): what Dockspace `v0.4.0` does, the 6-crate architecture, and quickstart snippets (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`).
+- [Examples](EXAMPLES.md): runnable `gpui-demo` (Relay Workbench), `gpui_kit_dockspace` desktop workbench (`gpui-pre` & `gpui-fast`), `eframe_workbench`, optional patched `eframe-multiview-demo`, and `ratatui` terminal workbench commands.
 - [Core crate (`dockspace`)](../crates/dockspace/README.md): renderer-neutral layout solver, gesture engine, policies, deferred close plans, analytic motion, and Schema v4 flat-arena persistence.
-- [GPUI adapter (`gpui_kit_dockspace`)](../crates/gpui_kit_dockspace/README.md): flagship dual-backend (`gpui-pre` / `gpui-fast`, `gpui-kit 0.13`) adapter with `gpui-component` chrome, custom skinning, and zero-fork multiview.
-- [egui adapter (`egui_dockspace`)](../crates/egui_dockspace/README.md): official zero-fork `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `dockspace_os` live OS tear-off).
+- [GPUI adapter (`gpui_dockspace`)](../crates/gpui_dockspace/README.md): standalone `gpui 0.3` adapter with built-in vector icons, dark/light `DefaultGpuiDockSkin`, pluggable `DockChromeSkin`, and native multi-window pop-outs.
+- [GPUI Kit adapter (`gpui_kit_dockspace`)](../crates/gpui_kit_dockspace/README.md): dual-backend (`gpui-pre` / `gpui-fast`, `gpui-kit 0.13`) adapter with `gpui-component` chrome, custom skinning, and native multiview.
+- [egui adapter (`egui_dockspace`)](../crates/egui_dockspace/README.md): `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `dockspace_os` live OS tear-off).
 - [Chrome solver (`dockspace_chrome`)](../crates/dockspace_chrome/README.md): opt-in horizontal tab-strip and overflow-menu geometry solver for non-native tab bar toolkits.
 - [OS bridge (`dockspace_os`)](../crates/dockspace_os/README.md): minimal lifetime-bound `raw-window-handle` desktop probing and window control for live OS tear-off.
 - [Patched `eframe` live-tear-off demo](../integration/eframe-multiview-demo/README.md): optional local ~85-line `eframe 0.38` patch demo for full live OS drag tear-off.
@@ -20,8 +21,8 @@
 ## Development
 
 - [Contributing](../CONTRIBUTING.md): repository layout and local verification commands.
-- [Maintaining](MAINTAINING.md): crate boundaries, dependency rules, and v0.3.0 release workflow.
-- [Changelog](../CHANGELOG.md): release history and breaking changes for `v0.3.0`.
+- [Maintaining](MAINTAINING.md): crate boundaries, dependency rules, and release workflow.
+- [Changelog](../CHANGELOG.md): release history and breaking changes.
 - [Third-party sources](../THIRD_PARTY.md): prior art and attribution.
 
 ## Architecture decisions
@@ -31,4 +32,4 @@
 - [ADR-0006: Complete source-root lifecycle](adr/0006-complete-root-lifecycle.md)
 - [ADR-0007: Pane sizing and explicit preferences](adr/0007-pane-sizing-and-explicit-preferences.md)
 - [ADR-0008: Composable content and shared Grid tracks](adr/0008-composable-layout-and-shared-grid-tracks.md)
-- [ADR-0009: v0.3.0 fearless architecture & zero-fork GPUI adapter](adr/0009-v030-architecture.md)
+- [ADR-0009: v0.3.0 architecture & GPUI adapter](adr/0009-v030-architecture.md)
