@@ -5,14 +5,18 @@
 [![CI](https://github.com/Latias94/dockspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/dockspace/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/dockspace.svg)](#license)
 
-Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with adapters for **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
+Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with official adapters for standalone **`gpui 0.3`** ([`gpui_dockspace`](crates/gpui_dockspace)), **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
 [Docs](docs/README.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.88+ Core / 1.95+ egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui-kit 0.13` · `egui / eframe 0.38`
+`Rust 1.88+ Core / 1.91+ gpui-kit / 1.95+ gpui & egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui 0.3` · `gpui-kit 0.13` · `egui / eframe 0.38`
 
 <p align="center">
-  <img src="screenshots/workbench.gif" alt="Dockspace flagship gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
+  <img src="screenshots/gpui-workbench.png" alt="Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 2x2 shared-track telemetry grid, collapsible EdgeDocks, contained floating palette, and Dark/Light themes" width="100%">
+</p>
+
+<p align="center">
+  <img src="screenshots/workbench.gif" alt="Dockspace gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
 </p>
 
 | Native OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
@@ -23,15 +27,16 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 ## Architecture
 
-Dockspace `0.3` is a clean, sharply layered 5-crate architecture providing Dear ImGui-class docking and multi-viewport capabilities across Rust UI toolkits:
+Dockspace `0.4` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
-| [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, deferred close plans, analytic spring/bezier `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
-| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | Flagship GPUI + `gpui-component` adapter: dual `gpui-pre`/`gpui-fast` backend, 0-frame-lag `Element::prepaint`, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit` + optional `dockspace_os` |
-| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: single-window docking + contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off (`winit` or optional ~85-line `eframe` patch) | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
-| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
-| [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
+| [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, panic-free `NonZeroU64` IDs, atomic `try_transaction` & `can_*` prechecks, deferred close plans, analytic spring/bezier `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
+| [`gpui_dockspace`](crates/gpui_dockspace) | Official pure **`gpui 0.3`** adapter: built-in dark/light `DefaultGpuiDockSkin` + pluggable `DockChromeSkin`, 0-frame-lag `Element::prepaint`, occlusion-safe drop hit-testing, exclusive live ghost preview, and `SurfaceInstanceId`-guarded async multi-window pop-outs | `#![forbid(unsafe_code)]`, `gpui 0.3` + `dockspace_chrome` + optional `dockspace_os` |
+| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 0.13`) adapter: dual `gpui-pre`/`gpui-fast` backend, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit` + optional `dockspace_os` |
+| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: multi-workspace isolation, single-window docking + `Area`-ordered contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
+| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `gpui`, `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
+| [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, window state control, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 
 ## Capabilities
 
@@ -47,18 +52,21 @@ Dockspace `0.3` is a clean, sharply layered 5-crate architecture providing Dear 
 ## Try the Examples
 
 ```sh
-# Flagship gpui-kit desktop workbench (default gpui-pre backend + live multiview)
+# Official GPUI 0.3 desktop workbench (pure gpui 0.3 + gpui_platform 0.3)
+cargo run --manifest-path integration/gpui-demo/Cargo.toml
+
+# gpui-kit desktop workbench (default gpui-pre backend + live multiview)
 cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,serde,native-multiview
 
-# Same workbench on the gpui-fast backend
+# Same gpui-kit workbench on the gpui-fast backend
 cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 
 # Standard eframe 0.38 desktop workbench
 cargo run -p egui_dockspace --example eframe_workbench
 
 # Optional: eframe 0.38 live OS drag tear-off demo via local ~85-line patch (leaves workspace Cargo.lock untouched)
-python scripts/apply_eframe_patch.py
-cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path=".eframe-patched"'
+python3 scripts/apply_eframe_patch.py --force
+cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"'
 
 # Interactive terminal workbench built on dockspace + dockspace_chrome + ratatui
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml
@@ -69,14 +77,58 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 
 ---
 
+## Quickstart (`gpui_dockspace` — Official `gpui 0.3`)
+
+```toml
+[dependencies]
+gpui = "0.3"
+gpui_dockspace = { version = "0.4", features = ["motion", "serde", "native-multiview"] }
+```
+
+```rust
+use dockspace::{Axis, DockLayout, DockNode, DockPolicy, Dockspace, ItemId};
+use gpui::{App, AppContext as _, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div};
+use gpui_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
+
+struct EditorPanel { title: SharedString }
+
+impl Render for EditorPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().p_4().child(self.title.clone())
+    }
+}
+
+impl DockPanel for EditorPanel {
+    fn title(&self, _: &App) -> SharedString { self.title.clone() }
+}
+
+fn build_workspace(cx: &mut App) -> gpui::Entity<DockSurfaceView> {
+    let left = ItemId::const_new::<1>();
+    let right = ItemId::const_new::<2>();
+    let layout = DockLayout::single(
+        DockNode::equal_split(Axis::Horizontal, [DockNode::central_tabs([left]), DockNode::tabs([right])])
+            .expect("valid split"),
+    );
+    let core = Dockspace::from_layout(layout, DockPolicy::default()).expect("dockspace");
+    let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+    let p1 = cx.new(|_| EditorPanel { title: "main.rs".into() });
+    let p2 = cx.new(|_| EditorPanel { title: "Terminal".into() });
+    workspace.update(cx, |ws, cx| {
+        ws.register_panel(left, p1, cx);
+        ws.register_panel(right, p2, cx);
+    });
+    cx.new(|cx| DockSurfaceView::new(workspace, cx))
+}
+```
+
 ## Quickstart (`gpui_kit_dockspace`)
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.3", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.4", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.3", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.4", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -97,8 +149,8 @@ impl DockPanel for EditorPanel {
 }
 
 fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
-    let left = ItemId::new(1);
-    let right = ItemId::new(2);
+    let left = ItemId::const_new::<1>();
+    let right = ItemId::const_new::<2>();
     let layout = DockLayout::single(
         DockNode::equal_split(Axis::Horizontal, [DockNode::central_tabs([left]), DockNode::tabs([right])])
             .expect("valid split"),
@@ -118,7 +170,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.3" # egui 0.38 + eframe 0.38 (Rust 1.95+)
+egui_dockspace = "0.4" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust
@@ -141,7 +193,10 @@ fn new_workspace() -> EguiDockWorkspace {
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
-            [DockNode::central_tabs([ItemId::new(1)]), DockNode::tabs([ItemId::new(2)])],
+            [
+                DockNode::central_tabs([ItemId::const_new::<1>()]),
+                DockNode::tabs([ItemId::const_new::<2>()]),
+            ],
         )
         .expect("valid split"),
     );
@@ -156,13 +211,15 @@ fn new_workspace() -> EguiDockWorkspace {
 ## Testing & Verification
 
 ```sh
-# Core engine, chrome solver, and OS bridge tests (includes proptest invariants)
+# Core engine, chrome solver, and OS bridge tests (includes proptest invariants & doctests)
 cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+cargo test --doc -p dockspace -p dockspace_chrome --all-features
 
-# Headless GPUI integration tests on gpui-pre
+# Headless official GPUI 0.3 integration tests
+cargo nextest run -p gpui_dockspace --all-features
+
+# Headless gpui-kit integration tests on gpui-pre and gpui-fast
 cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support
-
-# Headless GPUI integration tests on gpui-fast
 cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
 
 # Headless egui 0.38 integration tests (all-features & minimal)

@@ -10,7 +10,7 @@ Thin OS desktop probing and window-control bridge over lifetime-bound `raw_windo
 
 ```toml
 [dependencies]
-dockspace_os = "0.3"
+dockspace_os = "0.4"
 ```
 
 ## Safety & Design

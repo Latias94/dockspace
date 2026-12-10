@@ -1,10 +1,53 @@
 # Changelog
 
-This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.2.x` releases).
+This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.3.x` releases).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During `0.x`, breaking changes may occur on minor versions.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-10
+
+Major quality, safety, and ecosystem milestone introducing the official pure **`gpui 0.3`** adapter crate (**`gpui_dockspace`**), panic-free `NonZeroU64` identifier constructors, atomic multi-step core transactions and read-only policy prechecks, hardened multi-window/OS lifecycles across `dockspace_os`, `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`, and deep fixes from a full three-track codebase audit.
+
+### Breaking Changes & Migration from `0.3.x`
+
+- **Panic-free ID constructors (`dockspace`)**: `ItemId::new`, `NodeId::new`, `RootId::new`, `SurfaceId::new`, `FloatingId::new`, `CloseRequestId::new`, and `CloseToken::new` now take `NonZeroU64` (infallible). Use `ItemId::const_new::<1>()` for compile-time-verified nonzero constants, `ItemId::try_new(raw)` or `ItemId::try_from(raw)` (`ZeroIdError`) for runtime `u64` values, and `id.as_nonzero()` / `NonZeroU64::from(id)` for conversions.
+- **Source-derived drag surface (`dockspace`)**: `Dockspace::begin_drag(source, grab_offset, floating_size)` now derives the owning `SurfaceId` directly from `source` and returns `Result<SurfaceId, DockError>`, preventing mismatched-surface drags by construction.
+- **Async-compatible GPUI pop-out customization (`gpui_kit_dockspace`, `gpui_dockspace`)**: Replaced synchronous `PopOutWindowFactory` with `PopOutWindowCustomizer` (`with_options` / `with_root`), keeping `open_window`, `SurfaceInstanceId` generation guards, and close hooks inside `DockWorkspace`. Separated `close_all_pop_out_windows` (live workspace with orphan recovery) from `shutdown_pop_out_windows` (application exit without mutating saved pop-outs).
+- **New `DockEvent` & `DockEffect` variants (`dockspace`)**: Added `DockEvent::ViewportPlacementChanged` and `DockEffect::UpdateSurfaceTitle`.
+- **MSRV alignment (`gpui_kit_dockspace`)**: Declared `rust-version = "1.91"` to match the locked `gpui-kit 0.13` (`notify 9.0.0`) dependency graph. `dockspace`, `dockspace_chrome`, and `dockspace_os` remain on Rust `1.88+`; `gpui_dockspace` and `egui_dockspace` target Rust `1.95+`.
+
+### Added
+
+- **New official `gpui 0.3` adapter crate (`gpui_dockspace`) & standalone `integration/gpui-demo` (Relay Workbench)**:
+  - Zero `gpui-kit` / `gpui-component` coupling — depends directly on official crates.io `gpui 0.3` + `dockspace` + `dockspace_chrome` (+ optional `dockspace_os`), `#![forbid(unsafe_code)]`.
+  - Pure-GPUI `DockPanel` trait (including optional `render_drag_preview`), built-in `DefaultGpuiDockSkin` with dark/light `DockTheme` and `DockSkinLabels`, pluggable `DockChromeSkin`, `SurfaceInstanceId`-guarded async pop-outs, exclusive live ghost preview, occlusion-safe hit-testing, Schema v4 persistence, and 16 headless `#[gpui::test]` integration tests.
+- **Atomic transactions, compound workflows & read-only policy prechecks (`dockspace`)**:
+  - `Dockspace::try_transaction(|tx| ...)` stages arbitrary multi-step workflows on a clone and rolls back completely on error.
+  - Built-in atomic helpers `reveal_and_activate_item`, `reveal_and_zoom_item` (zero visibility/tab side effects when zoom is rejected), and `transition_floating_move_to_drag`.
+  - Read-only prechecks `can_zoom`, `can_unzoom`, `can_drag`, `can_float`, `can_pop_out`, `can_dock_back`, and `can_dock_back_into`, plus `is_close_token_valid` and `pending_close_plans`.
+- **OS window state & display primitives (`dockspace_os`)**:
+  - Added `set_window_state` (Win32 / AppKit / X11), `window_placement_snapshot` (preserving last-known `normal_bounds` when the OS cannot report restored bounds while maximized/minimized), and explicit `X11Display` context.
+
+### Changed
+
+- **Exclusive live preview in provisional tear-off ghosts (`gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`)**: Single-panel tear-off renders the live view exclusively inside the visible transparent ghost window while the origin slot displays a muted `"Dragging out…"` placeholder (eliminating GPUI dual-entity window mounting and duplicate per-frame `PaneViewer::ui` execution), while preserving custom `render_drag_preview` / `provisional_preview_ui` hooks.
+- **Multi-workspace isolation & `Area`-ordered floating Z-order (`egui_dockspace`)**: Each `EguiDockWorkspace` carries a unique instance salt (overridable via `with_id_salt`) namespacing viewports, layers, widgets, `JunctionId`-keyed splitters, and mount-independent pane IDs; contained floats render via ordered egui `Area`s so overlapping `ScrollArea` wheel events follow exact Z-order.
+- **Tooling & CI hygiene**: Retired unmaintained `v0.2` harness scripts (`build_site.py`, `compare_*.py`), hardened `scripts/check_core_dependencies.py` with an explicit strict allowlist + `--self-test`, and expanded CI & Release workflows to cover all 6 public crates plus doctests.
+
+### Fixed
+
+- **`dockspace` (Core)**:
+  - Fixed P0 bug where `add_item_to_empty_surface` omitted `register_item_generation(item)`, causing `ClosePolicy::Confirm` approvals for those items to permanently return `CloseResolution::Stale`.
+  - Fixed structural mutations (`float_source`, `pop_out`, `execute_close`, `adjust_splitter`, etc.) staging from live preview weights instead of the committed tree; fixed premature `cancel_all_gestures()` calls before validation errors.
+  - Closed transverse policy gaps across `zoom(ZoomTarget::Node/Root)`, `dock_source_at_root_edge`, `dock_back`, `dock_back_to_primary`, `begin_floating_move`, `reorder_tab`, `swap_nodes`, and `set_edge_dock_open`.
+  - Skipped `metrics.pane_sizing` callbacks for hidden (`HidePlaceholder`) items; enforced `minimum_floating_size` and titlebar reachability across float creation, move, and top-edge resize; respected floating occlusion before empty-main-tree drop fallback; validated full `DockLayout` invariants in `DockDocument::into_layout_with_policy` before updating `ItemKeyMap`; bumped layout version on `zoom`/`unzoom`/`bring_floating_to_front`; coalesced duplicate pending `CloseScope` plans.
+- **`dockspace_chrome`**: Sanitized non-finite (`NaN`) configuration and callback measurements before `clamp` and standardized `drop_index_at` to return full-member gap indices across hidden and scrolled tabs.
+- **`dockspace_os`**: Removed synthetic Win32 `PostMessageW(WM_SIZE, SIZE_RESTORED)` re-entrancy race, fixed Win32 `WS_EX_TOOLWINDOW` double work-area offset, preserved prior Win32 extended styles across passthrough toggles, validated `IsWindow` on visibility changes, computed AppKit `window_client_origin` from the borrowed `NSView`, and fixed X11 managed EWMH placement, `QueryPointer.same_screen`, ICCCM `WM_STATE`, SHAPE 1.0 handling, and per-output `_NET_WM_STRUT_PARTIAL` RandR work areas.
+- **`gpui_kit_dockspace`**: Fixed async `open_window` first-frame vs generation races and placement split-brain via `SurfaceInstanceId` + versioned `DesiredPlacement`, fixed internal `.occlude()` drop-hitbox bypass, live-member RTL batch close, stale deferred close hooks, modal focus stealing, transparent ghost backgrounds, and non-native logical-vs-physical placement fallback.
+- **`egui_dockspace` & `eframe` patch**: Fixed decorated pop-out outer-as-inner frame growth loop, `EmbeddedWindow` bare-pane close/Dock Back chrome, mid-frame stale-tree rendering after tab actions, `HidePlaceholder` `viewer.title` invocation, touch release + `PointerGone` handling, release-frame tab-strip desync, RTL `Close Tabs to the Right` and compass guide icons, overflow menu stale anchors, `scripts/apply_eframe_patch.py` silent in-worktree skips and `--force` path validation, and `patches/eframe-0.38-viewport-handles.patch` stale handle cleanup.
+- **`integration/ratatui-demo`**: Fixed release-cell & modifier submission, `primary_surface()` / `solve_frame` usage, `Escape`/`FocusLost`/capture-loss cancellation, CJK display-width tab layout, clipped float rendering, `ensure_tab_visible` after overflow selection, and `ClosePolicy::Confirm` interactive prompt.
 
 ## [0.3.1] - 2026-12-09
 
@@ -146,7 +189,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Latias94/dockspace/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Latias94/dockspace/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Latias94/dockspace/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Latias94/dockspace/compare/v0.2.0...v0.2.1

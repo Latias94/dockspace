@@ -41,12 +41,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo fmt --all --check
+          cargo fmt --manifest-path integration/gpui-demo/Cargo.toml --all --check
           cargo fmt --manifest-path integration/ratatui-demo/Cargo.toml --all --check
           cargo fmt --manifest-path integration/eframe-multiview-demo/Cargo.toml --all --check
           cargo fmt --manifest-path fuzz/Cargo.toml --all --check
       - name: Check core dependency boundary
         if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/check_core_dependencies.py
+        run: |
+          python3 scripts/check_core_dependencies.py --self-test
+          python3 scripts/check_core_dependencies.py
       - name: Check fuzz targets compile
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
@@ -70,11 +73,49 @@ jobs:
         run: >-
           cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os
           --all-features --locked
-      - name: Build strict docs
+      - name: Build strict docs & run doctests
         if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p dockspace -p dockspace_chrome -p dockspace_os --all-features --no-deps --locked
+        run: |
+          cargo doc -p dockspace -p dockspace_chrome -p dockspace_os --all-features --no-deps --locked
+          cargo test --doc -p dockspace -p dockspace_chrome --all-features --locked
+
+  gpui-adapter:
+    name: gpui_dockspace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify gpui_dockspace dependency boundary
+        shell: bash
+        run: |
+          tree_out="$(cargo tree -p gpui_dockspace --all-features -e normal --locked)"
+          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-kit|gpui-component|gpui-pre|gpui-fast|egui|winit) v'; then
+            echo "ERROR: Forbidden crate leaked into gpui_dockspace normal dependency graph!"
+            exit 1
+          fi
+      - name: Clippy gpui_dockspace feature matrix
+        run: |
+          cargo clippy -p gpui_dockspace --all-features --all-targets --locked -- -D warnings
+          cargo clippy -p gpui_dockspace --lib --no-default-features --locked -- -D warnings
+      - name: Run headless GPUI 0.3 integration tests
+        run: cargo nextest run -p gpui_dockspace --all-features --locked
+      - name: Build strict gpui_dockspace docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p gpui_dockspace --features motion,serde,native-multiview --no-deps --locked
+      - name: Clippy standalone gpui-demo workbench
+        run: cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets --locked -- -D warnings
 
   gpui-kit-adapter:
     name: gpui_kit_dockspace (${{ matrix.backend }}, ${{ matrix.os }})
@@ -165,6 +206,6 @@ jobs:
       - name: Verify optional eframe 0.38 multiview patch
         if: matrix.os == 'ubuntu-latest'
         run: |
-          python3 scripts/apply_eframe_patch.py --output /tmp/patched-eframe-0.38 --force
-          cargo clippy --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path="/tmp/patched-eframe-0.38"' -- -D warnings
-          rm -rf /tmp/patched-eframe-0.38 integration/eframe-multiview-demo/Cargo.lock
+          python3 scripts/apply_eframe_patch.py --force
+          cargo clippy --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"' -- -D warnings
+          rm -rf integration/eframe-multiview-demo/.patched-eframe integration/eframe-multiview-demo/Cargo.lock

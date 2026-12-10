@@ -63,11 +63,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Package and build the five public crates without uploading
+      - name: Package and build the six public crates without uploading
         run: >-
           cargo package --locked
           --package dockspace --package dockspace_chrome --package dockspace_os
-          --package egui_dockspace --package gpui_kit_dockspace
+          --package egui_dockspace --package gpui_dockspace --package gpui_kit_dockspace
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: crates-${{ github.sha }}
@@ -76,6 +76,7 @@ jobs:
             target/package/dockspace_chrome-*.crate
             target/package/dockspace_os-*.crate
             target/package/egui_dockspace-*.crate
+            target/package/gpui_dockspace-*.crate
             target/package/gpui_kit_dockspace-*.crate
           if-no-files-found: error
           retention-days: 7
@@ -101,10 +102,10 @@ jobs:
       - name: Obtain a short-lived registry token
         id: auth
         uses: rust-lang/crates-io-auth-action@v1.0.6
-      - name: Publish the five public crates in dependency order
+      - name: Publish the six public crates in dependency order
         run: >-
           cargo publish --locked
           --package dockspace --package dockspace_chrome --package dockspace_os
-          --package egui_dockspace --package gpui_kit_dockspace
+          --package egui_dockspace --package gpui_dockspace --package gpui_kit_dockspace
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
