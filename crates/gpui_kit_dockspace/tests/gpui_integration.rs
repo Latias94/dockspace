@@ -20,7 +20,9 @@ use gpui_kit::{
     Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
     SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
 };
-use gpui_kit_dockspace::{DockChromeSkin, DockPanel, DockSurfaceView, DockWorkspace};
+use gpui_kit_dockspace::{
+    DockChromeSkin, DockPanel, DockSurfaceView, DockWorkspace, PopOutWindowCustomizer,
+};
 
 struct DemoPanel {
     title: SharedString,
@@ -413,16 +415,20 @@ fn pop_out_open_window_failure_recovers_to_the_custom_primary_including_an_empty
         let workspace = cx.update(|cx| {
             let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
             let reported = Rc::clone(&reported);
+            let weak = workspace.downgrade();
             workspace.update(cx, |ws, _| {
-                ws.set_pop_out_window_factory(move |_, _, workspace, cx| {
-                    let ws = workspace.read(cx);
-                    assert_eq!(ws.dockspace().primary_surface(), primary);
-                    assert_eq!(
-                        ws.dockspace().to_layout().surfaces[0].main.is_none(),
-                        empty_after_pop_out
-                    );
-                    Err("simulated window creation failure".into())
-                });
+                ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_options(
+                    move |_, _, cx| {
+                        let workspace = weak.upgrade().expect("opening workspace");
+                        let ws = workspace.read(cx);
+                        assert_eq!(ws.dockspace().primary_surface(), primary);
+                        assert_eq!(
+                            ws.dockspace().to_layout().surfaces[0].main.is_none(),
+                            empty_after_pop_out
+                        );
+                        Err("simulated window creation failure".into())
+                    },
+                ));
                 ws.on_surface_open_error(move |surface, msg, _| {
                     reported.borrow_mut().push((surface, msg));
                 });
@@ -551,6 +557,167 @@ fn reentrant_close_plan_and_external_drop_handlers_never_panic(cx: &mut TestAppC
         cx.update(|cx| workspace.read(cx).dockspace().item_location(c).is_some()),
         "re-entrant on_external_drop handler must insert item without panicking"
     );
+}
+
+#[gpui_kit::test]
+fn deferred_close_rechecks_token_and_whole_scope_permissions(cx: &mut TestAppContext) {
+    use dockspace::CloseOutcome;
+
+    cx.update(gpui_kit::init);
+    let requesting = ItemId::const_new::<1>();
+    let sibling = ItemId::const_new::<2>();
+    let layout = DockLayout::single(DockNode::central_tabs([requesting, sibling]));
+    let policy = DockPolicy::default().with_item_rule(
+        requesting,
+        ItemPolicyRule {
+            close: Some(ClosePolicy::Confirm),
+            ..ItemPolicyRule::default()
+        },
+    );
+    let called = Rc::new(Cell::new(None));
+    let (workspace, sibling_panel) = cx.update(|cx| {
+        let workspace = DockWorkspace::new(layout, policy, cx).unwrap();
+        let called = called.clone();
+        let requester = cx.new(|cx| {
+            let mut panel = DemoPanel::new("Confirm", "Unsaved changes", cx);
+            panel.defer_close = true;
+            panel.last_token = called;
+            panel
+        });
+        let sibling_panel = cx.new(|cx| DemoPanel::new("Sibling", "Another item", cx));
+        workspace.update(cx, |ws, cx| {
+            ws.register_panel(requesting, requester, cx);
+            ws.register_panel(sibling, sibling_panel.clone(), cx);
+        });
+        (workspace, sibling_panel)
+    });
+    let window = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    let scope = CloseScope::Root(MAIN_ROOT);
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(matches!(
+                    ws.request_close(scope, window, cx).unwrap(),
+                    CloseOutcome::Pending(_)
+                ));
+                ws.reset_layout(ws.dockspace().to_layout(), cx).unwrap();
+            });
+        })
+        .unwrap();
+    assert_eq!(called.get(), None);
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(matches!(
+                    ws.request_close(scope, window, cx).unwrap(),
+                    CloseOutcome::Pending(_)
+                ));
+            });
+            sibling_panel.update(cx, |panel, _| panel.closable = false);
+        })
+        .unwrap();
+    assert_eq!(called.get(), None);
+
+    window
+        .update(cx, |_, window, cx| {
+            sibling_panel.update(cx, |panel, _| panel.closable = true);
+            workspace.update(cx, |ws, cx| {
+                assert!(matches!(
+                    ws.request_close(scope, window, cx).unwrap(),
+                    CloseOutcome::Pending(_)
+                ));
+            });
+        })
+        .unwrap();
+    let token = called.get().expect("live token reached the panel");
+    cx.update(|cx| {
+        sibling_panel.update(cx, |panel, _| panel.closable = false);
+        workspace.update(cx, |ws, cx| {
+            assert!(matches!(
+                ws.resolve_close(token, CloseDecision::Approve, cx),
+                CloseResolution::Cancelled { .. }
+            ));
+            assert!(ws.dockspace().item_location(requesting).is_some());
+            assert!(ws.dockspace().item_location(sibling).is_some());
+        });
+    });
+}
+
+struct OccludingTabBar;
+
+impl DockChromeSkin for OccludingTabBar {
+    fn render_tab_bar(
+        &self,
+        ctx: gpui_kit_dockspace::TabBarRenderContext<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(gpui_kit_dockspace::GpuiKitDockSkin::default().render_tab_bar(ctx, window, cx))
+            .child(div().absolute().inset_0().occlude())
+            .into_any_element()
+    }
+}
+
+#[gpui_kit::test]
+fn occluding_chrome_blocks_external_dwell_and_release_without_pointer_motion(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let active = ItemId::const_new::<1>();
+    let inactive = ItemId::const_new::<2>();
+    let layout = DockLayout::single(DockNode::central_tabs([active, inactive]));
+    let commits = Rc::new(Cell::new(0));
+    let workspace = cx.update(|cx| {
+        let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let commits = commits.clone();
+        workspace.update(cx, |ws, _| {
+            ws.on_external_drop(move |_, _, _| commits.set(commits.get() + 1));
+        });
+        workspace
+    });
+    let window = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    cx.run_until_parked();
+    let (node, position) = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(inactive).unwrap().node;
+        let bounds = ws
+            .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(inactive))
+            .unwrap();
+        (node, bounds.center())
+    });
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let preview = ws
+                .update_external_drag(MAIN_SURFACE, position, None, cx)
+                .unwrap();
+            assert!(preview.target.is_some());
+            assert!(preview.next_timer.is_some());
+            ws.set_skin(OccludingTabBar, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(
+                    ws.dockspace()
+                        .tabs_members(node)
+                        .unwrap()
+                        .iter()
+                        .any(|member| { member.key == TabKey::Item(active) && member.selected })
+                );
+                assert!(ws.finish_external_drag(true, window, cx).is_none());
+            });
+        })
+        .unwrap();
+    assert_eq!(commits.get(), 0);
 }
 
 #[gpui_kit::test]
@@ -774,6 +941,14 @@ fn gesture_guardrails_block_scroll_and_cancel_on_escape_right_click_lost_button_
         "MouseMove with pressed_button=None MUST cancel stuck resize"
     );
 
+    vcx.simulate_mouse_down(splitter_pt, MouseButton::Left, Modifiers::none());
+    vcx.update(|window, _| {
+        assert!(window.captured_hitbox().is_some());
+        window.release_pointer();
+    });
+    vcx.simulate_mouse_move(splitter_pt, MouseButton::Left, Modifiers::none());
+    assert!(!vcx.update(|_, cx| workspace.read(cx).has_active_gesture()));
+
     // 3. Armed tab drag -> move past threshold -> Escape keystroke MUST cancel drag via interceptor!
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -820,6 +995,45 @@ fn gesture_guardrails_block_scroll_and_cancel_on_escape_right_click_lost_button_
         !vcx.update(|_, cx| workspace.read(cx).has_active_gesture()),
         "window blur MUST cancel active gesture"
     );
+
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.arm_tab_drag(
+                MAIN_SURFACE,
+                left_tabs_node,
+                TabKey::Item(left_id),
+                left_pane_pt,
+                "Left".into(),
+                window,
+                cx,
+            );
+            assert!(ws.has_active_gesture() && !ws.dockspace().is_dragging());
+            ws.reset_layout(ws.dockspace().to_layout(), cx).unwrap();
+            assert!(!ws.has_active_gesture());
+
+            #[cfg(feature = "serde")]
+            {
+                let node = ws.dockspace().item_location(left_id).unwrap().node;
+                ws.arm_tab_drag(
+                    MAIN_SURFACE,
+                    node,
+                    TabKey::Item(left_id),
+                    left_pane_pt,
+                    "Left".into(),
+                    window,
+                    cx,
+                );
+                assert!(ws.has_active_gesture() && !ws.dockspace().is_dragging());
+                let mut keys = ItemKeyMap::new();
+                keys.bind(left_id, ExternalKey::from("left")).unwrap();
+                keys.bind(right_id, ExternalKey::from("right")).unwrap();
+                let doc = ws.save_document(&keys, None).unwrap();
+                ws.load_document(doc, &mut keys, |_| true, cx).unwrap();
+                assert!(!ws.has_active_gesture());
+            }
+        });
+    });
+    assert!(vcx.update(|window, _| window.captured_hitbox().is_none()));
 }
 
 struct PerNodeHeaderSkin {
@@ -933,6 +1147,22 @@ fn focus_item_occlusion_bounds_custom_skin_swap_nodes_and_plugin_hiding(cx: &mut
         // Occlusion bounds exported in window coords (at least 2 operable splitters).
         assert!(ws.occlusion_bounds(MAIN_SURFACE).len() >= 2);
     });
+
+    let modal_focus = vcx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.open_dialog(cx, |dialog, _, _| dialog.title("Confirm"));
+        let focused = window.focused(cx).unwrap();
+        workspace.update(cx, |ws, cx| ws.activate_item(companion, cx).unwrap());
+        focused
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        assert!(modal_focus.contains_focused(window, cx));
+        assert!(!fh_companion.is_focused(window));
+        window.close_dialog(cx);
+    });
+    vcx.run_until_parked();
 
     // 2. `activate_item(companion)` emits `FocusItem` and focuses `fh_companion`!
     vcx.update(|_, cx| {
@@ -2576,9 +2806,6 @@ fn physical_rtl_tab_bar_resolves_slots_and_reorders_in_screen_order(cx: &mut Tes
             .collect()
     });
 
-    // Restore global LTR direction so no other test inherits RTL.
-    cx.update(|cx| gpui_kit::base::LayoutDirection::Ltr.set_global(cx));
-
     assert_eq!(
         order,
         vec![
@@ -2588,6 +2815,27 @@ fn physical_rtl_tab_bar_resolves_slots_and_reorders_in_screen_order(cx: &mut Tes
         ],
         "physical RTL drag to the left of `long_tab` must place `short_tab` logically after `long_tab`"
     );
+
+    let fresh_tab = ItemId::const_new::<4>();
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.add_item(fresh_tab, tabs_node, DropZone::Center, Some(0), cx)
+                .unwrap();
+            ws.close_tabs_to_right(
+                tabs_node,
+                TabKey::Item(ItemId::const_new::<9>()),
+                window,
+                cx,
+            );
+            assert!(ws.dockspace().item_location(fresh_tab).is_some());
+            ws.close_tabs_to_right(tabs_node, TabKey::Item(short_tab), window, cx);
+            assert!(ws.dockspace().item_location(fresh_tab).is_none());
+            assert!(ws.dockspace().item_location(long_tab).is_none());
+            assert!(ws.dockspace().item_location(short_tab).is_some());
+            assert!(ws.dockspace().item_location(mid_tab).is_some());
+        });
+    });
+    cx.update(|cx| gpui_kit::base::LayoutDirection::Ltr.set_global(cx));
 }
 
 #[cfg(feature = "test-support")]
@@ -3096,6 +3344,14 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
         1,
         "close_all_pop_out_windows must close all pop-out OS windows cleanly"
     );
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.dockspace().surface_kind(popped_again), None);
+        assert_eq!(
+            ws.dockspace().item_location(pop_item).unwrap().surface,
+            MAIN_SURFACE
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -3213,105 +3469,385 @@ fn pop_out_dock_back_button_and_async_open_cancellation_on_immediate_close(
     });
 }
 
+#[cfg(feature = "test-support")]
 #[gpui_kit::test]
-fn provisional_ghost_skin_renders_live_panel_preview_alongside_source_window(
-    cx: &mut TestAppContext,
-) {
+fn placement_after_first_frame_wins_over_submitted_window_options(cx: &mut TestAppContext) {
+    use dockspace::{DockEvent, PhysicalRect, ViewportPlacement};
+
+    cx.update(gpui_kit::init);
+    let main = ItemId::const_new::<1>();
+    let popped = ItemId::const_new::<2>();
+    let surface = SurfaceId::const_new::<8>();
+    let initial =
+        ViewportPlacement::physical(PhysicalRect::new(170.0, 110.0, 520.0, 370.0).unwrap());
+    let updated =
+        ViewportPlacement::physical(PhysicalRect::new(310.0, 280.0, 700.0, 440.0).unwrap());
+    let mut layout = pop_out_layout(main, popped, surface);
+    layout.surfaces[1].viewport_placement = Some(initial);
+    let workspace = cx.update(|cx| {
+        let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let weak = workspace.downgrade();
+        workspace.update(cx, |ws, _| {
+            ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_root(
+                move |id, view, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        weak.update(cx, |ws, cx| {
+                            assert!(ws.last_layout(id).is_some());
+                            assert_eq!(ws.surface_window_handle(id), Some(window.window_handle()));
+                            assert_eq!(ws.last_applied_surface_placement(id), None);
+                            ws.dockspace_mut()
+                                .record_viewport_placement(id, updated)
+                                .unwrap();
+                            ws.flush_effects(cx);
+                        })
+                        .unwrap();
+                    });
+                    view
+                },
+            ));
+        });
+        workspace
+    });
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let _sub = cx.update(|cx| {
+        let changes = changes.clone();
+        cx.subscribe(&workspace, move |_, event, _| {
+            if let DockEvent::ViewportPlacementChanged {
+                surface: id,
+                placement,
+            } = *event
+                && id == surface
+            {
+                changes.borrow_mut().push(placement);
+            }
+        })
+    });
+    cx.run_until_parked();
+    let pop = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.last_applied_surface_placement(surface), Some(updated));
+        ws.surface_window_handle(surface).unwrap()
+    });
+    assert!(changes.borrow().contains(&updated));
+    pop.update(cx, |_, window, _| {
+        assert_eq!(window.viewport_size(), gpui_kit::size(px(700.0), px(440.0)));
+    })
+    .unwrap();
+    cx.simulate_window_scale_factor_change(pop, 2.0);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let placement = workspace
+            .read(cx)
+            .dockspace()
+            .surface_viewport_placement(surface)
+            .unwrap();
+        assert_eq!(
+            placement.coordinate_space,
+            dockspace::ViewportCoordinateSpace::Logical
+        );
+        assert!((placement.scale_factor - 2.0).abs() < f64::EPSILON);
+    });
+}
+
+fn pop_out_layout(main: ItemId, popped: ItemId, surface: SurfaceId) -> DockLayout {
+    DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main])),
+        ),
+        DockSurface::new(
+            surface,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([popped])),
+        ),
+    ])
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn retiring_an_opening_pop_out_cannot_recover_the_reused_surface(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let main = ItemId::const_new::<1>();
+    let retired = ItemId::const_new::<2>();
+    let replacement = ItemId::const_new::<3>();
+    let surface = SurfaceId::const_new::<8>();
+    let old_window = Rc::new(Cell::new(None));
+    let workspace = cx.update(|cx| {
+        let workspace = DockWorkspace::new(
+            pop_out_layout(main, retired, surface),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap();
+        let weak = workspace.downgrade();
+        let old_window = old_window.clone();
+        workspace.update(cx, |ws, _| {
+            ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_root(
+                move |id, view, window, cx| {
+                    if old_window.get().is_none() {
+                        old_window.set(Some(window.window_handle().window_id()));
+                        let weak = weak.clone();
+                        window.defer(cx, move |old_window, cx| {
+                            weak.update(cx, |ws, cx| {
+                                assert!(ws.last_layout(id).is_some());
+                                ws.reset_layout(
+                                    DockLayout::single(DockNode::central_tabs([main])),
+                                    cx,
+                                )
+                                .unwrap();
+                                ws.reset_layout(pop_out_layout(main, replacement, id), cx)
+                                    .unwrap();
+                            })
+                            .unwrap();
+                            old_window.refresh();
+                            old_window.draw(cx).clear(cx);
+                            assert!(weak.upgrade().unwrap().read(cx).last_layout(id).is_none());
+                        });
+                    }
+                    view
+                },
+            ));
+        });
+        workspace
+    });
+    cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_ne!(
+            Some(ws.surface_window_handle(surface).unwrap().window_id()),
+            old_window.get()
+        );
+        assert!(ws.dockspace().item_location(retired).is_none());
+        assert_eq!(
+            ws.dockspace().item_location(replacement).unwrap().surface,
+            surface
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn close_all_recovers_queued_open_and_shutdown_preserves_layout(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let main = ItemId::const_new::<1>();
+    let queued = ItemId::const_new::<2>();
+    let surface = SurfaceId::const_new::<8>();
+    let open_attempts = Rc::new(Cell::new(0));
+    let workspace = cx.update(|cx| {
+        let workspace = DockWorkspace::new(
+            pop_out_layout(main, queued, surface),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap();
+        let open_attempts = open_attempts.clone();
+        workspace.update(cx, |ws, cx| {
+            ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_options(
+                move |_, _, _| {
+                    open_attempts.set(open_attempts.get() + 1);
+                    Ok(())
+                },
+            ));
+            ws.close_all_pop_out_windows(cx);
+            assert_eq!(
+                ws.dockspace().item_location(queued).unwrap().surface,
+                MAIN_SURFACE
+            );
+        });
+        workspace
+    });
+    cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(open_attempts.get(), 0);
+
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.reset_layout(pop_out_layout(main, queued, surface), cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    cx.update(|cx| workspace.update(cx, DockWorkspace::shutdown_pop_out_windows));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            assert_eq!(
+                ws.dockspace().item_location(queued).unwrap().surface,
+                surface
+            );
+            ws.dockspace_mut().emit_open_pop_out_effects();
+            ws.flush_effects(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(open_attempts.get(), 1);
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[gpui_kit::test]
+fn provisional_ghost_renders_custom_preview_alongside_source_window(cx: &mut TestAppContext) {
+    check_provisional_panel_mount(cx, true);
+}
+
+#[cfg(feature = "test-support")]
+#[gpui_kit::test]
+fn provisional_ghost_mounts_live_panel_exclusively_until_closed(cx: &mut TestAppContext) {
+    check_provisional_panel_mount(cx, false);
+}
+
+#[cfg(feature = "test-support")]
+fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool) {
+    use dockspace::{DesktopDragInput, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor};
     use gpui_kit::WindowId;
-    use gpui_kit_dockspace::{DockChromeSkin as _, GpuiKitDockSkin, ProvisionalGhostContext};
     use std::collections::BTreeSet;
 
     struct TrackingPanel {
-        title: SharedString,
-        focus_handle: FocusHandle,
         rendered_in: Rc<RefCell<BTreeSet<WindowId>>>,
+        custom_preview: bool,
+        preview_paints: Rc<Cell<usize>>,
     }
 
     impl Render for TrackingPanel {
-        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.rendered_in
                 .borrow_mut()
                 .insert(window.window_handle().window_id());
-            div()
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.title.clone())
+            div().size_full().child("Live editor")
         }
     }
 
     impl DockPanel for TrackingPanel {
-        fn title_text(&self, _cx: &App) -> SharedString {
-            self.title.clone()
+        fn title_text(&self, _: &App) -> SharedString {
+            "Cargo.toml".into()
         }
 
-        fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
-            Some(self.focus_handle.clone())
-        }
-    }
-
-    struct GhostPreviewHost {
-        panel: Option<gpui_kit_dockspace::DockPanelHandle>,
-    }
-
-    impl Render for GhostPreviewHost {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            GpuiKitDockSkin::default().render_provisional_ghost(
-                ProvisionalGhostContext {
-                    surface: SurfaceId::const_new::<99>(),
-                    title: "Cargo.toml",
-                    source: None,
-                    panel: self.panel.clone(),
-                },
-                cx,
-            )
+        fn render_drag_preview(&self, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+            self.custom_preview
+                .then(|| paint_counter(self.preview_paints.clone()))
         }
     }
 
     cx.update(gpui_kit::init);
     let item = ItemId::const_new::<41>();
+    let other = ItemId::const_new::<42>();
     let rendered_in = Rc::new(RefCell::new(BTreeSet::new()));
-    let rendered_clone = Rc::clone(&rendered_in);
-
-    let layout = DockLayout::single(DockNode::tabs([item]));
-    let workspace = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
-    let panel_handle = cx.update(|cx| {
-        let entity = cx.new(|cx| TrackingPanel {
-            title: "Cargo.toml".into(),
-            focus_handle: cx.focus_handle(),
-            rendered_in: rendered_clone,
+    let preview_paints = Rc::new(Cell::new(0));
+    let desktop = PhysicalRect::new(0.0, 0.0, 2560.0, 1440.0).unwrap();
+    let (workspace, panel) = cx.update(|cx| {
+        let workspace = DockWorkspace::new(
+            DockLayout::single(DockNode::tabs([item, other])),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap();
+        let panel = cx.new(|_| TrackingPanel {
+            rendered_in: rendered_in.clone(),
+            custom_preview,
+            preview_paints: preview_paints.clone(),
         });
         workspace.update(cx, |ws, cx| {
-            ws.register_panel(item, entity, cx);
-            ws.panel(item).expect("registered panel handle")
-        })
+            ws.register_panel(item, panel.clone(), cx);
+            ws.set_desktop_drag_sampler(move || {
+                Some(DesktopDragInput {
+                    cursor: PhysicalPoint::new(1400.0, 180.0).unwrap(),
+                    hovered_surface: None,
+                    hovered_local_pos: None,
+                    over_foreign_window: false,
+                    over_own_chrome: false,
+                    monitors: vec![MonitorWorkArea::physical(
+                        desktop,
+                        desktop,
+                        ScaleFactor::new(1.0).unwrap(),
+                        true,
+                    )],
+                    viewports: Vec::new(),
+                })
+            });
+        });
+        (workspace, panel)
     });
+    let main = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    let mut vcx = VisualTestContext::from_window(main.into(), cx);
+    vcx.run_until_parked();
+    assert_eq!(*rendered_in.borrow(), BTreeSet::from([main.window_id()]));
 
-    let ws_main = workspace.clone();
-    let main_win = cx.add_window(move |window, cx| {
-        let view = cx.new(|cx| DockSurfaceView::new(ws_main.clone(), MAIN_SURFACE, cx));
-        gpui_kit::base::Root::new(view, window, cx)
+    let start = vcx.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(item).unwrap().node;
+        let bounds = ws
+            .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(item))
+            .unwrap();
+        point(bounds.origin.x + px(8.0), bounds.center().y)
     });
-    cx.run_until_parked();
-
-    // Mount the provisional ghost skin with `Some(panel_handle)` in a second window while
-    // `MAIN_SURFACE` is still alive and rendering the exact same panel entity.
-    let panel_for_ghost = panel_handle.clone();
-    let ghost_win = cx.add_window(move |_window, _cx| GhostPreviewHost {
-        panel: Some(panel_for_ghost.clone()),
-    });
-    cx.run_until_parked();
-
-    let windows_rendered = rendered_in.borrow();
-    assert!(
-        windows_rendered.contains(&main_win.window_id()),
-        "panel should render inside source main window"
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(start.x + px(25.0), start.y),
+        MouseButton::Left,
+        Modifiers::none(),
     );
-    assert!(
-        windows_rendered.contains(&ghost_win.window_id()),
-        "provisional ghost skin must render live panel view inside the preview window"
+    vcx.run_until_parked();
+    let (ghost, visible, passthrough) = vcx
+        .update(|_, cx| workspace.read(cx).provisional_window_state(cx))
+        .unwrap();
+    assert!(visible && passthrough);
+
+    rendered_in.borrow_mut().clear();
+    cx.update(|cx| {
+        for handle in [ghost, main.into()] {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        }
+    });
+    let expected = if custom_preview {
+        main.window_id()
+    } else {
+        ghost.window_id()
+    };
+    assert_eq!(*rendered_in.borrow(), BTreeSet::from([expected]));
+    assert_eq!(preview_paints.get() > 0, custom_preview);
+    assert_eq!(
+        cx.update(|cx| cx.with_window(panel.entity_id(), |window, _| window
+            .window_handle()
+            .window_id())),
+        Some(expected)
     );
 
-    // Multi-tab group fallback (`panel: None`) renders cleanly without panicking.
-    let _group_ghost_win = cx.add_window(|_window, _cx| GhostPreviewHost { panel: None });
+    if custom_preview {
+        ghost
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        assert_eq!(
+            cx.update(|cx| cx.with_window(panel.entity_id(), |window, _| window
+                .window_handle()
+                .window_id())),
+            Some(main.window_id())
+        );
+    }
+
+    // An unexpected native close cancels the active drag and restores routing to the origin.
+    rendered_in.borrow_mut().clear();
+    ghost
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
     cx.run_until_parked();
+    assert_eq!(*rendered_in.borrow(), BTreeSet::from([main.window_id()]));
+    assert!(cx.update(|cx| !workspace.read(cx).has_active_gesture()));
+    assert_eq!(
+        cx.update(|cx| cx.with_window(panel.entity_id(), |window, _| window
+            .window_handle()
+            .window_id())),
+        Some(main.window_id())
+    );
 }

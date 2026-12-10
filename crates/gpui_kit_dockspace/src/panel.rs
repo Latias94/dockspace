@@ -15,6 +15,12 @@ use gpui_kit::component::{Icon, menu::PopupMenu};
 /// `dockspace` solves layout bounds while `gpui_kit_dockspace` mounts the original
 /// entity directly inside its clipped pane slot (even across OS pop-out windows).
 pub trait DockPanel: Render + 'static {
+    /// Optionally renders standalone tear-off content while the panel stays in its source window.
+    /// The preview must be independent of the panel's live GPUI view.
+    fn render_drag_preview(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
+
     /// Human-readable title string used for OS pop-out window titles, overflow menus, and drag badges.
     fn title_text(&self, cx: &App) -> SharedString;
 
@@ -89,6 +95,11 @@ pub trait DockPanel: Render + 'static {
 
 /// Object-safe type-erased interface over any `Entity<P: DockPanel>`.
 pub trait DockPanelView: 'static {
+    /// Optionally renders standalone tear-off content while the panel stays in its source window.
+    fn render_drag_preview(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
+
     /// Returns the type-erased GPUI [`AnyView`] to mount into the pane viewport.
     fn view(&self) -> AnyView;
 
@@ -140,6 +151,11 @@ struct EntityPanelView<P: DockPanel> {
 }
 
 impl<P: DockPanel> DockPanelView for EntityPanelView<P> {
+    fn render_drag_preview(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.entity
+            .update(cx, |panel, cx| panel.render_drag_preview(window, cx))
+    }
+
     fn view(&self) -> AnyView {
         self.entity.clone().into()
     }
@@ -201,6 +217,11 @@ impl<P: DockPanel> DockPanelView for EntityPanelView<P> {
 pub struct DockPanelHandle(Arc<dyn DockPanelView>);
 
 impl DockPanelHandle {
+    /// Returns standalone ghost content when the panel supplies a custom preview.
+    pub fn render_drag_preview(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.0.render_drag_preview(window, cx)
+    }
+
     /// Wraps any `Entity<P: DockPanel>` in a type-erased handle.
     #[must_use]
     pub fn new<P: DockPanel>(entity: Entity<P>) -> Self {

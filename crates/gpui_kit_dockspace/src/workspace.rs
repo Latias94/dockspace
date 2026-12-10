@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, ChromeInsets, CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy,
-    CloseResolution, CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect,
-    DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource,
-    DragStatus, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
+    Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution,
+    CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect, DockError,
+    DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource, DragStatus,
+    DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig, LayoutDirection,
     LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect,
-    ResizeEdge, RootId, SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ZoomTarget,
+    ResizeEdge, RootId, SolvedOverlay, SolvedTabs, SplitterAdjustment, SplitterId, SurfaceId,
+    SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -21,20 +21,23 @@ use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKey
 use dockspace::{MotionFrame, MotionPreference, MotionSettings};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity, EventEmitter,
-    Hitbox, Modifiers, Pixels, Point, ScrollHandle, SharedString, Subscription, Task, WeakEntity,
-    Window, WindowId, WindowOptions, point, px,
+    FocusHandle, Hitbox, HitboxId, Modifiers, Pixels, Point, ScrollHandle, SharedString,
+    Subscription, Task, Window, point, px,
 };
 
 #[cfg(feature = "native-multiview")]
 use crate::multiview_bridge::sample_desktop_drag;
 use crate::multiview_bridge::{
-    SurfaceWindowRegistry, apply_window_placement, invalidate_monitor_cache, logical_to_bounds,
-    point_to_logical, pop_out_window_options, programmatic_pop_out_placement,
-    provisional_window_options,
+    SurfaceWindowRegistry, invalidate_monitor_cache, logical_to_bounds, point_to_logical,
+    programmatic_pop_out_placement,
 };
 use crate::panel::{DockPanel, DockPanelHandle};
 use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
-use crate::view::{DockSurfaceView, ProvisionalDragView};
+#[path = "surface_windows.rs"]
+mod surface_windows;
+pub use surface_windows::PopOutWindowCustomizer;
+pub(crate) use surface_windows::SurfaceInstance;
+use surface_windows::{LivePreviewMount, SurfaceWindowState};
 
 /// Minimum pointer travel in logical pixels before a tab or pane press becomes a docking drag.
 const DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -47,17 +50,11 @@ struct PendingDrag {
     title: SharedString,
 }
 
-/// Tracks an in-flight asynchronous `gpui_kit::open_window` task for a pop-out or provisional
-/// surface, coalescing follow-up placement/visibility/focus effects and closing any window that
-/// finishes opening after the surface was retired or cancelled.
-struct PendingSurfaceOpen {
-    open_gen: u64,
-    placement: Option<ViewportPlacement>,
-    provisional_bounds: Option<PhysicalRect>,
-    provisional_visible: Option<bool>,
-    provisional_passthrough: Option<bool>,
-    activate: bool,
-    focus_item: Option<ItemId>,
+#[derive(Clone, Copy, PartialEq)]
+struct ExternalDragPointer {
+    instance: SurfaceInstance,
+    position: Point<Pixels>,
+    tab_slot: Option<TabDropSlot>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +73,7 @@ pub(crate) struct MeasuredTabBar {
     pub(crate) header_local: LogicalRect,
     pub(crate) suffix_local: Option<LogicalRect>,
     pub(crate) tabs: Vec<MeasuredLocalTab>,
-    pub(crate) visible_count: usize,
+    pub(crate) visible_ordinals: Vec<usize>,
     pub(crate) direction: LayoutDirection,
     pub(crate) rendered_rtl: Option<bool>,
     pub(crate) rtl_leading_children: usize,
@@ -149,20 +146,24 @@ impl MeasuredTabBar {
             });
         }
 
-        // Graceful fallback only when a custom skin did not record individual tab bounds.
-        if self.visible_count == 0 {
-            return None;
-        }
-        let avail_w = self
-            .suffix_local
-            .map_or_else(
-                || self.header_local.width() * 0.75,
-                |s| (s.x() - self.header_local.x()).max(1.0),
-            )
-            .max(1.0);
-        let rel_x = (local_pos.x() - self.header_local.x()).max(0.0);
-        let approx_tab_w = (avail_w / (self.visible_count as f64)).clamp(48.0, 180.0);
-        let index = ((rel_x / approx_tab_w).round() as usize).min(self.visible_count);
+        // The fallback estimates a gap in visible screen order, then translates it back to
+        // the model's full member indices. Hidden tabs still occupy their original indices.
+        let last = *self.visible_ordinals.last()?;
+        let (min_x, max_x) = self.tab_viewport_x_range();
+        let available = max_x - min_x;
+        let width = if self.suffix_local.is_none() {
+            available * 0.75
+        } else {
+            available
+        };
+        let tab_width = (width / self.visible_ordinals.len() as f64).clamp(48.0, 180.0);
+        let distance = if self.physically_rtl() {
+            max_x - local_pos.x()
+        } else {
+            local_pos.x() - min_x
+        };
+        let gap = (distance.max(0.0) / tab_width).round() as usize;
+        let index = self.visible_ordinals.get(gap).copied().unwrap_or(last + 1);
         Some(TabDropSlot {
             surface,
             tabs_node: self.node,
@@ -217,10 +218,14 @@ struct WorkspaceMetrics<'a> {
     panels: &'a BTreeMap<ItemId, DockPanelHandle>,
     skin: &'a Arc<dyn DockChromeSkin>,
     cx: &'a App,
+    detached: Option<&'a LivePreviewMount>,
 }
 
 impl LayoutMetrics for WorkspaceMetrics<'_> {
     fn pane_sizing(&self, item: ItemId) -> PaneSizing {
+        if let Some(detached) = self.detached.filter(|detached| detached.item == item) {
+            return detached.sizing;
+        }
         self.panels
             .get(&item)
             .map_or_else(PaneSizing::default, |h| h.sizing(self.cx))
@@ -249,18 +254,7 @@ pub type ExternalDropHandler = Rc<dyn Fn(ExternalDropTarget, &mut Window, &mut A
 /// Callback invoked after [`DockWorkspace`] solves a surface's layout during prepaint.
 pub type LayoutSolvedHandler = Rc<dyn Fn(SurfaceId, &SurfaceLayout, Bounds<Pixels>)>;
 
-/// Custom pop-out window factory enabling host applications to decorate [`WindowOptions`]
-/// and wrap [`DockSurfaceView`] with application chrome, themes, or keymap contexts.
-pub type PopOutWindowFactory = Rc<
-    dyn Fn(
-        SurfaceId,
-        WindowOptions,
-        Entity<DockWorkspace>,
-        &mut App,
-    ) -> Result<AnyWindowHandle, String>,
->;
-
-/// Callback invoked if opening a pop-out OS window fails and its panels are recovered back into the primary surface.
+/// Callback invoked when a pop-out fails to open or its tear-off preview fails.
 pub type SurfaceOpenErrorHandler = Rc<dyn Fn(SurfaceId, String, &mut App)>;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -283,8 +277,10 @@ pub struct DockWorkspace {
     #[cfg(feature = "motion")]
     motion_preference_override: Option<MotionPreference>,
     windows: SurfaceWindowRegistry,
-    pending_surface_opens: BTreeMap<SurfaceId, PendingSurfaceOpen>,
-    next_open_gen: u64,
+    surface_windows: BTreeMap<SurfaceId, SurfaceWindowState>,
+    next_surface_instance: u64,
+    shutting_down: bool,
+    live_preview_mount: Option<LivePreviewMount>,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
@@ -292,20 +288,22 @@ pub struct DockWorkspace {
     hovered_tab: Option<(NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
     pending_drag: Option<PendingDrag>,
-    active_gesture_surface: Option<SurfaceId>,
+    active_gesture_surface: Option<SurfaceInstance>,
+    gesture_capture: Option<(SurfaceInstance, AnyWindowHandle, HitboxId)>,
     active_floating_move: Option<(SurfaceId, FloatingId)>,
     active_resize_cursor: Option<CursorStyle>,
     active_drag_title: SharedString,
     active_drag_modifiers: DragModifiers,
     drag_pointer: Option<(SurfaceId, Point<Pixels>)>,
-    last_pointer_state: Option<(SurfaceId, Point<Pixels>, bool)>,
+    last_pointer_state: Option<(SurfaceInstance, Point<Pixels>)>,
     hovered_splitter: Option<SplitterId>,
     hovered_junction: Option<JunctionId>,
     hovered_edge_dock: Option<(SurfaceId, DockSide)>,
     close_plan_handler: Option<ClosePlanHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
+    external_drag_pointer: Option<ExternalDragPointer>,
     layout_solved_handler: Option<LayoutSolvedHandler>,
-    pop_out_window_factory: Option<PopOutWindowFactory>,
+    pop_out_window_customizer: PopOutWindowCustomizer,
     surface_open_error_handler: Option<SurfaceOpenErrorHandler>,
     _subscriptions: Vec<Subscription>,
 }
@@ -353,7 +351,9 @@ impl DockWorkspace {
                 let (belongs_to_workspace, has_any_gesture, is_active_drag_or_resize) = {
                     let read = ws.read(cx);
                     (
-                        read.windows.contains_window(window_id),
+                        read.windows
+                            .instance_for_window(window_id)
+                            .is_some_and(|instance| read.matches_window(instance, window)),
                         read.has_active_gesture(),
                         read.dockspace.is_dragging() || read.dockspace.is_resizing(),
                     )
@@ -368,10 +368,10 @@ impl DockWorkspace {
                 } else if ev.keystroke.is_modifier_key() {
                     // GPUI synthesizes a standalone modifier keystroke on Shift/Alt release; update
                     // live drag modifiers immediately and let `on_modifiers_changed` continue.
-                    if let Some(surface) = ws.read(cx).windows.surface_for_window(window_id) {
+                    if let Some(instance) = ws.read(cx).windows.instance_for_window(window_id) {
                         let mods = window.modifiers();
                         ws.update(cx, |ws, cx| {
-                            ws.handle_modifiers_changed(surface, mods, window, cx);
+                            ws.handle_modifiers_changed(instance.surface, mods, window, cx);
                         });
                     }
                 } else if is_active_drag_or_resize {
@@ -394,8 +394,10 @@ impl DockWorkspace {
                 #[cfg(feature = "motion")]
                 motion_preference_override: None,
                 windows: SurfaceWindowRegistry::default(),
-                pending_surface_opens: BTreeMap::new(),
-                next_open_gen: 1,
+                surface_windows: BTreeMap::new(),
+                next_surface_instance: 1,
+                shutting_down: false,
+                live_preview_mount: None,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
                 measured_tab_bars: BTreeMap::new(),
@@ -404,6 +406,7 @@ impl DockWorkspace {
                 tab_scroll_handles: BTreeMap::new(),
                 pending_drag: None,
                 active_gesture_surface: None,
+                gesture_capture: None,
                 active_floating_move: None,
                 active_resize_cursor: None,
                 active_drag_title: SharedString::default(),
@@ -415,8 +418,9 @@ impl DockWorkspace {
                 hovered_edge_dock: None,
                 close_plan_handler: None,
                 external_drop_handler: None,
+                external_drag_pointer: None,
                 layout_solved_handler: None,
-                pop_out_window_factory: None,
+                pop_out_window_customizer: PopOutWindowCustomizer::default(),
                 surface_open_error_handler: None,
                 _subscriptions: vec![window_closed_sub, keystroke_sub],
             }
@@ -548,24 +552,6 @@ impl DockWorkspace {
         self.layout_solved_handler = Some(Rc::new(handler));
     }
 
-    /// Installs a custom factory for opening pop-out OS windows.
-    ///
-    /// Hosts can customize `WindowOptions`, wrap [`DockSurfaceView`] with global themes/keymaps,
-    /// and wire `window.on_window_should_close`. If the factory returns `Err`, panels are
-    /// automatically recovered back into the primary surface.
-    pub fn set_pop_out_window_factory(
-        &mut self,
-        factory: impl Fn(
-            SurfaceId,
-            WindowOptions,
-            Entity<Self>,
-            &mut App,
-        ) -> Result<AnyWindowHandle, String>
-        + 'static,
-    ) {
-        self.pop_out_window_factory = Some(Rc::new(factory));
-    }
-
     /// Installs an error observer invoked if opening a pop-out OS window fails.
     pub fn on_surface_open_error(
         &mut self,
@@ -586,22 +572,15 @@ impl DockWorkspace {
     /// Returns the open tear-off preview's window and its requested visibility and click-through state.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn provisional_window_state(&self, cx: &App) -> Option<(AnyWindowHandle, bool, bool)> {
-        self.windows.windows.values().find_map(|record| {
-            let view = record.provisional.as_ref()?.upgrade()?;
-            let (visible, passthrough) = view.read(cx).requested_state();
-            Some((record.handle, visible, passthrough))
-        })
+    pub fn provisional_window_state(&self, _cx: &App) -> Option<(AnyWindowHandle, bool, bool)> {
+        self.ghost_window_state()
     }
 
-    /// Returns the most recent [`ViewportPlacement`] applied programmatically to a live window
-    /// hosting `surface` (via `OpenSurface`, `UpdateSurfacePlacement`, or `MoveSurface`).
+    /// Returns the most recent programmatic placement applied to the current window instance.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn last_applied_surface_placement(&self, surface: SurfaceId) -> Option<ViewportPlacement> {
-        self.windows
-            .get(surface)
-            .and_then(|record| record.last_applied_placement)
+        self.applied_placement(surface)
     }
 
     /// Registers a concrete GPUI panel entity under `item`.
@@ -659,13 +638,13 @@ impl DockWorkspace {
     /// Returns the latest window-local origin of the [`crate::DockspaceElement`] hosting `surface`.
     #[must_use]
     pub fn surface_origin(&self, surface: SurfaceId) -> Option<Point<Pixels>> {
-        self.windows.get(surface).map(|r| r.element_bounds.origin)
+        self.window_record(surface).map(|r| r.element_bounds.origin)
     }
 
     /// Returns the currently registered GPUI [`AnyWindowHandle`] hosting `surface`, if open.
     #[must_use]
     pub fn surface_window_handle(&self, surface: SurfaceId) -> Option<AnyWindowHandle> {
-        self.windows.get(surface).map(|r| r.handle)
+        self.window_record(surface).map(|r| r.handle)
     }
 
     /// Returns the last painted window-space bounds of `key` inside `tabs_node` on `surface`,
@@ -711,15 +690,33 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_close_scope(&self, scope: CloseScope, cx: &App) -> bool {
-        let policy = self.dockspace.policy();
-        !policy.locked
-            && self.close_scope_items(scope).into_iter().all(|item| {
-                policy.effective_close(item) != ClosePolicy::Disabled
-                    && self
-                        .panels
+        self.can_close_scope_with(scope, |item| {
+            self.panels
+                .get(&item)
+                .is_none_or(|panel| panel.closable(cx))
+        })
+    }
+
+    pub(crate) fn can_close_scope_in_chrome(&self, scope: CloseScope, cx: &App) -> bool {
+        self.can_close_scope_with(scope, |item| {
+            self.detached_panel(item).map_or_else(
+                || {
+                    self.panels
                         .get(&item)
                         .is_none_or(|panel| panel.closable(cx))
-            })
+                },
+                |detached| detached.closable,
+            )
+        })
+    }
+
+    fn can_close_scope_with(&self, scope: CloseScope, closable: impl Fn(ItemId) -> bool) -> bool {
+        let policy = self.dockspace.policy();
+        !policy.locked
+            && self
+                .close_scope_items(scope)
+                .into_iter()
+                .all(|item| policy.effective_close(item) != ClosePolicy::Disabled && closable(item))
     }
 
     fn close_scope_items(&self, scope: CloseScope) -> Vec<ItemId> {
@@ -743,32 +740,70 @@ impl DockWorkspace {
         }
     }
 
-    pub(crate) fn can_drag_items(&self, items: &[ItemId]) -> bool {
-        !items.is_empty()
-            && items
-                .iter()
-                .all(|&item| self.dockspace.policy().can_drag_item(item))
-    }
-
-    pub(crate) fn can_float_items(&self, items: &[ItemId]) -> bool {
-        !items.is_empty()
-            && self.can_drag_items(items)
-            && items
-                .iter()
-                .all(|&item| self.dockspace.policy().can_float_item(item))
-    }
-
-    /// Returns whether `tabs` can be zoomed, unifying core policy with the active panel's
-    /// [`DockPanel::zoomable`] declaration.
+    /// Returns whether the live container and its selected panel allow zooming.
     #[must_use]
     pub fn can_zoom_tabs(&self, tabs: &SolvedTabs, cx: &App) -> bool {
-        if !tabs.can_zoom {
-            return false;
-        }
-        tabs.selected
-            .and_then(TabKey::item)
-            .and_then(|id| self.panels.get(&id))
-            .is_none_or(|h| h.zoomable(cx))
+        self.dockspace
+            .surfaces()
+            .into_iter()
+            .any(|surface| self.can_zoom_tabs_on(surface, tabs.node, cx))
+    }
+
+    pub(crate) fn can_zoom_tabs_on(&self, surface: SurfaceId, node: NodeId, cx: &App) -> bool {
+        self.can_zoom_tabs_with(surface, node, |item| {
+            self.panels
+                .get(&item)
+                .is_none_or(|panel| panel.zoomable(cx))
+        })
+    }
+
+    pub(crate) fn can_zoom_tabs_in_chrome(
+        &self,
+        surface: SurfaceId,
+        node: NodeId,
+        cx: &App,
+    ) -> bool {
+        self.can_zoom_tabs_with(surface, node, |item| {
+            self.detached_panel(item).map_or_else(
+                || {
+                    self.panels
+                        .get(&item)
+                        .is_none_or(|panel| panel.zoomable(cx))
+                },
+                |detached| detached.zoomable,
+            )
+        })
+    }
+
+    fn can_zoom_tabs_with(
+        &self,
+        surface: SurfaceId,
+        node: NodeId,
+        zoomable: impl Fn(ItemId) -> bool,
+    ) -> bool {
+        self.dockspace
+            .can_zoom(surface, ZoomTarget::Node(node))
+            .is_ok()
+            && self
+                .dockspace
+                .tabs_members(node)
+                .and_then(|members| {
+                    members
+                        .into_iter()
+                        .find(|member| member.selected)
+                        .and_then(|member| member.item)
+                })
+                .is_none_or(zoomable)
+    }
+
+    fn detached_panel(&self, item: ItemId) -> Option<&LivePreviewMount> {
+        self.live_preview_mount
+            .as_ref()
+            .filter(|detached| detached.item == item)
+    }
+
+    pub(crate) fn detached_panel_title(&self, item: ItemId) -> Option<SharedString> {
+        Some(self.detached_panel(item)?.title.clone())
     }
 
     /// Returns whether any docking drag, resize, or armed tab/pane gesture is currently active.
@@ -974,9 +1009,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.dockspace.reset_layout(layout)?;
-        self.pending_drag = None;
-        self.active_gesture_surface = None;
-        self.drag_pointer = None;
+        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(())
     }
@@ -1002,9 +1035,17 @@ impl DockWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool, DockError> {
-        let zoomed = self.dockspace.toggle_zoom(surface, target)?;
-        self.sync_and_notify(cx);
-        Ok(zoomed)
+        if self.dockspace.can_unzoom(surface) {
+            self.unzoom(surface, cx)?;
+            return Ok(false);
+        }
+        if let ZoomTarget::Node(node) = target
+            && !self.can_zoom_tabs_on(surface, node, cx)
+        {
+            return Err(DockError::PolicyRejected("selected panel cannot be zoomed"));
+        }
+        self.zoom(surface, target, cx)?;
+        Ok(true)
     }
 
     /// Replaces or installs an edge dock on `surface`.
@@ -1218,22 +1259,57 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let others: Vec<TabKey> = self
-            .last_layouts
+        self.close_tab_batch(tabs_node, keep, false, window, cx);
+    }
+
+    /// Requests closing every visible closable tab physically to the right of `anchor`.
+    pub fn close_tabs_to_right(
+        &mut self,
+        tabs_node: NodeId,
+        anchor: TabKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_tab_batch(tabs_node, anchor, true, window, cx);
+    }
+
+    fn close_tab_batch(
+        &mut self,
+        tabs_node: NodeId,
+        anchor: TabKey,
+        right_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(members) = self.dockspace.tabs_members(tabs_node) else {
+            return;
+        };
+        let Some(anchor_index) = members.iter().position(|member| member.key == anchor) else {
+            return;
+        };
+        let rtl = self
+            .measured_tab_bars
             .values()
-            .flat_map(SurfaceLayout::all_tabs)
-            .find(|tabs| tabs.node == tabs_node)
-            .map(|tabs| {
-                tabs.members
-                    .iter()
-                    .filter(|m| m.visible && m.key != keep)
-                    .map(|m| m.key)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for key in others {
-            if self.can_close_scope(tab_close_scope(key), cx) {
-                let _ = self.request_close(tab_close_scope(key), window, cx);
+            .flatten()
+            .find(|bar| bar.node == tabs_node)
+            .map_or_else(
+                || {
+                    self.direction == LayoutDirection::Rtl
+                        || gpui_kit::base::LayoutDirection::global(cx).is_rtl()
+                },
+                MeasuredTabBar::physically_rtl,
+            );
+        for (index, member) in members.into_iter().enumerate() {
+            if member.visible
+                && index != anchor_index
+                && (!right_only
+                    || if rtl {
+                        index < anchor_index
+                    } else {
+                        index > anchor_index
+                    })
+            {
+                let _ = self.request_close(tab_close_scope(member.key), window, cx);
             }
         }
     }
@@ -1286,60 +1362,62 @@ impl DockWorkspace {
         if !self.can_close_scope(scope, cx) {
             return Ok(CloseOutcome::Vetoed);
         }
+        let already_pending = self
+            .dockspace
+            .pending_close_plans()
+            .iter()
+            .any(|plan| plan.scope == scope);
         let outcome = self.dockspace.request_close(scope)?;
-        if let CloseOutcome::Pending(plan) = outcome {
-            let pending_handles: Vec<(CloseApprovalItem, Option<DockPanelHandle>)> = plan
-                .pending_items
-                .iter()
-                .map(|approval| (*approval, self.panels.get(&approval.item).cloned()))
-                .collect();
-            let close_plan_handler = self.close_plan_handler.clone();
-            let weak_ws = cx.weak_entity();
-            let plan_for_defer = plan.clone();
-
-            self.sync_and_notify(cx);
-
-            // Run panel confirmation hooks & app close handler strictly outside `DockWorkspace`
-            // and panel borrows so handlers can safely call `workspace.update(...)` synchronously!
+        if let CloseOutcome::Pending(plan) = &outcome
+            && !already_pending
+        {
+            let plan = plan.clone();
+            let weak = cx.weak_entity();
+            // Hooks may synchronously edit the workspace or invalidate sibling tokens.
             window.defer(cx, move |window, cx| {
-                let mut still_pending = Vec::new();
-                for (approval, opt_handle) in pending_handles {
-                    if let Some(handle) = opt_handle {
-                        if let Some(decision) = handle.on_close_request(approval.token, window, cx)
-                        {
-                            let Some(ws) = weak_ws.upgrade() else {
-                                return;
-                            };
-                            let res = ws.update(cx, |ws, cx| {
-                                ws.resolve_close(approval.token, decision, cx)
-                            });
-                            if matches!(
-                                res,
-                                CloseResolution::Completed { .. }
-                                    | CloseResolution::Cancelled { .. }
-                            ) {
-                                return;
-                            }
-                        } else {
-                            still_pending.push(approval);
-                        }
-                    } else {
-                        still_pending.push(approval);
+                let Some(workspace) = weak.upgrade() else {
+                    return;
+                };
+                for approval in &plan.pending_items {
+                    if !workspace
+                        .read(cx)
+                        .dockspace
+                        .is_close_token_valid(approval.token)
+                    {
+                        continue;
+                    }
+                    if !workspace.read(cx).can_close_scope(plan.scope, cx) {
+                        workspace.update(cx, |ws, cx| {
+                            ws.resolve_close(approval.token, CloseDecision::Veto, cx)
+                        });
+                        return;
+                    }
+                    let panel = workspace.read(cx).panel(approval.item);
+                    if let Some(decision) =
+                        panel.and_then(|panel| panel.on_close_request(approval.token, window, cx))
+                    {
+                        workspace
+                            .update(cx, |ws, cx| ws.resolve_close(approval.token, decision, cx));
                     }
                 }
-                if !still_pending.is_empty()
-                    && let Some(handler) = close_plan_handler
-                {
-                    let remaining_plan = ClosePlan {
-                        request_id: plan_for_defer.request_id,
-                        scope: plan_for_defer.scope,
-                        pending_items: still_pending,
-                    };
-                    handler(remaining_plan, window, cx);
+                let live_plan = workspace
+                    .read(cx)
+                    .dockspace
+                    .pending_close_plans()
+                    .into_iter()
+                    .find(|pending| pending.request_id == plan.request_id);
+                if let Some(live_plan) = live_plan {
+                    if !workspace.read(cx).can_close_scope(live_plan.scope, cx) {
+                        if let Some(approval) = live_plan.pending_items.first() {
+                            workspace.update(cx, |ws, cx| {
+                                ws.resolve_close(approval.token, CloseDecision::Veto, cx)
+                            });
+                        }
+                    } else if let Some(handler) = workspace.read(cx).close_plan_handler.clone() {
+                        handler(live_plan, window, cx);
+                    }
                 }
             });
-
-            return Ok(CloseOutcome::Pending(plan));
         }
         self.sync_and_notify(cx);
         Ok(outcome)
@@ -1352,6 +1430,31 @@ impl DockWorkspace {
         decision: CloseDecision,
         cx: &mut Context<Self>,
     ) -> CloseResolution {
+        if !self.dockspace.is_close_token_valid(token) {
+            return CloseResolution::Stale;
+        }
+        let decision = if decision == CloseDecision::Approve {
+            let scope = self
+                .dockspace
+                .pending_close_plans()
+                .into_iter()
+                .find(|plan| {
+                    plan.pending_items
+                        .iter()
+                        .any(|approval| approval.token == token)
+                })
+                .map(|plan| plan.scope);
+            let Some(scope) = scope else {
+                return CloseResolution::Stale;
+            };
+            if self.can_close_scope(scope, cx) {
+                decision
+            } else {
+                CloseDecision::Veto
+            }
+        } else {
+            decision
+        };
         let res = self.dockspace.resolve_close(token, decision);
         self.sync_and_notify(cx);
         res
@@ -1365,41 +1468,115 @@ impl DockWorkspace {
         tab_slot: Option<TabDropSlot>,
         cx: &mut Context<Self>,
     ) -> Result<ExternalDragPreview, DockError> {
-        let (bounds, origin) = self.surface_logical_bounds(surface);
-        let local = point_to_logical(window_pos, origin);
-        let metrics = WorkspaceMetrics {
-            panels: &self.panels,
-            skin: &self.skin,
-            cx,
-        };
-        let preview = self.dockspace.update_external_drag(
-            surface,
-            local,
-            bounds,
-            self.direction,
+        let instance = self
+            .current_surface_instance(surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        let pointer = ExternalDragPointer {
+            instance,
+            position: window_pos,
             tab_slot,
-            &metrics,
-            self.now(cx),
-        )?;
+        };
+        self.external_drag_pointer = Some(pointer);
+        let hit = self.surface_hit_at(instance, window_pos, None, cx);
+        if hit.is_none() {
+            // The common caller is already inside a window update. Re-sample once both borrows
+            // have ended, while preserving synchronous previews for callers in that update.
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    if ws.external_drag_pointer == Some(pointer) {
+                        let hit = ws.surface_hit_at(pointer.instance, pointer.position, None, cx)
+                            == Some(true);
+                        let _ = ws.refresh_external_drag(pointer, hit, cx);
+                        ws.sync_and_notify(cx);
+                    }
+                });
+            });
+        }
+        let preview = self.refresh_external_drag(pointer, hit.unwrap_or(true), cx)?;
         self.sync_and_notify(cx);
         Ok(preview)
     }
 
-    /// Commits or clears an active external data drag, invoking [`Self::on_external_drop`] outside
-    /// any [`DockWorkspace`] entity borrow if a target was active.
+    fn refresh_external_drag(
+        &mut self,
+        pointer: ExternalDragPointer,
+        hit: bool,
+        cx: &App,
+    ) -> Result<ExternalDragPreview, DockError> {
+        if !hit {
+            self.dockspace.clear_external_drag();
+            return Ok(ExternalDragPreview {
+                target: None,
+                overlay: SolvedOverlay {
+                    guide_clusters: Vec::new(),
+                    drop_preview: None,
+                    floating_preview: None,
+                    tab_gap: None,
+                    is_external_drag: true,
+                },
+                next_timer: None,
+            });
+        }
+        let surface = pointer.instance.surface;
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(pointer.position, origin);
+        let slot = self.tab_slot_at(surface, local).or(pointer.tab_slot);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        self.dockspace.update_external_drag(
+            surface,
+            local,
+            bounds,
+            self.direction,
+            slot,
+            &metrics,
+            self.now(cx),
+        )
+    }
+
+    /// Re-samples the last external drag position and commits only a currently reachable target.
+    /// The external drop handler runs outside the workspace borrow.
     pub fn finish_external_drag(
         &mut self,
         commit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ExternalDropTarget> {
+        let pointer = self.external_drag_pointer.take();
+        if commit {
+            if let Some(pointer) = pointer {
+                let hit = self.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                    == Some(true);
+                if self.refresh_external_drag(pointer, hit, cx).is_err() {
+                    self.dockspace.clear_external_drag();
+                }
+            } else {
+                self.dockspace.clear_external_drag();
+            }
+        }
         let target = self.dockspace.clear_external_drag();
         if commit
-            && let Some(t) = target
-            && let Some(handler) = self.external_drop_handler.clone()
+            && let (Some(pointer), Some(target), Some(handler)) =
+                (pointer, target, self.external_drop_handler.clone())
         {
+            let weak = cx.weak_entity();
             window.defer(cx, move |window, cx| {
-                handler(t, window, cx);
+                let Some(ws) = weak.upgrade() else {
+                    return;
+                };
+                let live = ws.read(cx).live_surface_instance(pointer.instance);
+                if live
+                    && ws.update(cx, |ws, cx| {
+                        ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                    }) == Some(true)
+                {
+                    handler(target, window, cx);
+                }
             });
         }
         self.sync_and_notify(cx);
@@ -1426,6 +1603,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<RestoreReport, DockError> {
         let report = self.dockspace.load_document(doc, keys, is_known)?;
+        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(report)
     }
@@ -1445,6 +1623,7 @@ impl DockWorkspace {
         let report =
             self.dockspace
                 .load_document_with_policy(doc, keys, unknown_policy, is_known)?;
+        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(report)
     }
@@ -1468,7 +1647,7 @@ impl DockWorkspace {
         key: TabKey,
         start_pos: Point<Pixels>,
         title: SharedString,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
         self.arm_drag(
@@ -1479,6 +1658,7 @@ impl DockWorkspace {
             },
             start_pos,
             title,
+            window,
         );
     }
 
@@ -1489,10 +1669,16 @@ impl DockWorkspace {
         tabs_node: NodeId,
         start_pos: Point<Pixels>,
         title: SharedString,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        self.arm_drag(surface, DragSource::Tabs(tabs_node), start_pos, title);
+        self.arm_drag(
+            surface,
+            DragSource::Tabs(tabs_node),
+            start_pos,
+            title,
+            window,
+        );
     }
 
     /// Arms a bare-pane drag gesture from `start_pos` so custom pane headers can start drags.
@@ -1502,10 +1688,16 @@ impl DockWorkspace {
         pane_node: NodeId,
         start_pos: Point<Pixels>,
         title: SharedString,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        self.arm_drag(surface, DragSource::Pane(pane_node), start_pos, title);
+        self.arm_drag(
+            surface,
+            DragSource::Pane(pane_node),
+            start_pos,
+            title,
+            window,
+        );
     }
 
     fn arm_drag(
@@ -1514,13 +1706,15 @@ impl DockWorkspace {
         source: DragSource,
         start_pos: Point<Pixels>,
         title: SharedString,
+        window: &mut Window,
     ) {
-        let items = match source {
-            DragSource::Tab { key, .. } => self.close_scope_items(tab_close_scope(key)),
-            DragSource::Tabs(node) | DragSource::Pane(node) => self.dockspace.items_in_node(node),
-            DragSource::Root(_) | DragSource::Floating(_) => return,
+        let Some(instance) = self
+            .current_surface_instance(surface)
+            .filter(|&instance| self.matches_window(instance, window))
+        else {
+            return;
         };
-        if !self.can_drag_items(&items) {
+        if self.has_active_gesture() || self.dockspace.can_drag(source).is_err() {
             return;
         }
         self.pending_drag = Some(PendingDrag {
@@ -1530,8 +1724,9 @@ impl DockWorkspace {
             title,
         });
         invalidate_monitor_cache();
-        self.active_gesture_surface = Some(surface);
-        self.last_pointer_state = Some((surface, start_pos, true));
+        self.active_gesture_surface = Some(instance);
+        self.last_pointer_state = Some((instance, start_pos));
+        self.claim_gesture_pointer(instance, window);
     }
 
     /// Starts resizing a split or grid divider at `window_pos`.
@@ -1553,13 +1748,14 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
         if self
             .dockspace
             .begin_splitter_resize(surface, splitter, local, bounds, self.direction, &metrics)
             .is_ok()
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = axis.map(|a| match a {
                 Axis::Horizontal => CursorStyle::ResizeLeftRight,
@@ -1589,7 +1785,7 @@ impl DockWorkspace {
                 self.dockspace
                     .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
             {
-                self.active_gesture_surface = Some(source_surface);
+                self.active_gesture_surface = self.current_surface_instance(source_surface);
                 self.active_floating_move = None;
                 self.active_resize_cursor = None;
             }
@@ -1598,10 +1794,12 @@ impl DockWorkspace {
             .begin_floating_move(surface, floating, local)
             .is_ok()
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = Some((surface, floating));
             self.active_resize_cursor = Some(CursorStyle::ClosedHand);
-            self.last_pointer_state = Some((surface, window_pos, true));
+            self.last_pointer_state = self
+                .active_gesture_surface
+                .map(|instance| (instance, window_pos));
         }
         self.sync_and_notify(cx);
     }
@@ -1610,24 +1808,40 @@ impl DockWorkspace {
     ///
     /// Returns `true` if any active gesture was cancelled.
     pub fn cancel_active_gestures(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut cancelled = self.pending_drag.take().is_some();
-        if self.dockspace.cancel_resize() {
-            cancelled = true;
+        let cancelled = self.cancel_gestures();
+        if cancelled {
+            self.sync_and_notify(cx);
         }
-        if self.dockspace.cancel_drag() {
-            cancelled = true;
-        }
+        cancelled
+    }
+
+    fn cancel_gestures(&mut self) -> bool {
+        let cancelled = self.has_active_gesture() || self.external_drag_pointer.is_some();
+        self.dockspace.cancel_all_gestures();
+        self.clear_gesture_state();
+        self.external_drag_pointer = None;
+        cancelled
+    }
+
+    fn clear_gesture_state(&mut self) {
         invalidate_monitor_cache();
+        self.pending_drag = None;
         self.active_gesture_surface = None;
         self.active_floating_move = None;
         self.active_resize_cursor = None;
         self.drag_pointer = None;
+        self.last_pointer_state = None;
         self.active_drag_modifiers = DragModifiers::default();
-        if cancelled {
-            self.active_drag_title = SharedString::default();
-            self.sync_and_notify(cx);
-        }
-        cancelled
+        self.active_drag_title = SharedString::default();
+    }
+
+    fn reset_interaction_state(&mut self) {
+        self.cancel_gestures();
+        self.hovered_tab = None;
+        self.hovered_splitter = None;
+        self.hovered_junction = None;
+        self.hovered_edge_dock = None;
+        self.measured_tab_bars.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -1662,7 +1876,10 @@ impl DockWorkspace {
                 }) => self
                     .panels
                     .get(&item_id)
-                    .map_or_else(SharedString::default, |p| p.title_text(cx)),
+                    .map_or_else(SharedString::default, |p| {
+                        self.detached_panel_title(item_id)
+                            .unwrap_or_else(|| p.title_text(cx))
+                    }),
                 Some(DragSource::Floating(fl_id)) => self.title_for_floating(fl_id, cx),
                 _ => SharedString::default(),
             }
@@ -1753,7 +1970,78 @@ impl DockWorkspace {
 
     pub(crate) fn gesture_belongs_to(&self, surface: SurfaceId) -> bool {
         self.active_gesture_surface
-            .is_none_or(|owner| owner == surface)
+            .is_none_or(|owner| self.current_surface_instance(surface) == Some(owner))
+    }
+
+    pub(crate) fn routes_gesture_to(&self, instance: SurfaceInstance) -> bool {
+        self.has_active_gesture()
+            && (self.active_gesture_surface == Some(instance) || self.is_dragging())
+    }
+
+    pub(crate) fn owns_gesture(&self, instance: SurfaceInstance) -> bool {
+        self.has_active_gesture() && self.active_gesture_surface == Some(instance)
+    }
+
+    pub(crate) fn gesture_capture_lost(&self, instance: SurfaceInstance, window: &Window) -> bool {
+        self.owns_gesture(instance)
+            && self.gesture_capture.is_some_and(|(owner, _, hitbox)| {
+                owner == instance && window.captured_hitbox() != Some(hitbox)
+            })
+    }
+
+    fn claim_gesture_pointer(&mut self, instance: SurfaceInstance, window: &mut Window) {
+        if self.owns_gesture(instance)
+            && self.matches_window(instance, window)
+            && self.gesture_capture.is_none()
+            && let Some(hitbox) = self
+                .windows
+                .windows
+                .get(&instance)
+                .and_then(|record| record.drop_hitboxes.first())
+        {
+            window.capture_pointer(hitbox.id);
+            self.gesture_capture = Some((instance, window.window_handle(), hitbox.id));
+        }
+    }
+
+    fn sync_gesture_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some((instance, handle, hitbox)) = self.gesture_capture {
+            if !self.owns_gesture(instance) {
+                self.gesture_capture = None;
+                let workspace = cx.weak_entity();
+                cx.defer(move |cx| {
+                    if workspace.upgrade().is_some_and(|ws| {
+                        ws.read(cx)
+                            .gesture_capture
+                            .is_some_and(|(owner, _, current)| {
+                                owner == instance && current == hitbox
+                            })
+                    }) {
+                        return;
+                    }
+                    let _ = handle.update(cx, |_, window, _| {
+                        if window.captured_hitbox() == Some(hitbox) {
+                            window.release_pointer();
+                        }
+                    });
+                });
+            }
+        } else if self.has_active_gesture()
+            && let Some(instance) = self.active_gesture_surface
+            && let Some(handle) = self
+                .windows
+                .windows
+                .get(&instance)
+                .map(|record| record.handle)
+        {
+            let workspace = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ =
+                        workspace.update(cx, |ws, _| ws.claim_gesture_pointer(instance, window));
+                });
+            });
+        }
     }
 
     pub(crate) fn hovered_splitter(&self) -> Option<SplitterId> {
@@ -1779,98 +2067,44 @@ impl DockWorkspace {
 
     pub(crate) fn record_surface_hitboxes(
         &mut self,
-        surface: SurfaceId,
-        drop_hitbox: Hitbox,
+        instance: SurfaceInstance,
+        window: &Window,
+        drop_hitboxes: Vec<Hitbox>,
         bars: Vec<MeasuredTabBar>,
     ) {
-        if let Some(record) = self.windows.windows.get_mut(&surface) {
-            record.drop_hitbox = Some(drop_hitbox);
-        }
-        self.measured_tab_bars.insert(surface, bars);
-    }
-
-    pub(crate) fn handle_window_deactivated(&mut self, surface: SurfaceId, cx: &mut Context<Self>) {
-        let owns_gesture = self.active_gesture_surface == Some(surface)
-            || self
-                .pending_drag
-                .as_ref()
-                .is_some_and(|p| p.surface == surface);
-        if owns_gesture && self.has_active_gesture() {
-            let _ = self.cancel_active_gestures(cx);
+        if self.matches_window(instance, window)
+            && let Some(record) = self.windows.windows.get_mut(&instance)
+        {
+            record.drop_hitboxes = drop_hitboxes;
+            self.measured_tab_bars.insert(instance.surface, bars);
         }
     }
 
-    /// Closes all open pop-out and provisional OS windows owned by this workspace (for example
-    /// from a main-window `on_window_should_close` hook in single-main-window desktop apps).
-    ///
-    /// Durable pop-out surfaces remain alive when only the main window closes unless the host
-    /// explicitly invokes this method.
-    pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
-        let _ = self.cancel_active_gestures(cx);
-        let primary = self.dockspace.primary_surface();
-        self.pending_surface_opens.retain(|&s, _| s == primary);
-        let handles = self.windows.drain_non_primary_handles(primary);
-        self.last_layouts.retain(|&s, _| s == primary);
-        self.surface_geometries.retain(|&s, _| s == primary);
-        self.measured_tab_bars.retain(|&s, _| s == primary);
-        if !handles.is_empty() {
-            cx.defer(move |cx| {
-                for handle in handles {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
-            });
-        }
-    }
-
-    fn handle_window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
-        let removed_surfaces = self.windows.remove_by_window_id(window_id);
-        let primary = self.dockspace.primary_surface();
-        let primary_open = self.windows.get(primary).is_some();
-        let mut cancel_needed = false;
-        let mut recovered_orphan = false;
-        for surface in removed_surfaces {
-            self.last_layouts.remove(&surface);
-            self.surface_geometries.remove(&surface);
-            self.measured_tab_bars.remove(&surface);
-            if self.active_gesture_surface == Some(surface)
-                || self
-                    .pending_drag
-                    .as_ref()
-                    .is_some_and(|p| p.surface == surface)
-            {
-                cancel_needed = true;
-            }
-            if surface != primary
-                && primary_open
-                && self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut)
-            {
-                // The OS pop-out window disappeared without `dockspace` closing the surface
-                // (e.g., WM force-close or custom `PopOutWindowFactory` omitting `on_window_should_close`).
-                // Recover its panels back to the open primary surface so no items are ever orphaned.
-                if self.dockspace.recover_surface_to_primary(surface).is_ok() {
-                    recovered_orphan = true;
-                }
-            }
-        }
-        if cancel_needed {
-            let _ = self.cancel_active_gestures(cx);
-        }
-        if recovered_orphan {
-            self.sync_and_notify(cx);
+    pub(crate) fn handle_window_deactivated(
+        &mut self,
+        instance: SurfaceInstance,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.matches_window(instance, window) && self.active_gesture_surface == Some(instance) {
+            self.cancel_active_gestures(cx);
         }
     }
 
     pub(crate) fn solve_for_prepaint(
         &mut self,
-        surface: SurfaceId,
+        instance: SurfaceInstance,
         element_bounds: Bounds<Pixels>,
+        focus_scope: Option<&FocusHandle>,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Result<SurfaceLayout, DockError> {
-        self.windows
-            .register_from_window(surface, window, element_bounds);
+        let surface = instance.surface;
+        let record = self
+            .register_from_window(instance, window)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        record.element_bounds = element_bounds;
+        record.focus_scope = focus_scope.cloned();
         let current_geom = (element_bounds, window.scale_factor());
         if let Some(prev_geom) = self.surface_geometries.insert(surface, current_geom)
             && prev_geom != current_geom
@@ -1881,8 +2115,8 @@ impl DockWorkspace {
             // Cancel stale splitter/junction/edge-dock resize whose allocation froze against an old
             // surface geometry or DPI scale factor (e.g. window resized or dragged across monitors).
             let _ = self.dockspace.cancel_resize();
-            self.active_gesture_surface = None;
-            self.active_resize_cursor = None;
+            self.clear_gesture_state();
+            self.sync_gesture_capture(cx);
         }
 
         let logical_bounds = LogicalRect::new(
@@ -1897,6 +2131,7 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
 
         #[cfg(feature = "motion")]
@@ -1919,7 +2154,8 @@ impl DockWorkspace {
         self.last_layouts.insert(surface, solved.clone());
         // Sync focused container from live GPUI focus handles when any panel inside this surface holds focus.
         for pane in solved.all_panes() {
-            if let Some(panel) = self.panels.get(&pane.item)
+            if self.detached_panel(pane.item).is_none()
+                && let Some(panel) = self.panels.get(&pane.item)
                 && let Some(fh) = panel.focus_handle(cx)
                 && fh.contains_focused(window, cx)
             {
@@ -1956,6 +2192,7 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
         let _ = self.dockspace.adjust_splitter(
             surface,
@@ -1981,13 +2218,14 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
         if self
             .dockspace
             .begin_junction_resize(surface, junction, local, bounds, self.direction, &metrics)
             .is_ok()
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(CursorStyle::Crosshair);
         }
@@ -2007,13 +2245,14 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
         if self
             .dockspace
             .begin_edge_dock_resize(surface, side, local, bounds, self.direction, &metrics)
             .is_ok()
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(match side.physical(self.direction) {
                 DockSide::Left | DockSide::Right => CursorStyle::ResizeLeftRight,
@@ -2038,7 +2277,7 @@ impl DockWorkspace {
             .begin_floating_resize(surface, floating, edge, local)
             .is_ok()
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(match edge {
                 ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
@@ -2078,7 +2317,9 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_pointer_state = Some((surface, window_pos, surface_unoccluded));
+        self.last_pointer_state = self
+            .current_surface_instance(surface)
+            .map(|instance| (instance, window_pos));
 
         // 1. Active resize gesture (with mid-drag Alt transition for floating moves!).
         if self.dockspace.is_resizing() {
@@ -2103,6 +2344,7 @@ impl DockWorkspace {
                 panels: &self.panels,
                 skin: &self.skin,
                 cx,
+                detached: self.live_preview_mount.as_ref(),
             };
             if self
                 .dockspace
@@ -2129,9 +2371,11 @@ impl DockWorkspace {
                     self.dockspace
                         .begin_drag(pending.source, grab_offset, Some(size))
                 {
-                    self.active_gesture_surface = Some(source_surface);
+                    self.active_gesture_surface = self.current_surface_instance(source_surface);
                     self.active_floating_move = None;
                     self.active_resize_cursor = None;
+                } else {
+                    self.clear_gesture_state();
                 }
             }
         }
@@ -2173,12 +2417,17 @@ impl DockWorkspace {
         if !self.gesture_belongs_to(surface) {
             return;
         }
-        let Some((last_surface, window_pos, surface_unoccluded)) = self.last_pointer_state else {
+        let Some((instance, window_pos)) = self.last_pointer_state else {
             return;
         };
-        if last_surface != surface {
+        if instance.surface != surface || !self.matches_window(instance, window) {
             return;
         }
+        let surface_unoccluded = self.window_record(surface).is_some_and(|rec| {
+            rec.drop_hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(window_pos, window))
+        });
         if modifiers.alt
             && self.dockspace.is_resizing()
             && let Some((fl_surface, floating)) = self.active_floating_move
@@ -2219,23 +2468,18 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dockspace.policy().allow_docking {
-            return;
-        }
         let (_, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         let (grab_offset, size) =
             self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
-        // Commit current moved floating position first, then enter docking drag seamlessly.
-        let _ = self.dockspace.commit_resize();
-        self.active_floating_move = None;
-        self.active_resize_cursor = None;
-        self.active_drag_title = self.title_for_floating(floating, cx);
-        if let Ok(source_surface) =
-            self.dockspace
-                .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
+        if let Ok(source_surface) = self
+            .dockspace
+            .transition_floating_move_to_drag(grab_offset, Some(size))
         {
-            self.active_gesture_surface = Some(source_surface);
+            self.active_floating_move = None;
+            self.active_resize_cursor = None;
+            self.active_drag_title = self.title_for_floating(floating, cx);
+            self.active_gesture_surface = self.current_surface_instance(source_surface);
             let _ = self.dispatch_drag_update(
                 surface,
                 window_pos,
@@ -2244,8 +2488,8 @@ impl DockWorkspace {
                 window,
                 cx,
             );
+            self.sync_and_notify(cx);
         }
-        self.sync_and_notify(cx);
     }
 
     pub(crate) fn handle_pointer_up(
@@ -2265,12 +2509,11 @@ impl DockWorkspace {
                 panels: &self.panels,
                 skin: &self.skin,
                 cx,
+                detached: self.live_preview_mount.as_ref(),
             };
             let _ = self.dockspace.update_resize(local, &metrics);
             let _ = self.dockspace.commit_resize();
-            self.active_gesture_surface = None;
-            self.active_floating_move = None;
-            self.active_resize_cursor = None;
+            self.clear_gesture_state();
             self.sync_and_notify(cx);
             return;
         }
@@ -2288,15 +2531,9 @@ impl DockWorkspace {
             } else {
                 self.dockspace.cancel_drag();
             }
-            self.drag_pointer = None;
-            self.active_drag_modifiers = DragModifiers::default();
-            invalidate_monitor_cache();
-            self.sync_and_notify(cx);
-            self.active_drag_title = SharedString::default();
         }
-        self.active_gesture_surface = None;
-        self.active_floating_move = None;
-        self.active_resize_cursor = None;
+        self.clear_gesture_state();
+        self.sync_and_notify(cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,7 +2544,7 @@ impl DockWorkspace {
         modifiers: Modifiers,
         surface_unoccluded: bool,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) -> Result<DragStatus, DockError> {
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
@@ -2360,6 +2597,7 @@ impl DockWorkspace {
             panels: &self.panels,
             skin: &self.skin,
             cx,
+            detached: self.live_preview_mount.as_ref(),
         };
         self.dockspace.update_drag(&update, &metrics)
     }
@@ -2410,7 +2648,12 @@ impl DockWorkspace {
         }
         #[cfg(feature = "native-multiview")]
         {
-            sample_desktop_drag(&self.windows.snapshot_for_drag(), window, cx)
+            let snapshots = self.windows.snapshot_for_drag(|instance| {
+                self.live_surface_instance(instance).then(|| {
+                    self.dockspace.surface_kind(instance.surface) == Some(SurfaceKind::Provisional)
+                })
+            });
+            sample_desktop_drag(&snapshots, window, cx)
         }
         #[cfg(not(feature = "native-multiview"))]
         {
@@ -2426,24 +2669,38 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut App,
     ) -> bool {
-        let Some(record) = self.windows.get(surface) else {
+        let Some(instance) = self.current_surface_instance(surface) else {
             return false;
         };
-        let Some(hitbox) = &record.drop_hitbox else {
-            return false;
-        };
-        let origin = record.element_bounds.origin;
+        let (_, origin) = self.surface_logical_bounds(surface);
         let pos = point(
             origin.x + px(local.x() as f32),
             origin.y + px(local.y() as f32),
         );
-        if record.window_id == window.window_handle().window_id() {
-            hitbox.is_hovered_at(pos, window)
-        } else {
+        self.surface_hit_at(instance, pos, Some(window), cx) == Some(true)
+    }
+
+    fn surface_hit_at(
+        &self,
+        instance: SurfaceInstance,
+        pos: Point<Pixels>,
+        current: Option<&Window>,
+        cx: &mut App,
+    ) -> Option<bool> {
+        if !self.live_surface_instance(instance) {
+            return Some(false);
+        }
+        let record = self.windows.windows.get(&instance)?;
+        let hit = |window: &Window| {
             record
-                .handle
-                .update(cx, |_, window, _| hitbox.is_hovered_at(pos, window))
-                .unwrap_or(false)
+                .drop_hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(pos, window))
+        };
+        if let Some(window) = current.filter(|window| self.matches_window(instance, window)) {
+            Some(hit(window))
+        } else {
+            record.handle.update(cx, |_, window, _| hit(window)).ok()
         }
     }
 
@@ -2477,19 +2734,57 @@ impl DockWorkspace {
                 timer.await;
                 let _ = ws.update(cx, |ws, cx| {
                     ws.hover_timer = None;
-                    if ws.dockspace.poll_timers(ws.now(cx)) {
-                        ws.sync_and_notify(cx);
-                    } else {
-                        ws.schedule_hover_timer(cx);
-                    }
+                    ws.resample_dwell_targets(cx);
+                    ws.dockspace.poll_timers(ws.now(cx));
+                    ws.sync_and_notify(cx);
                 });
             });
             (deadline, task)
         });
     }
 
+    fn resample_dwell_targets(&mut self, cx: &mut App) {
+        if self.dockspace.is_dragging()
+            && let Some((instance, position)) = self.last_pointer_state
+        {
+            let handle = self
+                .window_record(instance.surface)
+                .map(|record| record.handle);
+            let sampled = self.live_surface_instance(instance)
+                && handle.is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            if self.gesture_capture_lost(instance, window) {
+                                self.cancel_gestures();
+                                return;
+                            }
+                            let hit = self.surface_hit_at(instance, position, Some(window), cx)
+                                == Some(true);
+                            let _ = self.dispatch_drag_update(
+                                instance.surface,
+                                position,
+                                window.modifiers(),
+                                hit,
+                                window,
+                                cx,
+                            );
+                        })
+                        .is_ok()
+                });
+            if !sampled {
+                self.dockspace.cancel_drag();
+                self.clear_gesture_state();
+            }
+        }
+        if let Some(pointer) = self.external_drag_pointer {
+            let hit =
+                self.surface_hit_at(pointer.instance, pointer.position, None, cx) == Some(true);
+            let _ = self.refresh_external_drag(pointer, hit, cx);
+        }
+    }
+
     fn surface_logical_bounds(&self, surface: SurfaceId) -> (LogicalRect, Point<Pixels>) {
-        if let Some(rec) = self.windows.get(surface) {
+        if let Some(rec) = self.window_record(surface) {
             let bounds = LogicalRect::new(
                 0.0,
                 0.0,
@@ -2525,76 +2820,43 @@ impl DockWorkspace {
                 if let Some(pane) = fl.tree.panes.first()
                     && let Some(panel) = self.panels.get(&pane.item)
                 {
-                    return panel.title_text(cx);
+                    return self
+                        .detached_panel_title(pane.item)
+                        .unwrap_or_else(|| panel.title_text(cx));
                 }
             }
         }
         SharedString::from(format!("Floating #{}", floating.get()))
     }
 
-    fn recover_failed_pop_out(&mut self, failed_surface: SurfaceId, cx: &mut Context<Self>) {
-        if self
-            .dockspace
-            .recover_surface_to_primary(failed_surface)
-            .is_err()
-        {
-            return;
-        }
-        self.last_layouts.remove(&failed_surface);
-        self.surface_geometries.remove(&failed_surface);
-        self.measured_tab_bars.remove(&failed_surface);
-        self.sync_and_notify(cx);
-    }
-
-    /// Drains `dockspace` events + effects, emits `DockEvent`s, schedules deferred OS window effects,
-    /// and notifies mounted surface views (avoiding redundant full-window refreshes on single-window drags).
+    /// Publishes semantic events and queues window effects against their exact surface instance.
     fn sync_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.sync_gesture_capture(cx);
         self.schedule_hover_timer(cx);
-        for event in self.dockspace.drain_events() {
-            cx.emit(event);
-        }
         let effects = self.dockspace.drain_effects();
-        if !effects.is_empty() {
-            let weak: WeakEntity<Self> = cx.weak_entity();
-            let drag_title = self.active_drag_title.clone();
-            let drag_source = self.dockspace.active_drag_source();
-            let panel = drag_source.and_then(|source| match source {
-                DragSource::Tab {
-                    key: TabKey::Item(item),
-                    ..
-                } => self.panel(item),
-                DragSource::Pane(node) | DragSource::Tabs(node) => {
-                    let items = self.dockspace.items_in_node(node);
-                    (items.len() == 1)
-                        .then(|| items[0])
-                        .and_then(|item| self.panel(item))
-                }
-                _ => None,
-            });
-            cx.defer(move |cx| {
-                execute_deferred_effects(
-                    &weak,
-                    effects,
-                    &drag_title,
-                    drag_source,
-                    panel.as_ref(),
-                    cx,
-                );
-            });
+        self.queue_window_effects(effects, cx);
+        for event in self.dockspace.drain_events() {
+            if let DockEvent::ViewportPlacementChanged { surface, placement } = event {
+                self.record_placement_event(surface, placement, cx);
+            }
+            cx.emit(event);
         }
         cx.notify();
 
-        // Only fan out explicit `window.refresh()` across sibling windows when multiple windows are open;
-        // single-window updates are already driven directly by `cx.notify()` on `DockSurfaceView`.
-        if self.windows.len() > 1 {
-            let handles_weak = cx.weak_entity();
+        if self.windows.windows.len() > 1 {
+            let weak = cx.weak_entity();
             cx.defer(move |cx| {
-                if let Some(ws) = handles_weak.upgrade() {
-                    let handles = ws.read(cx).windows.all_window_handles();
+                if let Some(ws) = weak.upgrade() {
+                    let handles: Vec<_> = ws
+                        .read(cx)
+                        .windows
+                        .windows
+                        .iter()
+                        .filter(|(instance, _)| ws.read(cx).live_surface_instance(**instance))
+                        .map(|(_, record)| record.handle)
+                        .collect();
                     for handle in handles {
-                        let _ = handle.update(cx, |_, window, _| {
-                            window.refresh();
-                        });
+                        let _ = handle.update(cx, |_, window, _| window.refresh());
                     }
                 }
             });
@@ -2607,491 +2869,6 @@ pub(crate) const fn tab_close_scope(key: TabKey) -> CloseScope {
         TabKey::Item(item) => CloseScope::Item(item),
         TabKey::Layout(node) => CloseScope::Node(node),
     }
-}
-
-fn execute_deferred_effects(
-    weak_ws: &WeakEntity<DockWorkspace>,
-    effects: Vec<DockEffect>,
-    drag_title: &SharedString,
-    drag_source: Option<DragSource>,
-    drag_panel: Option<&DockPanelHandle>,
-    cx: &mut App,
-) {
-    let Some(workspace) = weak_ws.upgrade() else {
-        return;
-    };
-
-    for effect in effects {
-        match effect {
-            DockEffect::OpenSurface {
-                surface,
-                placement,
-                title,
-            } => {
-                // Guard against stale OpenSurface effects when the surface was already retired
-                // (for example pop-out followed immediately by dock-back in the same turn).
-                if workspace.read(cx).dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
-                    continue;
-                }
-                // Idempotency: if a live GPUI window already hosts `surface`, reuse & sync it
-                // instead of spawning a duplicate OS window!
-                if let Some(existing) = workspace.read(cx).windows.get(surface).cloned() {
-                    let still_alive = existing
-                        .handle
-                        .update(cx, |_, window, cx| {
-                            window.activate_window();
-                            if let Some(placement) = placement {
-                                apply_window_placement(window, placement, cx);
-                            }
-                        })
-                        .is_ok();
-                    if still_alive {
-                        if let Some(placement) = placement {
-                            workspace.update(cx, |ws, _| {
-                                ws.windows.set_last_applied_placement(surface, placement);
-                            });
-                        }
-                        continue;
-                    }
-                    workspace.update(cx, |ws, _| {
-                        let _ = ws.windows.remove_by_window_id(existing.window_id);
-                    });
-                }
-
-                // Coalesce duplicate OpenSurface effects while an async open_window task is in flight.
-                if let Some(pending) = workspace.update(cx, |ws, _| {
-                    if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                        if placement.is_some() {
-                            p.placement = placement;
-                        }
-                        p.activate = true;
-                        Some(())
-                    } else {
-                        None
-                    }
-                }) {
-                    let () = pending;
-                    continue;
-                }
-
-                let options = pop_out_window_options(placement, title.as_deref(), cx);
-                let custom_factory = workspace.read(cx).pop_out_window_factory.clone();
-                if let Some(factory) = custom_factory {
-                    match factory(surface, options, workspace.clone(), cx) {
-                        Ok(handle) => {
-                            workspace.update(cx, |ws, cx| {
-                                ws.windows.insert_opened(surface, handle, None, cx);
-                                if let Some(placement) = placement {
-                                    ws.windows.set_last_applied_placement(surface, placement);
-                                }
-                            });
-                        }
-                        Err(err_msg) => {
-                            let error_handler =
-                                workspace.read(cx).surface_open_error_handler.clone();
-                            workspace.update(cx, |ws, cx| {
-                                ws.recover_failed_pop_out(surface, cx);
-                            });
-                            if let Some(handler) = error_handler {
-                                handler(surface, err_msg, cx);
-                            }
-                        }
-                    }
-                } else {
-                    let ws_for_view = workspace.clone();
-                    let ws_for_close = workspace.downgrade();
-                    // gpui-kit mounts the view inside a Base Root with the component overlays.
-                    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                        window.on_window_should_close(cx, move |window, cx| {
-                            ws_for_close
-                                .update(cx, |ws, cx| ws.request_close_surface(surface, window, cx))
-                                .unwrap_or(true)
-                        });
-                        cx.new(|cx| DockSurfaceView::new(ws_for_view, surface, cx))
-                    });
-                    let open_gen = workspace.update(cx, |ws, _| {
-                        let open_gen = ws.next_open_gen;
-                        ws.next_open_gen = ws.next_open_gen.wrapping_add(1);
-                        ws.pending_surface_opens.insert(
-                            surface,
-                            PendingSurfaceOpen {
-                                open_gen,
-                                placement,
-                                provisional_bounds: None,
-                                provisional_visible: None,
-                                provisional_passthrough: None,
-                                activate: false,
-                                focus_item: None,
-                            },
-                        );
-                        open_gen
-                    });
-                    let weak_open = workspace.downgrade();
-                    let initial_placement = placement;
-                    cx.spawn(async move |cx| {
-                        let result = open_task.await;
-                        cx.update(|cx| {
-                            let Some(workspace) = weak_open.upgrade() else {
-                                if let Ok((handle, _)) = result {
-                                    let _ = handle.update(cx, |_, window, _| {
-                                        window.remove_window();
-                                    });
-                                }
-                                return;
-                            };
-                            let pending = workspace.update(cx, |ws, _| {
-                                ws.pending_surface_opens
-                                    .get(&surface)
-                                    .is_some_and(|p| p.open_gen == open_gen)
-                                    .then(|| ws.pending_surface_opens.remove(&surface))
-                                    .flatten()
-                            });
-                            let is_live_pop_out =
-                                workspace.read(cx).dockspace.surface_kind(surface)
-                                    == Some(SurfaceKind::PopOut);
-                            match result {
-                                Ok((handle, _)) => {
-                                    let Some(pending) = pending else {
-                                        let _ = handle.update(cx, |_, window, _| {
-                                            window.remove_window();
-                                        });
-                                        return;
-                                    };
-                                    if !is_live_pop_out {
-                                        let _ = handle.update(cx, |_, window, _| {
-                                            window.remove_window();
-                                        });
-                                        return;
-                                    }
-                                    let final_placement = pending.placement.or(initial_placement);
-                                    let should_activate = pending.activate;
-                                    let pending_focus_item = pending.focus_item;
-                                    workspace.update(cx, |ws, cx| {
-                                        ws.windows.insert_opened(surface, handle, None, cx);
-                                        if let Some(p) = final_placement {
-                                            ws.windows.set_last_applied_placement(surface, p);
-                                        }
-                                    });
-                                    let focus_handle = pending_focus_item.and_then(|item| {
-                                        workspace
-                                            .read(cx)
-                                            .panels
-                                            .get(&item)
-                                            .and_then(|h| h.focus_handle(cx))
-                                    });
-                                    let _ = handle.update(cx, |_, window, cx| {
-                                        if let Some(p) = final_placement
-                                            && Some(p) != initial_placement
-                                        {
-                                            apply_window_placement(window, p, cx);
-                                        }
-                                        if should_activate || focus_handle.is_some() {
-                                            window.activate_window();
-                                        }
-                                        if let Some(fh) = focus_handle {
-                                            window.focus(&fh, cx);
-                                            if !fh.is_focused(window) {
-                                                let deferred_fh = fh.clone();
-                                                window.defer(cx, move |window, cx| {
-                                                    if window.focused(cx).is_none() {
-                                                        window.focus(&deferred_fh, cx);
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    });
-                                }
-                                Err(err) => {
-                                    if pending.is_none() || !is_live_pop_out {
-                                        return;
-                                    }
-                                    let error_handler =
-                                        workspace.read(cx).surface_open_error_handler.clone();
-                                    workspace.update(cx, |ws, cx| {
-                                        ws.recover_failed_pop_out(surface, cx);
-                                    });
-                                    if let Some(handler) = error_handler {
-                                        handler(surface, err.to_string(), cx);
-                                    }
-                                }
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            }
-            DockEffect::CloseSurface { surface } => {
-                let removed = workspace.update(cx, |ws, _| {
-                    ws.pending_surface_opens.remove(&surface);
-                    ws.last_layouts.remove(&surface);
-                    ws.surface_geometries.remove(&surface);
-                    ws.measured_tab_bars.remove(&surface);
-                    ws.windows.remove(surface)
-                });
-                if let Some(rec) = removed {
-                    let _ = rec.handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
-            }
-            DockEffect::CreateProvisionalSurface {
-                surface,
-                bounds,
-                title,
-            } => {
-                // A final mouse-up can create and retire a preview in the same update.
-                if workspace.read(cx).dockspace.surface_kind(surface)
-                    != Some(SurfaceKind::Provisional)
-                {
-                    continue;
-                }
-                if update_provisional(&workspace, surface, cx, |view, window, _| {
-                    view.move_to(bounds, window);
-                }) {
-                    continue;
-                }
-                let already_opening = workspace.update(cx, |ws, _| {
-                    if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                        p.provisional_bounds = Some(bounds);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if already_opening {
-                    continue;
-                }
-                let options = provisional_window_options(bounds, cx);
-                let title = title.map_or_else(|| drag_title.clone(), SharedString::from);
-                let panel = drag_panel.cloned();
-                let ws_for_view = workspace.clone();
-                let open_task = gpui_kit::open_window(options, cx, move |_, cx| {
-                    cx.new(|_| {
-                        ProvisionalDragView::new(
-                            ws_for_view,
-                            surface,
-                            bounds,
-                            title,
-                            drag_source,
-                            panel,
-                        )
-                    })
-                });
-                let open_gen = workspace.update(cx, |ws, _| {
-                    let open_gen = ws.next_open_gen;
-                    ws.next_open_gen = ws.next_open_gen.wrapping_add(1);
-                    ws.pending_surface_opens.insert(
-                        surface,
-                        PendingSurfaceOpen {
-                            open_gen,
-                            placement: None,
-                            provisional_bounds: Some(bounds),
-                            provisional_visible: None,
-                            provisional_passthrough: None,
-                            activate: false,
-                            focus_item: None,
-                        },
-                    );
-                    open_gen
-                });
-                let weak_open = workspace.downgrade();
-                cx.spawn(async move |cx| {
-                    let result = open_task.await;
-                    cx.update(|cx| {
-                        let Some(workspace) = weak_open.upgrade() else {
-                            if let Ok((handle, _)) = result {
-                                let _ = handle.update(cx, |_, window, _| {
-                                    window.remove_window();
-                                });
-                            }
-                            return;
-                        };
-                        let pending = workspace.update(cx, |ws, _| {
-                            ws.pending_surface_opens
-                                .get(&surface)
-                                .is_some_and(|p| p.open_gen == open_gen)
-                                .then(|| ws.pending_surface_opens.remove(&surface))
-                                .flatten()
-                        });
-                        let Ok((handle, view)) = result else {
-                            return;
-                        };
-                        let Some(pending) = pending else {
-                            let _ = handle.update(cx, |_, window, _| {
-                                window.remove_window();
-                            });
-                            return;
-                        };
-                        if workspace.read(cx).dockspace.surface_kind(surface)
-                            != Some(SurfaceKind::Provisional)
-                        {
-                            let _ = handle.update(cx, |_, window, _| {
-                                window.remove_window();
-                            });
-                            return;
-                        }
-                        workspace.update(cx, |ws, cx| {
-                            ws.windows
-                                .insert_opened(surface, handle, Some(view.downgrade()), cx);
-                        });
-                        let _ = handle.update(cx, |_, window, cx| {
-                            view.update(cx, |v, cx| {
-                                if let Some(latest_bounds) = pending.provisional_bounds {
-                                    v.move_to(latest_bounds, window);
-                                }
-                                if let Some(visible) = pending.provisional_visible {
-                                    v.set_visible(visible, window, cx);
-                                }
-                                if let Some(passthrough) = pending.provisional_passthrough {
-                                    v.set_passthrough(passthrough, window, cx);
-                                }
-                            });
-                        });
-                    });
-                })
-                .detach();
-            }
-            DockEffect::MoveSurface { surface, bounds } => {
-                if !update_provisional(&workspace, surface, cx, |view, window, _| {
-                    view.move_to(bounds, window);
-                }) {
-                    if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
-                        let placement = ViewportPlacement::physical(bounds);
-                        if rec
-                            .handle
-                            .update(cx, |_, window, cx| {
-                                apply_window_placement(window, placement, cx);
-                            })
-                            .is_ok()
-                        {
-                            workspace.update(cx, |ws, _| {
-                                ws.windows.set_last_applied_placement(surface, placement);
-                            });
-                        }
-                    } else {
-                        workspace.update(cx, |ws, _| {
-                            if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                                p.provisional_bounds = Some(bounds);
-                                p.placement = Some(ViewportPlacement::physical(bounds));
-                            }
-                        });
-                    }
-                }
-            }
-            DockEffect::UpdateSurfacePlacement { surface, placement } => {
-                if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
-                    if rec
-                        .handle
-                        .update(cx, |_, window, cx| {
-                            apply_window_placement(window, placement, cx);
-                        })
-                        .is_ok()
-                    {
-                        workspace.update(cx, |ws, _| {
-                            ws.windows.set_last_applied_placement(surface, placement);
-                        });
-                    }
-                } else {
-                    workspace.update(cx, |ws, _| {
-                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                            p.placement = Some(placement);
-                        }
-                    });
-                }
-            }
-            DockEffect::UpdateSurfaceTitle { .. } => {}
-            DockEffect::SetSurfaceVisible { surface, visible } => {
-                if !update_provisional(&workspace, surface, cx, |view, window, cx| {
-                    view.set_visible(visible, window, cx);
-                }) {
-                    workspace.update(cx, |ws, _| {
-                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                            p.provisional_visible = Some(visible);
-                        }
-                    });
-                }
-            }
-            DockEffect::SetSurfacePassthrough {
-                surface,
-                passthrough,
-            } => {
-                if !update_provisional(&workspace, surface, cx, |view, window, cx| {
-                    view.set_passthrough(passthrough, window, cx);
-                }) {
-                    workspace.update(cx, |ws, _| {
-                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                            p.provisional_passthrough = Some(passthrough);
-                        }
-                    });
-                }
-            }
-            DockEffect::ActivateSurface { surface } => {
-                if let Some(rec) = workspace.read(cx).windows.get(surface).cloned() {
-                    let _ = rec.handle.update(cx, |_, window, _| {
-                        window.activate_window();
-                    });
-                } else {
-                    workspace.update(cx, |ws, _| {
-                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                            p.activate = true;
-                        }
-                    });
-                }
-            }
-            DockEffect::FocusItem { surface, item } => {
-                let (opt_rec, opt_focus) = {
-                    let ws = workspace.read(cx);
-                    let rec = ws.windows.get(surface).cloned();
-                    let fh = ws.panels.get(&item).and_then(|h| h.focus_handle(cx));
-                    (rec, fh)
-                };
-                if let Some(rec) = opt_rec {
-                    let _ = rec.handle.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        if let Some(fh) = opt_focus {
-                            window.focus(&fh, cx);
-                            // Only defer focus when the panel's view wasn't mounted yet; never
-                            // steal focus from a modal or input explicitly focused later this frame.
-                            if !fh.is_focused(window) {
-                                let deferred_fh = fh.clone();
-                                window.defer(cx, move |window, cx| {
-                                    if window.focused(cx).is_none() {
-                                        window.focus(&deferred_fh, cx);
-                                    }
-                                });
-                            }
-                        }
-                    });
-                } else {
-                    workspace.update(cx, |ws, _| {
-                        if let Some(p) = ws.pending_surface_opens.get_mut(&surface) {
-                            p.focus_item = Some(item);
-                        }
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn update_provisional(
-    workspace: &Entity<DockWorkspace>,
-    surface: SurfaceId,
-    cx: &mut App,
-    update: impl FnOnce(&mut ProvisionalDragView, &Window, &mut Context<ProvisionalDragView>),
-) -> bool {
-    let Some(record) = workspace.read(cx).windows.get(surface) else {
-        return false;
-    };
-    let Some(view) = record.provisional.as_ref().and_then(WeakEntity::upgrade) else {
-        return false;
-    };
-    record
-        .handle
-        .update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| update(view, window, cx));
-        })
-        .is_ok()
 }
 
 /// Computes structural occlusion rectangles in window coordinates directly from a solved

@@ -460,7 +460,7 @@ impl WorkbenchShell {
         let ws_for_close = workspace.downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             if let Some(ws) = ws_for_close.upgrade() {
-                ws.update(cx, DockWorkspace::close_all_pop_out_windows);
+                ws.update(cx, DockWorkspace::shutdown_pop_out_windows);
             }
             true
         });

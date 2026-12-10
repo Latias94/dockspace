@@ -13,9 +13,9 @@
 //!   `Window::with_content_mask` and checks `Hitbox::is_hovered_at` so `gpui_base::Root`
 //!   dialogs and popovers never leak pointer or scroll events.
 //! - **Race-safe async multi-window & live OS tear-off**: coordinates `gpui-kit 0.13`'s
-//!   asynchronous `open_window` with generation-guarded cancellation and in-flight effect replay,
+//!   asynchronous `open_window` with instance-guarded cancellation and versioned placement,
 //!   provides one-click **Dock Back to Main Window** (`DockWorkspace::dock_surface_back_to_primary`),
-//!   supports `DockWorkspace::close_all_pop_out_windows` and force-close orphan recovery, plus
+//!   separates `DockWorkspace::close_all_pop_out_windows` from workspace shutdown, plus
 //!   optional `native-multiview` live desktop tear-off over `dockspace_os`.
 //!
 //! # Feature flags
@@ -50,6 +50,6 @@ pub use skin::{
 };
 pub use view::DockSurfaceView;
 pub use workspace::{
-    ClosePlanHandler, DockWorkspace, ExternalDropHandler, LayoutSolvedHandler, PopOutWindowFactory,
-    SurfaceOpenErrorHandler, compute_occlusion_bounds, main_surface,
+    ClosePlanHandler, DockWorkspace, ExternalDropHandler, LayoutSolvedHandler,
+    PopOutWindowCustomizer, SurfaceOpenErrorHandler, compute_occlusion_bounds, main_surface,
 };

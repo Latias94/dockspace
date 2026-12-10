@@ -14,10 +14,10 @@ use dockspace::{
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
-    ElementId, Entity, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point, ScrollEvent,
-    Style, Styled as _, Window, canvas, div, px, size,
+    ElementId, Entity, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent,
+    Pixels, Point, ScrollEvent, Style, Styled as _, Window, canvas, div, px, size,
 };
 use gpui_kit::component::ActiveTheme as _;
 
@@ -27,12 +27,15 @@ use crate::skin::{
     DockChromeSkin, EdgeDockStripContext, FloatingChromeContext, OverlayRenderContext,
     TabBarRenderContext, TabSlotRecorder,
 };
-use crate::workspace::{DockWorkspace, MeasuredLocalTab, MeasuredTabBar, tab_close_scope};
+use crate::workspace::{
+    DockWorkspace, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, tab_close_scope,
+};
 
 /// Zero-frame-lag GPUI element that solves and paints one [`SurfaceId`] of a [`DockWorkspace`].
 pub struct DockspaceElement {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
+    instance: Option<SurfaceInstance>,
     focus_handle: Option<FocusHandle>,
 }
 
@@ -43,8 +46,14 @@ impl DockspaceElement {
         Self {
             workspace,
             surface,
+            instance: None,
             focus_handle: None,
         }
+    }
+
+    pub(crate) fn with_surface_instance(mut self, instance: SurfaceInstance) -> Self {
+        self.instance = Some(instance);
+        self
     }
 
     pub(crate) fn with_focus_handle(mut self, focus_handle: FocusHandle) -> Self {
@@ -62,6 +71,7 @@ struct MountedChild {
 struct FloatingHitboxes {
     id: FloatingId,
     frame_hitbox: Hitbox,
+    drop_hitbox: Hitbox,
     edge_hitboxes: Vec<(ResizeEdge, Hitbox)>,
 }
 
@@ -87,6 +97,7 @@ struct SurfaceChrome {
     direction: LayoutDirection,
     skin: Arc<dyn DockChromeSkin>,
     panels: Rc<BTreeMap<ItemId, DockPanelHandle>>,
+    detached_panel: Option<EntityId>,
     focused_node: Option<NodeId>,
     hovered_tab: Option<(NodeId, TabKey)>,
     active_drag_source: Option<DragSource>,
@@ -124,9 +135,17 @@ impl Layers {
     }
 }
 
+impl SurfaceChrome {
+    fn panel_for_chrome(&self, item: ItemId) -> Option<DockPanelHandle> {
+        let panel = self.panels.get(&item)?;
+        (self.detached_panel != Some(panel.view().entity_id())).then(|| panel.clone())
+    }
+}
+
 /// Prepaint state preserved into `paint` for exact Z-order painting and hit-testing.
 pub struct DockspacePrepaintState {
-    drop_hitbox: Hitbox,
+    instance: Option<SurfaceInstance>,
+    drop_hitboxes: Vec<Hitbox>,
     children: Vec<MountedChild>,
     splitter_hitboxes: Vec<OwnedSplitterHitbox>,
     junction_hitboxes: Vec<OwnedJunctionHitbox>,
@@ -189,7 +208,6 @@ fn build_tree_layers(
 ) {
     let origin = chrome.bounds.origin;
     let skin = &chrome.skin;
-    let lookup = |id: ItemId| chrome.panels.get(&id).cloned();
 
     // 1. Tabs containers (background + native TabBar headers with real prepaint tab measurement).
     for tabs in &tree.tabs {
@@ -214,50 +232,44 @@ fn build_tree_layers(
 
         if let Some(header_rect) = tabs.header_bounds {
             let header_bounds = logical_to_bounds(header_rect, origin);
+            let lookup = |id: ItemId| chrome.panel_for_chrome(id);
             let active_panel = tabs.selected.and_then(TabKey::item).and_then(lookup);
-            let (members, can_zoom_container, can_drag_group) = {
-                let ws = chrome.workspace.read(cx);
-                let members: BTreeMap<_, _> = tabs
-                    .members
-                    .iter()
-                    .filter(|m| m.visible)
-                    .map(|m| {
-                        let items = match m.key {
-                            TabKey::Item(item) => vec![item],
-                            TabKey::Layout(node) => ws.dockspace().items_in_node(node),
-                        };
-                        (
-                            m.key,
-                            (
-                                ws.can_close_scope(tab_close_scope(m.key), cx),
-                                ws.can_drag_items(&items),
-                                ws.can_float_items(&items),
-                            ),
-                        )
-                    })
-                    .collect();
-                (
-                    members,
-                    ws.can_zoom_tabs(tabs, cx),
-                    ws.can_drag_items(&ws.dockspace().items_in_node(tabs.node)),
-                )
-            };
-            let (policy, is_pop_out_surface) = {
-                let ws = chrome.workspace.read(cx);
-                (
-                    ws.dockspace().policy(),
-                    ws.dockspace().surface_kind(chrome.surface) == Some(SurfaceKind::PopOut),
-                )
-            };
-            let allow_float = policy.allow_contained_floating;
-            let allow_pop_out = policy.allow_multiview;
-            let can_dock_surface_back = is_pop_out_surface
+            let ws = chrome.workspace.read(cx);
+            let dockspace = ws.dockspace();
+            let policy = dockspace.policy();
+            let can_dock_surface_back = dockspace.surface_kind(chrome.surface)
+                == Some(SurfaceKind::PopOut)
                 && floating_owner.is_none()
                 && !policy.locked
                 && policy.allow_docking;
-            let can_close_member = |key| members.get(&key).is_some_and(|&(close, _, _)| close);
-            let can_drag_member = |key| members.get(&key).is_some_and(|&(_, drag, _)| drag);
-            let floatable = |key| members.get(&key).is_some_and(|&(_, _, float)| float);
+            let can_unzoom = dockspace.can_unzoom(chrome.surface);
+            let can_zoom_container =
+                can_unzoom || ws.can_zoom_tabs_in_chrome(chrome.surface, tabs.node, cx);
+            let detached_panel_title = tabs.members.iter().find_map(|member| {
+                let item = member.key.item()?;
+                Some((item, ws.detached_panel_title(item)?))
+            });
+            let can_drag_group = dockspace.can_drag(DragSource::Tabs(tabs.node)).is_ok();
+            let members: BTreeMap<_, _> = tabs
+                .members
+                .iter()
+                .filter(|member| member.visible)
+                .map(|member| {
+                    let source = DragSource::Tab {
+                        tabs: tabs.node,
+                        key: member.key,
+                    };
+                    (
+                        member.key,
+                        (
+                            ws.can_close_scope_in_chrome(tab_close_scope(member.key), cx),
+                            dockspace.can_drag(source).is_ok(),
+                            dockspace.can_float(source).is_ok(),
+                            dockspace.can_pop_out(source).is_ok(),
+                        ),
+                    )
+                })
+                .collect();
             let scroll_handle = chrome
                 .workspace
                 .update(cx, |ws, _| ws.tab_scroll_handle(tabs.node));
@@ -270,13 +282,15 @@ fn build_tree_layers(
                     tabs,
                     active_panel,
                     lookup_panel: &lookup,
-                    can_close_member: &can_close_member,
-                    can_drag_member: &can_drag_member,
-                    can_float_member: &|key| allow_float && floatable(key),
-                    can_pop_out_member: &|key| allow_pop_out && floatable(key),
+                    detached_panel_title,
+                    can_close_member: &|key| members.get(&key).is_some_and(|m| m.0),
+                    can_drag_member: &|key| members.get(&key).is_some_and(|m| m.1),
+                    can_float_member: &|key| members.get(&key).is_some_and(|m| m.2),
+                    can_pop_out_member: &|key| members.get(&key).is_some_and(|m| m.3),
                     can_dock_surface_back,
                     can_drag_group,
                     can_zoom_container,
+                    can_unzoom,
                     is_focused_container: chrome.focused_node == Some(tabs.node),
                     hovered_tab: chrome
                         .hovered_tab
@@ -314,7 +328,12 @@ fn build_tree_layers(
                 header_local: header_rect,
                 suffix_local,
                 tabs: local_tabs,
-                visible_count,
+                visible_ordinals: tabs
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ordinal, member)| member.visible.then_some(ordinal))
+                    .collect(),
                 direction: chrome.direction,
                 rendered_rtl,
                 rtl_leading_children,
@@ -330,12 +349,16 @@ fn build_tree_layers(
             continue;
         }
         let pane_el = if let Some(handle) = chrome.panels.get(&pane.item) {
-            div()
-                .w_full()
-                .h_full()
-                .bg(cx.theme().background)
-                .child(handle.view())
-                .into_any_element()
+            let view = handle.view();
+            if chrome.detached_panel == Some(view.entity_id()) {
+                skin.render_dragging_out(cx)
+            } else {
+                div()
+                    .size_full()
+                    .bg(cx.theme().background)
+                    .child(view)
+                    .into_any_element()
+            }
         } else {
             skin.render_missing_panel(pane.item, cx)
         };
@@ -390,17 +413,23 @@ fn build_floating_layer(
     let clip = logical_to_bounds(floating.clip_bounds, origin);
     let title_bounds = logical_to_bounds(floating.title_bounds, origin);
     let frame_hitbox = window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
+    // This probe belongs to the floating layer. The frame blocks the probes of surfaces
+    // underneath it, while occluding children of this float can still block its probe.
+    let drop_hitbox = window.insert_hitbox(clip, HitboxBehavior::Normal);
 
     let ws = chrome.workspace.read(cx);
-    let items = ws.dockspace().items_in_root(floating.root);
+    let panel_lookup = |item| chrome.panel_for_chrome(item);
     let context = FloatingChromeContext {
         workspace: chrome.workspace.clone(),
         surface: chrome.surface,
         floating,
-        can_close: ws.can_close_scope(CloseScope::Root(floating.root), cx),
-        can_pop_out: ws.dockspace().policy().allow_multiview && ws.can_float_items(&items),
+        can_close: ws.can_close_scope_in_chrome(CloseScope::Root(floating.root), cx),
+        can_pop_out: ws
+            .dockspace()
+            .can_pop_out(DragSource::Floating(floating.id))
+            .is_ok(),
         can_dock_back: !ws.dockspace().policy().locked && ws.dockspace().policy().allow_docking,
-        lookup_panel: &|item| chrome.panels.get(&item).cloned(),
+        lookup_panel: &panel_lookup,
         border_width: chrome.floating_border_width,
     };
     let title = chrome
@@ -461,6 +490,7 @@ fn build_floating_layer(
     FloatingHitboxes {
         id: floating.id,
         frame_hitbox,
+        drop_hitbox,
         edge_hitboxes,
     }
 }
@@ -509,8 +539,14 @@ impl Element for DockspaceElement {
             window.set_focus_handle(focus_handle, cx);
         }
 
-        let (solved, chrome) = self.workspace.update(cx, |ws, cx| {
-            let solved = ws.solve_for_prepaint(self.surface, bounds, window, cx).ok();
+        let (instance, solved, chrome) = self.workspace.update(cx, |ws, cx| {
+            let instance = self
+                .instance
+                .or_else(|| ws.host_surface_instance(self.surface));
+            let solved = instance.and_then(|instance| {
+                ws.solve_for_prepaint(instance, bounds, self.focus_handle.as_ref(), window, cx)
+                    .ok()
+            });
             let panels = ws
                 .dockspace()
                 .all_items()
@@ -524,6 +560,7 @@ impl Element for DockspaceElement {
                 direction: ws.direction(),
                 skin: ws.skin(),
                 panels: Rc::new(panels),
+                detached_panel: ws.live_preview_entity(),
                 focused_node: ws.focused_node(self.surface),
                 hovered_tab: ws.hovered_tab(),
                 active_drag_source: ws.dockspace().active_drag_source(),
@@ -535,9 +572,10 @@ impl Element for DockspaceElement {
                     ws.dockspace().config().floating_border_width.max(0.0) as f32
                 ),
             };
-            (solved, chrome)
+            (instance.filter(|_| solved.is_some()), solved, chrome)
         });
 
+        let mut drop_hitboxes = Vec::new();
         let mut layers = Layers::default();
         let mut edge_handle_hitboxes = Vec::new();
         let mut floating_hitboxes = Vec::new();
@@ -546,6 +584,9 @@ impl Element for DockspaceElement {
         let skin = &chrome.skin;
 
         if let Some(layout) = solved {
+            // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
+            // any panel, skin, or overlay can occlude it.
+            drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
             let canvas_bg = div()
                 .size_full()
                 .bg(cx.theme().background)
@@ -573,7 +614,7 @@ impl Element for DockspaceElement {
                             surface: self.surface,
                             dock,
                             items: &items,
-                            lookup_panel: &|item| chrome.panels.get(&item).cloned(),
+                            lookup_panel: &|item| chrome.panel_for_chrome(item),
                         },
                         cx,
                     );
@@ -596,17 +637,12 @@ impl Element for DockspaceElement {
             }
 
             for floating in &layout.contained {
-                floating_hitboxes.push(build_floating_layer(
-                    &chrome,
-                    floating,
-                    &mut layers,
-                    window,
-                    cx,
-                ));
+                let floating = build_floating_layer(&chrome, floating, &mut layers, window, cx);
+                drop_hitboxes.push(floating.drop_hitbox.clone());
+                floating_hitboxes.push(floating);
             }
 
             if let Some(overlay) = &layout.overlay {
-                window.insert_hitbox(bounds, HitboxBehavior::BlockMouse);
                 let measured_tab_gap_x = overlay.tab_gap.and_then(|gap| {
                     layers
                         .geometry
@@ -634,19 +670,19 @@ impl Element for DockspaceElement {
             }
         }
 
-        // The surface's own floats and guides are part of the drop target. Root overlays
-        // paint above this hitbox, so checking it also works at a sampled cross-window point.
-        let drop_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let TreeGeometry {
             splitters,
             junctions,
             tab_bars,
         } = layers.geometry;
-        self.workspace.update(cx, |ws, _| {
-            ws.record_surface_hitboxes(self.surface, drop_hitbox.clone(), tab_bars);
-        });
+        if let Some(instance) = instance {
+            self.workspace.update(cx, |ws, _| {
+                ws.record_surface_hitboxes(instance, window, drop_hitboxes.clone(), tab_bars);
+            });
+        }
         DockspacePrepaintState {
-            drop_hitbox,
+            instance,
+            drop_hitboxes,
             children: layers.children,
             splitter_hitboxes: splitters,
             junction_hitboxes: junctions,
@@ -666,14 +702,20 @@ impl Element for DockspaceElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let surface = self.surface;
+        let Some(instance) = prepaint.instance else {
+            return;
+        };
+        let surface = instance.surface;
 
         // Register keyboard and modifier listeners BEFORE painting children so they attach to
         // `DockspaceElement`'s own ancestor dispatch node (where `self.focus_handle` was set in
         // `prepaint`), rather than whichever leaf child painted last.
         let ws_key = self.workspace.clone();
-        window.on_key_event(move |ev: &KeyDownEvent, phase, _window, cx| {
-            if phase == DispatchPhase::Capture && ev.keystroke.key == "escape" {
+        window.on_key_event(move |ev: &KeyDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && ev.keystroke.key == "escape"
+                && ws_key.read(cx).matches_window(instance, window)
+            {
                 let cancelled = ws_key.update(cx, DockWorkspace::cancel_active_gestures);
                 if cancelled {
                     cx.stop_propagation();
@@ -683,7 +725,9 @@ impl Element for DockspaceElement {
 
         let ws_mods = self.workspace.clone();
         window.on_modifiers_changed(move |ev: &ModifiersChangedEvent, window, cx| {
-            if ws_mods.read(cx).has_active_gesture() {
+            if ws_mods.read(cx).routes_gesture_to(instance)
+                && ws_mods.read(cx).matches_window(instance, window)
+            {
                 ws_mods.update(cx, |ws, cx| {
                     ws.handle_modifiers_changed(surface, ev.modifiers, window, cx);
                 });
@@ -693,15 +737,32 @@ impl Element for DockspaceElement {
         paint_children(&mut prepaint.children, window, cx);
         let (owns_active_gesture, active_cursor) = {
             let ws = self.workspace.read(cx);
-            let owns = ws.has_active_gesture() && ws.gesture_belongs_to(self.surface);
+            let owns = ws.owns_gesture(instance);
             let cursor = owns.then(|| ws.active_gesture_cursor()).flatten();
             (owns, cursor)
         };
+        if self
+            .workspace
+            .read(cx)
+            .gesture_capture_lost(instance, window)
+        {
+            let workspace = self.workspace.downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = workspace.update(cx, |ws, cx| {
+                    if ws.matches_window(instance, window)
+                        && ws.gesture_capture_lost(instance, window)
+                    {
+                        ws.cancel_active_gestures(cx);
+                    }
+                });
+            });
+        }
         // Anchor keyboard/modifier dispatch onto this surface during an active gesture when no
         // descendant panel is focused yet so Escape and live Shift/Alt modifiers always fire.
         if owns_active_gesture
             && let Some(focus_handle) = &self.focus_handle
-            && !focus_handle.contains_focused(window, cx)
+            && window.focused(cx).is_none()
+            && !window.has_active_prompt()
         {
             window.focus(focus_handle, cx);
         }
@@ -719,6 +780,16 @@ impl Element for DockspaceElement {
         let floats_down = prepaint.floating_hitboxes.clone();
 
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+            if !ws_down.read(cx).matches_window(instance, window) {
+                return;
+            }
+            if phase == DispatchPhase::Capture && ws_down.read(cx).has_active_gesture() {
+                ws_down.update(cx, DockWorkspace::cancel_active_gestures);
+                if ev.button != MouseButton::Left {
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
                 return;
             }
@@ -821,11 +892,11 @@ impl Element for DockspaceElement {
 
         // Capture-phase Scroll & Pinch guards during active drag/resize (prevents underlying canvas scroll/zoom!).
         let ws_scroll = self.workspace.clone();
-        window.on_mouse_event(move |_ev: &ScrollEvent, phase, _window, cx| {
+        window.on_mouse_event(move |_ev: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture {
                 let active = {
                     let ws = ws_scroll.read(cx);
-                    ws.is_dragging() || ws.is_resizing()
+                    ws.matches_window(instance, window) && (ws.is_dragging() || ws.is_resizing())
                 };
                 if active {
                     cx.stop_propagation();
@@ -834,11 +905,11 @@ impl Element for DockspaceElement {
         });
 
         let ws_pinch = self.workspace.clone();
-        window.on_mouse_event(move |_ev: &PinchEvent, phase, _window, cx| {
+        window.on_mouse_event(move |_ev: &PinchEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture {
                 let active = {
                     let ws = ws_pinch.read(cx);
-                    ws.is_dragging() || ws.is_resizing()
+                    ws.matches_window(instance, window) && (ws.is_dragging() || ws.is_resizing())
                 };
                 if active {
                     cx.stop_propagation();
@@ -850,24 +921,31 @@ impl Element for DockspaceElement {
         let junctions_move = prepaint.junction_hitboxes.clone();
         let splitters_move = prepaint.splitter_hitboxes.clone();
         let edges_move = prepaint.edge_handle_hitboxes.clone();
-        let hitbox_move = prepaint.drop_hitbox.clone();
+        let hitbox_move = prepaint.drop_hitboxes.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture {
                 return;
             }
             let pos = ev.position;
             let ws = ws_move.read(cx);
-            if ws.has_active_gesture() && !ws.gesture_belongs_to(surface) {
+            if !ws.matches_window(instance, window)
+                || (ws.has_active_gesture() && !ws.routes_gesture_to(instance))
+            {
                 return;
             }
-            if ws.has_active_gesture() && ev.pressed_button != Some(MouseButton::Left) {
-                ws_move.update(cx, |ws, cx| {
-                    ws.cancel_active_gestures(cx);
-                });
+            if ws.routes_gesture_to(instance)
+                && (ev.pressed_button != Some(MouseButton::Left)
+                    || ws.gesture_capture_lost(instance, window))
+            {
+                if ws.owns_gesture(instance) {
+                    ws_move.update(cx, DockWorkspace::cancel_active_gestures);
+                }
                 return;
             }
 
-            let surface_unoccluded = hitbox_move.is_hovered_at(pos, window);
+            let surface_unoccluded = hitbox_move
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(pos, window));
             let (hovered_splitter, hovered_junction, hovered_edge) = if surface_unoccluded {
                 let hovered_junction = junctions_move
                     .iter()
@@ -905,8 +983,21 @@ impl Element for DockspaceElement {
             });
         });
 
+        let ws_exit = self.workspace.clone();
+        window.on_mouse_event(move |ev: &MouseExitEvent, phase, window, cx| {
+            let ws = ws_exit.read(cx);
+            if phase == DispatchPhase::Capture
+                && ws.owns_gesture(instance)
+                && ws.matches_window(instance, window)
+                && (ev.pressed_button != Some(MouseButton::Left)
+                    || ws.gesture_capture_lost(instance, window))
+            {
+                ws_exit.update(cx, DockWorkspace::cancel_active_gestures);
+            }
+        });
+
         let ws_up = self.workspace.clone();
-        let hitbox_up = prepaint.drop_hitbox.clone();
+        let hitbox_up = prepaint.drop_hitboxes.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
             // Listen in Capture so child buttons calling `stop_propagation()` inside custom headers
             // can never strand `pending_drag` or an active drag/resize gesture.
@@ -916,14 +1007,16 @@ impl Element for DockspaceElement {
             let (has_gesture, was_active_drag_or_resize) = {
                 let ws = ws_up.read(cx);
                 (
-                    ws.has_active_gesture() && ws.gesture_belongs_to(surface),
+                    ws.routes_gesture_to(instance) && ws.matches_window(instance, window),
                     ws.dockspace().is_dragging() || ws.dockspace().is_resizing(),
                 )
             };
             if !has_gesture {
                 return;
             }
-            if ev.button != MouseButton::Left {
+            if ev.button != MouseButton::Left
+                || ws_up.read(cx).gesture_capture_lost(instance, window)
+            {
                 // Non-left mouse release (e.g. right/middle click) cancels active gesture cleanly.
                 ws_up.update(cx, |ws, cx| {
                     let _ = ws.cancel_active_gestures(cx);
@@ -934,7 +1027,9 @@ impl Element for DockspaceElement {
                 return;
             }
             let pos = ev.position;
-            let surface_unoccluded = hitbox_up.is_hovered_at(pos, window);
+            let surface_unoccluded = hitbox_up
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(pos, window));
             ws_up.update(cx, |ws, cx| {
                 ws.handle_pointer_up(surface, pos, ev.modifiers, surface_unoccluded, window, cx);
             });

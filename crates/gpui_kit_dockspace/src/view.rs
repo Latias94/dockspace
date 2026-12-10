@@ -1,93 +1,72 @@
-//! Mountable GPUI surface views (`DockSurfaceView` for main/pop-out windows,
-//! and `ProvisionalDragView` for translucent live tear-off previews).
+//! Mountable GPUI views for durable dock surfaces and tear-off previews.
 
-use dockspace::{
-    DragSource, PhysicalRect, SurfaceId, SurfaceKind, ViewportPlacement, ViewportWindowState,
-};
+use dockspace::{DragSource, ItemId, SurfaceId};
 use gpui::{
     Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, WindowId, div,
 };
 
 use crate::element::DockspaceElement;
-use crate::multiview_bridge::viewport_placement;
-#[cfg(feature = "native-multiview")]
-use crate::multiview_bridge::{configure_provisional_window, move_window, set_window_visible};
 use crate::panel::DockPanelHandle;
 use crate::skin::ProvisionalGhostContext;
-use crate::workspace::DockWorkspace;
+use crate::workspace::{DockWorkspace, SurfaceInstance};
 
-/// Mountable GPUI view rendering one [`SurfaceId`] (main window or OS pop-out window)
-/// of a [`DockWorkspace`].
+/// Mountable GPUI view rendering one [`SurfaceId`] of a [`DockWorkspace`].
 ///
-/// Subscribes to [`DockWorkspace`] observations so layout edits, tab selections,
-/// and cross-window drags stay synchronized across all open windows automatically,
-/// and observes window activation so active gestures cancel cleanly if the window loses focus.
+/// Subscribes to workspace updates so layout edits, selections, and cross-window drags stay
+/// synchronized across open windows.
 pub struct DockSurfaceView {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
+    instance: Option<SurfaceInstance>,
     focus_handle: FocusHandle,
     _subscription: Subscription,
-    window_subscriptions: Option<(WindowId, Subscription, Subscription)>,
-    last_viewport_placement: Option<ViewportPlacement>,
+    window_subscriptions: Option<(WindowId, Subscription, Subscription, Subscription)>,
 }
 
 impl DockSurfaceView {
-    /// Creates a new surface view bound to `workspace` and `surface`.
+    /// Creates a host view for the workspace's primary surface. For pop-outs, wrap the view
+    /// supplied by [`crate::PopOutWindowCustomizer`] instead.
     #[must_use]
     pub fn new(
         workspace: Entity<DockWorkspace>,
         surface: SurfaceId,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscription = cx.observe(&workspace, |_, _, cx| {
-            cx.notify();
-        });
+        let instance = workspace.update(cx, |ws, _| ws.host_surface_instance(surface));
+        Self::build(workspace, surface, instance, cx)
+    }
+
+    pub(crate) fn new_for_instance(
+        workspace: Entity<DockWorkspace>,
+        instance: SurfaceInstance,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(workspace, instance.surface, Some(instance), cx)
+    }
+
+    fn build(
+        workspace: Entity<DockWorkspace>,
+        surface: SurfaceId,
+        instance: Option<SurfaceInstance>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
         Self {
             workspace,
             surface,
+            instance,
             focus_handle: cx.focus_handle().tab_stop(false),
             _subscription: subscription,
             window_subscriptions: None,
-            last_viewport_placement: None,
         }
     }
 
-    fn record_viewport_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .workspace
-            .read(cx)
-            .dockspace()
-            .surface_kind(self.surface)
-            != Some(SurfaceKind::PopOut)
-        {
-            return;
-        }
-        let Some(placement) = viewport_placement(window) else {
-            // Minimized / iconified window: keep the previously recorded normal placement untouched.
-            return;
-        };
-        #[cfg(not(feature = "native-multiview"))]
-        let placement = {
-            let mut p = placement;
-            if p.state == ViewportWindowState::Maximized
-                && let Some(prev) = self.last_viewport_placement
-                && prev.state == ViewportWindowState::Normal
-            {
-                p.bounds = prev.bounds;
-            }
-            p
-        };
-        #[cfg(feature = "native-multiview")]
-        let _ = ViewportWindowState::Normal;
-        if self.last_viewport_placement != Some(placement) {
-            let result = self.workspace.update(cx, |ws, _| {
-                ws.dockspace_mut()
-                    .record_viewport_placement(self.surface, placement)
+    fn record_viewport_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(instance) = self.instance {
+            self.workspace.update(cx, |ws, cx| {
+                ws.observe_window_placement(instance, window, cx);
             });
-            if result.is_ok() {
-                self.last_viewport_placement = Some(placement);
-            }
         }
     }
 
@@ -106,142 +85,121 @@ impl DockSurfaceView {
 
 impl Render for DockSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(instance) = self
+            .instance
+            .filter(|&instance| self.workspace.read(cx).live_surface_instance(instance))
+        else {
+            return div().size_full();
+        };
         let window_id = window.window_handle().window_id();
         if self
             .window_subscriptions
             .as_ref()
-            .is_none_or(|(id, _, _)| *id != window_id)
+            .is_none_or(|(id, ..)| *id != window_id)
         {
-            let ws = self.workspace.clone();
-            let surface = self.surface;
-            let activation = cx.observe_window_activation(window, move |_, window, cx| {
+            let registered = self.workspace.update(cx, |ws, _| {
+                ws.register_from_window(instance, window).is_some()
+            });
+            if !registered {
+                return div().size_full();
+            }
+            let activation = cx.observe_window_activation(window, move |view, window, cx| {
                 if !window.is_window_active() {
-                    ws.update(cx, |ws, cx| {
-                        ws.handle_window_deactivated(surface, cx);
+                    view.workspace.update(cx, |ws, cx| {
+                        ws.handle_window_deactivated(instance, window, cx);
                     });
                 }
             });
-            let bounds = cx.observe_window_bounds(window, Self::record_viewport_bounds);
-            self.window_subscriptions = Some((window_id, activation, bounds));
-            self.last_viewport_placement = None;
-            self.record_viewport_bounds(window, cx);
+            let bounds = cx.observe_window_bounds(window, Self::record_viewport_placement);
+            let visibility = cx.observe_window_visibility(window, |view, _, window, cx| {
+                view.record_viewport_placement(window, cx);
+            });
+            self.window_subscriptions = Some((window_id, activation, bounds, visibility));
+            self.record_viewport_placement(window, cx);
         }
 
-        // Do NOT attach `.track_focus(...)` to the outer `div()`: `Div::track_focus` installs an
-        // automatic mouse-down focus handler that would steal focus from a focused child panel on
-        // empty tab-bar clicks. Instead `DockspaceElement` passively registers `self.focus_handle`
-        // via `Window::set_focus_handle` and focuses it only during gestures when no child has focus.
+        // DockspaceElement registers the focus scope passively. A Div tracking focus would take
+        // focus from a child panel on mouse-down in empty tab chrome.
         div().size_full().child(
             DockspaceElement::new(self.workspace.clone(), self.surface)
+                .with_surface_instance(instance)
                 .with_focus_handle(self.focus_handle.clone()),
         )
     }
 }
 
-/// Lightweight translucent preview view mounted inside a provisional tear-off OS window
-/// while dragging a tab or group across the desktop.
+/// Non-activating tear-off ghost mounted in its own OS window.
 pub(crate) struct ProvisionalDragView {
     workspace: Entity<DockWorkspace>,
-    surface: SurfaceId,
-    outer_bounds: PhysicalRect,
+    instance: SurfaceInstance,
     title: SharedString,
     source: Option<DragSource>,
-    panel: Option<DockPanelHandle>,
-    visible: bool,
-    passthrough: bool,
-    configured: bool,
+    panel: Option<(ItemId, DockPanelHandle)>,
+    _subscription: Subscription,
 }
 
 impl ProvisionalDragView {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         workspace: Entity<DockWorkspace>,
-        surface: SurfaceId,
-        outer_bounds: PhysicalRect,
+        instance: SurfaceInstance,
         title: SharedString,
         source: Option<DragSource>,
-        panel: Option<DockPanelHandle>,
+        panel: Option<(ItemId, DockPanelHandle)>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
         Self {
             workspace,
-            surface,
-            outer_bounds,
+            instance,
             title,
             source,
             panel,
-            visible: true,
-            passthrough: false,
-            configured: false,
+            _subscription: subscription,
         }
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) const fn requested_state(&self) -> (bool, bool) {
-        (self.visible, self.passthrough)
-    }
-
-    fn configure(&mut self, window: &Window) {
-        if self.passthrough && !self.configured {
-            #[cfg(feature = "native-multiview")]
-            {
-                self.configured =
-                    configure_provisional_window(window, self.outer_bounds, self.visible);
-            }
-            #[cfg(not(feature = "native-multiview"))]
-            let _ = window;
-        }
-    }
-
-    pub(crate) fn move_to(&mut self, bounds: PhysicalRect, window: &Window) {
-        self.outer_bounds = bounds;
-        #[cfg(feature = "native-multiview")]
-        if self.configured {
-            move_window(window, bounds);
-        }
-        self.configure(window);
-    }
-
-    pub(crate) fn set_visible(&mut self, visible: bool, window: &Window, cx: &mut Context<Self>) {
-        self.visible = visible;
-        #[cfg(feature = "native-multiview")]
-        if self.configured {
-            set_window_visible(window, visible);
-        }
-        self.configure(window);
-        cx.notify();
-    }
-
-    pub(crate) fn set_passthrough(
-        &mut self,
-        passthrough: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.passthrough = passthrough;
-        if !passthrough && self.configured {
-            #[cfg(feature = "native-multiview")]
-            set_window_visible(window, false);
-            self.configured = false;
-        }
-        self.configure(window);
-        cx.notify();
     }
 }
 
 impl Render for ProvisionalDragView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.configure(window);
-        if self.visible && self.configured {
-            self.workspace.read(cx).skin().render_provisional_ghost(
-                ProvisionalGhostContext {
-                    surface: self.surface,
-                    title: &self.title,
-                    source: self.source,
-                    panel: self.panel.clone(),
-                },
-                cx,
-            )
-        } else {
-            div().size_full().into_any_element()
+        let instance = self.instance;
+        if !self.workspace.read(cx).ghost_is_visible(instance, window) {
+            return div().size_full().into_any_element();
         }
+        let preview = self.panel.as_ref().and_then(|(item, panel)| {
+            let item = *item;
+            let view = panel.view();
+            let entity = view.entity_id();
+            if let Some(preview) = panel.render_drag_preview(window, cx) {
+                let workspace = self.workspace.downgrade();
+                cx.defer(move |cx| {
+                    if let Some(workspace) = workspace.upgrade() {
+                        DockWorkspace::restore_custom_preview_source(
+                            &workspace, instance, item, entity, cx,
+                        );
+                    }
+                });
+                return Some(preview);
+            }
+            if self.workspace.read(cx).live_preview_ready(instance, entity) {
+                return Some(view.into_any_element());
+            }
+            let workspace = self.workspace.downgrade();
+            let panel = panel.clone();
+            cx.defer(move |cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    DockWorkspace::request_live_preview(&workspace, instance, item, &panel, cx);
+                }
+            });
+            None
+        });
+        self.workspace.read(cx).skin().render_provisional_ghost(
+            ProvisionalGhostContext {
+                surface: instance.surface,
+                title: &self.title,
+                source: self.source,
+                preview,
+            },
+            cx,
+        )
     }
 }

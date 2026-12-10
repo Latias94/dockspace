@@ -244,6 +244,8 @@ pub struct TabBarRenderContext<'a> {
     pub active_panel: Option<DockPanelHandle>,
     /// Lookup helper for resolving any item's panel handle.
     pub lookup_panel: &'a dyn Fn(ItemId) -> Option<DockPanelHandle>,
+    /// Last known title of a panel currently mounted only in a tear-off ghost.
+    pub detached_panel_title: Option<(ItemId, SharedString)>,
     /// Unified closeability predicate combining core [`dockspace::ClosePolicy`] and [`crate::DockPanel::closable`].
     pub can_close_member: &'a dyn Fn(TabKey) -> bool,
     /// Whether the member and all of its items can be dragged.
@@ -258,6 +260,8 @@ pub struct TabBarRenderContext<'a> {
     pub can_drag_group: bool,
     /// Unified zoomability flag combining core policy and [`crate::DockPanel::zoomable`].
     pub can_zoom_container: bool,
+    /// Whether the surface is currently zoomed and can return to its normal layout.
+    pub can_unzoom: bool,
     /// Whether this tab container currently holds active keyboard/workspace focus on its surface.
     pub is_focused_container: bool,
     /// Tab key currently hovered inside this container, if any.
@@ -333,8 +337,8 @@ pub struct ProvisionalGhostContext<'a> {
     pub title: &'a str,
     /// Source being dragged, if still available.
     pub source: Option<DragSource>,
-    /// Registered panel when the payload is a single item.
-    pub panel: Option<DockPanelHandle>,
+    /// Standalone or exclusively mounted live content for a single-panel payload.
+    pub preview: Option<AnyElement>,
 }
 
 /// Pluggable chrome renderer for `gpui_kit_dockspace`.
@@ -518,6 +522,20 @@ pub trait DockChromeSkin: 'static {
         GpuiKitDockSkin::default().render_overlay(ctx, window, cx)
     }
 
+    /// Renders the pane slot while its live view is mounted in a tear-off window.
+    fn render_dragging_out(&self, cx: &App) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().muted_foreground)
+            .child("Dragging out…")
+            .into_any_element()
+    }
+
     /// Renders the translucent content of a provisional tear-off window.
     fn render_provisional_ghost(&self, ctx: ProvisionalGhostContext<'_>, cx: &App) -> AnyElement {
         GpuiKitDockSkin::default().render_provisional_ghost(ctx, cx)
@@ -541,6 +559,8 @@ pub struct DockSkinLabels {
     pub close_tab: SharedString,
     /// Context-menu action to close sibling tabs (`Close Other Tabs`).
     pub close_other_tabs: SharedString,
+    /// Label for closing tabs visually to the right of the current tab.
+    pub close_tabs_to_right: SharedString,
     /// Tooltip for the overflow tab-list dropdown (`List Tabs`).
     pub list_tabs: SharedString,
     /// Tooltip to dock a contained floating window back into layout (`Dock into Layout (or Alt+Drag)`).
@@ -587,6 +607,7 @@ impl Default for DockSkinLabels {
             pop_out_to_os_window: "Pop Out to OS Window".into(),
             close_tab: "Close Tab".into(),
             close_other_tabs: "Close Other Tabs".into(),
+            close_tabs_to_right: "Close Tabs to the Right".into(),
             list_tabs: "List Tabs".into(),
             dock_back: "Dock into Layout (or Alt+Drag)".into(),
             dock_back_to_main: "Dock Back to Main Window".into(),
@@ -750,48 +771,26 @@ impl GpuiKitDockSkin {
         self
     }
 
-    fn tab_label(
-        &self,
-        member: &TabMemberInfo,
-        lookup_panel: &dyn Fn(ItemId) -> Option<DockPanelHandle>,
-        window: &Window,
-        cx: &App,
-    ) -> AnyElement {
-        match member.key {
-            TabKey::Item(item_id) => lookup_panel(item_id).map_or_else(
-                || {
-                    SharedString::from(format!(
-                        "{}{}",
-                        self.labels.default_panel_prefix,
-                        item_id.get()
-                    ))
-                    .into_any_element()
-                },
-                |h| h.title(window, cx),
-            ),
-            TabKey::Layout(node_id) => {
-                SharedString::from(member.layout_title.clone().unwrap_or_else(|| {
-                    format!("{}{}", self.labels.default_group_prefix, node_id.get())
-                }))
-                .into_any_element()
-            }
-        }
-    }
-
     fn tab_plain_title(
         &self,
         member: &TabMemberInfo,
-        lookup_panel: &dyn Fn(ItemId) -> Option<DockPanelHandle>,
+        panel: Option<&DockPanelHandle>,
+        detached: Option<&(ItemId, SharedString)>,
         cx: &App,
     ) -> SharedString {
         match member.key {
-            TabKey::Item(item_id) => lookup_panel(item_id).map_or_else(
+            TabKey::Item(item_id) => panel.map_or_else(
                 || {
-                    SharedString::from(format!(
-                        "{}{}",
-                        self.labels.default_panel_prefix,
-                        item_id.get()
-                    ))
+                    detached.filter(|(item, _)| *item == item_id).map_or_else(
+                        || {
+                            SharedString::from(format!(
+                                "{}{}",
+                                self.labels.default_panel_prefix,
+                                item_id.get()
+                            ))
+                        },
+                        |(_, title)| title.clone(),
+                    )
                 },
                 |h| h.title_text(cx),
             ),
@@ -1259,9 +1258,14 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 };
                 (
                     key,
-                    self.tab_plain_title(member, ctx.lookup_panel, cx),
+                    self.tab_plain_title(
+                        member,
+                        panel.as_ref(),
+                        ctx.detached_panel_title.as_ref(),
+                        cx,
+                    ),
                     (ctx.can_close_member)(key),
-                    !ctx.tabs.is_floating && (ctx.can_float_member)(key),
+                    (ctx.can_float_member)(key),
                     (ctx.can_pop_out_member)(key),
                     panel,
                 )
@@ -1273,7 +1277,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let labels_ctx = self.labels.clone();
             let can_zoom_ctx = ctx.can_zoom_container;
             let can_dock_surface_back_ctx = ctx.can_dock_surface_back;
-            let is_zoomed_ctx = ctx.tabs.is_zoomed;
+            let is_zoomed_ctx = ctx.can_unzoom;
             let metas_ctx = tab_metas.clone();
             bar = bar.context_menu(move |tab_idx, mut menu, window, cx| {
                 let Some((key, _, can_close, can_float, can_pop_out, panel)) =
@@ -1320,6 +1324,22 @@ impl DockChromeSkin for GpuiKitDockSkin {
                             move |_, window, cx| {
                                 ws.update(cx, |ws, cx| {
                                     ws.close_other_tabs(node_id, key, window, cx);
+                                });
+                            },
+                        ),
+                    );
+                }
+                let has_right_closable = metas_ctx
+                    .iter()
+                    .enumerate()
+                    .any(|(ix, meta)| meta.2 && if gpui_rtl { ix < tab_idx } else { ix > tab_idx });
+                if has_right_closable {
+                    let ws = ws_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(labels_ctx.close_tabs_to_right.clone()).on_click(
+                            move |_, window, cx| {
+                                ws.update(cx, |ws, cx| {
+                                    ws.close_tabs_to_right(node_id, key, window, cx);
                                 });
                             },
                         ),
@@ -1401,7 +1421,10 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 ctx.active_drag_source,
                 Some(DragSource::Tab { tabs, key: k }) if tabs == node_id && k == key
             ) || ctx.active_drag_source == Some(DragSource::Tabs(node_id));
-            let title_el = self.tab_label(member, ctx.lookup_panel, window, cx);
+            let title_el = panel_handle.as_ref().map_or_else(
+                || plain_title.clone().into_any_element(),
+                |panel| panel.title(window, cx),
+            );
             let tab_icon = match key {
                 TabKey::Item(_) => panel_handle.as_ref().and_then(|h| h.tab_icon(cx)),
                 TabKey::Layout(_) => {
@@ -1606,9 +1629,9 @@ impl DockChromeSkin for GpuiKitDockSkin {
             );
         }
 
-        if self.show_zoom_button && ctx.can_zoom_container {
+        if (self.show_zoom_button || ctx.can_unzoom) && ctx.can_zoom_container {
             let ws_zoom = ctx.workspace.clone();
-            let is_zoomed = ctx.tabs.is_zoomed;
+            let is_zoomed = ctx.can_unzoom;
             let tooltip = if is_zoomed {
                 self.labels.restore_layout.clone()
             } else {
@@ -1639,7 +1662,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
         {
             let workspace = ctx.workspace.clone();
             let can_close = (ctx.can_close_member)(key);
-            let can_float = !ctx.tabs.is_floating && (ctx.can_float_member)(key);
+            let can_float = (ctx.can_float_member)(key);
             let can_pop_out = (ctx.can_pop_out_member)(key);
             let can_dock_surface_back = ctx.can_dock_surface_back;
             let panel = ctx.active_panel.clone();
@@ -1727,10 +1750,10 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let title = ctx
                 .tabs
                 .selected
-                .and_then(|key| visible_members.iter().find(|(_, member)| member.key == key))
+                .and_then(|key| tab_metas.iter().find(|(member, ..)| *member == key))
                 .map_or_else(
                     || format!("{}{}", self.labels.default_group_prefix, node_id.get()).into(),
-                    |(_, member)| self.tab_plain_title(member, ctx.lookup_panel, cx),
+                    |(_, title, ..)| title.clone(),
                 );
             bar = bar.last_empty_space(
                 div()
@@ -2188,7 +2211,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     ),
             );
 
-        if let Some(panel) = ctx.panel {
+        if let Some(preview) = ctx.preview {
             root = root
                 .child(
                     div()
@@ -2196,7 +2219,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(panel.view()),
+                        .child(preview),
                 )
                 .child(
                     h_flex()

@@ -1,8 +1,7 @@
 //! Multi-window registry and optional `dockspace_os` live tear-off bridge.
 //!
 //! Native OS window handles are NEVER cached as raw pointers across frames. Instead, this registry
-//! stores GPUI's [`AnyWindowHandle`] + [`WindowId`] and borrows a lifetime-bound
-//! [`raw_window_handle::WindowHandle`] on demand inside a live `AnyWindowHandle::update` call.
+//! stores GPUI window identities and borrows native handles on demand from a live window.
 
 use std::collections::BTreeMap;
 #[cfg(feature = "native-multiview")]
@@ -11,14 +10,16 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "native-multiview")]
-use dockspace::{DesktopDragInput, MonitorWorkArea, PhysicalSize, ScaleFactor, ViewportSnapshot};
 use dockspace::{
-    LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, SurfaceId, ViewportCoordinateSpace,
+    DesktopDragInput, MonitorWorkArea, PhysicalSize, ScaleFactor, SurfaceId, ViewportSnapshot,
+};
+use dockspace::{
+    LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, ViewportCoordinateSpace,
     ViewportPlacement, ViewportWindowState,
 };
 use gpui::{
-    AnyWindowHandle, App, Bounds, DisplayId, Hitbox, Pixels, Size, WeakEntity, Window,
-    WindowBounds, WindowId, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, App, Bounds, DisplayId, FocusHandle, Hitbox, Pixels, Size, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions, point, px, size,
 };
 #[cfg(feature = "native-multiview")]
 use raw_window_handle::{HasWindowHandle, WindowHandle};
@@ -26,7 +27,7 @@ use raw_window_handle::{HasWindowHandle, WindowHandle};
 #[cfg(feature = "native-multiview")]
 use dockspace_os::{NativeMonitor, NativeWindowKey, NativeWindowState};
 
-use crate::view::ProvisionalDragView;
+use crate::workspace::SurfaceInstance;
 
 #[cfg(not(feature = "native-multiview"))]
 #[derive(Clone, Copy)]
@@ -35,215 +36,96 @@ struct NativeMonitor {
     work_area: dockspace::MonitorWorkArea,
 }
 
-/// Live OS window metadata tracked per logical [`SurfaceId`].
-#[derive(Clone, Debug)]
+/// Live window metadata keyed by the exact surface incarnation. Retiring a logical surface
+/// leaves its record here until GPUI reports that the corresponding window has closed.
 pub(crate) struct SurfaceWindowRecord {
     pub(crate) handle: AnyWindowHandle,
-    pub(crate) window_id: WindowId,
     #[cfg(feature = "native-multiview")]
-    pub(crate) native_key: Option<NativeWindowKey>,
-    /// Element bounds inside the window in window-local GPUI pixels.
+    native_key: Option<NativeWindowKey>,
     pub(crate) element_bounds: Bounds<Pixels>,
-    /// Last reported window scale factor (`1.0` = 96 DPI, `2.0` = Retina).
-    pub(crate) scale_factor: f64,
-    /// Whether this window is a transient non-activating tear-off ghost.
-    pub(crate) provisional: Option<WeakEntity<ProvisionalDragView>>,
-    /// Hitbox above the surface's own chrome and below window-level overlays.
-    pub(crate) drop_hitbox: Option<Hitbox>,
-    /// Whether this window was focused on the latest frame.
-    pub(crate) is_focused: bool,
-    /// Most recent durable placement applied programmatically to this live window (e.g. via
-    /// `UpdateSurfacePlacement` or `MoveSurface`).
-    pub(crate) last_applied_placement: Option<ViewportPlacement>,
+    #[cfg(feature = "native-multiview")]
+    scale_factor: f64,
+    pub(crate) drop_hitboxes: Vec<Hitbox>,
+    pub(crate) focus_scope: Option<FocusHandle>,
+    #[cfg(feature = "native-multiview")]
+    is_focused: bool,
 }
 
-/// Snapshot used by `sample_desktop_drag` so no borrow of `SurfaceWindowRegistry` is held
-/// across `AnyWindowHandle::update`.
+/// Snapshot used by `sample_desktop_drag` to probe windows independently of registration changes.
 #[cfg(feature = "native-multiview")]
-#[derive(Clone, Debug)]
 pub(crate) struct SurfaceWindowSnapshot {
-    pub(crate) surface: SurfaceId,
-    pub(crate) handle: AnyWindowHandle,
-    pub(crate) window_id: WindowId,
-    pub(crate) native_key: Option<NativeWindowKey>,
-    pub(crate) element_bounds: Bounds<Pixels>,
-    pub(crate) scale_factor: f64,
-    pub(crate) is_provisional: bool,
-    pub(crate) is_focused: bool,
+    surface: SurfaceId,
+    handle: AnyWindowHandle,
+    window_id: WindowId,
+    native_key: Option<NativeWindowKey>,
+    element_bounds: Bounds<Pixels>,
+    scale_factor: f64,
+    is_provisional: bool,
+    is_focused: bool,
 }
 
-/// Tracks every open GPUI window (main, pop-out, and provisional tear-off) bound to a [`crate::DockWorkspace`].
 #[derive(Default)]
 pub(crate) struct SurfaceWindowRegistry {
-    pub(crate) windows: BTreeMap<SurfaceId, SurfaceWindowRecord>,
+    pub(crate) windows: BTreeMap<SurfaceInstance, SurfaceWindowRecord>,
 }
 
 impl SurfaceWindowRegistry {
     pub(crate) fn register_from_window(
         &mut self,
-        surface: SurfaceId,
+        instance: SurfaceInstance,
         window: &Window,
-        element_bounds: Bounds<Pixels>,
-    ) {
+    ) -> Option<&mut SurfaceWindowRecord> {
         let handle = window.window_handle();
-        let window_id = handle.window_id();
-        #[cfg(feature = "native-multiview")]
-        let native_key = native_window_key(window);
-        let scale_factor = f64::from(window.scale_factor()).max(0.25);
-        let is_focused = window.is_window_active();
-
         let entry = self
             .windows
-            .entry(surface)
+            .entry(instance)
             .or_insert_with(|| SurfaceWindowRecord {
                 handle,
-                window_id,
                 #[cfg(feature = "native-multiview")]
-                native_key,
-                element_bounds,
-                scale_factor,
-                provisional: None,
-                drop_hitbox: None,
-                is_focused,
-                last_applied_placement: None,
-            });
-        if entry.window_id != window_id {
-            entry.drop_hitbox = None;
-            entry.provisional = None;
-        }
-        entry.handle = handle;
-        entry.window_id = window_id;
-        #[cfg(feature = "native-multiview")]
-        {
-            entry.native_key = native_key;
-        }
-        entry.element_bounds = element_bounds;
-        entry.scale_factor = scale_factor;
-        entry.is_focused = is_focused;
-    }
-
-    /// Initializes a window record after `open_window` returns WITHOUT overwriting first-frame
-    /// metadata already recorded during GPUI's initial `window.draw(cx)` for the same `WindowId`.
-    pub(crate) fn insert_opened(
-        &mut self,
-        surface: SurfaceId,
-        handle: AnyWindowHandle,
-        provisional: Option<WeakEntity<ProvisionalDragView>>,
-        cx: &mut App,
-    ) {
-        let window_id = handle.window_id();
-        #[cfg(feature = "native-multiview")]
-        let native_key = handle
-            .update(cx, |_, window, _| native_window_key(window))
-            .ok()
-            .flatten();
-        #[cfg(not(feature = "native-multiview"))]
-        let _ = cx;
-        if let Some(existing) = self.windows.get_mut(&surface)
-            && existing.window_id == window_id
-        {
-            existing.handle = handle;
-            existing.provisional = provisional;
-            #[cfg(feature = "native-multiview")]
-            {
-                existing.native_key = native_key;
-            }
-            return;
-        }
-        let is_focused = provisional.is_none();
-        self.windows.insert(
-            surface,
-            SurfaceWindowRecord {
-                handle,
-                window_id,
-                #[cfg(feature = "native-multiview")]
-                native_key,
+                native_key: native_window_key(window),
                 element_bounds: Bounds::default(),
-                scale_factor: 1.0,
-                provisional,
-                drop_hitbox: None,
-                is_focused,
-                last_applied_placement: None,
-            },
-        );
-    }
-
-    pub(crate) fn set_last_applied_placement(
-        &mut self,
-        surface: SurfaceId,
-        placement: ViewportPlacement,
-    ) {
-        if let Some(rec) = self.windows.get_mut(&surface) {
-            rec.last_applied_placement = Some(placement);
+                #[cfg(feature = "native-multiview")]
+                scale_factor: f64::from(window.scale_factor()).max(0.25),
+                drop_hitboxes: Vec::new(),
+                focus_scope: None,
+                #[cfg(feature = "native-multiview")]
+                is_focused: window.is_window_active(),
+            });
+        if entry.handle.window_id() != handle.window_id() {
+            return None;
         }
-    }
-
-    /// Removes and returns handles for all tracked non-primary (pop-out & provisional) windows.
-    pub(crate) fn drain_non_primary_handles(&mut self, primary: SurfaceId) -> Vec<AnyWindowHandle> {
-        let keys: Vec<SurfaceId> = self
-            .windows
-            .keys()
-            .copied()
-            .filter(|&surface| surface != primary)
-            .collect();
-        keys.into_iter()
-            .filter_map(|surface| self.windows.remove(&surface).map(|r| r.handle))
-            .collect()
-    }
-
-    pub(crate) fn remove(&mut self, surface: SurfaceId) -> Option<SurfaceWindowRecord> {
-        self.windows.remove(&surface)
-    }
-
-    /// Removes all entries bound to `window_id` (invoked by `cx.on_window_closed`), preventing
-    /// stale window destruction from ever leaving dead handles or clobbering newer windows.
-    pub(crate) fn remove_by_window_id(&mut self, window_id: WindowId) -> Vec<SurfaceId> {
-        let matched: Vec<SurfaceId> = self
-            .windows
-            .iter()
-            .filter_map(|(&surface, rec)| (rec.window_id == window_id).then_some(surface))
-            .collect();
-        for surface in &matched {
-            self.windows.remove(surface);
+        #[cfg(feature = "native-multiview")]
+        {
+            entry.scale_factor = f64::from(window.scale_factor()).max(0.25);
+            entry.is_focused = window.is_window_active();
         }
-        matched
+        Some(entry)
     }
 
-    pub(crate) fn get(&self, surface: SurfaceId) -> Option<&SurfaceWindowRecord> {
-        self.windows.get(&surface)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.windows.len()
-    }
-
-    pub(crate) fn contains_window(&self, window_id: WindowId) -> bool {
-        self.windows.values().any(|rec| rec.window_id == window_id)
-    }
-
-    pub(crate) fn surface_for_window(&self, window_id: WindowId) -> Option<SurfaceId> {
-        self.windows
-            .iter()
-            .find_map(|(&surface, rec)| (rec.window_id == window_id).then_some(surface))
-    }
-
-    pub(crate) fn all_window_handles(&self) -> Vec<AnyWindowHandle> {
-        self.windows.values().map(|r| r.handle).collect()
+    pub(crate) fn instance_for_window(&self, window_id: WindowId) -> Option<SurfaceInstance> {
+        self.windows.iter().find_map(|(&instance, record)| {
+            (record.handle.window_id() == window_id).then_some(instance)
+        })
     }
 
     #[cfg(feature = "native-multiview")]
-    pub(crate) fn snapshot_for_drag(&self) -> Vec<SurfaceWindowSnapshot> {
+    pub(crate) fn snapshot_for_drag(
+        &self,
+        mut classify: impl FnMut(SurfaceInstance) -> Option<bool>,
+    ) -> Vec<SurfaceWindowSnapshot> {
         self.windows
             .iter()
-            .map(|(&surface, rec)| SurfaceWindowSnapshot {
-                surface,
-                handle: rec.handle,
-                window_id: rec.window_id,
-                native_key: rec.native_key,
-                element_bounds: rec.element_bounds,
-                scale_factor: rec.scale_factor,
-                is_provisional: rec.provisional.is_some(),
-                is_focused: rec.is_focused,
+            .filter_map(|(&instance, record)| {
+                Some(SurfaceWindowSnapshot {
+                    surface: instance.surface,
+                    handle: record.handle,
+                    window_id: record.handle.window_id(),
+                    native_key: record.native_key,
+                    element_bounds: record.element_bounds,
+                    scale_factor: record.scale_factor,
+                    is_provisional: classify(instance)?,
+                    is_focused: record.is_focused,
+                })
             })
             .collect()
     }
@@ -304,73 +186,98 @@ fn cached_monitor_work_areas() -> Vec<MonitorWorkArea> {
     fresh
 }
 
-/// Applies click-through, topmost/Spaces elevation, and positioning to a live provisional tear-off
-/// window during first render.
+/// Applies a provisional window update. The caller reconciles GPUI bounds after the platform
+/// call, since `SetWindowPos` and `setFrame:display:` can call back into a borrowed app.
 #[cfg(feature = "native-multiview")]
-pub(crate) fn configure_provisional_window(
+pub(crate) fn apply_provisional_window(
     window: &Window,
-    outer_bounds: PhysicalRect,
+    bounds: PhysicalRect,
     visible: bool,
+    passthrough: bool,
+    previous: Option<(PhysicalRect, bool, bool)>,
 ) -> bool {
-    HasWindowHandle::window_handle(window).is_ok_and(|wh| {
-        dockspace_os::configure_provisional_window(
-            wh,
-            outer_bounds.min(),
-            outer_bounds.size(),
-            visible,
-        )
-    })
-}
-
-/// Moves a live OS window in desktop coordinates.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn move_window(window: &Window, outer_bounds: PhysicalRect) {
-    if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        let _ = dockspace_os::move_window(wh, outer_bounds.min(), Some(outer_bounds.size()));
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    match previous {
+        Some((_, _, true)) if !passthrough => {
+            dockspace_os::set_window_visible(handle, false)
+                && dockspace_os::set_hit_test_passthrough(handle, false)
+        }
+        Some((old_bounds, old_visible, true)) => {
+            (old_bounds == bounds
+                || dockspace_os::move_window(handle, bounds.min(), Some(bounds.size())))
+                && (old_visible == visible || dockspace_os::set_window_visible(handle, visible))
+        }
+        _ if passthrough => {
+            dockspace_os::configure_provisional_window(handle, bounds.min(), bounds.size(), visible)
+        }
+        _ => true,
     }
 }
 
-/// Applies a cross-platform DPI-aware [`ViewportPlacement`] to an already-open durable OS window,
-/// clamping off-screen coordinates onto the nearest connected monitor's work area.
-pub(crate) fn apply_window_placement(window: &mut Window, placement: ViewportPlacement, cx: &App) {
+/// Applies restored bounds first, then the desired live presentation.
+pub(crate) fn apply_window_placement(
+    window: &mut Window,
+    placement: Option<ViewportPlacement>,
+    minimized: bool,
+    update_bounds: bool,
+    cx: &App,
+) {
     let min_size = size(px(320.0), px(220.0));
-    let monitors = native_monitors();
+    let maximize = placement.is_some_and(|p| p.state == ViewportWindowState::Maximized);
     #[cfg(feature = "native-multiview")]
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let Some(current) = dockspace_os::window_placement_snapshot(handle)
     {
         let desktop_logical = dockspace_os::capabilities().desktop_coordinates_are_logical;
-        let (target_rect, _) =
-            convert_placement_to_desktop_rect(placement, desktop_logical, &monitors, min_size);
-        if let Ok(wh) = HasWindowHandle::window_handle(window)
-            && dockspace_os::move_window(wh, target_rect.min(), Some(target_rect.size()))
-        {
+        let rect = placement
+            .filter(|_| update_bounds)
+            .map(|placement| {
+                convert_placement_to_desktop_rect(
+                    placement,
+                    desktop_logical,
+                    &native_monitors(),
+                    min_size,
+                )
+                .0
+            })
+            .filter(|rect| current.normal_bounds != Some(*rect));
+        let target = if minimized {
+            NativeWindowState::Minimized
+        } else if maximize {
+            NativeWindowState::Maximized
+        } else {
+            NativeWindowState::Normal
+        };
+        let mut state = current.state;
+        let moved = rect.is_none_or(|rect| {
+            if state != NativeWindowState::Normal {
+                if !dockspace_os::set_window_state(handle, NativeWindowState::Normal) {
+                    return false;
+                }
+                state = NativeWindowState::Normal;
+            }
+            dockspace_os::move_window(handle, rect.min(), Some(rect.size()))
+        });
+        if moved && (state == target || dockspace_os::set_window_state(handle, target)) {
             return;
         }
     }
-    let displays: Vec<DisplayCandidate> = cx
-        .displays()
-        .into_iter()
-        .map(|d| DisplayCandidate {
-            id: d.id(),
-            bounds: d.bounds(),
-        })
-        .collect();
-    let primary_display = cx.primary_display().map(|d| d.id());
-    let (wb, _) = resolve_window_placement_for_displays(
-        placement,
-        min_size,
-        cfg!(target_os = "macos"),
-        &monitors,
-        &displays,
-        primary_display,
-    );
-    window.resize(wb.get_bounds().size);
-}
-
-/// Toggles visibility of a live OS window without activating it.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn set_window_visible(window: &Window, visible: bool) {
-    if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        let _ = dockspace_os::set_window_visible(wh, visible);
+    let can_change_state = !cx.background_executor().is_test();
+    if can_change_state && cfg!(target_os = "macos") && window.is_maximized() && !maximize {
+        window.zoom_window();
+    }
+    if update_bounds && let Some(placement) = placement {
+        let (window_bounds, _) = desktop_placement_to_window_bounds(placement, min_size, cx);
+        window.resize(window_bounds.get_bounds().size);
+    }
+    if can_change_state {
+        if minimized {
+            window.minimize_window();
+        } else if maximize && !window.is_maximized() {
+            window.zoom_window();
+        }
     }
 }
 
@@ -872,6 +779,7 @@ pub(crate) fn provisional_window_options(outer_bounds: PhysicalRect, cx: &App) -
         focus: false,
         show: false,
         kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -880,39 +788,69 @@ pub(crate) fn provisional_window_options(outer_bounds: PhysicalRect, cx: &App) -
     }
 }
 
-/// Returns the live durable [`ViewportPlacement`] of `window`, or `None` when the window is
-/// currently minimized/iconified (so minimized coordinates are never persisted).
-pub(crate) fn viewport_placement(window: &Window) -> Option<ViewportPlacement> {
+/// Reads the durable placement, preserving restored geometry that the platform cannot report
+/// while maximized and excluding the transient minimized state from persistence.
+pub(crate) struct ObservedViewportPlacement {
+    pub(crate) placement: Option<ViewportPlacement>,
+    pub(crate) minimized: Option<bool>,
+}
+
+pub(crate) fn viewport_placement(
+    window: &Window,
+    previous: Option<ViewportPlacement>,
+) -> ObservedViewportPlacement {
     let scale_factor = f64::from(window.scale_factor()).max(0.25);
     #[cfg(feature = "native-multiview")]
     if let Some(native) = HasWindowHandle::window_handle(window)
         .ok()
-        .and_then(dockspace_os::window_placement)
+        .and_then(dockspace_os::window_placement_snapshot)
     {
-        if native.state == NativeWindowState::Minimized {
-            return None;
-        }
-        let coordinate_space = if native.desktop_coordinates_are_logical {
-            ViewportCoordinateSpace::Logical
-        } else {
-            ViewportCoordinateSpace::Physical
-        };
         let state = match native.state {
             NativeWindowState::Maximized => ViewportWindowState::Maximized,
-            NativeWindowState::Normal | NativeWindowState::Minimized => ViewportWindowState::Normal,
+            NativeWindowState::Normal => ViewportWindowState::Normal,
+            NativeWindowState::Minimized => {
+                previous.map_or(ViewportWindowState::Normal, |p| p.state)
+            }
         };
-        return Some(ViewportPlacement {
-            bounds: native.normal_bounds,
-            coordinate_space,
-            scale_factor,
-            state,
-        });
+        let placement = native.normal_bounds.map_or_else(
+            || previous.map(|p| ViewportPlacement { state, ..p }),
+            |bounds| {
+                Some(ViewportPlacement {
+                    bounds,
+                    coordinate_space: if native.desktop_coordinates_are_logical {
+                        ViewportCoordinateSpace::Logical
+                    } else {
+                        ViewportCoordinateSpace::Physical
+                    },
+                    scale_factor,
+                    state,
+                })
+            },
+        );
+        return ObservedViewportPlacement {
+            placement,
+            minimized: Some(native.state == NativeWindowState::Minimized),
+        };
+    }
+    if !window.visibility().is_visible() {
+        return ObservedViewportPlacement {
+            placement: previous,
+            minimized: None,
+        };
     }
     let wb = window.window_bounds();
     let state = match wb {
-        WindowBounds::Windowed(_) => ViewportWindowState::Normal,
-        WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_) => ViewportWindowState::Maximized,
+        WindowBounds::Windowed(_) if !window.is_maximized() => ViewportWindowState::Normal,
+        _ => ViewportWindowState::Maximized,
     };
+    if state == ViewportWindowState::Maximized
+        && let Some(previous) = previous
+    {
+        return ObservedViewportPlacement {
+            placement: Some(ViewportPlacement { state, ..previous }),
+            minimized: Some(false),
+        };
+    }
     let bounds = wb.get_bounds();
     let rect = PhysicalRect::new(
         f64::from(bounds.origin.x),
@@ -920,18 +858,17 @@ pub(crate) fn viewport_placement(window: &Window) -> Option<ViewportPlacement> {
         f64::from(bounds.size.width),
         f64::from(bounds.size.height),
     )
-    .ok()?;
-    let coordinate_space = if cfg!(target_os = "macos") {
-        ViewportCoordinateSpace::Logical
-    } else {
-        ViewportCoordinateSpace::Physical
-    };
-    Some(ViewportPlacement {
-        bounds: rect,
-        coordinate_space,
+    .ok();
+    let placement = rect.map(|bounds| ViewportPlacement {
+        bounds,
+        coordinate_space: ViewportCoordinateSpace::Logical,
         scale_factor,
         state,
-    })
+    });
+    ObservedViewportPlacement {
+        placement,
+        minimized: Some(false),
+    }
 }
 
 /// Places a logical pop-out relative to the originating display with full DPI & coordinate-space metadata.
