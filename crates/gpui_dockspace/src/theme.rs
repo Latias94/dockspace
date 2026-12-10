@@ -131,6 +131,10 @@ pub struct DockSkinLabels {
     pub group: SharedString,
     /// Hint describing the modifier for floating a drag source.
     pub float_hint: SharedString,
+    /// Hint shown before Shift is pressed in Shift-to-dock mode.
+    pub dock_hint: SharedString,
+    /// Hint shown while Shift is held in Shift-to-dock mode.
+    pub release_shift_to_float_hint: SharedString,
     /// Feedback for a drag without an allowed drop target.
     pub drop_not_allowed: SharedString,
 }
@@ -165,6 +169,8 @@ impl Default for DockSkinLabels {
             floating: "Floating Panels".into(),
             group: "Group".into(),
             float_hint: "Shift: Float".into(),
+            dock_hint: "Shift: Dock".into(),
+            release_shift_to_float_hint: "Release Shift: Float".into(),
             drop_not_allowed: "Drop not allowed".into(),
         }
     }

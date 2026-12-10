@@ -13,6 +13,8 @@ type MenuCallback = dyn Fn(&mut Window, &mut App);
 /// An application command appended to its panel's tab context and actions menus.
 #[derive(Clone)]
 pub struct PanelMenuItem {
+    /// Whether the command is available. Disabled rows cannot be invoked.
+    pub enabled: bool,
     pub(crate) label: SharedString,
     pub(crate) icon: Option<DockIcon>,
     pub(crate) callback: Rc<MenuCallback>,
@@ -26,6 +28,7 @@ impl PanelMenuItem {
         callback: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
+            enabled: true,
             label: label.into(),
             icon,
             callback: Rc::new(callback),

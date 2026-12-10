@@ -7,10 +7,10 @@ cargo run --manifest-path integration/gpui-demo/Cargo.toml
 ```
 
 - Open **Compare Split** to see baseline and candidate settings side by side in a nested layout tab. Hover over either editor tab for details, or use its `MD` or `RS` toolbar shortcut to switch documents. The same shortcut is available as a labeled command in the tab's context menu.
-- Close the dirty `runbook.md` tab to show the deferred confirmation banner. **Keep open** cancels the close and preserves the draft. **Discard and close** approves it.
+- Close the dirty `runbook.md` tab to show the deferred confirmation banner in the main window. **Keep open** cancels the close and preserves the draft. **Discard and close** approves it. Use **Tab** to move between the buttons, **Enter** or **Space** to activate one, or **Esc** to keep the draft open.
 - Drag tabs to the compass targets or between other tabs. Hold **Shift** to float a panel. Hold **Alt** while moving a floating frame to redock it.
 - Drag the telemetry grid's center junction to resize both shared tracks. Collapse Explorer or Diagnostics with its tab-bar control, or drag its resize handle toward the window edge. Click the resulting 28 px rail to reopen the drawer.
-- Use **Pop out editor** to open the active editor tab in its own window. Where live tear-off is available, drag a tab outside the workbench to preview its pop-out. Use **Dock Back to Main Window** to return it.
+- Use **Pop out editor** to open the focused editor in its own window. The footer shows when the window is opening and whether it opened successfully. Where live tear-off is available, drag a tab outside the workbench to preview its pop-out. Use **Dock Back to Main Window** to return it.
 - **Light mode** and **Dark mode** switch the workspace theme. **Switch to RTL** mirrors the docking layout and its tab strips. Use **Switch to LTR** to switch back.
 - **Save layout** writes Schema v4 JSON to `relay-layout.json` in the working directory. **Restore** reads it back. Use `--layout <path>` to choose a different file.
 

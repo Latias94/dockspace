@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::{DockWorkspace, Metrics, offset_in};
-use crate::element::local_point;
+use crate::element::{FrameGeometry, local_point};
 use crate::multiview_bridge::{Stamp, sample_desktop};
 
 const CHROME_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(130);
@@ -103,6 +103,8 @@ pub(super) struct DragHover {
     local: LogicalPoint,
     tab: Option<TabDropSlot>,
     external: bool,
+    gpui_drag: bool,
+    modifiers: Modifiers,
 }
 
 pub(super) struct HoverTimer {
@@ -126,6 +128,7 @@ impl DockWorkspace {
         self.gesture = None;
         self.menu = None;
         self.chrome_hover = None;
+        self.chrome_pointer = None;
         self.hover = None;
         self.hover_timer = None;
         self.drag_scroll_task = None;
@@ -134,8 +137,9 @@ impl DockWorkspace {
 
     pub(crate) fn lost_capture(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
         if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
-            || self.menu.is_some_and(|menu| menu.stamp == stamp)
+            || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
             || self.hover.is_some_and(|hover| hover.stamp == stamp)
+            || self.chrome_pointer == Some(stamp)
             || self
                 .chrome_hover
                 .as_ref()
@@ -215,10 +219,10 @@ impl DockWorkspace {
         })
     }
 
-    pub(crate) fn drag_position(&self, stamp: Stamp) -> Option<LogicalPoint> {
+    pub(crate) fn drag_pointer(&self, stamp: Stamp) -> Option<(LogicalPoint, Modifiers)> {
         self.hover
             .filter(|hover| hover.stamp == stamp)
-            .map(|hover| hover.local)
+            .map(|hover| (hover.local, hover.modifiers))
     }
 
     pub(crate) fn blocks_canvas_input(&self, stamp: Stamp) -> bool {
@@ -522,6 +526,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if event.button != MouseButton::Left {
+            self.clear_external_hover(stamp, cx);
             if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp) {
                 self.cancel_active_gestures(cx);
                 return true;
@@ -565,6 +570,7 @@ impl DockWorkspace {
             cx.stop_active_drag(window);
             return true;
         }
+        self.clear_external_hover(stamp, cx);
         false
     }
 
@@ -611,10 +617,7 @@ impl DockWorkspace {
                 desktop.over_own_chrome = true;
             }
         }
-        let mut update = self.drag_update(accepted, desktop, modifiers, cx);
-        if modifiers.shift {
-            update.tab_slot = None;
-        }
+        let update = self.drag_update(accepted, desktop, modifiers, cx);
         let floatable = self
             .core
             .active_drag_source()
@@ -636,9 +639,8 @@ impl DockWorkspace {
             self.core.policy_mut().allow_multiview = multiview_policy;
         }
         self.hover = accepted.map(|mut hover| {
-            if modifiers.shift {
-                hover.tab = None;
-            }
+            hover.tab = update.tab_slot;
+            hover.modifiers = modifiers;
             hover
         });
     }
@@ -651,15 +653,18 @@ impl DockWorkspace {
         cx: &App,
     ) -> DragUpdate {
         let surface = hover.map(|hover| hover.stamp.surface);
+        let suppress_docking = self.docking_with_shift != modifiers.shift;
         DragUpdate {
             surface,
             local_pos: hover.map(|hover| hover.local),
             surface_bounds: surface
                 .and_then(|surface| self.last_layout(surface).map(|layout| layout.bounds)),
-            tab_slot: hover.and_then(|hover| hover.tab),
+            tab_slot: hover
+                .filter(|_| !suppress_docking)
+                .and_then(|hover| hover.tab),
             direction: self.direction,
             modifiers: DragModifiers {
-                suppress_docking: modifiers.shift,
+                suppress_docking,
                 preserve_group_as_layout_tab: modifiers.alt,
             },
             now: self.now(cx),
@@ -681,7 +686,7 @@ impl DockWorkspace {
         if slot.closing {
             return None;
         }
-        let hits = |window: &Window| frame.drop_at(at, window);
+        let hits = |window: &Window| self.mounted_frame(stamp, window)?.drop_at(at, window);
         let tab = if handle == current.window_handle() {
             hits(current)
         } else {
@@ -696,6 +701,8 @@ impl DockWorkspace {
             local: local_point(at, frame.bounds.origin)?,
             tab: tab.tab,
             external,
+            gpui_drag: external && cx.has_active_drag(),
+            modifiers: current.modifiers(),
         })
     }
 
@@ -716,7 +723,11 @@ impl DockWorkspace {
             self.clear_external_drag(cx);
             return Ok(ExternalDragPreview {
                 target: None,
-                overlay: SolvedOverlay::default(),
+                overlay: SolvedOverlay {
+                    is_external_drag: true,
+                    drop_allowed: false,
+                    ..SolvedOverlay::default()
+                },
                 next_timer: None,
             });
         };
@@ -785,6 +796,25 @@ impl DockWorkspace {
         self.flush_effects(cx);
     }
 
+    pub(crate) fn clear_external_hover(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
+        if self
+            .hover
+            .is_some_and(|hover| hover.external && hover.stamp == stamp)
+        {
+            self.clear_external_drag(cx);
+        }
+    }
+
+    pub(super) fn clear_ended_external_drag(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
+        if !cx.has_active_drag()
+            && self
+                .hover
+                .is_some_and(|hover| hover.gpui_drag && hover.stamp == stamp)
+        {
+            self.clear_external_drag(cx);
+        }
+    }
+
     pub(super) fn schedule_timer(&mut self, cx: &Context<Self>) {
         let deadline = self.core.next_timer_deadline();
         if self.hover_timer.as_ref().map(|timer| timer.deadline) == deadline {
@@ -808,11 +838,11 @@ impl DockWorkspace {
     pub(super) fn schedule_drag_scroll(&mut self, cx: &Context<Self>) {
         let near_tab_edge = self.core.is_dragging()
             && self.hover.is_some_and(|hover| {
-                hover.tab.is_some()
-                    && self
-                        .frame(hover.stamp)
-                        .and_then(|frame| frame.drag_scroll(hover.local))
+                hover.tab.is_some_and(|tab| {
+                    self.frame(hover.stamp)
+                        .and_then(|frame| frame.drag_scroll(hover.local, tab.tabs_node))
                         .is_some()
+                })
             });
         if !near_tab_edge {
             self.drag_scroll_task = None;
@@ -833,26 +863,57 @@ impl DockWorkspace {
         else {
             return;
         };
+        let Some(node) = hover.tab.map(|tab| tab.tabs_node) else {
+            return;
+        };
         let Some(handle) = self.windows.get(hover.stamp).and_then(|slot| slot.handle) else {
             return;
         };
-        let step = handle
-            .update(cx, |_, window, cx| {
-                let frame = self.frame(hover.stamp)?;
-                let (bar, step) = frame.drag_scroll(hover.local)?;
-                if !bar.hitbox.is_hovered_at(hover.at, window) || window.modifiers().shift {
-                    return None;
-                }
-                let (node, limit) = (bar.node, bar.strip.max_scroll_offset);
-                self.update_drag(hover.stamp, hover.at, window.modifiers(), window, cx);
-                Some((node, step, limit))
-            })
-            .ok()
-            .flatten();
-        if let Some((node, delta, limit)) = step {
+        if let Ok(Some((delta, limit))) = handle.update(cx, |_, window, _| {
+            let frame = self.mounted_frame(hover.stamp, window)?;
+            (frame.drop_at(hover.at, window)?.tab?.tabs_node == node).then_some(())?;
+            let (bar, delta) = frame.drag_scroll(hover.local, node)?;
+            Some((delta, bar.strip.max_scroll_offset))
+        }) {
             self.scroll_tabs(node, delta, limit, cx);
-            self.flush_effects(cx);
         }
+    }
+
+    pub(super) fn refresh_drag_after_scroll(
+        &self,
+        stamp: Stamp,
+        next: &FrameGeometry,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self
+            .hover
+            .filter(|hover| !hover.external && hover.stamp == stamp && self.core.is_dragging())
+            .and_then(|hover| hover.tab.map(|tab| tab.tabs_node))
+        else {
+            return;
+        };
+        let offset = |frame: &FrameGeometry| {
+            frame
+                .tabs
+                .iter()
+                .find(|bar| bar.node == node)
+                .map(|bar| bar.strip.scroll_offset)
+        };
+        if self.frame(stamp).and_then(offset) == offset(next) {
+            return;
+        }
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if let Some(hover) = ws.hover.filter(|hover| {
+                    !hover.external && hover.stamp == stamp && ws.core.is_dragging()
+                }) {
+                    ws.update_drag(stamp, hover.at, hover.modifiers, window, cx);
+                    ws.flush_effects(cx);
+                }
+            });
+        });
     }
 
     fn poll_hover(&mut self, cx: &mut Context<Self>) {
@@ -874,16 +935,18 @@ impl DockWorkspace {
         });
         if valid {
             self.core.poll_timers(self.now(cx));
-        } else if self.hover.take().is_some_and(|hover| hover.external) {
-            self.core.clear_external_drag();
-        } else if self.core.is_dragging() {
-            let update = self.drag_update(None, None, Modifiers::default(), cx);
-            let metrics = Metrics {
-                skin: self.skin.as_ref(),
-                panels: &self.panels,
-                cx,
-            };
-            let _ = self.core.update_drag(&update, &metrics);
+        } else if let Some(hover) = self.hover.take() {
+            if hover.external {
+                self.core.clear_external_drag();
+            } else if self.core.is_dragging() {
+                let update = self.drag_update(None, None, hover.modifiers, cx);
+                let metrics = Metrics {
+                    skin: self.skin.as_ref(),
+                    panels: &self.panels,
+                    cx,
+                };
+                let _ = self.core.update_drag(&update, &metrics);
+            }
         }
         self.flush_effects(cx);
     }

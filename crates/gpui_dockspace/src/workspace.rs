@@ -14,7 +14,7 @@ use gpui::{
     Point, SharedString, Subscription, Task, Window,
 };
 
-use crate::element::{FrameGeometry, Menu};
+use crate::element::{FrameGeometry, Menu, intercept_menu_key};
 use crate::multiview_bridge::{Stamp, WindowRegistry, relative_pop_out};
 use crate::{
     AnyDockPanel, DefaultGpuiDockSkin, DesiredPlacement, DockChromeSkin, DockPanel, DockSkinLabels,
@@ -76,6 +76,7 @@ pub struct DockWorkspace {
     pub(crate) theme: DockTheme,
     pub(crate) labels: DockSkinLabels,
     pub(crate) direction: LayoutDirection,
+    pub(crate) docking_with_shift: bool,
     pub(crate) customizer: Option<Rc<dyn PopOutWindowCustomizer>>,
     pub(crate) desktop_sampler: Option<DesktopSampler>,
     pub(crate) on_window_error: Option<WindowErrorHandler>,
@@ -84,6 +85,7 @@ pub struct DockWorkspace {
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
     panel_observations: BTreeMap<ItemId, Subscription>,
     chrome_hover: Option<ChromeHover>,
+    pub(crate) chrome_pointer: Option<Stamp>,
     hover: Option<DragHover>,
     hover_timer: Option<HoverTimer>,
     drag_scroll_task: Option<Task<()>>,
@@ -103,12 +105,13 @@ impl DockWorkspace {
     pub fn new(mut core: Dockspace, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         let keyboard = cx.intercept_keystrokes(move |event, window, cx| {
-            if matches!(
-                event.keystroke.key.as_str(),
-                "escape" | "up" | "down" | "enter" | "tab" | "w"
-            ) && weak
-                .update(cx, |ws, cx| ws.handle_key(&event.keystroke, window, cx))
-                .unwrap_or(false)
+            if event.keystroke.modifiers == gpui::Modifiers::none()
+                && matches!(
+                    event.keystroke.key.as_str(),
+                    "escape" | "up" | "down" | "enter"
+                )
+                && let Some(workspace) = weak.upgrade()
+                && intercept_menu_key(&workspace, &event.keystroke.key, window, cx)
             {
                 cx.stop_propagation();
             }
@@ -130,6 +133,7 @@ impl DockWorkspace {
             theme: DockTheme::default(),
             labels: DockSkinLabels::default(),
             direction: LayoutDirection::Ltr,
+            docking_with_shift: false,
             customizer: None,
             desktop_sampler: None,
             on_window_error: None,
@@ -138,6 +142,7 @@ impl DockWorkspace {
             focused_nodes: BTreeMap::new(),
             panel_observations: BTreeMap::new(),
             chrome_hover: None,
+            chrome_pointer: None,
             hover: None,
             hover_timer: None,
             drag_scroll_task: None,
@@ -265,6 +270,19 @@ impl DockWorkspace {
         }
     }
 
+    /// Sets whether holding Shift enables docking instead of requesting a float.
+    pub fn set_docking_with_shift(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.docking_with_shift != enabled {
+            self.docking_with_shift = enabled;
+            self.cancel_active_gestures(cx);
+        }
+    }
+
+    /// Returns whether docking requires Shift during a drag.
+    pub const fn docking_with_shift(&self) -> bool {
+        self.docking_with_shift
+    }
+
     /// Configures layout animation. `None` yields immediate, unanimated geometry.
     #[cfg(feature = "motion")]
     pub fn set_motion(
@@ -323,7 +341,7 @@ impl DockWorkspace {
         Some(self.windows.slots.get(&surface)?.instance)
     }
 
-    /// Returns the latest requested placement and its version.
+    /// Returns the latest tracked placement and its request version.
     pub fn desired_placement(&self, surface: SurfaceId) -> Option<DesiredPlacement> {
         self.windows.slots.get(&surface)?.desired
     }
@@ -573,7 +591,7 @@ impl DockWorkspace {
         self.edit(cx, |core| core.resolve_close(token, decision))
     }
 
-    /// Requests closing each other live member, including hidden members of the tab group.
+    /// Requests closing each other visible member of the tab group.
     pub fn close_other_tabs(
         &mut self,
         node: NodeId,
@@ -587,7 +605,7 @@ impl DockWorkspace {
             .collect()
     }
 
-    /// Requests closing members physically to the right of `key` in the current direction.
+    /// Requests closing visible members physically to the right of `key` in the current direction.
     pub fn close_tabs_to_right(
         &mut self,
         node: NodeId,
@@ -601,7 +619,7 @@ impl DockWorkspace {
             .collect()
     }
 
-    /// Requests closing all live members of a tab group, including hidden members.
+    /// Requests closing all visible members of a tab group.
     pub fn close_all_tabs(
         &mut self,
         node: NodeId,
@@ -612,6 +630,7 @@ impl DockWorkspace {
             .tabs_members(node)
             .unwrap_or_default()
             .into_iter()
+            .filter(|tab| tab.visible)
             .map(|tab| self.request_close(tab_scope(tab.key), window, cx))
             .collect()
     }
@@ -639,7 +658,7 @@ impl DockWorkspace {
                     LayoutDirection::Ltr => i > index,
                     LayoutDirection::Rtl => i < index,
                 };
-                (i != index && (!right_only || right)).then_some(tab.key)
+                (tab.visible && i != index && (!right_only || right)).then_some(tab.key)
             })
             .collect()
     }
@@ -648,7 +667,8 @@ impl DockWorkspace {
         match scope {
             CloseScope::Item(item) => self
                 .core
-                .is_item_open(item)
+                .item_location(item)
+                .is_some()
                 .then_some(item)
                 .into_iter()
                 .collect(),
@@ -668,10 +688,11 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_close_scope(&self, scope: CloseScope, cx: &App) -> bool {
-        self.close_scope_items(scope).iter().all(|item| {
-            self.core.policy().effective_close(*item) != ClosePolicy::Disabled
-                && self.panels.get(item).is_none_or(|panel| panel.closable(cx))
-        })
+        !self.core.policy().locked
+            && self.close_scope_items(scope).iter().all(|item| {
+                self.core.policy().effective_close(*item) != ClosePolicy::Disabled
+                    && self.panels.get(item).is_none_or(|panel| panel.closable(cx))
+            })
     }
 
     pub(crate) fn source_items(&self, source: DragSource) -> Vec<ItemId> {
@@ -800,6 +821,10 @@ impl DockWorkspace {
         self.scroll.entry(node).or_default().0 = offset;
     }
 
+    pub(crate) fn reveal_selected_tab(&mut self, node: NodeId) {
+        self.scroll.entry(node).or_default().1 = None;
+    }
+
     pub(crate) fn frame(&self, stamp: Stamp) -> Option<&FrameGeometry> {
         self.windows.get(stamp)?.frame.as_ref()
     }
@@ -811,6 +836,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<SurfaceLayout> {
+        self.clear_ended_external_drag(stamp, cx);
         let slot = self.windows.get(stamp)?;
         if slot.closing || slot.handle != Some(window.window_handle()) {
             return None;
@@ -895,8 +921,11 @@ impl DockWorkspace {
         &mut self,
         stamp: Stamp,
         frame: FrameGeometry,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_drag_after_scroll(stamp, &frame, window, cx);
+        let mut first_pop_out_frame = false;
         let released = self
             .windows
             .get(stamp)
@@ -910,27 +939,51 @@ impl DockWorkspace {
                     .any(|item| old.mounted.contains(&item) && !frame.mounted.contains(&item))
             });
         if let Some(slot) = self.windows.get_mut(stamp) {
+            first_pop_out_frame =
+                slot.frame.is_none() && stamp.surface != self.core.primary_surface();
+            if self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.stamp == stamp && menu.anchor(&frame).is_none())
+            {
+                self.menu = None;
+            }
             slot.frame = Some(frame);
         }
-        if released {
-            // The ghost will see the new host roster after this frame has completed.
+        if released || first_pop_out_frame {
             cx.notify();
         }
     }
 
+    pub(crate) fn mounted_frame(&self, stamp: Stamp, window: &Window) -> Option<&FrameGeometry> {
+        let slot = self.windows.get(stamp)?;
+        let frame = slot.frame.as_ref()?;
+        (!slot.closing
+            && slot.handle == Some(window.window_handle())
+            && frame.focus.is_rendered(window))
+        .then_some(frame)
+    }
+
     pub(crate) fn focused_within_surface(&self, stamp: Stamp, window: &Window, cx: &App) -> bool {
-        window.focused(cx).is_none_or(|focused| {
-            self.frame(stamp).is_some_and(|frame| {
-                frame.focus == focused
-                    || frame.mounted.iter().any(|item| {
-                        self.panels
-                            .get(item)
-                            .and_then(|panel| panel.focus_handle(cx))
-                            .is_some_and(|handle| {
-                                handle == focused || handle.contains(&focused, window)
-                            })
-                    })
-            })
+        self.mounted_frame(stamp, window).is_some_and(|frame| {
+            window
+                .focused(cx)
+                .is_none_or(|focused| frame.focus.contains(&focused, window))
+        })
+    }
+
+    /// Returns the mounted panel on this window's focus path, if it declares a focus handle.
+    pub fn focused_item(&self, window: &Window, cx: &App) -> Option<ItemId> {
+        let stamp = self.window_stamp(window)?;
+        let frame = self.mounted_frame(stamp, window)?;
+        let focused = window
+            .focused(cx)
+            .filter(|focus| frame.focus.contains(focus, window))?;
+        frame.mounted.iter().copied().find(|item| {
+            self.panels
+                .get(item)
+                .and_then(|panel| panel.focus_handle(cx))
+                .is_some_and(|handle| handle.contains(&focused, window))
         })
     }
 
@@ -938,57 +991,84 @@ impl DockWorkspace {
         self.windows.lookup(window.window_handle().window_id())
     }
 
-    fn handle_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(stamp) = self.window_stamp(window) else {
-            return false;
-        };
-        if key.key == "escape" && self.gesture.is_some_and(|gesture| gesture.stamp() == stamp) {
-            self.cancel_active_gestures(cx);
-            return true;
-        }
-        if key.modifiers == gpui::Modifiers::none()
-            && self.handle_menu_key(stamp, &key.key, window, cx)
-        {
-            return true;
-        }
+    pub(crate) fn handle_shortcut(
+        &mut self,
+        stamp: Stamp,
+        key: &Keystroke,
+        focused_item: Option<ItemId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.focused_within_surface(stamp, window, cx)
             || self.has_active_gesture()
-            || !key.modifiers.control
+            || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
             || key.modifiers.alt
-            || key.modifiers.platform
             || key.modifiers.function
         {
             return false;
         }
-        let Some(node) = self.focused_node(stamp.surface) else {
-            return false;
+        let ctrl = key.modifiers.control && !key.modifiers.platform;
+        let cmd = cfg!(target_os = "macos") && key.modifiers.platform && !key.modifiers.control;
+        let surface = stamp.surface;
+        let zoomed = match self.core.zoomed(surface) {
+            Some(ZoomTarget::Item(item)) => Some(item),
+            _ => None,
         };
+        let item = zoomed.into_iter().chain(focused_item).find(|&item| {
+            self.core
+                .item_location(item)
+                .is_some_and(|location| location.visible && location.surface == surface)
+        });
+        let node = item
+            .and_then(|item| self.core.item_location(item).map(|location| location.node))
+            .or_else(|| self.focused_node(surface));
         match key.key.as_str() {
-            "tab" => {
-                let delta = if key.modifiers.shift { -1 } else { 1 };
-                if self
+            "tab" if ctrl => {
+                let Some((node, mut members)) =
+                    node.and_then(|node| Some((node, self.core.tabs_members(node)?)))
+                else {
+                    return false;
+                };
+                members.retain(|member| member.visible);
+                if members.len() < 2 {
+                    return false;
+                }
+                let current = item
+                    .and_then(|item| members.iter().position(|tab| tab.key == item.into()))
+                    .or_else(|| members.iter().position(|tab| tab.selected))
+                    .unwrap_or(0);
+                let step = if key.modifiers.shift {
+                    members.len() - 1
+                } else {
+                    1
+                };
+                let next = members[(current + step) % members.len()].key;
+                let restored = zoomed.is_some() && self.core.unzoom(surface).unwrap_or(false);
+                self.select_tab(node, next, cx).unwrap_or(false) || restored
+            }
+            "w" if (ctrl || cmd) && !key.modifiers.shift => {
+                let scope = item.map(CloseScope::Item).or_else(|| {
+                    self.core
+                        .tabs_members(node?)
+                        .and_then(|members| {
+                            members.into_iter().find(|tab| tab.selected && tab.visible)
+                        })
+                        .map(|tab| tab_scope(tab.key))
+                });
+                let Some(scope) = scope else { return false };
+                let pending = self
                     .core
-                    .cycle_tab(node, delta)
-                    .is_ok_and(|tab| tab.is_some())
-                {
-                    self.flush_effects(cx);
-                    self.focus_node(stamp.surface, node, cx);
-                    return true;
+                    .pending_close_plans()
+                    .iter()
+                    .any(|plan| plan.scope == scope);
+                match self.request_close(scope, window, cx) {
+                    Ok(CloseOutcome::Closed { items }) => !items.is_empty(),
+                    Ok(CloseOutcome::Pending(_)) => !pending,
+                    Ok(CloseOutcome::Vetoed) | Err(_) => false,
                 }
             }
-            "w" if !key.modifiers.shift => {
-                if let Some(tab) = self
-                    .core
-                    .tabs_members(node)
-                    .and_then(|members| members.into_iter().find(|tab| tab.selected && tab.visible))
-                {
-                    let _ = self.request_close(tab_scope(tab.key), window, cx);
-                    return true;
-                }
-            }
-            _ => {}
+            _ => false,
         }
-        false
     }
 
     pub(crate) fn float_bounds(

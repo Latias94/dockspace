@@ -12,11 +12,12 @@ use dockspace_chrome::{SolvedTabItem, SolvedTabStrip, TabStripHit};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, AvailableSpace, Bounds,
-    ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement as _,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Style, Styled as _, TextRun, Window, div, point, px, size,
+    ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity, FileDropEvent,
+    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point,
+    Render, Role, ScrollEvent, SharedString, StatefulInteractiveElement as _, Style, Styled as _,
+    TextRun, Window, div, point, px, size,
 };
 
 use crate::multiview_bridge::Stamp;
@@ -24,13 +25,13 @@ use crate::skin::edge_icon;
 use crate::workspace::{ResizeControl, ResizeHover, tab_scope};
 use crate::{
     DockChromeSkin, DockHint, DockIcon, DockSkinLabels, DockTheme, DockWorkspace,
-    EdgeDockStripContext, PanelMenuItem, TabChrome,
+    EdgeDockStripContext, TabChrome,
 };
 
 mod menu;
 mod overlay;
-pub(crate) use menu::Menu;
 use menu::MenuKind;
+pub(crate) use menu::{Menu, intercept_menu_key};
 
 const CONTROL_WIDTH: f64 = 26.0;
 
@@ -54,7 +55,8 @@ struct DropPlane {
 pub(crate) struct TabBar {
     pub(crate) node: NodeId,
     floating: Option<FloatingId>,
-    pub(crate) hitbox: Hitbox,
+    clip: LogicalRect,
+    hitbox: Hitbox,
     pub(crate) strip: SolvedTabStrip,
 }
 
@@ -64,6 +66,7 @@ pub(crate) struct FrameGeometry {
     pub(crate) mounted: BTreeSet<ItemId>,
     pub(crate) focus: FocusHandle,
     pub(crate) tabs: Vec<TabBar>,
+    menu_anchors: Vec<(MenuKind, LogicalRect)>,
     surface: SurfaceId,
     planes: Vec<DropPlane>,
 }
@@ -84,7 +87,7 @@ impl FrameGeometry {
         let local = local_point(at, self.bounds.origin)?;
         let bar = self.tabs.iter().rev().find(|bar| {
             bar.floating == plane.floating
-                && bar.strip.viewport.contains(local)
+                && bar.clip.contains(local)
                 && bar.hitbox.is_hovered_at(at, window)
         });
         Some(DropHit {
@@ -111,11 +114,17 @@ impl FrameGeometry {
         })
     }
 
-    fn hovered_tab(&self, at: Point<Pixels>, window: &Window) -> Option<(NodeId, TabKey)> {
+    fn hovered_tab(
+        &self,
+        at: Point<Pixels>,
+        is_hovered: impl Fn(&Hitbox) -> bool,
+    ) -> Option<(NodeId, TabKey)> {
         let local = local_point(at, self.bounds.origin)?;
-        let bar = self.tabs.iter().rev().find(|bar| {
-            bar.strip.viewport.contains(local) && bar.hitbox.is_hovered_at(at, window)
-        })?;
+        let bar = self
+            .tabs
+            .iter()
+            .rev()
+            .find(|bar| bar.clip.contains(local) && is_hovered(&bar.hitbox))?;
         let (TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) = bar.strip.hit_test(local)?
         else {
             return None;
@@ -123,13 +132,13 @@ impl FrameGeometry {
         Some((bar.node, key))
     }
 
-    pub(crate) fn drag_scroll(&self, at: LogicalPoint) -> Option<(&TabBar, f64)> {
+    pub(crate) fn drag_scroll(&self, at: LogicalPoint, node: NodeId) -> Option<(&TabBar, f64)> {
         let bar = self
             .tabs
             .iter()
             .rev()
-            .find(|bar| bar.strip.viewport.contains(at))?;
-        let viewport = bar.strip.viewport;
+            .find(|bar| bar.node == node && bar.clip.contains(at))?;
+        let viewport = bar.clip;
         let band = (viewport.width() * 0.25).min(24.0);
         if band <= 0.0 || bar.strip.max_scroll_offset <= 0.0 {
             return None;
@@ -177,7 +186,7 @@ impl FrameGeometry {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Action {
     Select(NodeId, TabKey),
     Close(CloseScope),
@@ -192,7 +201,6 @@ enum Action {
     Unzoom,
     Drawer(DockSide),
     Menu(MenuKind, LogicalRect),
-    Custom(PanelMenuItem),
 }
 
 impl Action {
@@ -211,6 +219,7 @@ impl Action {
         }
         match *self {
             Self::Select(node, key) => {
+                ws.reveal_selected_tab(node);
                 let _ = ws.select_tab(node, key, cx);
             }
             Self::Close(scope) => {
@@ -250,16 +259,14 @@ impl Action {
             Self::Menu(kind, anchor) => {
                 ws.menu = if ws
                     .menu
+                    .as_ref()
                     .is_some_and(|menu| menu.matches(stamp, kind, anchor))
                 {
                     None
                 } else {
+                    focus_surface_if_needed(ws, stamp, window, cx);
                     Some(Menu::new(stamp, kind, anchor))
                 };
-            }
-            Self::Custom(ref item) => {
-                let callback = item.callback.clone();
-                window.defer(cx, move |window, cx| callback(window, cx));
             }
         }
         cx.notify();
@@ -384,7 +391,7 @@ impl Painter<'_> {
         for dock in &layout.edge_docks {
             self.drawer(dock, layout.overlay.as_ref());
         }
-        self.drop_preview(layout, None, plane);
+        self.layer_overlays(layout, None, plane);
         let dragging = self.workspace.read(self.cx).core.active_drag_source();
         for floating in &layout.contained {
             let own_root = match dragging {
@@ -394,16 +401,17 @@ impl Painter<'_> {
             };
             if !own_root {
                 self.floating(floating, plane, layout.overlay.as_ref());
-                self.drop_preview(layout, Some(floating.id), floating.clip_bounds);
+                self.layer_overlays(layout, Some(floating.id), floating.clip_bounds);
             }
         }
         if self.frame.tabs.is_empty() {
             let mut buttons = Vec::new();
-            if self.workspace.read(self.cx).is_pop_out(self.stamp.surface) {
+            let ws = self.workspace.read(self.cx);
+            if ws.is_pop_out(self.stamp.surface) {
                 buttons.push((
                     DockIcon::DockBack,
                     self.labels.dock_back_to_main.clone(),
-                    true,
+                    ws.core.can_dock_back(self.stamp.surface).is_ok(),
                     Action::DockBack(None),
                 ));
             }
@@ -423,9 +431,10 @@ impl Painter<'_> {
             .workspace
             .read(self.cx)
             .menu
+            .clone()
             .filter(|menu| menu.stamp == self.stamp)
         {
-            self.popup(menu, layout.bounds);
+            self.popup(&menu, layout.bounds);
         }
         self.overlays(layout);
     }
@@ -623,11 +632,11 @@ impl Painter<'_> {
             || ws.source_title(source, self.cx),
             |title| title.clone().into(),
         );
-        let buttons = vec![
+        let mut buttons = vec![
             (
                 DockIcon::DockBack,
                 self.labels.dock_back.clone(),
-                ws.core.policy().allow_docking && !ws.core.policy().locked,
+                ws.core.policy().allow_docking && ws.core.can_drag(source).is_ok(),
                 Action::DockBack(Some(floating.id)),
             ),
             (
@@ -644,7 +653,50 @@ impl Painter<'_> {
                 Action::Close(CloseScope::Root(floating.root)),
             ),
         ];
-        let title_rect = self.header_content(floating.title_bounds, buttons.len());
+        let sole_tab = floating
+            .tree
+            .tabs
+            .iter()
+            .find(|tabs| {
+                tabs.bounds == floating.content_bounds
+                    && tabs.header_bounds.is_none()
+                    && tabs.members.iter().filter(|tab| tab.visible).count() == 1
+            })
+            .and_then(|tabs| Some((tabs.node, tabs.selected?)))
+            .or_else(|| match floating.tree.panes.as_slice() {
+                [single] if floating.tree.tabs.is_empty() => {
+                    Some((single.node, single.item.into()))
+                }
+                _ => None,
+            });
+        let mut status = Vec::new();
+        if let Some((node, key)) = sole_tab {
+            buttons.insert(
+                0,
+                (
+                    DockIcon::Ellipsis,
+                    self.labels.panel_actions.clone(),
+                    true,
+                    Action::Menu(MenuKind::Actions(node, key), floating.title_bounds),
+                ),
+            );
+            if key
+                .item()
+                .and_then(|item| ws.panel(item))
+                .is_some_and(|panel| panel.is_dirty(self.cx))
+            {
+                status.push(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(DockIcon::DirtyDot.render(self.theme.warning))
+                        .into_any_element(),
+                );
+            }
+        }
+        let title_rect = self.header_content(floating.title_bounds, buttons.len() + status.len());
         self.draw(
             self.skin.render_title_bar(
                 title,
@@ -662,11 +714,20 @@ impl Painter<'_> {
         self.header_controls(
             floating.title_bounds,
             clip,
-            Vec::new(),
+            status,
             buttons,
             &format!("floating-{}", floating.id.get()),
         );
-        self.tree(&floating.tree, clip, Some(floating.id), None, overlay);
+        let bottom =
+            floating.outer_bounds.max().y() - f64::from(self.skin.floating_corner_radius());
+        let body_clip = LogicalRect::new(
+            clip.x(),
+            clip.y(),
+            clip.width(),
+            (clip.max().y().min(bottom) - clip.y()).max(0.0),
+        )
+        .unwrap_or(clip);
+        self.tree(&floating.tree, body_clip, Some(floating.id), None, overlay);
         // Corners take priority over edges when their expanded hit regions overlap.
         for edge in floating
             .resize_edges
@@ -784,7 +845,7 @@ impl Painter<'_> {
             buttons.push((
                 DockIcon::DockBack,
                 self.labels.dock_back_to_main.clone(),
-                true,
+                ws.core.can_dock_back(self.stamp.surface).is_ok(),
                 Action::DockBack(None),
             ));
         }
@@ -856,7 +917,11 @@ impl Painter<'_> {
                 offset,
                 direction,
                 config,
-                |member| details.get(&member.key).is_some_and(|detail| detail.close),
+                |member| {
+                    details
+                        .get(&member.key)
+                        .is_some_and(|detail| detail.close || detail.dirty)
+                },
                 |member| {
                     details.get(&member.key).map_or(0.0, |detail| {
                         let run = TextRun {
@@ -893,24 +958,37 @@ impl Painter<'_> {
             );
         }
         let strip_bounds = self.header_content(header, buttons.len() + toolbar.len());
-        let Some(strip_clip) = strip_bounds.intersect(clip) else {
+        let strip = strip_bounds.intersect(header_clip).map(|clip| {
+            let mut strip = solve(strip_bounds, offset);
+            if reveal && let Some(key) = tabs.selected {
+                let next = strip.ensure_tab_visible(key);
+                if (next - strip.scroll_offset).abs() > f64::EPSILON {
+                    strip = solve(strip_bounds, next);
+                }
+            }
+            (clip, strip)
+        });
+        self.header_controls(
+            header,
+            header_clip,
+            toolbar,
+            buttons,
+            &format!("tabs-{}", tabs.node.get()),
+        );
+        let Some((strip_clip, mut strip)) = strip else {
             return;
         };
-        let mut strip = solve(strip_bounds, offset);
-        if reveal && let Some(key) = tabs.selected {
-            let next = strip.ensure_tab_visible(key);
-            if (next - strip.scroll_offset).abs() > f64::EPSILON {
-                strip = solve(strip_bounds, next);
-            }
-        }
         self.workspace.update(self.cx, |ws, _| {
             ws.sync_scroll(tabs.node, strip.scroll_offset);
         });
         let mut previous_inactive = false;
-        for tab in &strip.tabs {
+        for tab in &mut strip.tabs {
             let Some(detail) = details.remove(&tab.key) else {
                 continue;
             };
+            if !detail.close {
+                tab.close_bounds = None;
+            }
             let Some(visible) = tab.visible_bounds.intersect(strip_clip) else {
                 continue;
             };
@@ -920,7 +998,7 @@ impl Painter<'_> {
             let dragging = matches!(source,
                 Some(DragSource::Tab { tabs, key: dragged }) if tabs == node && dragged == key)
                 || source == Some(DragSource::Tabs(node));
-            let close_extent = if detail.close || config.reserve_close_slot {
+            let close_extent = if detail.close || detail.dirty || config.reserve_close_slot {
                 config.close_button_extent
             } else {
                 0.0
@@ -964,14 +1042,13 @@ impl Painter<'_> {
                     .and_then(|overlay| overlay.hovered_tab_dwell)
                     .filter(|dwell| dwell.tabs_node == node && dwell.tab == key)
             {
-                let full = tab.full_bounds;
-                let width = full.width() * f64::from(dwell.progress);
+                let width = visible.width() * f64::from(dwell.progress);
                 let x = if direction == LayoutDirection::Ltr {
-                    full.x()
+                    visible.x()
                 } else {
-                    full.max().x() - width
+                    visible.max().x() - width
                 };
-                if let Ok(mark) = LogicalRect::new(x, full.max().y() - 2.0, width, 2.0) {
+                if let Ok(mark) = LogicalRect::new(x, visible.max().y() - 2.0, width, 2.0) {
                     self.draw(
                         div().size_full().bg(theme.accent).into_any_element(),
                         mark,
@@ -994,8 +1071,9 @@ impl Painter<'_> {
                     .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         ws.update(cx, |ws, cx| {
                             if ws.window_stamp(window) == Some(stamp) {
+                                focus_surface_if_needed(ws, stamp, window, cx);
                                 ws.focus_node(stamp.surface, node, cx);
-                                if event.click_count >= 2 {
+                                if event.click_count == 2 {
                                     ws.toggle_zoom(stamp.surface, node, cx);
                                 } else {
                                     let _ = ws.arm_drag(
@@ -1015,16 +1093,10 @@ impl Painter<'_> {
                 space,
             );
         }
-        self.header_controls(
-            header,
-            header_clip,
-            toolbar,
-            buttons,
-            &format!("tabs-{}", tabs.node.get()),
-        );
         self.frame.tabs.push(TabBar {
             node: tabs.node,
             floating,
+            clip: strip_clip,
             hitbox,
             strip,
         });
@@ -1065,15 +1137,18 @@ impl Painter<'_> {
         let element = div()
             .id(SharedString::from(format!("tab-{node:?}-{key:?}")))
             .size_full()
+            .overflow_hidden()
             .opacity(opacity)
             .cursor_pointer()
             .child(content)
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 select.update(cx, |ws, cx| {
-                    if ws.window_stamp(window) == Some(stamp)
-                        && ws.select_tab(node, key, cx).is_ok()
-                    {
-                        if event.click_count >= 2 {
+                    if ws.window_stamp(window) == Some(stamp) {
+                        focus_surface_if_needed(ws, stamp, window, cx);
+                        if ws.select_tab(node, key, cx).is_err() {
+                            return;
+                        }
+                        if event.click_count == 2 {
                             ws.toggle_zoom(stamp.surface, node, cx);
                         } else {
                             let _ = ws.arm_drag(
@@ -1101,10 +1176,16 @@ impl Painter<'_> {
                 cx.stop_propagation();
             })
             .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-                middle.update(cx, |ws, cx| {
+                let closed = middle.update(cx, |ws, cx| {
+                    if ws.has_active_gesture() {
+                        return false;
+                    }
                     Action::Close(tab_scope(key)).run(stamp, ws, window, cx);
+                    true
                 });
-                cx.stop_propagation();
+                if closed {
+                    cx.stop_propagation();
+                }
             })
             .when_some(detail.tooltip, |el, tooltip| {
                 let theme = self.theme;
@@ -1120,9 +1201,16 @@ impl Painter<'_> {
 
         let show_dirty = detail.dirty && (!hovered || !detail.close);
         let show_close = detail.close && (tab.selected || hovered) && !show_dirty;
-        if close_extent <= 0.0 || !(show_dirty || show_close) {
+        let slot = if show_close {
+            tab.close_bounds
+        } else if show_dirty {
+            tab.close_bounds.or(tab.trailing_slot_bounds)
+        } else {
+            None
+        };
+        let Some(slot) = slot.and_then(|slot| slot.intersect(visible)) else {
             return;
-        }
+        };
         let full = tab.full_bounds;
         let x = if self.direction == LayoutDirection::Rtl {
             full.x() + 4.0
@@ -1136,7 +1224,7 @@ impl Painter<'_> {
             (full.height() - 8.0).max(0.0),
         )
         .ok()
-        .and_then(|bounds| bounds.intersect(visible).map(|clip| (bounds, clip))) else {
+        .and_then(|bounds| bounds.intersect(slot).map(|clip| (bounds, clip))) else {
             return;
         };
         let id = format!("tab-slot-{node:?}-{key:?}");
@@ -1222,6 +1310,10 @@ impl Painter<'_> {
             {
                 self.draw(
                     div()
+                        .id(SharedString::from(format!(
+                            "dock-toolbar-{}-{id}-{index}",
+                            self.stamp.surface.get()
+                        )))
                         .size_full()
                         .overflow_hidden()
                         .child(el)
@@ -1236,7 +1328,8 @@ impl Painter<'_> {
                 && let Some(clip) = clip.intersect(rect)
             {
                 let action = if let Action::Menu(kind, _) = action {
-                    Action::Menu(kind, rect)
+                    self.frame.menu_anchors.push((kind, clip));
+                    Action::Menu(kind, clip)
                 } else {
                     action
                 };
@@ -1262,18 +1355,38 @@ impl Painter<'_> {
     ) -> AnyElement {
         let ws = self.workspace.clone();
         let stamp = self.stamp;
+        self.click_button(id, label, element, enabled, move |window, cx| {
+            ws.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
+        })
+    }
+
+    fn click_button(
+        &self,
+        id: SharedString,
+        label: Option<SharedString>,
+        element: AnyElement,
+        enabled: bool,
+        activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> AnyElement {
         let theme = self.theme;
         let mut control = div()
             .id(id)
+            .role(Role::Button)
             .size_full()
+            .overflow_hidden()
             .child(element)
             .when_some(label.clone(), gpui::StatefulInteractiveElement::aria_label);
         if enabled {
             control = control
+                .when(label.is_some(), |el| {
+                    el.focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |style| style.bg(theme.accent.opacity(0.18)))
+                })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
-                    ws.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
+                    activate(window, cx);
                     cx.stop_propagation();
                 });
         }
@@ -1364,6 +1477,7 @@ impl Element for DockspaceElement {
                     focus: self.focus.clone(),
                     surface: self.stamp.surface,
                     tabs: Vec::new(),
+                    menu_anchors: Vec::new(),
                     planes: Vec::new(),
                 },
             };
@@ -1371,7 +1485,7 @@ impl Element for DockspaceElement {
             (painter.painting, painter.frame)
         });
         self.workspace
-            .update(cx, |ws, cx| ws.record_frame(self.stamp, frame, cx));
+            .update(cx, |ws, cx| ws.record_frame(self.stamp, frame, window, cx));
         painting
     }
 
@@ -1388,6 +1502,18 @@ impl Element for DockspaceElement {
         if !painting.valid {
             return;
         }
+        self.workspace.update(cx, |ws, cx| {
+            if ws.chrome_pointer == Some(self.stamp) {
+                track_chrome_hover(
+                    ws,
+                    self.stamp,
+                    &painting.resize,
+                    window.mouse_position(),
+                    window,
+                    cx,
+                );
+            }
+        });
         self.install_input(painting, window);
         for child in &mut painting.children {
             window.with_content_mask(Some(ContentMask { bounds: child.clip }), |window| {
@@ -1410,6 +1536,23 @@ impl DockspaceElement {
     fn install_input(&self, painting: &Painting, window: &mut Window) {
         let ws = self.workspace.clone();
         let stamp = self.stamp;
+        window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
+            let key = &event.keystroke;
+            if phase != DispatchPhase::Bubble
+                || !matches!(key.key.as_str(), "w" | "tab")
+                || !(key.modifiers.control || key.modifiers.platform)
+            {
+                return;
+            }
+            let focused_item = ws.read(cx).focused_item(window, cx);
+            if ws.update(cx, |ws, cx| {
+                ws.handle_shortcut(stamp, key, focused_item, window, cx)
+            }) {
+                cx.stop_propagation();
+            }
+        });
+        let ws = self.workspace.clone();
+        let stamp = self.stamp;
         let resize = painting.resize.clone();
         let floats = painting.floats.clone();
         let panes = painting.panes.clone();
@@ -1423,15 +1566,15 @@ impl DockspaceElement {
                 if ws.window_stamp(window) != Some(stamp) {
                     return false;
                 }
-                if let Some(menu) = ws.menu.filter(|menu| menu.stamp == stamp) {
+                if let Some(menu) = ws.menu.as_ref().filter(|menu| menu.stamp == stamp) {
                     if popup.is_some_and(|(bounds, _)| bounds.contains(&event.position)) {
                         return false;
                     }
                     if event.button == MouseButton::Left
-                        && ws
-                            .frame(stamp)
-                            .and_then(|frame| local_point(event.position, frame.bounds.origin))
-                            .is_some_and(|at| menu.on_trigger(at))
+                        && ws.frame(stamp).is_some_and(|frame| {
+                            local_point(event.position, frame.bounds.origin)
+                                .is_some_and(|at| menu.on_trigger(frame, at))
+                        })
                     {
                         return false;
                     }
@@ -1439,7 +1582,9 @@ impl DockspaceElement {
                     cx.notify();
                 }
                 if event.button == MouseButton::Left
-                    && let Some(control) = resize_at(&resize, event.position, window)
+                    && let Some(control) = resize_at(&resize, event.position, |hit| {
+                        hit.is_hovered_at(event.position, window)
+                    })
                 {
                     return ws.begin_resize(stamp, control, event, cx).is_ok();
                 }
@@ -1449,9 +1594,7 @@ impl DockspaceElement {
                         .rev()
                         .find(|(_, hit)| hit.is_hovered_at(event.position, window))
                     {
-                        if !ws.focused_within_surface(stamp, window, cx) {
-                            focus.focus(window, cx);
-                        }
+                        focus_surface_if_needed(ws, stamp, window, cx);
                         ws.focus_node(stamp.surface, *node, cx);
                     }
                     if let Some((floating, _)) = floats
@@ -1479,6 +1622,7 @@ impl DockspaceElement {
             if phase == DispatchPhase::Capture {
                 ws.update(cx, |ws, cx| {
                     ws.pointer_move(stamp, event, window, cx);
+                    ws.chrome_pointer = Some(stamp);
                     track_chrome_hover(ws, stamp, &resize, event.position, window, cx);
                 });
             }
@@ -1486,7 +1630,21 @@ impl DockspaceElement {
         let ws = self.workspace.clone();
         window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture {
-                ws.update(cx, |ws, cx| ws.hover_chrome(stamp, None, None, cx));
+                ws.update(cx, |ws, cx| {
+                    if ws.chrome_pointer == Some(stamp) {
+                        ws.chrome_pointer = None;
+                    }
+                    ws.hover_chrome(stamp, None, None, cx);
+                    ws.clear_external_hover(stamp, cx);
+                });
+            }
+        });
+        let ws = self.workspace.clone();
+        window.on_mouse_event(move |event: &FileDropEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture
+                && matches!(event, FileDropEvent::Exited | FileDropEvent::Ended)
+            {
+                ws.update(cx, |ws, cx| ws.clear_external_hover(stamp, cx));
             }
         });
         let ws = self.workspace.clone();
@@ -1495,6 +1653,7 @@ impl DockspaceElement {
             if phase == DispatchPhase::Capture {
                 let consumed = ws.update(cx, |ws, cx| {
                     let consumed = ws.pointer_up(stamp, event, window, cx);
+                    ws.chrome_pointer = Some(stamp);
                     track_chrome_hover(ws, stamp, &resize, event.position, window, cx);
                     consumed
                 });
@@ -1515,6 +1674,7 @@ impl DockspaceElement {
                 return;
             }
             let handled = ws.update(cx, |ws, cx| {
+                ws.chrome_pointer = Some(stamp);
                 if ws.blocks_canvas_input(stamp) {
                     return true;
                 }
@@ -1549,6 +1709,14 @@ impl DockspaceElement {
     }
 }
 
+fn focus_surface_if_needed(ws: &DockWorkspace, stamp: Stamp, window: &mut Window, cx: &mut App) {
+    if let Some(frame) = ws.mounted_frame(stamp, window)
+        && !frame.focus.contains_focused(window, cx)
+    {
+        frame.focus.focus(window, cx);
+    }
+}
+
 fn track_chrome_hover(
     ws: &mut DockWorkspace,
     stamp: Stamp,
@@ -1562,19 +1730,22 @@ fn track_chrome_hover(
     }
     let tab = ws
         .frame(stamp)
-        .and_then(|frame| frame.hovered_tab(at, window));
-    let target = resize_at(resize, at, window).and_then(ResizeControl::hover_target);
+        .and_then(|frame| frame.hovered_tab(at, |hit| hit.is_hovered(window)));
+    let target =
+        resize_at(resize, at, |hit| hit.is_hovered(window)).and_then(ResizeControl::hover_target);
     ws.hover_chrome(stamp, tab, target, cx);
 }
 
-fn resize_at<'a>(
-    controls: &'a [(ResizeControl, Hitbox)],
+fn resize_at(
+    controls: &[(ResizeControl, Hitbox)],
     at: Point<Pixels>,
-    window: &Window,
-) -> Option<&'a ResizeControl> {
+    is_hovered: impl Fn(&Hitbox) -> bool,
+) -> Option<&ResizeControl> {
     controls
         .iter()
         .rev()
-        .find(|(_, hit)| hit.is_hovered_at(at, window))
+        .find(|(_, hit)| {
+            hit.bounds.contains(&at) && hit.content_mask.bounds.contains(&at) && is_hovered(hit)
+        })
         .map(|(control, _)| control)
 }
