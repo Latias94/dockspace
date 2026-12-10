@@ -23,6 +23,22 @@ Flagship GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapte
 - **Async pop-outs**: automatically restores saved windows, keeps placement and titles synchronized with the current window instance, and offers one-click **Dock Back to Main Window**.
 - **Live OS tear-off**: with `native-multiview`, a visible single-panel ghost temporarily hosts the live panel and the source shows “Dragging out…”. Implement `DockPanel::render_drag_preview` to supply independent content and leave the source pane mounted. The custom preview must not mount the panel's live view.
 
+## Tabs and Drag Feedback
+
+Click in a pane to make it the active container for `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle tabs) and
+`Ctrl+W` (request to close the selected tab). Both the tab context menu and the panel actions menu
+offer **Split Right**, **Split Down**, and **Close All Tabs** when available. Closing still honors the
+workspace close policy and skips hidden and non-closable tabs in a batch.
+
+Implement `DockPanel::is_dirty` to display an unsaved-changes dot that gives way to the close button
+on hover.
+
+For custom chrome, use `DockChromeSkin::render_drop_preview` to style the target rectangle. The
+adapter places it above its target and below any higher floating frames. The default implementation
+forwards a preview-only context to `render_overlay`. The foreground call to `render_overlay`
+contains the guides, insertion caret, floating preview, and drag badge and has an empty
+`overlay.drop_preview`.
+
 ## Managing Pop-Out Windows
 
 Use `set_pop_out_window_customizer` with `PopOutWindowCustomizer::with_options` or `with_root` to customize future windows. Mount the supplied surface view in your wrapper. The workspace opens the window asynchronously, installs the close hook, and adds the `gpui_kit::base::Root`.
@@ -60,6 +76,9 @@ cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,s
 # gpui-fast backend
 cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 ```
+
+Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed` after `--` to
+open the Workbench in a specific state for visual verification.
 
 ## License
 

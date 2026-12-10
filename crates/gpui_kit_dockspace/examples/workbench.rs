@@ -1,8 +1,11 @@
-//! Flagship desktop workbench showcasing `dockspace` v0.3.0 + `gpui_kit_dockspace`.
+//! Flagship desktop workbench showcasing `dockspace` v0.4.0 + `gpui_kit_dockspace`.
 //!
 //! Run with:
 //!   `cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,serde,native-multiview`
 //!   `cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview`
+//!
+//! Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed`
+//! after `--` to open a visual verification scenario.
 
 #![forbid(unsafe_code)]
 
@@ -23,9 +26,10 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, PlatformInput,
+    Render, SharedString, Styled as _, TaskExt as _, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, px, size,
 };
 use gpui_kit_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
 
@@ -69,24 +73,45 @@ impl WorkbenchPanel {
 impl Render for WorkbenchPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let accent = gpui_kit::hsla(self.accent_hue, 0.72, 0.56, 1.0);
         v_flex()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .track_focus(&self.focus_handle)
-            .p_2p5()
-            .gap_1p5()
+            .p_2()
+            .gap_1()
             .bg(theme.background)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(self.subtitle.clone()),
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded(px(2.0))
+                            .bg(accent),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(self.subtitle.clone()),
+                    ),
             )
             .child(
                 v_flex()
                     .flex_1()
-                    .p_2p5()
-                    .gap_1()
+                    .w_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_2()
+                    .gap_0p5()
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
@@ -94,8 +119,12 @@ impl Render for WorkbenchPanel {
                     .overflow_hidden()
                     .children(self.lines.iter().map(|line| {
                         div()
+                            .w_full()
+                            .flex_shrink_0()
                             .text_xs()
+                            .line_height(px(15.0))
                             .text_color(theme.foreground.opacity(0.9))
+                            .truncate()
                             .child(line.clone())
                     })),
             )
@@ -107,17 +136,8 @@ impl DockPanel for WorkbenchPanel {
         self.title.clone()
     }
 
-    fn title(&self, _window: &Window, cx: &App) -> AnyElement {
-        let accent = gpui_kit::hsla(self.accent_hue, 0.72, 0.56, 1.0);
-        let mut row = h_flex()
-            .items_center()
-            .gap_1p5()
-            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent))
-            .child(self.title.clone());
-        if self.dirty {
-            row = row.child(div().text_xs().text_color(cx.theme().warning).child("●"));
-        }
-        row.into_any_element()
+    fn is_dirty(&self, _cx: &App) -> bool {
+        self.dirty
     }
 
     fn tab_tooltip(&self, _cx: &App) -> Option<SharedString> {
@@ -152,10 +172,12 @@ impl DockPanel for WorkbenchPanel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DemoOverlayMode {
+enum DemoMode {
     None,
     CompassDrag,
     FloatPreview,
+    ContextMenu,
+    Collapsed,
 }
 
 struct WorkbenchShell {
@@ -163,14 +185,14 @@ struct WorkbenchShell {
     surface_view: Entity<DockSurfaceView>,
     dark_mode: bool,
     pending_closes: Vec<ClosePlan>,
-    demo_mode: DemoOverlayMode,
+    demo_mode: DemoMode,
     demo_applied: bool,
 }
 
 impl WorkbenchShell {
     fn new(
         dark_mode: bool,
-        demo_mode: DemoOverlayMode,
+        demo_mode: DemoMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -226,7 +248,8 @@ impl WorkbenchShell {
             230.0,
         );
         left_dock.collapsed_strip_extent = 28.0;
-        let bottom_dock = EdgeDockSpec::new(
+        left_dock.open = demo_mode != DemoMode::Collapsed;
+        let mut bottom_dock = EdgeDockSpec::new(
             DockSide::Bottom,
             DockRoot::new(
                 RootId::const_new::<11>(),
@@ -234,11 +257,12 @@ impl WorkbenchShell {
             ),
             196.0,
         );
+        bottom_dock.open = demo_mode != DemoMode::Collapsed;
         let floating = FloatingSpec::new(
             FloatingId::const_new::<1>(),
             DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([quick_palette]))
                 .with_title("Tool Palette"),
-            LogicalRect::new(880.0, 415.0, 380.0, 245.0).expect("float rect"),
+            LogicalRect::new(880.0, 510.0, 380.0, 190.0).expect("float rect"),
         );
 
         let surface = DockSurface::new(MAIN_SURFACE, main_root)
@@ -270,7 +294,10 @@ impl WorkbenchShell {
                 }
             });
         });
-        if demo_mode != DemoOverlayMode::None {
+        if matches!(
+            demo_mode,
+            DemoMode::CompassDrag | DemoMode::FloatPreview | DemoMode::ContextMenu
+        ) {
             // Ensure a cold idle window triggers the demo overlay deterministically right after
             // the first DockSurfaceView prepaint populates `last_layout`.
             cx.spawn(async move |this, cx| {
@@ -328,7 +355,7 @@ impl WorkbenchShell {
             ),
             (
                 diff_right,
-                "v0.3.0 (After)",
+                "v0.4.0 (After)",
                 "Nested Layout Tab · Right",
                 &[
                     "+ ~8k prod LOC · unified Dockspace controller",
@@ -343,9 +370,9 @@ impl WorkbenchShell {
                 "Inspector",
                 "Grid (0,0)",
                 &[
-                    "Drag the center 4-way junction to resize",
-                    "both rows and columns atomically!",
-                    "Double-click any divider to equalize.",
+                    "Drag the center junction",
+                    "to resize rows and columns.",
+                    "Double-click to equalize.",
                 ],
                 0.78,
                 false,
@@ -358,7 +385,7 @@ impl WorkbenchShell {
                     "• Dockspace",
                     "• SurfaceLayout",
                     "• DockWorkspace",
-                    "• DockspaceElement::prepaint",
+                    "• DockspaceElement",
                 ],
                 0.66,
                 false,
@@ -368,9 +395,9 @@ impl WorkbenchShell {
                 "Metrics",
                 "Grid (1,0)",
                 &[
-                    "Frame Lag: 0 frames (solved in prepaint)",
-                    "Motion: Analytic CriticalSpring / CubicBezier",
-                    "Safety: #![forbid(unsafe_code)]",
+                    "Layout solved in prepaint",
+                    "Spring / Bézier motion",
+                    "#![forbid(unsafe_code)]",
                 ],
                 0.46,
                 false,
@@ -380,10 +407,10 @@ impl WorkbenchShell {
                 "Viewport",
                 "Grid (1,1)",
                 &[
-                    "Right-click any tab or click ⋯ to:",
-                    "  • Float in Window",
-                    "  • Pop Out to OS Window",
-                    "Or drag tabs across the screen!",
+                    "Open a tab’s actions menu",
+                    "• Split Right / Split Down",
+                    "• Float in Window",
+                    "• Pop Out to OS Window",
                 ],
                 0.88,
                 false,
@@ -433,8 +460,8 @@ impl WorkbenchShell {
                 "Contained Floating Window",
                 &[
                     "Drag title bar to move · Drag edges/corners to resize",
-                    "Click ↩ Dock Back or hold Alt mid-drag to dock into layout",
-                    "Click ↗ to promote into a native OS window",
+                    "Dock Back or hold Alt while dragging to dock",
+                    "Pop out to move into a native OS window",
                 ],
                 0.08,
                 false,
@@ -492,8 +519,42 @@ struct StaticDemoMetrics;
 impl dockspace::LayoutMetrics for StaticDemoMetrics {}
 
 impl Render for WorkbenchShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.demo_mode != DemoOverlayMode::None && !self.demo_applied {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.demo_mode == DemoMode::ContextMenu && !self.demo_applied {
+            let editor = ItemId::const_new::<1>();
+            let ws = self.workspace.read(cx);
+            let tab = ws.dockspace().item_location(editor).and_then(|loc| {
+                ws.measured_tab_bounds(MAIN_SURFACE, loc.node, TabKey::Item(editor))
+            });
+            if let Some(tab) = tab {
+                self.demo_applied = true;
+                let position = tab.center();
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Right,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Right,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+            }
+        } else if matches!(
+            self.demo_mode,
+            DemoMode::CompassDrag | DemoMode::FloatPreview
+        ) && !self.demo_applied
+        {
             let layout_ready = self.workspace.read(cx).last_layout(MAIN_SURFACE).cloned();
             if let Some(solved) = layout_ready {
                 self.demo_applied = true;
@@ -503,7 +564,7 @@ impl Render for WorkbenchShell {
                         && let Some(main) = solved.main.as_ref()
                         && let Some(target_tabs) = main.tabs.first()
                     {
-                        let suppress_docking = mode == DemoOverlayMode::FloatPreview;
+                        let suppress_docking = mode == DemoMode::FloatPreview;
                         let target_pt = if suppress_docking {
                             LogicalPoint::new(
                                 target_tabs.bounds.x() + 180.0,
@@ -670,7 +731,7 @@ impl Render for WorkbenchShell {
                                     .text_sm()
                                     .font_bold()
                                     .text_color(theme.foreground)
-                                    .child("Dockspace v0.3.0 · gpui-kit Workbench"),
+                                    .child("Dockspace v0.4.0 · gpui-kit Workbench"),
                             )
                             .child(
                                 Button::new("toggle-left")
@@ -814,14 +875,14 @@ impl Render for WorkbenchShell {
 struct CliArgs {
     exit_after_ms: Option<u64>,
     dark_mode: bool,
-    demo_mode: DemoOverlayMode,
+    demo_mode: DemoMode,
 }
 
 fn parse_cli_args() -> CliArgs {
     let mut args = std::env::args().skip(1);
     let mut exit_after_ms = None;
     let mut dark_mode = true;
-    let mut demo_mode = DemoOverlayMode::None;
+    let mut demo_mode = DemoMode::None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--exit-after-ms" => {
@@ -832,8 +893,10 @@ fn parse_cli_args() -> CliArgs {
                     dark_mode = !val.eq_ignore_ascii_case("light");
                 }
             }
-            "--demo-drag" => demo_mode = DemoOverlayMode::CompassDrag,
-            "--demo-float-preview" => demo_mode = DemoOverlayMode::FloatPreview,
+            "--demo-drag" => demo_mode = DemoMode::CompassDrag,
+            "--demo-float-preview" => demo_mode = DemoMode::FloatPreview,
+            "--demo-context-menu" => demo_mode = DemoMode::ContextMenu,
+            "--demo-collapsed" => demo_mode = DemoMode::Collapsed,
             _ => {}
         }
     }
@@ -860,7 +923,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Dockspace v0.3.0 · gpui-kit Workbench".into()),
+                    title: Some("Dockspace v0.4.0 · gpui-kit Workbench".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
