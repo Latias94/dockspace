@@ -380,9 +380,9 @@ fn tab_close_center(
 
 #[test]
 fn tab_selection_close_button_and_middle_click_close() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let layout = DockLayout::single(DockNode::tabs([a, b, c]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[(a, "Alpha"), (b, "Beta"), (c, "Gamma")]);
@@ -416,8 +416,8 @@ fn tab_selection_close_button_and_middle_click_close() {
 
 #[test]
 fn deferred_close_confirm_approve_and_veto() {
-    let a = ItemId::new(1);
-    let dirty = ItemId::new(2);
+    let a = ItemId::const_new::<1>();
+    let dirty = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::tabs([a, dirty]).with_selected(1));
     let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
     let mut ws = EguiDockWorkspace::new(layout, policy).expect("workspace");
@@ -454,9 +454,9 @@ fn deferred_close_confirm_approve_and_veto() {
 
 #[test]
 fn drag_past_threshold_splits_via_compass_guide_and_reorders_tabs() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let layout = DockLayout::single(DockNode::tabs([a, b, c]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[(a, "Editor A"), (b, "Editor B"), (c, "Editor C")]);
@@ -602,8 +602,8 @@ fn drag_past_threshold_splits_via_compass_guide_and_reorders_tabs() {
 
 #[test]
 fn shift_to_float_and_docking_with_shift_polarity() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::tabs([a, b]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[(a, "One"), (b, "Two")]);
@@ -729,9 +729,9 @@ fn shift_to_float_and_docking_with_shift_polarity() {
 
 #[test]
 fn hover_tab_dwell_activates_inactive_tab_during_drag() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -807,9 +807,9 @@ fn hover_tab_dwell_activates_inactive_tab_during_drag() {
 
 #[test]
 fn contained_floating_move_resize_zorder_occlusion_alt_redock_and_dock_back() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let layout = DockLayout::single(DockNode::tabs([a, b, c]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[(a, "Main A"), (b, "Main B"), (c, "Floating C")]);
@@ -1024,11 +1024,11 @@ fn contained_floating_move_resize_zorder_occlusion_alt_redock_and_dock_back() {
 
 #[test]
 fn edge_dock_collapse_expand_and_resize() {
-    let main_item = ItemId::new(1);
-    let side_item = ItemId::new(2);
+    let main_item = ItemId::const_new::<1>();
+    let side_item = ItemId::const_new::<2>();
     let left_edge = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::tabs([side_item])),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([side_item])),
         220.0,
     )
     .with_collapsed_strip(24.0);
@@ -1137,10 +1137,10 @@ fn edge_dock_collapse_expand_and_resize() {
 
 #[test]
 fn grid_4way_junction_resize_and_splitter_double_click_equalize() {
-    let p1 = ItemId::new(1);
-    let p2 = ItemId::new(2);
-    let p3 = ItemId::new(3);
-    let p4 = ItemId::new(4);
+    let p1 = ItemId::const_new::<1>();
+    let p2 = ItemId::const_new::<2>();
+    let p3 = ItemId::const_new::<3>();
+    let p4 = ItemId::const_new::<4>();
     let two = NonZeroUsize::new(2).unwrap();
     let grid = DockNode::grid(
         GridShape::Fixed {
@@ -1246,8 +1246,8 @@ fn grid_4way_junction_resize_and_splitter_double_click_equalize() {
 
 #[test]
 fn escape_and_window_blur_cancel_active_drag() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::tabs([a, b]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[(a, "One"), (b, "Two")]);
@@ -1354,12 +1354,12 @@ fn escape_and_window_blur_cancel_active_drag() {
 #[cfg(feature = "serde")]
 #[test]
 fn schema_v4_save_and_load_document_round_trip() {
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let left_edge = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(20), DockNode::tabs([c])),
+        DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([c])),
         210.0,
     );
     let main_node =
@@ -1434,8 +1434,8 @@ fn programmatic_pop_out_close_cascade_and_simulated_live_tear_off() {
         out.textures_delta.clear();
     });
 
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::tabs([a, b]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     ws.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
@@ -1559,8 +1559,8 @@ fn programmatic_pop_out_close_cascade_and_simulated_live_tear_off() {
 
 #[test]
 fn empty_central_anchor_invokes_empty_central_ui_and_accepts_redock() {
-    let editor = ItemId::new(1);
-    let side = ItemId::new(2);
+    let editor = ItemId::const_new::<1>();
+    let side = ItemId::const_new::<2>();
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -1673,12 +1673,12 @@ fn empty_central_anchor_invokes_empty_central_ui_and_accepts_redock() {
 
 #[test]
 fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
-    let editor = ItemId::new(1);
-    let preview = ItemId::new(2);
-    let explorer = ItemId::new(3);
+    let editor = ItemId::const_new::<1>();
+    let preview = ItemId::const_new::<2>();
+    let explorer = ItemId::const_new::<3>();
     let left_edge = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::tabs([explorer])),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([explorer])),
         260.0,
     )
     .with_collapsed_strip(24.0);
@@ -1827,11 +1827,11 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
 
 #[test]
 fn contained_floating_internal_splitter_and_4way_junction_are_draggable() {
-    let main_item = ItemId::new(1);
-    let f1 = ItemId::new(10);
-    let f2 = ItemId::new(11);
-    let f3 = ItemId::new(12);
-    let f4 = ItemId::new(13);
+    let main_item = ItemId::const_new::<1>();
+    let f1 = ItemId::const_new::<10>();
+    let f2 = ItemId::const_new::<11>();
+    let f3 = ItemId::const_new::<12>();
+    let f4 = ItemId::const_new::<13>();
     let two = NonZeroUsize::new(2).unwrap();
     let float_grid = DockNode::grid(
         GridShape::Fixed {
@@ -1847,8 +1847,8 @@ fn contained_floating_internal_splitter_and_4way_junction_are_draggable() {
     )
     .expect("floating 2x2 grid");
     let floating = FloatingSpec::new(
-        FloatingId::new(7),
-        DockRoot::new(RootId::new(70), float_grid).with_title("Grid Float"),
+        FloatingId::const_new::<7>(),
+        DockRoot::new(RootId::const_new::<70>(), float_grid).with_title("Grid Float"),
         LogicalRect::new(80.0, 60.0, 560.0, 420.0).unwrap(),
     );
     let surface = DockSurface::new(
@@ -1938,9 +1938,9 @@ fn contained_floating_internal_splitter_and_4way_junction_are_draggable() {
 
 #[test]
 fn overflow_popup_menu_blocks_click_through_and_scrolls_with_wheel() {
-    let top_items: Vec<ItemId> = (1..=16).map(ItemId::new).collect();
-    let bot_a = ItemId::new(100);
-    let bot_b = ItemId::new(101);
+    let top_items: Vec<ItemId> = (1..=16).map(|id| ItemId::try_from(id).unwrap()).collect();
+    let bot_a = ItemId::const_new::<100>();
+    let bot_b = ItemId::const_new::<101>();
     let split = DockNode::split(
         Axis::Vertical,
         [
@@ -2043,11 +2043,11 @@ fn overflow_popup_menu_blocks_click_through_and_scrolls_with_wheel() {
 
 #[test]
 fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
-    let t1 = ItemId::new(1);
-    let t2 = ItemId::new(2);
-    let t3 = ItemId::new(3);
-    let t4 = ItemId::new(4);
-    let t5 = ItemId::new(5);
+    let t1 = ItemId::const_new::<1>();
+    let t2 = ItemId::const_new::<2>();
+    let t3 = ItemId::const_new::<3>();
+    let t4 = ItemId::const_new::<4>();
+    let t5 = ItemId::const_new::<5>();
     let layout = DockLayout::single(DockNode::tabs([t1, t2, t3, t4, t5]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
     let mut viewer = TestViewer::new(&[
@@ -2153,9 +2153,9 @@ fn activate_surface_focus_item_and_context_menu_close_others_and_right() {
 
 #[test]
 fn arm_pane_drag_external_drag_and_drag_blocks_pane_scroll_wheel() {
-    let bare = ItemId::new(1);
-    let scrollable = ItemId::new(2);
-    let other = ItemId::new(3);
+    let bare = ItemId::const_new::<1>();
+    let scrollable = ItemId::const_new::<2>();
+    let other = ItemId::const_new::<3>();
     let split = DockNode::equal_split(
         Axis::Horizontal,
         [DockNode::pane(bare), DockNode::tabs([scrollable, other])],
@@ -2416,8 +2416,8 @@ fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
         }
     }
 
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::tabs([a, b]));
     let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
     let mut viewer = PreviewTrackingViewer {

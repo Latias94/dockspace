@@ -379,7 +379,9 @@ fn assert_workspace_invariants(
 
 fuzz_target!(|input: FuzzInput| {
     let initial_count = usize::from(input.initial_items % 5) + 1;
-    let initial_vec: Vec<ItemId> = (1..=initial_count as u64).map(ItemId::new).collect();
+    let initial_vec: Vec<ItemId> = (1..=initial_count as u64)
+        .map(|id| ItemId::try_from(id).unwrap())
+        .collect();
     let mut next_id = (initial_count as u64) + 1;
     let mut next_edge_root = 1000u64;
 
@@ -387,7 +389,7 @@ fuzz_target!(|input: FuzzInput| {
     if input.confirm_even_items {
         for raw in (2u64..=64).step_by(2) {
             policy = policy.with_item_rule(
-                ItemId::new(raw),
+                ItemId::try_from(raw).unwrap(),
                 ItemPolicyRule {
                     close: Some(ClosePolicy::Confirm),
                     ..ItemPolicyRule::default()
@@ -453,7 +455,7 @@ fuzz_target!(|input: FuzzInput| {
                 tab_index,
             } if !items.is_empty() && items.len() < 24 => {
                 if let Some(loc) = ds.item_location(items[usize::from(target) % items.len()]) {
-                    let id = ItemId::new(next_id);
+                    let id = ItemId::try_from(next_id).unwrap();
                     next_id += 1;
                     if ds
                         .add_item(id, loc.node, zone_from_u8(zone), tab_index.map(usize::from))
@@ -464,7 +466,7 @@ fuzz_target!(|input: FuzzInput| {
                 }
             }
             FuzzOp::AddItemAtRootEdge(side) if items.len() < 24 => {
-                let id = ItemId::new(next_id);
+                let id = ItemId::try_from(next_id).unwrap();
                 next_id += 1;
                 if ds
                     .add_item_at_root_edge(id, MAIN_ROOT, side_from_u8(side))
@@ -525,9 +527,9 @@ fuzz_target!(|input: FuzzInput| {
                 {
                     collect_decl_items(&dock.root.node, &mut old_items);
                 }
-                let new_item = ItemId::new(next_id);
+                let new_item = ItemId::try_from(next_id).unwrap();
                 next_id += 1;
-                let rid = RootId::new(next_edge_root);
+                let rid = RootId::try_from(next_edge_root).unwrap();
                 next_edge_root += 1;
                 let extent = f64::from(size % 320) + 80.0;
                 let spec =
@@ -700,7 +702,7 @@ fuzz_target!(|input: FuzzInput| {
                         DragSource::Pane(loc.node)
                     };
                     if ds
-                        .begin_drag(src, loc.surface, LogicalPoint::ZERO, Some((320.0, 220.0)))
+                        .begin_drag(src, LogicalPoint::ZERO, Some((320.0, 220.0)))
                         .is_ok()
                     {
                         let lx = f64::from(tx % 1400) - 100.0;

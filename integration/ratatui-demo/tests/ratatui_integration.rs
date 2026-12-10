@@ -75,7 +75,7 @@ fn ratatui_v030_renders_switches_tabs_toggles_edge_dock_and_blocks_modal() {
         .last_strips()
         .values()
         .flat_map(|s| s.tabs.iter())
-        .find(|t| t.key == TabKey::Item(ItemId::new(2)))
+        .find(|t| t.key == TabKey::Item(ItemId::const_new::<2>()))
         .map(|t| center(t.visible_bounds))
         .expect("Cargo.toml tab visible");
 
@@ -93,7 +93,7 @@ fn ratatui_v030_renders_switches_tabs_toggles_edge_dock_and_blocks_modal() {
         .expect("up");
     assert!(
         app.dockspace()
-            .item_location(ItemId::new(1))
+            .item_location(ItemId::const_new::<1>())
             .expect("loc")
             .active
     );
@@ -208,9 +208,8 @@ fn release_inside_modal_cancels_active_splitter_resize_and_modal_open_cancels_dr
         .begin_drag(
             DragSource::Tab {
                 tabs: tabs_node,
-                key: TabKey::Item(ItemId::new(1)),
+                key: TabKey::Item(ItemId::const_new::<1>()),
             },
-            MAIN_SURFACE,
             LogicalPoint::ZERO,
             None,
         )
@@ -226,14 +225,15 @@ fn release_inside_modal_cancels_active_splitter_resize_and_modal_open_cancels_dr
 #[test]
 fn contained_float_z_order_occludes_background_drawing_and_clicks() {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
-    let bg_a = ItemId::new(1);
-    let bg_b = ItemId::new(2);
-    let fl_item = ItemId::new(3);
+    let bg_a = ItemId::const_new::<1>();
+    let bg_b = ItemId::const_new::<2>();
+    let fl_item = ItemId::const_new::<3>();
 
     let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs([bg_a, bg_b]));
     let float_spec = FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(20), DockNode::tabs([fl_item])).with_title("FrontFloat"),
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([fl_item]))
+            .with_title("FrontFloat"),
         LogicalRect::new(0.0, 0.0, CELL_WIDTH * 40.0, CELL_HEIGHT * 12.0).expect("float bounds"),
     );
     let surface = DockSurface::new(MAIN_SURFACE, main_root).with_floating(float_spec);
@@ -304,7 +304,7 @@ fn contained_float_z_order_occludes_background_drawing_and_clicks() {
 #[test]
 fn narrow_terminal_overflow_menu_and_wheel_select_overflowed_last_tab() {
     let mut terminal = Terminal::new(TestBackend::new(34, 20)).expect("narrow term");
-    let ids: Vec<ItemId> = (1..=6).map(ItemId::new).collect();
+    let ids: Vec<ItemId> = (1..=6).map(|id| ItemId::try_from(id).unwrap()).collect();
     let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs(ids.clone()));
     let layout = DockLayout::new([DockSurface::new(MAIN_SURFACE, main_root)]).expect("layout");
     let mut panes = BTreeMap::new();
@@ -353,7 +353,7 @@ fn narrow_terminal_overflow_menu_and_wheel_select_overflowed_last_tab() {
     let last_row = popup
         .rows
         .iter()
-        .find(|r| r.key == TabKey::Item(ItemId::new(6)))
+        .find(|r| r.key == TabKey::Item(ItemId::const_new::<6>()))
         .and_then(|r| r.visible_bounds)
         .expect("Document5 row visible in popup");
     app.handle_mouse(mouse(
@@ -377,7 +377,7 @@ fn hover_tab_dwell_activates_inactive_tab_when_timers_poll() {
     // Outline (ItemId 4) is inactive in the right Tabs container (Terminal = ItemId 3 is active).
     assert!(
         !app.dockspace()
-            .item_location(ItemId::new(4))
+            .item_location(ItemId::const_new::<4>())
             .expect("loc")
             .active
     );
@@ -386,14 +386,14 @@ fn hover_tab_dwell_activates_inactive_tab_when_timers_poll() {
         .last_strips()
         .values()
         .flat_map(|s| s.tabs.iter())
-        .find(|t| t.key == TabKey::Item(ItemId::new(1)))
+        .find(|t| t.key == TabKey::Item(ItemId::const_new::<1>()))
         .map(|t| center(t.visible_bounds))
         .expect("editor.rs tab");
     let outline_pt = app
         .last_strips()
         .values()
         .flat_map(|s| s.tabs.iter())
-        .find(|t| t.key == TabKey::Item(ItemId::new(4)))
+        .find(|t| t.key == TabKey::Item(ItemId::const_new::<4>()))
         .map(|t| center(t.visible_bounds))
         .expect("Outline tab");
 
@@ -420,7 +420,7 @@ fn hover_tab_dwell_activates_inactive_tab_when_timers_poll() {
     assert!(changed, "poll_timers_at must fire dwell activation");
     assert!(
         app.dockspace()
-            .item_location(ItemId::new(4))
+            .item_location(ItemId::const_new::<4>())
             .expect("loc")
             .active,
         "Outline tab must become active after hover dwell expires"

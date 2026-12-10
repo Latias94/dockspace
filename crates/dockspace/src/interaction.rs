@@ -344,9 +344,15 @@ pub(crate) fn resolve_surface_drop(
         );
     }
 
-    // 2. Find topmost hovered leaf container respecting Z-order: contained floats (front-to-back) -> main -> edge docks.
-    let hovered_container =
-        find_topmost_drop_container(tree, policy, layout, point, excluded_source);
+    // Only the frontmost floating frame under the pointer can receive a drop or occlude lower roots.
+    let hovered_floating = layout.contained.iter().rev().find(|fl| {
+        fl.clip_bounds.contains(point) && !is_self_drop_root(tree, excluded_source, fl.root)
+    });
+    let hovered_container = if let Some(fl) = hovered_floating {
+        find_leaf_in_tree(tree, policy, &fl.tree, point, excluded_source)
+    } else {
+        find_underlying_drop_container(tree, policy, layout, point, excluded_source)
+    };
 
     let mut clusters = Vec::new();
     let mut best_target: Option<DragTarget> = None;
@@ -515,7 +521,10 @@ pub(crate) fn resolve_surface_drop(
                 }
             }
         }
-    } else if layout.main.is_none() && layout.main_bounds.contains(point) {
+    } else if hovered_floating.is_none()
+        && layout.main.is_none()
+        && layout.main_bounds.contains(point)
+    {
         // Empty surface: offer center drop across the entire surface.
         best_target = Some(DragTarget::EmptySurface {
             surface: layout.surface,
@@ -544,32 +553,18 @@ pub(crate) fn resolve_surface_drop(
     (best_target, best_preview, clusters, None)
 }
 
-fn find_topmost_drop_container(
+fn find_underlying_drop_container(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     layout: &SurfaceLayout,
     point: LogicalPoint,
     excluded: Option<DragSource>,
 ) -> Option<(RootId, NodeId, LogicalRect, bool)> {
-    // 1. Check contained floating roots from frontmost to backmost.
-    // A non-source floating window's outer/clip bounds (including its titlebar & borders)
-    // occlude all underlying floating windows and main panes — never fall through.
-    for fl in layout.contained.iter().rev() {
-        if !fl.clip_bounds.contains(point) {
-            continue;
-        }
-        if is_self_drop_root(tree, excluded, fl.root) {
-            continue;
-        }
-        return find_leaf_in_tree(tree, policy, &fl.tree, point, excluded);
-    }
-    // 2. Check main tree.
     if let Some(main) = &layout.main
         && let Some(found) = find_leaf_in_tree(tree, policy, main, point, excluded)
     {
         return Some(found);
     }
-    // 3. Check open edge docks.
     for dock in &layout.edge_docks {
         if dock.open
             && dock.bounds.contains(point)
@@ -631,15 +626,9 @@ fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<ItemId> {
         Some(NodeKind::Pane { item }) => Some(*item),
         Some(NodeKind::Tabs {
             children, selected, ..
-        }) => children
-            .get(*selected)
-            .filter(|entry| tree.is_tab_key_visible(entry.key))
-            .or_else(|| {
-                children
-                    .iter()
-                    .find(|entry| tree.is_tab_key_visible(entry.key))
-            })
-            .and_then(|entry| entry.key.item()),
+        }) => tree
+            .active_tab_key(children, *selected)
+            .and_then(TabKey::item),
         _ => None,
     }
 }
@@ -889,40 +878,25 @@ pub(crate) fn step_active_drag(
     update: &DragUpdate,
     metrics: &dyn LayoutMetrics,
 ) -> Result<DragStatus, DockError> {
-    let local = update
-        .surface
-        .zip(update.local_pos)
-        .zip(update.surface_bounds)
-        .map(|((surface, point), bounds)| (surface, point, bounds));
+    let local = drag_local_sample(update);
     #[cfg(feature = "multiview")]
-    let local = if let Some(desktop) = &update.desktop {
-        // Desktop sampling takes precedence over potentially occluded local coordinates.
-        let hovered = desktop
-            .hovered_surface
-            .zip(desktop.hovered_local_pos)
-            .filter(|_| !desktop.over_foreign_window)
-            .and_then(|(surface, point)| {
-                Some((surface, point, desktop.viewport(surface)?.logical_bounds))
+    if let Some(desktop) = &update.desktop
+        && local.is_none()
+    {
+        if desktop.over_own_chrome {
+            // Pointer is over the app's own titlebar/toolbar/status bar: clear preview
+            // and suppress tear-off so releasing over host chrome cancels cleanly.
+            let mut effects = Vec::new();
+            drag.clear_target();
+            drag.hide_provisional(&mut effects);
+            return Ok(DragStatus {
+                target: None,
+                next_timer: None,
+                effects,
             });
-        if hovered.is_none() {
-            if desktop.over_own_chrome {
-                // Pointer is over the app's own titlebar/toolbar/status bar: clear preview
-                // and suppress tear-off so releasing over host chrome cancels cleanly.
-                let mut effects = Vec::new();
-                drag.clear_target();
-                drag.hide_provisional(&mut effects);
-                return Ok(DragStatus {
-                    target: None,
-                    next_timer: None,
-                    effects,
-                });
-            }
-            return step_desktop_tear_off(tree, policy, drag, desktop);
         }
-        hovered
-    } else {
-        local
-    };
+        return step_desktop_tear_off(tree, policy, drag, desktop);
+    }
 
     #[cfg_attr(not(feature = "multiview"), allow(unused_mut))]
     let mut effects = Vec::new();
@@ -984,6 +958,22 @@ pub(crate) fn step_active_drag(
         next_timer,
         effects,
     })
+}
+
+pub(crate) fn drag_local_sample(
+    update: &DragUpdate,
+) -> Option<(SurfaceId, LogicalPoint, LogicalRect)> {
+    #[cfg(feature = "multiview")]
+    if let Some(desktop) = &update.desktop {
+        return desktop
+            .hovered_surface
+            .zip(desktop.hovered_local_pos)
+            .filter(|_| !desktop.over_foreign_window)
+            .and_then(|(surface, point)| {
+                Some((surface, point, desktop.viewport(surface)?.logical_bounds))
+            });
+    }
+    Some((update.surface?, update.local_pos?, update.surface_bounds?))
 }
 
 #[cfg(feature = "multiview")]
@@ -1084,22 +1074,30 @@ fn step_desktop_tear_off(
 /// keeping at least `min(48 px, surface_width * 0.5)` visible on the right edge).
 pub(crate) fn clamp_floating_bounds(
     bounds: LogicalRect,
-    surface_bounds: LogicalRect,
-    title_height: f64,
-) -> LogicalRect {
-    let w = bounds.width();
-    let h = bounds.height();
-    let right_grab = 48.0_f64.min((surface_bounds.width() * 0.5).max(16.0));
-    let left_grab = 112.0_f64
-        .min(w)
-        .min((surface_bounds.width() * 0.6).max(right_grab));
-    let min_x = surface_bounds.x() - w + left_grab;
-    let max_x = (surface_bounds.max().x() - right_grab).max(surface_bounds.x());
-    let x = bounds.x().clamp(min_x.min(max_x), max_x);
-    let min_y = surface_bounds.y();
-    let max_y = (surface_bounds.max().y() - title_height.max(16.0)).max(min_y);
-    let y = bounds.y().clamp(min_y, max_y);
-    LogicalRect::new(x, y, w, h).unwrap_or(bounds)
+    surface_bounds: Option<LogicalRect>,
+    config: &LayoutConfig,
+) -> Result<LogicalRect, DockError> {
+    let w = bounds.width().max(config.minimum_floating_size.width());
+    let h = bounds.height().max(config.minimum_floating_size.height());
+    let (x, y) = if let Some(surface) = surface_bounds {
+        // Keep a horizontal grab area and the visible height of the title bar reachable.
+        let right_grab = 48.0_f64.min((surface.width() * 0.5).max(16.0));
+        let left_grab = 112.0_f64
+            .min(w)
+            .min((surface.width() * 0.6).max(right_grab));
+        let min_x = surface.x() - (w - left_grab);
+        let max_x = (surface.max().x() - right_grab).max(surface.x());
+        let border = config.floating_border_width.max(0.0).min(h * 0.5);
+        let title_height = config.floating_title_height.max(16.0).min(h - border * 2.0);
+        let max_y = (surface.max().y() - border - title_height).max(surface.y());
+        (
+            bounds.x().clamp(min_x, max_x),
+            bounds.y().clamp(surface.y(), max_y),
+        )
+    } else {
+        (bounds.x(), bounds.y())
+    };
+    Ok(LogicalRect::new(x, y, w, h)?)
 }
 
 fn compute_contained_float_rect(
@@ -1118,7 +1116,7 @@ fn compute_contained_float_rect(
         h,
     )
     .unwrap_or(surface_bounds);
-    clamp_floating_bounds(raw, surface_bounds, config.floating_title_height)
+    clamp_floating_bounds(raw, Some(surface_bounds), config).unwrap_or(raw)
 }
 
 /// Converts an internal [`DragTarget`] from an external drag query into [`ExternalDropTarget`].

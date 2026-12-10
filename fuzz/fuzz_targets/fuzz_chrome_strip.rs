@@ -49,7 +49,7 @@ fuzz_target!(|input: Input| {
         .iter()
         .enumerate()
         .map(|(index, (_, visible, _, select))| {
-            let item = ItemId::new(index as u64 + 1);
+            let item = ItemId::try_from(index as u64 + 1).unwrap();
             let selected = *visible && *select && !selected_assigned;
             selected_assigned |= selected;
             TabMemberInfo {

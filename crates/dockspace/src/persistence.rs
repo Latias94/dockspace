@@ -2,6 +2,7 @@
 //! with unknown-item placeholder retention and zero JSON recursion-depth blowup.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -13,6 +14,7 @@ use crate::model::{
     GridShape, RootAllocation, TabDecl, ViewportCoordinateSpace, ViewportPlacement,
     ViewportWindowState,
 };
+use crate::tree::WorkspaceTree;
 
 /// Current persistence document schema version emitted by `dockspace` (flat node arena v4).
 pub const DOCK_DOCUMENT_SCHEMA_VERSION: u32 = 4;
@@ -100,17 +102,13 @@ impl ItemKeyMap {
         if let Some(&id) = self.key_to_id.get(&key) {
             return id;
         }
-        let mut candidate = self.next_id.max(1);
+        let mut candidate = NonZeroU64::new(self.next_id).unwrap_or(NonZeroU64::MIN);
         let id = loop {
             let probe = ItemId::new(candidate);
             if !self.id_to_key.contains_key(&probe) {
                 break probe;
             }
-            if candidate == u64::MAX {
-                candidate = 1;
-            } else {
-                candidate += 1;
-            }
+            candidate = candidate.checked_add(1).unwrap_or(NonZeroU64::MIN);
         };
         self.next_id = if id.get() == u64::MAX {
             1
@@ -558,8 +556,8 @@ impl DockDocument {
 
     /// Restores a [`DockLayout`] using an explicit [`UnknownKeyPolicy`] for unrecognized external keys.
     ///
-    /// Validates node references, acyclicity, non-aliasing, weights, and viewport metadata iteratively
-    /// without call-stack recursion. On error, `keys` is left completely unmodified.
+    /// Validates the flat node arena and the resulting layout before updating `keys`.
+    /// On error, `keys` is left completely unmodified.
     pub fn into_layout_with_policy(
         self,
         keys: &mut ItemKeyMap,
@@ -609,7 +607,7 @@ impl DockDocument {
                 // Validate drawer numeric limits even if its root ends up pruned.
                 let probe_spec = EdgeDockSpec {
                     side: dock.side,
-                    root: DockRoot::new(dock.root.id, DockNode::Pane(ItemId::new(1))),
+                    root: DockRoot::new(dock.root.id, DockNode::Pane(ItemId::const_new::<1>())),
                     open: dock.open,
                     collapsible,
                     size: dock.size,
@@ -704,6 +702,7 @@ impl DockDocument {
             surfaces,
             hidden_items,
         };
+        WorkspaceTree::from_layout(layout.clone())?;
         *keys = staged_keys;
         Ok((layout, report))
     }

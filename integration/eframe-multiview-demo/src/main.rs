@@ -16,11 +16,11 @@ use egui::{RichText, Vec2, ViewportId, WidgetText};
 use egui_dockspace::{EguiDockWorkspace, NativeViewportHandles, PaneViewer, PopOutCloseBehavior};
 use raw_window_handle::{HasWindowHandle as _, WindowHandle};
 
-const ITEM_NAV: ItemId = ItemId::new(1);
-const ITEM_EDITOR_A: ItemId = ItemId::new(2);
-const ITEM_EDITOR_B: ItemId = ItemId::new(3);
-const ITEM_INSPECTOR: ItemId = ItemId::new(4);
-const ITEM_LOG: ItemId = ItemId::new(5);
+const ITEM_NAV: ItemId = ItemId::const_new::<1>();
+const ITEM_EDITOR_A: ItemId = ItemId::const_new::<2>();
+const ITEM_EDITOR_B: ItemId = ItemId::const_new::<3>();
+const ITEM_INSPECTOR: ItemId = ItemId::const_new::<4>();
+const ITEM_LOG: ItemId = ItemId::const_new::<5>();
 
 /// Bridges patched `eframe::Frame::viewport_window` directly to `egui_dockspace::NativeViewportHandles`.
 struct PatchedEframeHandles<'a>(&'a eframe::Frame);
@@ -86,13 +86,13 @@ fn build_layout() -> DockLayout {
     .expect("main split");
     let left = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::tabs([ITEM_NAV])),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([ITEM_NAV])),
         220.0,
     )
     .with_collapsed_strip(24.0);
     let bottom = EdgeDockSpec::new(
         DockSide::Bottom,
-        DockRoot::new(RootId::new(11), DockNode::tabs([ITEM_LOG])),
+        DockRoot::new(RootId::const_new::<11>(), DockNode::tabs([ITEM_LOG])),
         150.0,
     )
     .with_collapsed_strip(24.0);

@@ -7,7 +7,7 @@ use crate::model::{ViewportPlacement, ZoomTarget};
 /// Observable semantic state change emitted after an accepted workspace edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockEvent {
-    /// Durable layout topology, split weights, or floating geometry changed (suitable for debounced persistence).
+    /// The workspace version advanced after a layout or presentation change.
     LayoutChanged {
         /// New monotonic workspace version.
         version: u64,
@@ -90,6 +90,13 @@ pub enum DockEvent {
         /// Retired surface.
         surface: SurfaceId,
     },
+    /// The recorded desktop placement of a surface changed.
+    ViewportPlacementChanged {
+        /// Surface whose persisted placement changed.
+        surface: SurfaceId,
+        /// Newly recorded placement.
+        placement: ViewportPlacement,
+    },
 }
 
 /// Typed platform/UI side-effect requested by [`crate::Dockspace`] for the host adapter to execute.
@@ -131,6 +138,13 @@ pub enum DockEffect {
         surface: SurfaceId,
         /// Desired cross-platform DPI-aware placement descriptor.
         placement: ViewportPlacement,
+    },
+    /// Updates the suggested title of a reused pop-out OS window after a layout reset.
+    UpdateSurfaceTitle {
+        /// Target durable pop-out surface identity.
+        surface: SurfaceId,
+        /// New title, or `None` to use the host's default title.
+        title: Option<String>,
     },
     /// Show or hide a provisional OS preview window without destroying it (e.g., when re-entering a dock target).
     SetSurfaceVisible {

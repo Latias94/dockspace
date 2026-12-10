@@ -1585,17 +1585,11 @@ impl DockWorkspace {
             let (grab_offset, size) =
                 self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
             self.active_drag_title = self.title_for_floating(floating, cx);
-            if self
-                .dockspace
-                .begin_drag(
-                    DragSource::Floating(floating),
-                    surface,
-                    grab_offset,
-                    Some(size),
-                )
-                .is_ok()
+            if let Ok(source_surface) =
+                self.dockspace
+                    .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
             {
-                self.active_gesture_surface = Some(surface);
+                self.active_gesture_surface = Some(source_surface);
                 self.active_floating_move = None;
                 self.active_resize_cursor = None;
             }
@@ -2131,12 +2125,11 @@ impl DockWorkspace {
                 let (grab_offset, size) =
                     self.drag_geometry_for_source(pending.surface, pending.source, start_local);
                 self.active_drag_title = pending.title;
-                if self
-                    .dockspace
-                    .begin_drag(pending.source, pending.surface, grab_offset, Some(size))
-                    .is_ok()
+                if let Ok(source_surface) =
+                    self.dockspace
+                        .begin_drag(pending.source, grab_offset, Some(size))
                 {
-                    self.active_gesture_surface = Some(pending.surface);
+                    self.active_gesture_surface = Some(source_surface);
                     self.active_floating_move = None;
                     self.active_resize_cursor = None;
                 }
@@ -2238,17 +2231,11 @@ impl DockWorkspace {
         self.active_floating_move = None;
         self.active_resize_cursor = None;
         self.active_drag_title = self.title_for_floating(floating, cx);
-        if self
-            .dockspace
-            .begin_drag(
-                DragSource::Floating(floating),
-                surface,
-                grab_offset,
-                Some(size),
-            )
-            .is_ok()
+        if let Ok(source_surface) =
+            self.dockspace
+                .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
         {
-            self.active_gesture_surface = Some(surface);
+            self.active_gesture_surface = Some(source_surface);
             let _ = self.dispatch_drag_update(
                 surface,
                 window_pos,
@@ -3012,6 +2999,7 @@ fn execute_deferred_effects(
                     });
                 }
             }
+            DockEffect::UpdateSurfaceTitle { .. } => {}
             DockEffect::SetSurfaceVisible { surface, visible } => {
                 if !update_provisional(&workspace, surface, cx, |view, window, cx| {
                     view.set_visible(visible, window, cx);

@@ -7,7 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{ChromeInsets, LogicalSize};
-use crate::ids::ItemId;
+use crate::ids::{ItemId, NodeId, TabKey};
+use crate::tree::{NodeKind, WorkspaceTree};
 
 /// Application-defined classification key for grouping per-class policy rules.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -476,6 +477,26 @@ impl DockPolicy {
             }
         }
         true
+    }
+
+    pub(crate) fn can_zoom_node(&self, tree: &WorkspaceTree, node: NodeId) -> bool {
+        let Some(node) = tree.nodes.get(&node) else {
+            return false;
+        };
+        let subtree = match &node.kind {
+            NodeKind::Pane { item } => return self.can_zoom_item(*item),
+            NodeKind::Tabs {
+                children, selected, ..
+            } => match tree.active_tab_key(children, *selected) {
+                Some(TabKey::Item(item)) => return self.can_zoom_item(item),
+                Some(TabKey::Layout(sub)) => sub,
+                None => return false,
+            },
+            NodeKind::Split { .. } | NodeKind::Grid { .. } => node.id,
+        };
+        let mut items = Vec::new();
+        tree.collect_node_items(subtree, &mut items);
+        self.allow_zoom && items.into_iter().all(|item| self.can_zoom_item(item))
     }
 
     /// Resolves effective [`TabBarVisibility`] for a `Tabs` container given its currently active item.

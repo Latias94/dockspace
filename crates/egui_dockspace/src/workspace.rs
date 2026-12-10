@@ -848,6 +848,7 @@ impl EguiDockWorkspace {
                 DockEffect::UpdateSurfacePlacement { surface, placement } => {
                     self.pending_placement_updates.insert(surface, placement);
                 }
+                DockEffect::UpdateSurfaceTitle { .. } => {}
                 DockEffect::SetSurfaceVisible { surface, visible } => {
                     if let Some(prov) = &mut self.provisional
                         && prov.surface == surface
@@ -1349,12 +1350,11 @@ impl EguiDockWorkspace {
                 let (grab_offset, size) =
                     self.drag_geometry_for_source(pending.surface, pending.source, start_local);
                 self.active_drag_title = pending.title;
-                if self
-                    .dockspace
-                    .begin_drag(pending.source, pending.surface, grab_offset, Some(size))
-                    .is_ok()
+                if let Ok(source_surface) =
+                    self.dockspace
+                        .begin_drag(pending.source, grab_offset, Some(size))
                 {
-                    self.active_gesture_surface = Some(pending.surface);
+                    self.active_gesture_surface = Some(source_surface);
                     self.active_floating_move = None;
                     self.active_resize_cursor = None;
                     invalidate_monitor_cache();
@@ -1378,12 +1378,11 @@ impl EguiDockWorkspace {
                 self.active_floating_move = None;
                 self.active_resize_cursor = None;
                 self.active_drag_title = self.title_for_floating(fid, viewer);
-                if self
-                    .dockspace
-                    .begin_drag(DragSource::Floating(fid), surface, grab_offset, Some(size))
-                    .is_ok()
+                if let Ok(source_surface) =
+                    self.dockspace
+                        .begin_drag(DragSource::Floating(fid), grab_offset, Some(size))
                 {
-                    self.active_gesture_surface = Some(surface);
+                    self.active_gesture_surface = Some(source_surface);
                     invalidate_monitor_cache();
                 }
                 self.drain_core_outputs();
@@ -2578,17 +2577,12 @@ impl EguiDockWorkspace {
                         start_local,
                     );
                     self.active_drag_title.clone_from(&title);
-                    if self
-                        .dockspace
-                        .begin_drag(
-                            DragSource::Floating(fl.id),
-                            surface,
-                            grab_offset,
-                            Some(size),
-                        )
-                        .is_ok()
-                    {
-                        self.active_gesture_surface = Some(surface);
+                    if let Ok(source_surface) = self.dockspace.begin_drag(
+                        DragSource::Floating(fl.id),
+                        grab_offset,
+                        Some(size),
+                    ) {
+                        self.active_gesture_surface = Some(source_surface);
                         self.active_floating_move = None;
                         self.active_resize_cursor = None;
                         invalidate_monitor_cache();

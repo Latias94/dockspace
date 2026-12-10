@@ -36,8 +36,8 @@
 //!     DockNode::equal_split(
 //!         Axis::Horizontal,
 //!         [
-//!             DockNode::central_tabs([ItemId::new(1)]),
-//!             DockNode::tabs([ItemId::new(2)]),
+//!             DockNode::central_tabs([ItemId::const_new::<1>()]),
+//!             DockNode::tabs([ItemId::const_new::<2>()]),
 //!         ],
 //!     )
 //!     .expect("valid split"),
@@ -89,7 +89,7 @@ pub use geometry::{
 };
 pub use ids::{
     CloseRequestId, CloseToken, FloatingId, ItemId, JunctionId, MAIN_ROOT, MAIN_SURFACE, NodeId,
-    RootId, SplitterId, SurfaceId, TabKey,
+    RootId, SplitterId, SurfaceId, TabKey, ZeroIdError,
 };
 pub use interaction::{
     DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,

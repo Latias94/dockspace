@@ -7,7 +7,7 @@ use std::time::Duration;
 use dockspace::*;
 
 fn item(id: u64) -> ItemId {
-    ItemId::new(id)
+    ItemId::try_from(id).unwrap()
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> LogicalRect {
@@ -434,12 +434,12 @@ fn edge_docks_toggle_drag_to_collapse_and_rtl_mirroring() {
     )
     .with_edge_dock(EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::pane(item(2))),
         240.0,
     ))
     .with_edge_dock(EdgeDockSpec::new(
         DockSide::Bottom,
-        DockRoot::new(RootId::new(11), DockNode::pane(item(3))),
+        DockRoot::new(RootId::const_new::<11>(), DockNode::pane(item(3))),
         180.0,
     ));
     let layout = DockLayout::new([surface]).expect("layout");
@@ -673,7 +673,6 @@ fn five_way_drag_shift_float_dwell_and_external_drag() {
             tabs: left_tabs,
             key: TabKey::Item(item(2)),
         },
-        MAIN_SURFACE,
         pt(20.0, 10.0),
         Some((340.0, 240.0)),
     )
@@ -876,7 +875,6 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
             tabs: loc3.node,
             key: TabKey::Item(item(3)),
         },
-        MAIN_SURFACE,
         pt(24.0, 12.0),
         Some((420.0, 300.0)),
     )
@@ -929,6 +927,29 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
             .iter()
             .any(|e| matches!(e, DockEffect::CreateProvisionalSurface { .. }))
     );
+    let preview = status
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            DockEffect::CreateProvisionalSurface { surface, .. } => Some(*surface),
+            _ => None,
+        })
+        .unwrap();
+    let before = ds.to_layout();
+    let version = ds.version();
+    let mut snapshot = ds.clone();
+    ds.policy_mut().allow_multiview = false;
+    assert!(matches!(
+        ds.commit_drag(),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert_eq!(ds.to_layout(), before);
+    assert_eq!(ds.version(), version);
+    assert_eq!(ds.surface_kind(preview), Some(SurfaceKind::Provisional));
+    assert_eq!(ds.active_drag_source(), snapshot.active_drag_source());
+    assert_eq!(ds.drain_events(), snapshot.drain_events());
+    assert_eq!(ds.drain_effects(), snapshot.drain_effects());
+    ds.policy_mut().allow_multiview = true;
 
     let committed = ds.commit_drag().expect("commit tear-off");
     let DragCommitOutcome::PoppedOut(torn_surface) = committed else {
@@ -944,11 +965,14 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
             |e| matches!(e, DockEffect::OpenSurface { surface, .. } if *surface == torn_surface)
         )
     );
-    assert!(
+    assert_eq!(
         commit_effects
             .iter()
-            .any(|e| matches!(e, DockEffect::CloseSurface { .. }))
+            .filter(|e| **e == DockEffect::CloseSurface { surface: preview })
+            .count(),
+        1
     );
+    assert_eq!(ds.surface_kind(preview), None);
 }
 
 #[cfg(feature = "multiview")]

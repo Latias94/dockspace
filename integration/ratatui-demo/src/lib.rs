@@ -154,11 +154,11 @@ pub struct RatatuiDockApp {
 impl RatatuiDockApp {
     /// Builds a default 5-pane IDE-style workspace (2 left tabs, 2 right tabs, collapsible bottom drawer).
     pub fn demo() -> Result<Self, DockError> {
-        let editor = ItemId::new(1);
-        let manifest = ItemId::new(2);
-        let terminal = ItemId::new(3);
-        let outline = ItemId::new(4);
-        let logs = ItemId::new(5);
+        let editor = ItemId::const_new::<1>();
+        let manifest = ItemId::const_new::<2>();
+        let terminal = ItemId::const_new::<3>();
+        let outline = ItemId::const_new::<4>();
+        let logs = ItemId::const_new::<5>();
 
         let main_root = DockRoot::new(
             MAIN_ROOT,
@@ -173,7 +173,7 @@ impl RatatuiDockApp {
         let surface = DockSurface::new(MAIN_SURFACE, main_root).with_edge_dock(
             EdgeDockSpec::new(
                 DockSide::Bottom,
-                DockRoot::new(RootId::new(10), DockNode::tabs([logs])),
+                DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([logs])),
                 CELL_HEIGHT * 6.0,
             )
             .with_open(false),
@@ -510,7 +510,6 @@ impl RatatuiDockApp {
                     self.armed_tab = None;
                     let _ = self.dockspace.begin_drag(
                         DragSource::Tab { tabs: node, key },
-                        MAIN_SURFACE,
                         LogicalPoint::ZERO,
                         Some((CELL_WIDTH * 24.0, CELL_HEIGHT * 10.0)),
                     );

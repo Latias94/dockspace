@@ -1,6 +1,7 @@
 //! Deferred asynchronous close approval plans and single-use tokens.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use crate::error::DockError;
 use crate::ids::{CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId};
@@ -102,6 +103,52 @@ struct PendingPlan {
     approved_items: BTreeSet<ItemId>,
 }
 
+impl PendingPlan {
+    fn snapshot(&self) -> ClosePlan {
+        ClosePlan {
+            request_id: self.id,
+            scope: self.scope,
+            pending_items: self
+                .pending_tokens
+                .iter()
+                .map(|(&token, &item)| CloseApprovalItem { item, token })
+                .collect(),
+        }
+    }
+
+    fn validated_items(
+        &self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        items: &[ItemId],
+    ) -> Option<BTreeSet<ItemId>> {
+        let live: BTreeSet<_> = items.iter().copied().collect();
+        let pending: BTreeSet<_> = self.pending_tokens.values().copied().collect();
+        if !pending.is_subset(&live) {
+            return None;
+        }
+        for &item in &live {
+            if self.item_generations.get(&item).copied()? != tree.item_generation(item)? {
+                return None;
+            }
+            match policy.effective_close(item) {
+                ClosePolicy::Disabled => return None,
+                ClosePolicy::Confirm
+                    if !pending.contains(&item) && !self.approved_items.contains(&item) =>
+                {
+                    return None;
+                }
+                ClosePolicy::Confirm | ClosePolicy::Immediate => {}
+            }
+        }
+        Some(live)
+    }
+
+    fn live_items(&self, tree: &WorkspaceTree, policy: &DockPolicy) -> Option<BTreeSet<ItemId>> {
+        self.validated_items(tree, policy, &collect_scope_items(tree, self.scope).ok()?)
+    }
+}
+
 /// Internal manager for pending close approval plans.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CloseManager {
@@ -111,14 +158,10 @@ pub(crate) struct CloseManager {
 }
 
 impl CloseManager {
-    fn alloc_request_id(&mut self) -> CloseRequestId {
-        self.next_seq = self.next_seq.saturating_add(1).max(1);
-        CloseRequestId::new(self.next_seq)
-    }
-
-    fn alloc_token(&mut self) -> CloseToken {
-        self.next_seq = self.next_seq.saturating_add(1).max(1);
-        CloseToken::new(self.next_seq)
+    fn alloc_seq(&mut self) -> NonZeroU64 {
+        let id = NonZeroU64::MIN.saturating_add(self.next_seq);
+        self.next_seq = id.get();
+        id
     }
 
     fn remove_plan(&mut self, plan_id: CloseRequestId) -> Option<PendingPlan> {
@@ -129,7 +172,7 @@ impl CloseManager {
         Some(removed)
     }
 
-    /// Evaluates policy for `scope` and either returns immediate items to close, veto, or creates a [`ClosePlan`].
+    /// Evaluates policy and reuses a live plan with the same scope when one exists.
     pub(crate) fn evaluate(
         &mut self,
         tree: &WorkspaceTree,
@@ -137,8 +180,11 @@ impl CloseManager {
         scope: CloseScope,
     ) -> Result<EvaluatedClose, DockError> {
         let items = collect_scope_items(tree, scope)?;
-        if items.is_empty() {
-            return Ok(EvaluatedClose::Immediate { items });
+        if let Some(existing) = self.plans.values().find(|plan| plan.scope == scope) {
+            if existing.validated_items(tree, policy, &items).is_some() {
+                return Ok(EvaluatedClose::Existing(existing.snapshot()));
+            }
+            self.remove_plan(existing.id);
         }
         let mut confirm_items = Vec::new();
         for &item in &items {
@@ -152,42 +198,34 @@ impl CloseManager {
             return Ok(EvaluatedClose::Immediate { items });
         }
 
-        let request_id = self.alloc_request_id();
-        let mut pending_items = Vec::with_capacity(confirm_items.len());
+        let request_id = CloseRequestId::new(self.alloc_seq());
         let mut pending_tokens = BTreeMap::new();
-        let mut item_generations = BTreeMap::new();
-        for &item in &items {
-            if let Some(generation) = tree.item_generation(item) {
-                item_generations.insert(item, generation);
-            }
-        }
+        let item_generations = items
+            .iter()
+            .filter_map(|&item| {
+                tree.item_generation(item)
+                    .map(|generation| (item, generation))
+            })
+            .collect();
         for item in confirm_items {
-            let token = self.alloc_token();
-            pending_items.push(CloseApprovalItem { item, token });
+            let token = CloseToken::new(self.alloc_seq());
             pending_tokens.insert(token, item);
             self.token_to_plan.insert(token, request_id);
         }
-        self.plans.insert(
-            request_id,
-            PendingPlan {
-                id: request_id,
-                scope,
-                all_items: items,
-                item_generations,
-                pending_tokens,
-                approved_items: BTreeSet::new(),
-            },
-        );
-
-        Ok(EvaluatedClose::Pending(ClosePlan {
-            request_id,
+        let plan = PendingPlan {
+            id: request_id,
             scope,
-            pending_items,
-        }))
+            all_items: items,
+            item_generations,
+            pending_tokens,
+            approved_items: BTreeSet::new(),
+        };
+        let snapshot = plan.snapshot();
+        self.plans.insert(request_id, plan);
+        Ok(EvaluatedClose::Pending(snapshot))
     }
 
-    /// Resolves a single [`CloseToken`], re-verifying live item generations, scope membership,
-    /// and current close policies before approving execution.
+    /// Resolves one token after verifying current item generations, scope membership, and policy.
     pub(crate) fn resolve(
         &mut self,
         tree: &WorkspaceTree,
@@ -195,90 +233,68 @@ impl CloseManager {
         token: CloseToken,
         decision: CloseDecision,
     ) -> ResolvedAction {
-        let Some(plan_id) = self.token_to_plan.remove(&token) else {
+        let Some(&plan_id) = self.token_to_plan.get(&token) else {
             return ResolvedAction::Stale;
         };
         let Some(plan) = self.plans.get_mut(&plan_id) else {
             return ResolvedAction::Stale;
         };
+        let Some(live_items) = plan.live_items(tree, policy) else {
+            self.remove_plan(plan_id);
+            return ResolvedAction::Stale;
+        };
+        if decision == CloseDecision::Veto {
+            self.remove_plan(plan_id);
+            return ResolvedAction::Cancelled {
+                request_id: plan_id,
+            };
+        }
         let Some(item) = plan.pending_tokens.remove(&token) else {
             return ResolvedAction::Stale;
         };
-
-        // Verify the item instance targeted by this token still exists with the same generation
-        // and still belongs to the plan's original scope.
-        let expected_gen = plan.item_generations.get(&item).copied();
-        let current_gen = tree.item_generation(item);
-        let scope = plan.scope;
-        let current_scope_items = collect_scope_items(tree, scope).ok();
-        let token_still_valid = expected_gen.is_some()
-            && current_gen == expected_gen
-            && current_scope_items
-                .as_ref()
-                .is_some_and(|items| items.contains(&item));
-
-        if !token_still_valid {
-            let _ = self.remove_plan(plan_id);
+        self.token_to_plan.remove(&token);
+        plan.approved_items.insert(item);
+        let remaining = plan.pending_tokens.len();
+        if remaining > 0 {
+            return ResolvedAction::Waiting {
+                request_id: plan_id,
+                remaining,
+            };
+        }
+        let Some(completed) = self.remove_plan(plan_id) else {
             return ResolvedAction::Stale;
+        };
+        ResolvedAction::Execute {
+            request_id: completed.id,
+            scope: completed.scope,
+            items: completed
+                .all_items
+                .into_iter()
+                .filter(|item| live_items.contains(item))
+                .collect(),
         }
+    }
 
-        match decision {
-            CloseDecision::Veto => {
-                let _ = self.remove_plan(plan_id);
-                ResolvedAction::Cancelled {
-                    request_id: plan_id,
-                }
-            }
-            CloseDecision::Approve => {
-                plan.approved_items.insert(item);
-                let remaining = plan.pending_tokens.len();
-                if remaining > 0 {
-                    ResolvedAction::Waiting {
-                        request_id: plan_id,
-                        remaining,
-                    }
-                } else {
-                    let completed = self.remove_plan(plan_id).expect("plan exists");
-                    let Some(live_scope_items) = current_scope_items else {
-                        return ResolvedAction::Stale;
-                    };
-                    // Every surviving item currently in `scope` MUST have been part of this plan with
-                    // the exact same instance generation, and must not now be Disabled or unapproved Confirm.
-                    let mut validated_items = Vec::with_capacity(live_scope_items.len());
-                    for &live_item in &live_scope_items {
-                        let Some(&planned_gen) = completed.item_generations.get(&live_item) else {
-                            // A brand-new item entered `scope` after the plan was created — invalidate!
-                            return ResolvedAction::Stale;
-                        };
-                        if tree.item_generation(live_item) != Some(planned_gen) {
-                            return ResolvedAction::Stale;
-                        }
-                        match policy.effective_close(live_item) {
-                            ClosePolicy::Disabled => return ResolvedAction::Stale,
-                            ClosePolicy::Confirm
-                                if !completed.approved_items.contains(&live_item) =>
-                            {
-                                return ResolvedAction::Stale;
-                            }
-                            ClosePolicy::Confirm | ClosePolicy::Immediate => {}
-                        }
-                        validated_items.push(live_item);
-                    }
-                    // Preserve original plan order for surviving items in scope.
-                    let live_set: BTreeSet<ItemId> = validated_items.into_iter().collect();
-                    let ordered_items: Vec<ItemId> = completed
-                        .all_items
-                        .into_iter()
-                        .filter(|id| live_set.contains(id))
-                        .collect();
-                    ResolvedAction::Execute {
-                        request_id: completed.id,
-                        scope: completed.scope,
-                        items: ordered_items,
-                    }
-                }
-            }
-        }
+    pub(crate) fn is_token_valid(
+        &self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        token: CloseToken,
+    ) -> bool {
+        self.token_to_plan
+            .get(&token)
+            .and_then(|id| self.plans.get(id))
+            .is_some_and(|plan| plan.live_items(tree, policy).is_some())
+    }
+
+    pub(crate) fn live_plans<'a>(
+        &'a self,
+        tree: &'a WorkspaceTree,
+        policy: &'a DockPolicy,
+    ) -> impl Iterator<Item = ClosePlan> + 'a {
+        self.plans
+            .values()
+            .filter_map(|plan| plan.live_items(tree, policy).map(|_| plan.snapshot()))
     }
 
     /// Cancels all pending close plans (used on workspace layout reset).
@@ -286,18 +302,13 @@ impl CloseManager {
         self.plans.clear();
         self.token_to_plan.clear();
     }
-
-    /// Returns whether any close plan is currently awaiting resolution.
-    #[must_use]
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.plans.is_empty()
-    }
 }
 
 pub(crate) enum EvaluatedClose {
     Immediate { items: Vec<ItemId> },
     Vetoed,
     Pending(ClosePlan),
+    Existing(ClosePlan),
 }
 
 pub(crate) enum ResolvedAction {

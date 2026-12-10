@@ -57,7 +57,7 @@ use dockspace::{
 let layout = DockLayout::single(
     DockNode::equal_split(
         Axis::Horizontal,
-        [DockNode::central_tabs([ItemId::new(1)]), DockNode::tabs([ItemId::new(2)])],
+        [DockNode::central_tabs([ItemId::const_new::<1>()]), DockNode::tabs([ItemId::const_new::<2>()])],
     )
     .expect("valid split"),
 );

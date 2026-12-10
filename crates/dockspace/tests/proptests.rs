@@ -79,7 +79,7 @@ fn arb_shape(depth: u32) -> impl Strategy<Value = ShapeOp> {
 
 fn materialize(shape: &ShapeOp, next_id: &mut u64) -> DockNode {
     let alloc = |n: &mut u64| {
-        let id = ItemId::new(*n);
+        let id = ItemId::try_from(*n).unwrap();
         *n += 1;
         id
     };
@@ -538,12 +538,12 @@ proptest! {
         for bit in 0u8..4 {
             if (edge_mask & (1 << bit)) != 0 {
                 let side = side_from_u8(bit);
-                let item = ItemId::new(next_id);
+                let item = ItemId::try_from(next_id).unwrap();
                 next_id += 1;
                 edge_items.insert(side, item);
                 let spec = EdgeDockSpec::new(
                     side,
-                    DockRoot::new(RootId::new(next_root_id), DockNode::tabs([item])),
+                    DockRoot::new(RootId::try_from(next_root_id).unwrap(), DockNode::tabs([item])),
                     160.0,
                 )
                 .with_auto_collapse_below_main_min(edge_auto_collapse);
@@ -553,11 +553,11 @@ proptest! {
         }
         let mut float_item = None;
         if add_float {
-            let item = ItemId::new(next_id);
+            let item = ItemId::try_from(next_id).unwrap();
             float_item = Some(item);
             surface = surface.with_floating(FloatingSpec::new(
-                FloatingId::new(1),
-                DockRoot::new(RootId::new(next_root_id), DockNode::tabs([item])),
+                FloatingId::const_new::<1>(),
+                DockRoot::new(RootId::try_from(next_root_id).unwrap(), DockNode::tabs([item])),
                 LogicalRect::new(20.0, 20.0, 260.0, 180.0).expect("float"),
             ));
         }
@@ -633,7 +633,7 @@ proptest! {
         // Assign mixed ClosePolicy rules (`Immediate`, `Confirm`, `Disabled`) to exercise close schedules!
         let mut policy = DockPolicy::default();
         for raw in 1..next_id {
-            let item = ItemId::new(raw);
+            let item = ItemId::try_from(raw).unwrap();
             let close = match raw % 5 {
                 0 => ClosePolicy::Disabled,
                 1 => ClosePolicy::Confirm,
@@ -688,7 +688,7 @@ proptest! {
                 } if !items.is_empty() => {
                     let anchor = items[target % items.len()];
                     if let Some(loc) = ds.item_location(anchor) {
-                        let new_item = ItemId::new(next_id);
+                        let new_item = ItemId::try_from(next_id).unwrap();
                         next_id += 1;
                         let tab_idx = use_tab_idx.then_some(0);
                         if ds
@@ -700,7 +700,7 @@ proptest! {
                     }
                 }
                 MachineOp::AddItemAtRootEdge(side_idx) => {
-                    let new_item = ItemId::new(next_id);
+                    let new_item = ItemId::try_from(next_id).unwrap();
                     next_id += 1;
                     if ds
                         .add_item_at_root_edge(new_item, MAIN_ROOT, side_from_u8(side_idx))
@@ -760,9 +760,9 @@ proptest! {
                     {
                         collect_decl_items(&dock.root.node, &mut old_edge_items);
                     }
-                    let new_item = ItemId::new(next_id);
+                    let new_item = ItemId::try_from(next_id).unwrap();
                     next_id += 1;
-                    let rid = RootId::new(next_edge_root);
+                    let rid = RootId::try_from(next_edge_root).unwrap();
                     next_edge_root += 1;
                     let spec = EdgeDockSpec::new(
                         side,
@@ -879,7 +879,7 @@ proptest! {
                         };
                         let before_cancel_layout = ds.to_layout();
                         if ds
-                            .begin_drag(source, loc.surface, LogicalPoint::ZERO, Some((300.0, 220.0)))
+                            .begin_drag(source, LogicalPoint::ZERO, Some((300.0, 220.0)))
                             .is_ok()
                         {
                             let tab_slot = if use_tab_slot {
@@ -1096,7 +1096,7 @@ proptest! {
                 MachineOp::FailedOpAtomicity => {
                     let before_layout = ds.to_layout();
                     let before_ver = ds.version();
-                    let err = ds.dock_back(MAIN_SURFACE, NodeId::new(999_999), DropZone::Center);
+                    let err = ds.dock_back(MAIN_SURFACE, NodeId::const_new::<999_999>(), DropZone::Center);
                     assert!(err.is_err());
                     assert_eq!(ds.to_layout(), before_layout);
                     assert_eq!(ds.version(), before_ver);
@@ -1289,15 +1289,15 @@ proptest! {
         use serde_json::json;
 
         let baseline = DockLayout::single(DockNode::equal_split(
-            Axis::Horizontal, [DockNode::pane(ItemId::new(1)), DockNode::pane(ItemId::new(2))],
+            Axis::Horizontal, [DockNode::pane(ItemId::const_new::<1>()), DockNode::pane(ItemId::const_new::<2>())],
         ).unwrap());
         let mut ds = Dockspace::from_layout(baseline, DockPolicy::new()).unwrap();
         let mut keys = ItemKeyMap::new();
-        keys.bind(ItemId::new(1), "a").unwrap();
-        keys.bind(ItemId::new(2), "b").unwrap();
-        keys.bind(ItemId::new(3), "drawer").unwrap();
+        keys.bind(ItemId::const_new::<1>(), "a").unwrap();
+        keys.bind(ItemId::const_new::<2>(), "b").unwrap();
+        keys.bind(ItemId::const_new::<3>(), "drawer").unwrap();
         ds.set_edge_dock(MAIN_SURFACE, EdgeDockSpec::new(
-            DockSide::Left, DockRoot::new(RootId::new(10), DockNode::pane(ItemId::new(3))), 200.0,
+            DockSide::Left, DockRoot::new(RootId::const_new::<10>(), DockNode::pane(ItemId::const_new::<3>())), 200.0,
         )).unwrap();
         let original = ds.save_document(&keys, None).unwrap();
         let mut json = serde_json::to_value(&original).unwrap();
@@ -1321,7 +1321,7 @@ proptest! {
             }
             2 => {
                 json["nodes"][second_child_idx]["item"] = json!("a");
-                DockError::DuplicateItem(ItemId::new(1))
+                DockError::DuplicateItem(ItemId::const_new::<1>())
             }
             3 => {
                 let extra_idx = json["nodes"].as_array().unwrap().len();

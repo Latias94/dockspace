@@ -1417,8 +1417,12 @@ fn premeasure_node(
     let floor_w = config.minimum_pane_size.width();
     let floor_h = config.minimum_pane_size.height();
     let entry = match &node.kind {
+        NodeKind::Pane { item } if tree.hidden_items.contains(item) => NodeMemo {
+            visible: false,
+            has_central: false,
+            bounds: zero_bounds,
+        },
         NodeKind::Pane { item } => {
-            let visible = !tree.hidden_items.contains(item);
             let s = metrics.pane_sizing(*item);
             let insets = metrics.chrome_insets(
                 chrome.query(node_id, ContainerChromeKind::Pane, Some(*item), 1, false),
@@ -1433,7 +1437,7 @@ fn premeasure_node(
                 |max| s.height().minimum().max(floor_h.min(max)),
             ) + insets.vertical();
             NodeMemo {
-                visible,
+                visible: true,
                 has_central: false,
                 bounds: ResolvedBounds {
                     min_w,
@@ -2035,19 +2039,21 @@ pub(crate) fn measure_node_bounds(
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
     offered_hint: LogicalRect,
 ) -> ResolvedBounds {
+    let zero_bounds = ResolvedBounds {
+        min_w: 0.0,
+        max_w: None,
+        pref_w: None,
+        min_h: 0.0,
+        max_h: None,
+        pref_h: None,
+    };
     let Some(node) = tree.nodes.get(&node_id) else {
-        return ResolvedBounds {
-            min_w: 0.0,
-            max_w: None,
-            pref_w: None,
-            min_h: 0.0,
-            max_h: None,
-            pref_h: None,
-        };
+        return zero_bounds;
     };
     let floor_w = config.minimum_pane_size.width();
     let floor_h = config.minimum_pane_size.height();
     match &node.kind {
+        NodeKind::Pane { item } if tree.hidden_items.contains(item) => zero_bounds,
         NodeKind::Pane { item } => {
             let s = metrics.pane_sizing(*item);
             let insets = metrics.chrome_insets(
@@ -2404,11 +2410,7 @@ fn solve_node(
             if visible_count == 0 && !*central {
                 return Ok(());
             }
-            let active_entry = children
-                .get(*selected)
-                .filter(|e| tree.is_tab_key_visible(e.key))
-                .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
-            let active_key = active_entry.map(|e| e.key);
+            let active_key = tree.active_tab_key(children, *selected);
             let active_item = active_key.and_then(TabKey::item);
             let show_bar = chrome.show_tab_bar(
                 node_id,
@@ -2439,10 +2441,7 @@ fn solve_node(
                         })
                 }
             });
-            let can_zoom = active_key.is_some_and(|k| match k {
-                TabKey::Item(item) => policy.can_zoom_item(item),
-                TabKey::Layout(_) => policy.allow_zoom,
-            });
+            let can_zoom = policy.can_zoom_node(tree, node_id);
             out.tabs.push(SolvedTabs {
                 node: node_id,
                 root: root_id,

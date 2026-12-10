@@ -29,23 +29,23 @@ use egui::{Color32, RichText, Vec2, ViewportCommand, Visuals, WidgetText};
 use egui_dockspace::{EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
 
 // Stable application item identifiers.
-const ITEM_EXPLORER: ItemId = ItemId::new(1);
-const ITEM_OUTLINE: ItemId = ItemId::new(2);
-const ITEM_MAIN_RS: ItemId = ItemId::new(3);
-const ITEM_README: ItemId = ItemId::new(4);
-const ITEM_UNSAVED: ItemId = ItemId::new(5);
-const ITEM_DIFF_LEFT: ItemId = ItemId::new(6);
-const ITEM_DIFF_RIGHT: ItemId = ItemId::new(7);
-const ITEM_GRID_CPU: ItemId = ItemId::new(8);
-const ITEM_GRID_GPU: ItemId = ItemId::new(9);
-const ITEM_GRID_MEM: ItemId = ItemId::new(10);
-const ITEM_GRID_NET: ItemId = ItemId::new(11);
-const ITEM_INSPECTOR: ItemId = ItemId::new(12);
-const ITEM_METRICS: ItemId = ItemId::new(13);
-const ITEM_TERMINAL: ItemId = ItemId::new(14);
-const ITEM_PROBLEMS: ItemId = ItemId::new(15);
-const ITEM_OUTPUT: ItemId = ItemId::new(16);
-const ITEM_PALETTE: ItemId = ItemId::new(17);
+const ITEM_EXPLORER: ItemId = ItemId::const_new::<1>();
+const ITEM_OUTLINE: ItemId = ItemId::const_new::<2>();
+const ITEM_MAIN_RS: ItemId = ItemId::const_new::<3>();
+const ITEM_README: ItemId = ItemId::const_new::<4>();
+const ITEM_UNSAVED: ItemId = ItemId::const_new::<5>();
+const ITEM_DIFF_LEFT: ItemId = ItemId::const_new::<6>();
+const ITEM_DIFF_RIGHT: ItemId = ItemId::const_new::<7>();
+const ITEM_GRID_CPU: ItemId = ItemId::const_new::<8>();
+const ITEM_GRID_GPU: ItemId = ItemId::const_new::<9>();
+const ITEM_GRID_MEM: ItemId = ItemId::const_new::<10>();
+const ITEM_GRID_NET: ItemId = ItemId::const_new::<11>();
+const ITEM_INSPECTOR: ItemId = ItemId::const_new::<12>();
+const ITEM_METRICS: ItemId = ItemId::const_new::<13>();
+const ITEM_TERMINAL: ItemId = ItemId::const_new::<14>();
+const ITEM_PROBLEMS: ItemId = ItemId::const_new::<15>();
+const ITEM_OUTPUT: ItemId = ItemId::const_new::<16>();
+const ITEM_PALETTE: ItemId = ItemId::const_new::<17>();
 
 struct CliOptions {
     light_theme: bool,
@@ -414,7 +414,7 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
     let left_edge = EdgeDockSpec::new(
         DockSide::Left,
         DockRoot::new(
-            RootId::new(10),
+            RootId::const_new::<10>(),
             DockNode::tabs([ITEM_EXPLORER, ITEM_OUTLINE]),
         ),
         276.0,
@@ -424,7 +424,7 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
     let bottom_edge = EdgeDockSpec::new(
         DockSide::Bottom,
         DockRoot::new(
-            RootId::new(11),
+            RootId::const_new::<11>(),
             DockNode::tabs([ITEM_TERMINAL, ITEM_PROBLEMS, ITEM_OUTPUT]),
         ),
         165.0,
@@ -432,8 +432,9 @@ fn build_demo_layout(central_anchor: bool, start_empty_central: bool) -> DockLay
     .with_collapsed_strip(26.0);
 
     let floating = FloatingSpec::new(
-        FloatingId::new(100),
-        DockRoot::new(RootId::new(12), DockNode::pane(ITEM_PALETTE)).with_title("Quick Palette"),
+        FloatingId::const_new::<100>(),
+        DockRoot::new(RootId::const_new::<12>(), DockNode::pane(ITEM_PALETTE))
+            .with_title("Quick Palette"),
         LogicalRect::new(470.0, 220.0, 320.0, 145.0).expect("float rect"),
     );
 

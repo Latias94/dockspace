@@ -1,4 +1,11 @@
 //! Strongly typed, monotonic session identities for docking entities.
+//!
+//! Use `const_new` for literals and `TryFrom<u64>` when the value is supplied at runtime.
+//!
+//! ```compile_fail
+//! use dockspace::ItemId;
+//! const INVALID: ItemId = ItemId::const_new::<0>();
+//! ```
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -7,6 +14,11 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Axis;
+
+/// A raw integer could not be converted into a dockspace identifier because it was zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("dockspace identifier must be nonzero")]
+pub struct ZeroIdError;
 
 macro_rules! define_id {
     ($name:ident, $doc:literal) => {
@@ -17,16 +29,21 @@ macro_rules! define_id {
         pub struct $name(NonZeroU64);
 
         impl $name {
-            /// Creates a new identifier from a nonzero integer.
-            ///
-            /// # Panics
-            ///
-            /// Panics if `raw == 0`.
+            /// Creates a new identifier from a [`NonZeroU64`].
             #[must_use]
-            pub const fn new(raw: u64) -> Self {
-                match NonZeroU64::new(raw) {
+            pub const fn new(raw: NonZeroU64) -> Self {
+                Self(raw)
+            }
+
+            /// Creates an identifier from a constant. A zero `N` is a compile-time error.
+            #[must_use]
+            pub const fn const_new<const N: u64>() -> Self {
+                const {
+                    assert!(N != 0, "dockspace identifier must be nonzero");
+                }
+                match NonZeroU64::new(N) {
                     Some(nz) => Self(nz),
-                    None => panic!("dockspace identifier must be nonzero"),
+                    None => unreachable!(),
                 }
             }
 
@@ -42,13 +59,39 @@ macro_rules! define_id {
             /// Creates an identifier from a [`NonZeroU64`].
             #[must_use]
             pub const fn from_nonzero(raw: NonZeroU64) -> Self {
-                Self(raw)
+                Self::new(raw)
             }
 
             /// Returns the underlying nonzero integer.
             #[must_use]
             pub const fn get(self) -> u64 {
                 self.0.get()
+            }
+
+            /// Returns the underlying [`NonZeroU64`].
+            #[must_use]
+            pub const fn as_nonzero(self) -> NonZeroU64 {
+                self.0
+            }
+        }
+
+        impl From<NonZeroU64> for $name {
+            fn from(raw: NonZeroU64) -> Self {
+                Self::new(raw)
+            }
+        }
+
+        impl From<$name> for NonZeroU64 {
+            fn from(id: $name) -> Self {
+                id.as_nonzero()
+            }
+        }
+
+        impl TryFrom<u64> for $name {
+            type Error = ZeroIdError;
+
+            fn try_from(raw: u64) -> Result<Self, Self::Error> {
+                Self::try_new(raw).ok_or(ZeroIdError)
             }
         }
 
@@ -95,11 +138,11 @@ define_id!(
     "Single-use approval token minted for one item inside a pending close plan."
 );
 
-/// Default main surface identifier (`SurfaceId::new(1)`).
-pub const MAIN_SURFACE: SurfaceId = SurfaceId::new(1);
+/// Default main surface identifier.
+pub const MAIN_SURFACE: SurfaceId = SurfaceId::const_new::<1>();
 
-/// Default main root identifier (`RootId::new(1)`).
-pub const MAIN_ROOT: RootId = RootId::new(1);
+/// Default main root identifier.
+pub const MAIN_ROOT: RootId = RootId::const_new::<1>();
 
 /// Identifies a direct member of a `Tabs` container: either an application item
 /// or a nested structural layout tab.

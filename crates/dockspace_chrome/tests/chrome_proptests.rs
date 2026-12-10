@@ -5,7 +5,7 @@ use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStrip
 use proptest::prelude::*;
 
 fn member(id: u64) -> TabMemberInfo {
-    let item = ItemId::new(id);
+    let item = ItemId::try_from(id).unwrap();
     TabMemberInfo {
         key: TabKey::Item(item),
         item: Some(item),
@@ -39,8 +39,8 @@ proptest! {
                     selected_assigned = true;
                 }
                 TabMemberInfo {
-                    key: TabKey::Item(ItemId::new((i as u64) + 1)),
-                    item: Some(ItemId::new((i as u64) + 1)),
+                    key: TabKey::Item(ItemId::try_from((i as u64) + 1).unwrap()),
+                    item: Some(ItemId::try_from((i as u64) + 1).unwrap()),
                     layout_title: None,
                     visible,
                     selected: sel,

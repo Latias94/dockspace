@@ -296,7 +296,7 @@ pub(crate) fn restore_weights_snapshot(
     }
 }
 
-fn collect_layout_grid_shapes(
+pub(crate) fn collect_layout_grid_shapes(
     layout: &SurfaceLayout,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
 ) -> BTreeMap<NodeId, ResolvedGridShape> {
@@ -1793,9 +1793,11 @@ pub(crate) fn compute_floating_resized_bounds(
     edge: ResizeEdge,
     dx: f64,
     dy: f64,
-    min_w: f64,
-    min_h: f64,
+    surface_bounds: Option<LogicalRect>,
+    config: &LayoutConfig,
 ) -> Result<LogicalRect, DockError> {
+    let min_w = config.minimum_floating_size.width();
+    let min_h = config.minimum_floating_size.height();
     let mut x0 = initial.x();
     let mut y0 = initial.y();
     let mut x1 = initial.max().x();
@@ -1813,10 +1815,15 @@ pub(crate) fn compute_floating_resized_bounds(
     if edge.affects_bottom() {
         y1 = (y1 + dy).max(y0 + min_h);
     }
-    Ok(LogicalRect::new(
-        x0,
-        y0,
-        (x1 - x0).max(min_w),
-        (y1 - y0).max(min_h),
-    )?)
+    let resized = LogicalRect::new(x0, y0, (x1 - x0).max(min_w), (y1 - y0).max(min_h))?;
+    let clamped = crate::interaction::clamp_floating_bounds(resized, surface_bounds, config)?;
+    if edge.affects_top() {
+        // Keep the bottom edge pinned when the title bar hits a surface boundary.
+        let bottom = y1.max(clamped.y() + min_h);
+        return Ok(LogicalRect::from_min_max(
+            clamped.min(),
+            LogicalPoint::new(clamped.max().x(), bottom)?,
+        )?);
+    }
+    Ok(clamped)
 }

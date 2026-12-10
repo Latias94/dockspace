@@ -121,10 +121,10 @@ fn workspace_mounts_verifies_real_windows_idempotency_and_system_close(cx: &mut 
         gpui_kit::init(cx);
     });
 
-    let editor = ItemId::new(1);
-    let docs = ItemId::new(2);
-    let terminal = ItemId::new(3);
-    let sidebar = ItemId::new(4);
+    let editor = ItemId::const_new::<1>();
+    let docs = ItemId::const_new::<2>();
+    let terminal = ItemId::const_new::<3>();
+    let sidebar = ItemId::const_new::<4>();
 
     let root = DockRoot::new(
         MAIN_ROOT,
@@ -139,7 +139,7 @@ fn workspace_mounts_verifies_real_windows_idempotency_and_system_close(cx: &mut 
     );
     let surface = DockSurface::new(MAIN_SURFACE, root).with_edge_dock(EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::pane(sidebar)),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::pane(sidebar)),
         220.0,
     ));
     let layout = DockLayout::new([surface]).expect("layout");
@@ -399,13 +399,13 @@ fn pop_out_open_window_failure_recovers_to_the_custom_primary_including_an_empty
     cx: &mut TestAppContext,
 ) {
     cx.update(gpui_kit::init);
-    let primary = SurfaceId::new(41);
-    let item = ItemId::new(2);
+    let primary = SurfaceId::const_new::<41>();
+    let item = ItemId::const_new::<2>();
     for empty_after_pop_out in [false, true] {
         let tree = if empty_after_pop_out {
             DockNode::tabs([item])
         } else {
-            DockNode::central_tabs([ItemId::new(1), item])
+            DockNode::central_tabs([ItemId::const_new::<1>(), item])
         };
         let layout =
             DockLayout::new([DockSurface::new(primary, DockRoot::new(MAIN_ROOT, tree))]).unwrap();
@@ -465,9 +465,9 @@ fn reentrant_close_plan_and_external_drop_handlers_never_panic(cx: &mut TestAppC
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let a = ItemId::new(1);
-    let b = ItemId::new(2);
-    let c = ItemId::new(3);
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
     let layout = DockLayout::new([DockSurface::new(
         MAIN_SURFACE,
         DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a, b])),
@@ -560,9 +560,9 @@ fn floating_internal_splitter_and_title_buttons_work_via_real_mouse_events(
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let main_item = ItemId::new(1);
-    let fl_left = ItemId::new(2);
-    let fl_right = ItemId::new(3);
+    let main_item = ItemId::const_new::<1>();
+    let fl_left = ItemId::const_new::<2>();
+    let fl_right = ItemId::const_new::<3>();
 
     let float_tree = DockNode::equal_split(
         Axis::Horizontal,
@@ -570,8 +570,8 @@ fn floating_internal_splitter_and_title_buttons_work_via_real_mouse_events(
     )
     .expect("float split");
     let floating = FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(20), float_tree).with_title("Inspector Float"),
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<20>(), float_tree).with_title("Inspector Float"),
         LogicalRect::new(40.0, 40.0, 520.0, 320.0).expect("float bounds"),
     );
     let surface = DockSurface::new(
@@ -686,8 +686,8 @@ fn gesture_guardrails_block_scroll_and_cancel_on_escape_right_click_lost_button_
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let left_id = ItemId::new(1);
-    let right_id = ItemId::new(2);
+    let left_id = ItemId::const_new::<1>();
+    let right_id = ItemId::const_new::<2>();
     let layout = DockLayout::new([DockSurface::new(
         MAIN_SURFACE,
         DockRoot::new(
@@ -841,10 +841,10 @@ fn focus_item_occlusion_bounds_custom_skin_swap_nodes_and_plugin_hiding(cx: &mut
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let reader = ItemId::new(1);
-    let companion = ItemId::new(2);
-    let plugin = ItemId::new(3);
-    let bare = ItemId::new(4);
+    let reader = ItemId::const_new::<1>();
+    let companion = ItemId::const_new::<2>();
+    let plugin = ItemId::const_new::<3>();
+    let bare = ItemId::const_new::<4>();
 
     let main_root = DockRoot::new(
         MAIN_ROOT,
@@ -1086,9 +1086,9 @@ fn real_mouse_drag_reorders_variable_width_tabs_using_measured_slots(cx: &mut Te
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let short_tab = ItemId::new(1);
-    let long_tab = ItemId::new(2);
-    let mid_tab = ItemId::new(3);
+    let short_tab = ItemId::const_new::<1>();
+    let long_tab = ItemId::const_new::<2>();
+    let mid_tab = ItemId::const_new::<3>();
 
     let layout = DockLayout::new([DockSurface::new(
         MAIN_SURFACE,
@@ -1188,10 +1188,10 @@ fn floating_window_occludes_underlying_main_tab_bar_during_real_drag(cx: &mut Te
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let left_a = ItemId::new(1);
-    let left_b = ItemId::new(2);
-    let right_c = ItemId::new(3);
-    let float_item = ItemId::new(4);
+    let left_a = ItemId::const_new::<1>();
+    let left_b = ItemId::const_new::<2>();
+    let right_c = ItemId::const_new::<3>();
+    let float_item = ItemId::const_new::<4>();
 
     let main_tree = DockNode::equal_split(
         Axis::Horizontal,
@@ -1204,8 +1204,9 @@ fn floating_window_occludes_underlying_main_tab_bar_during_real_drag(cx: &mut Te
     // Place contained floating window directly over the top-left of MAIN_SURFACE, completely
     // covering the underlying `left_tabs` header bar.
     let floating = FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(30), DockNode::tabs([float_item])).with_title("Occluder"),
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<30>(), DockNode::tabs([float_item]))
+            .with_title("Occluder"),
         LogicalRect::new(0.0, 0.0, 360.0, 240.0).expect("float rect"),
     );
     let surface =
@@ -1344,9 +1345,9 @@ fn real_mouse_drag_over_inactive_tab_triggers_hover_dwell_activation(cx: &mut Te
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let left_a = ItemId::new(1);
-    let right_active = ItemId::new(2);
-    let right_inactive = ItemId::new(3);
+    let left_a = ItemId::const_new::<1>();
+    let right_active = ItemId::const_new::<2>();
+    let right_inactive = ItemId::const_new::<3>();
 
     let layout = DockLayout::new([DockSurface::new(
         MAIN_SURFACE,
@@ -1476,9 +1477,9 @@ fn closing_main_window_first_cleans_registry_while_popout_remains_interactive(
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let main_item = ItemId::new(1);
-    let pop_a = ItemId::new(2);
-    let pop_b = ItemId::new(3);
+    let main_item = ItemId::const_new::<1>();
+    let pop_a = ItemId::const_new::<2>();
+    let pop_b = ItemId::const_new::<3>();
 
     let layout = DockLayout::new([DockSurface::new(
         MAIN_SURFACE,
@@ -1623,9 +1624,9 @@ fn tab_click_focuses_panel_keys_blocked_mid_drag_and_pure_occlusion_in_callback(
     cx.update(|cx| {
         gpui_kit::init(cx);
     });
-    let tab_a = ItemId::new(1);
-    let tab_b = ItemId::new(2);
-    let side_item = ItemId::new(3);
+    let tab_a = ItemId::const_new::<1>();
+    let tab_b = ItemId::const_new::<2>();
+    let side_item = ItemId::const_new::<3>();
 
     let root = DockRoot::new(
         MAIN_ROOT,
@@ -1760,11 +1761,11 @@ fn tab_click_focuses_panel_keys_blocked_mid_drag_and_pure_occlusion_in_callback(
 #[gpui_kit::test]
 fn non_closable_panel_vetoes_close_of_its_entire_float_and_pop_out(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let keep = ItemId::new(1);
-    let ordinary = ItemId::new(2);
-    let locked = ItemId::new(3);
-    let float = FloatingId::new(43);
-    let root = RootId::new(44);
+    let keep = ItemId::const_new::<1>();
+    let ordinary = ItemId::const_new::<2>();
+    let locked = ItemId::const_new::<3>();
+    let float = FloatingId::const_new::<43>();
+    let root = RootId::const_new::<44>();
     let mut layout = DockLayout::single(DockNode::central_tabs([keep])).with_hidden_items([locked]);
     layout.surfaces[0].floating.push(FloatingSpec::new(
         float,
@@ -1879,9 +1880,9 @@ fn paint_counter(counter: Rc<Cell<usize>>) -> AnyElement {
 #[gpui_kit::test]
 fn skin_metrics_preserve_fixed_width_and_empty_hooks_mount_content(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let central = ItemId::new(1);
-    let fixed = ItemId::new(2);
-    let floating = ItemId::new(3);
+    let central = ItemId::const_new::<1>();
+    let fixed = ItemId::const_new::<2>();
+    let floating = ItemId::const_new::<3>();
     let mut layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -1890,8 +1891,8 @@ fn skin_metrics_preserve_fixed_width_and_empty_hooks_mount_content(cx: &mut Test
         .unwrap(),
     );
     layout.surfaces[0].floating.push(FloatingSpec::new(
-        FloatingId::new(55),
-        DockRoot::new(RootId::new(56), DockNode::tabs([floating])),
+        FloatingId::const_new::<55>(),
+        DockRoot::new(RootId::const_new::<56>(), DockNode::tabs([floating])),
         LogicalRect::new(30.0, 90.0, 320.0, 240.0).unwrap(),
     ));
     let workspace = cx.update(|cx| {
@@ -1965,7 +1966,7 @@ fn skin_metrics_preserve_fixed_width_and_empty_hooks_mount_content(cx: &mut Test
 #[gpui_kit::test]
 fn default_pop_out_keeps_logical_size_at_two_times_display_scale(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let item = ItemId::new(1);
+    let item = ItemId::const_new::<1>();
     let workspace = cx.update(|cx| {
         DockWorkspace::new(
             DockLayout::single(DockNode::central_tabs([item])),
@@ -2013,9 +2014,9 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
     };
 
     cx.update(gpui_kit::init);
-    let item_a1 = ItemId::new(1);
-    let item_a2 = ItemId::new(2);
-    let item_b = ItemId::new(3);
+    let item_a1 = ItemId::const_new::<1>();
+    let item_a2 = ItemId::const_new::<2>();
+    let item_b = ItemId::const_new::<3>();
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -2252,10 +2253,10 @@ fn dock_floating_back_button_restores_float_to_main_and_close_other_tabs_respect
     cx: &mut TestAppContext,
 ) {
     cx.update(gpui_kit::init);
-    let item_keep = ItemId::new(1);
-    let item_close = ItemId::new(2);
-    let item_pinned = ItemId::new(3);
-    let item_float = ItemId::new(4);
+    let item_keep = ItemId::const_new::<1>();
+    let item_close = ItemId::const_new::<2>();
+    let item_pinned = ItemId::const_new::<3>();
+    let item_float = ItemId::const_new::<4>();
 
     let layout = DockLayout::single(DockNode::central_tabs([
         item_keep,
@@ -2363,15 +2364,15 @@ fn mid_drag_alt_transitions_floating_move_to_docking_and_shift_updates_preview_l
     cx: &mut TestAppContext,
 ) {
     cx.update(gpui_kit::init);
-    let item_main = ItemId::new(1);
-    let item_float = ItemId::new(2);
+    let item_main = ItemId::const_new::<1>();
+    let item_float = ItemId::const_new::<2>();
     let mut main_surface = DockSurface::new(
         MAIN_SURFACE,
         DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item_main])),
     );
     main_surface.floating.push(FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(2), DockNode::tabs([item_float])),
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([item_float])),
         LogicalRect::new(40.0, 40.0, 260.0, 180.0).unwrap(),
     ));
     let mut layout = DockLayout::single(DockNode::central_tabs([item_main]));
@@ -2498,9 +2499,9 @@ fn physical_rtl_tab_bar_resolves_slots_and_reorders_in_screen_order(cx: &mut Tes
         gpui_kit::base::LayoutDirection::Rtl.set_global(cx);
     });
 
-    let short_tab = ItemId::new(1);
-    let long_tab = ItemId::new(2);
-    let mid_tab = ItemId::new(3);
+    let short_tab = ItemId::const_new::<1>();
+    let long_tab = ItemId::const_new::<2>();
+    let mid_tab = ItemId::const_new::<3>();
     let layout = DockLayout::single(DockNode::central_tabs([short_tab, long_tab, mid_tab]));
 
     let workspace = cx.update(|cx| {
@@ -2598,8 +2599,8 @@ fn over_own_chrome_suppresses_os_tear_off_and_preserves_layout(cx: &mut TestAppC
     };
 
     cx.update(gpui_kit::init);
-    let item_1 = ItemId::new(1);
-    let item_2 = ItemId::new(2);
+    let item_1 = ItemId::const_new::<1>();
+    let item_2 = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::central_tabs([item_1, item_2]));
 
     let workspace = cx.update(|cx| {
@@ -2730,7 +2731,7 @@ fn over_own_chrome_suppresses_os_tear_off_and_preserves_layout(cx: &mut TestAppC
 #[gpui_kit::test]
 fn pressing_empty_tab_bar_space_does_not_steal_focus_from_child_panel(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let item_1 = ItemId::new(1);
+    let item_1 = ItemId::const_new::<1>();
     let layout = DockLayout::single(DockNode::central_tabs([item_1]));
     let panel_focus = Rc::new(RefCell::new(None::<FocusHandle>));
     let panel_focus_slot = Rc::clone(&panel_focus);
@@ -2791,8 +2792,8 @@ fn pressing_empty_tab_bar_space_does_not_steal_focus_from_child_panel(cx: &mut T
 fn docking_with_shift_polarity_and_container_tab_bar_trailing_slot(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
 
-    let item_left = ItemId::new(1);
-    let item_right = ItemId::new(2);
+    let item_left = ItemId::const_new::<1>();
+    let item_right = ItemId::const_new::<2>();
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -2949,9 +2950,9 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
 
     cx.update(gpui_kit::init);
 
-    let main_item = ItemId::new(1);
-    let pop_item = ItemId::new(2);
-    let pop_surface = SurfaceId::new(7);
+    let main_item = ItemId::const_new::<1>();
+    let pop_item = ItemId::const_new::<2>();
+    let pop_surface = SurfaceId::const_new::<7>();
     let initial_placement = ViewportPlacement::new(
         PhysicalRect::new(180.0, 140.0, 540.0, 380.0).unwrap(),
         ViewportCoordinateSpace::Physical,
@@ -2966,7 +2967,8 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
         ),
         DockSurface::new(
             pop_surface,
-            DockRoot::new(RootId::new(20), DockNode::tabs([pop_item])).with_title("Popped Panel"),
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([pop_item]))
+                .with_title("Popped Panel"),
         )
         .with_viewport_placement(initial_placement),
     ])
@@ -2996,6 +2998,7 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
     let pop_handle = cx
         .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
         .expect("pop-out window registered");
+    #[cfg(feature = "test-support")]
     assert_eq!(
         cx.update(|cx| workspace
             .read(cx)
@@ -3031,6 +3034,7 @@ fn multiview_startup_pop_outs_update_placement_orphan_recovery_and_close_all_pop
         2,
         "repositioning a retained pop-out must reuse the existing window"
     );
+    #[cfg(feature = "test-support")]
     assert_eq!(
         cx.update(|cx| workspace
             .read(cx)
@@ -3099,8 +3103,8 @@ fn pop_out_dock_back_button_and_async_open_cancellation_on_immediate_close(
     cx: &mut TestAppContext,
 ) {
     cx.update(gpui_kit::init);
-    let main_item = ItemId::new(1);
-    let pop_item = ItemId::new(2);
+    let main_item = ItemId::const_new::<1>();
+    let pop_item = ItemId::const_new::<2>();
     let layout = DockLayout::single(DockNode::central_tabs([main_item, pop_item]));
     let workspace = cx.update(|cx| {
         let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
@@ -3253,7 +3257,7 @@ fn provisional_ghost_skin_renders_live_panel_preview_alongside_source_window(
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             GpuiKitDockSkin::default().render_provisional_ghost(
                 ProvisionalGhostContext {
-                    surface: SurfaceId::new(99),
+                    surface: SurfaceId::const_new::<99>(),
                     title: "Cargo.toml",
                     source: None,
                     panel: self.panel.clone(),
@@ -3264,7 +3268,7 @@ fn provisional_ghost_skin_renders_live_panel_preview_alongside_source_window(
     }
 
     cx.update(gpui_kit::init);
-    let item = ItemId::new(41);
+    let item = ItemId::const_new::<41>();
     let rendered_in = Rc::new(RefCell::new(BTreeSet::new()));
     let rendered_clone = Rc::clone(&rendered_in);
 

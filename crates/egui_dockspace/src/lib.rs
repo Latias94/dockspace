@@ -43,7 +43,7 @@
 //!     }
 //! }
 //!
-//! let layout = DockLayout::single(DockNode::central_tabs([ItemId::new(1), ItemId::new(2)]));
+//! let layout = DockLayout::single(DockNode::central_tabs([ItemId::const_new::<1>(), ItemId::const_new::<2>()]));
 //! let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).expect("workspace");
 //! let mut viewer = MyViewer;
 //! // Inside `eframe::App::ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame)`:

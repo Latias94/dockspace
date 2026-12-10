@@ -389,32 +389,30 @@ impl WorkspaceTree {
         self.item_generations.get(&item).copied()
     }
 
-    pub(crate) fn alloc_ids<const N: usize>(&mut self) -> Result<[u64; N], DockError> {
-        let first = self.next_id;
-        self.next_id = first
-            .checked_add(N as u64)
+    fn alloc_id(&mut self) -> Result<std::num::NonZeroU64, DockError> {
+        let id = std::num::NonZeroU64::new(self.next_id)
             .ok_or(DockError::InvalidLayout("identifier space exhausted"))?;
-        Ok(std::array::from_fn(|index| first + index as u64))
+        self.next_id = id
+            .get()
+            .checked_add(1)
+            .ok_or(DockError::InvalidLayout("identifier space exhausted"))?;
+        Ok(id)
     }
 
     pub(crate) fn alloc_node_id(&mut self) -> Result<NodeId, DockError> {
-        let [id] = self.alloc_ids()?;
-        Ok(NodeId::new(id))
+        self.alloc_id().map(NodeId::new)
     }
 
     pub(crate) fn alloc_root_id(&mut self) -> Result<RootId, DockError> {
-        let [id] = self.alloc_ids()?;
-        Ok(RootId::new(id))
+        self.alloc_id().map(RootId::new)
     }
 
     pub(crate) fn alloc_surface_id(&mut self) -> Result<SurfaceId, DockError> {
-        let [id] = self.alloc_ids()?;
-        Ok(SurfaceId::new(id))
+        self.alloc_id().map(SurfaceId::new)
     }
 
     pub(crate) fn alloc_floating_id(&mut self) -> Result<FloatingId, DockError> {
-        let [id] = self.alloc_ids()?;
-        Ok(FloatingId::new(id))
+        self.alloc_id().map(FloatingId::new)
     }
 
     pub(crate) fn persistent_surface(&self, id: SurfaceId) -> Result<&Surface, DockError> {
@@ -428,6 +426,58 @@ impl WorkspaceTree {
             ));
         }
         Ok(surface)
+    }
+
+    pub(crate) fn insert_weighted_root(
+        &mut self,
+        node: NodeId,
+        title: Option<String>,
+    ) -> Result<RootId, DockError> {
+        let id = self.alloc_root_id()?;
+        self.roots.insert(
+            id,
+            Root {
+                id,
+                node,
+                allocation: RootAllocation::Weighted,
+                title,
+            },
+        );
+        Ok(id)
+    }
+
+    pub(crate) fn install_main_root(
+        &mut self,
+        surface: SurfaceId,
+        node: NodeId,
+        title: Option<String>,
+    ) -> Result<(), DockError> {
+        let root = self.insert_weighted_root(node, title)?;
+        let target = self
+            .surfaces
+            .get_mut(&surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        target.main_root = Some(root);
+        Ok(())
+    }
+
+    pub(crate) fn install_floating(
+        &mut self,
+        surface: SurfaceId,
+        node: NodeId,
+        bounds: LogicalRect,
+        title: Option<String>,
+    ) -> Result<FloatingId, DockError> {
+        let root = self.insert_weighted_root(node, title)?;
+        let id = self.alloc_floating_id()?;
+        let target = self
+            .surfaces
+            .get_mut(&surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        target
+            .contained
+            .push(ContainedFloating { id, root, bounds });
+        Ok(id)
     }
 
     fn insert_root_decl(
@@ -972,6 +1022,18 @@ impl WorkspaceTree {
         }
     }
 
+    pub(crate) fn active_tab_key(&self, children: &[TabEntry], selected: usize) -> Option<TabKey> {
+        children
+            .get(selected)
+            .filter(|entry| self.is_tab_key_visible(entry.key))
+            .or_else(|| {
+                children
+                    .iter()
+                    .find(|entry| self.is_tab_key_visible(entry.key))
+            })
+            .map(|entry| entry.key)
+    }
+
     pub(crate) fn is_node_visible(&self, node_id: NodeId) -> bool {
         let Some(node) = self.nodes.get(&node_id) else {
             return false;
@@ -1325,6 +1387,22 @@ impl WorkspaceTree {
             }
         }
         None
+    }
+
+    pub(crate) fn parent_node(&self, child: NodeId) -> Option<NodeId> {
+        self.nodes.values().find_map(|node| {
+            let is_parent = match &node.kind {
+                NodeKind::Pane { .. } => false,
+                NodeKind::Tabs { children, .. } => children
+                    .iter()
+                    .any(|entry| entry.key == TabKey::Layout(child)),
+                NodeKind::Split { children, .. } => {
+                    children.iter().any(|entry| entry.node == child)
+                }
+                NodeKind::Grid { children, .. } => children.contains(&child),
+            };
+            is_parent.then_some(node.id)
+        })
     }
 
     pub(crate) fn tabs_members(&self, node_id: NodeId) -> Option<Vec<TabMemberInfo>> {
@@ -1742,8 +1820,8 @@ impl WorkspaceTree {
         }
     }
 
-    /// Permanently removes one item from the workspace and normalizes.
-    pub(crate) fn remove_item(&mut self, item: ItemId) -> Result<NormalizeReport, DockError> {
+    /// Unlinks one item. The caller normalizes the tree after all removals.
+    pub(crate) fn remove_item(&mut self, item: ItemId) -> Result<(), DockError> {
         let Some(loc) = self.item_location(item) else {
             return Err(DockError::UnknownItem(item));
         };
@@ -1768,7 +1846,7 @@ impl WorkspaceTree {
         }
         self.hidden_items.remove(&item);
         self.item_generations.remove(&item);
-        Ok(self.normalize())
+        Ok(())
     }
 
     /// Inserts a detached `payload_node` into `target_node` at `zone` (or `tab_index` when merging into `Tabs`).

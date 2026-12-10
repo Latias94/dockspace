@@ -6,7 +6,7 @@ use std::time::Duration;
 use dockspace::*;
 
 fn item(n: u64) -> ItemId {
-    ItemId::new(n)
+    ItemId::try_from(n).unwrap()
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> LogicalRect {
@@ -39,6 +39,76 @@ impl LayoutMetrics for CustomMetrics {
             ContainerChromeKind::Pane | ContainerChromeKind::TabsWithoutBar => ChromeInsets::ZERO,
         }
     }
+}
+
+#[test]
+fn item_added_to_empty_surface_can_be_confirmed_closed() {
+    let mut layout = DockLayout::single(DockNode::pane(item(1)));
+    layout.surfaces[0].main = None;
+    let mut ds =
+        Dockspace::from_layout(layout, DockPolicy::new().with_close(ClosePolicy::Confirm)).unwrap();
+    let tabs = ds.add_item_to_empty_surface(item(1), MAIN_SURFACE).unwrap();
+    let CloseOutcome::Pending(plan) = ds.request_close(CloseScope::Item(item(1))).unwrap() else {
+        panic!("expected confirmation");
+    };
+    let CloseOutcome::Pending(root_plan) = ds.request_close(CloseScope::Node(tabs)).unwrap() else {
+        panic!("expected confirmation for the enclosing tabs");
+    };
+    let token = plan.pending_items[0].token;
+    assert_eq!(
+        ds.resolve_close(token, CloseDecision::Approve),
+        CloseResolution::Completed {
+            request_id: plan.request_id,
+            closed_items: vec![item(1)],
+            closed_surface: None,
+        }
+    );
+    ds.add_item(item(1), tabs, DropZone::Center, None).unwrap();
+    assert_eq!(
+        ds.resolve_close(root_plan.pending_items[0].token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.is_item_open(item(1)));
+}
+
+#[test]
+fn structural_edit_uses_pre_resize_weights() {
+    let bounds = rect(0.0, 0.0, 900.0, 600.0);
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::pane(item(1)), DockNode::pane(item(2))],
+        )
+        .unwrap(),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let mut expected = ds.clone();
+    let target = ds.item_location(item(2)).unwrap().node;
+    expected
+        .add_item(item(3), target, DropZone::Center, None)
+        .unwrap();
+    let initial = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let splitter = initial.all_splitters().next().unwrap();
+    let start = splitter.draw_bounds.center();
+    ds.begin_splitter_resize(
+        MAIN_SURFACE,
+        splitter.id,
+        start,
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(
+        ds.update_resize(pt(start.x() + 100.0, start.y()), &DefaultMetrics)
+            .unwrap()
+    );
+    ds.add_item(item(3), target, DropZone::Center, None)
+        .unwrap();
+    assert_eq!(ds.to_layout(), expected.to_layout());
+    assert!(!ds.is_resizing());
 }
 
 // [Audit A P0] Approving a stale `CloseScope::Surface` plan after a `Disabled` item was added
@@ -93,9 +163,9 @@ fn p0_surface_close_plan_invalidates_when_new_disabled_item_enters_surface() {
     assert!(ds.all_items().contains(&item(3)));
 }
 
-// [Audit A P1-1] Failed `dock_back` or `commit_drag` against a retired target must be 100% atomic.
+// Closing a drop target cancels its drag. Later dock-back into the retired node must fail atomically.
 #[test]
-fn p1_failed_dock_back_and_commit_drag_never_orphan_source_items() {
+fn closing_a_drop_target_cancels_drag_and_rejects_later_dock_back() {
     let layout = DockLayout::single(
         DockNode::equal_split(
             Axis::Horizontal,
@@ -117,7 +187,6 @@ fn p1_failed_dock_back_and_commit_drag_never_orphan_source_items() {
             tabs: loc1.node,
             key: TabKey::Item(item(1)),
         },
-        MAIN_SURFACE,
         pt(10.0, 10.0),
         None,
     )
@@ -149,8 +218,8 @@ fn p1_failed_dock_back_and_commit_drag_never_orphan_source_items() {
     let before_layout = ds.to_layout();
     let before_ver = ds.version();
     let _ = ds.drain_events();
-    let err = ds.commit_drag();
-    assert!(err.is_err());
+    assert!(!ds.is_dragging());
+    assert_eq!(ds.commit_drag(), Ok(DragCommitOutcome::NoOp));
     assert_eq!(ds.to_layout(), before_layout);
     assert_eq!(ds.version(), before_ver);
     assert!(ds.item_location(item(1)).is_some());
@@ -201,7 +270,7 @@ fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
     // Attempt invalid limits (min > max) -> rejected!
     let bad_limits = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::pane(item(2))),
         200.0,
     )
     .with_limits(140.0, Some(100.0));
@@ -214,12 +283,12 @@ fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
     )
     .with_edge_dock(EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::pane(item(2))),
         200.0,
     ))
     .with_edge_dock(EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(11), DockNode::pane(item(3))),
+        DockRoot::new(RootId::const_new::<11>(), DockNode::pane(item(3))),
         200.0,
     ));
     assert!(
@@ -235,7 +304,7 @@ fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
         MAIN_SURFACE,
         EdgeDockSpec::new(
             DockSide::Left,
-            DockRoot::new(RootId::new(50), DockNode::pane(item(2))),
+            DockRoot::new(RootId::const_new::<50>(), DockNode::pane(item(2))),
             220.0,
         ),
     )
@@ -244,7 +313,7 @@ fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
         MAIN_SURFACE,
         EdgeDockSpec::new(
             DockSide::Left,
-            DockRoot::new(RootId::new(51), DockNode::pane(item(3))),
+            DockRoot::new(RootId::const_new::<51>(), DockNode::pane(item(3))),
             220.0,
         ),
     )
@@ -257,7 +326,7 @@ fn p1_edge_dock_validation_uniqueness_and_replacement_hygiene() {
         .expect("float");
     assert_ne!(
         ds.item_location(item(4)).expect("loc4").root,
-        RootId::new(51)
+        RootId::const_new::<51>()
     );
     assert!(fl.get() > 51);
 }
@@ -352,52 +421,52 @@ fn p1_reset_layout_does_not_reuse_node_ids() {
 #[test]
 fn p1_custom_non_ascending_surface_ids_preserve_primary_surface_across_round_trips() {
     let s10 = DockSurface::new(
-        SurfaceId::new(10),
-        DockRoot::new(RootId::new(100), DockNode::pane(item(1))),
+        SurfaceId::const_new::<10>(),
+        DockRoot::new(RootId::const_new::<100>(), DockNode::pane(item(1))),
     );
     let s2 = DockSurface::new(
-        SurfaceId::new(2),
-        DockRoot::new(RootId::new(200), DockNode::pane(item(2))),
+        SurfaceId::const_new::<2>(),
+        DockRoot::new(RootId::const_new::<200>(), DockNode::pane(item(2))),
     );
     let ds1 = Dockspace::from_layout(DockLayout::new([s10, s2]).expect("l"), DockPolicy::new())
         .expect("valid");
-    assert_eq!(ds1.primary_surface(), SurfaceId::new(10));
+    assert_eq!(ds1.primary_surface(), SurfaceId::const_new::<10>());
     assert_eq!(
-        ds1.surface_kind(SurfaceId::new(10)),
+        ds1.surface_kind(SurfaceId::const_new::<10>()),
         Some(SurfaceKind::Main)
     );
     assert_eq!(
-        ds1.surface_kind(SurfaceId::new(2)),
+        ds1.surface_kind(SurfaceId::const_new::<2>()),
         Some(SurfaceKind::PopOut)
     );
 
     let exported1 = ds1.to_layout();
-    assert_eq!(exported1.surfaces[0].id, SurfaceId::new(10));
+    assert_eq!(exported1.surfaces[0].id, SurfaceId::const_new::<10>());
     let ds2 = Dockspace::from_layout(exported1, DockPolicy::new()).expect("rt1");
-    assert_eq!(ds2.primary_surface(), SurfaceId::new(10));
+    assert_eq!(ds2.primary_surface(), SurfaceId::const_new::<10>());
     assert_eq!(
-        ds2.surface_kind(SurfaceId::new(10)),
+        ds2.surface_kind(SurfaceId::const_new::<10>()),
         Some(SurfaceKind::Main)
     );
     assert_eq!(
-        ds2.surface_kind(SurfaceId::new(2)),
+        ds2.surface_kind(SurfaceId::const_new::<2>()),
         Some(SurfaceKind::PopOut)
     );
 
     // Even if second surface happens to use `MAIN_SURFACE`, only the first surface is `Main`.
     let s20 = DockSurface::new(
-        SurfaceId::new(20),
-        DockRoot::new(RootId::new(201), DockNode::pane(item(3))),
+        SurfaceId::const_new::<20>(),
+        DockRoot::new(RootId::const_new::<201>(), DockNode::pane(item(3))),
     );
     let s1 = DockSurface::new(
         MAIN_SURFACE,
-        DockRoot::new(RootId::new(202), DockNode::pane(item(4))),
+        DockRoot::new(RootId::const_new::<202>(), DockNode::pane(item(4))),
     );
     let ds3 = Dockspace::from_layout(DockLayout::new([s20, s1]).expect("l3"), DockPolicy::new())
         .expect("valid3");
-    assert_eq!(ds3.primary_surface(), SurfaceId::new(20));
+    assert_eq!(ds3.primary_surface(), SurfaceId::const_new::<20>());
     assert_eq!(
-        ds3.surface_kind(SurfaceId::new(20)),
+        ds3.surface_kind(SurfaceId::const_new::<20>()),
         Some(SurfaceKind::Main)
     );
     assert_eq!(ds3.surface_kind(MAIN_SURFACE), Some(SurfaceKind::PopOut));
@@ -588,7 +657,7 @@ fn p1_solver_constraints_envelope_auto_grid_and_clip_isolation() {
         ..LayoutConfig::default()
     };
     let edge_root = DockRoot::new(
-        RootId::new(2),
+        RootId::const_new::<2>(),
         DockNode::equal_split(
             Axis::Horizontal,
             [DockNode::pane(item(2)), DockNode::pane(item(3))],
@@ -744,9 +813,9 @@ fn p1_resize_preferred_scoped_snapshot_atomic_junction_and_touching_grid() {
         ),
     )
     .with_floating(FloatingSpec::new(
-        FloatingId::new(10),
+        FloatingId::const_new::<10>(),
         DockRoot::new(
-            RootId::new(10),
+            RootId::const_new::<10>(),
             DockNode::equal_split(
                 Axis::Horizontal,
                 [DockNode::pane(item(3)), DockNode::pane(item(4))],
@@ -1015,7 +1084,6 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
             tabs: tabs_node,
             key: TabKey::Item(item(1)),
         },
-        MAIN_SURFACE,
         pt(10.0, 10.0),
         None,
     )
@@ -1066,15 +1134,15 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
         DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
     )
     .with_floating(FloatingSpec::new(
-        FloatingId::new(9),
-        DockRoot::new(RootId::new(9), DockNode::central_tabs([item(2)])),
+        FloatingId::const_new::<9>(),
+        DockRoot::new(RootId::const_new::<9>(), DockNode::central_tabs([item(2)])),
         rect(40.0, 40.0, 300.0, 200.0),
     ));
     let mut ds_zf =
         Dockspace::from_layout(DockLayout::new([fl_surf]).expect("l"), DockPolicy::new())
             .expect("v");
     ds_zf
-        .zoom(MAIN_SURFACE, ZoomTarget::Root(RootId::new(9)))
+        .zoom(MAIN_SURFACE, ZoomTarget::Root(RootId::const_new::<9>()))
         .expect("zoom float");
     // Zoom item_location().active must agree with active_items()!
     assert!(ds_zf.item_location(item(2)).expect("l2").active);
@@ -1095,8 +1163,8 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
         DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1), item(2)])),
     )
     .with_floating(FloatingSpec::new(
-        FloatingId::new(11),
-        DockRoot::new(RootId::new(11), DockNode::pane(item(3))),
+        FloatingId::const_new::<11>(),
+        DockRoot::new(RootId::const_new::<11>(), DockNode::pane(item(3))),
         rect(100.0, 100.0, 300.0, 200.0),
     ));
     let mut ds_occ =
@@ -1110,7 +1178,6 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
                 tabs: main_tabs,
                 key: TabKey::Item(item(1)),
             },
-            MAIN_SURFACE,
             pt(5.0, 5.0),
             None,
         )
@@ -1193,7 +1260,7 @@ fn desktop_shell_core_requirements_end_to_end() {
 
     let companion = EdgeDockSpec::new(
         DockSide::Right,
-        DockRoot::new(RootId::new(2), DockNode::tabs([item(2)])),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([item(2)])),
         380.0,
     )
     .with_limits(360.0, None)
@@ -1412,7 +1479,6 @@ fn select_tab_emits_focus_item_while_hover_dwell_does_not_steal_focus() {
             tabs: src_node,
             key: TabKey::Item(item(3)),
         },
-        MAIN_SURFACE,
         LogicalPoint::ZERO,
         None,
     )
@@ -1463,7 +1529,7 @@ fn auto_collapsed_edge_dock_sets_flag_and_all_hidden_edge_dock_collapses_to_zero
     let main_item = item(1);
     let mut edge_spec = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(10), DockNode::tabs([left_item])),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([left_item])),
         240.0,
     )
     .with_auto_collapse_below_main_min(true);
@@ -1572,7 +1638,7 @@ fn reset_layout_and_load_document_reject_mismatched_primary_surface_id_atomicall
     keys.bind(item(2), "b").expect("b");
 
     let mut doc = ds.save_document(&keys, Some(1)).expect("save");
-    doc.surfaces[0].id = SurfaceId::new(999);
+    doc.surfaces[0].id = SurfaceId::const_new::<999>();
 
     let before_layout = ds.to_layout();
     let before_version = ds.version();
@@ -1616,8 +1682,7 @@ fn drag_item(ds: &mut Dockspace, id: ItemId) {
     } else {
         DragSource::Pane(loc.node)
     };
-    ds.begin_drag(source, loc.surface, LogicalPoint::ZERO, None)
-        .unwrap();
+    ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
 }
 
 #[test]
@@ -1665,16 +1730,16 @@ fn pending_close_requires_confirmation_for_newly_protected_items() {
 #[test]
 fn exhausted_ids_leave_layout_version_and_effects_unchanged() {
     for (surface, root, floating) in [(u64::MAX, 2, 3), (9, u64::MAX, 3), (9, 2, u64::MAX)] {
-        let pop = SurfaceId::new(surface);
+        let pop = SurfaceId::try_from(surface).unwrap();
         let mut layout = DockLayout::single(DockNode::tabs([item(1), item(2)]));
         layout.surfaces.push(
             DockSurface::new(
                 pop,
-                DockRoot::new(RootId::new(root), DockNode::pane(item(3))),
+                DockRoot::new(RootId::try_from(root).unwrap(), DockNode::pane(item(3))),
             )
             .with_floating(FloatingSpec::new(
-                FloatingId::new(floating),
-                DockRoot::new(RootId::new(4), DockNode::pane(item(4))),
+                FloatingId::try_from(floating).unwrap(),
+                DockRoot::new(RootId::const_new::<4>(), DockNode::pane(item(4))),
                 rect(0.0, 0.0, 320.0, 240.0),
             )),
         );
@@ -1709,7 +1774,7 @@ fn exhausted_ids_leave_layout_version_and_effects_unchanged() {
 
 #[test]
 fn failed_multi_id_reservation_preserves_remaining_identifier_capacity() {
-    let surface = SurfaceId::new(u64::MAX - 2);
+    let surface = SurfaceId::try_from(u64::MAX - 2).unwrap();
     let layout = DockLayout::new([DockSurface::new(
         surface,
         DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1)])),
@@ -1735,14 +1800,14 @@ fn failed_multi_id_reservation_preserves_remaining_identifier_capacity() {
 }
 
 #[test]
-fn commit_drag_rejects_node_and_tab_gap_that_swapped_surfaces() {
+fn swapping_surfaces_cancels_node_and_tab_gap_drags() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    let other = SurfaceId::new(9);
+    let other = SurfaceId::const_new::<9>();
     for use_tab_slot in [false, true] {
         let mut layout = DockLayout::single(DockNode::tabs([item(2)]));
         layout.surfaces.push(DockSurface::new(
             other,
-            DockRoot::new(RootId::new(2), DockNode::tabs([item(3)])),
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([item(3)])),
         ));
         let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
         ds.add_floating_item(item(1), other, rect(0.0, 0.0, 200.0, 200.0), None)
@@ -1773,7 +1838,8 @@ fn commit_drag_rejects_node_and_tab_gap_that_swapped_surfaces() {
         let before = ds.to_layout();
         let version = ds.version();
         ds.drain_events();
-        assert!(ds.commit_drag().is_err());
+        assert!(!ds.is_dragging());
+        assert_eq!(ds.commit_drag(), Ok(DragCommitOutcome::NoOp));
         assert_eq!(ds.to_layout(), before);
         assert_eq!(ds.version(), version);
         assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
@@ -1791,13 +1857,8 @@ fn commit_drag_rechecks_live_float_policy_before_moving_in_place() {
         .add_floating_item(item(2), MAIN_SURFACE, rect(60.0, 40.0, 220.0, 180.0), None)
         .unwrap();
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    ds.begin_drag(
-        DragSource::Floating(fid),
-        MAIN_SURFACE,
-        LogicalPoint::ZERO,
-        None,
-    )
-    .unwrap();
+    ds.begin_drag(DragSource::Floating(fid), LogicalPoint::ZERO, None)
+        .unwrap();
     let mut update = local_drag_update(MAIN_SURFACE, bounds.center(), bounds);
     update.modifiers.suppress_docking = true;
     assert!(matches!(
@@ -1842,10 +1903,10 @@ fn failed_drag_update_clears_drop_target_and_dwell() {
     ));
     assert!(ds.next_timer_deadline().is_some());
     let before = ds.to_layout();
-    update.surface = Some(SurfaceId::new(777));
+    update.surface = Some(SurfaceId::const_new::<777>());
     assert_eq!(
         ds.update_drag(&update, &DefaultMetrics),
-        Err(DockError::UnknownSurface(SurfaceId::new(777)))
+        Err(DockError::UnknownSurface(SurfaceId::const_new::<777>()))
     );
     assert_eq!(ds.next_timer_deadline(), None);
     assert!(
@@ -1860,11 +1921,11 @@ fn failed_drag_update_clears_drop_target_and_dwell() {
 
 #[test]
 fn dock_back_rejects_pop_out_with_multiple_roots_atomically() {
-    let pop = SurfaceId::new(9);
+    let pop = SurfaceId::const_new::<9>();
     let mut layout = DockLayout::single(DockNode::pane(item(1)));
     layout.surfaces.push(DockSurface::new(
         pop,
-        DockRoot::new(RootId::new(2), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item(2))),
     ));
     let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
     ds.add_floating_item(item(3), pop, rect(0.0, 0.0, 200.0, 200.0), None)
@@ -1997,7 +2058,7 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
     let invalid = DockError::InvalidLayout("cannot target provisional surface");
     let spec = EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(200), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<200>(), DockNode::pane(item(2))),
         200.0,
     );
     assert_eq!(ds.set_edge_dock(preview, spec), Err(invalid.clone()));
@@ -2010,11 +2071,11 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
         Err(invalid.clone())
     );
     assert_eq!(
-        ds.set_floating_bounds(preview, FloatingId::new(1), bounds),
+        ds.set_floating_bounds(preview, FloatingId::const_new::<1>(), bounds),
         Err(invalid.clone())
     );
     assert_eq!(
-        ds.bring_floating_to_front(preview, FloatingId::new(1)),
+        ds.bring_floating_to_front(preview, FloatingId::const_new::<1>()),
         Err(invalid.clone())
     );
     assert_eq!(
@@ -2110,7 +2171,7 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
 #[cfg(feature = "multiview")]
 #[test]
 fn desktop_tear_off_with_exhausted_ids_emits_no_preview_effects() {
-    let primary = SurfaceId::new(u64::MAX);
+    let primary = SurfaceId::const_new::<{ u64::MAX }>();
     let layout = DockLayout::new([DockSurface::new(
         primary,
         DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
@@ -2140,18 +2201,18 @@ fn desktop_tear_off_with_exhausted_ids_emits_no_preview_effects() {
 
 #[test]
 fn recover_pop_out_preserves_every_root_on_a_custom_primary_surface() {
-    let primary = SurfaceId::new(99);
-    let pop = SurfaceId::new(20);
-    let pop_root = RootId::new(30);
-    let new_drawer = RootId::new(31);
-    let shared_drawer = RootId::new(32);
-    let float_root = RootId::new(33);
+    let primary = SurfaceId::const_new::<99>();
+    let pop = SurfaceId::const_new::<20>();
+    let pop_root = RootId::const_new::<30>();
+    let new_drawer = RootId::const_new::<31>();
+    let shared_drawer = RootId::const_new::<32>();
+    let float_root = RootId::const_new::<33>();
     let bounds = rect(20.0, 25.0, 240.0, 200.0);
     for empty_main in [false, true] {
         let mut main = DockSurface::new(primary, DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))))
             .with_edge_dock(EdgeDockSpec::new(
                 DockSide::Left,
-                DockRoot::new(RootId::new(2), DockNode::pane(item(2))),
+                DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item(2))),
                 200.0,
             ));
         if empty_main {
@@ -2172,7 +2233,7 @@ fn recover_pop_out_preserves_every_root_on_a_custom_primary_surface() {
             160.0,
         ))
         .with_floating(FloatingSpec::new(
-            FloatingId::new(34),
+            FloatingId::const_new::<34>(),
             DockRoot::new(float_root, DockNode::pane(item(7))),
             bounds,
         ));
@@ -2203,7 +2264,10 @@ fn recover_pop_out_preserves_every_root_on_a_custom_primary_surface() {
         assert_eq!(ds.items_in_root(float_root), [item(7)]);
         assert_eq!(ds.items_in_root(shared_drawer), [] as [ItemId; 0]);
         assert!(!ds.item_location(item(4)).unwrap().visible);
-        assert_eq!(ds.item_location(item(5)).unwrap().root, RootId::new(2));
+        assert_eq!(
+            ds.item_location(item(5)).unwrap().root,
+            RootId::const_new::<2>()
+        );
         assert_eq!(ds.to_layout().surfaces[0].floating[0].bounds, bounds);
         assert_eq!(
             ds.drain_effects(),
@@ -2217,7 +2281,7 @@ fn recover_pop_out_preserves_every_root_on_a_custom_primary_surface() {
 fn center_drop_policy_applies_to_guides_tab_slots_and_live_commit() {
     let bounds = rect(0.0, 0.0, 900.0, 600.0);
     for reader_is_tabs in [false, true] {
-        let pop = SurfaceId::new(20);
+        let pop = SurfaceId::const_new::<20>();
         let reader = if reader_is_tabs {
             DockNode::central_tabs([item(1)])
         } else {
@@ -2225,7 +2289,10 @@ fn center_drop_policy_applies_to_guides_tab_slots_and_live_commit() {
         };
         let layout = DockLayout::new([
             DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, reader)),
-            DockSurface::new(pop, DockRoot::new(RootId::new(2), DockNode::pane(item(2)))),
+            DockSurface::new(
+                pop,
+                DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item(2))),
+            ),
         ])
         .unwrap();
         let class = DockClassId::new("reader");
@@ -2329,17 +2396,17 @@ fn chrome_metrics_receive_surface_root_and_presentation_context() {
             query: FloatingChromeQuery<'_>,
             _config: &LayoutConfig,
         ) -> f64 {
-            assert_eq!(query.surface, SurfaceId::new(52));
-            assert_eq!(query.root, RootId::new(54));
-            assert_eq!(query.floating, FloatingId::new(55));
+            assert_eq!(query.surface, SurfaceId::const_new::<52>());
+            assert_eq!(query.root, RootId::const_new::<54>());
+            assert_eq!(query.floating, FloatingId::const_new::<55>());
             assert_eq!(query.title, Some("Inspector"));
             58.0
         }
     }
 
-    let sid = SurfaceId::new(52);
-    let edge_root = RootId::new(53);
-    let float_root = RootId::new(54);
+    let sid = SurfaceId::const_new::<52>();
+    let edge_root = RootId::const_new::<53>();
+    let float_root = RootId::const_new::<54>();
     let mut root = DockRoot::new(float_root, DockNode::tabs([item(3)]));
     root.title = Some("Inspector".into());
     let layout = DockLayout::new([DockSurface::new(
@@ -2352,7 +2419,7 @@ fn chrome_metrics_receive_surface_root_and_presentation_context() {
         160.0,
     ))
     .with_floating(FloatingSpec::new(
-        FloatingId::new(55),
+        FloatingId::const_new::<55>(),
         root,
         rect(30.0, 40.0, 260.0, 220.0),
     ))])
@@ -2582,14 +2649,14 @@ fn edge_dock_animation_partitions_the_surface_and_keeps_content_until_closed() {
         .with_edge_dock(
             EdgeDockSpec::new(
                 DockSide::Left,
-                DockRoot::new(RootId::new(2), DockNode::tabs([item(2)])),
+                DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([item(2)])),
                 240.0,
             )
             .with_collapsed_strip(20.0),
         )
         .with_edge_dock(EdgeDockSpec::new(
             DockSide::Top,
-            DockRoot::new(RootId::new(3), DockNode::pane(item(3))),
+            DockRoot::new(RootId::const_new::<3>(), DockNode::pane(item(3))),
             100.0,
         ));
         let mut ds =
@@ -2813,19 +2880,19 @@ fn edge_and_floating_resize_previews_are_transient_and_settle_on_release() {
     let surface = MAIN_SURFACE;
     let dir = LayoutDirection::Ltr;
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    let floating = FloatingId::new(20);
+    let floating = FloatingId::const_new::<20>();
     let layout = DockLayout::new([DockSurface::new(
         surface,
         DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
     )
     .with_edge_dock(EdgeDockSpec::new(
         DockSide::Left,
-        DockRoot::new(RootId::new(2), DockNode::pane(item(2))),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item(2))),
         200.0,
     ))
     .with_floating(FloatingSpec::new(
         floating,
-        DockRoot::new(RootId::new(3), DockNode::pane(item(3))),
+        DockRoot::new(RootId::const_new::<3>(), DockNode::pane(item(3))),
         rect(260.0, 90.0, 280.0, 240.0),
     ))])
     .unwrap();
@@ -2861,6 +2928,14 @@ fn edge_and_floating_resize_previews_are_transient_and_settle_on_release() {
             };
             assert_eq!(ds.active_resize_target(), Some(target));
             assert_eq!(ds.to_layout(), before);
+            assert_eq!(
+                ds.edge_dock_size(surface, DockSide::Left),
+                Some(before.surfaces[0].edge_docks[0].size)
+            );
+            assert_eq!(
+                ds.floating_bounds(surface, floating),
+                Some(before.surfaces[0].floating[0].bounds)
+            );
             let preview = ds.solve(surface, bounds, dir, metrics).unwrap();
             assert_ne!(preview, initial);
             if commit {
@@ -2981,11 +3056,11 @@ fn over_own_chrome_suppresses_tear_off_and_cancels_cleanly() {
 
 #[test]
 fn floating_move_clamps_titlebar_reachable_and_dock_floating_back_restores_to_main() {
-    let floating_id = FloatingId::new(9);
+    let floating_id = FloatingId::const_new::<9>();
     let mut layout = DockLayout::single(DockNode::central_tabs([item(1)]));
     layout.surfaces[0].floating.push(FloatingSpec::new(
         floating_id,
-        DockRoot::new(RootId::new(99), DockNode::tabs([item(2)])),
+        DockRoot::new(RootId::const_new::<99>(), DockNode::tabs([item(2)])),
         rect(100.0, 100.0, 300.0, 200.0),
     ));
     let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
@@ -3095,11 +3170,11 @@ fn small_guide_button_extent_and_ultra_narrow_root_never_panic_or_overlap() {
 
 #[test]
 fn dock_floating_back_honors_allow_center_drop_policy() {
-    let floating_id = FloatingId::new(11);
+    let floating_id = FloatingId::const_new::<11>();
     let mut layout = DockLayout::single(DockNode::central_tabs([item(1)]));
     layout.surfaces[0].floating.push(FloatingSpec::new(
         floating_id,
-        DockRoot::new(RootId::new(101), DockNode::tabs([item(2)])),
+        DockRoot::new(RootId::const_new::<101>(), DockNode::tabs([item(2)])),
         rect(100.0, 100.0, 300.0, 200.0),
     ));
     let policy = DockPolicy::new().with_item_rule(
@@ -3121,7 +3196,10 @@ fn dock_floating_back_honors_allow_center_drop_policy() {
         )
         .expect_err("explicit center dock_floating_back must honor allow_center_drop = false");
     assert!(matches!(err, DockError::PolicyRejected(_)));
-    assert_eq!(ds.item_location(item(2)).unwrap().root, RootId::new(101));
+    assert_eq!(
+        ds.item_location(item(2)).unwrap().root,
+        RootId::const_new::<101>()
+    );
 
     // Default target falls back to splitting beside the main tabs instead of merging into them.
     ds.dock_floating_back(MAIN_SURFACE, floating_id, None)
@@ -3138,8 +3216,8 @@ fn dock_floating_back_honors_allow_center_drop_policy() {
 #[test]
 fn zero_clone_queries_empty_surface_insert_and_item_zoom_contract() {
     let mut layout = DockLayout::single(DockNode::tabs([item(1), item(2)]));
-    let fl_id = FloatingId::new(42);
-    let fl_root = RootId::new(420);
+    let fl_id = FloatingId::const_new::<42>();
+    let fl_root = RootId::const_new::<420>();
     let fl_rect = rect(80.0, 60.0, 260.0, 180.0);
     layout.surfaces[0].floating.push(FloatingSpec::new(
         fl_id,
@@ -3393,8 +3471,8 @@ fn policy_allow_split_tab_merge_and_central_center_drop_controls() {
     //    even an EMPTY central anchor forbids center merge while allowing directional splits!
     let mut layout = DockLayout::single(DockNode::central_tabs([]));
     layout.surfaces[0].floating.push(FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(2), DockNode::tabs([item(10)])),
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([item(10)])),
         rect(40.0, 40.0, 260.0, 180.0),
     ));
     let mut ds = Dockspace::from_layout(
@@ -3403,8 +3481,7 @@ fn policy_allow_split_tab_merge_and_central_center_drop_controls() {
     )
     .unwrap();
     ds.begin_drag(
-        DragSource::Floating(FloatingId::new(1)),
-        MAIN_SURFACE,
+        DragSource::Floating(FloatingId::const_new::<1>()),
         pt(20.0, 12.0),
         None,
     )
@@ -3462,13 +3539,13 @@ fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
         .unwrap(),
     );
     layout.surfaces[0].floating.push(FloatingSpec::new(
-        FloatingId::new(1),
-        DockRoot::new(RootId::new(10), DockNode::tabs([item(4)])), // docs
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([item(4)])), // docs
         rect(20.0, 20.0, 220.0, 160.0),
     ));
     layout.surfaces[0].floating.push(FloatingSpec::new(
-        FloatingId::new(2),
-        DockRoot::new(RootId::new(11), DockNode::tabs([item(5)])), // unclassed
+        FloatingId::const_new::<2>(),
+        DockRoot::new(RootId::const_new::<11>(), DockNode::tabs([item(5)])), // unclassed
         rect(260.0, 20.0, 220.0, 160.0),
     ));
 
@@ -3499,8 +3576,7 @@ fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
 
     // Dragging a `docs` float over `tools` pane must NOT produce a node target, while over `docs` it does.
     ds.begin_drag(
-        DragSource::Floating(FloatingId::new(1)),
-        MAIN_SURFACE,
+        DragSource::Floating(FloatingId::const_new::<1>()),
         pt(16.0, 12.0),
         None,
     )
@@ -3536,7 +3612,7 @@ fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
     assert!(matches!(
         ds.dock_floating_back(
             MAIN_SURFACE,
-            FloatingId::new(1),
+            FloatingId::const_new::<1>(),
             Some((tools_node, DropZone::Center))
         ),
         Err(DockError::PolicyRejected(_))
@@ -3545,7 +3621,7 @@ fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
     assert!(matches!(
         ds.dock_floating_back(
             MAIN_SURFACE,
-            FloatingId::new(2),
+            FloatingId::const_new::<2>(),
             Some((strict_node, DropZone::Center))
         ),
         Err(DockError::PolicyRejected(_))
@@ -3553,7 +3629,7 @@ fn policy_enforce_class_affinity_isolates_classes_and_honors_allow_unclassed() {
     // - `unclassed` float into `tools` (default allow_unclassed_docking = true) -> Ok!
     ds.dock_floating_back(
         MAIN_SURFACE,
-        FloatingId::new(2),
+        FloatingId::const_new::<2>(),
         Some((tools_node, DropZone::Center)),
     )
     .unwrap();
@@ -3779,12 +3855,13 @@ fn persistence_v4_typed_errors_edge_policy_and_cross_platform_viewport_placement
         )
         .with_edge_dock(EdgeDockSpec::new(
             DockSide::Left,
-            DockRoot::new(RootId::new(10), DockNode::pane(item(2))),
+            DockRoot::new(RootId::const_new::<10>(), DockNode::pane(item(2))),
             260.0,
         )),
         DockSurface::new(
-            SurfaceId::new(2),
-            DockRoot::new(RootId::new(20), DockNode::pane(item(3))).with_title("Inspector"),
+            SurfaceId::const_new::<2>(),
+            DockRoot::new(RootId::const_new::<20>(), DockNode::pane(item(3)))
+                .with_title("Inspector"),
         )
         .with_viewport_placement(pop_placement),
     ])
@@ -3841,7 +3918,7 @@ fn persistence_v4_typed_errors_edge_policy_and_cross_platform_viewport_placement
     assert_eq!(
         startup_effects[0],
         DockEffect::OpenSurface {
-            surface: SurfaceId::new(2),
+            surface: SurfaceId::const_new::<2>(),
             placement: Some(pop_placement),
             title: Some("Inspector".into()),
         }
@@ -3859,7 +3936,7 @@ fn persistence_v4_typed_errors_edge_policy_and_cross_platform_viewport_placement
     let reset_effects = ds.drain_effects();
     assert!(
         reset_effects.contains(&DockEffect::UpdateSurfacePlacement {
-            surface: SurfaceId::new(2),
+            surface: SurfaceId::const_new::<2>(),
             placement: moved_placement,
         }),
         "reset_layout must emit UpdateSurfacePlacement for repositioned retained pop-out: {reset_effects:?}"

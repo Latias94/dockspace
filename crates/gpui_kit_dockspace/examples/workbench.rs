@@ -174,18 +174,18 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor_main = ItemId::new(1);
-        let editor_cargo = ItemId::new(2);
-        let diff_left = ItemId::new(3);
-        let diff_right = ItemId::new(4);
-        let grid_inspector = ItemId::new(5);
-        let grid_outline = ItemId::new(6);
-        let grid_metrics = ItemId::new(7);
-        let grid_preview = ItemId::new(8);
-        let explorer = ItemId::new(9);
-        let terminal = ItemId::new(10);
-        let problems = ItemId::new(11);
-        let quick_palette = ItemId::new(12);
+        let editor_main = ItemId::const_new::<1>();
+        let editor_cargo = ItemId::const_new::<2>();
+        let diff_left = ItemId::const_new::<3>();
+        let diff_right = ItemId::const_new::<4>();
+        let grid_inspector = ItemId::const_new::<5>();
+        let grid_outline = ItemId::const_new::<6>();
+        let grid_metrics = ItemId::const_new::<7>();
+        let grid_preview = ItemId::const_new::<8>();
+        let explorer = ItemId::const_new::<9>();
+        let terminal = ItemId::const_new::<10>();
+        let problems = ItemId::const_new::<11>();
+        let quick_palette = ItemId::const_new::<12>();
 
         let nested_compare = DockNode::equal_split(
             Axis::Horizontal,
@@ -222,18 +222,21 @@ impl WorkbenchShell {
 
         let mut left_dock = EdgeDockSpec::new(
             DockSide::Left,
-            DockRoot::new(RootId::new(10), DockNode::tabs([explorer])),
+            DockRoot::new(RootId::const_new::<10>(), DockNode::tabs([explorer])),
             230.0,
         );
         left_dock.collapsed_strip_extent = 28.0;
         let bottom_dock = EdgeDockSpec::new(
             DockSide::Bottom,
-            DockRoot::new(RootId::new(11), DockNode::tabs([terminal, problems])),
+            DockRoot::new(
+                RootId::const_new::<11>(),
+                DockNode::tabs([terminal, problems]),
+            ),
             196.0,
         );
         let floating = FloatingSpec::new(
-            FloatingId::new(1),
-            DockRoot::new(RootId::new(20), DockNode::tabs([quick_palette]))
+            FloatingId::const_new::<1>(),
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([quick_palette]))
                 .with_title("Tool Palette"),
             LogicalRect::new(880.0, 415.0, 380.0, 245.0).expect("float rect"),
         );
@@ -496,7 +499,7 @@ impl Render for WorkbenchShell {
                 self.demo_applied = true;
                 let mode = self.demo_mode;
                 self.workspace.update(cx, |ws, cx| {
-                    if let Some(loc) = ws.dockspace().item_location(ItemId::new(2))
+                    if let Some(loc) = ws.dockspace().item_location(ItemId::const_new::<2>())
                         && let Some(main) = solved.main.as_ref()
                         && let Some(target_tabs) = main.tabs.first()
                     {
@@ -515,9 +518,8 @@ impl Render for WorkbenchShell {
                         let _ = ws.dockspace_mut().begin_drag(
                             DragSource::Tab {
                                 tabs: loc.node,
-                                key: TabKey::Item(ItemId::new(2)),
+                                key: TabKey::Item(ItemId::const_new::<2>()),
                             },
-                            MAIN_SURFACE,
                             LogicalPoint::new(40.0, 14.0).unwrap_or(LogicalPoint::ZERO),
                             Some((420.0, 280.0)),
                         );
@@ -720,12 +722,13 @@ impl Render for WorkbenchShell {
                                     .label("Pop Out Viewport")
                                     .on_click(move |_, window, cx| {
                                         ws_pop.update(cx, |ws, cx| {
-                                            if let Some(loc) =
-                                                ws.dockspace().item_location(ItemId::new(8))
+                                            if let Some(loc) = ws
+                                                .dockspace()
+                                                .item_location(ItemId::const_new::<8>())
                                             {
                                                 let _ = ws.pop_out_tab(
                                                     loc.node,
-                                                    TabKey::Item(ItemId::new(8)),
+                                                    TabKey::Item(ItemId::const_new::<8>()),
                                                     window,
                                                     cx,
                                                 );

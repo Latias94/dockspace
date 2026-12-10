@@ -1,11 +1,12 @@
 //! Unified synchronous docking controller ([`Dockspace`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::close::{
-    CloseDecision, CloseManager, CloseOutcome, CloseResolution, CloseScope, EvaluatedClose,
-    ResolvedAction,
+    CloseDecision, CloseManager, CloseOutcome, ClosePlan, CloseResolution, CloseScope,
+    EvaluatedClose, ResolvedAction,
 };
 use crate::error::DockError;
 use crate::events::{DockEffect, DockEvent};
@@ -18,14 +19,14 @@ use crate::ids::{
 use crate::interaction::{
     ActiveDrag, DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
     ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source, can_float_source,
-    clamp_floating_bounds, resolve_surface_drop, step_active_drag, to_external_target,
-    update_dwell_timer,
+    clamp_floating_bounds, drag_local_sample, resolve_surface_drop, step_active_drag,
+    to_external_target, update_dwell_timer,
 };
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, SolvedOverlay, SurfaceLayout, solve_surface,
 };
 use crate::model::{
-    DockLayout, EdgeDockSpec, ItemLocation, RootAllocation, SurfaceKind, TabMemberInfo,
+    DockLayout, DockNode, EdgeDockSpec, ItemLocation, SurfaceKind, TabMemberInfo,
     ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
@@ -34,11 +35,10 @@ use crate::policy::{DockPolicy, LayoutConfig};
 use crate::resize::{
     ActiveResize, ActiveResizeTarget, SplitterAdjustment, SplitterRange, apply_edge_dock_resize,
     apply_junction_delta, apply_splitter_adjustment, apply_splitter_delta,
-    compute_floating_resized_bounds, query_splitter_range, restore_weights_snapshot,
+    collect_layout_grid_shapes, compute_floating_resized_bounds, query_splitter_range,
+    restore_weights_snapshot,
 };
-use crate::tree::{
-    ContainedFloating, EdgeDock, Node, NodeKind, Root, Surface, TabEntry, WorkspaceTree,
-};
+use crate::tree::{EdgeDock, NodeKind, Root, Surface, WorkspaceTree};
 #[cfg(feature = "motion")]
 use crate::{layout::MotionTracker, motion::MotionFrame};
 
@@ -95,7 +95,7 @@ impl Dockspace {
         })
     }
 
-    /// Returns the monotonic structural version (advances on durable layout edits).
+    /// Returns the monotonic version of the workspace layout and presentation state.
     #[must_use]
     pub const fn version(&self) -> u64 {
         self.version
@@ -133,19 +133,26 @@ impl Dockspace {
         std::mem::take(&mut self.effects)
     }
 
+    /// Applies a compound edit atomically, including its events, effects, and gesture changes.
+    ///
+    /// The closure receives a staged workspace. Returning an error discards its changes.
+    pub fn try_transaction<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, DockError>,
+    ) -> Result<T, DockError> {
+        let mut staged = self.clone();
+        let value = f(&mut staged)?;
+        *self = staged;
+        Ok(value)
+    }
+
     /// Exports the committed logical layout, using pre-gesture geometry during a resize.
     ///
     /// Transient interaction states — active drag gestures, active resize gestures, and temporary
     /// [`ZoomTarget`] maximization — are intentionally excluded from the returned durable [`DockLayout`].
     #[must_use]
     pub fn to_layout(&self) -> DockLayout {
-        if let Some(resize) = &self.active_resize {
-            let mut committed = self.tree.clone();
-            resize.restore(&mut committed);
-            committed.to_layout()
-        } else {
-            self.tree.to_layout()
-        }
+        self.committed_tree().to_layout()
     }
 
     /// Replaces the workspace layout atomically, cancelling active gestures and pending closes,
@@ -160,33 +167,11 @@ impl Dockspace {
                 "primary surface id does not match workspace main surface",
             ));
         }
-        let old_popouts: BTreeMap<SurfaceId, Option<ViewportPlacement>> = self
-            .tree
-            .surfaces
-            .values()
-            .filter(|s| s.kind == SurfaceKind::PopOut)
-            .map(|s| (s.id, s.viewport_placement))
-            .collect();
         let new_tree = WorkspaceTree::from_layout_with_counters(
             layout,
             self.tree.next_id(),
             self.tree.next_item_gen(),
         )?;
-        let new_popouts: Vec<(SurfaceId, Option<ViewportPlacement>, Option<String>)> = new_tree
-            .surfaces
-            .values()
-            .filter(|s| s.kind == SurfaceKind::PopOut)
-            .map(|s| {
-                let title = s
-                    .main_root
-                    .and_then(|rid| new_tree.roots.get(&rid))
-                    .and_then(|r| r.title.clone());
-                (s.id, s.viewport_placement, title)
-            })
-            .collect();
-        let new_popout_ids: BTreeSet<SurfaceId> =
-            new_popouts.iter().map(|(sid, _, _)| *sid).collect();
-
         // Gesture cancellation exclusively closes any active provisional ghost surface once.
         self.cancel_all_gestures();
         self.close.clear();
@@ -194,29 +179,36 @@ impl Dockspace {
         {
             self.motion = MotionTracker::default();
         }
-        self.tree = new_tree;
+        let old_tree = std::mem::replace(&mut self.tree, new_tree);
         self.bump_layout_version();
 
-        for &sid in old_popouts.keys() {
-            if !new_popout_ids.contains(&sid) {
+        for sid in pop_out_surfaces(&old_tree).map(|(sid, _, _)| sid) {
+            if !self.tree.surfaces.contains_key(&sid) {
+                self.last_surface_bounds.remove(&sid);
                 self.effects.push(DockEffect::CloseSurface { surface: sid });
             }
         }
-        for (sid, placement, title) in new_popouts {
-            if let Some(&prev_placement) = old_popouts.get(&sid) {
+        for (sid, placement, title) in pop_out_surfaces(&self.tree) {
+            if let Some(old_surface) = old_tree.surfaces.get(&sid) {
                 if let Some(next_placement) = placement
-                    && prev_placement != Some(next_placement)
+                    && old_surface.viewport_placement != Some(next_placement)
                 {
                     self.effects.push(DockEffect::UpdateSurfacePlacement {
                         surface: sid,
                         placement: next_placement,
                     });
                 }
+                if surface_title(&old_tree, old_surface) != title {
+                    self.effects.push(DockEffect::UpdateSurfaceTitle {
+                        surface: sid,
+                        title: title.map(str::to_owned),
+                    });
+                }
             } else {
                 self.effects.push(DockEffect::OpenSurface {
                     surface: sid,
                     placement,
-                    title,
+                    title: title.map(str::to_owned),
                 });
             }
         }
@@ -228,26 +220,15 @@ impl Dockspace {
     /// Useful right after constructing [`Dockspace::from_layout`] from a persisted multi-window
     /// layout so host adapters open all restored pop-out OS windows cleanly.
     pub fn emit_open_pop_out_effects(&mut self) {
-        let popouts: Vec<(SurfaceId, Option<ViewportPlacement>, Option<String>)> = self
-            .tree
-            .surfaces
-            .values()
-            .filter(|s| s.kind == SurfaceKind::PopOut)
-            .map(|s| {
-                let title = s
-                    .main_root
-                    .and_then(|rid| self.tree.roots.get(&rid))
-                    .and_then(|r| r.title.clone());
-                (s.id, s.viewport_placement, title)
-            })
-            .collect();
-        for (surface, placement, title) in popouts {
-            self.effects.push(DockEffect::OpenSurface {
-                surface,
-                placement,
-                title,
-            });
-        }
+        self.effects.extend(
+            pop_out_surfaces(&self.tree).map(|(surface, placement, title)| {
+                DockEffect::OpenSurface {
+                    surface,
+                    placement,
+                    title: title.map(str::to_owned),
+                }
+            }),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -351,6 +332,24 @@ impl Dockspace {
     /// Returns the committed surface-local logical bounds of a contained floating frame on `surface`.
     #[must_use]
     pub fn floating_bounds(&self, surface: SurfaceId, floating: FloatingId) -> Option<LogicalRect> {
+        if let Some(
+            ActiveResize::FloatingMove {
+                surface: sid,
+                floating: fid,
+                initial_bounds,
+                ..
+            }
+            | ActiveResize::FloatingResize {
+                surface: sid,
+                floating: fid,
+                initial_bounds,
+                ..
+            },
+        ) = &self.active_resize
+            && (*sid, *fid) == (surface, floating)
+        {
+            return Some(*initial_bounds);
+        }
         self.tree.surfaces.get(&surface).and_then(|s| {
             s.contained
                 .iter()
@@ -390,9 +389,19 @@ impl Dockspace {
             .is_some_and(|s| s.edge_docks.contains_key(&side))
     }
 
-    /// Returns the open extent of an edge dock, if present.
+    /// Returns the committed reopen extent of an edge dock, if present.
     #[must_use]
     pub fn edge_dock_size(&self, surface: SurfaceId, side: DockSide) -> Option<f64> {
+        if let Some(ActiveResize::EdgeDock {
+            surface: sid,
+            side: dock_side,
+            initial_stored_size,
+            ..
+        }) = &self.active_resize
+            && (*sid, *dock_side) == (surface, side)
+        {
+            return Some(*initial_stored_size);
+        }
         self.tree
             .surfaces
             .get(&surface)
@@ -432,7 +441,22 @@ impl Dockspace {
     /// Returns whether any asynchronous close approval plan is still pending.
     #[must_use]
     pub fn has_pending_closes(&self) -> bool {
-        self.close.has_pending()
+        self.close
+            .live_plans(&self.tree, &self.policy)
+            .next()
+            .is_some()
+    }
+
+    /// Returns whether `token` can still be resolved under the current layout and close policy.
+    #[must_use]
+    pub fn is_close_token_valid(&self, token: CloseToken) -> bool {
+        self.close.is_token_valid(&self.tree, &self.policy, token)
+    }
+
+    /// Returns the live pending close plans with their outstanding approval tokens.
+    #[must_use]
+    pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
+        self.close.live_plans(&self.tree, &self.policy).collect()
     }
 
     /// Returns the earliest armed dwell-to-activate-tab deadline across internal and external drags.
@@ -652,6 +676,29 @@ impl Dockspace {
         Ok(changed)
     }
 
+    /// Reveals a hidden item, activates its enclosing tabs or edge dock, and requests focus.
+    /// Returns whether visibility, selection, or the open state of a drawer changed.
+    pub fn reveal_and_activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
+        self.try_transaction(|staged| {
+            let revealed = staged.set_item_visibility(item, true)?;
+            Ok(staged.activate_item(item)? || revealed)
+        })
+    }
+
+    /// Reveals and activates `item` and zooms it on its owning surface in one transaction.
+    pub fn reveal_and_zoom_item(&mut self, item: ItemId) -> Result<(), DockError> {
+        self.try_transaction(|staged| {
+            staged.validate_item_zoom(item)?;
+            let surface = staged
+                .item_location(item)
+                .ok_or(DockError::UnknownItem(item))?
+                .surface;
+            staged.set_item_visibility(item, true)?;
+            staged.activate_item(item)?;
+            staged.zoom(surface, ZoomTarget::Item(item))
+        })
+    }
+
     /// Reorders a direct tab inside `tabs_node` to `new_index`.
     pub fn reorder_tab(
         &mut self,
@@ -659,11 +706,14 @@ impl Dockspace {
         key: TabKey,
         new_index: usize,
     ) -> Result<bool, DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("reordering is disabled"));
-        }
-        let changed = self.tree.reorder_tab(tabs_node, key, new_index)?;
+        self.can_drag(DragSource::Tab {
+            tabs: tabs_node,
+            key,
+        })?;
+        let mut staged = self.committed_tree_clone();
+        let changed = staged.reorder_tab(tabs_node, key, new_index)?;
         if changed {
+            self.commit_tree(staged);
             self.bump_layout_version();
         }
         Ok(changed)
@@ -677,26 +727,9 @@ impl Dockspace {
         zone: DropZone,
         tab_index: Option<usize>,
     ) -> Result<(), DockError> {
-        if self.tree.item_location(item).is_some() {
-            return Err(DockError::DuplicateItem(item));
-        }
-        if !self.tree.nodes.contains_key(&target_node) {
-            return Err(DockError::UnknownNode(target_node));
-        }
-        let mut staged = self.tree.clone();
-        staged.register_item_generation(item);
-        let pane_node = staged.alloc_node_id()?;
-        staged.nodes.insert(
-            pane_node,
-            Node {
-                id: pane_node,
-                kind: NodeKind::Pane { item },
-            },
-        );
+        let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_into_target(pane_node, None, target_node, zone, tab_index, true, true)?;
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
     }
@@ -708,23 +741,9 @@ impl Dockspace {
         root: RootId,
         side: DockSide,
     ) -> Result<(), DockError> {
-        if self.tree.item_location(item).is_some() {
-            return Err(DockError::DuplicateItem(item));
-        }
-        let mut staged = self.tree.clone();
-        staged.register_item_generation(item);
-        let pane_node = staged.alloc_node_id()?;
-        staged.nodes.insert(
-            pane_node,
-            Node {
-                id: pane_node,
-                kind: NodeKind::Pane { item },
-            },
-        );
+        let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_at_root_edge(pane_node, root, side, true)?;
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
     }
@@ -735,26 +754,46 @@ impl Dockspace {
         if self.tree.item_location(item).is_none() {
             return Ok(false);
         }
-        self.cancel_all_gestures();
-        let report = self.tree.remove_item(item)?;
-        self.emit_normalize_report(report);
-        self.events
-            .push(DockEvent::ItemsClosed { items: vec![item] });
-        self.bump_layout_version();
+        self.execute_close(&[item])?;
         Ok(true)
     }
 
     /// Atomically swaps the positions of two non-overlapping nodes `a` and `b` in place,
     /// preserving weights, containers, and panel identities (ideal for Pair side-swap).
     pub fn swap_nodes(&mut self, a: NodeId, b: NodeId) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking is disabled"));
+        self.validate_docking()?;
+        let location_a = self
+            .tree
+            .find_surface_and_root_of_node(a)
+            .ok_or(DockError::UnknownNode(a))?;
+        let location_b = self
+            .tree
+            .find_surface_and_root_of_node(b)
+            .ok_or(DockError::UnknownNode(b))?;
+        let group_a = self.items_in_node(a);
+        let group_b = self.items_in_node(b);
+        if group_a.is_empty()
+            || group_b.is_empty()
+            || !group_a
+                .iter()
+                .chain(&group_b)
+                .all(|&item| self.policy.can_drag_item(item))
+        {
+            return Err(DockError::PolicyRejected("item is not draggable"));
         }
-        let mut staged = self.tree.clone();
+        if (location_a != location_b || self.tree.parent_node(a) != self.tree.parent_node(b))
+            && !self.policy.can_dock_item_groups(&group_a, &group_b)
+        {
+            return Err(DockError::PolicyRejected(
+                "docking class affinity forbids swapping these nodes",
+            ));
+        }
+        if a == b {
+            return Ok(());
+        }
+        let mut staged = self.committed_tree_clone();
         staged.swap_nodes(a, b)?;
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
     }
@@ -766,17 +805,16 @@ impl Dockspace {
         target_root: RootId,
         side: DockSide,
     ) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking is disabled"));
+        self.can_drag(source)?;
+        if !self.policy.allow_split {
+            return Err(DockError::PolicyRejected("splitting is disabled"));
         }
-        self.validate_drag_source(source)?;
-        let mut staged = self.tree.clone();
+        self.validate_root_class_affinity(source, target_root)?;
+        let mut staged = self.committed_tree_clone();
         let (payload_node, _) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
         staged.dock_node_at_root_edge(payload_node, target_root, side, wrap_pane)?;
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
     }
@@ -792,45 +830,15 @@ impl Dockspace {
         item: ItemId,
         surface: SurfaceId,
     ) -> Result<NodeId, DockError> {
-        if self.tree.item_location(item).is_some() {
-            return Err(DockError::DuplicateItem(item));
-        }
-        let surf = self.tree.persistent_surface(surface)?;
-        if surf.main_root.is_some() {
+        let (mut staged, tabs_id) =
+            self.stage_item_insertion(item, DockNode::central_tabs([item]))?;
+        if staged.persistent_surface(surface)?.main_root.is_some() {
             return Err(DockError::InvalidMove(
                 "surface already has a main root; use add_item targeting an existing node",
             ));
         }
-        let [tabs_id, root_id] = self.tree.alloc_ids()?;
-        let tabs_id = NodeId::new(tabs_id);
-        let root_id = RootId::new(root_id);
-        self.tree.nodes.insert(
-            tabs_id,
-            Node {
-                id: tabs_id,
-                kind: NodeKind::Tabs {
-                    children: vec![TabEntry {
-                        key: TabKey::Item(item),
-                        layout_title: None,
-                    }],
-                    selected: 0,
-                    mru: vec![TabKey::Item(item)],
-                    central: true,
-                },
-            },
-        );
-        self.tree.roots.insert(
-            root_id,
-            Root {
-                id: root_id,
-                node: tabs_id,
-                allocation: RootAllocation::Weighted,
-                title: None,
-            },
-        );
-        if let Some(s) = self.tree.surfaces.get_mut(&surface) {
-            s.main_root = Some(root_id);
-        }
+        staged.install_main_root(surface, tabs_id, None)?;
+        self.commit_structural_edit(staged);
         self.effects.push(DockEffect::FocusItem { surface, item });
         self.bump_layout_version();
         Ok(tabs_id)
@@ -844,53 +852,18 @@ impl Dockspace {
         bounds: LogicalRect,
         title: Option<String>,
     ) -> Result<FloatingId, DockError> {
-        if self.tree.item_location(item).is_some() {
-            return Err(DockError::DuplicateItem(item));
-        }
-        self.tree.persistent_surface(surface)?;
-        let [tabs_id, root_id, fl_id] = self.tree.alloc_ids()?;
-        let tabs_id = NodeId::new(tabs_id);
-        let root_id = RootId::new(root_id);
-        let fl_id = FloatingId::new(fl_id);
-        self.tree.register_item_generation(item);
-        self.tree.nodes.insert(
-            tabs_id,
-            Node {
-                id: tabs_id,
-                kind: NodeKind::Tabs {
-                    children: vec![TabEntry {
-                        key: TabKey::Item(item),
-                        layout_title: None,
-                    }],
-                    selected: 0,
-                    mru: vec![TabKey::Item(item)],
-                    central: false,
-                },
-            },
-        );
-        self.tree.roots.insert(
-            root_id,
-            Root {
-                id: root_id,
-                node: tabs_id,
-                allocation: RootAllocation::Weighted,
-                title,
-            },
-        );
-        if let Some(surf) = self.tree.surfaces.get_mut(&surface) {
-            surf.contained.push(ContainedFloating {
-                id: fl_id,
-                root: root_id,
-                bounds,
-            });
-        }
+        let (mut staged, tabs_id) = self.stage_item_insertion(item, DockNode::tabs([item]))?;
+        staged.persistent_surface(surface)?;
+        let bounds = self.clamped_floating_bounds(surface, bounds)?;
+        let floating = staged.install_floating(surface, tabs_id, bounds, title)?;
+        self.commit_structural_edit(staged);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
-            floating: fl_id,
+            floating,
             bounds,
         });
         self.bump_layout_version();
-        Ok(fl_id)
+        Ok(floating)
     }
 
     /// Moves an existing docked `source` into a new contained floating window on `surface`.
@@ -901,51 +874,26 @@ impl Dockspace {
         bounds: LogicalRect,
         title: Option<String>,
     ) -> Result<FloatingId, DockError> {
-        if self.policy.locked || !self.policy.allow_contained_floating {
-            return Err(DockError::PolicyRejected("contained floating is disabled"));
-        }
+        self.can_float(source)?;
         self.tree.persistent_surface(surface)?;
-        self.validate_drag_source(source)?;
-        if !can_float_source(&self.tree, &self.policy, source) {
-            return Err(DockError::PolicyRejected(
-                "item policy forbids floating this source",
-            ));
-        }
-        let mut staged = self.tree.clone();
+        let bounds = self.clamped_floating_bounds(surface, bounds)?;
+        let mut staged = self.committed_tree_clone();
         let (payload_node, extracted_title) = Self::detach_drag_source_from(&mut staged, source)?;
         let placed = if matches!(source, DragSource::Pane(_)) {
             payload_node
         } else {
             staged.ensure_dockable_split_child(payload_node)?
         };
-        let root_id = staged.alloc_root_id()?;
-        staged.roots.insert(
-            root_id,
-            Root {
-                id: root_id,
-                node: placed,
-                allocation: RootAllocation::Weighted,
-                title: title.or(extracted_title),
-            },
-        );
-        let fl_id = staged.alloc_floating_id()?;
-        if let Some(surf) = staged.surfaces.get_mut(&surface) {
-            surf.contained.push(ContainedFloating {
-                id: fl_id,
-                root: root_id,
-                bounds,
-            });
-        }
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        let floating =
+            staged.install_floating(surface, placed, bounds, title.or(extracted_title))?;
+        self.commit_structural_edit(staged);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
-            floating: fl_id,
+            floating,
             bounds,
         });
         self.bump_layout_version();
-        Ok(fl_id)
+        Ok(floating)
     }
 
     /// Shows or hides `item` without removing its layout slot or split weights.
@@ -961,13 +909,13 @@ impl Dockspace {
         if currently_visible == visible {
             return Ok(false);
         }
+        let mut staged = self.committed_tree_clone();
         if visible {
-            self.tree.hidden_items.remove(&item);
+            staged.hidden_items.remove(&item);
         } else {
-            self.tree.hidden_items.insert(item);
+            staged.hidden_items.insert(item);
         }
-        let report = self.tree.normalize();
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.events
             .push(DockEvent::ItemVisibilityChanged { item, visible });
         self.bump_layout_version();
@@ -995,7 +943,7 @@ impl Dockspace {
             return Err(DockError::DuplicateRoot(spec.root.id));
         }
 
-        let mut staged = self.tree.clone();
+        let mut staged = self.committed_tree_clone();
         let mut seen: BTreeSet<ItemId> = staged.all_items().into_iter().collect();
         if let Some(old_rid) = prev_root
             && let Some(root) = staged.roots.get(&old_rid)
@@ -1042,9 +990,7 @@ impl Dockspace {
                 },
             );
         }
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
     }
@@ -1086,8 +1032,12 @@ impl Dockspace {
         side: DockSide,
         open: bool,
     ) -> Result<bool, DockError> {
-        self.tree.persistent_surface(surface)?;
-        let current = self.is_edge_dock_open(surface, side);
+        let surf = self.tree.persistent_surface(surface)?;
+        let current = surf
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?
+            .open;
         if current == open {
             return Ok(false);
         }
@@ -1122,31 +1072,55 @@ impl Dockspace {
         Ok(())
     }
 
-    /// Temporarily maximizes `target` across `surface` (non-destructive; never persisted).
-    pub fn zoom(&mut self, surface: SurfaceId, target: ZoomTarget) -> Result<(), DockError> {
-        if !self.policy.allow_zoom {
-            return Err(DockError::PolicyRejected("zoom is disabled"));
-        }
-        if let ZoomTarget::Item(item) = target
-            && !self.policy.can_zoom_item(item)
-        {
-            return Err(DockError::PolicyRejected("item policy forbids zoom"));
-        }
+    /// Checks whether `target` can be zoomed on `surface` under the current layout and policy.
+    pub fn can_zoom(&self, surface: SurfaceId, target: ZoomTarget) -> Result<(), DockError> {
+        self.validate_zoom_enabled()?;
         self.tree.persistent_surface(surface)?;
         if !self.tree.zoom_target_is_valid(surface, target) {
             return Err(DockError::InvalidLayout(
                 "zoom target does not exist on surface",
             ));
         }
-        if let Some(surf) = self.tree.surfaces.get_mut(&surface) {
-            if surf.zoomed == Some(target) {
-                return Ok(());
+        let node = match target {
+            ZoomTarget::Item(item) => return self.validate_item_zoom(item),
+            ZoomTarget::Node(node) => node,
+            ZoomTarget::Root(root) => {
+                self.tree
+                    .roots
+                    .get(&root)
+                    .ok_or(DockError::UnknownRoot(root))?
+                    .node
             }
+        };
+        if !self.policy.can_zoom_node(&self.tree, node) {
+            return Err(DockError::PolicyRejected("item policy forbids zoom"));
+        }
+        Ok(())
+    }
+
+    /// Returns whether `surface` currently has a zoom target that can be cleared.
+    #[must_use]
+    pub fn can_unzoom(&self, surface: SurfaceId) -> bool {
+        self.tree
+            .persistent_surface(surface)
+            .is_ok_and(|s| s.zoomed.is_some())
+    }
+
+    /// Temporarily maximizes `target` across `surface`. Zoom is excluded from persistence.
+    pub fn zoom(&mut self, surface: SurfaceId, target: ZoomTarget) -> Result<(), DockError> {
+        self.can_zoom(surface, target)?;
+        let surf = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        if surf.zoomed != Some(target) {
             surf.zoomed = Some(target);
             self.events.push(DockEvent::ZoomChanged {
                 surface,
                 target: Some(target),
             });
+            self.bump_layout_version();
         }
         Ok(())
     }
@@ -1162,6 +1136,7 @@ impl Dockspace {
                 surface,
                 target: None,
             });
+            self.bump_layout_version();
             Ok(true)
         } else {
             Ok(false)
@@ -1190,6 +1165,9 @@ impl Dockspace {
         floating: FloatingId,
     ) -> Result<bool, DockError> {
         self.tree.persistent_surface(surface)?;
+        let bounds = self
+            .floating_bounds(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
         let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
             return Err(DockError::UnknownSurface(surface));
         };
@@ -1200,31 +1178,33 @@ impl Dockspace {
             return Ok(false);
         }
         let item = surf.contained.remove(idx);
-        let bounds = item.bounds;
         surf.contained.push(item);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
             bounds,
         });
+        self.bump_layout_version();
         Ok(true)
     }
 
-    /// Updates a contained floating presentation's outer logical rectangle.
+    /// Commits new outer bounds, applying the configured minimum and keeping the title bar
+    /// reachable when surface bounds are known. Cancels a move or resize of the same frame.
     pub fn set_floating_bounds(
         &mut self,
         surface: SurfaceId,
         floating: FloatingId,
         bounds: LogicalRect,
     ) -> Result<(), DockError> {
-        self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        let Some(fl) = surf.contained.iter_mut().find(|f| f.id == floating) else {
+        let target = self.tree.persistent_surface(surface)?;
+        if !target.contained.iter().any(|frame| frame.id == floating) {
             return Err(DockError::UnknownFloating(floating));
-        };
-        fl.bounds = bounds;
+        }
+        let bounds = self.clamped_floating_bounds(surface, bounds)?;
+        if self.active_resize_target() == Some(ActiveResizeTarget::Floating { surface, floating }) {
+            self.cancel_resize();
+        }
+        self.write_floating_bounds(surface, floating, bounds);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
@@ -1263,16 +1243,8 @@ impl Dockspace {
         if let Some(placement) = preferred_placement {
             placement.validate()?;
         }
-        if self.policy.locked || !self.policy.allow_multiview {
-            return Err(DockError::PolicyRejected("multiview pop-out is disabled"));
-        }
-        self.validate_drag_source(source)?;
-        if !can_float_source(&self.tree, &self.policy, source) {
-            return Err(DockError::PolicyRejected(
-                "item policy forbids floating or popping out this source",
-            ));
-        }
-        let mut staged = self.tree.clone();
+        self.can_pop_out(source)?;
+        let mut staged = self.committed_tree_clone();
         let (payload_node, extracted_title) = Self::detach_drag_source_from(&mut staged, source)?;
         let placed = if matches!(source, DragSource::Pane(_)) {
             payload_node
@@ -1280,16 +1252,7 @@ impl Dockspace {
             staged.ensure_dockable_split_child(payload_node)?
         };
         let title = window_title.or(extracted_title);
-        let root_id = staged.alloc_root_id()?;
-        staged.roots.insert(
-            root_id,
-            Root {
-                id: root_id,
-                node: placed,
-                allocation: RootAllocation::Weighted,
-                title: title.clone(),
-            },
-        );
+        let root_id = staged.insert_weighted_root(placed, title.clone())?;
         let surface_id = staged.alloc_surface_id()?;
         staged.surfaces.insert(
             surface_id,
@@ -1303,9 +1266,7 @@ impl Dockspace {
                 viewport_placement: preferred_placement,
             },
         );
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
+        self.commit_structural_edit(staged);
         self.events.push(DockEvent::SurfaceOpened {
             surface: surface_id,
         });
@@ -1318,6 +1279,22 @@ impl Dockspace {
         Ok(surface_id)
     }
 
+    /// Checks whether a single-root pop-out can dock into the primary surface's main area.
+    pub fn can_dock_back(&self, surface: SurfaceId) -> Result<(), DockError> {
+        self.validate_dock_back_to_primary(surface).map(|_| ())
+    }
+
+    /// Checks whether a single-root pop-out can dock at the specified node and drop zone.
+    pub fn can_dock_back_into(
+        &self,
+        surface: SurfaceId,
+        target_node: NodeId,
+        zone: DropZone,
+    ) -> Result<(), DockError> {
+        self.validate_dock_back_into(surface, target_node, zone)
+            .map(|_| ())
+    }
+
     /// Docks a single-root pop-out into `target_node` on another surface and closes the pop-out.
     ///
     /// A pop-out with edge docks or contained floats must be recovered with
@@ -1328,45 +1305,9 @@ impl Dockspace {
         target_node: NodeId,
         zone: DropZone,
     ) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking is disabled"));
-        }
-        let surf = self.tree.persistent_surface(surface)?;
-        if surf.kind == SurfaceKind::Main {
-            return Err(DockError::InvalidMove(
-                "cannot dock back the primary main surface",
-            ));
-        }
-        let Some(main_root) = surf.main_root else {
-            return Err(DockError::InvalidMove("pop-out surface has no main root"));
-        };
-        let payload_node = self
-            .tree
-            .roots
-            .get(&main_root)
-            .ok_or(DockError::UnknownRoot(main_root))?
-            .node;
-        let (target_surface, _) = self
-            .tree
-            .find_surface_and_root_of_node(target_node)
-            .ok_or(DockError::UnknownNode(target_node))?;
-        if target_surface == surface {
-            return Err(DockError::InvalidMove("cannot dock a surface into itself"));
-        }
-        self.tree.persistent_surface(target_surface)?;
-        if !surf.edge_docks.is_empty() || !surf.contained.is_empty() {
-            return Err(DockError::InvalidMove(
-                "cannot dock back a pop-out with multiple roots",
-            ));
-        }
-        let mut staged = self.tree.clone();
-        staged.detach_node_from_parent(payload_node)?;
-        staged.dock_node_into_target(payload_node, None, target_node, zone, None, true, true)?;
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
-        self.bump_layout_version();
-        Ok(())
+        let (payload_node, destination) =
+            self.validate_dock_back_into(surface, target_node, zone)?;
+        self.dock_payload_back(payload_node, destination, Some((target_node, zone)))
     }
 
     /// Docks a pop-out OS window surface back into the primary surface's main layout.
@@ -1374,77 +1315,8 @@ impl Dockspace {
     /// Prefers merging into the primary surface's central tab anchor (or main root) when allowed
     /// by policy, falling back to splitting on the right edge or filling a vacant main surface.
     pub fn dock_back_to_primary(&mut self, surface: SurfaceId) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking is disabled"));
-        }
-        let primary = self.primary_surface();
-        if surface == primary {
-            return Err(DockError::InvalidMove(
-                "cannot dock back the primary main surface",
-            ));
-        }
-        let surf = self.tree.persistent_surface(surface)?;
-        let Some(main_root) = surf.main_root else {
-            return Err(DockError::InvalidMove("pop-out surface has no main root"));
-        };
-        if !surf.edge_docks.is_empty() || !surf.contained.is_empty() {
-            return Err(DockError::InvalidMove(
-                "cannot dock back a pop-out with multiple roots",
-            ));
-        }
-        let payload_node = self
-            .tree
-            .roots
-            .get(&main_root)
-            .ok_or(DockError::UnknownRoot(main_root))?
-            .node;
-        let primary_main_root = self.tree.persistent_surface(primary)?.main_root;
-        self.cancel_all_gestures();
-
-        let mut staged = self.tree.clone();
-        if let Some(target_root) = primary_main_root {
-            let main_node = staged
-                .roots
-                .get(&target_root)
-                .ok_or(DockError::UnknownRoot(target_root))?
-                .node;
-            let anchor = find_central_tabs(&staged, main_node).unwrap_or(main_node);
-            let zone = if matches!(
-                staged.nodes.get(&anchor).map(|n| &n.kind),
-                Some(NodeKind::Tabs { .. })
-            ) && crate::interaction::can_drop_at_center(&staged, &self.policy, anchor)
-            {
-                DropZone::Center
-            } else if crate::interaction::can_split_node(&staged, &self.policy, anchor) {
-                DropZone::Right
-            } else {
-                return Err(DockError::PolicyRejected(
-                    "docking policy forbids both center merge and split on main anchor",
-                ));
-            };
-            staged.detach_node_from_parent(payload_node)?;
-            staged.dock_node_into_target(payload_node, None, anchor, zone, None, true, true)?;
-        } else {
-            staged.detach_node_from_parent(payload_node)?;
-            let new_root = staged.alloc_root_id()?;
-            staged.roots.insert(
-                new_root,
-                Root {
-                    id: new_root,
-                    node: payload_node,
-                    title: None,
-                    allocation: RootAllocation::default(),
-                },
-            );
-            if let Some(s) = staged.surfaces.get_mut(&primary) {
-                s.main_root = Some(new_root);
-            }
-        }
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
-        self.bump_layout_version();
-        Ok(())
+        let (payload_node, target) = self.validate_dock_back_to_primary(surface)?;
+        self.dock_payload_back(payload_node, self.primary_surface(), target)
     }
 
     /// Docks a contained floating frame back into `surface`'s main layout (or into `target` if supplied).
@@ -1457,105 +1329,42 @@ impl Dockspace {
         floating: FloatingId,
         target: Option<(NodeId, DropZone)>,
     ) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking is disabled"));
-        }
-        let surf = self.tree.persistent_surface(surface)?;
-        let main_root = surf.main_root;
-        let fl_root = surf
-            .contained
-            .iter()
-            .find(|f| f.id == floating)
-            .ok_or(DockError::UnknownFloating(floating))?
-            .root;
+        let source = DragSource::Floating(floating);
+        self.can_drag(source)?;
+        let float_root = self
+            .floating_root(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
         let payload_node = self
             .tree
             .roots
-            .get(&fl_root)
-            .ok_or(DockError::UnknownRoot(fl_root))?
+            .get(&float_root)
+            .ok_or(DockError::UnknownRoot(float_root))?
             .node;
-        self.cancel_all_gestures();
-
-        let mut staged = self.tree.clone();
-        let source = DragSource::Floating(floating);
-        if let Some((target_node, zone)) = target {
-            let (target_surface, target_root) = staged
-                .find_surface_and_root_of_node(target_node)
-                .ok_or(DockError::UnknownNode(target_node))?;
-            if target_root == fl_root {
+        let target = if let Some((node, zone)) = target {
+            let (destination, root) = self
+                .tree
+                .find_surface_and_root_of_node(node)
+                .ok_or(DockError::UnknownNode(node))?;
+            self.tree.persistent_surface(destination)?;
+            if root == float_root {
                 return Err(DockError::InvalidMove(
                     "cannot dock a floating frame into itself",
                 ));
             }
-            self.validate_class_affinity(source, target_node)?;
-            if zone == DropZone::Center {
-                self.validate_center_drop(target_node)?;
-            } else {
-                self.validate_split_drop(target_node)?;
-            }
-            staged.persistent_surface(target_surface)?;
-            staged.detach_node_from_parent(payload_node)?;
-            staged.dock_node_into_target(
-                payload_node,
-                None,
-                target_node,
-                zone,
-                None,
-                true,
-                true,
-            )?;
-        } else if let Some(main_root) = main_root {
-            let main_node = staged
-                .roots
-                .get(&main_root)
-                .ok_or(DockError::UnknownRoot(main_root))?
-                .node;
-            let anchor = find_central_tabs(&staged, main_node).unwrap_or(main_node);
-            self.validate_class_affinity(source, anchor)?;
-            let zone = if matches!(
-                staged.nodes.get(&anchor).map(|n| &n.kind),
-                Some(NodeKind::Tabs { .. })
-            ) && crate::interaction::can_drop_at_center(&staged, &self.policy, anchor)
-            {
-                DropZone::Center
-            } else if crate::interaction::can_split_node(&staged, &self.policy, anchor) {
-                DropZone::Right
-            } else {
-                return Err(DockError::PolicyRejected(
-                    "docking policy forbids both center merge and split on main anchor",
-                ));
-            };
-            staged.detach_node_from_parent(payload_node)?;
-            staged.dock_node_into_target(payload_node, None, anchor, zone, None, true, true)?;
+            self.validate_dock_target(source, node, zone)?;
+            Some((node, zone))
         } else {
-            staged.detach_node_from_parent(payload_node)?;
-            let new_root = staged.alloc_root_id()?;
-            staged.roots.insert(
-                new_root,
-                Root {
-                    id: new_root,
-                    node: payload_node,
-                    title: None,
-                    allocation: RootAllocation::default(),
-                },
-            );
-            if let Some(s) = staged.surfaces.get_mut(&surface) {
-                s.main_root = Some(new_root);
-            }
-        }
-        let report = staged.normalize();
-        self.tree = staged;
-        self.emit_normalize_report(report);
-        self.bump_layout_version();
-        Ok(())
+            self.preferred_main_dock_target(source, surface)?
+        };
+        self.dock_payload_back(payload_node, surface, target)
     }
 
     /// Recovers all roots from a failed pop-out to the primary surface and retires the pop-out.
     ///
     /// A recovered main root fills a vacant main area or docks beside the primary main root.
     /// Edge docks keep their side when free and join the existing drawer on a shared side.
-    /// Contained floats keep their IDs, bounds, and relative stacking order. This host
-    /// recovery operation remains available when interactive docking is disabled.
+    /// Contained floats keep their IDs, bounds, and relative stacking order. Hosts can use this
+    /// emergency recovery operation to preserve content when a window fails, bypassing docking policy.
     pub fn recover_surface_to_primary(
         &mut self,
         failed_surface: SurfaceId,
@@ -1567,10 +1376,7 @@ impl Dockspace {
             ));
         }
         let primary = self.primary_surface();
-        let mut staged = self.tree.clone();
-        if let Some(resize) = &self.active_resize {
-            resize.restore(&mut staged);
-        }
+        let mut staged = self.committed_tree_clone();
         let Some(failed) = staged.surfaces.remove(&failed_surface) else {
             return Err(DockError::UnknownSurface(failed_surface));
         };
@@ -1607,8 +1413,7 @@ impl Dockspace {
         staged.surfaces.insert(primary, destination);
         let mut report = staged.normalize();
         report.retired_surfaces.push(failed_surface);
-        self.cancel_resize();
-        self.tree = staged;
+        self.commit_tree(staged);
         self.emit_normalize_report(report);
         self.bump_layout_version();
         Ok(())
@@ -1621,18 +1426,13 @@ impl Dockspace {
         surface: SurfaceId,
         outer_bounds: PhysicalRect,
     ) -> Result<(), DockError> {
-        self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        surf.viewport_placement = Some(match surf.viewport_placement {
-            Some(mut existing) => {
-                existing.bounds = outer_bounds;
-                existing
-            }
-            None => ViewportPlacement::physical(outer_bounds),
-        });
-        Ok(())
+        let mut placement = self
+            .tree
+            .persistent_surface(surface)?
+            .viewport_placement
+            .unwrap_or_else(|| ViewportPlacement::physical(outer_bounds));
+        placement.bounds = outer_bounds;
+        self.record_viewport_placement(surface, placement)
     }
 
     /// Updates a pop-out surface's full cross-platform DPI-aware [`ViewportPlacement`].
@@ -1643,10 +1443,16 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         placement.validate()?;
         self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        surf.viewport_placement = Some(placement);
+        let surf = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        if surf.viewport_placement != Some(placement) {
+            surf.viewport_placement = Some(placement);
+            self.events
+                .push(DockEvent::ViewportPlacementChanged { surface, placement });
+        }
         Ok(())
     }
 
@@ -1670,9 +1476,10 @@ impl Dockspace {
             self.tree.persistent_surface(surface)?;
         }
         match self.close.evaluate(&self.tree, &self.policy, scope)? {
+            EvaluatedClose::Existing(plan) => Ok(CloseOutcome::Pending(plan)),
             EvaluatedClose::Vetoed => Ok(CloseOutcome::Vetoed),
             EvaluatedClose::Immediate { items } => {
-                let closed = self.execute_close(scope, &items);
+                let closed = self.execute_close(&items)?;
                 Ok(CloseOutcome::Closed { items: closed })
             }
             EvaluatedClose::Pending(plan) => {
@@ -1710,7 +1517,9 @@ impl Dockspace {
                 scope,
                 items,
             } => {
-                let closed_items = self.execute_close(scope, &items);
+                let Ok(closed_items) = self.execute_close(&items) else {
+                    return CloseResolution::Stale;
+                };
                 let closed_surface = match scope {
                     CloseScope::Surface(sid) if !self.tree.surfaces.contains_key(&sid) => Some(sid),
                     _ => None,
@@ -1724,86 +1533,21 @@ impl Dockspace {
         }
     }
 
-    fn execute_close(&mut self, scope: CloseScope, items: &[ItemId]) -> Vec<ItemId> {
-        let mut actually_closed = Vec::new();
+    fn execute_close(&mut self, items: &[ItemId]) -> Result<Vec<ItemId>, DockError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut staged = self.committed_tree_clone();
         for &item in items {
-            if self.tree.item_location(item).is_some()
-                && let Ok(report) = self.tree.remove_item(item)
-            {
-                actually_closed.push(item);
-                self.emit_normalize_report(report);
-            }
+            staged.remove_item(item)?;
         }
-        // If closing a pop-out surface directly and it still exists ONLY because of empty shells,
-        // verify it has ZERO surviving items before retiring it!
-        if let CloseScope::Surface(sid) = scope
-            && self
-                .tree
-                .surfaces
-                .get(&sid)
-                .is_some_and(|s| s.kind == SurfaceKind::PopOut)
-        {
-            let mut remaining_items = Vec::new();
-            if let Some(surf) = self.tree.surfaces.get(&sid) {
-                for rid in WorkspaceTree::surface_roots(surf) {
-                    if let Some(root) = self.tree.roots.get(&rid) {
-                        self.tree
-                            .collect_node_items(root.node, &mut remaining_items);
-                    }
-                }
-            }
-            if remaining_items.is_empty() {
-                if let Some(surf) = self.tree.surfaces.remove(&sid) {
-                    if let Some(rid) = surf.main_root {
-                        self.tree.roots.remove(&rid);
-                    }
-                    for dock in surf.edge_docks.values() {
-                        self.tree.roots.remove(&dock.root);
-                    }
-                    for fl in surf.contained {
-                        self.tree.roots.remove(&fl.root);
-                    }
-                }
-                let report = self.tree.normalize();
-                self.emit_normalize_report(report);
-                self.emit_surface_closed(sid);
-            }
-        }
-        // If closing an already-empty non-main root (e.g. a floating root), retire it cleanly.
-        if let CloseScope::Root(rid) = scope
-            && let Some(root) = self.tree.roots.get(&rid)
-        {
-            let mut remaining = Vec::new();
-            self.tree.collect_node_items(root.node, &mut remaining);
-            let is_primary_main = self
-                .tree
-                .surfaces
-                .get(&self.tree.primary_surface)
-                .is_some_and(|s| s.main_root == Some(rid));
-            if remaining.is_empty() && !is_primary_main {
-                for surf in self.tree.surfaces.values_mut() {
-                    if surf.main_root == Some(rid) {
-                        surf.main_root = None;
-                    }
-                    surf.edge_docks.retain(|_, d| d.root != rid);
-                    let before = surf.contained.len();
-                    surf.contained.retain(|f| f.root != rid);
-                    if surf.contained.len() != before {
-                        // Event emitted cleanly below via normalize/events if needed.
-                    }
-                }
-                self.tree.roots.remove(&rid);
-                let report = self.tree.normalize();
-                self.emit_normalize_report(report);
-            }
-        }
-        if !actually_closed.is_empty() {
-            self.events.push(DockEvent::ItemsClosed {
-                items: actually_closed.clone(),
-            });
-            self.bump_layout_version();
-        }
-        actually_closed
+        self.commit_structural_edit(staged);
+        let items = items.to_vec();
+        self.events.push(DockEvent::ItemsClosed {
+            items: items.clone(),
+        });
+        self.bump_layout_version();
+        Ok(items)
     }
 
     // -------------------------------------------------------------------------
@@ -1821,42 +1565,14 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
     ) -> Result<bool, DockError> {
         self.tree.persistent_surface(surface)?;
-        let target_node = match splitter {
-            SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+        let conflicts = self.resize_conflicts_with_splitter(surface, splitter);
+        let mut staged = if conflicts {
+            self.committed_tree_clone()
+        } else {
+            self.tree.clone()
         };
-        // If an active interactive resize already touched `target_node`, drop its stale gesture baseline
-        // while leaving unrelated gestures (e.g. on another root) untouched.
-        let conflicts_with_active = match &self.active_resize {
-            Some(ActiveResize::Splitter {
-                splitter: active_sp,
-                initial_weights,
-                ..
-            }) => {
-                let active_node = match active_sp {
-                    SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => *node,
-                };
-                active_node == target_node || initial_weights.contains_key(&target_node)
-            }
-            Some(ActiveResize::Junction {
-                junction,
-                initial_weights,
-                ..
-            }) => {
-                initial_weights.contains_key(&target_node)
-                    || junction.arms.iter().any(|arm| match arm {
-                        SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => {
-                            *node == target_node
-                        }
-                    })
-            }
-            _ => false,
-        };
-        if conflicts_with_active {
-            self.active_resize = None;
-        }
-
         let changed = apply_splitter_adjustment(
-            &mut self.tree,
+            &mut staged,
             &self.policy,
             &self.config,
             surface,
@@ -1866,6 +1582,11 @@ impl Dockspace {
             direction,
             metrics,
         )?;
+        if conflicts {
+            self.commit_tree(staged);
+        } else if changed {
+            self.tree = staged;
+        }
         if changed {
             self.bump_layout_version();
         }
@@ -1907,8 +1628,13 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("resizing is disabled"));
         }
         self.tree.persistent_surface(surface)?;
-        self.cancel_all_gestures();
-        let layout = self.solve(surface, surface_bounds, direction, metrics)?;
+        let layout = self.solve_committed_resize(
+            &self.committed_tree(),
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+        )?;
         let solved = layout
             .all_splitters()
             .find(|s| s.id == splitter)
@@ -1916,18 +1642,8 @@ impl Dockspace {
         if !solved.operable {
             return Err(DockError::PolicyRejected("splitter is not operable"));
         }
-        let mut frozen_grids = BTreeMap::new();
-        if let Some(m) = &layout.main {
-            frozen_grids.extend(&m.grid_shapes);
-        }
-        for fl in &layout.contained {
-            frozen_grids.extend(&fl.tree.grid_shapes);
-        }
-        for d in &layout.edge_docks {
-            if let Some(t) = &d.tree {
-                frozen_grids.extend(&t.grid_shapes);
-            }
-        }
+        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
+        self.cancel_all_gestures();
         self.active_resize = Some(ActiveResize::Splitter {
             surface,
             splitter,
@@ -1955,8 +1671,13 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("resizing is disabled"));
         }
         self.tree.persistent_surface(surface)?;
-        self.cancel_all_gestures();
-        let layout = self.solve(surface, surface_bounds, direction, metrics)?;
+        let layout = self.solve_committed_resize(
+            &self.committed_tree(),
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+        )?;
         let solved =
             layout
                 .all_junctions()
@@ -1967,18 +1688,8 @@ impl Dockspace {
         if !solved.operable {
             return Err(DockError::PolicyRejected("junction is not operable"));
         }
-        let mut frozen_grids = BTreeMap::new();
-        if let Some(m) = &layout.main {
-            frozen_grids.extend(&m.grid_shapes);
-        }
-        for fl in &layout.contained {
-            frozen_grids.extend(&fl.tree.grid_shapes);
-        }
-        for d in &layout.edge_docks {
-            if let Some(t) = &d.tree {
-                frozen_grids.extend(&t.grid_shapes);
-            }
-        }
+        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
+        self.cancel_all_gestures();
         self.active_resize = Some(ActiveResize::Junction {
             surface,
             junction,
@@ -2004,18 +1715,16 @@ impl Dockspace {
         if !self.policy.allow_resizing {
             return Err(DockError::PolicyRejected("resizing is disabled"));
         }
-        self.tree.persistent_surface(surface)?;
-        let Some(dock) = self
-            .tree
-            .surfaces
-            .get(&surface)
-            .and_then(|s| s.edge_docks.get(&side))
-        else {
-            return Err(DockError::InvalidLayout("edge dock not present"));
-        };
+        let committed = self.committed_tree();
+        let dock = committed
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         let initial_stored_size = dock.size;
         let started_open = dock.open;
-        let layout = self.solve(surface, surface_bounds, direction, metrics)?;
+        let layout =
+            self.solve_committed_resize(&committed, surface, surface_bounds, direction, metrics)?;
         let initial_displayed_extent = layout
             .edge_docks
             .iter()
@@ -2042,14 +1751,13 @@ impl Dockspace {
         floating: FloatingId,
         origin: LogicalPoint,
     ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
         self.tree.persistent_surface(surface)?;
         let initial_bounds = self
-            .tree
-            .surfaces
-            .get(&surface)
-            .and_then(|s| s.contained.iter().find(|f| f.id == floating))
-            .ok_or(DockError::UnknownFloating(floating))?
-            .bounds;
+            .floating_bounds(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingMove {
@@ -2074,12 +1782,8 @@ impl Dockspace {
         }
         self.tree.persistent_surface(surface)?;
         let initial_bounds = self
-            .tree
-            .surfaces
-            .get(&surface)
-            .and_then(|s| s.contained.iter().find(|f| f.id == floating))
-            .ok_or(DockError::UnknownFloating(floating))?
-            .bounds;
+            .floating_bounds(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingResize {
@@ -2200,26 +1904,11 @@ impl Dockspace {
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
-                let new_bounds = initial_bounds.translate(dx, dy);
-                match new_bounds {
-                    Ok(mut nb) => {
-                        if let Some(&sb) = self.last_surface_bounds.get(surface) {
-                            nb = clamp_floating_bounds(nb, sb, self.config.floating_title_height);
-                        }
-                        if let Some(fl) = self
-                            .tree
-                            .surfaces
-                            .get_mut(surface)
-                            .and_then(|s| s.contained.iter_mut().find(|f| f.id == *floating))
-                        {
-                            fl.bounds = nb;
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    }
-                    Err(e) => Err(e.into()),
-                }
+                initial_bounds
+                    .translate(dx, dy)
+                    .map_err(DockError::from)
+                    .and_then(|bounds| self.clamped_floating_bounds(*surface, bounds))
+                    .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
             ActiveResize::FloatingResize {
                 surface,
@@ -2230,30 +1919,15 @@ impl Dockspace {
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
-                let new_bounds = compute_floating_resized_bounds(
+                compute_floating_resized_bounds(
                     *initial_bounds,
                     *edge,
                     dx,
                     dy,
-                    self.config.minimum_floating_size.width(),
-                    self.config.minimum_floating_size.height(),
-                );
-                match new_bounds {
-                    Ok(nb) => {
-                        if let Some(fl) = self
-                            .tree
-                            .surfaces
-                            .get_mut(surface)
-                            .and_then(|s| s.contained.iter_mut().find(|f| f.id == *floating))
-                        {
-                            fl.bounds = nb;
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
+                    self.last_surface_bounds.get(surface).copied(),
+                    &self.config,
+                )
+                .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
         };
         self.active_resize = Some(active);
@@ -2327,26 +2001,46 @@ impl Dockspace {
     // Intent-Driven Drag-and-Drop & External Data Drag
     // -------------------------------------------------------------------------
 
-    /// Starts an interactive docking drag for `source` (a tab, tab group, root, or floating frame).
+    /// Checks whether `source` can begin an interactive docking drag.
+    pub fn can_drag(&self, source: DragSource) -> Result<(), DockError> {
+        self.validate_drag_source(source).map(|_| ())
+    }
+
+    /// Checks whether `source` can move into a contained floating frame.
+    pub fn can_float(&self, source: DragSource) -> Result<(), DockError> {
+        if !self.policy.allow_contained_floating {
+            return Err(DockError::PolicyRejected("contained floating is disabled"));
+        }
+        self.validate_float_source(source)
+    }
+
+    /// Checks whether `source` can move into a managed pop-out window.
+    pub fn can_pop_out(&self, source: DragSource) -> Result<(), DockError> {
+        if !self.policy.allow_multiview {
+            return Err(DockError::PolicyRejected("multiview pop-out is disabled"));
+        }
+        self.validate_float_source(source)
+    }
+
+    /// Starts a docking drag and returns the surface that owns `source`.
+    /// Any explicit floating size must have finite, strictly positive dimensions.
     pub fn begin_drag(
         &mut self,
         source: DragSource,
-        source_surface: SurfaceId,
         grab_offset: LogicalPoint,
         floating_size: Option<(f64, f64)>,
-    ) -> Result<(), DockError> {
-        if self.policy.locked || !self.policy.allow_docking {
-            return Err(DockError::PolicyRejected("docking drag is disabled"));
+    ) -> Result<SurfaceId, DockError> {
+        let source_surface = self.validate_drag_source(source)?;
+        let size = floating_size.unwrap_or((360.0, 260.0));
+        if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
+            return Err(DockError::InvalidLayout(
+                "drag floating size must be finite and positive",
+            ));
         }
-        self.tree.persistent_surface(source_surface)?;
-        self.validate_drag_source(source)?;
         self.cancel_all_gestures();
-        // Settle in-flight structural layout/drawer motion so drag hit-testing and painted
-        // geometry always agree on the very first drag frame.
+        // Settle in-flight motion so drag hit-testing and painted geometry agree.
         #[cfg(feature = "motion")]
         self.settle_surface_motion(source_surface);
-
-        let size = floating_size.unwrap_or((360.0, 260.0));
         self.active_drag = Some(ActiveDrag {
             source,
             grab_offset,
@@ -2361,7 +2055,22 @@ impl Dockspace {
             #[cfg(feature = "multiview")]
             provisional: None,
         });
-        Ok(())
+        Ok(source_surface)
+    }
+
+    /// Commits an active floating-frame move and starts a docking drag for the frame atomically.
+    pub fn transition_floating_move_to_drag(
+        &mut self,
+        grab_offset: LogicalPoint,
+        floating_size: Option<(f64, f64)>,
+    ) -> Result<SurfaceId, DockError> {
+        self.try_transaction(|staged| {
+            let Some(ActiveResize::FloatingMove { floating, .. }) = staged.active_resize else {
+                return Err(DockError::GestureConflict("no active floating move"));
+            };
+            staged.commit_resize()?;
+            staged.begin_drag(DragSource::Floating(floating), grab_offset, floating_size)
+        })
     }
 
     /// Updates an active docking drag with the latest pointer/desktop observation.
@@ -2383,6 +2092,9 @@ impl Dockspace {
         );
         if let Ok(status) = &result {
             drag.modifiers = update.modifiers;
+            if let Some((surface, _, bounds)) = drag_local_sample(update) {
+                self.last_surface_bounds.insert(surface, bounds);
+            }
             self.effects.extend(status.effects.iter().cloned());
         } else {
             drag.clear_target();
@@ -2451,25 +2163,16 @@ impl Dockspace {
     /// re-validating live policy and target reachability before detaching the source.
     #[allow(clippy::too_many_lines)]
     pub fn commit_drag(&mut self) -> Result<DragCommitOutcome, DockError> {
-        let Some(drag) = self.active_drag.take() else {
+        let Some(drag) = &self.active_drag else {
             return Ok(DragCommitOutcome::NoOp);
         };
-        #[cfg(feature = "multiview")]
-        let provisional_placement = drag
-            .provisional
-            .as_ref()
-            .and_then(|p| self.tree.surfaces.get(&p.surface))
-            .and_then(|s| s.viewport_placement);
-        self.cleanup_provisional(&drag);
         let Some(target) = drag.target else {
+            self.cancel_all_gestures();
             return Ok(DragCommitOutcome::NoOp);
         };
-        if self.policy.locked {
-            return Err(DockError::PolicyRejected("layout is locked"));
-        }
-        self.validate_drag_source(drag.source)?;
+        let source = drag.source;
+        self.can_drag(source)?;
         let merge_tabs = !drag.modifiers.preserve_group_as_layout_tab;
-        let wrap_pane = !matches!(drag.source, DragSource::Pane(_));
 
         match target {
             DragTarget::TabGap {
@@ -2477,158 +2180,106 @@ impl Dockspace {
                 tabs_node,
                 index,
             } => {
-                if !self.policy.allow_docking {
-                    return Err(DockError::PolicyRejected("docking is disabled"));
-                }
-                self.validate_node_drop(surface, tabs_node)?;
-                // Same-container single-tab reorder fast path (adjust gap index when shifting right!).
-                if let DragSource::Tab { tabs, key } = drag.source
+                if let DragSource::Tab { tabs, key } = source
                     && tabs == tabs_node
                 {
-                    let old_index = match self.tree.nodes.get(&tabs_node).map(|n| &n.kind) {
+                    self.validate_node_drop(surface, tabs_node)?;
+                    let mut staged = self.committed_tree_clone();
+                    let old_index = match staged.nodes.get(&tabs).map(|n| &n.kind) {
                         Some(NodeKind::Tabs { children, .. }) => {
-                            children.iter().position(|e| e.key == key)
+                            children.iter().position(|entry| entry.key == key)
                         }
                         _ => None,
                     };
-                    let target_idx = match old_index {
-                        Some(old) if index > old => index - 1,
-                        _ => index,
+                    let index = if old_index.is_some_and(|old| index > old) {
+                        index - 1
+                    } else {
+                        index
                     };
-                    let changed = self.tree.reorder_tab(tabs_node, key, target_idx)?;
+                    let changed = staged.reorder_tab(tabs, key, index)?;
+                    self.commit_tree(staged);
                     if changed {
                         self.bump_layout_version();
                     }
                     return Ok(DragCommitOutcome::Docked);
                 }
-                self.validate_center_drop(tabs_node)?;
-                self.validate_class_affinity(drag.source, tabs_node)?;
-                let mut staged = self.tree.clone();
-                let (payload, title) = Self::detach_drag_source_from(&mut staged, drag.source)?;
-                staged.dock_node_into_target(
-                    payload,
-                    title,
+                self.commit_node_drop(
+                    source,
+                    surface,
                     tabs_node,
                     DropZone::Center,
                     Some(index),
                     merge_tabs,
-                    wrap_pane,
-                )?;
-                let report = staged.normalize();
-                self.tree = staged;
-                self.emit_normalize_report(report);
-                self.bump_layout_version();
-                Ok(DragCommitOutcome::Docked)
+                )
             }
             DragTarget::Node {
                 surface,
                 node,
                 zone,
-            } => {
-                if !self.policy.allow_docking {
-                    return Err(DockError::PolicyRejected("docking is disabled"));
-                }
-                self.validate_node_drop(surface, node)?;
-                self.validate_class_affinity(drag.source, node)?;
-                if zone == DropZone::Center {
-                    self.validate_center_drop(node)?;
-                } else {
-                    self.validate_split_drop(node)?;
-                }
-                let mut staged = self.tree.clone();
-                let (payload, title) = Self::detach_drag_source_from(&mut staged, drag.source)?;
-                staged.dock_node_into_target(
-                    payload, title, node, zone, None, merge_tabs, wrap_pane,
-                )?;
-                let report = staged.normalize();
-                self.tree = staged;
-                self.emit_normalize_report(report);
-                self.bump_layout_version();
-                Ok(DragCommitOutcome::Docked)
-            }
+            } => self.commit_node_drop(source, surface, node, zone, None, merge_tabs),
             DragTarget::RootEdge {
                 surface,
                 root,
                 side,
             } => {
-                if !self.policy.allow_docking {
-                    return Err(DockError::PolicyRejected("docking is disabled"));
-                }
-                if !self.policy.allow_split {
-                    return Err(DockError::PolicyRejected("splitting is disabled"));
-                }
                 let target = self.tree.persistent_surface(surface)?;
                 if !WorkspaceTree::surface_roots(target).any(|id| id == root) {
                     return Err(DockError::UnknownRoot(root));
                 }
-                self.validate_root_class_affinity(drag.source, root)?;
-                let mut staged = self.tree.clone();
-                let (payload, _) = Self::detach_drag_source_from(&mut staged, drag.source)?;
-                staged.dock_node_at_root_edge(payload, root, side, wrap_pane)?;
-                let report = staged.normalize();
-                self.tree = staged;
-                self.emit_normalize_report(report);
-                self.bump_layout_version();
+                self.dock_source_at_root_edge(source, root, side)?;
                 Ok(DragCommitOutcome::Docked)
             }
             DragTarget::EmptySurface { surface } => {
-                if !self.policy.allow_docking {
-                    return Err(DockError::PolicyRejected("docking is disabled"));
-                }
                 if self.tree.persistent_surface(surface)?.main_root.is_some() {
                     return Err(DockError::InvalidMove("drop surface is no longer empty"));
                 }
-                let mut staged = self.tree.clone();
-                let (payload, title) = Self::detach_drag_source_from(&mut staged, drag.source)?;
-                let placed = if wrap_pane {
-                    staged.ensure_dockable_split_child(payload)?
-                } else {
+                let mut staged = self.committed_tree_clone();
+                let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
+                let placed = if matches!(source, DragSource::Pane(_)) {
                     payload
+                } else {
+                    staged.ensure_dockable_split_child(payload)?
                 };
-                let root_id = staged.alloc_root_id()?;
-                staged.roots.insert(
-                    root_id,
-                    Root {
-                        id: root_id,
-                        node: placed,
-                        allocation: RootAllocation::Weighted,
-                        title,
-                    },
-                );
-                if let Some(surf) = staged.surfaces.get_mut(&surface) {
-                    surf.main_root = Some(root_id);
-                }
-                let report = staged.normalize();
-                self.tree = staged;
-                self.emit_normalize_report(report);
+                staged.install_main_root(surface, placed, title)?;
+                self.commit_structural_edit(staged);
                 self.bump_layout_version();
                 Ok(DragCommitOutcome::Docked)
             }
             DragTarget::ContainedFloat { surface, bounds } => {
-                if !self.policy.allow_contained_floating {
-                    return Err(DockError::PolicyRejected("contained floating is disabled"));
-                }
                 let target = self.tree.persistent_surface(surface)?;
-                if !can_float_source(&self.tree, &self.policy, drag.source) {
-                    return Err(DockError::PolicyRejected(
-                        "item policy forbids floating this source",
-                    ));
-                }
-                if let DragSource::Floating(fid) = drag.source
-                    && target.contained.iter().any(|f| f.id == fid)
+                if let DragSource::Floating(floating) = source
+                    && let Some(index) = target.contained.iter().position(|f| f.id == floating)
                 {
-                    self.set_floating_bounds(surface, fid, bounds)?;
-                    self.bring_floating_to_front(surface, fid)?;
-                    return Ok(DragCommitOutcome::Floated(fid));
+                    self.can_float(source)?;
+                    let bounds = self.clamped_floating_bounds(surface, bounds)?;
+                    let mut staged = self.committed_tree_clone();
+                    let surf = staged
+                        .surfaces
+                        .get_mut(&surface)
+                        .ok_or(DockError::UnknownSurface(surface))?;
+                    let mut frame = surf.contained.remove(index);
+                    frame.bounds = bounds;
+                    surf.contained.push(frame);
+                    self.commit_tree(staged);
+                    self.events.push(DockEvent::FloatingUpdated {
+                        surface,
+                        floating,
+                        bounds,
+                    });
+                    self.bump_layout_version();
+                    return Ok(DragCommitOutcome::Floated(floating));
                 }
-                self.float_source(drag.source, surface, bounds, None)
+                self.float_source(source, surface, bounds, None)
                     .map(DragCommitOutcome::Floated)
             }
             #[cfg(feature = "multiview")]
             DragTarget::NativeTearOff { outer_bounds, .. } => {
-                let placement = provisional_placement
+                let placement = drag
+                    .provisional
+                    .and_then(|p| self.tree.surfaces.get(&p.surface))
+                    .and_then(|s| s.viewport_placement)
                     .unwrap_or_else(|| ViewportPlacement::physical(outer_bounds));
-                let popped = self.pop_out_with_placement(drag.source, Some(placement), None)?;
+                let popped = self.pop_out_with_placement(source, Some(placement), None)?;
                 self.effects
                     .push(DockEffect::ActivateSurface { surface: popped });
                 Ok(DragCommitOutcome::PoppedOut(popped))
@@ -2763,6 +2414,267 @@ impl Dockspace {
     // Internal helpers
     // -------------------------------------------------------------------------
 
+    fn committed_tree_clone(&self) -> WorkspaceTree {
+        let mut tree = self.tree.clone();
+        if let Some(resize) = &self.active_resize {
+            resize.restore(&mut tree);
+        }
+        tree
+    }
+
+    fn committed_tree(&self) -> Cow<'_, WorkspaceTree> {
+        if self.active_resize.is_some() {
+            Cow::Owned(self.committed_tree_clone())
+        } else {
+            Cow::Borrowed(&self.tree)
+        }
+    }
+
+    fn commit_tree(&mut self, mut staged: WorkspaceTree) {
+        self.cancel_all_gestures();
+        // The staged tree may still contain the provisional surface just closed by cancellation.
+        staged
+            .surfaces
+            .retain(|_, surface| surface.kind != SurfaceKind::Provisional);
+        self.tree = staged;
+    }
+
+    fn commit_structural_edit(&mut self, mut staged: WorkspaceTree) {
+        let report = staged.normalize();
+        self.commit_tree(staged);
+        self.emit_normalize_report(report);
+    }
+
+    fn stage_item_insertion(
+        &self,
+        item: ItemId,
+        node: DockNode,
+    ) -> Result<(WorkspaceTree, NodeId), DockError> {
+        if self.tree.item_location(item).is_some() {
+            return Err(DockError::DuplicateItem(item));
+        }
+        let mut staged = self.committed_tree_clone();
+        let node = staged.insert_node_decl(node, &mut BTreeSet::new())?;
+        Ok((staged, node))
+    }
+
+    fn validate_zoom_enabled(&self) -> Result<(), DockError> {
+        if !self.policy.allow_zoom {
+            return Err(DockError::PolicyRejected("zoom is disabled"));
+        }
+        Ok(())
+    }
+
+    fn validate_item_zoom(&self, item: ItemId) -> Result<(), DockError> {
+        self.validate_zoom_enabled()?;
+        if !self.policy.can_zoom_item(item) {
+            return Err(DockError::PolicyRejected("item policy forbids zoom"));
+        }
+        Ok(())
+    }
+
+    fn validate_dock_back_source(&self, surface: SurfaceId) -> Result<(RootId, NodeId), DockError> {
+        self.validate_docking()?;
+        let popout = self.tree.persistent_surface(surface)?;
+        if popout.kind == SurfaceKind::Main {
+            return Err(DockError::InvalidMove(
+                "cannot dock back the primary main surface",
+            ));
+        }
+        let root = popout
+            .main_root
+            .ok_or(DockError::InvalidMove("pop-out surface has no main root"))?;
+        if !popout.edge_docks.is_empty() || !popout.contained.is_empty() {
+            return Err(DockError::InvalidMove(
+                "cannot dock back a pop-out with multiple roots",
+            ));
+        }
+        self.can_drag(DragSource::Root(root))?;
+        let payload = self
+            .tree
+            .roots
+            .get(&root)
+            .ok_or(DockError::UnknownRoot(root))?
+            .node;
+        Ok((root, payload))
+    }
+
+    fn validate_dock_back_into(
+        &self,
+        surface: SurfaceId,
+        node: NodeId,
+        zone: DropZone,
+    ) -> Result<(NodeId, SurfaceId), DockError> {
+        let (root, payload) = self.validate_dock_back_source(surface)?;
+        let destination = self.surface_of_node(node)?;
+        if destination == surface {
+            return Err(DockError::InvalidMove("cannot dock a surface into itself"));
+        }
+        self.tree.persistent_surface(destination)?;
+        self.validate_dock_target(DragSource::Root(root), node, zone)?;
+        Ok((payload, destination))
+    }
+
+    fn validate_dock_back_to_primary(
+        &self,
+        surface: SurfaceId,
+    ) -> Result<(NodeId, Option<(NodeId, DropZone)>), DockError> {
+        let (root, payload) = self.validate_dock_back_source(surface)?;
+        let target =
+            self.preferred_main_dock_target(DragSource::Root(root), self.primary_surface())?;
+        Ok((payload, target))
+    }
+
+    fn preferred_main_dock_target(
+        &self,
+        source: DragSource,
+        destination: SurfaceId,
+    ) -> Result<Option<(NodeId, DropZone)>, DockError> {
+        let Some(root) = self.tree.persistent_surface(destination)?.main_root else {
+            return Ok(None);
+        };
+        let main_node = self
+            .tree
+            .roots
+            .get(&root)
+            .ok_or(DockError::UnknownRoot(root))?
+            .node;
+        let anchor = find_central_tabs(&self.tree, main_node).unwrap_or(main_node);
+        self.validate_class_affinity(source, anchor)?;
+        if matches!(
+            self.tree.nodes.get(&anchor).map(|n| &n.kind),
+            Some(NodeKind::Tabs { .. })
+        ) && self.validate_center_drop(anchor).is_ok()
+        {
+            return Ok(Some((anchor, DropZone::Center)));
+        }
+        self.validate_split_drop(anchor)?;
+        Ok(Some((anchor, DropZone::Right)))
+    }
+
+    fn dock_payload_back(
+        &mut self,
+        payload: NodeId,
+        destination: SurfaceId,
+        target: Option<(NodeId, DropZone)>,
+    ) -> Result<(), DockError> {
+        let mut staged = self.committed_tree_clone();
+        staged.detach_node_from_parent(payload)?;
+        if let Some((node, zone)) = target {
+            staged.dock_node_into_target(payload, None, node, zone, None, true, true)?;
+        } else {
+            staged.install_main_root(destination, payload, None)?;
+        }
+        self.commit_structural_edit(staged);
+        self.bump_layout_version();
+        Ok(())
+    }
+
+    fn clamped_floating_bounds(
+        &self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+    ) -> Result<LogicalRect, DockError> {
+        clamp_floating_bounds(
+            bounds,
+            self.last_surface_bounds.get(&surface).copied(),
+            &self.config,
+        )
+    }
+
+    fn write_floating_bounds(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        bounds: LogicalRect,
+    ) -> bool {
+        if let Some(frame) = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .and_then(|s| s.contained.iter_mut().find(|f| f.id == floating))
+        {
+            frame.bounds = bounds;
+            return true;
+        }
+        false
+    }
+
+    fn solve_committed_resize(
+        &self,
+        tree: &WorkspaceTree,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<SurfaceLayout, DockError> {
+        solve_surface(
+            tree,
+            &self.policy,
+            &self.config,
+            surface,
+            bounds,
+            direction,
+            metrics,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn resize_conflicts_with_splitter(&self, surface: SurfaceId, splitter: SplitterId) -> bool {
+        let node_of = |id| match id {
+            SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+        };
+        let root_of = |id| self.tree.find_surface_and_root_of_node(node_of(id));
+        // A splitter can also update its descendants' weights. Gestures on the same root
+        // share geometry and must use the committed baseline for a discrete adjustment.
+        match &self.active_resize {
+            Some(ActiveResize::Splitter {
+                splitter: active, ..
+            }) => root_of(splitter).is_some_and(|root| root_of(*active) == Some(root)),
+            Some(ActiveResize::Junction { junction, .. }) => {
+                root_of(splitter) == Some((surface, junction.root))
+            }
+            Some(ActiveResize::EdgeDock {
+                surface: active, ..
+            }) => surface == *active,
+            Some(
+                ActiveResize::FloatingMove {
+                    surface: active,
+                    floating,
+                    ..
+                }
+                | ActiveResize::FloatingResize {
+                    surface: active,
+                    floating,
+                    ..
+                },
+            ) => root_of(splitter).is_some_and(|(sid, root)| {
+                (sid == *active) && self.floating_root(*active, *floating) == Some(root)
+            }),
+            None => false,
+        }
+    }
+
+    fn commit_node_drop(
+        &mut self,
+        source: DragSource,
+        surface: SurfaceId,
+        node: NodeId,
+        zone: DropZone,
+        index: Option<usize>,
+        merge_tabs: bool,
+    ) -> Result<DragCommitOutcome, DockError> {
+        self.validate_node_drop(surface, node)?;
+        self.validate_dock_target(source, node, zone)?;
+        let mut staged = self.committed_tree_clone();
+        let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
+        let wrap_pane = !matches!(source, DragSource::Pane(_));
+        staged.dock_node_into_target(payload, title, node, zone, index, merge_tabs, wrap_pane)?;
+        self.commit_structural_edit(staged);
+        self.bump_layout_version();
+        Ok(DragCommitOutcome::Docked)
+    }
+
     fn validate_node_drop(&self, surface: SurfaceId, node: NodeId) -> Result<(), DockError> {
         let target = self.tree.persistent_surface(surface)?;
         if !WorkspaceTree::surface_roots(target).any(|id| self.tree.root_contains_node(id, node)) {
@@ -2772,6 +2684,14 @@ impl Dockspace {
     }
 
     fn validate_center_drop(&self, node: NodeId) -> Result<(), DockError> {
+        if !matches!(
+            self.tree.nodes.get(&node).map(|n| &n.kind),
+            Some(NodeKind::Pane { .. } | NodeKind::Tabs { .. })
+        ) {
+            return Err(DockError::InvalidMove(
+                "center drop requires a Tabs or Pane target",
+            ));
+        }
         if !crate::interaction::can_drop_at_center(&self.tree, &self.policy, node) {
             return Err(DockError::PolicyRejected("policy forbids center drop"));
         }
@@ -2783,6 +2703,20 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("policy forbids split drop"));
         }
         Ok(())
+    }
+
+    fn validate_dock_target(
+        &self,
+        source: DragSource,
+        node: NodeId,
+        zone: DropZone,
+    ) -> Result<(), DockError> {
+        self.validate_class_affinity(source, node)?;
+        if zone == DropZone::Center {
+            self.validate_center_drop(node)
+        } else {
+            self.validate_split_drop(node)
+        }
     }
 
     fn validate_class_affinity(&self, source: DragSource, node: NodeId) -> Result<(), DockError> {
@@ -2817,61 +2751,82 @@ impl Dockspace {
         Ok(())
     }
 
-    fn validate_drag_source(&self, source: DragSource) -> Result<(), DockError> {
-        match source {
+    fn validate_docking(&self) -> Result<(), DockError> {
+        if self.policy.locked || !self.policy.allow_docking {
+            return Err(DockError::PolicyRejected("docking is disabled"));
+        }
+        Ok(())
+    }
+
+    fn validate_float_source(&self, source: DragSource) -> Result<(), DockError> {
+        self.can_drag(source)?;
+        if !can_float_source(&self.tree, &self.policy, source) {
+            return Err(DockError::PolicyRejected(
+                "item policy forbids floating or popping out this source",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_drag_source(&self, source: DragSource) -> Result<SurfaceId, DockError> {
+        self.validate_docking()?;
+        let surface = match source {
             DragSource::Pane(node) => {
-                let Some(Node {
-                    kind: NodeKind::Pane { .. },
-                    ..
-                }) = self.tree.nodes.get(&node)
-                else {
-                    return Err(DockError::UnknownNode(node));
-                };
-                if self.tree.find_surface_and_root_of_node(node).is_none() {
+                if !matches!(
+                    self.tree.nodes.get(&node).map(|n| &n.kind),
+                    Some(NodeKind::Pane { .. })
+                ) {
                     return Err(DockError::UnknownNode(node));
                 }
+                self.surface_of_node(node)?
             }
             DragSource::Tab { tabs, key } => {
-                let Some(Node {
-                    kind: NodeKind::Tabs { children, .. },
-                    ..
-                }) = self.tree.nodes.get(&tabs)
+                let Some(NodeKind::Tabs { children, .. }) =
+                    self.tree.nodes.get(&tabs).map(|n| &n.kind)
                 else {
                     return Err(DockError::UnknownNode(tabs));
                 };
-                if !children.iter().any(|e| e.key == key) {
+                if !children.iter().any(|entry| entry.key == key) {
                     return Err(DockError::InvalidLayout("dragged tab key not in container"));
                 }
+                self.surface_of_node(tabs)?
             }
             DragSource::Tabs(node) => {
-                let Some(Node {
-                    kind: NodeKind::Tabs { .. },
-                    ..
-                }) = self.tree.nodes.get(&node)
-                else {
+                if !matches!(
+                    self.tree.nodes.get(&node).map(|n| &n.kind),
+                    Some(NodeKind::Tabs { .. })
+                ) {
                     return Err(DockError::UnknownNode(node));
-                };
-            }
-            DragSource::Root(root) => {
-                if !self.tree.roots.contains_key(&root) {
-                    return Err(DockError::UnknownRoot(root));
                 }
+                self.surface_of_node(node)?
             }
-            DragSource::Floating(fid) => {
-                let exists = self
-                    .tree
-                    .surfaces
-                    .values()
-                    .any(|s| s.contained.iter().any(|f| f.id == fid));
-                if !exists {
-                    return Err(DockError::UnknownFloating(fid));
-                }
-            }
-        }
+            DragSource::Root(root) => self
+                .tree
+                .surfaces
+                .values()
+                .find(|s| WorkspaceTree::surface_roots(s).any(|id| id == root))
+                .map(|s| s.id)
+                .ok_or(DockError::UnknownRoot(root))?,
+            DragSource::Floating(floating) => self
+                .tree
+                .surfaces
+                .values()
+                .find(|s| s.contained.iter().any(|f| f.id == floating))
+                .map(|s| s.id)
+                .ok_or(DockError::UnknownFloating(floating))?,
+        };
+        self.tree.persistent_surface(surface)?;
         if !can_drag_source(&self.tree, &self.policy, source) {
             return Err(DockError::PolicyRejected("item is not draggable"));
         }
-        Ok(())
+        Ok(surface)
+    }
+
+    fn surface_of_node(&self, node: NodeId) -> Result<SurfaceId, DockError> {
+        self.tree
+            .find_surface_and_root_of_node(node)
+            .map(|(surface, _)| surface)
+            .ok_or(DockError::UnknownNode(node))
     }
 
     fn detach_drag_source_from(
@@ -2968,6 +2923,23 @@ impl Dockspace {
     pub const fn primary_surface(&self) -> SurfaceId {
         self.tree.primary_surface
     }
+}
+
+fn surface_title<'a>(tree: &'a WorkspaceTree, surface: &Surface) -> Option<&'a str> {
+    surface
+        .main_root
+        .and_then(|root| tree.roots.get(&root))?
+        .title
+        .as_deref()
+}
+
+fn pop_out_surfaces(
+    tree: &WorkspaceTree,
+) -> impl Iterator<Item = (SurfaceId, Option<ViewportPlacement>, Option<&str>)> {
+    tree.surfaces
+        .values()
+        .filter(|s| s.kind == SurfaceKind::PopOut)
+        .map(|s| (s.id, s.viewport_placement, surface_title(tree, s)))
 }
 
 fn find_central_tabs(tree: &WorkspaceTree, node_id: NodeId) -> Option<NodeId> {

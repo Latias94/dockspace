@@ -62,17 +62,20 @@ fuzz_target!(|data: &[u8]| {
         ] {
             let mut ds = Dockspace::from_layout(
                 DockLayout::single(DockNode::central_tabs([
-                    ItemId::new(1),
-                    ItemId::new(2),
-                    ItemId::new(3),
+                    ItemId::const_new::<1>(),
+                    ItemId::const_new::<2>(),
+                    ItemId::const_new::<3>(),
                 ])),
                 DockPolicy::default(),
             )
             .expect("baseline workspace");
             let mut keys = ItemKeyMap::new();
-            keys.bind(ItemId::new(1), ExternalKey::new("a")).expect("a");
-            keys.bind(ItemId::new(2), ExternalKey::new("b")).expect("b");
-            keys.bind(ItemId::new(3), ExternalKey::new("c")).expect("c");
+            keys.bind(ItemId::const_new::<1>(), ExternalKey::new("a"))
+                .expect("a");
+            keys.bind(ItemId::const_new::<2>(), ExternalKey::new("b"))
+                .expect("b");
+            keys.bind(ItemId::const_new::<3>(), ExternalKey::new("c"))
+                .expect("c");
 
             let before_layout = ds.to_layout();
             let before_ver = ds.version();
