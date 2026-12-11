@@ -1,0 +1,722 @@
+//! Internal docking drags, external data drags, and tab hover dwell.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use super::Dockspace;
+use crate::error::DockError;
+#[cfg(feature = "multiview")]
+use crate::events::DockEffect;
+use crate::events::DockEvent;
+use crate::geometry::{DropZone, LayoutDirection, LogicalPoint, LogicalRect};
+use crate::ids::{NodeId, RootId, SurfaceId};
+use crate::interaction::{
+    ActiveDrag, DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
+    DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
+    can_drop_into_tab_gap, collect_source_items, drag_local_sample, resolve_surface_drop,
+    step_active_drag, tab_header_enabled, to_external_target, update_dwell_timer,
+};
+use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
+#[cfg(feature = "multiview")]
+use crate::model::ViewportPlacement;
+use crate::model::ZoomTarget;
+use crate::resize::ActiveResize;
+use crate::tree::{NodeKind, WorkspaceTree};
+
+impl Dockspace {
+    /// Returns whether an internal docking drag gesture is active.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    /// Returns the active internal drag source, if a drag is in progress.
+    #[must_use]
+    pub fn active_drag_source(&self) -> Option<DragSource> {
+        self.active_drag.as_ref().map(|d| d.source)
+    }
+
+    /// Checks whether `source` can begin an interactive docking drag.
+    pub fn can_drag(&self, source: DragSource) -> Result<(), DockError> {
+        self.validate_drag_source(source).map(|_| ())
+    }
+
+    /// Starts a docking drag and returns the surface that owns `source`.
+    /// Any explicit floating size must have finite, strictly positive dimensions.
+    pub fn begin_drag(
+        &mut self,
+        source: DragSource,
+        grab_offset: LogicalPoint,
+        floating_size: Option<(f64, f64)>,
+    ) -> Result<SurfaceId, DockError> {
+        let source_surface = self.validate_drag_source(source)?;
+        let size = floating_size.unwrap_or((360.0, 260.0));
+        if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
+            return Err(DockError::InvalidLayout(
+                "drag floating size must be finite and positive",
+            ));
+        }
+        self.cancel_all_gestures();
+        // Settle in-flight motion so drag hit-testing and painted geometry agree.
+        #[cfg(feature = "motion")]
+        self.settle_surface_motion(source_surface);
+        self.active_drag = Some(ActiveDrag {
+            source,
+            grab_offset,
+            floating_size: size,
+            viewport: None,
+            modifiers: DragModifiers::default(),
+            target: None,
+            overlay: SolvedOverlay {
+                drop_allowed: false,
+                ..SolvedOverlay::default()
+            },
+            dwell: None,
+            #[cfg(feature = "multiview")]
+            provisional: None,
+        });
+        Ok(source_surface)
+    }
+
+    /// Commits an active floating-frame move and starts a docking drag for the frame atomically.
+    pub fn transition_floating_move_to_drag(
+        &mut self,
+        grab_offset: LogicalPoint,
+        floating_size: Option<(f64, f64)>,
+    ) -> Result<SurfaceId, DockError> {
+        self.try_transaction(|staged| {
+            let Some(ActiveResize::FloatingMove { floating, .. }) = staged.active_resize else {
+                return Err(DockError::GestureConflict("no active floating move"));
+            };
+            staged.commit_resize()?;
+            staged.begin_drag(DragSource::Floating(floating), grab_offset, floating_size)
+        })
+    }
+
+    /// Updates an active docking drag with the latest pointer/desktop observation.
+    pub fn update_drag(
+        &mut self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<DragStatus, DockError> {
+        let Some(mut drag) = self.active_drag.take() else {
+            return Err(DockError::GestureConflict("no active drag session"));
+        };
+        let result = step_active_drag(
+            &mut self.tree,
+            &self.policy,
+            &self.config,
+            &mut drag,
+            update,
+            metrics,
+        );
+        if let Ok(status) = &result {
+            drag.modifiers = update.modifiers;
+            if let Some((surface, _, bounds)) = drag_local_sample(update) {
+                self.last_surface_bounds.insert(surface, bounds);
+            }
+            self.effects.extend(status.effects.iter().cloned());
+        } else {
+            drag.clear_target();
+            #[cfg(feature = "multiview")]
+            if update.desktop.is_none() {
+                drag.hide_provisional(&mut self.effects);
+            }
+        }
+        self.active_drag = Some(drag);
+        result
+    }
+
+    /// Returns the earliest armed dwell-to-activate-tab deadline across internal and external drags.
+    #[must_use]
+    pub fn next_timer_deadline(&self) -> Option<Duration> {
+        self.live_drag_dwell()
+            .into_iter()
+            .chain(self.live_external_dwell())
+            .map(|(_, timer)| timer.deadline())
+            .min()
+    }
+
+    /// Fires elapsed dwell-to-activate-tab timers after rechecking visibility and live drop policy.
+    /// Dwell selection advances layout version and events without changing keyboard focus.
+    pub fn poll_timers(&mut self, now: Duration) -> bool {
+        self.sample_dwell_timers(now);
+        let internal = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline()));
+        let internal_fired = internal.is_some_and(|timer| {
+            self.select_tab_internal(timer.tabs_node, timer.tab, false)
+                .unwrap_or(false)
+        });
+        let external = self
+            .external_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline()));
+        let external_fired = external.is_some_and(|timer| {
+            self.select_tab_internal(timer.tabs_node, timer.tab, false)
+                .unwrap_or(false)
+        });
+        internal_fired || external_fired
+    }
+
+    pub(super) fn sample_dwell_timers(&mut self, now: Duration) {
+        self.prune_dwell_timers(None);
+        if let Some(timer) = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.as_mut())
+        {
+            timer.sample(now);
+        }
+        if let Some(timer) = self
+            .external_drag
+            .as_mut()
+            .and_then(|drag| drag.dwell.as_mut())
+        {
+            timer.sample(now);
+        }
+    }
+
+    fn live_drag_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
+        let drag = self.active_drag.as_ref()?;
+        let timer = drag.dwell?;
+        let surface = drag.viewport?.surface;
+        (!drag.modifiers.suppress_docking
+            && drag.overlay.drop_allowed
+            && can_drag_source(&self.tree, &self.policy, drag.source)
+            && self.dwell_target_is_valid(surface, timer, Some(drag.source)))
+        .then_some((surface, timer))
+    }
+
+    fn live_external_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
+        let drag = self.external_drag.as_ref()?;
+        let timer = drag.dwell?;
+        let surface = drag.viewport.surface;
+        (drag.overlay.drop_allowed && self.dwell_target_is_valid(surface, timer, None))
+            .then_some((surface, timer))
+    }
+
+    fn dwell_target_is_valid(
+        &self,
+        surface: SurfaceId,
+        timer: DwellTimer,
+        source: Option<DragSource>,
+    ) -> bool {
+        timer.can_activate(&self.tree, &self.policy, self.zoomed(surface))
+            && can_drop_into_tab_gap(&self.tree, &self.policy, source, timer.tabs_node)
+            && self
+                .focusable_tabs_nodes(surface)
+                .contains(&timer.tabs_node)
+    }
+
+    pub(super) fn prune_dwell_timers(&mut self, layout: Option<&SurfaceLayout>) {
+        let visible_in_frame = |&(surface, timer): &(SurfaceId, DwellTimer)| {
+            layout.is_none_or(|layout| {
+                layout.surface != surface || layout.has_visible_tab_header(timer.tabs_node)
+            })
+        };
+        let internal = self.live_drag_dwell().filter(visible_in_frame);
+        if let Some(drag) = &mut self.active_drag {
+            drag.dwell = internal.map(|(_, timer)| timer);
+        }
+        let external = self.live_external_dwell().filter(visible_in_frame);
+        if let Some(drag) = &mut self.external_drag {
+            drag.dwell = external.map(|(_, timer)| timer);
+        }
+    }
+
+    /// Commits the active docking drag at its current resolved target atomically,
+    /// re-validating live policy and target reachability before detaching the source.
+    #[allow(clippy::too_many_lines)]
+    pub fn commit_drag(&mut self) -> Result<DragCommitOutcome, DockError> {
+        let Some(drag) = &self.active_drag else {
+            return Ok(DragCommitOutcome::NoOp);
+        };
+        let Some(target) = drag.target else {
+            self.cancel_all_gestures();
+            return Ok(DragCommitOutcome::NoOp);
+        };
+        let source = drag.source;
+        self.can_drag(source)?;
+        let merge_tabs = !drag.modifiers.preserve_group_as_layout_tab;
+
+        match target {
+            DragTarget::TabGap {
+                surface,
+                tabs_node,
+                index,
+            } => {
+                if let DragSource::Tab { tabs, key } = source
+                    && tabs == tabs_node
+                {
+                    self.validate_node_drop(surface, tabs_node)?;
+                    let mut staged = self.committed_tree_clone();
+                    let old_index = match staged.nodes.get(&tabs).map(|n| &n.kind) {
+                        Some(NodeKind::Tabs { children, .. }) => {
+                            children.iter().position(|entry| entry.key == key)
+                        }
+                        _ => None,
+                    };
+                    let index = if old_index.is_some_and(|old| index > old) {
+                        index - 1
+                    } else {
+                        index
+                    };
+                    let changed = staged.reorder_tab(tabs, key, index)?;
+                    self.commit_tree(staged);
+                    if changed {
+                        self.bump_layout_version();
+                    }
+                    return Ok(DragCommitOutcome::Docked);
+                }
+                self.commit_node_drop(
+                    source,
+                    surface,
+                    tabs_node,
+                    DropZone::Center,
+                    Some(index),
+                    merge_tabs,
+                )
+            }
+            DragTarget::Node {
+                surface,
+                node,
+                zone,
+            } => self.commit_node_drop(source, surface, node, zone, None, merge_tabs),
+            DragTarget::RootEdge {
+                surface,
+                root,
+                side,
+            } => {
+                let target = self.tree.persistent_surface(surface)?;
+                if !WorkspaceTree::surface_roots(target).any(|id| id == root) {
+                    return Err(DockError::UnknownRoot(root));
+                }
+                self.dock_source_at_root_edge(source, root, side)?;
+                Ok(DragCommitOutcome::Docked)
+            }
+            DragTarget::EmptySurface { surface } => {
+                if self.tree.persistent_surface(surface)?.main_root.is_some() {
+                    return Err(DockError::InvalidMove("drop surface is no longer empty"));
+                }
+                let mut staged = self.committed_tree_clone();
+                let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
+                let placed = if matches!(source, DragSource::Pane(_)) {
+                    payload
+                } else {
+                    staged.ensure_dockable_split_child(payload, title.clone())?
+                };
+                staged.install_main_root(surface, placed, title)?;
+                self.commit_structural_edit(staged)?;
+                self.bump_layout_version();
+                Ok(DragCommitOutcome::Docked)
+            }
+            DragTarget::ContainedFloat { surface, bounds } => {
+                let target = self.tree.persistent_surface(surface)?;
+                if let DragSource::Floating(floating) = source
+                    && let Some(index) = target.contained.iter().position(|f| f.id == floating)
+                {
+                    self.can_float(source)?;
+                    let bounds = self.clamped_floating_bounds(surface, bounds)?;
+                    let mut staged = self.committed_tree_clone();
+                    let surf = staged
+                        .surfaces
+                        .get_mut(&surface)
+                        .ok_or(DockError::UnknownSurface(surface))?;
+                    let mut frame = surf.contained.remove(index);
+                    frame.bounds = bounds;
+                    surf.contained.push(frame);
+                    self.commit_tree(staged);
+                    self.events.push(DockEvent::FloatingUpdated {
+                        surface,
+                        floating,
+                        bounds,
+                    });
+                    self.bump_layout_version();
+                    return Ok(DragCommitOutcome::Floated(floating));
+                }
+                self.float_source(source, surface, bounds, None)
+                    .map(DragCommitOutcome::Floated)
+            }
+            #[cfg(feature = "multiview")]
+            DragTarget::NativeTearOff { outer_bounds, .. } => {
+                let placement = drag
+                    .provisional
+                    .and_then(|p| self.tree.surfaces.get(&p.surface))
+                    .and_then(|s| s.viewport_placement)
+                    .unwrap_or_else(|| ViewportPlacement::physical(outer_bounds));
+                let popped = self.pop_out_with_placement(source, Some(placement), None)?;
+                self.effects
+                    .push(DockEffect::ActivateSurface { surface: popped });
+                Ok(DragCommitOutcome::PoppedOut(popped))
+            }
+        }
+    }
+
+    /// Cancels an active docking drag, leaving the workspace untouched and closing any provisional preview.
+    pub fn cancel_drag(&mut self) -> bool {
+        let Some(drag) = self.active_drag.take() else {
+            return false;
+        };
+        self.cleanup_provisional(&drag);
+        true
+    }
+
+    /// Queries 5-way `DropGuides` & dwell-to-activate-tab for an external data drag (`AnyDrag`),
+    /// without mutating workspace topology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_external_drag(
+        &mut self,
+        surface: SurfaceId,
+        local_pos: LogicalPoint,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        tab_slot: Option<TabDropSlot>,
+        metrics: &dyn LayoutMetrics,
+        now: Duration,
+    ) -> Result<ExternalDragPreview, DockError> {
+        let previous = self.external_drag.take();
+        self.tree.persistent_surface(surface)?;
+        let empty_frozen = BTreeMap::new();
+        let layout = solve_surface(
+            &self.tree,
+            &self.policy,
+            &self.config,
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+            &empty_frozen,
+        )?;
+        let viewport = DragViewport::from(&layout);
+        let mut dwell = previous
+            .filter(|drag| drag.viewport == viewport)
+            .and_then(|drag| drag.dwell);
+        let (target, mut overlay) = resolve_surface_drop(
+            &self.tree,
+            &self.policy,
+            &self.config,
+            &layout,
+            local_pos,
+            tab_slot,
+            None,
+            None,
+            true,
+        );
+        let next_timer =
+            update_dwell_timer(&self.tree, &self.config, &mut dwell, target, tab_slot, now);
+        let external_target = target.and_then(to_external_target);
+        overlay.is_external_drag = true;
+        self.external_drag = Some(ExternalDragState {
+            viewport,
+            target: external_target,
+            overlay: overlay.clone(),
+            dwell,
+        });
+        overlay.hovered_tab_dwell = dwell.map(DwellTimer::indicator);
+        Ok(ExternalDragPreview {
+            target: external_target,
+            overlay,
+            next_timer,
+        })
+    }
+
+    /// Clears any active external data drag overlay and returns the last resolved target.
+    pub fn clear_external_drag(&mut self) -> Option<crate::interaction::ExternalDropTarget> {
+        self.external_drag.take().and_then(|e| e.target)
+    }
+
+    pub(super) fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
+        let viewport = DragViewport::from(layout);
+        let (mut overlay, dwell) = if let Some(drag) = &self.active_drag
+            && drag.viewport == Some(viewport)
+        {
+            (drag.overlay.clone(), self.live_drag_dwell())
+        } else if let Some(ext) = &self.external_drag
+            && ext.viewport == viewport
+        {
+            (ext.overlay.clone(), self.live_external_dwell())
+        } else {
+            return None;
+        };
+        if let Some(gap) = &mut overlay.tab_gap {
+            if !layout.has_visible_tab_header(gap.tabs_node) {
+                return Some(SolvedOverlay {
+                    drop_allowed: false,
+                    is_external_drag: overlay.is_external_drag,
+                    ..SolvedOverlay::default()
+                });
+            }
+            if let Some(header) = layout
+                .all_tabs()
+                .find(|tabs| tabs.node == gap.tabs_node)
+                .and_then(|tabs| tabs.header_bounds)
+            {
+                gap.header_bounds = header;
+            }
+        }
+        overlay.hovered_tab_dwell = dwell
+            .filter(|(_, timer)| layout.has_visible_tab_header(timer.tabs_node))
+            .map(|(_, timer)| timer.indicator());
+        Some(overlay)
+    }
+
+    pub(super) fn discard_drop_target(&mut self, surface: SurfaceId) {
+        self.revalidate_drag_targets(surface, None);
+    }
+
+    pub(super) fn revalidate_drag_targets(
+        &mut self,
+        surface: SurfaceId,
+        dwell_tabs: Option<NodeId>,
+    ) {
+        let retained_gap = dwell_tabs.filter(|&node| {
+            tab_header_enabled(&self.tree, &self.policy, node, self.zoomed(surface))
+                && self.focusable_tabs_nodes(surface).contains(&node)
+        });
+        let keep_gap = |overlay: &SolvedOverlay, source| {
+            retained_gap.is_some_and(|node| {
+                overlay.tab_gap.is_some_and(|gap| gap.tabs_node == node)
+                    && can_drop_into_tab_gap(&self.tree, &self.policy, source, node)
+            })
+        };
+        if let Some(drag) = &mut self.active_drag
+            && drag.viewport.is_some_and(|v| v.surface == surface)
+        {
+            if keep_gap(&drag.overlay, Some(drag.source)) {
+                drag.dwell = None;
+            } else {
+                drag.invalidate_target();
+            }
+        }
+        if let Some(drag) = &mut self.external_drag
+            && drag.viewport.surface == surface
+        {
+            if keep_gap(&drag.overlay, None) {
+                drag.dwell = None;
+            } else {
+                drag.invalidate_target();
+            }
+        }
+    }
+
+    fn commit_node_drop(
+        &mut self,
+        source: DragSource,
+        surface: SurfaceId,
+        node: NodeId,
+        zone: DropZone,
+        index: Option<usize>,
+        merge_tabs: bool,
+    ) -> Result<DragCommitOutcome, DockError> {
+        self.validate_node_drop(surface, node)?;
+        self.validate_dock_target(source, node, zone)?;
+        let staged = self.stage_source_move_into_node(source, node, zone, index, merge_tabs)?;
+        let exit_zoom = match self.zoomed(surface) {
+            Some(ZoomTarget::Item(_)) => true,
+            Some(ZoomTarget::Node(target)) => target == node && zone != DropZone::Center,
+            _ => false,
+        };
+        if exit_zoom {
+            let moved_items = collect_source_items(&self.tree, source);
+            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
+        } else {
+            self.commit_structural_edit(staged)?;
+        }
+        self.bump_layout_version();
+        Ok(DragCommitOutcome::Docked)
+    }
+
+    pub(super) fn stage_source_move_into_node(
+        &self,
+        source: DragSource,
+        node: NodeId,
+        zone: DropZone,
+        index: Option<usize>,
+        merge_tabs: bool,
+    ) -> Result<WorkspaceTree, DockError> {
+        let mut staged = self.committed_tree_clone();
+        let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
+        let wrap_pane = !matches!(source, DragSource::Pane(_));
+        staged.dock_node_into_target(payload, title, node, zone, index, merge_tabs, wrap_pane)?;
+        Ok(staged)
+    }
+
+    fn validate_node_drop(&self, surface: SurfaceId, node: NodeId) -> Result<(), DockError> {
+        let target = self.tree.persistent_surface(surface)?;
+        if !WorkspaceTree::surface_roots(target).any(|id| self.tree.root_contains_node(id, node)) {
+            return Err(DockError::UnknownNode(node));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_center_drop(&self, node: NodeId) -> Result<(), DockError> {
+        if !matches!(
+            self.tree.nodes.get(&node).map(|n| &n.kind),
+            Some(NodeKind::Pane { .. } | NodeKind::Tabs { .. } | NodeKind::Grid { .. })
+        ) {
+            return Err(DockError::InvalidMove(
+                "center drop requires a Tabs, Pane, or Grid target",
+            ));
+        }
+        if !crate::interaction::can_drop_at_center(&self.tree, &self.policy, node) {
+            return Err(DockError::PolicyRejected("policy forbids center drop"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_split_drop(&self, node: NodeId) -> Result<(), DockError> {
+        if !crate::interaction::can_split_node(&self.tree, &self.policy, node) {
+            return Err(DockError::PolicyRejected("policy forbids split drop"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_dock_target(
+        &self,
+        source: DragSource,
+        node: NodeId,
+        zone: DropZone,
+    ) -> Result<(), DockError> {
+        self.validate_class_affinity(source, node)?;
+        if zone == DropZone::Center {
+            self.validate_center_drop(node)
+        } else {
+            self.validate_split_drop(node)
+        }
+    }
+
+    pub(super) fn validate_class_affinity(
+        &self,
+        source: DragSource,
+        node: NodeId,
+    ) -> Result<(), DockError> {
+        if !crate::interaction::can_dock_source_onto_node(
+            &self.tree,
+            &self.policy,
+            Some(source),
+            node,
+        ) {
+            return Err(DockError::PolicyRejected(
+                "docking class affinity forbids dropping here",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_root_class_affinity(
+        &self,
+        source: DragSource,
+        root: RootId,
+    ) -> Result<(), DockError> {
+        if !crate::interaction::can_dock_source_onto_root(
+            &self.tree,
+            &self.policy,
+            Some(source),
+            root,
+        ) {
+            return Err(DockError::PolicyRejected(
+                "docking class affinity forbids dropping on this root",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_drag_source(&self, source: DragSource) -> Result<SurfaceId, DockError> {
+        self.validate_docking()?;
+        let surface = match source {
+            DragSource::Pane(node) => {
+                if !matches!(
+                    self.tree.nodes.get(&node).map(|n| &n.kind),
+                    Some(NodeKind::Pane { .. })
+                ) {
+                    return Err(DockError::UnknownNode(node));
+                }
+                self.surface_of_node(node)?
+            }
+            DragSource::Tab { tabs, key } => {
+                let Some(NodeKind::Tabs { children, .. }) =
+                    self.tree.nodes.get(&tabs).map(|n| &n.kind)
+                else {
+                    return Err(DockError::UnknownNode(tabs));
+                };
+                if !children.iter().any(|entry| entry.key == key) {
+                    return Err(DockError::InvalidLayout("dragged tab key not in container"));
+                }
+                self.surface_of_node(tabs)?
+            }
+            DragSource::Tabs(node) => {
+                if !matches!(
+                    self.tree.nodes.get(&node).map(|n| &n.kind),
+                    Some(NodeKind::Tabs { .. })
+                ) {
+                    return Err(DockError::UnknownNode(node));
+                }
+                self.surface_of_node(node)?
+            }
+            DragSource::Root(root) => self
+                .tree
+                .surfaces
+                .values()
+                .find(|s| WorkspaceTree::surface_roots(s).any(|id| id == root))
+                .map(|s| s.id)
+                .ok_or(DockError::UnknownRoot(root))?,
+            DragSource::Floating(floating) => self
+                .tree
+                .surfaces
+                .values()
+                .find(|s| s.contained.iter().any(|f| f.id == floating))
+                .map(|s| s.id)
+                .ok_or(DockError::UnknownFloating(floating))?,
+        };
+        self.tree.persistent_surface(surface)?;
+        if !can_drag_source(&self.tree, &self.policy, source) {
+            return Err(DockError::PolicyRejected("item is not draggable"));
+        }
+        Ok(surface)
+    }
+
+    pub(super) fn detach_drag_source_from(
+        tree: &mut WorkspaceTree,
+        source: DragSource,
+    ) -> Result<(NodeId, Option<String>), DockError> {
+        match source {
+            DragSource::Pane(node) | DragSource::Tabs(node) => {
+                if !tree.nodes.contains_key(&node) {
+                    return Err(DockError::UnknownNode(node));
+                }
+                tree.detach_node_from_parent(node)?;
+                Ok((node, None))
+            }
+            DragSource::Tab { key, .. } => tree.detach_tab_key(key),
+            DragSource::Root(root_id) => {
+                let root = tree
+                    .roots
+                    .get(&root_id)
+                    .ok_or(DockError::UnknownRoot(root_id))?;
+                let node = root.node;
+                let title = tree.layout_title_for_root_payload(node, root.title.clone());
+                tree.detach_node_from_parent(node)?;
+                Ok((node, title))
+            }
+            DragSource::Floating(fid) => {
+                let root_id = tree
+                    .surfaces
+                    .values()
+                    .flat_map(|s| s.contained.iter())
+                    .find(|f| f.id == fid)
+                    .map(|f| f.root)
+                    .ok_or(DockError::UnknownFloating(fid))?;
+                let root = tree
+                    .roots
+                    .get(&root_id)
+                    .ok_or(DockError::UnknownRoot(root_id))?;
+                let node = root.node;
+                let title = tree.layout_title_for_root_payload(node, root.title.clone());
+                tree.detach_node_from_parent(node)?;
+                Ok((node, title))
+            }
+        }
+    }
+}
