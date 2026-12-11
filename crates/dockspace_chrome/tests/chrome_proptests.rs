@@ -175,7 +175,7 @@ proptest! {
                 let close = if can_close || reserve_close_slot { config.close_button_extent } else { 0.0 };
                 let width = (label_width + config.tab_horizontal_padding + close)
                     .clamp(config.min_tab_width, config.max_tab_width);
-                let width = if visible_count == 1 { width.min(header_w) } else { width };
+                let width = if visible_count == 1 { width.min(header.width()) } else { width };
                 midpoints.push((ordinal, start + width * 0.5));
                 start += width + config.spacing;
             }
