@@ -15,7 +15,7 @@ Official [`egui`](https://crates.io/crates/egui) / `eframe` adapter for [`docksp
 | Mode | Setup | What you get |
 | --- | --- | --- |
 | **Standard `egui` / `eframe` (default)** | `egui_dockspace` (default features) | Full single-window docking (5-way compass guides, N-ary splits, 2×2+ shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers with labeled rails, nested layout tabs, temporary zoom, contained floating windows with Z-order occlusion, 8-way edge resize, and draggable internal splitters/4-way junctions, `Shift` float polarity, vector chrome icons, keyboard- and wheel-accessible overflow menus, panel actions menus, `arm_pane_drag` & external data drag, active-gesture scroll/zoom blocking, `empty_central_ui` / `empty_surface_ui`, spring motion, Schema v4 flat-arena persistence, `wasm32` support) **plus** programmatic multi-window OS Pop-Out & one-click `Dock Back` via `egui::Context::show_viewport_immediate` |
-| **Live OS tear-off (`feature = "native-multiview"`)** | Enable `native-multiview` + implement `NativeViewportHandles` | Adds live desktop drag tear-off with real-time single-panel preview (`PaneViewer::provisional_preview_ui`), cross-window docking, foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`. Works directly with **`winit` + `egui-winit`**, or with `eframe 0.38` via the optional ~85-line (`+83/-2`) [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch) |
+| **Live OS tear-off (`feature = "native-multiview"`)** | Enable `native-multiview` + implement `NativeViewportHandles` | Adds live desktop drag tear-off with real-time single-panel preview (`PaneViewer::provisional_preview_ui`), cross-window docking, foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`. Works directly with **`winit` + `egui-winit`**, or with `eframe 0.38` via the optional [`patches/eframe-0.38-viewport-handles.patch`](../../patches/eframe-0.38-viewport-handles.patch) |
 
 ## Quick start (`eframe 0.38`)
 
@@ -50,11 +50,14 @@ impl PaneViewer for MyViewer {
 
 // Inside `eframe::App::ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame)`:
 // workspace.show(ui, &mut viewer);
+
+// Inside `eframe::App::logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)`:
+// workspace.handle_primary_viewport_close_request(ctx, &mut viewer);
 ```
 
 ## Key capabilities
 
-- **Pop-Out lifecycle.** `PopOutCloseBehavior::CloseWithMain` (default) cascades `ViewportCommand::Close` when the main viewport closes. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` focus the native viewport or raise the embedded window. `PaneViewer::on_focus` can give the affected pane's keyboard focus to a widget after it mounts.
+- **Pop-Out lifecycle.** Call `handle_primary_viewport_close_request` from the primary viewport's `eframe::App::logic`. With `PopOutCloseBehavior::CloseWithMain` (default), the workspace collects close approvals for the primary surface and every pop-out together. Pending confirmations and vetoes cancel the OS close request. Present `pending_close_plans()` and call `resolve_close` for deferred decisions. The final approval commits the close cascade and resumes root shutdown. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` focus the native viewport or raise the embedded window. `PaneViewer::on_focus` can give the affected pane's keyboard focus to a widget after it mounts. `on_primary_viewport_closing` remains available for already accepted shutdowns.
 - **Custom drag & external data drops**: call `arm_pane_drag` from custom bare-pane headers, or bracket external drag-and-drop gestures with `begin_external_drag` / `last_external_drop_target` / `finish_external_drag` to project live 5-way docking guides without mutating workspace topology.
 - **Tabs and focus.** Only one workspace per viewport owns the keyboard and shows the focused accent. A pointer press or programmatic item activation can transfer ownership. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the focused container. `Ctrl+W` (or `⌘W` on macOS) closes the active tab when egui does not need keyboard input.
 - **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Use `↑` and `↓` to navigate, `Enter` to apply an action, and `Esc` to return focus. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
@@ -72,7 +75,7 @@ Default features (`motion`, `serde`) are `wasm32-unknown-unknown`-ready out of t
 
 ## Running the optional patched `eframe` live-tear-off demo
 
-See [`integration/eframe-multiview-demo/README.md`](../../integration/eframe-multiview-demo/README.md) and [`scripts/apply_eframe_patch.py`](../../scripts/apply_eframe_patch.py) to apply the minimal ~85-line `Frame::viewport_window(ViewportId)` patch locally without touching this repository's `Cargo.lock`.
+See [`integration/eframe-multiview-demo/README.md`](../../integration/eframe-multiview-demo/README.md) and [`scripts/apply_eframe_patch.py`](../../scripts/apply_eframe_patch.py) to apply the optional scoped `Frame::with_viewport_window(ViewportId, callback)` patch locally without touching this repository's `Cargo.lock`.
 
 ## License
 

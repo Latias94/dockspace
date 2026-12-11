@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::num::NonZeroUsize;
@@ -1145,15 +1147,7 @@ impl Workbench<'_> {
     }
 
     fn title_grab(&self, float: &SolvedFloating) -> Option<Pos2> {
-        let title = float.title_bounds;
-        // Use the label band, away from both the resize handles and trailing action icons.
-        let drag = LogicalRect::new(
-            title.x() + 8.0,
-            title.y() + 7.0,
-            (title.width() - 88.0).max(1.0),
-            (title.height() - 14.0).max(1.0),
-        )
-        .unwrap();
+        let drag = support::floating_title_grip(float, self.ws.direction())?;
         self.hit_point(drag, Some(float.id), |_| true)
     }
 
@@ -1193,6 +1187,17 @@ impl Workbench<'_> {
             .key
             .item()
             .filter(|&item| item != PINNED && item != UNSAVED);
+        if button == PointerButton::Primary
+            && self
+                .tab_items(tab.key)
+                .into_iter()
+                .any(|item| self.viewer.is_dirty(item))
+        {
+            self.move_to(pos, Modifiers::NONE);
+            for _ in 0..8 {
+                self.frame([], Modifiers::NONE);
+            }
+        }
         self.click(pos, button);
         self.viewer.synchronous_close = None;
     }
@@ -2040,7 +2045,14 @@ impl Workbench<'_> {
             if tab.close.is_some() {
                 add_tab(Kind::CloseButton);
             }
-            if self.tabs(tab.node).members.len() > 1 {
+            if self
+                .tabs(tab.node)
+                .members
+                .iter()
+                .filter(|member| member.visible)
+                .nth(1)
+                .is_some()
+            {
                 add_tab(Kind::NextTab);
                 add_tab(Kind::PreviousTab);
             }

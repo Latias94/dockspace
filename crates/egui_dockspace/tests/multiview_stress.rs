@@ -2197,6 +2197,8 @@ mod native {
             assert_eq!(host.builders[&viewport].mouse_passthrough, Some(true));
             assert_eq!(host.builders[&viewport].active, Some(false));
             assert_eq!(host.builders[&viewport].visible, Some(visible));
+            assert_eq!(host.builders[&viewport].position.is_none(), configured);
+            assert_eq!(host.builders[&viewport].inner_size.is_none(), configured);
             let updates = host
                 .native
                 .previews

@@ -12,7 +12,7 @@ use dockspace::{
     DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope, ItemId,
     LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, MonitorWorkArea, NodeId, PhysicalPoint,
     PhysicalRect, ResizeEdge, RootId, ScaleFactor, SurfaceId, SurfaceKind, TabKey,
-    ViewportSnapshot, ZoomTarget,
+    ViewportCoordinateSpace, ViewportPlacement, ViewportSnapshot, ViewportWindowState, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
@@ -25,6 +25,7 @@ use egui_dockspace::{EguiDockStyle, EguiDockWorkspace, PaneViewer, PopOutCloseBe
 struct TestViewer {
     titles: BTreeMap<ItemId, String>,
     dirty: BTreeSet<ItemId>,
+    veto_close: BTreeSet<ItemId>,
     non_closable: BTreeSet<ItemId>,
     non_zoomable: BTreeSet<ItemId>,
     sizing: BTreeMap<ItemId, dockspace::PaneSizing>,
@@ -50,6 +51,7 @@ impl TestViewer {
         Self {
             titles,
             dirty: BTreeSet::new(),
+            veto_close: BTreeSet::new(),
             non_closable: BTreeSet::new(),
             non_zoomable: BTreeSet::new(),
             sizing: BTreeMap::new(),
@@ -145,6 +147,9 @@ impl PaneViewer for TestViewer {
     }
 
     fn on_close_request(&mut self, item: ItemId, token: CloseToken) -> Option<CloseDecision> {
+        if self.veto_close.contains(&item) {
+            return Some(CloseDecision::Veto);
+        }
         if self.dirty.contains(&item) {
             self.pending_tokens.push((item, token));
             None
@@ -160,6 +165,7 @@ impl PaneViewer for TestViewer {
 struct HeadlessHarness {
     ctx: Context,
     screen: Rect,
+    monitor_size: Option<Vec2>,
     time: f64,
 }
 
@@ -168,6 +174,7 @@ impl HeadlessHarness {
         Self {
             ctx: Context::default(),
             screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height)),
+            monitor_size: None,
             time: 0.0,
         }
     }
@@ -206,6 +213,7 @@ impl HeadlessHarness {
             root_vp.outer_rect = Some(self.screen);
             root_vp.focused = Some(true);
             root_vp.native_pixels_per_point = Some(1.0);
+            root_vp.monitor_size = self.monitor_size;
         }
         let mut out = self.ctx.run_ui(input, |ui| {
             egui::CentralPanel::default()
@@ -653,6 +661,204 @@ fn keyboard_cycles_and_closes_tabs_in_the_focused_container() {
 }
 
 #[test]
+fn regression_dirty_selected_tab_requires_a_previously_painted_close() {
+    let dirty = ItemId::const_new::<1>();
+    let other = ItemId::const_new::<2>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([dirty, other])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(dirty, "Unsaved"), (other, "Other")]);
+    viewer.dirty.insert(dirty);
+    let mut h = HeadlessHarness::new(760.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    let dot = tab_close_center(&ws, MAIN_SURFACE, node, TabKey::Item(dirty));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(dot),
+            primary_button(dot, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(ws.dockspace().active_items(MAIN_SURFACE), [dirty]);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(dot, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    for _ in 0..10 {
+        h.step_idle(&mut ws, &mut viewer);
+    }
+    h.click(&mut ws, &mut viewer, dot);
+    assert!(!ws.dockspace().is_item_open(dirty));
+}
+
+#[test]
+fn regression_layout_tab_uses_descendant_dirty_state_and_full_truncated_title() {
+    let editor = ItemId::const_new::<1>();
+    let baseline = ItemId::const_new::<2>();
+    let unsaved = ItemId::const_new::<3>();
+    let title = "Compare Split with a very long title that exceeds the maximum tab width";
+    let layout = DockLayout::single(
+        DockNode::central_composed_tabs([
+            editor.into(),
+            DockNode::tabs([baseline, unsaved]).named_tab(title),
+        ])
+        .with_selected(1),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    let mut viewer = TestViewer::new(&[
+        (editor, "Editor"),
+        (baseline, "Baseline"),
+        (unsaved, "Unsaved"),
+    ]);
+    viewer.dirty.insert(unsaved);
+    let mut h = HeadlessHarness::new(760.0, 500.0);
+    h.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+        style.spacing.tooltip_width = 740.0;
+    });
+    let out = h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(viewer.rendered_items, [baseline]);
+    let tabs = &main_tree(&ws).tabs[0];
+    let (node, key) = (tabs.node, tabs.selected.unwrap());
+    let dot = tab_close_center(&ws, MAIN_SURFACE, node, key);
+    assert!(
+        out.shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
+        if circle.center.distance(dot) < 0.1 && circle.fill == style.dirty_indicator_color))
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(dot),
+            primary_button(dot, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(ws.dockspace().is_item_open(unsaved));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(dot, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+
+    let body = tab_body_center(&ws, MAIN_SURFACE, node, key);
+    // Egui suppresses tooltips for pointer motion occurring immediately after a click.
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.2);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(body)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let mut tooltip = false;
+    for _ in 0..12 {
+        let out = h.step_idle(&mut ws, &mut viewer);
+        tooltip |= out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == title)).count() >= 2;
+    }
+    assert!(tooltip, "the tooltip must contain the entire layout title");
+}
+
+#[test]
+fn regression_ctrl_tab_walks_to_the_nearest_switchable_ancestor() {
+    let editor = ItemId::const_new::<1>();
+    let baseline = ItemId::const_new::<2>();
+    let candidate = ItemId::const_new::<3>();
+    let hidden = ItemId::const_new::<4>();
+    let compare = DockNode::equal_split(
+        Axis::Horizontal,
+        [
+            DockNode::tabs([baseline, hidden]),
+            DockNode::tabs([candidate]),
+        ],
+    )
+    .unwrap();
+    let layout = DockLayout::single(
+        DockNode::central_composed_tabs([editor.into(), compare.named_tab("Compare Split")])
+            .with_selected(1),
+    )
+    .with_hidden_items([hidden]);
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (editor, "Editor"),
+        (baseline, "Baseline"),
+        (candidate, "Candidate"),
+        (hidden, "Hidden"),
+    ]);
+    let mut h = HeadlessHarness::new(760.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let inner = ws.dockspace().item_location(baseline).unwrap().node;
+    let outer = ws.dockspace().item_location(editor).unwrap().node;
+    let compare = ws.dockspace().tabs_members(outer).unwrap()[1].key;
+    for modifiers in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+        ws.dockspace_mut().activate_item(baseline).unwrap();
+        h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(
+            ws.dockspace()
+                .tabs_members(inner)
+                .unwrap()
+                .iter()
+                .filter(|m| m.visible)
+                .count(),
+            1
+        );
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![key_press(Key::Tab, modifiers)],
+            modifiers,
+            0.016,
+        );
+        assert_eq!(main_tree(&ws).tabs[0].selected, Some(TabKey::Item(editor)));
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![key_press(Key::Tab, modifiers)],
+            modifiers,
+            0.016,
+        );
+        assert_eq!(main_tree(&ws).tabs[0].selected, Some(compare));
+    }
+
+    ws.dockspace_mut()
+        .set_item_visibility(editor, false)
+        .unwrap();
+    ws.dockspace_mut().activate_item(baseline).unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    h.frame(
+        vec![key_press(Key::Tab, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+        |ui| {
+            ws.show(ui, &mut viewer);
+            assert!(ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Key { key: Key::Tab, .. }))
+            }));
+        },
+    );
+}
+
+#[test]
 fn ctrl_w_respects_text_editor_focus_but_ctrl_tab_still_switches_tabs() {
     let editor = ItemId::const_new::<1>();
     let other = ItemId::const_new::<2>();
@@ -875,6 +1081,210 @@ fn keyboard_close_rebuilds_chrome_after_viewer_deregisters_item() {
     assert_eq!(viewer.rendered_items, [staying]);
     assert!(text_center(&output, "Closing").is_none());
     assert!(text_center(&output, "Staying").is_some());
+}
+
+fn floating_title_fixture(
+    direction: LayoutDirection,
+    bare: bool,
+    x: f64,
+) -> (EguiDockWorkspace, TestViewer, HeadlessHarness) {
+    let main = ItemId::const_new::<1>();
+    let floating = ItemId::const_new::<2>();
+    let node = if bare {
+        DockNode::pane(floating)
+    } else {
+        DockNode::tabs([floating])
+    };
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), node),
+        LogicalRect::new(x, 80.0, 360.0, 260.0).unwrap(),
+    ))])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    ws.set_direction(direction);
+    let mut viewer = TestViewer::new(&[(main, "Main"), (floating, "Floating editor")]);
+    viewer.dirty.insert(floating);
+    (ws, viewer, HeadlessHarness::new(800.0, 520.0))
+}
+
+fn visible_floating_title(ws: &EguiDockWorkspace) -> LogicalRect {
+    let frame = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+    frame.title_bounds.intersect(frame.clip_bounds).unwrap()
+}
+
+#[test]
+fn regression_clipped_floating_titlebar_mirrors_and_keeps_actions_reachable() {
+    let floating = ItemId::const_new::<2>();
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        for (offset, effect) in [(10.0, "close"), (50.0, "pop out"), (70.0, "dock back")] {
+            let (mut ws, mut viewer, mut h) = floating_title_fixture(direction, false, 620.0);
+            h.step_idle(&mut ws, &mut viewer);
+            let title = visible_floating_title(&ws);
+            assert!(title.width() < 190.0 && title.width() > 115.0);
+            let target = Pos2::new(
+                match direction {
+                    LayoutDirection::Ltr => (title.max().x() - offset) as f32,
+                    LayoutDirection::Rtl => (title.x() + offset) as f32,
+                },
+                title.center().y() as f32,
+            );
+            h.click(&mut ws, &mut viewer, target);
+            let location = ws.dockspace().item_location(floating);
+            match effect {
+                "close" => assert!(location.is_none(), "{direction:?} {effect}"),
+                "pop out" => assert_ne!(
+                    location.unwrap().surface,
+                    MAIN_SURFACE,
+                    "{direction:?} {effect}"
+                ),
+                _ => assert_eq!(location.unwrap().floating, None, "{direction:?} {effect}"),
+            }
+        }
+
+        let (mut ws, mut viewer, mut h) = floating_title_fixture(direction, false, 752.0);
+        h.step_idle(&mut ws, &mut viewer);
+        let title = visible_floating_title(&ws);
+        assert!(title.width() < 50.0);
+        let y = title.center().y() as f32;
+        let (grip, menu) = match direction {
+            LayoutDirection::Ltr => ((title.x() + 12.0) as f32, (title.max().x() - 10.0) as f32),
+            LayoutDirection::Rtl => ((title.max().x() - 12.0) as f32, (title.x() + 10.0) as f32),
+        };
+        let grip = Pos2::new(grip, y);
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerMoved(grip)],
+            Modifiers::NONE,
+            0.016,
+        );
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![primary_button(grip, true, Modifiers::NONE)],
+            Modifiers::NONE,
+            0.016,
+        );
+        let moved = grip - Vec2::X * 10.0;
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerMoved(moved)],
+            Modifiers::NONE,
+            0.016,
+        );
+        assert!(ws.dockspace().is_resizing(), "{direction:?} grip");
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerButton {
+                pos: grip,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            0.016,
+        );
+        h.step_idle(&mut ws, &mut viewer);
+        h.click(&mut ws, &mut viewer, Pos2::new(menu, y));
+        let out = h.step_idle(&mut ws, &mut viewer);
+        for label in ["Dock Back", "Pop Out to OS Window", "Close"] {
+            assert!(
+                text_center(&out, label).is_some(),
+                "{direction:?} fallback menu needs {label}"
+            );
+        }
+        h.click(
+            &mut ws,
+            &mut viewer,
+            text_center(&out, "Dock Back").unwrap(),
+        );
+        assert!(
+            ws.dockspace()
+                .item_location(floating)
+                .unwrap()
+                .floating
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn regression_bare_floating_pane_has_dirty_dot_menu_and_secondary_click() {
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let (mut ws, mut viewer, mut h) = floating_title_fixture(direction, true, 90.0);
+        let style = EguiDockStyle::default();
+        ws.set_style(style.clone());
+        let out = h.step_idle(&mut ws, &mut viewer);
+        let title = visible_floating_title(&ws);
+        let title_y = title.center().y() as f32;
+        let mut dots = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Circle(dot) if (dot.center.y - title_y).abs() < 0.1 => Some(dot),
+            _ => None,
+        });
+        let dirty = dots
+            .clone()
+            .find(|dot| dot.fill == style.dirty_indicator_color)
+            .expect("dirty title dot");
+        let ellipsis = dots
+            .by_ref()
+            .filter(|dot| (dot.radius - 1.05).abs() < 0.01)
+            .map(|dot| dot.center)
+            .nth(1)
+            .expect("title actions");
+        assert_eq!(
+            dirty.center.x < ellipsis.x,
+            direction == LayoutDirection::Ltr
+        );
+        h.click(&mut ws, &mut viewer, ellipsis);
+        let out = h.step_idle(&mut ws, &mut viewer);
+        assert!(text_center(&out, "Dock Back").is_some());
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![key_press(Key::Escape, Modifiers::NONE)],
+            Modifiers::NONE,
+            0.016,
+        );
+
+        let grip = rect_center(title);
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![
+                Event::PointerMoved(grip),
+                Event::PointerButton {
+                    pos: grip,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+            0.016,
+        );
+        let out = h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerButton {
+                pos: grip,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+            0.016,
+        );
+        assert!(text_center(&out, "Dock Back").is_some());
+        h.click(&mut ws, &mut viewer, text_center(&out, "Close").unwrap());
+        assert!(!ws.dockspace().is_item_open(ItemId::const_new::<2>()));
+    }
 }
 
 #[test]
@@ -1674,6 +2084,411 @@ fn tab_selection_close_button_and_middle_click_close() {
     assert!(ws.dockspace().is_item_open(a));
 }
 
+fn primary_close_fixture() -> (EguiDockWorkspace, TestViewer, HeadlessHarness) {
+    let main = ItemId::const_new::<1>();
+    let first = ItemId::const_new::<2>();
+    let second = ItemId::const_new::<3>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main])),
+        ),
+        DockSurface::new(
+            SurfaceId::const_new::<2>(),
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([first])),
+        ),
+        DockSurface::new(
+            SurfaceId::const_new::<3>(),
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([second])),
+        ),
+    ])
+    .unwrap();
+    let policy = DockPolicy::default()
+        .with_item_rule(
+            first,
+            dockspace::ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+        )
+        .with_item_rule(
+            second,
+            dockspace::ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+        );
+    let mut ws = EguiDockWorkspace::new(layout, policy).unwrap();
+    let mut viewer =
+        TestViewer::new(&[(main, "Main"), (first, "Unsaved A"), (second, "Unsaved B")]);
+    viewer.dirty.extend([first, second]);
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        mock_child_viewport(ctx, viewport, rect, rect);
+    });
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    h.ctx.set_embed_viewports(false);
+    h.step_idle(&mut ws, &mut viewer);
+    (ws, viewer, h)
+}
+
+fn primary_close_logic(
+    h: &mut HeadlessHarness,
+    ws: &mut EguiDockWorkspace,
+    viewer: &mut TestViewer,
+    requested: bool,
+) -> (bool, egui::LogicOutput) {
+    h.time += 0.016;
+    let mut input = RawInput {
+        time: Some(h.time),
+        screen_rect: Some(h.screen),
+        ..Default::default()
+    };
+    if requested {
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+    }
+    let mut accepted = false;
+    let out = h.ctx.run_logic(&input, |ctx| {
+        accepted = ws.handle_primary_viewport_close_request(ctx, viewer);
+    });
+    (accepted, out)
+}
+
+fn assert_primary_close_cancelled(out: &egui::LogicOutput, children: &[ViewportId]) {
+    assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::CancelClose));
+    for child in children {
+        assert!(
+            !out.viewport_commands
+                .get(child)
+                .is_some_and(|commands| commands.contains(&ViewportCommand::Close))
+        );
+    }
+}
+
+#[test]
+fn regression_primary_close_waits_for_all_pop_out_confirmations_and_can_retry() {
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    let items = [
+        ItemId::const_new::<1>(),
+        ItemId::const_new::<2>(),
+        ItemId::const_new::<3>(),
+    ];
+    let children = [
+        ws.viewport_id(SurfaceId::const_new::<2>()),
+        ws.viewport_id(SurfaceId::const_new::<3>()),
+    ];
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    let tokens = viewer.pending_tokens.clone();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(ws.pending_close_plans().len(), 2);
+    assert!(items.iter().all(|&item| ws.dockspace().is_item_open(item)));
+    // Repeated OS close requests keep the same confirmation plans and windows alive.
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert_eq!(viewer.pending_tokens, tokens);
+    assert!(matches!(
+        ws.resolve_close(tokens[0].1, CloseDecision::Approve, &viewer),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert_eq!(ws.pending_close_plans().len(), 1);
+    assert!(items.iter().all(|&item| ws.dockspace().is_item_open(item)));
+    assert_eq!(
+        ws.resolve_close(tokens[0].1, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert!(matches!(
+        ws.resolve_close(tokens[1].1, CloseDecision::Veto, &viewer),
+        CloseResolution::Cancelled { .. }
+    ));
+    assert_eq!(ws.pending_close_plans(), []);
+    assert!(items.iter().all(|&item| ws.dockspace().is_item_open(item)));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().surfaces().len(), 3);
+
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert_eq!(viewer.pending_tokens.len(), 4);
+    assert_ne!(viewer.pending_tokens[2].1, tokens[0].1);
+    let first = viewer.pending_tokens[2].1;
+    let last = viewer.pending_tokens[3].1;
+    assert!(matches!(
+        ws.resolve_close(first, CloseDecision::Approve, &viewer),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert!(items.iter().all(|&item| ws.dockspace().is_item_open(item)));
+    let CloseResolution::Completed { closed_items, .. } =
+        ws.resolve_close(last, CloseDecision::Approve, &viewer)
+    else {
+        panic!("the last approval must complete the cascade");
+    };
+    assert_eq!(closed_items, items);
+    assert_eq!(ws.dockspace().surfaces(), [MAIN_SURFACE]);
+    let (_, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, false);
+    for viewport in std::iter::once(ViewportId::ROOT).chain(children) {
+        assert!(
+            out.viewport_commands[&viewport].contains(&ViewportCommand::Close),
+            "{viewport:?}"
+        );
+    }
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(accepted, "the resumed root close must be accepted");
+    assert!(
+        !out.viewport_commands
+            .get(&ViewportId::ROOT)
+            .is_some_and(|commands| commands.contains(&ViewportCommand::CancelClose))
+    );
+}
+
+#[test]
+fn regression_primary_close_respects_veto_disabled_and_live_viewer_permission() {
+    let first = ItemId::const_new::<2>();
+    let second = ItemId::const_new::<3>();
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    let original = ws.dockspace().to_layout();
+    let children = [
+        ws.viewport_id(SurfaceId::const_new::<2>()),
+        ws.viewport_id(SurfaceId::const_new::<3>()),
+    ];
+
+    viewer.veto_close.insert(second);
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(ws.dockspace().to_layout(), original);
+    viewer.veto_close.clear();
+
+    ws.dockspace_mut()
+        .policy_mut()
+        .item_rules
+        .get_mut(&second)
+        .unwrap()
+        .close = Some(ClosePolicy::Disabled);
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(ws.dockspace().to_layout(), original);
+    ws.dockspace_mut()
+        .policy_mut()
+        .item_rules
+        .get_mut(&second)
+        .unwrap()
+        .close = Some(ClosePolicy::Confirm);
+
+    viewer.non_closable.insert(second);
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert_eq!(ws.pending_close_plans(), []);
+    viewer.non_closable.clear();
+
+    // A permission change after confirmation was requested also cancels the entire cascade.
+    primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    let tokens = ws.pending_close_plans();
+    viewer.non_closable.insert(first);
+    let token = tokens[1].pending_items[0].token;
+    assert!(matches!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Cancelled { .. }
+    ));
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(ws.dockspace().to_layout(), original);
+    assert_eq!(
+        ws.resolve_close(
+            tokens[0].pending_items[0].token,
+            CloseDecision::Approve,
+            &viewer
+        ),
+        CloseResolution::Stale
+    );
+}
+
+#[test]
+fn regression_primary_close_adopts_existing_surface_plan_and_invalidates_stale_plans() {
+    let first = SurfaceId::const_new::<2>();
+    let second = SurfaceId::const_new::<3>();
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    ws.request_close(CloseScope::Surface(first), &mut viewer)
+        .unwrap();
+    let existing = ws.pending_close_plans()[0].clone();
+    primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert_eq!(viewer.pending_tokens.len(), 2);
+    assert_eq!(ws.pending_close_plans()[0], existing);
+    ws.dock_surface_back(second).unwrap();
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &[ws.viewport_id(first)]);
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(
+        ws.resolve_close(
+            existing.pending_items[0].token,
+            CloseDecision::Approve,
+            &viewer
+        ),
+        CloseResolution::Stale
+    );
+    assert!(ws.dockspace().is_item_open(ItemId::const_new::<2>()));
+    assert!(ws.dockspace().is_item_open(ItemId::const_new::<3>()));
+}
+
+#[test]
+fn regression_primary_close_keep_independent_excludes_child_policies() {
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    ws.set_pop_out_close_behavior(PopOutCloseBehavior::KeepIndependent);
+    let children = [
+        ws.viewport_id(SurfaceId::const_new::<2>()),
+        ws.viewport_id(SurfaceId::const_new::<3>()),
+    ];
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(accepted);
+    assert_eq!(viewer.pending_tokens, []);
+    assert_eq!(ws.dockspace().surfaces().len(), 3);
+    assert!(children.iter().all(|viewport| {
+        !out.viewport_commands
+            .get(viewport)
+            .is_some_and(|commands| commands.contains(&ViewportCommand::Close))
+    }));
+    assert!(
+        !out.viewport_commands
+            .get(&ViewportId::ROOT)
+            .is_some_and(|commands| commands.contains(&ViewportCommand::CancelClose))
+    );
+}
+
+#[test]
+fn regression_primary_close_supersedes_overlapping_item_confirmations() {
+    let main = ItemId::const_new::<1>();
+    let first = ItemId::const_new::<2>();
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    ws.request_close(CloseScope::Item(first), &mut viewer)
+        .unwrap();
+    let old_token = ws.pending_close_plans()[0].pending_items[0].token;
+    let (accepted, _) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    let plans = ws.pending_close_plans();
+    assert_eq!(plans.len(), 2);
+    assert!(
+        plans
+            .iter()
+            .all(|plan| matches!(plan.scope, CloseScope::Surface(_)))
+    );
+    assert_eq!(
+        ws.resolve_close(old_token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert_eq!(
+        ws.request_close(CloseScope::Item(main), &mut viewer)
+            .unwrap(),
+        dockspace::CloseOutcome::Vetoed
+    );
+    assert!(ws.dockspace().is_item_open(main));
+    assert!(ws.dockspace().is_item_open(first));
+    assert!(matches!(
+        ws.resolve_close(
+            plans[0].pending_items[0].token,
+            CloseDecision::Approve,
+            &viewer
+        ),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert!(matches!(
+        ws.resolve_close(
+            plans[1].pending_items[0].token,
+            CloseDecision::Approve,
+            &viewer
+        ),
+        CloseResolution::Completed { .. }
+    ));
+    assert_eq!(ws.dockspace().surfaces(), [MAIN_SURFACE]);
+}
+
+#[test]
+fn regression_primary_close_includes_primary_and_all_sync_approvals_in_the_batch() {
+    let items = [
+        ItemId::const_new::<1>(),
+        ItemId::const_new::<2>(),
+        ItemId::const_new::<3>(),
+        ItemId::const_new::<4>(),
+    ];
+    let pop = SurfaceId::const_new::<2>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([items[0], items[1]])),
+        ),
+        DockSurface::new(
+            pop,
+            DockRoot::new(
+                RootId::const_new::<2>(),
+                DockNode::tabs([items[2], items[3]]),
+            ),
+        ),
+    ])
+    .unwrap();
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
+        mock_child_viewport(ctx, viewport, rect, rect);
+    });
+    for defer in [true, false] {
+        let mut ws = EguiDockWorkspace::new(
+            layout.clone(),
+            DockPolicy::default().with_close(ClosePolicy::Confirm),
+        )
+        .unwrap();
+        let mut viewer = TestViewer::new(&[
+            (items[0], "Dirty Main"),
+            (items[1], "Clean Main"),
+            (items[2], "Dirty Child"),
+            (items[3], "Clean Child"),
+        ]);
+        if defer {
+            viewer.dirty.extend([items[0], items[2]]);
+        }
+        let mut h = HeadlessHarness::new(900.0, 650.0);
+        h.ctx.set_embed_viewports(false);
+        h.step_idle(&mut ws, &mut viewer);
+        let child = ws.viewport_id(pop);
+        let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+        if defer {
+            assert!(!accepted);
+            assert_primary_close_cancelled(&out, &[child]);
+            let plans = ws.pending_close_plans();
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[0].scope, CloseScope::Surface(MAIN_SURFACE));
+            assert_eq!(plans[1].scope, CloseScope::Surface(pop));
+            assert_eq!(plans[0].pending_items.len(), 1);
+            assert_eq!(plans[1].pending_items.len(), 1);
+            assert!(matches!(
+                ws.resolve_close(
+                    plans[0].pending_items[0].token,
+                    CloseDecision::Approve,
+                    &viewer
+                ),
+                CloseResolution::Waiting { remaining: 1, .. }
+            ));
+            assert!(items.iter().all(|&item| ws.dockspace().is_item_open(item)));
+            let result = ws.resolve_close(
+                plans[1].pending_items[0].token,
+                CloseDecision::Approve,
+                &viewer,
+            );
+            let CloseResolution::Completed { closed_items, .. } = result else {
+                panic!("expected completed primary cascade: {result:?}");
+            };
+            assert_eq!(closed_items, items);
+        } else {
+            assert!(accepted);
+            assert!(out.viewport_commands[&child].contains(&ViewportCommand::Close));
+        }
+        assert!(items.iter().all(|&item| !ws.dockspace().is_item_open(item)));
+        assert_eq!(ws.pending_close_plans(), []);
+    }
+}
+
 #[test]
 fn deferred_close_confirm_approve_and_veto() {
     let a = ItemId::const_new::<1>();
@@ -1689,6 +2504,15 @@ fn deferred_close_confirm_approve_and_veto() {
     let tabs_node = main_tree(&ws).tabs[0].node;
     let close_pos = tab_close_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(dirty));
 
+    // Reveal the close glyph before clicking the dirty tab's close slot.
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(close_pos)],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.2);
     // First click produces a pending ClosePlan without closing the dirty item.
     h.click(&mut ws, &mut viewer, close_pos);
     h.step_idle(&mut ws, &mut viewer);
@@ -3871,19 +4695,35 @@ fn text_center(output: &FullOutput, label: &str) -> Option<Pos2> {
 
 fn mock_child_viewport(
     ctx: &Context,
-    mut viewport: egui::ImmediateViewport<'_>,
+    viewport: egui::ImmediateViewport<'_>,
     inner: Rect,
     outer: Rect,
 ) {
+    mock_child_viewport_info(
+        ctx,
+        viewport,
+        inner.size(),
+        egui::ViewportInfo {
+            native_pixels_per_point: Some(1.0),
+            inner_rect: Some(inner),
+            outer_rect: Some(outer),
+            ..Default::default()
+        },
+    );
+}
+
+fn mock_child_viewport_info(
+    ctx: &Context,
+    mut viewport: egui::ImmediateViewport<'_>,
+    size: Vec2,
+    info: egui::ViewportInfo,
+) {
     let mut input = RawInput {
         viewport_id: viewport.ids.this,
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, inner.size())),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
         ..Default::default()
     };
-    let info = input.viewports.entry(viewport.ids.this).or_default();
-    info.native_pixels_per_point = Some(1.0);
-    info.inner_rect = Some(inner);
-    info.outer_rect = Some(outer);
+    input.viewports.insert(viewport.ids.this, info);
     ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui))
         .textures_delta
         .clear();
@@ -4060,7 +4900,7 @@ fn pop_out_persists_outer_bounds_without_reissuing_inner_size() {
     let mut renamed = build_layout("Renamed");
     renamed.surfaces[1].viewport_placement = Some(dockspace::ViewportPlacement {
         bounds: PhysicalRect::new(60.0, 70.0, 650.0, 500.0).unwrap(),
-        coordinate_space: dockspace::ViewportCoordinateSpace::Logical,
+        coordinate_space: ViewportCoordinateSpace::Logical,
         scale_factor: 1.0,
         state: dockspace::ViewportWindowState::Normal,
     });
@@ -4075,6 +4915,516 @@ fn pop_out_persists_outer_bounds_without_reissuing_inner_size() {
             .iter()
             .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
     );
+}
+
+fn pop_out_placement_layout(placement: Option<ViewportPlacement>) -> DockLayout {
+    let mut pop = DockSurface::new(
+        SurfaceId::const_new::<2>(),
+        DockRoot::new(
+            RootId::const_new::<2>(),
+            DockNode::pane(ItemId::const_new::<2>()),
+        ),
+    );
+    pop.viewport_placement = placement;
+    DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::pane(ItemId::const_new::<1>())),
+        ),
+        pop,
+    ])
+    .unwrap()
+}
+
+#[test]
+fn regression_decorated_pop_out_reopen_corrects_outer_frame_once_and_clamps_offscreen() {
+    const MONITOR: Vec2 = Vec2::new(1280.0, 900.0);
+    const FRAME: Vec2 = Vec2::new(16.0, 36.0);
+    #[derive(Default)]
+    struct DecoratedWindow {
+        builder: egui::ViewportBuilder,
+        pos: Pos2,
+        inner_size: Vec2,
+        geometry_known: bool,
+        maximized: bool,
+    }
+    impl DecoratedWindow {
+        fn apply(&mut self, commands: &[ViewportCommand]) {
+            for command in commands {
+                match command {
+                    ViewportCommand::OuterPosition(pos) => self.pos = *pos,
+                    ViewportCommand::InnerSize(size) => self.inner_size = *size,
+                    ViewportCommand::Maximized(maximized) => self.maximized = *maximized,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let window = Arc::new(Mutex::new(DecoratedWindow::default()));
+    let renderer = Arc::clone(&window);
+    Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let (size, info) = {
+            let mut window = renderer.lock().unwrap();
+            let (commands, _) = window.builder.patch(viewport.builder.clone());
+            window.apply(&commands);
+            let (pos, size) = if window.maximized {
+                (Pos2::ZERO, MONITOR - FRAME)
+            } else {
+                (window.pos, window.inner_size)
+            };
+            let outer = Rect::from_min_size(pos, size + FRAME);
+            let inner = Rect::from_min_size(pos + Vec2::new(8.0, 28.0), size);
+            (
+                size,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(1.0),
+                    monitor_size: Some(MONITOR),
+                    outer_rect: window.geometry_known.then_some(outer),
+                    inner_rect: window.geometry_known.then_some(inner),
+                    maximized: Some(window.maximized),
+                    ..Default::default()
+                },
+            )
+        };
+        mock_child_viewport_info(ctx, viewport, size, info);
+    });
+    let pop = SurfaceId::const_new::<2>();
+    let mut viewer = TestViewer::new(&[
+        (ItemId::const_new::<1>(), "Main"),
+        (ItemId::const_new::<2>(), "Child"),
+    ]);
+    let expected_bounds = PhysicalRect::new(640.0, 0.0, 640.0, 480.0).unwrap();
+    for state in [ViewportWindowState::Normal, ViewportWindowState::Maximized] {
+        let mut saved = ViewportPlacement::logical(
+            PhysicalRect::new(3400.0, -900.0, 640.0, 480.0).unwrap(),
+            1.0,
+        )
+        .unwrap()
+        .with_state(state);
+        for _ in 0..3 {
+            // Each new workspace simulates reopening its persisted layout in a decorated OS window.
+            *window.lock().unwrap() = DecoratedWindow::default();
+            let mut ws = EguiDockWorkspace::new(
+                pop_out_placement_layout(Some(saved)),
+                DockPolicy::default(),
+            )
+            .unwrap();
+            let mut h = HeadlessHarness::new(900.0, 650.0);
+            h.monitor_size = Some(MONITOR);
+            h.ctx.set_embed_viewports(false);
+            let viewport = ws.viewport_id(pop);
+            let out = h.step_idle(&mut ws, &mut viewer);
+            let initial = &out.viewport_output[&viewport];
+            assert_eq!(initial.builder.position, Some(Pos2::new(640.0, 0.0)));
+            assert_eq!(initial.builder.inner_size, Some(Vec2::new(640.0, 480.0)));
+            assert_ne!(
+                initial.builder.maximized,
+                Some(true),
+                "normal bounds must be restored before maximizing"
+            );
+            assert!(!initial.commands.iter().any(is_placement_command));
+            assert_eq!(ws.dockspace().surface_viewport_placement(pop), Some(saved));
+
+            window.lock().unwrap().geometry_known = true;
+            let out = h.step_idle(&mut ws, &mut viewer);
+            let commands = &out.viewport_output[&viewport].commands;
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| is_placement_command(command))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                [
+                    ViewportCommand::OuterPosition(Pos2::new(640.0, 0.0)),
+                    ViewportCommand::InnerSize(Vec2::new(640.0, 480.0) - FRAME),
+                    ViewportCommand::Maximized(state == ViewportWindowState::Maximized),
+                ]
+            );
+            window.lock().unwrap().apply(commands);
+            for _ in 0..4 {
+                let out = h.step_idle(&mut ws, &mut viewer);
+                let output = &out.viewport_output[&viewport];
+                assert!(output.builder.inner_size.is_none());
+                assert!(output.builder.position.is_none());
+                assert!(!output.commands.iter().any(is_placement_command));
+                saved = ws.dockspace().surface_viewport_placement(pop).unwrap();
+                assert_eq!(saved.bounds, expected_bounds);
+                assert_eq!(saved.state, state);
+            }
+        }
+    }
+}
+
+#[test]
+fn pop_out_restore_supports_hosts_without_desktop_rectangles() {
+    let pop = SurfaceId::const_new::<2>();
+    let placement =
+        ViewportPlacement::logical(PhysicalRect::new(100.0, 100.0, 640.0, 480.0).unwrap(), 1.0)
+            .unwrap()
+            .with_state(ViewportWindowState::Maximized);
+    let mut ws = EguiDockWorkspace::new(
+        pop_out_placement_layout(Some(placement)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[
+        (ItemId::const_new::<1>(), "Main"),
+        (ItemId::const_new::<2>(), "Child"),
+    ]);
+    Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let size = viewport
+            .builder
+            .inner_size
+            .unwrap_or(Vec2::new(640.0, 480.0));
+        mock_child_viewport_info(
+            ctx,
+            viewport,
+            size,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                ..Default::default()
+            },
+        );
+    });
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 650.0))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .monitor_size = Some(Vec2::new(1920.0, 1080.0));
+    let child = ws.viewport_id(pop);
+    let first = ctx.run_ui(input.clone(), |ui| ws.show(ui, &mut viewer));
+    let commands = &first.viewport_output[&child].commands;
+    assert!(commands.contains(&ViewportCommand::InnerSize(Vec2::new(640.0, 480.0))));
+    assert!(commands.contains(&ViewportCommand::Maximized(true)));
+    let next = ctx.run_ui(input, |ui| ws.show(ui, &mut viewer));
+    assert!(
+        !next.viewport_output[&child]
+            .commands
+            .iter()
+            .any(is_placement_command)
+    );
+    assert_eq!(
+        ws.dockspace().surface_viewport_placement(pop),
+        Some(placement)
+    );
+}
+
+#[test]
+fn reloading_pop_out_without_placement_discards_pending_frame_correction() {
+    let pop = SurfaceId::const_new::<2>();
+    let placement =
+        ViewportPlacement::logical(PhysicalRect::new(100.0, 100.0, 640.0, 480.0).unwrap(), 1.0)
+            .unwrap();
+    let mut ws = EguiDockWorkspace::new(
+        pop_out_placement_layout(Some(placement)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[
+        (ItemId::const_new::<1>(), "Main"),
+        (ItemId::const_new::<2>(), "Child"),
+    ]);
+    let has_frame = Arc::new(AtomicBool::new(false));
+    let renderer = Arc::clone(&has_frame);
+    let actual = Rect::from_min_size(Pos2::new(60.0, 70.0), Vec2::new(500.0, 400.0));
+    Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let frame = renderer.load(Ordering::Relaxed).then_some(actual);
+        mock_child_viewport_info(
+            ctx,
+            viewport,
+            actual.size(),
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                inner_rect: frame,
+                outer_rect: frame,
+                ..Default::default()
+            },
+        );
+    });
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    h.ctx.set_embed_viewports(false);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().surface_viewport_placement(pop),
+        Some(placement)
+    );
+    ws.reset_layout(pop_out_placement_layout(None)).unwrap();
+    has_frame.store(true, Ordering::Relaxed);
+    let out = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        !out.viewport_output[&ws.viewport_id(pop)]
+            .commands
+            .iter()
+            .any(is_placement_command)
+    );
+    assert_eq!(
+        ws.dockspace()
+            .surface_viewport_placement(pop)
+            .unwrap()
+            .bounds,
+        PhysicalRect::new(60.0, 70.0, 500.0, 400.0).unwrap()
+    );
+}
+
+fn is_placement_command(command: &ViewportCommand) -> bool {
+    matches!(
+        command,
+        ViewportCommand::OuterPosition(_)
+            | ViewportCommand::InnerSize(_)
+            | ViewportCommand::Maximized(_)
+            | ViewportCommand::Minimized(_)
+    )
+}
+
+#[cfg(feature = "native-multiview")]
+mod native_placement {
+    use super::*;
+    use dockspace_os::{NativeWindowPlacementSnapshot, NativeWindowState};
+    use egui_dockspace::NativeViewportHandles;
+
+    struct NativeWindow {
+        snapshot: NativeWindowPlacementSnapshot,
+        backing_scale: f32,
+        fail_next: bool,
+        placements: Vec<(PhysicalRect, ViewportWindowState)>,
+    }
+
+    struct Backend {
+        viewport: ViewportId,
+        window: Arc<Mutex<NativeWindow>>,
+        monitors: Vec<MonitorWorkArea>,
+    }
+
+    impl NativeViewportHandles for Backend {
+        fn with_window_handle<R>(
+            &self,
+            _: ViewportId,
+            _: impl FnOnce(raw_window_handle::WindowHandle<'_>) -> R,
+        ) -> Option<R> {
+            None
+        }
+
+        fn window_placement_snapshot(
+            &self,
+            viewport: ViewportId,
+        ) -> Option<NativeWindowPlacementSnapshot> {
+            assert_eq!(viewport, self.viewport);
+            Some(self.window.lock().unwrap().snapshot)
+        }
+
+        fn placement_monitor_work_areas(&self) -> Vec<MonitorWorkArea> {
+            self.monitors.clone()
+        }
+
+        fn set_window_placement(
+            &self,
+            viewport: ViewportId,
+            bounds: PhysicalRect,
+            state: ViewportWindowState,
+        ) -> Option<bool> {
+            assert_eq!(viewport, self.viewport);
+            let mut window = self.window.lock().unwrap();
+            window.placements.push((bounds, state));
+            if std::mem::take(&mut window.fail_next) {
+                return Some(false);
+            }
+            window.snapshot.normal_bounds = Some(bounds);
+            window.snapshot.state = match state {
+                ViewportWindowState::Normal => NativeWindowState::Normal,
+                ViewportWindowState::Maximized => NativeWindowState::Maximized,
+            };
+            if let Some(monitor) = self
+                .monitors
+                .iter()
+                .find(|monitor| monitor.bounds.contains(bounds.min()))
+            {
+                window.backing_scale = monitor.scale_factor.get() as f32;
+            }
+            Some(true)
+        }
+    }
+
+    fn native_fixture(
+        snapshot: NativeWindowPlacementSnapshot,
+        backing_scale: f32,
+        monitors: Vec<MonitorWorkArea>,
+    ) -> (EguiDockWorkspace, TestViewer, HeadlessHarness, Backend) {
+        let ws =
+            EguiDockWorkspace::new(pop_out_placement_layout(None), DockPolicy::default()).unwrap();
+        let viewer = TestViewer::new(&[
+            (ItemId::const_new::<1>(), "Main"),
+            (ItemId::const_new::<2>(), "Child"),
+        ]);
+        let mut h = HeadlessHarness::new(900.0, 650.0);
+        h.monitor_size = Some(Vec2::new(1920.0, 1080.0));
+        h.ctx.set_embed_viewports(false);
+        let window = Arc::new(Mutex::new(NativeWindow {
+            snapshot,
+            backing_scale,
+            fail_next: false,
+            placements: Vec::new(),
+        }));
+        let renderer = Arc::clone(&window);
+        Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let backing_scale = renderer.lock().unwrap().backing_scale;
+            // Match egui-winit on macOS: presentation flags can be stale at runtime.
+            let rect = Rect::from_min_size(Pos2::new(100.0, 150.0), Vec2::new(500.0, 400.0));
+            mock_child_viewport_info(
+                ctx,
+                viewport,
+                rect.size(),
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(backing_scale),
+                    outer_rect: Some(rect),
+                    inner_rect: Some(rect),
+                    maximized: Some(false),
+                    minimized: Some(false),
+                    ..Default::default()
+                },
+            );
+        });
+        let backend = Backend {
+            viewport: ws.viewport_id(SurfaceId::const_new::<2>()),
+            window,
+            monitors,
+        };
+        (ws, viewer, h, backend)
+    }
+
+    fn render(
+        h: &mut HeadlessHarness,
+        ws: &mut EguiDockWorkspace,
+        viewer: &mut TestViewer,
+        backend: &Backend,
+    ) -> FullOutput {
+        h.frame(vec![], Modifiers::NONE, 0.016, |ui| {
+            ws.show_with_native_handles(ui, viewer, backend);
+        })
+    }
+
+    #[test]
+    fn regression_cross_monitor_placement_uses_native_outer_bounds_and_retries_without_egui_commands()
+     {
+        let left = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
+        let right = PhysicalRect::new(1920.0, 0.0, 3840.0, 2160.0).unwrap();
+        let monitors = vec![
+            MonitorWorkArea::physical(left, left, ScaleFactor::new(1.0).unwrap(), true),
+            MonitorWorkArea::physical(right, right, ScaleFactor::new(2.0).unwrap(), false),
+        ];
+        let initial = PhysicalRect::new(100.0, 150.0, 500.0, 400.0).unwrap();
+        let (mut ws, mut viewer, mut h, backend) = native_fixture(
+            NativeWindowPlacementSnapshot {
+                normal_bounds: Some(initial),
+                state: NativeWindowState::Normal,
+                desktop_coordinates_are_logical: false,
+            },
+            1.0,
+            monitors,
+        );
+        let pop = SurfaceId::const_new::<2>();
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        assert_eq!(
+            ws.dockspace().surface_viewport_placement(pop),
+            Some(ViewportPlacement::physical(initial))
+        );
+        let requested =
+            ViewportPlacement::physical(PhysicalRect::new(2400.0, 200.0, 500.0, 400.0).unwrap())
+                .with_state(ViewportWindowState::Maximized);
+        let native_bounds = PhysicalRect::new(2400.0, 200.0, 1000.0, 800.0).unwrap();
+        ws.reset_layout(pop_out_placement_layout(Some(requested)))
+            .unwrap();
+        backend.window.lock().unwrap().fail_next = true;
+        for _ in 0..2 {
+            let out = render(&mut h, &mut ws, &mut viewer, &backend);
+            assert!(
+                !out.viewport_output[&backend.viewport]
+                    .commands
+                    .iter()
+                    .any(is_placement_command)
+            );
+            assert!(
+                out.viewport_output[&backend.viewport]
+                    .builder
+                    .inner_size
+                    .is_none()
+            );
+            assert!(
+                out.viewport_output[&backend.viewport]
+                    .builder
+                    .position
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            backend.window.lock().unwrap().placements,
+            [(native_bounds, ViewportWindowState::Maximized); 2]
+        );
+        let expected = ViewportPlacement::physical(native_bounds)
+            .with_scale_factor(2.0)
+            .unwrap()
+            .with_state(ViewportWindowState::Maximized);
+        assert_eq!(
+            ws.dockspace().surface_viewport_placement(pop),
+            Some(expected)
+        );
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        assert_eq!(
+            ws.dockspace().surface_viewport_placement(pop),
+            Some(expected)
+        );
+        assert_eq!(backend.window.lock().unwrap().placements.len(), 2);
+    }
+
+    #[test]
+    fn regression_appkit_zoom_snapshot_preserves_normal_bounds_and_native_backing_scale() {
+        let normal = PhysicalRect::new(-1100.0, 100.0, 640.0, 480.0).unwrap();
+        let (mut ws, mut viewer, mut h, backend) = native_fixture(
+            NativeWindowPlacementSnapshot {
+                normal_bounds: Some(normal),
+                state: NativeWindowState::Normal,
+                desktop_coordinates_are_logical: true,
+            },
+            2.0,
+            vec![],
+        );
+        h.ctx.set_zoom_factor(1.5);
+        let pop = SurfaceId::const_new::<2>();
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        let placement = ViewportPlacement::logical(normal, 2.0).unwrap();
+        assert_eq!(
+            ws.dockspace().surface_viewport_placement(pop),
+            Some(placement)
+        );
+        {
+            let mut window = backend.window.lock().unwrap();
+            window.snapshot.state = NativeWindowState::Maximized;
+            window.snapshot.normal_bounds = None;
+        }
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        let zoomed = placement.with_state(ViewportWindowState::Maximized);
+        assert_eq!(ws.dockspace().surface_viewport_placement(pop), Some(zoomed));
+        backend.window.lock().unwrap().snapshot.state = NativeWindowState::Minimized;
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        assert_eq!(ws.dockspace().surface_viewport_placement(pop), Some(zoomed));
+        let restored = PhysicalRect::new(-1000.0, 150.0, 700.0, 500.0).unwrap();
+        {
+            let mut window = backend.window.lock().unwrap();
+            window.snapshot.state = NativeWindowState::Normal;
+            window.snapshot.normal_bounds = Some(restored);
+        }
+        render(&mut h, &mut ws, &mut viewer, &backend);
+        assert_eq!(
+            ws.dockspace().surface_viewport_placement(pop),
+            Some(ViewportPlacement::logical(restored, 2.0).unwrap())
+        );
+        assert_eq!(backend.window.lock().unwrap().placements, []);
+    }
 }
 
 #[test]
