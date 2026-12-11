@@ -1,9 +1,10 @@
 //! Canonical composable docking ownership tree, structural commands, and normalization.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, DropZone, LogicalRect};
+use crate::geometry::{Axis, DockSide, DropZone, LogicalRect, scaled_sum, weight_share};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockSpec, FloatingSpec, GridShape,
@@ -246,8 +247,8 @@ impl WorkspaceTree {
         tree.placeholder_hidden_items
             .retain(|item| !tree.hidden_items.contains(item));
 
+        tree.normalize()?;
         tree.reserve_id(max_external_id);
-        tree.normalize();
         Ok(tree)
     }
 
@@ -635,7 +636,7 @@ impl WorkspaceTree {
     }
 
     /// Runs post-order canonical normalization to a fixpoint across every surface and root.
-    pub(crate) fn normalize(&mut self) -> NormalizeReport {
+    pub(crate) fn normalize(&mut self) -> Result<NormalizeReport, DockError> {
         let mut report = NormalizeReport::default();
 
         // Collect roots referenced by surfaces along with whether empty central anchors may survive.
@@ -661,7 +662,7 @@ impl WorkspaceTree {
                 empty_roots.insert(*root_id);
                 continue;
             };
-            match self.normalize_node(root_node, *allow_empty_central) {
+            match self.normalize_node(root_node, *allow_empty_central)? {
                 Some(surviving) => {
                     if let Some(root) = self.roots.get_mut(root_id) {
                         root.node = surviving;
@@ -749,13 +750,19 @@ impl WorkspaceTree {
         }
 
         // Validate PreferCentral roots (keep allocation value; solver handles absence gracefully).
-        report
+        Ok(report)
     }
 
-    fn normalize_node(&mut self, node_id: NodeId, allow_empty_central: bool) -> Option<NodeId> {
-        let kind = self.nodes.get(&node_id)?.kind.clone();
+    fn normalize_node(
+        &mut self,
+        node_id: NodeId,
+        allow_empty_central: bool,
+    ) -> Result<Option<NodeId>, DockError> {
+        let Some(kind) = self.nodes.get(&node_id).map(|node| node.kind.clone()) else {
+            return Ok(None);
+        };
         match kind {
-            NodeKind::Pane { .. } => Some(node_id),
+            NodeKind::Pane { .. } => Ok(Some(node_id)),
             NodeKind::Tabs {
                 children,
                 mut selected,
@@ -766,7 +773,7 @@ impl WorkspaceTree {
                 let mut new_children = Vec::with_capacity(children.len());
                 for (index, mut entry) in children.into_iter().enumerate() {
                     if let TabKey::Layout(sub) = entry.key {
-                        let Some(surviving_sub) = self.normalize_node(sub, allow_empty_central)
+                        let Some(surviving_sub) = self.normalize_node(sub, allow_empty_central)?
                         else {
                             continue;
                         };
@@ -792,10 +799,10 @@ impl WorkspaceTree {
                                 central: true,
                             };
                         }
-                        return Some(node_id);
+                        return Ok(Some(node_id));
                     }
                     self.nodes.remove(&node_id);
-                    return None;
+                    return Ok(None);
                 }
                 let valid_keys: BTreeSet<TabKey> = new_children.iter().map(|e| e.key).collect();
                 mru.retain(|k| valid_keys.contains(k));
@@ -827,12 +834,12 @@ impl WorkspaceTree {
                         central,
                     };
                 }
-                Some(node_id)
+                Ok(Some(node_id))
             }
             NodeKind::Split { axis, children } => {
                 let mut flattened: Vec<SplitChild> = Vec::with_capacity(children.len());
                 for child in children {
-                    let Some(surviving) = self.normalize_node(child.node, allow_empty_central)
+                    let Some(surviving) = self.normalize_node(child.node, allow_empty_central)?
                     else {
                         continue;
                     };
@@ -877,12 +884,12 @@ impl WorkspaceTree {
                 match flattened.len() {
                     0 => {
                         self.nodes.remove(&node_id);
-                        None
+                        Ok(None)
                     }
                     1 => {
                         let sole = flattened[0].node;
                         self.nodes.remove(&node_id);
-                        Some(sole)
+                        Ok(Some(sole))
                     }
                     _ => {
                         normalize_split_weights(&mut flattened);
@@ -892,7 +899,7 @@ impl WorkspaceTree {
                                 children: flattened,
                             };
                         }
-                        Some(node_id)
+                        Ok(Some(node_id))
                     }
                 }
             }
@@ -902,27 +909,137 @@ impl WorkspaceTree {
                 col_weights,
                 children,
             } => {
-                let mut kept = Vec::with_capacity(children.len());
-                for cid in children {
-                    if let Some(surviving) = self.normalize_node(cid, allow_empty_central) {
-                        kept.push(surviving);
-                    }
+                let slots = children
+                    .into_iter()
+                    .map(|child| self.normalize_node(child, allow_empty_central))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let surviving =
+                    self.compact_grid_slots(node_id, shape, row_weights, col_weights, &slots)?;
+                if surviving == Some(node_id)
+                    && matches!(self.nodes[&node_id].kind, NodeKind::Split { .. })
+                {
+                    // The new row splits may themselves contain same-axis splits.
+                    return self.normalize_node(node_id, allow_empty_central);
                 }
-                if kept.is_empty() {
-                    self.nodes.remove(&node_id);
-                    return None;
-                }
-                if let Some(n) = self.nodes.get_mut(&node_id) {
-                    n.kind = NodeKind::Grid {
-                        shape,
-                        row_weights,
-                        col_weights,
-                        children: kept,
-                    };
-                }
-                Some(node_id)
+                Ok(surviving)
             }
         }
+    }
+
+    fn compact_grid_slots(
+        &mut self,
+        grid_id: NodeId,
+        shape: GridShape,
+        row_weights: Vec<f64>,
+        col_weights: Vec<f64>,
+        slots: &[Option<NodeId>],
+    ) -> Result<Option<NodeId>, DockError> {
+        let children: Vec<_> = slots.iter().flatten().copied().collect();
+        if children.len() < 2 {
+            self.nodes.remove(&grid_id);
+            return Ok(children.first().copied());
+        }
+        let kind = match shape {
+            GridShape::Fixed { rows, columns }
+                if slots.len() != rows.get().saturating_mul(columns.get())
+                    || children.len() != slots.len() =>
+            {
+                self.compact_fixed_grid(slots, columns, &row_weights, &col_weights, children)?
+            }
+            _ => NodeKind::Grid {
+                shape,
+                row_weights,
+                col_weights,
+                children,
+            },
+        };
+        self.nodes.insert(grid_id, Node { id: grid_id, kind });
+        Ok(Some(grid_id))
+    }
+
+    fn compact_fixed_grid(
+        &mut self,
+        slots: &[Option<NodeId>],
+        columns: NonZeroUsize,
+        row_weights: &[f64],
+        col_weights: &[f64],
+        children: Vec<NodeId>,
+    ) -> Result<NodeKind, DockError> {
+        let mut rows: Vec<_> = slots
+            .chunks(columns.get())
+            .enumerate()
+            .filter_map(|(row, slots)| {
+                let cells: Vec<_> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(col, &child)| child.map(|node| (col, node)))
+                    .collect();
+                (!cells.is_empty()).then_some((row, cells))
+            })
+            .collect();
+        let first_row_columns = || rows[0].1.iter().map(|&(col, _)| col);
+        if rows.len() > 1
+            && first_row_columns().len() > 1
+            && rows[1..]
+                .iter()
+                .all(|(_, cells)| first_row_columns().eq(cells.iter().map(|&(col, _)| col)))
+        {
+            return Ok(NodeKind::Grid {
+                shape: GridShape::Fixed {
+                    rows: NonZeroUsize::new(rows.len()).expect("multiple surviving rows"),
+                    columns: NonZeroUsize::new(first_row_columns().len())
+                        .expect("multiple surviving columns"),
+                },
+                row_weights: normalized_grid_weights(row_weights, rows.iter().map(|(row, _)| *row)),
+                col_weights: normalized_grid_weights(col_weights, first_row_columns()),
+                children,
+            });
+        }
+
+        let horizontal_split = |cells: Vec<(usize, NodeId)>| {
+            let mut children: Vec<_> = cells
+                .into_iter()
+                .map(|(col, node)| SplitChild {
+                    node,
+                    weight: col_weights.get(col).copied().unwrap_or(1.0),
+                })
+                .collect();
+            normalize_split_weights(&mut children);
+            NodeKind::Split {
+                axis: Axis::Horizontal,
+                children,
+            }
+        };
+        if rows.len() == 1 {
+            let (_, cells) = rows.pop().expect("one surviving row");
+            return Ok(horizontal_split(cells));
+        }
+
+        let mut row_children = Vec::with_capacity(rows.len());
+        for (row, cells) in rows {
+            let node = if let [(_, sole)] = cells.as_slice() {
+                *sole
+            } else {
+                let id = self.alloc_node_id()?;
+                self.nodes.insert(
+                    id,
+                    Node {
+                        id,
+                        kind: horizontal_split(cells),
+                    },
+                );
+                id
+            };
+            row_children.push(SplitChild {
+                node,
+                weight: row_weights.get(row).copied().unwrap_or(1.0),
+            });
+        }
+        normalize_split_weights(&mut row_children);
+        Ok(NodeKind::Split {
+            axis: Axis::Vertical,
+            children: row_children,
+        })
     }
 
     fn collect_reachable(
@@ -1765,33 +1882,55 @@ impl WorkspaceTree {
                 root.node = placeholder;
             }
         }
-        self.unlink_child(target);
-        Ok(())
+        self.unlink_child(target)
     }
 
-    fn unlink_child(&mut self, target: NodeId) {
-        for node in self.nodes.values_mut() {
-            match &mut node.kind {
-                NodeKind::Split { children, .. } => {
-                    children.retain(|c| c.node != target);
-                }
-                NodeKind::Grid { children, .. } => {
-                    children.retain(|c| *c != target);
-                }
-                NodeKind::Tabs {
-                    children,
-                    selected,
-                    mru,
-                    ..
-                } => {
-                    let prev_selected = children.get(*selected).map(|e| e.key);
-                    children.retain(|e| e.key != TabKey::Layout(target));
-                    mru.retain(|k| *k != TabKey::Layout(target));
-                    restore_selected_after_removal(children, selected, mru, prev_selected);
-                }
-                NodeKind::Pane { .. } => {}
+    fn unlink_child(&mut self, target: NodeId) -> Result<(), DockError> {
+        let Some(parent) = self
+            .parent_node(target)
+            .and_then(|id| self.nodes.get_mut(&id))
+        else {
+            return Ok(());
+        };
+        let parent_id = parent.id;
+        match &mut parent.kind {
+            NodeKind::Split { children, .. } => {
+                children.retain(|c| c.node != target);
             }
+            NodeKind::Grid {
+                shape,
+                row_weights,
+                col_weights,
+                children,
+            } => {
+                let shape = *shape;
+                let row_weights = row_weights.clone();
+                let col_weights = col_weights.clone();
+                let slots: Vec<_> = children
+                    .iter()
+                    .map(|&child| (child != target).then_some(child))
+                    .collect();
+                if let Some(sole) =
+                    self.compact_grid_slots(parent_id, shape, row_weights, col_weights, &slots)?
+                    && sole != parent_id
+                {
+                    self.replace_child_link(parent_id, sole);
+                }
+            }
+            NodeKind::Tabs {
+                children,
+                selected,
+                mru,
+                ..
+            } => {
+                let prev_selected = children.get(*selected).map(|e| e.key);
+                children.retain(|e| e.key != TabKey::Layout(target));
+                mru.retain(|k| *k != TabKey::Layout(target));
+                restore_selected_after_removal(children, selected, mru, prev_selected);
+            }
+            NodeKind::Pane { .. } => {}
         }
+        Ok(())
     }
 
     /// Atomically swaps the parent positions of two non-overlapping nodes `a` and `b`,
@@ -1924,7 +2063,7 @@ impl WorkspaceTree {
             mru.retain(|k| *k != TabKey::Item(item));
             restore_selected_after_removal(children, selected, mru, prev_selected);
         } else {
-            self.unlink_child(loc.node);
+            // Keep vacated slots until normalization can compact the entire close batch together.
             self.nodes.remove(&loc.node);
         }
         self.hidden_items.remove(&item);
@@ -2029,9 +2168,32 @@ impl WorkspaceTree {
                         );
                         self.replace_child_link(target_node, new_tabs);
                     }
-                    NodeKind::Split { .. } | NodeKind::Grid { .. } => {
+                    NodeKind::Grid {
+                        shape, children, ..
+                    } => {
+                        if !shape.has_room(children.len()) {
+                            return Err(DockError::InvalidMove("grid has no empty cell"));
+                        }
+                        let placed_payload = if wrap_pane_in_tabs
+                            && matches!(
+                                self.nodes.get(&payload_node).map(|node| &node.kind),
+                                Some(NodeKind::Pane { .. })
+                            ) {
+                            self.ensure_dockable_split_child(payload_node, layout_title)?
+                        } else {
+                            payload_node
+                        };
+                        if let Some(Node {
+                            kind: NodeKind::Grid { children, .. },
+                            ..
+                        }) = self.nodes.get_mut(&target_node)
+                        {
+                            children.push(placed_payload);
+                        }
+                    }
+                    NodeKind::Split { .. } => {
                         return Err(DockError::InvalidMove(
-                            "center drop requires a Tabs or Pane target",
+                            "center drop requires a Tabs, Pane, or Grid target",
                         ));
                     }
                 }
@@ -2289,8 +2451,19 @@ fn restore_selected_after_removal(
     }
 }
 
+fn normalized_grid_weights(
+    weights: &[f64],
+    tracks: impl ExactSizeIterator<Item = usize> + Clone,
+) -> Vec<f64> {
+    let count = tracks.len();
+    let weights = tracks.map(|track| weights.get(track).copied().unwrap_or(1.0));
+    let sum = scaled_sum(weights.clone());
+    weights
+        .map(|weight| weight_share(weight, sum, count).max(f64::from_bits(1)))
+        .collect()
+}
+
 pub(crate) fn normalize_split_weights(children: &mut [SplitChild]) {
-    use crate::geometry::{scaled_sum, weight_share};
     let sum = scaled_sum(children.iter().map(|c| c.weight));
     let count = children.len();
     for child in children {

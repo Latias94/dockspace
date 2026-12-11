@@ -2,15 +2,20 @@
 //!
 //! Exercises the exact initial layouts shipped by all three desktop workbenches (`gpui-demo`,
 //! `gpui_kit_dockspace/examples/workbench.rs`, `egui_dockspace/examples/eframe_workbench.rs`)
-//! across multi-step drag, split, outer-root, float, pop-out, dock-back, zoom, and edge-dock
-//! sequences, asserting that no interactive panel ever degrades into a trapped bare `Pane`
-//! without a tab bar or floating title bar.
+//! across drag, close, split, outer-root, float, pop-out, dock-back, zoom, and edge-dock
+//! sequences. Every panel must retain a tab bar or floating title bar, and every fixed grid
+//! must have a child for each cell.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use dockspace::*;
+
+const THROUGHPUT: ItemId = ItemId::const_new::<3>();
+const LATENCY: ItemId = ItemId::const_new::<4>();
+const QUEUE_DEPTH: ItemId = ItemId::const_new::<5>();
+const FLEET_HEALTH: ItemId = ItemId::const_new::<6>();
 
 fn bounds() -> LogicalRect {
     LogicalRect::new(0.0, 0.0, 1280.0, 800.0).expect("valid bounds")
@@ -23,13 +28,7 @@ fn relay_workbench_layout() -> DockLayout {
             rows: two,
             columns: two,
         },
-        [
-            ItemId::const_new::<3>(),
-            ItemId::const_new::<4>(),
-            ItemId::const_new::<5>(),
-            ItemId::const_new::<6>(),
-        ]
-        .map(|item| DockNode::tabs([item])),
+        [THROUGHPUT, LATENCY, QUEUE_DEPTH, FLEET_HEALTH].map(|item| DockNode::tabs([item])),
     )
     .unwrap();
     let compare = DockNode::equal_split(
@@ -60,7 +59,9 @@ fn relay_workbench_layout() -> DockLayout {
         )
         .with_title("Explorer"),
         180.0,
-    );
+    )
+    .with_collapsed_strip(28.0)
+    .with_limits(120.0, Some(300.0));
     let diagnostics = EdgeDockSpec::new(
         DockSide::Bottom,
         DockRoot::new(
@@ -69,7 +70,9 @@ fn relay_workbench_layout() -> DockLayout {
         )
         .with_title("Diagnostics"),
         132.0,
-    );
+    )
+    .with_collapsed_strip(28.0)
+    .with_limits(64.0, Some(300.0));
     let palette = FloatingSpec::new(
         FloatingId::const_new::<1>(),
         DockRoot::new(
@@ -156,7 +159,12 @@ fn eframe_workbench_layout() -> DockLayout {
     .unwrap()
 }
 
-fn collect_trapped_bare_panes(node: &DockNode, inside_chrome: bool, trapped: &mut Vec<ItemId>) {
+fn inspect_workbench_node(
+    node: &DockNode,
+    inside_chrome: bool,
+    trapped: &mut Vec<ItemId>,
+    step: &str,
+) {
     match node {
         DockNode::Pane(item) => {
             if !inside_chrome {
@@ -170,18 +178,27 @@ fn collect_trapped_bare_panes(node: &DockNode, inside_chrome: bool, trapped: &mu
                         !title.trim().is_empty(),
                         "every nested layout tab must keep a non-empty title"
                     );
-                    collect_trapped_bare_panes(node, true, trapped);
+                    inspect_workbench_node(node, true, trapped, step);
                 }
             }
         }
         DockNode::Split { children, .. } => {
             for (child, _) in children {
-                collect_trapped_bare_panes(child, inside_chrome, trapped);
+                inspect_workbench_node(child, inside_chrome, trapped, step);
             }
         }
-        DockNode::Grid { children, .. } => {
+        DockNode::Grid {
+            shape, children, ..
+        } => {
+            if let GridShape::Fixed { rows, columns } = shape {
+                assert_eq!(
+                    children.len(),
+                    rows.get().saturating_mul(columns.get()),
+                    "step `{step}` left uncovered cells in a fixed grid: {node:#?}"
+                );
+            }
             for child in children {
-                collect_trapped_bare_panes(child, inside_chrome, trapped);
+                inspect_workbench_node(child, inside_chrome, trapped, step);
             }
         }
     }
@@ -192,13 +209,13 @@ fn assert_all_items_operable(ds: &Dockspace, dir: LayoutDirection, step: &str) {
     let mut trapped = Vec::new();
     for surface in &layout.surfaces {
         if let Some(main) = &surface.main {
-            collect_trapped_bare_panes(&main.node, false, &mut trapped);
+            inspect_workbench_node(&main.node, false, &mut trapped, step);
         }
         for dock in &surface.edge_docks {
-            collect_trapped_bare_panes(&dock.root.node, false, &mut trapped);
+            inspect_workbench_node(&dock.root.node, false, &mut trapped, step);
         }
         for fl in &surface.floating {
-            collect_trapped_bare_panes(&fl.root.node, true, &mut trapped);
+            inspect_workbench_node(&fl.root.node, true, &mut trapped, step);
         }
     }
     assert!(
@@ -263,6 +280,169 @@ fn find_layout_tab(ds: &Dockspace, expected_title: &str) -> Option<(SurfaceId, N
         }
     }
     None
+}
+
+#[test]
+fn relay_telemetry_compacts_after_fleet_health_leaves_and_can_split_it_back_in() {
+    #[derive(Clone, Copy, Debug)]
+    enum Removal {
+        Drag,
+        Float,
+        PopOut,
+        Close,
+    }
+
+    let dir = LayoutDirection::Ltr;
+    let solve_main = |ds: &Dockspace| {
+        ds.solve(MAIN_SURFACE, bounds(), dir, &DefaultMetrics)
+            .unwrap()
+            .main
+            .unwrap()
+    };
+    let drag_update = |local_pos, suppress_docking| DragUpdate {
+        surface: Some(MAIN_SURFACE),
+        local_pos: Some(local_pos),
+        surface_bounds: Some(bounds()),
+        direction: dir,
+        tab_slot: None,
+        modifiers: DragModifiers {
+            suppress_docking,
+            ..DragModifiers::default()
+        },
+        now: Duration::ZERO,
+        #[cfg(feature = "multiview")]
+        desktop: None,
+    };
+    let split_in_half = |axis, children: [DockNode; 2]| {
+        DockNode::split(axis, children.map(|child| (child, 0.5))).unwrap()
+    };
+
+    for removal in [
+        Removal::Drag,
+        Removal::Float,
+        Removal::PopOut,
+        Removal::Close,
+    ] {
+        let mut ds =
+            Dockspace::from_layout(relay_workbench_layout(), DockPolicy::default()).unwrap();
+        let [throughput, latency, queue, fleet] = [THROUGHPUT, LATENCY, QUEUE_DEPTH, FLEET_HEALTH]
+            .map(|item| ds.item_location(item).unwrap().node);
+        let before = solve_main(&ds);
+        let grid = *before.grid_shapes.keys().next().unwrap();
+        let source = DragSource::Tab {
+            tabs: fleet,
+            key: FLEET_HEALTH.into(),
+        };
+        match removal {
+            Removal::Drag => {
+                ds.begin_drag(source, LogicalPoint::ZERO, Some((320.0, 220.0)))
+                    .unwrap();
+                let update = drag_update(LogicalPoint::new(70.0, 85.0).unwrap(), true);
+                assert!(matches!(
+                    ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+                    Some(DragTarget::ContainedFloat { .. })
+                ));
+                assert!(matches!(
+                    ds.commit_drag().unwrap(),
+                    DragCommitOutcome::Floated(_)
+                ));
+            }
+            Removal::Float => {
+                ds.float_source(
+                    source,
+                    MAIN_SURFACE,
+                    LogicalRect::new(70.0, 85.0, 320.0, 220.0).unwrap(),
+                    None,
+                )
+                .unwrap();
+            }
+            Removal::PopOut => {
+                ds.pop_out(source, None, None).unwrap();
+            }
+            Removal::Close => {
+                assert_eq!(
+                    ds.request_close(CloseScope::Item(FLEET_HEALTH)),
+                    Ok(CloseOutcome::Closed {
+                        items: vec![FLEET_HEALTH]
+                    })
+                );
+            }
+        }
+        assert_all_items_operable(&ds, dir, &format!("removed Fleet health via {removal:?}"));
+        let after = solve_main(&ds);
+        let old_queue = before.node_bounds[&queue];
+        let grid_bounds = before.node_bounds[&grid];
+        let queue_bounds = LogicalRect::new(
+            grid_bounds.x(),
+            old_queue.y(),
+            grid_bounds.width(),
+            old_queue.height(),
+        )
+        .unwrap();
+        assert_eq!(after.node_bounds[&queue], queue_bounds);
+        assert_eq!(
+            after.node_bounds[&throughput],
+            before.node_bounds[&throughput]
+        );
+        assert_eq!(after.node_bounds[&latency], before.node_bounds[&latency]);
+        let layout = ds.to_layout();
+        let DockNode::Split {
+            axis: Axis::Horizontal,
+            children,
+        } = &layout.surfaces[0].main.as_ref().unwrap().node
+        else {
+            panic!("Relay Workbench must retain its outer horizontal split");
+        };
+        let top = split_in_half(
+            Axis::Horizontal,
+            [THROUGHPUT, LATENCY].map(|item| DockNode::tabs([item])),
+        );
+        assert_eq!(
+            children[1].0,
+            split_in_half(Axis::Vertical, [top.clone(), DockNode::tabs([QUEUE_DEPTH])])
+        );
+
+        let Some(fleet) = ds.item_location(FLEET_HEALTH) else {
+            assert!(matches!(removal, Removal::Close));
+            continue;
+        };
+        ds.begin_drag(
+            DragSource::Tab {
+                tabs: fleet.node,
+                key: FLEET_HEALTH.into(),
+            },
+            LogicalPoint::ZERO,
+            None,
+        )
+        .unwrap();
+        let point = LogicalPoint::new(
+            queue_bounds.x() + queue_bounds.width() * 0.9,
+            queue_bounds.center().y(),
+        )
+        .unwrap();
+        assert_eq!(
+            ds.update_drag(&drag_update(point, false), &DefaultMetrics)
+                .unwrap()
+                .target,
+            Some(DragTarget::Node {
+                surface: MAIN_SURFACE,
+                node: queue,
+                zone: DropZone::Right
+            })
+        );
+        assert_eq!(ds.commit_drag(), Ok(DragCommitOutcome::Docked));
+        assert_all_items_operable(&ds, dir, "docked Fleet health beside Queue depth");
+        let layout = ds.to_layout();
+        let DockNode::Split { children, .. } = &layout.surfaces[0].main.as_ref().unwrap().node
+        else {
+            panic!("Relay Workbench must retain its outer split");
+        };
+        let bottom = split_in_half(
+            Axis::Horizontal,
+            [QUEUE_DEPTH, FLEET_HEALTH].map(|item| DockNode::tabs([item])),
+        );
+        assert_eq!(children[1].0, split_in_half(Axis::Vertical, [top, bottom]));
+    }
 }
 
 #[test]
@@ -433,7 +613,7 @@ fn real_workbench_chaos_monkey_preserves_interactive_operability() {
                     clock_ms += 150;
                     let solved = ds.solve(MAIN_SURFACE, bounds(), dir, &metrics).unwrap();
                     let all_tabs: Vec<_> = solved.all_tabs().collect();
-                    let action = rng.pick(8);
+                    let action = rng.pick(9);
                     match action {
                         0 if !all_tabs.is_empty() => {
                             // Split a random tab (Item or Layout) in a random direction.
@@ -564,6 +744,12 @@ fn real_workbench_chaos_monkey_preserves_interactive_operability() {
                             } else if !all_tabs.is_empty() {
                                 let t = all_tabs[rng.pick(all_tabs.len())];
                                 let _ = ds.zoom(MAIN_SURFACE, ZoomTarget::Node(t.node));
+                            }
+                        }
+                        8 if !all_tabs.is_empty() => {
+                            let tabs = all_tabs[rng.pick(all_tabs.len())];
+                            if let Some(item) = tabs.selected.and_then(TabKey::item) {
+                                let _ = ds.request_close(CloseScope::Item(item));
                             }
                         }
                         _ => {
