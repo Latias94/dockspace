@@ -1388,6 +1388,12 @@ fn viewport_resize_shock_collapsed_rail_and_persistence_journey(cx: &mut TestApp
                     assert!(f.dock(side).auto_collapsed);
                     assert!(f.ws.dockspace().is_edge_dock_open(MAIN_SURFACE, side));
                 }
+                assert_ne!(f.floating(PALETTE_FLOAT).outer_bounds, initial_float);
+                assert_eq!(
+                    f.ws.dockspace()
+                        .floating_bounds(MAIN_SURFACE, PALETTE_FLOAT),
+                    Some(initial_float)
+                );
                 assert!(
                     f.title(f.floating(PALETTE_FLOAT)).is_some(),
                     "clamped palette still has a real grab handle"
@@ -1453,10 +1459,10 @@ fn viewport_resize_shock_collapsed_rail_and_persistence_journey(cx: &mut TestApp
             ui.resize(1280.0, 800.0);
             ui.frame(|f| {
                 assert!(f.dock(DockSide::Left).open && f.dock(DockSide::Bottom).open);
-                assert_ne!(
+                assert_eq!(
                     f.floating(PALETTE_FLOAT).outer_bounds,
                     initial_float,
-                    "viewport shock should relocate the palette"
+                    "growing the viewport restores the original float placement"
                 );
             });
         });

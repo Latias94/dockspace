@@ -806,14 +806,6 @@ impl Render for WorkbenchShell {
                                         } else {
                                             LayoutDirection::Ltr
                                         };
-                                        match next {
-                                            LayoutDirection::Ltr => {
-                                                gpui_kit::base::LayoutDirection::Ltr.set_global(cx);
-                                            }
-                                            LayoutDirection::Rtl => {
-                                                gpui_kit::base::LayoutDirection::Rtl.set_global(cx);
-                                            }
-                                        }
                                         ws_rtl.update(cx, |ws, cx| {
                                             ws.set_direction(next, cx);
                                         });

@@ -135,20 +135,29 @@ impl Render for DockSurfaceView {
                 view.record_viewport_placement(window, cx);
             });
             let focus_lost = cx.on_focus_lost(window, |view, window, cx| {
-                if window.focus_lost_restore_target(cx).as_ref() == Some(&view.focus_handle)
+                let scope = view.focus_handle.clone();
+                if let Some(ancestor) = window.focus_lost_restore_target(cx)
+                    && scope.contains(&ancestor, window)
                     && window
                         .focused(cx)
                         .is_some_and(|focus| !focus.is_rendered(window))
                 {
-                    // Keep the surface on the keyboard dispatch path when its focused pane closes.
-                    let scope = view.focus_handle.clone();
+                    // Restore the surviving dock ancestor when scrolling, closing, or moving
+                    // a tab removes its focused widget.
                     window.defer(cx, move |window, cx| {
                         if !window.has_active_prompt()
                             && window
                                 .focused(cx)
                                 .is_none_or(|focus| !focus.is_rendered(window))
                         {
-                            window.focus(&scope, cx);
+                            let target = if ancestor.is_rendered(window) {
+                                &ancestor
+                            } else {
+                                &scope
+                            };
+                            if target.is_rendered(window) {
+                                window.focus(target, cx);
+                            }
                         }
                     });
                 }

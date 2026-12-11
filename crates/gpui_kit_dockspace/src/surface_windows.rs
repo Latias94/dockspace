@@ -658,27 +658,36 @@ impl DockWorkspace {
         Some(instance)
     }
 
-    fn single_drag_panel(&self, source: DragSource) -> Option<(ItemId, DockPanelHandle)> {
+    pub(super) fn drag_source_items(
+        &self,
+        source: DragSource,
+        origin: Option<SurfaceId>,
+    ) -> Vec<ItemId> {
         let scope = match source {
             DragSource::Tab { key, .. } => tab_close_scope(key),
             DragSource::Pane(node) | DragSource::Tabs(node) => CloseScope::Node(node),
             DragSource::Root(root) => CloseScope::Root(root),
             DragSource::Floating(floating) => {
-                let frame = self
-                    .last_layouts
-                    .values()
-                    .flat_map(|l| &l.contained)
-                    .find(|f| f.id == floating)?;
-                CloseScope::Root(frame.root)
+                let Some(root) =
+                    origin.and_then(|surface| self.dockspace.floating_root(surface, floating))
+                else {
+                    return Vec::new();
+                };
+                CloseScope::Root(root)
             }
         };
-        match self.close_scope_items(scope).as_slice() {
+        self.close_scope_items(scope)
+    }
+
+    fn single_drag_panel(&self, source: DragSource) -> Option<(ItemId, DockPanelHandle)> {
+        let origin = self.active_gesture_surface.map(|instance| instance.surface);
+        match self.drag_source_items(source, origin).as_slice() {
             [item] => Some((*item, self.panel(*item)?)),
             _ => None,
         }
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "native-multiview"))]
     pub(super) fn ghost_window_state(&self) -> Option<(AnyWindowHandle, bool, bool)> {
         self.surface_windows.values().find_map(|state| {
             let config = state.ghost.as_ref()?.applied?;
@@ -1111,10 +1120,10 @@ fn reconcile_ghost(
     applied: Option<GhostPlacement>,
     cx: &mut App,
 ) {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
     let simulated =
         cx.background_executor().is_test() && workspace.read(cx).desktop_drag_sampler.is_some();
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(any(test, feature = "test-support", feature = "native-multiview")))]
     let simulated = false;
     let success = handle
         .update(cx, |_, window, _| {
@@ -1248,13 +1257,28 @@ fn focus_target(
         return None;
     }
     let record = ws.windows.windows.get(&instance)?;
-    let target = ws.panels.get(&item)?.focus_handle(cx)?;
-    let focus_is_outside = window.focused(cx).is_some_and(|focused| {
-        focused != target
-            && record
-                .focus_scope
-                .as_ref()
-                .is_none_or(|scope| !scope.contains(&focused, window))
-    });
+    let target = ws
+        .panels
+        .get(&item)
+        .and_then(|panel| panel.focus_handle(cx))
+        .or_else(|| record.focus_scope.clone())?;
+    let focus_belongs_to_workspace = |focused: &FocusHandle| {
+        record.focus_scope.as_ref().is_some_and(|scope| {
+            scope.contains(focused, window)
+                || (!focused.is_rendered(window)
+                    && (window
+                        .focus_lost_restore_target(cx)
+                        .as_ref()
+                        .is_some_and(|restore| scope.contains(restore, window))
+                        || ws
+                            .panels
+                            .values()
+                            .filter_map(|panel| panel.focus_handle(cx))
+                            .any(|handle| handle == *focused)))
+        })
+    };
+    let focus_is_outside = window
+        .focused(cx)
+        .is_some_and(|focused| focused != target && !focus_belongs_to_workspace(&focused));
     (!focus_is_outside).then_some(target)
 }
