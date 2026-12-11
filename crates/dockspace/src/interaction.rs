@@ -674,8 +674,20 @@ fn find_leaf_in_tree(
     // then choose the deepest one in the ownership tree (so a bare `Pane` inside an active
     // `TabKey::Layout` wins over its enclosing outer `Tabs`!).
     let mut candidates: Vec<(RootId, NodeId, LogicalRect, bool)> = Vec::new();
+    let mut active_layout_subtrees: Vec<NodeId> = Vec::new();
     for tabs in &solved.tabs {
         if tabs.bounds.contains(point) && !is_self_drop_node(tree, excluded, tabs.node) {
+            if let Some(TabKey::Layout(sub)) = tabs.selected
+                && has_live_descendant_leaf(tree, solved, sub, excluded)
+            {
+                // A parent Tabs displaying a live composite layout cannot host a reachable local
+                // compass over its children; child leaves own the content area while the parent's
+                // tab bar handles sibling merges via TabDropSlot.
+                if tabs.content_bounds.contains(point) {
+                    active_layout_subtrees.push(sub);
+                }
+                continue;
+            }
             let allow_center = can_drop_at_center(tree, policy, tabs.node)
                 && !is_sole_tab_self_center(tree, excluded, tabs.node);
             candidates.push((tabs.root, tabs.node, tabs.bounds, allow_center));
@@ -704,7 +716,73 @@ fn find_leaf_in_tree(
             return Some(*cand);
         }
     }
-    candidates.pop()
+    if let Some(found) = candidates.pop() {
+        return Some(found);
+    }
+    // If the pointer rests on an internal splitter seam inside an active layout tab, keep the
+    // compass anchored on the nearest reachable child leaf rather than flashing the parent wrapper.
+    active_layout_subtrees
+        .into_iter()
+        .rev()
+        .find_map(|sub| nearest_descendant_leaf(tree, policy, solved, sub, point, excluded))
+}
+
+fn has_live_descendant_leaf(
+    tree: &WorkspaceTree,
+    solved: &crate::layout::SolvedTree,
+    sub: NodeId,
+    excluded: Option<DragSource>,
+) -> bool {
+    solved.tabs.iter().any(|child| {
+        tree.node_contains_node(sub, child.node) && !is_self_drop_node(tree, excluded, child.node)
+    }) || solved.panes.iter().any(|pane| {
+        pane.tabs_node.is_none()
+            && tree.node_contains_node(sub, pane.node)
+            && !is_self_drop_node(tree, excluded, pane.node)
+    })
+}
+
+fn nearest_descendant_leaf(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    solved: &crate::layout::SolvedTree,
+    sub: NodeId,
+    point: LogicalPoint,
+    excluded: Option<DragSource>,
+) -> Option<(RootId, NodeId, LogicalRect, bool)> {
+    let tab_leaves = solved.tabs.iter().filter_map(|tabs| {
+        if !tree.node_contains_node(sub, tabs.node) || is_self_drop_node(tree, excluded, tabs.node)
+        {
+            return None;
+        }
+        if let Some(TabKey::Layout(nested)) = tabs.selected
+            && has_live_descendant_leaf(tree, solved, nested, excluded)
+        {
+            return None;
+        }
+        let allow_center = can_drop_at_center(tree, policy, tabs.node)
+            && !is_sole_tab_self_center(tree, excluded, tabs.node);
+        Some((tabs.root, tabs.node, tabs.bounds, allow_center))
+    });
+    let pane_leaves = solved.panes.iter().filter_map(|pane| {
+        if pane.tabs_node.is_some()
+            || !tree.node_contains_node(sub, pane.node)
+            || is_self_drop_node(tree, excluded, pane.node)
+        {
+            return None;
+        }
+        Some((
+            pane.root,
+            pane.node,
+            pane.layout_bounds,
+            policy.can_drop_at_item_center(pane.item),
+        ))
+    });
+    tab_leaves.chain(pane_leaves).min_by(|left, right| {
+        left.2
+            .distance_to_point(point)
+            .total_cmp(&right.2.distance_to_point(point))
+    })
 }
 
 fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<ItemId> {
@@ -875,10 +953,21 @@ fn is_self_drop_node(tree: &WorkspaceTree, excluded: Option<DragSource>, target:
     match excluded {
         None => false,
         Some(DragSource::Pane(src) | DragSource::Tabs(src)) => tree.node_contains_node(src, target),
-        Some(DragSource::Tab { key, .. }) => match key {
-            TabKey::Item(_) => false,
-            TabKey::Layout(sub) => tree.node_contains_node(sub, target),
-        },
+        Some(DragSource::Tab { tabs, key }) => {
+            if tabs == target
+                && let Some(NodeKind::Tabs {
+                    children, central, ..
+                }) = tree.nodes.get(&tabs).map(|n| &n.kind)
+                && children.len() <= 1
+                && !*central
+            {
+                return true;
+            }
+            match key {
+                TabKey::Item(_) => false,
+                TabKey::Layout(sub) => tree.node_contains_node(sub, target),
+            }
+        }
         Some(DragSource::Root(rid)) => tree.root_contains_node(rid, target),
         Some(DragSource::Floating(fid)) => tree
             .surfaces

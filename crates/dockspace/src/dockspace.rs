@@ -2852,11 +2852,12 @@ impl Dockspace {
             .values()
             .find(|r| r.node == payload)
             .and_then(|r| r.title.clone());
+        let layout_title = staged.layout_title_for_root_payload(payload, root_title.clone());
         staged.detach_node_from_parent(payload)?;
         if let Some((node, zone)) = target {
-            staged.dock_node_into_target(payload, root_title, node, zone, None, true, true)?;
+            staged.dock_node_into_target(payload, layout_title, node, zone, None, true, true)?;
         } else {
-            let placed = staged.ensure_dockable_split_child(payload, root_title.clone())?;
+            let placed = staged.ensure_dockable_split_child(payload, layout_title)?;
             staged.install_main_root(destination, placed, root_title)?;
         }
         self.commit_dock_edit_revealing_payload(staged, destination, &moved_items)?;
@@ -3204,7 +3205,7 @@ impl Dockspace {
                     .get(&root_id)
                     .ok_or(DockError::UnknownRoot(root_id))?;
                 let node = root.node;
-                let title = root.title.clone();
+                let title = tree.layout_title_for_root_payload(node, root.title.clone());
                 tree.detach_node_from_parent(node)?;
                 Ok((node, title))
             }
@@ -3221,7 +3222,7 @@ impl Dockspace {
                     .get(&root_id)
                     .ok_or(DockError::UnknownRoot(root_id))?;
                 let node = root.node;
-                let title = root.title.clone();
+                let title = tree.layout_title_for_root_payload(node, root.title.clone());
                 tree.detach_node_from_parent(node)?;
                 Ok((node, title))
             }

@@ -60,7 +60,7 @@ struct GuideHit {
 pub(crate) struct TabBar {
     pub(crate) node: NodeId,
     floating: Option<FloatingId>,
-    clip: LogicalRect,
+    pub(crate) clip: LogicalRect,
     hitbox: Hitbox,
     pub(crate) strip: SolvedTabStrip,
 }
@@ -1171,7 +1171,15 @@ impl Painter<'_> {
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 select.update(cx, |ws, cx| {
                     if ws.window_stamp(window) == Some(stamp) {
-                        focus_surface_if_needed(ws, stamp, window, cx);
+                        if ws
+                            .focused_item(window, cx)
+                            .is_some_and(|focused| key != TabKey::Item(focused))
+                            && let Some(frame) = ws.mounted_frame(stamp, window)
+                        {
+                            frame.focus.focus(window, cx);
+                        } else {
+                            focus_surface_if_needed(ws, stamp, window, cx);
+                        }
                         if ws.select_tab(node, key, cx).is_err() {
                             return;
                         }

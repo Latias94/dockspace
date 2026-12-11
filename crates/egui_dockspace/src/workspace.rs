@@ -1832,7 +1832,9 @@ impl EguiDockWorkspace {
             solved = current;
             self.update_focus(&solved, None, ui);
         }
-        let interaction_pos = any_press.or(pointer_pos);
+        let interaction_pos = any_press
+            .or_else(|| ctx.input(|input| input.pointer.press_origin()))
+            .or(pointer_pos);
         let top_floating_at_pointer = interaction_pos.and_then(|pos| {
             let point = to_local_point(pos, avail);
             self.visible_float_at(&solved, point).map(|fl| fl.id)

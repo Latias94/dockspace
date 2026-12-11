@@ -381,7 +381,8 @@ impl DockWorkspace {
                 .tabs
                 .iter()
                 .find(|tab| tab.key == key)
-                .map(|tab| crate::element::bounds_at(tab.visible_bounds, frame.bounds.origin))
+                .and_then(|tab| tab.visible_bounds.intersect(bar.clip))
+                .map(|bounds| crate::element::bounds_at(bounds, frame.bounds.origin))
         })
     }
 
@@ -1144,32 +1145,41 @@ impl DockWorkspace {
         });
         match key.key.as_str() {
             "tab" if ctrl => {
-                let node = item
-                    .and_then(|item| {
-                        let location = self.core.item_location(item)?;
-                        location.tab_index.map(|_| location.node).or_else(|| {
-                            self.last_layout(surface)?
-                                .all_tabs()
-                                .filter(|tabs| tabs.root == location.root)
-                                .filter(|tabs| {
-                                    tabs.selected.and_then(TabKey::layout_node).is_some_and(
-                                        |layout| self.core.items_in_node(layout).contains(&item),
-                                    )
-                                })
-                                .last()
-                                .map(|tabs| tabs.node)
-                        })
-                    })
-                    .or_else(|| self.focused_node(surface));
-                let Some((node, mut members)) =
-                    node.and_then(|node| Some((node, self.core.tabs_members(node)?)))
-                else {
+                let mut candidates = Vec::new();
+                if let Some(item) = item
+                    && let Some(location) = self.core.item_location(item)
+                {
+                    if location.tab_index.is_some() {
+                        candidates.push(location.node);
+                    }
+                    if let Some(layout) = self.last_layout(surface) {
+                        let enclosing: Vec<_> = layout
+                            .all_tabs()
+                            .filter(|tabs| tabs.root == location.root && tabs.node != location.node)
+                            .filter(|tabs| {
+                                tabs.selected
+                                    .and_then(TabKey::layout_node)
+                                    .is_some_and(|layout| {
+                                        self.core.items_in_node(layout).contains(&item)
+                                    })
+                            })
+                            .map(|tabs| tabs.node)
+                            .collect();
+                        candidates.extend(enclosing.into_iter().rev());
+                    }
+                }
+                if let Some(focused) = self.focused_node(surface)
+                    && !candidates.contains(&focused)
+                {
+                    candidates.push(focused);
+                }
+                let Some((node, members)) = candidates.into_iter().find_map(|node| {
+                    let mut members = self.core.tabs_members(node)?;
+                    members.retain(|member| member.visible);
+                    (members.len() >= 2).then_some((node, members))
+                }) else {
                     return false;
                 };
-                members.retain(|member| member.visible);
-                if members.len() < 2 {
-                    return false;
-                }
                 let current = item
                     .and_then(|item| members.iter().position(|tab| tab.key == item.into()))
                     .or_else(|| members.iter().position(|tab| tab.selected))

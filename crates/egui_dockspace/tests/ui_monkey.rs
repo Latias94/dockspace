@@ -1042,6 +1042,11 @@ impl Workbench<'_> {
         }
         // Search the exposed part of the solved hitbox when its center is clipped or occluded.
         let fractions = [0.5, 0.25, 0.75, 0.1, 0.9];
+        let resize_margin = self
+            .ctx
+            .global_style()
+            .interaction
+            .resize_grab_radius_corner;
         let embedded: Vec<_> = self
             .ws
             .dockspace()
@@ -1056,7 +1061,7 @@ impl Workbench<'_> {
                         )
                     })
                     .flatten()
-                    .map(|state| state.rect())
+                    .map(|state| state.rect().expand(resize_margin))
             })
             .collect();
         for fy in fractions {

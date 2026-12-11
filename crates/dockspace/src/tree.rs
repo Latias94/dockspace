@@ -2135,6 +2135,23 @@ impl WorkspaceTree {
         }
     }
 
+    /// Returns `title` as a nested layout-tab title only when `node` is a composite layout
+    /// rather than a bare single-item `Pane` root whose `DockRoot::title` is merely window chrome.
+    pub(crate) fn layout_title_for_root_payload(
+        &self,
+        node: NodeId,
+        title: Option<String>,
+    ) -> Option<String> {
+        if matches!(
+            self.nodes.get(&node).map(|n| &n.kind),
+            Some(NodeKind::Pane { .. })
+        ) {
+            None
+        } else {
+            title
+        }
+    }
+
     pub(crate) fn ensure_dockable_split_child(
         &mut self,
         node_id: NodeId,
