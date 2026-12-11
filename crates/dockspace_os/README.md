@@ -27,6 +27,10 @@ dockspace_os = "0.4"
 | **Linux (X11)** | `feature = "x11"` | `query_pointer`, `configure_window` (`.check()`), `XShape >= 1.1` empty input regions, `query_tree` (`_NET_CLIENT_LIST_STACKING` / `WM_STATE`), `RandR` output work areas, `Xft.dpi` scaling |
 | **Wayland / WASM / Other** | Automatic fallback | Reports `PlatformCapabilities::default()` so hosts gracefully fall back to contained floating windows and programmatic OS pop-outs |
 
+## macOS Smoke Test
+
+Run `cargo run --locked -p dockspace_os --example macos_gui_smoke` in a logged-in macOS desktop session. The example opens and closes two windows while checking native geometry, appearance, window state, and preview configuration. Regular unit tests can run headless.
+
 ## License
 
 Dual-licensed under MIT or Apache-2.0.
