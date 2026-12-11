@@ -206,12 +206,12 @@ impl Render for ProvisionalDragView {
         div().size_full().p(px(2.0)).child(
             div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .rounded_md()
-                .border_1()
-                .border_color(theme.accent)
+                .p(px(1.0))
                 .bg(theme.surface)
                 .child(
                     div()
@@ -227,6 +227,14 @@ impl Render for ProvisionalDragView {
                         .min_h_0()
                         .overflow_hidden()
                         .child(body),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.accent),
                 ),
         )
     }
