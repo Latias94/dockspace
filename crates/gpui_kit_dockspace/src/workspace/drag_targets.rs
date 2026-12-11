@@ -1,0 +1,453 @@
+//! Local and desktop drop targeting, external drags, and hover dwell.
+
+use std::time::Duration;
+
+#[cfg(feature = "native-multiview")]
+use dockspace::SurfaceKind;
+use dockspace::{
+    DesktopDragInput, DockError, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
+    ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope, LogicalPoint,
+    SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+};
+use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
+
+use crate::multiview_bridge::point_to_logical;
+#[cfg(feature = "native-multiview")]
+use crate::multiview_bridge::sample_desktop_drag;
+use crate::skin::OverlayRenderContext;
+
+use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics};
+
+impl DockWorkspace {
+    /// Updates an external data drag (e.g., dragging a file from a sidebar tree) over `surface`.
+    pub fn update_external_drag(
+        &mut self,
+        surface: SurfaceId,
+        window_pos: Point<Pixels>,
+        tab_slot: Option<TabDropSlot>,
+        cx: &mut Context<Self>,
+    ) -> Result<ExternalDragPreview, DockError> {
+        let instance = self
+            .current_surface_instance(surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        let pointer = ExternalDragPointer {
+            instance,
+            position: window_pos,
+            tab_slot,
+        };
+        self.external_drag_pointer = Some(pointer);
+        let hit = self.surface_hit_at(instance, window_pos, None, cx);
+        if hit.is_none() {
+            // The common caller is already inside a window update. Re-sample once both borrows
+            // have ended, while preserving synchronous previews for callers in that update.
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    if ws.external_drag_pointer == Some(pointer) {
+                        let hit = ws.surface_hit_at(pointer.instance, pointer.position, None, cx)
+                            == Some(true);
+                        let _ = ws.refresh_external_drag(pointer, hit, cx);
+                        ws.sync_and_notify(cx);
+                    }
+                });
+            });
+        }
+        let preview = self.refresh_external_drag(pointer, hit.unwrap_or(true), cx)?;
+        self.sync_and_notify(cx);
+        Ok(preview)
+    }
+
+    fn refresh_external_drag(
+        &mut self,
+        pointer: ExternalDragPointer,
+        hit: bool,
+        cx: &App,
+    ) -> Result<ExternalDragPreview, DockError> {
+        self.external_drop_allowed = false;
+        if !hit {
+            self.dockspace.clear_external_drag();
+            return Ok(ExternalDragPreview {
+                target: None,
+                overlay: SolvedOverlay {
+                    guide_clusters: Vec::new(),
+                    drop_preview: None,
+                    floating_preview: None,
+                    tab_gap: None,
+                    is_external_drag: true,
+                    drop_allowed: false,
+                    ..SolvedOverlay::default()
+                },
+                next_timer: None,
+            });
+        }
+        let surface = pointer.instance.surface;
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(pointer.position, origin);
+        let slot = self.tab_slot_at(surface, local).or(pointer.tab_slot);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        let mut preview = self.dockspace.update_external_drag(
+            surface,
+            local,
+            bounds,
+            self.direction,
+            slot,
+            &metrics,
+            self.now(cx),
+        )?;
+        if let Some(layout) = self.last_layouts.get(&surface) {
+            clip_unreachable_guides(&mut preview.overlay, layout);
+        }
+        self.external_drop_allowed = preview.overlay.drop_allowed;
+        Ok(preview)
+    }
+
+    /// Re-samples the last external drag position and commits only a currently reachable target.
+    /// The external drop handler runs outside the workspace borrow.
+    pub fn finish_external_drag(
+        &mut self,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ExternalDropTarget> {
+        let pointer = self.external_drag_pointer.take();
+        if commit {
+            if let Some(pointer) = pointer {
+                let hit = self.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                    == Some(true);
+                if self.refresh_external_drag(pointer, hit, cx).is_err() {
+                    self.dockspace.clear_external_drag();
+                }
+            } else {
+                self.dockspace.clear_external_drag();
+            }
+        }
+        let target = self.dockspace.clear_external_drag();
+        if commit
+            && let (Some(pointer), Some(target), Some(handler)) =
+                (pointer, target, self.external_drop_handler.clone())
+        {
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let Some(ws) = weak.upgrade() else {
+                    return;
+                };
+                let live = ws.read(cx).live_surface_instance(pointer.instance);
+                if live
+                    && ws.update(cx, |ws, cx| {
+                        ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                    }) == Some(true)
+                {
+                    handler(target, window, cx);
+                }
+            });
+        }
+        self.sync_and_notify(cx);
+        target
+    }
+
+    pub(crate) fn overlay_context<'a>(
+        &self,
+        surface: SurfaceId,
+        surface_bounds: Bounds<Pixels>,
+        overlay: &'a SolvedOverlay,
+        cx: &App,
+    ) -> OverlayRenderContext<'a> {
+        if overlay.is_external_drag {
+            return OverlayRenderContext {
+                surface,
+                surface_bounds,
+                drag_source: None,
+                drag_title: SharedString::default(),
+                pointer_pos: self
+                    .external_drag_pointer
+                    .filter(|pointer| pointer.instance.surface == surface)
+                    .map(|pointer| pointer.position - surface_bounds.origin),
+                drag_modifiers: DragModifiers::default(),
+                docking_with_shift: self.docking_with_shift,
+                can_float: false,
+                overlay,
+                measured_tab_gap_x: None,
+            };
+        }
+        let pointer = self
+            .drag_pointer
+            .and_then(|(target, point)| (target == surface).then_some(point));
+        let source = self.dockspace.active_drag_source();
+        let title = if self.active_drag_title.is_empty() {
+            match source {
+                Some(DragSource::Tab {
+                    key: TabKey::Item(item_id),
+                    ..
+                }) => self
+                    .panels
+                    .get(&item_id)
+                    .map_or_else(SharedString::default, |p| {
+                        self.detached_panel_title(item_id)
+                            .unwrap_or_else(|| p.title_text(cx))
+                    }),
+                Some(DragSource::Floating(fl_id)) => self.title_for_floating(fl_id, cx),
+                _ => SharedString::default(),
+            }
+        } else {
+            self.active_drag_title.clone()
+        };
+        OverlayRenderContext {
+            surface,
+            surface_bounds,
+            drag_source: source,
+            drag_title: title,
+            pointer_pos: pointer,
+            drag_modifiers: self.active_drag_modifiers,
+            docking_with_shift: self.docking_with_shift,
+            can_float: source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
+            overlay,
+            measured_tab_gap_x: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_drag_update(
+        &mut self,
+        surface: SurfaceId,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        surface_unoccluded: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> Result<DragStatus, DockError> {
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        let mut desktop = self.sample_desktop(window, cx);
+        let desktop_target = desktop.as_ref().and_then(|d| {
+            (!d.over_foreign_window)
+                .then_some(d.hovered_surface.zip(d.hovered_local_pos))
+                .flatten()
+        });
+        let desktop_occluded = desktop_target
+            .is_some_and(|(target, pos)| !self.surface_is_unoccluded(target, pos, window, cx));
+        let local_target = (!desktop_occluded && surface_unoccluded && desktop.is_none())
+            .then_some((surface, local));
+        let target = if desktop_occluded {
+            // A modal covers this host window. Clear the target and hide any preview.
+            desktop = None;
+            None
+        } else {
+            desktop_target.or(local_target)
+        };
+        let drag_modifiers = DragModifiers {
+            suppress_docking: if self.docking_with_shift {
+                !modifiers.shift
+            } else {
+                modifiers.shift
+            },
+            preserve_group_as_layout_tab: modifiers.alt,
+        };
+        self.active_drag_modifiers = drag_modifiers;
+        let tab_slot = target
+            .filter(|_| !drag_modifiers.suppress_docking)
+            .and_then(|(surface, pos)| self.tab_slot_at(surface, pos));
+        let update = DragUpdate {
+            surface: local_target.map(|(surface, _)| surface),
+            local_pos: local_target.map(|(_, point)| point),
+            surface_bounds: local_target.map(|_| bounds),
+            direction: self.direction,
+            tab_slot,
+            modifiers: drag_modifiers,
+            now: self.now(cx),
+            desktop,
+        };
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        let result = self.dockspace.update_drag(&update, &metrics);
+        if let Ok(status) = &result
+            && let Some(DragTarget::TabGap {
+                surface, tabs_node, ..
+            }) = status.target
+            && let Some((_, pos)) = target.filter(|(target_surface, _)| *target_surface == surface)
+        {
+            self.auto_scroll_tab_bar_at(surface, tabs_node, pos);
+        }
+        self.drag_pointer =
+            target.map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32))));
+        // Wave A reports a target whenever the surface overlay allows the drop. Keeping this
+        // independently of the pill position also covers releasing over occluding host chrome.
+        self.drag_drop_allowed = result.as_ref().is_ok_and(|status| status.target.is_some());
+        result
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "test-support", feature = "native-multiview")),
+        allow(clippy::unused_self)
+    )]
+    fn sample_desktop(&mut self, window: &Window, cx: &mut App) -> Option<DesktopDragInput> {
+        if !self.desktop_drag_enabled {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
+        if let Some(sampler) = &mut self.desktop_drag_sampler {
+            return sampler();
+        }
+        #[cfg(feature = "native-multiview")]
+        {
+            let snapshots = self.windows.snapshot_for_drag(|instance| {
+                self.live_surface_instance(instance).then(|| {
+                    self.dockspace.surface_kind(instance.surface) == Some(SurfaceKind::Provisional)
+                })
+            });
+            sample_desktop_drag(&snapshots, window, cx)
+        }
+        #[cfg(not(feature = "native-multiview"))]
+        {
+            let _ = (window, cx);
+            None
+        }
+    }
+
+    fn surface_is_unoccluded(
+        &self,
+        surface: SurfaceId,
+        local: LogicalPoint,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(instance) = self.current_surface_instance(surface) else {
+            return false;
+        };
+        let (_, origin) = self.surface_logical_bounds(surface);
+        let pos = point(
+            origin.x + px(local.x() as f32),
+            origin.y + px(local.y() as f32),
+        );
+        self.surface_hit_at(instance, pos, Some(window), cx) == Some(true)
+    }
+
+    fn surface_hit_at(
+        &self,
+        instance: SurfaceInstance,
+        pos: Point<Pixels>,
+        current: Option<&Window>,
+        cx: &mut App,
+    ) -> Option<bool> {
+        if !self.live_surface_instance(instance) {
+            return Some(false);
+        }
+        let record = self.windows.windows.get(&instance)?;
+        let hit = |window: &Window| {
+            record
+                .drop_hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(pos, window))
+        };
+        if let Some(window) = current.filter(|window| self.matches_window(instance, window)) {
+            Some(hit(window))
+        } else {
+            record.handle.update(cx, |_, window, _| hit(window)).ok()
+        }
+    }
+
+    pub(super) fn is_dragged_floating(&self, floating: FloatingId) -> bool {
+        self.dockspace.active_drag_source() == Some(DragSource::Floating(floating))
+    }
+
+    pub(super) fn schedule_hover_timer(&mut self, cx: &Context<Self>) {
+        let deadline = self.dockspace.next_timer_deadline();
+        if self.hover_timer.as_ref().map(|(deadline, _)| *deadline) == deadline {
+            return;
+        }
+        self.hover_timer = deadline.map(|deadline| {
+            let timer = cx
+                .background_executor()
+                .timer(deadline.saturating_sub(self.now(cx)));
+            let task = cx.spawn(async move |ws, cx| {
+                timer.await;
+                let _ = ws.update(cx, |ws, cx| {
+                    ws.hover_timer = None;
+                    ws.resample_dwell_targets(cx);
+                    ws.dockspace.poll_timers(ws.now(cx));
+                    ws.sync_and_notify(cx);
+                });
+            });
+            (deadline, task)
+        });
+    }
+
+    fn resample_dwell_targets(&mut self, cx: &mut App) {
+        if self.dockspace.is_dragging()
+            && let Some((instance, position)) = self.last_pointer_state
+        {
+            let handle = self
+                .window_record(instance.surface)
+                .map(|record| record.handle);
+            let sampled = self.live_surface_instance(instance)
+                && handle.is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            if self.gesture_capture_lost(instance, window) {
+                                self.cancel_gestures();
+                                return;
+                            }
+                            let hit = self.surface_hit_at(instance, position, Some(window), cx)
+                                == Some(true);
+                            let _ = self.dispatch_drag_update(
+                                instance.surface,
+                                position,
+                                window.modifiers(),
+                                hit,
+                                window,
+                                cx,
+                            );
+                        })
+                        .is_ok()
+                });
+            if !sampled {
+                self.dockspace.cancel_drag();
+                self.clear_gesture_state();
+            }
+        }
+        if let Some(pointer) = self.external_drag_pointer {
+            let hit =
+                self.surface_hit_at(pointer.instance, pointer.position, None, cx) == Some(true);
+            let _ = self.refresh_external_drag(pointer, hit, cx);
+        }
+    }
+
+    pub(super) fn now(&self, cx: &App) -> Duration {
+        cx.background_executor()
+            .now()
+            .saturating_duration_since(self.epoch)
+    }
+}
+
+pub(super) fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &SurfaceLayout) {
+    overlay.guide_clusters.retain_mut(|cluster| {
+        let covering_frames = layout
+            .contained
+            .iter()
+            .rev()
+            .take_while(|frame| Some(frame.root) != cluster.root);
+        let layout_tab_content = match cluster.scope {
+            GuideClusterScope::LocalNode(node) => layout
+                .all_tabs()
+                .find(|tabs| tabs.node == node && matches!(tabs.selected, Some(TabKey::Layout(_))))
+                .map(|tabs| tabs.content_bounds),
+            _ => None,
+        };
+        // Moving into the child layout or a higher float changes the drop target's owner.
+        cluster.buttons.retain(|button| {
+            layout_tab_content.is_none_or(|content| button.bounds.intersect(content).is_none())
+                && covering_frames
+                    .clone()
+                    .all(|frame| button.bounds.intersect(frame.clip_bounds).is_none())
+        });
+        !cluster.buttons.is_empty()
+    });
+}

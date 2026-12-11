@@ -1,0 +1,418 @@
+//! Contained floating frames, title controls, and provisional window chrome.
+
+use dockspace::{FloatingId, LayoutDirection, RootId, SurfaceId, TabKey, ZoomTarget};
+use gpui::{
+    AnyElement, App, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    v_flex,
+};
+
+use crate::workspace::DockWorkspace;
+
+use super::tab_bar::tab_plain_title;
+use super::{
+    DOCK_BACK_SVG, DockChromeSkin, DockSkinLabels, FloatingChromeContext, GpuiKitDockSkin,
+    ProvisionalGhostContext, dock_accent_color,
+};
+
+pub(super) fn render_frame(
+    ctx: &FloatingChromeContext<'_>,
+    content: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .size_full()
+        .relative()
+        .rounded(theme.radius_lg)
+        .bg(theme.background)
+        .when(theme.shadow, gpui::Styled::shadow_lg)
+        .child(content)
+        .when(ctx.border_width > px(0.0), |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(theme.radius_lg)
+                    .border(ctx.border_width)
+                    .border_color(if ctx.floating.is_frontmost {
+                        theme.primary.opacity(0.65)
+                    } else {
+                        theme.border
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+pub(super) fn render_title_bar(
+    skin: &GpuiKitDockSkin,
+    ctx: &FloatingChromeContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(visible) = ctx.visible_title_bounds() else {
+        return div().into_any_element();
+    };
+    let theme = cx.theme();
+    let fl_id = ctx.floating.id;
+    let surface = ctx.surface;
+    let sole_tab = ctx.floating.tree.tabs.first().and_then(|tabs| {
+        if tabs.header_bounds.is_some() || Some(tabs.bounds) != ctx.floating.tree.bounds {
+            return None;
+        }
+        let mut visible = tabs.members.iter().filter(|member| member.visible);
+        let member = visible.next()?;
+        visible.next().is_none().then_some((tabs.node, member))
+    });
+    let panel = sole_tab
+        .map(|(node, member)| (member.key, ZoomTarget::Node(node)))
+        .or(match ctx.floating.tree.panes.as_slice() {
+            [pane] if ctx.floating.tree.tabs.is_empty() => {
+                Some((TabKey::Item(pane.item), ZoomTarget::Item(pane.item)))
+            }
+            _ => None,
+        });
+    let ws = ctx.workspace.read(cx);
+    let rtl = ws.direction() == LayoutDirection::Rtl;
+    let is_dirty = panel.is_some_and(|(key, _)| ws.tab_is_dirty(key, cx));
+    let title = if let Some(title) = &ctx.floating.title {
+        title.clone().into()
+    } else if let Some((key, _)) = panel {
+        let handle = key.item().and_then(ctx.lookup_panel);
+        if let Some((_, member)) = sole_tab {
+            tab_plain_title(skin, member, handle.as_ref(), None, cx)
+        } else {
+            handle.map_or_else(
+                || {
+                    format!(
+                        "{}{}",
+                        skin.labels.default_panel_prefix,
+                        key.item().expect("bare pane").get()
+                    )
+                    .into()
+                },
+                |panel| panel.title_text(cx),
+            )
+        }
+    } else {
+        format!("{}{}", skin.labels.default_floating_prefix, fl_id.get()).into()
+    };
+    let actions = FloatingActions {
+        workspace: ctx.workspace.clone(),
+        surface,
+        id: fl_id,
+        root: ctx.floating.root,
+        panel,
+        controls: [
+            (FloatingAction::DockBack, ctx.can_dock_back),
+            (FloatingAction::PopOut, ctx.can_pop_out),
+            (FloatingAction::Close, ctx.can_close),
+        ],
+        labels: skin.labels.clone(),
+    };
+    let individual = actions
+        .controls
+        .into_iter()
+        .filter(|(action, enabled)| *enabled || matches!(action, FloatingAction::Close));
+    let panel_menu = panel.is_some() && skin.show_default_actions_menu;
+    let visible_width = visible.width();
+    let full_width = 24.0 + 20.0 * (individual.clone().count() + usize::from(panel_menu)) as f64;
+    let compact = visible_width < full_width;
+    let control_width = if compact {
+        // The solver keeps a title slice visible even when most of the frame is off-screen.
+        // On a very small viewport, split that slice between the grip and the overflow menu.
+        px((visible_width - 24.0).clamp(visible_width.min(20.0) / 2.0, 20.0) as f32)
+    } else {
+        px(20.0)
+    };
+    let ws_drag = ctx.workspace.clone();
+    let drag_handle = div()
+        .id(("dockspace-float-drag", fl_id.get()))
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .flex()
+        .when(rtl, Styled::flex_row_reverse)
+        .items_center()
+        .gap_1()
+        .px_1()
+        .cursor(CursorStyle::OpenHand)
+        .test_support()
+        .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
+            ws_drag.update(cx, |ws, cx| {
+                ws.begin_floating_move_or_drag(surface, fl_id, ev.position, ev.modifiers, cx);
+            });
+            cx.stop_propagation();
+        })
+        .when(is_dirty && visible_width >= 32.0, |handle| {
+            handle.child(
+                div()
+                    .id(("dockspace-float-dirty", fl_id.get()))
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.warning)
+                    .test_support(),
+            )
+        })
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .font_semibold()
+                .text_color(if ctx.floating.is_frontmost {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .truncate()
+                .child(title),
+        );
+    let drag_handle = if panel.is_some() || compact {
+        let actions = actions.clone();
+        drag_handle
+            .context_menu(move |menu, window, cx| actions.menu(menu, window, cx))
+            .into_any_element()
+    } else {
+        drag_handle.into_any_element()
+    };
+    let mut controls = h_flex().when(rtl, Styled::flex_row_reverse).items_center();
+    if panel_menu || compact {
+        let actions = actions.clone();
+        controls = controls.child(
+            Button::new(("dockspace-float-more", fl_id.get()))
+                .ghost()
+                .xsmall()
+                .compact()
+                .w(control_width)
+                .px_0()
+                .flex_shrink_0()
+                .icon(IconName::Ellipsis)
+                .tooltip(skin.labels.panel_actions.clone())
+                .dropdown_menu(move |menu, window, cx| actions.menu(menu, window, cx)),
+        );
+    }
+    if !compact {
+        controls = controls.children(
+            individual.map(|(action, enabled)| actions.button(action, enabled, control_width)),
+        );
+    }
+    h_flex()
+        .id(("dockspace-float-title", fl_id.get()))
+        .size_full()
+        .when(rtl, Styled::flex_row_reverse)
+        .items_center()
+        .bg(if ctx.floating.is_frontmost {
+            theme.title_bar
+        } else {
+            theme.tab_bar
+        })
+        .border_b_1()
+        .border_color(theme.border)
+        .test_support()
+        .child(drag_handle)
+        .child(controls)
+        .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+enum FloatingAction {
+    DockBack,
+    PopOut,
+    Close,
+}
+
+impl FloatingAction {
+    fn appearance(self, labels: &DockSkinLabels) -> (&'static str, SharedString, Icon) {
+        match self {
+            Self::DockBack => (
+                "dockspace-float-dockback",
+                labels.dock_back.clone(),
+                Icon::default().data(DOCK_BACK_SVG),
+            ),
+            Self::PopOut => (
+                "dockspace-float-popout",
+                labels.pop_out_to_os_window.clone(),
+                Icon::new(IconName::ExternalLink),
+            ),
+            Self::Close => (
+                "dockspace-float-close",
+                labels.close_floating_window.clone(),
+                Icon::new(IconName::Close),
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FloatingActions {
+    workspace: Entity<DockWorkspace>,
+    surface: SurfaceId,
+    id: FloatingId,
+    root: RootId,
+    panel: Option<(TabKey, ZoomTarget)>,
+    controls: [(FloatingAction, bool); 3],
+    labels: DockSkinLabels,
+}
+
+impl FloatingActions {
+    fn run(&self, action: FloatingAction, window: &mut Window, cx: &mut App) {
+        cx.stop_propagation();
+        self.workspace.update(cx, |ws, cx| match action {
+            FloatingAction::DockBack => {
+                let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+            }
+            FloatingAction::PopOut => {
+                let _ = ws.pop_out_floating(self.id, window, cx);
+            }
+            FloatingAction::Close => ws.request_close_root(self.root, window, cx),
+        });
+    }
+
+    fn button(&self, action: FloatingAction, enabled: bool, width: Pixels) -> Button {
+        let (id, label, icon) = action.appearance(&self.labels);
+        let actions = self.clone();
+        Button::new((id, self.id.get()))
+            .ghost()
+            .xsmall()
+            .compact()
+            .w(width)
+            .px_0()
+            .flex_shrink_0()
+            .icon(icon)
+            .disabled(!enabled)
+            .tooltip(label)
+            .on_click(move |_, window, cx| actions.run(action, window, cx))
+    }
+
+    fn menu(&self, mut menu: PopupMenu, window: &mut Window, cx: &mut App) -> PopupMenu {
+        menu = menu.scrollable(true);
+        if let Some((key, target)) = self.panel {
+            let ws = self.workspace.read(cx);
+            let restore = ws.dockspace().can_unzoom(self.surface);
+            if restore || ws.can_zoom_target_in_chrome(self.surface, target, cx) {
+                let (label, icon) = if restore {
+                    (&self.labels.restore_layout, IconName::Minimize)
+                } else {
+                    (&self.labels.maximize_panel, IconName::Maximize)
+                };
+                let workspace = self.workspace.clone();
+                let surface = self.surface;
+                menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
+                    move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.toggle_zoom(surface, target, window, cx);
+                        });
+                    },
+                ));
+            }
+            if let Some(panel) = key.item().and_then(|item| ws.panel(item)) {
+                menu = panel.popup_menu(menu.separator(), window, cx);
+            }
+        }
+        for (action, enabled) in self.controls {
+            let (_, label, icon) = action.appearance(&self.labels);
+            let actions = self.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .disabled(!enabled)
+                    .on_click(move |_, window, cx| actions.run(action, window, cx)),
+            );
+        }
+        menu
+    }
+}
+
+pub(super) fn render_provisional_ghost(
+    skin: &GpuiKitDockSkin,
+    ctx: ProvisionalGhostContext<'_>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let accent = dock_accent_color(theme, skin.accent_color);
+    let use_shadow = theme.shadow;
+    let mut root = v_flex()
+        .size_full()
+        .relative()
+        .rounded(theme.radius_lg)
+        .p(px(2.0))
+        .bg(theme.background.opacity(0.92))
+        .when(use_shadow, gpui::Styled::shadow_lg)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .h(skin.floating_title_bar_height(cx))
+                .px_3()
+                .gap_2()
+                .items_center()
+                .bg(theme.title_bar.opacity(0.94))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(Icon::new(IconName::ExternalLink).xsmall())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(ctx.title.to_owned()),
+                ),
+        );
+
+    if let Some(preview) = ctx.preview {
+        root = root
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(preview),
+            )
+            .child(
+                h_flex()
+                    .h(px(24.0))
+                    .px_3()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.title_bar.opacity(0.90))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(skin.labels.provisional_ghost_hint.clone()),
+            );
+    } else {
+        root = root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(skin.labels.provisional_ghost_hint.clone()),
+        );
+    }
+
+    root.child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(theme.radius_lg)
+            .border_2()
+            .border_color(accent.opacity(0.92)),
+    )
+    .into_any_element()
+}

@@ -1,0 +1,237 @@
+//! Tab actions shared by the overflow button and context menu.
+
+use dockspace::{DragSource, DropZone, LayoutDirection, NodeId, SurfaceId, TabKey, ZoomTarget};
+use gpui::{App, Entity, IntoElement, Pixels, Point, Window};
+use gpui_kit::component::{
+    Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+};
+
+use crate::skin::{
+    DOCK_BACK_SVG, DockSkinLabels, FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG,
+};
+use crate::workspace::{DockWorkspace, TabBatchClose};
+
+const SPLIT_RIGHT_SVG: &[u8] = GUIDE_SPLIT_RIGHT_SVG;
+const SPLIT_DOWN_SVG: &[u8] = GUIDE_SPLIT_BOTTOM_SVG;
+
+fn split_tab_actions(
+    mut menu: PopupMenu,
+    workspace: &Entity<DockWorkspace>,
+    node: NodeId,
+    key: TabKey,
+    labels: &DockSkinLabels,
+) -> PopupMenu {
+    for (label, icon, zone) in [
+        (&labels.split_right, SPLIT_RIGHT_SVG, DropZone::Right),
+        (&labels.split_down, SPLIT_DOWN_SVG, DropZone::Bottom),
+    ] {
+        let workspace = workspace.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label.clone())
+                .icon(Icon::default().data(icon))
+                .on_click(move |_, _, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        let zone =
+                            if zone == DropZone::Right && ws.direction() == LayoutDirection::Rtl {
+                                DropZone::Left
+                            } else {
+                                zone
+                            };
+                        let _ = ws.split_tab(node, key, zone, cx);
+                    });
+                }),
+        );
+    }
+    menu
+}
+
+#[derive(Clone)]
+pub(super) struct TabActions {
+    pub(super) workspace: Entity<DockWorkspace>,
+    pub(super) surface: SurfaceId,
+    pub(super) node: NodeId,
+    pub(super) dock_back: bool,
+    pub(super) labels: DockSkinLabels,
+}
+
+impl TabActions {
+    pub(super) fn open_at(
+        &self,
+        key: TabKey,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            self.menu(key, menu, window, cx)
+        });
+        self.workspace.update(cx, |ws, cx| {
+            ws.open_tab_context_menu(self.surface, (self.node, key), position, menu, window, cx);
+        });
+    }
+
+    pub(super) fn button(self, key: TabKey) -> impl IntoElement {
+        Button::new(("dockspace-more", self.node.get()))
+            .ghost()
+            .xsmall()
+            .compact()
+            .icon(IconName::Ellipsis)
+            .tooltip(self.labels.panel_actions.clone())
+            .dropdown_menu(move |menu, window, cx| self.menu(key, menu, window, cx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn menu(
+        &self,
+        key: TabKey,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PopupMenu {
+        let Self {
+            workspace,
+            surface,
+            node,
+            dock_back,
+            labels,
+        } = self;
+        let (surface, node) = (*surface, *node);
+        let mut menu = menu.scrollable(true);
+        let ws = workspace.read(cx);
+        let dockspace = ws.dockspace();
+        let Some(members) = dockspace.tabs_members(node) else {
+            return menu;
+        };
+        if !members
+            .iter()
+            .any(|member| member.visible && member.key == key)
+        {
+            return menu;
+        }
+        let source = DragSource::Tab { tabs: node, key };
+        let can_split = dockspace.can_split_tab(node, key).is_ok();
+        let can_float = dockspace.can_float(source).is_ok();
+        let can_pop_out = dockspace.can_pop_out(source).is_ok();
+        let can_restore = dockspace.can_unzoom(surface);
+        let can_zoom = can_restore || ws.can_zoom_tab_key(surface, node, key, cx);
+        let can_close = ws.can_close_scope_in_chrome(crate::workspace::tab_close_scope(key), cx);
+        let can_close_all = ws.can_close_tab_batch(node, TabBatchClose::All, cx);
+        let can_close_other = ws.can_close_tab_batch(node, TabBatchClose::Others(key), cx);
+        let can_close_right = ws.can_close_tab_batch(node, TabBatchClose::RightOf(key), cx);
+        let panel = key.item().and_then(|item| ws.panel(item));
+        let dock_back =
+            *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
+
+        if can_split {
+            menu = split_tab_actions(menu, workspace, node, key, labels);
+        }
+        if can_zoom {
+            let workspace = workspace.clone();
+            let (label, icon) = if can_restore {
+                (&labels.restore_layout, IconName::Minimize)
+            } else {
+                (&labels.maximize_panel, IconName::Maximize)
+            };
+            menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
+                move |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        if can_restore
+                            || (ws.can_zoom_tab_key(surface, node, key, cx)
+                                && ws.select_tab(node, key, window, cx).is_ok())
+                        {
+                            let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node), window, cx);
+                        }
+                    });
+                },
+            ));
+        }
+
+        if can_float || can_pop_out || dock_back {
+            menu = menu.separator();
+        }
+        if can_float {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.float_in_window.clone())
+                    .icon(Icon::default().data(FLOAT_WINDOW_SVG))
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.float_tab(surface, node, key, window, cx);
+                        });
+                    }),
+            );
+        }
+        if can_pop_out {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.pop_out_to_os_window.clone())
+                    .icon(IconName::ExternalLink)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.pop_out_tab(node, key, window, cx);
+                        });
+                    }),
+            );
+        }
+        if dock_back {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.dock_back_to_main.clone())
+                    .icon(Icon::default().data(DOCK_BACK_SVG))
+                    .on_click(move |_, _, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.dock_surface_back_to_primary(surface, cx);
+                        });
+                    }),
+            );
+        }
+        if let Some(panel) = panel {
+            menu = panel.popup_menu(menu.separator(), window, cx);
+        }
+        if can_close || can_close_all {
+            menu = menu.separator();
+        }
+        if can_close {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.close_tab.clone())
+                    .icon(IconName::Close)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| ws.request_close_tab_key(key, window, cx));
+                    }),
+            );
+        }
+        if can_close_other {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.close_other_tabs.clone()).on_click(
+                    move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| ws.close_other_tabs(node, key, window, cx));
+                    },
+                ),
+            );
+        }
+        if can_close_right {
+            let workspace = workspace.clone();
+            menu = menu.item(
+                PopupMenuItem::new(labels.close_tabs_to_right.clone()).on_click(
+                    move |_, window, cx| {
+                        workspace
+                            .update(cx, |ws, cx| ws.close_tabs_to_right(node, key, window, cx));
+                    },
+                ),
+            );
+        }
+        if can_close_all {
+            let workspace = workspace.clone();
+            menu = menu.item(PopupMenuItem::new(labels.close_all_tabs.clone()).on_click(
+                move |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_all_tabs(node, window, cx));
+                },
+            ));
+        }
+        menu
+    }
+}
