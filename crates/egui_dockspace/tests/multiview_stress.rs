@@ -803,7 +803,7 @@ impl Harness {
         child
     }
 
-    #[cfg(feature = "native-multiview")]
+    #[cfg(any(feature = "native-multiview", feature = "serde"))]
     fn dock_back(&mut self, surface: SurfaceId, tab: Pos2) {
         self.menu(surface, tab, "Dock Back");
         assert_eq!(self.ws.dockspace().surface_kind(surface), None);
