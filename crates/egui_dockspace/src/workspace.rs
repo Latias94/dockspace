@@ -1340,6 +1340,7 @@ impl EguiDockWorkspace {
         }
         if requested {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
         }
         false
     }
@@ -1474,6 +1475,8 @@ impl EguiDockWorkspace {
                 close
                     .ctx
                     .send_viewport_cmd_to(close.viewport, ViewportCommand::Close);
+                // egui-winit delivers the close event on the next pass.
+                close.ctx.request_repaint_of(close.viewport);
                 let closed_surface = match scope {
                     CloseScope::Surface(surface)
                         if self.dockspace.surface_kind(surface).is_none() =>
@@ -1545,6 +1548,7 @@ impl EguiDockWorkspace {
             close
                 .ctx
                 .send_viewport_cmd_to(viewport, ViewportCommand::Close);
+            close.ctx.request_repaint_of(viewport);
         }
         Ok(closed)
     }
@@ -1580,6 +1584,7 @@ impl EguiDockWorkspace {
         let _ = self.cancel_active_gestures();
         for viewport in viewports {
             ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
+            ctx.request_repaint_of(viewport);
         }
     }
 
@@ -3628,8 +3633,40 @@ impl EguiDockWorkspace {
                     .layer_id(self.floating_layer(surface, rank, ui.layer_id()))
                     .max_rect(outer),
             );
+            let float_painter = content.painter_at(avail);
             content.set_clip_rect(clip);
             self.render_tree_contents(surface, avail, &floating.tree, &mut content, style, viewer);
+
+            // Finish the floating layer after both its chrome and its pane contents.
+            let title_rect = to_egui_rect(floating.title_bounds, avail);
+            float_painter.line_segment(
+                [title_rect.left_bottom(), title_rect.right_bottom()],
+                style.border_stroke(),
+            );
+            float_painter.rect_stroke(
+                outer,
+                style.floating_corner_radius,
+                style.border_stroke(),
+                StrokeKind::Inside,
+            );
+            if floating
+                .tree
+                .tabs
+                .iter()
+                .map(|tabs| tabs.node)
+                .chain(floating.tree.panes.iter().map(|pane| pane.node))
+                .any(|node| self.node_has_focus(surface, node, &content))
+            {
+                paint_keyboard_accent(
+                    &float_painter,
+                    egui::epaint::RectShape::stroke(
+                        outer,
+                        style.floating_corner_radius,
+                        Stroke::new(style.border_width, style.focused_border_color),
+                        StrokeKind::Inside,
+                    ),
+                );
+            }
         }
     }
 
@@ -5064,34 +5101,6 @@ impl EguiDockWorkspace {
             top_corners(style.floating_corner_radius),
             title_bg,
         );
-        float_painter.line_segment(
-            [title_rect.left_bottom(), title_rect.right_bottom()],
-            style.border_stroke(),
-        );
-        float_painter.rect_stroke(
-            outer,
-            style.floating_corner_radius,
-            style.border_stroke(),
-            StrokeKind::Inside,
-        );
-        if fl
-            .tree
-            .tabs
-            .iter()
-            .map(|tabs| tabs.node)
-            .chain(fl.tree.panes.iter().map(|pane| pane.node))
-            .any(|node| self.node_has_focus(surface, node, &fl_ui))
-        {
-            paint_keyboard_accent(
-                &float_painter,
-                egui::epaint::RectShape::stroke(
-                    outer,
-                    style.floating_corner_radius,
-                    Stroke::new(style.border_width, style.focused_border_color),
-                    StrokeKind::Inside,
-                ),
-            );
-        }
         if drag_rect.is_positive() {
             let title_painter = fl_ui.painter_at(drag_rect);
             let dirty = title_target.is_some_and(|(_, key)| self.tab_is_dirty(key, viewer));
