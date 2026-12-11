@@ -15,6 +15,49 @@ fn member(id: u64) -> TabMemberInfo {
     }
 }
 
+#[test]
+fn lone_pop_out_tab_keeps_its_body_and_close_hit_targets_after_shrink() {
+    let mut active = member(2);
+    active.selected = true;
+    let hidden = TabMemberInfo {
+        visible: false,
+        ..member(1)
+    };
+    let key = active.key;
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        for (width, scroll) in [(480.0, 0.0), (96.0, 0.0), (54.0, 300.0)] {
+            let header = LogicalRect::new(-260.0, 24.0, width, 28.0).unwrap();
+            let strip = SolvedTabStrip::solve(
+                header,
+                &[hidden.clone(), active.clone()],
+                scroll,
+                direction,
+                TabStripConfig::default(),
+                |_| true,
+                |_| 480.0,
+            );
+            let tab = &strip.tabs[0];
+            assert_eq!(tab.ordinal, 1);
+            let close = tab
+                .close_bounds
+                .expect("the tab must remain closeable without scrolling");
+            let body_x = if direction == LayoutDirection::Ltr {
+                tab.visible_bounds.x() + 2.0
+            } else {
+                tab.visible_bounds.max().x() - 2.0
+            };
+            let body = LogicalPoint::new(body_x, header.center().y()).unwrap();
+            assert_eq!(strip.hit_test(body), Some(TabStripHit::TabBody(key)));
+            assert_eq!(
+                strip.hit_test(close.center()),
+                Some(TabStripHit::TabClose(key))
+            );
+            assert!(!strip.can_scroll_backward && !strip.can_scroll_forward);
+            assert_eq!(strip.drop_index_at(body), 1);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -126,11 +169,13 @@ proptest! {
         // for tabs offscreen and gaps where hidden members occur.
         let mut start = 0.0;
         let mut midpoints = Vec::new();
+        let visible_count = member_specs.iter().filter(|(_, visible, _)| *visible).count();
         for (ordinal, &(label_width, visible, can_close)) in member_specs.iter().enumerate() {
             if visible {
                 let close = if can_close || reserve_close_slot { config.close_button_extent } else { 0.0 };
                 let width = (label_width + config.tab_horizontal_padding + close)
                     .clamp(config.min_tab_width, config.max_tab_width);
+                let width = if visible_count == 1 { width.min(header_w) } else { width };
                 midpoints.push((ordinal, start + width * 0.5));
                 start += width + config.spacing;
             }

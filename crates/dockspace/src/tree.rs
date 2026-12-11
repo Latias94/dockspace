@@ -751,19 +751,25 @@ impl WorkspaceTree {
                 mut mru,
                 central,
             } => {
+                let mut selected_key = None;
                 let mut new_children = Vec::with_capacity(children.len());
-                for mut entry in children {
-                    match entry.key {
-                        TabKey::Item(_) => new_children.push(entry),
-                        TabKey::Layout(sub) => {
-                            if let Some(surviving_sub) =
-                                self.normalize_node(sub, allow_empty_central)
-                            {
-                                entry.key = TabKey::Layout(surviving_sub);
-                                new_children.push(entry);
+                for (index, mut entry) in children.into_iter().enumerate() {
+                    if let TabKey::Layout(sub) = entry.key {
+                        let Some(surviving_sub) = self.normalize_node(sub, allow_empty_central)
+                        else {
+                            continue;
+                        };
+                        if surviving_sub != sub {
+                            if let Some(key) = mru.iter_mut().find(|key| **key == entry.key) {
+                                *key = TabKey::Layout(surviving_sub);
                             }
+                            entry.key = TabKey::Layout(surviving_sub);
                         }
                     }
+                    if index == selected {
+                        selected_key = Some(entry.key);
+                    }
+                    new_children.push(entry);
                 }
                 if new_children.is_empty() {
                     if central && allow_empty_central {
@@ -787,9 +793,7 @@ impl WorkspaceTree {
                         mru.push(entry.key);
                     }
                 }
-                if selected >= new_children.len() {
-                    selected = new_children.len() - 1;
-                }
+                restore_selected_after_removal(&new_children, &mut selected, &mru, selected_key);
                 // If selected tab is hidden, promote best visible tab via MRU.
                 let selected_visible = self.is_tab_key_visible(new_children[selected].key);
                 if !selected_visible
@@ -950,10 +954,8 @@ impl WorkspaceTree {
         };
         match target {
             ZoomTarget::Node(node_id) => {
-                if !self.nodes.contains_key(&node_id) || !self.is_node_visible(node_id) {
-                    return false;
-                }
-                Self::surface_roots(surface).any(|rid| self.root_contains_node(rid, node_id))
+                self.has_active_node_item(node_id)
+                    && Self::surface_roots(surface).any(|rid| self.root_contains_node(rid, node_id))
             }
             ZoomTarget::Item(item_id) => {
                 if self.hidden_items.contains(&item_id) {
@@ -973,7 +975,29 @@ impl WorkspaceTree {
                     && self
                         .roots
                         .get(&root_id)
-                        .is_some_and(|r| self.is_node_visible(r.node))
+                        .is_some_and(|r| self.has_active_node_item(r.node))
+            }
+        }
+    }
+
+    fn has_active_node_item(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        match &node.kind {
+            NodeKind::Pane { item } => !self.hidden_items.contains(item),
+            NodeKind::Tabs {
+                children, selected, ..
+            } => match self.active_tab_key(children, *selected) {
+                Some(TabKey::Item(_)) => true,
+                Some(TabKey::Layout(sub)) => self.has_active_node_item(sub),
+                None => false,
+            },
+            NodeKind::Split { children, .. } => {
+                children.iter().any(|c| self.has_active_node_item(c.node))
+            }
+            NodeKind::Grid { children, .. } => {
+                children.iter().any(|&c| self.has_active_node_item(c))
             }
         }
     }
@@ -2116,56 +2140,42 @@ impl WorkspaceTree {
         node_id: NodeId,
         layout_title: Option<String>,
     ) -> Result<NodeId, DockError> {
-        match self.nodes.get(&node_id).map(|n| &n.kind) {
-            Some(NodeKind::Pane { item }) => {
-                let item = *item;
-                let tabs_id = self.alloc_node_id()?;
-                self.nodes.insert(
-                    tabs_id,
-                    Node {
-                        id: tabs_id,
-                        kind: NodeKind::Tabs {
-                            children: vec![TabEntry {
-                                key: TabKey::Item(item),
-                                layout_title: None,
-                            }],
-                            selected: 0,
-                            mru: vec![TabKey::Item(item)],
-                            central: false,
-                        },
-                    },
-                );
-                self.nodes.remove(&node_id);
-                Ok(tabs_id)
-            }
+        let layout_title = layout_title.filter(|t| !t.trim().is_empty());
+        let (key, title) = match self.nodes.get(&node_id).map(|n| &n.kind) {
+            Some(NodeKind::Pane { item }) if layout_title.is_none() => (TabKey::Item(*item), None),
+            Some(NodeKind::Pane { .. }) => (TabKey::Layout(node_id), layout_title),
             Some(kind @ (NodeKind::Split { .. } | NodeKind::Grid { .. })) => {
-                let title = layout_title.filter(|t| !t.trim().is_empty()).or_else(|| {
+                let title = layout_title.or_else(|| {
                     self.has_bare_pane_outside_tabs(node_id)
                         .then(|| default_layout_title(kind).to_owned())
                 });
-                let Some(title) = title else {
+                if title.is_none() {
                     return Ok(node_id);
-                };
-                let tabs_id = self.alloc_node_id()?;
-                self.nodes.insert(
-                    tabs_id,
-                    Node {
-                        id: tabs_id,
-                        kind: NodeKind::Tabs {
-                            children: vec![TabEntry {
-                                key: TabKey::Layout(node_id),
-                                layout_title: Some(title),
-                            }],
-                            selected: 0,
-                            mru: vec![TabKey::Layout(node_id)],
-                            central: false,
-                        },
-                    },
-                );
-                Ok(tabs_id)
+                }
+                (TabKey::Layout(node_id), title)
             }
-            _ => Ok(node_id),
+            _ => return Ok(node_id),
+        };
+        let tabs_id = self.alloc_node_id()?;
+        self.nodes.insert(
+            tabs_id,
+            Node {
+                id: tabs_id,
+                kind: NodeKind::Tabs {
+                    children: vec![TabEntry {
+                        key,
+                        layout_title: title,
+                    }],
+                    selected: 0,
+                    mru: vec![key],
+                    central: false,
+                },
+            },
+        );
+        if matches!(key, TabKey::Item(_)) {
+            self.nodes.remove(&node_id);
         }
+        Ok(tabs_id)
     }
 
     fn node_to_tab_entries(
@@ -2177,8 +2187,9 @@ impl WorkspaceTree {
         let Some(kind) = self.nodes.get(&node_id).map(|n| n.kind.clone()) else {
             return Vec::new();
         };
+        let layout_title = layout_title.filter(|t| !t.trim().is_empty());
         match kind {
-            NodeKind::Pane { item } => {
+            NodeKind::Pane { item } if layout_title.is_none() => {
                 self.nodes.remove(&node_id);
                 vec![TabEntry {
                     key: TabKey::Item(item),
@@ -2189,11 +2200,12 @@ impl WorkspaceTree {
                 self.nodes.remove(&node_id);
                 children
             }
-            NodeKind::Tabs { .. } | NodeKind::Split { .. } | NodeKind::Grid { .. } => {
+            NodeKind::Pane { .. }
+            | NodeKind::Tabs { .. }
+            | NodeKind::Split { .. }
+            | NodeKind::Grid { .. } => {
                 let fallback = default_layout_title(&kind);
-                let title = layout_title
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| fallback.to_owned());
+                let title = layout_title.unwrap_or_else(|| fallback.to_owned());
                 vec![TabEntry {
                     key: TabKey::Layout(node_id),
                     layout_title: Some(title),

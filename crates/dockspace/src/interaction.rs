@@ -287,7 +287,7 @@ pub(crate) struct ActiveDrag {
     pub(crate) source: DragSource,
     pub(crate) grab_offset: LogicalPoint,
     pub(crate) floating_size: (f64, f64),
-    pub(crate) hovered_surface: Option<SurfaceId>,
+    pub(crate) viewport: Option<DragViewport>,
     pub(crate) modifiers: DragModifiers,
     pub(crate) target: Option<DragTarget>,
     pub(crate) overlay: SolvedOverlay,
@@ -298,7 +298,7 @@ pub(crate) struct ActiveDrag {
 
 impl ActiveDrag {
     pub(crate) fn clear_target(&mut self) {
-        self.hovered_surface = None;
+        self.viewport = None;
         self.target = None;
         self.overlay = SolvedOverlay::default();
         self.dwell = None;
@@ -321,10 +321,27 @@ impl ActiveDrag {
 /// Internal state of an active external data drag (`AnyDrag`).
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalDragState {
-    pub(crate) surface: SurfaceId,
+    pub(crate) viewport: DragViewport,
     pub(crate) target: Option<ExternalDropTarget>,
     pub(crate) overlay: SolvedOverlay,
     pub(crate) dwell: Option<DwellTimer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DragViewport {
+    pub(crate) surface: SurfaceId,
+    pub(crate) bounds: LogicalRect,
+    pub(crate) direction: LayoutDirection,
+}
+
+impl From<&SurfaceLayout> for DragViewport {
+    fn from(layout: &SurfaceLayout) -> Self {
+        Self {
+            surface: layout.surface,
+            bounds: layout.bounds,
+            direction: layout.direction,
+        }
+    }
 }
 
 /// Resolves the drop target and overlay for `point` on `surface`.
@@ -350,10 +367,21 @@ pub(crate) fn resolve_surface_drop(
         );
     }
 
-    // 1. Explicit native TabBar drop slot wins immediately (allows exact tab reorder / tab-bar merge).
+    // Only the frontmost floating frame under the pointer can receive a drop or occlude lower roots.
+    let hovered_floating = layout.contained.iter().rev().find(|fl| {
+        fl.clip_bounds.contains(point) && !is_self_drop_root(tree, excluded_source, fl.root)
+    });
+
+    // A native TabBar slot takes precedence within the hit-tested paint layer.
     if let Some(slot) = tab_slot
         && slot.surface == layout.surface
         && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
+        && layout
+            .contained
+            .iter()
+            .find(|fl| fl.root == tabs.root)
+            .map(|fl| fl.id)
+            == hovered_floating.map(|fl| fl.id)
         && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
         && layout.has_visible_tab_header(tabs.node)
         && let Some(header_bounds) = tabs.header_bounds
@@ -370,20 +398,12 @@ pub(crate) fn resolve_surface_drop(
                     index: slot.index,
                     header_bounds,
                 }),
-                target_floating: layout
-                    .contained
-                    .iter()
-                    .find(|frame| frame.root == tabs.root)
-                    .map(|frame| frame.id),
+                target_floating: hovered_floating.map(|frame| frame.id),
                 ..SolvedOverlay::default()
             },
         );
     }
 
-    // Only the frontmost floating frame under the pointer can receive a drop or occlude lower roots.
-    let hovered_floating = layout.contained.iter().rev().find(|fl| {
-        fl.clip_bounds.contains(point) && !is_self_drop_root(tree, excluded_source, fl.root)
-    });
     let hovered_container = if let Some(fl) = hovered_floating {
         find_leaf_in_tree(tree, policy, &fl.tree, point, excluded_source)
     } else {
@@ -986,9 +1006,10 @@ pub(crate) fn step_active_drag(
     if let Some(desktop) = &update.desktop
         && local.is_none()
     {
-        if desktop.over_own_chrome {
-            // Pointer is over the app's own titlebar/toolbar/status bar: clear preview
-            // and suppress tear-off so releasing over host chrome cancels cleanly.
+        if desktop.over_own_chrome
+            || (desktop.hovered_surface.is_some() && !desktop.over_foreign_window)
+        {
+            // A host window without a usable local sample is still occupied desktop space.
             let mut effects = Vec::new();
             drag.clear_target();
             drag.hide_provisional(&mut effects);
@@ -1043,7 +1064,7 @@ pub(crate) fn step_active_drag(
             overlay.floating_preview = Some(bounds);
             overlay.drop_allowed = true;
         }
-        drag.hovered_surface = Some(surface);
+        drag.viewport = Some(DragViewport::from(&layout));
         drag.target = target;
         drag.overlay = overlay;
         update_dwell_timer(
@@ -1188,9 +1209,24 @@ pub(crate) fn clamp_floating_bounds(
     surface_bounds: Option<LogicalRect>,
     config: &LayoutConfig,
 ) -> Result<LogicalRect, DockError> {
-    let w = bounds.width().max(config.minimum_floating_size.width());
-    let h = bounds.height().max(config.minimum_floating_size.height());
-    let (x, y) = if let Some(surface) = surface_bounds {
+    let sized = LogicalRect::new(
+        bounds.x(),
+        bounds.y(),
+        bounds.width().max(config.minimum_floating_size.width()),
+        bounds.height().max(config.minimum_floating_size.height()),
+    )?;
+    constrain_floating_position(sized, surface_bounds, config)
+}
+
+/// Projects a saved frame into the current viewport while preserving its size.
+pub(crate) fn constrain_floating_position(
+    bounds: LogicalRect,
+    surface_bounds: Option<LogicalRect>,
+    config: &LayoutConfig,
+) -> Result<LogicalRect, DockError> {
+    if let Some(surface) = surface_bounds {
+        let w = bounds.width();
+        let h = bounds.height();
         // Keep a horizontal grab area and the visible height of the title bar reachable.
         let right_grab = 48.0_f64.min((surface.width() * 0.5).max(16.0));
         let left_grab = 112.0_f64
@@ -1201,14 +1237,14 @@ pub(crate) fn clamp_floating_bounds(
         let border = config.floating_border_width.max(0.0).min(h * 0.5);
         let title_height = config.floating_title_height.max(16.0).min(h - border * 2.0);
         let max_y = (surface.max().y() - border - title_height).max(surface.y());
-        (
+        return Ok(LogicalRect::new(
             bounds.x().clamp(min_x, max_x),
             bounds.y().clamp(surface.y(), max_y),
-        )
-    } else {
-        (bounds.x(), bounds.y())
-    };
-    Ok(LogicalRect::new(x, y, w, h)?)
+            w,
+            h,
+        )?);
+    }
+    Ok(bounds)
 }
 
 fn compute_contained_float_rect(
