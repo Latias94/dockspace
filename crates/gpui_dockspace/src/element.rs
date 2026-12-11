@@ -52,6 +52,11 @@ struct DropPlane {
     floating: Option<FloatingId>,
 }
 
+struct GuideHit {
+    bounds: LogicalRect,
+    floating: Option<FloatingId>,
+}
+
 pub(crate) struct TabBar {
     pub(crate) node: NodeId,
     floating: Option<FloatingId>,
@@ -69,6 +74,7 @@ pub(crate) struct FrameGeometry {
     menu_anchors: Vec<(MenuKind, LogicalRect)>,
     surface: SurfaceId,
     planes: Vec<DropPlane>,
+    guides: Vec<GuideHit>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +91,14 @@ impl FrameGeometry {
             return None;
         }
         let local = local_point(at, self.bounds.origin)?;
+        // A guide painted over a tab strip is the drop affordance at that point.
+        if self
+            .guides
+            .iter()
+            .any(|guide| guide.floating == plane.floating && guide.bounds.contains(local))
+        {
+            return Some(DropHit { tab: None });
+        }
         let bar = self.tabs.iter().rev().find(|bar| {
             bar.floating == plane.floating
                 && bar.clip.contains(local)
@@ -1171,6 +1185,9 @@ impl Painter<'_> {
                                 window,
                                 cx,
                             );
+                            if event.click_count == 1 {
+                                ws.pressed_tab = Some((stamp, node));
+                            }
                         }
                     }
                 });
@@ -1492,6 +1509,7 @@ impl Element for DockspaceElement {
                     tabs: Vec::new(),
                     menu_anchors: Vec::new(),
                     planes: Vec::new(),
+                    guides: Vec::new(),
                 },
             };
             painter.compose(&layout);
@@ -1579,6 +1597,7 @@ impl DockspaceElement {
                 if ws.window_stamp(window) != Some(stamp) {
                     return false;
                 }
+                let pressed_tab = ws.pressed_tab.take();
                 if let Some(menu) = ws.menu.as_ref().filter(|menu| menu.stamp == stamp) {
                     if popup.is_some_and(|(bounds, _)| bounds.contains(&event.position)) {
                         return false;
@@ -1593,6 +1612,21 @@ impl DockspaceElement {
                     }
                     ws.menu = None;
                     cx.notify();
+                }
+                // Selecting a tab can scroll the strip or reveal its close button under the
+                // pointer. Complete the double-click on the group that received the first press.
+                if event.button == MouseButton::Left
+                    && event.click_count == 2
+                    && let Some((owner, node)) = pressed_tab
+                    && owner == stamp
+                    && ws.frame(stamp).is_some_and(|frame| {
+                        frame.tabs.iter().any(|bar| {
+                            bar.node == node && bar.hitbox.is_hovered_at(event.position, window)
+                        })
+                    })
+                {
+                    ws.toggle_zoom(stamp.surface, node, cx);
+                    return true;
                 }
                 if event.button == MouseButton::Left
                     && let Some(control) = resize_at(&resize, event.position, |hit| {

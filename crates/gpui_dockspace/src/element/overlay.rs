@@ -1,11 +1,11 @@
 use dockspace::{
     DragSource, DropGuideCluster, FloatingId, GuideClusterScope, LayoutDirection, LogicalPoint,
-    LogicalRect, SolvedOverlay, SurfaceLayout, TabGapIndicator,
+    LogicalRect, NodeId, SolvedOverlay, SurfaceLayout, TabGapIndicator, TabKey,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
 
-use super::{Painter, one_line};
+use super::{GuideHit, Painter, one_line};
 use crate::DockIcon;
 
 impl Painter<'_> {
@@ -26,8 +26,9 @@ impl Painter<'_> {
             self.draw(self.skin.render_drop_preview(self.theme), preview, clip);
         }
         for cluster in &overlay.guide_clusters {
-            if matches!(cluster.scope, GuideClusterScope::LocalNode(_)) {
-                self.guide_cluster(cluster, clip);
+            if let GuideClusterScope::LocalNode(node) = cluster.scope {
+                let blockers = self.nested_guide_blockers(layout, node);
+                self.guide_cluster(cluster, clip, floating, &blockers);
             }
         }
         if let Some(gap) = overlay.tab_gap {
@@ -56,9 +57,21 @@ impl Painter<'_> {
             );
             self.draw(frame, bounds, plane);
         }
+        // A floating drop plane takes precedence over the main root at the same point.
+        let outer_blockers: Vec<_> = layout
+            .contained
+            .iter()
+            .filter(|frame| {
+                self.frame
+                    .planes
+                    .iter()
+                    .any(|plane| plane.floating == Some(frame.id))
+            })
+            .map(|frame| frame.clip_bounds)
+            .collect();
         for cluster in &overlay.guide_clusters {
             if !matches!(cluster.scope, GuideClusterScope::LocalNode(_)) {
-                self.guide_cluster(cluster, plane);
+                self.guide_cluster(cluster, plane, None, &outer_blockers);
             }
         }
         if let Some((at, modifiers)) = pointer.filter(|_| shows_drag_pill(overlay)) {
@@ -95,10 +108,23 @@ impl Painter<'_> {
         }
     }
 
-    fn guide_cluster(&mut self, cluster: &DropGuideCluster, clip: LogicalRect) {
+    fn guide_cluster(
+        &mut self,
+        cluster: &DropGuideCluster,
+        clip: LogicalRect,
+        floating: Option<FloatingId>,
+        blockers: &[LogicalRect],
+    ) {
         let theme = self.theme;
+        let buttons = || {
+            cluster.buttons.iter().filter(|button| {
+                !blockers
+                    .iter()
+                    .any(|bounds| bounds.intersect(button.bounds).is_some())
+            })
+        };
         if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
-            && let Some(plate) = compass_plate(cluster.buttons.iter().map(|button| button.bounds))
+            && let Some(plate) = compass_plate(buttons().map(|button| button.bounds))
         {
             self.draw(
                 div()
@@ -113,13 +139,69 @@ impl Painter<'_> {
                 clip,
             );
         }
-        for button in &cluster.buttons {
+        for button in buttons() {
+            if button.enabled
+                && let Some(bounds) = button.bounds.intersect(clip)
+            {
+                self.frame.guides.push(GuideHit { bounds, floating });
+            }
             self.draw(
                 self.skin.render_drop_guide(button, cluster.scope, theme),
                 button.bounds,
                 clip,
             );
         }
+    }
+
+    fn nested_guide_blockers(&self, layout: &SurfaceLayout, node: NodeId) -> Vec<LogicalRect> {
+        let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == node) else {
+            return Vec::new();
+        };
+        let Some(nested) = tabs.selected.and_then(TabKey::layout_node) else {
+            return Vec::new();
+        };
+        let ws = self.workspace.read(self.cx);
+        let items = ws.core.items_in_node(nested);
+        let excluded = ws
+            .core
+            .active_drag_source()
+            .filter(|source| {
+                !matches!(
+                    source,
+                    DragSource::Tab {
+                        key: TabKey::Item(_),
+                        ..
+                    }
+                )
+            })
+            .map_or_else(Vec::new, |source| ws.source_items(source));
+
+        // Hovering a seam can resolve to the enclosing layout tab. The engine will
+        // still target a deeper container when the pointer reaches that child's body.
+        layout
+            .all_panes()
+            .filter(|pane| {
+                pane.root == tabs.root
+                    && pane.tabs_node.is_none()
+                    && items.contains(&pane.item)
+                    && !excluded.contains(&pane.item)
+            })
+            .map(|pane| pane.layout_bounds)
+            .chain(
+                layout
+                    .all_tabs()
+                    .filter(|child| {
+                        if child.node == node || child.root != tabs.root {
+                            return false;
+                        }
+                        let children = ws.core.items_in_node(child.node);
+                        !children.is_empty()
+                            && children.iter().all(|item| items.contains(item))
+                            && children.iter().any(|item| !excluded.contains(item))
+                    })
+                    .map(|child| child.bounds),
+            )
+            .collect()
     }
 
     fn tab_caret(&mut self, gap: TabGapIndicator, floating: Option<FloatingId>, clip: LogicalRect) {

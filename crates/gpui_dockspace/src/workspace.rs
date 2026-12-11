@@ -83,6 +83,7 @@ pub struct DockWorkspace {
     pub(crate) gesture: Option<Gesture>,
     pub(crate) menu: Option<Menu>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
+    pub(crate) pressed_tab: Option<(Stamp, NodeId)>,
     panel_observations: BTreeMap<ItemId, Subscription>,
     chrome_hover: Option<ChromeHover>,
     pub(crate) chrome_pointer: Option<Stamp>,
@@ -140,6 +141,7 @@ impl DockWorkspace {
             gesture: None,
             menu: None,
             focused_nodes: BTreeMap::new(),
+            pressed_tab: None,
             panel_observations: BTreeMap::new(),
             chrome_hover: None,
             chrome_pointer: None,
@@ -858,6 +860,68 @@ impl DockWorkspace {
             f64::from(bounds.size.height),
         )
         .ok()?;
+        let mut layout = self.solve_layout(stamp.surface, rect, cx)?;
+        if self.recover_offscreen_floats(stamp.surface, rect) {
+            layout = self.solve_layout(stamp.surface, rect, cx)?;
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, Self::flush_effects);
+            });
+        }
+        if let Some(dwell) = layout
+            .overlay
+            .as_mut()
+            .and_then(|overlay| overlay.hovered_tab_dwell.as_mut())
+            && let Some(deadline) = self.core.next_timer_deadline()
+        {
+            let interval = self.core.config().hover_tab_dwell.as_secs_f32();
+            if interval > 0.0 {
+                dwell.progress = (1.0
+                    - deadline.saturating_sub(self.now(cx)).as_secs_f32() / interval)
+                    .clamp(0.0, 1.0);
+            }
+        }
+        self.reconcile_focus(&layout);
+        self.windows.get_mut(stamp)?.layout = Some(layout.clone());
+        Some(layout)
+    }
+
+    fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
+        let visible_tabs = || {
+            layout
+                .all_tabs()
+                .filter(|tabs| tabs.bounds.intersect(layout.bounds).is_some())
+        };
+        let visible_panes = || {
+            layout
+                .all_panes()
+                .filter(|pane| pane.clip_bounds.intersect(layout.bounds).is_some())
+        };
+        let focus = self.focused_node(layout.surface);
+        if focus.is_some_and(|node| {
+            visible_tabs().any(|tabs| tabs.node == node)
+                || visible_panes().any(|pane| pane.node == node)
+        }) {
+            return;
+        }
+        let preferred = visible_tabs()
+            .find(|tabs| tabs.is_central && tabs.selected.is_some())
+            .or_else(|| visible_tabs().find(|tabs| tabs.selected.is_some()))
+            .map(|tabs| tabs.node)
+            .or_else(|| visible_panes().next().map(|pane| pane.node));
+        if let Some(node) = preferred {
+            self.focused_nodes.insert(layout.surface, node);
+        } else {
+            self.focused_nodes.remove(&layout.surface);
+        }
+    }
+
+    fn solve_layout(
+        &mut self,
+        surface: SurfaceId,
+        rect: LogicalRect,
+        cx: &App,
+    ) -> Option<SurfaceLayout> {
         #[cfg(feature = "motion")]
         let motion = self
             .motion
@@ -872,49 +936,64 @@ impl DockWorkspace {
             cx,
         };
         #[cfg(feature = "motion")]
-        let mut layout = self
-            .core
-            .solve_frame_animated(stamp.surface, rect, self.direction, &metrics, motion)
-            .ok()?;
+        let layout =
+            self.core
+                .solve_frame_animated(surface, rect, self.direction, &metrics, motion);
         #[cfg(not(feature = "motion"))]
-        let mut layout = self
+        let layout = self
             .core
-            .solve_frame(stamp.surface, rect, self.direction, &metrics)
-            .ok()?;
-        if let Some(dwell) = layout
-            .overlay
-            .as_mut()
-            .and_then(|overlay| overlay.hovered_tab_dwell.as_mut())
-            && let Some(deadline) = self.core.next_timer_deadline()
-        {
-            let interval = self.core.config().hover_tab_dwell.as_secs_f32();
-            if interval > 0.0 {
-                dwell.progress = (1.0
-                    - deadline.saturating_sub(self.now(cx)).as_secs_f32() / interval)
-                    .clamp(0.0, 1.0);
+            .solve_frame(surface, rect, self.direction, &metrics);
+        layout.ok()
+    }
+
+    fn recover_offscreen_floats(&mut self, surface: SurfaceId, viewport: LogicalRect) -> bool {
+        if self.core.has_active_gesture() || viewport.width() <= 0.0 || viewport.height() <= 0.0 {
+            return false;
+        }
+        let border = self.core.config().floating_border_width.max(0.0);
+        let title_height = f64::from(self.skin.floating_title_height()).max(0.0);
+        let mut changed = false;
+        // Zoom hides floats from the solved frame. Their saved bounds still need to follow the viewport.
+        for floating in self.core.contained_floatings(surface) {
+            let Some(outer) = self.core.floating_bounds(surface, floating) else {
+                continue;
+            };
+            let width = outer.width() - 2.0 * border;
+            let height = title_height.min(outer.height() - 2.0 * border);
+            if width <= 0.0 || height <= 0.0 {
+                continue;
+            }
+            let Ok(title) = LogicalRect::new(outer.x() + border, outer.y() + border, width, height)
+            else {
+                continue;
+            };
+            if title.intersect(viewport).is_some() {
+                continue;
+            }
+            // Fit the restored frame into the viewport so its content is usable below the title.
+            let x = outer.x().clamp(
+                viewport.x(),
+                (viewport.max().x() - outer.width()).max(viewport.x()),
+            );
+            let y = outer.y().clamp(
+                viewport.y(),
+                (viewport.max().y() - outer.height()).max(viewport.y()),
+            );
+            if let Ok(bounds) = LogicalRect::new(x, y, outer.width(), outer.height())
+                && bounds != outer
+                && self
+                    .core
+                    .set_floating_bounds(surface, floating, bounds)
+                    .is_ok()
+            {
+                changed = true;
             }
         }
-        let focus = self.focused_node(stamp.surface);
-        if !focus.is_some_and(|node| {
-            layout.all_tabs().any(|tabs| tabs.node == node)
-                || layout.all_panes().any(|pane| pane.node == node)
-        }) {
-            let preferred = layout
-                .main
-                .iter()
-                .flat_map(|tree| &tree.tabs)
-                .find(|tabs| tabs.is_central && tabs.selected.is_some())
-                .or_else(|| layout.all_tabs().find(|tabs| tabs.selected.is_some()))
-                .map(|tabs| tabs.node)
-                .or_else(|| layout.all_panes().next().map(|pane| pane.node));
-            if let Some(node) = preferred {
-                self.focused_nodes.insert(stamp.surface, node);
-            } else {
-                self.focused_nodes.remove(&stamp.surface);
-            }
+        if changed {
+            #[cfg(feature = "motion")]
+            self.core.settle_surface_motion(surface);
         }
-        self.windows.get_mut(stamp)?.layout = Some(layout.clone());
-        Some(layout)
+        changed
     }
 
     pub(crate) fn record_frame(
@@ -1019,11 +1098,25 @@ impl DockWorkspace {
                 .item_location(item)
                 .is_some_and(|location| location.visible && location.surface == surface)
         });
-        let node = item
-            .and_then(|item| self.core.item_location(item).map(|location| location.node))
-            .or_else(|| self.focused_node(surface));
         match key.key.as_str() {
             "tab" if ctrl => {
+                let node = item
+                    .and_then(|item| {
+                        let location = self.core.item_location(item)?;
+                        location.tab_index.map(|_| location.node).or_else(|| {
+                            self.last_layout(surface)?
+                                .all_tabs()
+                                .filter(|tabs| tabs.root == location.root)
+                                .filter(|tabs| {
+                                    tabs.selected.and_then(TabKey::layout_node).is_some_and(
+                                        |layout| self.core.items_in_node(layout).contains(&item),
+                                    )
+                                })
+                                .last()
+                                .map(|tabs| tabs.node)
+                        })
+                    })
+                    .or_else(|| self.focused_node(surface));
                 let Some((node, mut members)) =
                     node.and_then(|node| Some((node, self.core.tabs_members(node)?)))
                 else {
@@ -1049,7 +1142,7 @@ impl DockWorkspace {
             "w" if (ctrl || cmd) && !key.modifiers.shift => {
                 let scope = item.map(CloseScope::Item).or_else(|| {
                     self.core
-                        .tabs_members(node?)
+                        .tabs_members(self.focused_node(surface)?)
                         .and_then(|members| {
                             members.into_iter().find(|tab| tab.selected && tab.visible)
                         })

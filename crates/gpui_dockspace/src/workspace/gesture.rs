@@ -126,6 +126,7 @@ impl DockWorkspace {
 
     pub(crate) fn clear_interaction(&mut self) {
         self.gesture = None;
+        self.pressed_tab = None;
         self.menu = None;
         self.chrome_hover = None;
         self.chrome_pointer = None;
@@ -137,6 +138,7 @@ impl DockWorkspace {
 
     pub(crate) fn lost_capture(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
         if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
+            || self.pressed_tab.is_some_and(|(owner, _)| owner == stamp)
             || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
             || self.hover.is_some_and(|hover| hover.stamp == stamp)
             || self.chrome_pointer == Some(stamp)
@@ -341,6 +343,25 @@ impl DockWorkspace {
                     &metrics,
                 )?;
                 None
+            }
+            ResizeControl::Junction(id, _) if event.click_count >= 2 => {
+                self.core.try_transaction(|core| {
+                    for &arm in &id.arms {
+                        core.adjust_splitter(
+                            surface,
+                            arm,
+                            SplitterAdjustment::Equalize {
+                                all: event.modifiers.alt,
+                            },
+                            bounds,
+                            self.direction,
+                            &metrics,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                self.flush_effects(cx);
+                return Ok(());
             }
             ResizeControl::Junction(id, _) => {
                 self.core.begin_junction_resize(
@@ -557,7 +578,12 @@ impl DockWorkspace {
                     true
                 }
             };
-            self.cancel_active_gestures(cx);
+            let pressed_tab = self
+                .pressed_tab
+                .filter(|_| matches!(gesture, Gesture::Armed { .. }));
+            self.clear_interaction();
+            self.pressed_tab = pressed_tab;
+            self.flush_effects(cx);
             return consumed;
         }
         if self.gesture.is_none()
