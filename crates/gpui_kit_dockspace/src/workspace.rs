@@ -10,11 +10,11 @@ use dockspace::{
     CloseResolution, CloseScope, CloseToken, ContainerChromeQuery, DesktopDragInput, DockEffect,
     DockError, DockEvent, DockLayout, DockPolicy, DockSide, Dockspace, DragModifiers, DragSource,
     DragStatus, DragTarget, DragUpdate, DropZone, EdgeDockSpec, ExternalDragPreview,
-    ExternalDropTarget, FloatingChromeQuery, FloatingId, ItemId, JunctionId, LayoutConfig,
-    LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing,
-    PhysicalRect, ResizeEdge, RootId, SolvedOverlay, SolvedPane, SolvedTabs, SplitterAdjustment,
-    SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement,
-    ZoomTarget,
+    ExternalDropTarget, FloatingChromeQuery, FloatingId, GuideClusterScope, ItemId, JunctionId,
+    LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId,
+    PaneSizing, PhysicalRect, ResizeEdge, RootId, SolvedOverlay, SolvedPane, SolvedTabs,
+    SplitterAdjustment, SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
+    ViewportPlacement, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -1713,7 +1713,7 @@ impl DockWorkspace {
             cx,
             detached: self.live_preview_mount.as_ref(),
         };
-        let preview = self.dockspace.update_external_drag(
+        let mut preview = self.dockspace.update_external_drag(
             surface,
             local,
             bounds,
@@ -1722,6 +1722,9 @@ impl DockWorkspace {
             &metrics,
             self.now(cx),
         )?;
+        if let Some(layout) = self.last_layouts.get(&surface) {
+            clip_unreachable_guides(&mut preview.overlay, layout);
+        }
         self.external_drop_allowed = preview.overlay.drop_allowed;
         Ok(preview)
     }
@@ -2166,12 +2169,10 @@ impl DockWorkspace {
             .map_or(pane.node, |layout| self.pane_focus_node(layout, pane))
     }
 
-    pub(crate) fn focused_node(
-        &self,
-        surface: SurfaceId,
-        window: &Window,
-        cx: &App,
-    ) -> Option<NodeId> {
+    /// Returns the visible node targeted by dockspace shortcuts in the given surface window.
+    /// A focused pane inside a layout tab resolves to its enclosing tabs container.
+    #[must_use]
+    pub fn focused_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
         let layout = self.last_layouts.get(&surface)?;
         let focus = self.focused_nodes.get(&surface)?;
         if let Some(focused) = window.focused(cx) {
@@ -2179,12 +2180,15 @@ impl DockWorkspace {
                 if handle.contains(&focused, window) {
                     match *owner {
                         FocusOwner::Pane(item) => {
-                            if let Some(pane) = layout.all_panes().find(|pane| pane.item == item) {
+                            if let Some(pane) = layout
+                                .all_panes()
+                                .find(|pane| pane.item == item && has_focus_area(pane.clip_bounds))
+                            {
                                 return Some(self.pane_focus_node(layout, pane));
                             }
                         }
                         FocusOwner::TabBar(node) => {
-                            if layout.all_tabs().any(|tabs| tabs.node == node) {
+                            if focus_node_is_visible(layout, node) {
                                 return Some(node);
                             }
                         }
@@ -2192,7 +2196,9 @@ impl DockWorkspace {
                 }
             }
         }
-        let node = focus.node?;
+        let node = focus
+            .node
+            .filter(|&node| focus_node_is_visible(layout, node))?;
         Some(
             layout
                 .all_panes()
@@ -2501,59 +2507,52 @@ impl DockWorkspace {
         )
         .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 1.0, 1.0).expect("valid"));
 
-        let metrics = WorkspaceMetrics {
-            panels: &self.panels,
-            skin: &self.skin,
-            cx,
-            detached: self.live_preview_mount.as_ref(),
-        };
-
-        #[cfg(feature = "motion")]
-        let preference = self.effective_motion_preference(cx);
-        #[cfg(feature = "motion")]
-        let animate_dwell = self.motion_settings.mode != MotionMode::Off
-            && match preference {
-                MotionPreference::Full => true,
-                MotionPreference::Reduced => false,
-                MotionPreference::Unknown => !self.motion_settings.unknown_prefers_reduced_motion,
-            };
-        #[cfg(feature = "motion")]
-        let mut solved = self.dockspace.solve_frame_animated(
-            surface,
-            logical_bounds,
-            self.direction,
-            &metrics,
-            animate_dwell.then(|| MotionFrame {
-                now: self.now(cx),
-                settings: self.motion_settings,
-                preference,
-            }),
-        )?;
-        #[cfg(not(feature = "motion"))]
-        let mut solved =
-            self.dockspace
-                .solve_frame(surface, logical_bounds, self.direction, &metrics)?;
-
-        if let Some(overlay) = &mut solved.overlay {
+        let mut solved = self.solve_surface_frame(surface, logical_bounds, cx)?;
+        if !self.has_active_gesture() && self.recover_floating_titlebars(&solved)? {
+            // The first solve records the new viewport for the core's floating clamp. Paint
+            // the corrected positions in this frame so the titlebars are immediately usable.
             #[cfg(feature = "motion")]
-            if self.motion_settings.mode == MotionMode::Off {
-                overlay.hovered_tab_dwell = None;
-            } else if !animate_dwell && let Some(dwell) = &mut overlay.hovered_tab_dwell {
-                dwell.progress = 1.0;
-            }
-            #[cfg(not(feature = "motion"))]
-            if let Some(dwell) = &mut overlay.hovered_tab_dwell {
-                dwell.progress = 1.0;
-            }
+            self.dockspace.settle_surface_motion(surface);
+            solved = self.solve_surface_frame(surface, logical_bounds, cx)?;
+            let workspace = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = workspace.update(cx, Self::sync_and_notify);
+            });
         }
         solved
             .contained
             .retain(|frame| !self.is_dragged_floating(frame.id));
+        if let Some(mut overlay) = solved.overlay.take() {
+            clip_unreachable_guides(&mut overlay, &solved);
+            solved.overlay = Some(overlay);
+        }
 
-        self.last_layouts.insert(surface, solved.clone());
+        let previous = self.last_layouts.insert(surface, solved.clone());
+        for tabs in solved
+            .all_tabs()
+            .filter(|tabs| tabs.header_bounds.is_some())
+        {
+            if let Some(selected) = tabs.selected
+                && previous.as_ref().is_some_and(|layout| {
+                    layout
+                        .all_tabs()
+                        .any(|old| old.node == tabs.node && old.selected != Some(selected))
+                })
+            {
+                // Drag commits can select a newly inserted member without calling select_tab.
+                self.reveal_tab_in_scroll(tabs.node, selected);
+            }
+        }
         if let Some(focus) = self.focused_nodes.get_mut(&surface) {
+            if self.dockspace.active_drag_source().is_none() {
+                focus.node = focus
+                    .node
+                    .filter(|&node| focus_node_is_visible(&solved, node));
+            }
             focus.handles.retain(|owner, _| match *owner {
-                FocusOwner::Pane(item) => solved.all_panes().any(|pane| pane.item == item),
+                FocusOwner::Pane(item) => solved
+                    .all_panes()
+                    .any(|pane| pane.item == item && has_focus_area(pane.clip_bounds)),
                 FocusOwner::TabBar(node) => solved
                     .all_tabs()
                     .any(|tabs| tabs.node == node && tabs.header_bounds.is_some()),
@@ -2576,10 +2575,101 @@ impl DockWorkspace {
         Ok(solved)
     }
 
-    pub(crate) fn equalize_splitter(
+    fn solve_surface_frame(
         &mut self,
         surface: SurfaceId,
-        splitter: SplitterId,
+        bounds: LogicalRect,
+        cx: &App,
+    ) -> Result<SurfaceLayout, DockError> {
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        #[cfg(feature = "motion")]
+        let motion = (self.motion_settings.mode != MotionMode::Off)
+            .then(|| self.effective_motion_preference(cx))
+            .filter(|preference| match preference {
+                MotionPreference::Full => true,
+                MotionPreference::Reduced => false,
+                MotionPreference::Unknown => !self.motion_settings.unknown_prefers_reduced_motion,
+            })
+            .map(|preference| MotionFrame {
+                now: self.now(cx),
+                settings: self.motion_settings,
+                preference,
+            });
+        #[cfg(feature = "motion")]
+        let mut solved = self.dockspace.solve_frame_animated(
+            surface,
+            bounds,
+            self.direction,
+            &metrics,
+            motion,
+        )?;
+        #[cfg(not(feature = "motion"))]
+        let mut solved = self
+            .dockspace
+            .solve_frame(surface, bounds, self.direction, &metrics)?;
+        if let Some(overlay) = &mut solved.overlay {
+            #[cfg(feature = "motion")]
+            if self.motion_settings.mode == MotionMode::Off {
+                overlay.hovered_tab_dwell = None;
+                return Ok(solved);
+            }
+            #[cfg(feature = "motion")]
+            let snap_dwell = motion.is_none();
+            #[cfg(not(feature = "motion"))]
+            let snap_dwell = true;
+            if snap_dwell && let Some(dwell) = &mut overlay.hovered_tab_dwell {
+                dwell.progress = 1.0;
+            }
+        }
+        Ok(solved)
+    }
+
+    fn recover_floating_titlebars(&mut self, frame: &SurfaceLayout) -> Result<bool, DockError> {
+        let viewport = frame.bounds;
+        if !has_focus_area(viewport) {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for floating in &frame.contained {
+            let outer = floating.outer_bounds;
+            let title = floating.title_bounds;
+            if title.width() <= 0.0 || title.height() <= 0.0 {
+                continue;
+            }
+            let grab_width = 32.0_f64.min(title.width()).min(viewport.width() * 0.5);
+            let title_offset = title.max().y() - outer.y();
+            let bottom = (viewport.max().y() - title_offset).max(viewport.y());
+            if (viewport.y()..=bottom).contains(&outer.y())
+                && title
+                    .intersect(viewport)
+                    .is_some_and(|r| r.width() >= grab_width)
+            {
+                continue;
+            }
+            self.dockspace.set_floating_bounds(
+                frame.surface,
+                floating.id,
+                LogicalRect::new(
+                    outer.x(),
+                    outer.y().clamp(viewport.y(), bottom),
+                    outer.width(),
+                    outer.height(),
+                )?,
+            )?;
+            changed |= self.dockspace.floating_bounds(frame.surface, floating.id) != Some(outer);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn equalize_splitters(
+        &mut self,
+        surface: SurfaceId,
+        splitters: impl IntoIterator<Item = SplitterId>,
         cx: &mut Context<Self>,
     ) {
         let (bounds, _) = self.surface_logical_bounds(surface);
@@ -2589,14 +2679,16 @@ impl DockWorkspace {
             cx,
             detached: self.live_preview_mount.as_ref(),
         };
-        let _ = self.dockspace.adjust_splitter(
-            surface,
-            splitter,
-            SplitterAdjustment::Equalize { all: false },
-            bounds,
-            self.direction,
-            &metrics,
-        );
+        for splitter in splitters {
+            let _ = self.dockspace.adjust_splitter(
+                surface,
+                splitter,
+                SplitterAdjustment::Equalize { all: false },
+                bounds,
+                self.direction,
+                &metrics,
+            );
+        }
         self.sync_and_notify(cx);
     }
 
@@ -3260,6 +3352,48 @@ impl DockWorkspace {
             });
         }
     }
+}
+
+fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &SurfaceLayout) {
+    overlay.guide_clusters.retain_mut(|cluster| {
+        let covering_frames = layout
+            .contained
+            .iter()
+            .rev()
+            .take_while(|frame| Some(frame.root) != cluster.root);
+        let layout_tab_content = match cluster.scope {
+            GuideClusterScope::LocalNode(node) => layout
+                .all_tabs()
+                .find(|tabs| tabs.node == node && matches!(tabs.selected, Some(TabKey::Layout(_))))
+                .map(|tabs| tabs.content_bounds),
+            _ => None,
+        };
+        // Moving into the child layout or a higher float changes the drop target's owner.
+        cluster.buttons.retain(|button| {
+            layout_tab_content.is_none_or(|content| button.bounds.intersect(content).is_none())
+                && covering_frames
+                    .clone()
+                    .all(|frame| button.bounds.intersect(frame.clip_bounds).is_none())
+        });
+        !cluster.buttons.is_empty()
+    });
+}
+
+fn has_focus_area(rect: LogicalRect) -> bool {
+    rect.width() > 0.5 && rect.height() > 0.5
+}
+
+fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId) -> bool {
+    layout.all_tabs().any(|tabs| {
+        tabs.node == node
+            && (has_focus_area(tabs.content_clip)
+                || tabs
+                    .header_bounds
+                    .and_then(|header| header.intersect(layout.bounds))
+                    .is_some_and(has_focus_area))
+    }) || layout
+        .all_panes()
+        .any(|pane| pane.node == node && has_focus_area(pane.clip_bounds))
 }
 
 pub(crate) const fn tab_close_scope(key: TabKey) -> CloseScope {

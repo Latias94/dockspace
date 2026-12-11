@@ -1136,7 +1136,11 @@ impl Element for DockspaceElement {
                             let jid = j.id.clone();
                             ws_down.update(cx, |ws, cx| {
                                 ws.bring_floating_to_front(surface, fl.id, cx);
-                                ws.begin_junction_drag(surface, jid, pos, cx);
+                                if ev.click_count >= 2 {
+                                    ws.equalize_splitters(surface, jid.arms, cx);
+                                } else {
+                                    ws.begin_junction_drag(surface, jid, pos, cx);
+                                }
                             });
                             cx.stop_propagation();
                             return;
@@ -1151,7 +1155,7 @@ impl Element for DockspaceElement {
                             ws_down.update(cx, |ws, cx| {
                                 ws.bring_floating_to_front(surface, fl.id, cx);
                                 if ev.click_count >= 2 {
-                                    ws.equalize_splitter(surface, sid, cx);
+                                    ws.equalize_splitters(surface, [sid], cx);
                                 } else {
                                     ws.begin_splitter_drag(surface, sid, pos, cx);
                                 }
@@ -1174,7 +1178,11 @@ impl Element for DockspaceElement {
                 if j.hitbox.is_hovered_at(pos, window) {
                     let jid = j.id.clone();
                     ws_down.update(cx, |ws, cx| {
-                        ws.begin_junction_drag(surface, jid, pos, cx);
+                        if ev.click_count >= 2 {
+                            ws.equalize_splitters(surface, jid.arms, cx);
+                        } else {
+                            ws.begin_junction_drag(surface, jid, pos, cx);
+                        }
                     });
                     cx.stop_propagation();
                     return;
@@ -1187,7 +1195,7 @@ impl Element for DockspaceElement {
                     let sid = s.id;
                     ws_down.update(cx, |ws, cx| {
                         if ev.click_count >= 2 {
-                            ws.equalize_splitter(surface, sid, cx);
+                            ws.equalize_splitters(surface, [sid], cx);
                         } else {
                             ws.begin_splitter_drag(surface, sid, pos, cx);
                         }
