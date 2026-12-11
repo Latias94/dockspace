@@ -1118,6 +1118,118 @@ fn visible_floating_title(ws: &EguiDockWorkspace) -> LogicalRect {
 }
 
 #[test]
+fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills() {
+    let main = ItemId::const_new::<1>();
+    let tabbed = ItemId::const_new::<2>();
+    let bare = ItemId::const_new::<3>();
+    let bounds = LogicalRect::new(123.35, 87.65, 244.4, 150.7).unwrap();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 520.0));
+    let style = EguiDockStyle::default();
+    let to_rect = |rect: LogicalRect| {
+        Rect::from_min_size(
+            Pos2::new(rect.x() as f32, rect.y() as f32),
+            Vec2::new(rect.width() as f32, rect.height() as f32),
+        )
+    };
+    let outer = to_rect(bounds);
+
+    for scale in [1.25, 1.5, 1.75] {
+        let body = DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([tabbed]), DockNode::pane(bare)],
+        )
+        .unwrap();
+        let layout = DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
+        )
+        .with_floating(FloatingSpec::new(
+            FloatingId::const_new::<1>(),
+            DockRoot::new(RootId::const_new::<2>(), body),
+            bounds,
+        ))])
+        .unwrap();
+        let policy = DockPolicy::default().with_auto_hide_single_floating_tab_bar(false);
+        let mut ws = EguiDockWorkspace::new(layout, policy).unwrap();
+        ws.set_style(style.clone());
+        ws.dockspace_mut().activate_item(tabbed).unwrap();
+        let mut viewer = TestViewer::new(&[(main, "Main"), (tabbed, "Tabbed"), (bare, "Bare")]);
+        let mut input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut output = Context::default().run_ui(input, |ui| ws.show(ui, &mut viewer));
+        output.textures_delta.clear();
+        assert!((output.pixels_per_point - scale).abs() < f32::EPSILON);
+
+        let frame = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+        let tabs = &frame.tree.tabs[0];
+        let bare_pane = frame
+            .tree
+            .panes
+            .iter()
+            .find(|pane| pane.item == bare)
+            .unwrap();
+        let title = to_rect(frame.title_bounds);
+        let outline_index = |stroke| {
+            output
+                .shapes
+                .iter()
+                .position(|paint| {
+                    matches!(&paint.shape, egui::Shape::Rect(shape)
+                    if shape.rect == outer && shape.stroke == stroke
+                        && shape.fill == egui::Color32::TRANSPARENT
+                        && shape.stroke_kind == egui::StrokeKind::Inside)
+                })
+                .expect("floating outline")
+        };
+        let border = outline_index(style.border_stroke());
+        let accent = outline_index(egui::Stroke::new(
+            style.border_width,
+            style.focused_border_color,
+        ));
+        let hairline = output
+            .shapes
+            .iter()
+            .position(|paint| {
+                matches!(&paint.shape, egui::Shape::LineSegment { points, stroke }
+                if *points == [title.left_bottom(), title.right_bottom()]
+                    && *stroke == style.border_stroke())
+            })
+            .expect("title bar hairline");
+        for (rect, color) in [
+            (outer, style.pane_bg),
+            (title, style.floating_title_bg),
+            (to_rect(tabs.bounds), style.pane_bg),
+            (to_rect(tabs.header_bounds.unwrap()), style.tab_bar_bg),
+            (to_rect(bare_pane.layout_bounds), style.pane_bg),
+        ] {
+            let fill = output
+                .shapes
+                .iter()
+                .rposition(|paint| {
+                    matches!(&paint.shape, egui::Shape::Rect(shape)
+                    if shape.rect == rect && shape.fill == color)
+                })
+                .expect("floating fill");
+            assert!(fill < border, "fill {rect:?} covers the border at {scale}x");
+            assert!(
+                fill < hairline,
+                "fill {rect:?} covers the hairline at {scale}x"
+            );
+        }
+        assert!(hairline < border && border < accent, "at {scale}x");
+        assert_eq!(output.shapes[border].clip_rect, screen);
+        assert_eq!(output.shapes[accent].clip_rect, screen);
+    }
+}
+
+#[test]
 fn regression_clipped_floating_titlebar_mirrors_and_keeps_actions_reachable() {
     let floating = ItemId::const_new::<2>();
     for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
@@ -2162,6 +2274,73 @@ fn assert_primary_close_cancelled(out: &egui::LogicOutput, children: &[ViewportI
                 .is_some_and(|commands| commands.contains(&ViewportCommand::Close))
         );
     }
+}
+
+fn observe_immediate_repaints(ctx: &Context) -> Arc<Mutex<BTreeMap<ViewportId, usize>>> {
+    let requests = Arc::new(Mutex::new(BTreeMap::new()));
+    let observed = Arc::clone(&requests);
+    ctx.set_repaint_observer(move |info| {
+        if info.delay.is_zero() {
+            *observed
+                .lock()
+                .unwrap()
+                .entry(info.viewport_id)
+                .or_default() += 1;
+        }
+    });
+    requests
+}
+
+#[test]
+fn regression_final_primary_close_approval_wakes_root_and_pop_outs() {
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    let children = [
+        ws.viewport_id(SurfaceId::const_new::<2>()),
+        ws.viewport_id(SurfaceId::const_new::<3>()),
+    ];
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &children);
+    assert!(matches!(
+        ws.resolve_close(viewer.pending_tokens[0].1, CloseDecision::Approve, &viewer),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+
+    let requests = observe_immediate_repaints(&h.ctx);
+    assert!(matches!(
+        ws.resolve_close(viewer.pending_tokens[1].1, CloseDecision::Approve, &viewer),
+        CloseResolution::Completed { .. }
+    ));
+    let (_, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, false);
+    let requests = requests.lock().unwrap();
+    // Sending Close already requests repaints of the target and parent before enqueueing.
+    let root = (ViewportId::ROOT, 2 + children.len());
+    for (id, implicit) in std::iter::once(root).chain(children.map(|id| (id, 1))) {
+        assert!(out.viewport_commands[&id].contains(&ViewportCommand::Close));
+        assert!(h.ctx.has_requested_repaint_for(&id));
+        assert!(requests[&id] > implicit, "missing close repaint for {id:?}");
+    }
+}
+
+#[test]
+fn regression_repeated_primary_close_request_cancels_and_wakes_confirmation() {
+    let (mut ws, mut viewer, mut h) = primary_close_fixture();
+    let (accepted, _) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    let plans = ws.pending_close_plans();
+    assert_eq!(plans.len(), 2);
+
+    let requests = observe_immediate_repaints(&h.ctx);
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &[]);
+    assert_eq!(ws.pending_close_plans(), plans);
+    assert!(h.ctx.has_requested_repaint());
+    // One immediate request comes from enqueueing CancelClose itself.
+    assert!(
+        requests.lock().unwrap()[&ViewportId::ROOT] > 1,
+        "missing repaint for the pending confirmation"
+    );
 }
 
 #[test]

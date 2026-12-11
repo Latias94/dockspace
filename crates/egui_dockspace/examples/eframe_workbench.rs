@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseToken, DockDocument, DockLayout, DockNode, DockPolicy,
-    DockRoot, DockSide, DockSurface, DragSource, EdgeDockSpec, ExternalKey, FloatingId,
+    Axis, CloseDecision, ClosePolicy, CloseScope, CloseToken, DockDocument, DockLayout, DockNode,
+    DockPolicy, DockRoot, DockSide, DockSurface, DragSource, EdgeDockSpec, ExternalKey, FloatingId,
     FloatingSpec, GridShape, GuideClusterScope, ItemId, ItemKeyMap, LayoutDirection, LogicalPoint,
     LogicalRect, MAIN_ROOT, MAIN_SURFACE, RootId, SurfaceKind, TabDecl, TabKey,
 };
@@ -754,10 +754,11 @@ impl eframe::App for WorkbenchApp {
         }
 
         // Capture screenshot if requested via `--screenshot <path.png>`.
-        if let Some(path) = self.screenshot_path.clone() {
-            if self.screenshot_saved.load(Ordering::Acquire) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if !self.screenshot_requested && self.frames >= 6 {
+        if self.screenshot_saved.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+        } else if let Some(path) = self.screenshot_path.clone() {
+            if !self.screenshot_requested && self.frames >= 6 {
                 self.screenshot_requested = true;
                 let done = Arc::clone(&self.screenshot_saved);
                 let wake_ctx = ctx.clone();
@@ -772,10 +773,15 @@ impl eframe::App for WorkbenchApp {
             ctx.request_repaint();
         }
 
-        if let Some(limit_ms) = self.exit_after_ms
-            && self.started_at.elapsed() >= Duration::from_millis(limit_ms)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if let Some(limit_ms) = self.exit_after_ms {
+            let limit = Duration::from_millis(limit_ms);
+            let remaining = limit.saturating_sub(self.started_at.elapsed());
+            if remaining.is_zero() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
         }
 
         // Top toolbar.
@@ -904,32 +910,48 @@ impl eframe::App for WorkbenchApp {
             .workspace
             .pending_close_plans()
             .first()
-            .and_then(|plan| plan.pending_items.first().copied());
-        if let Some(approval) = pending_first {
-            egui::Panel::top("close_confirm_banner").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let name = self.viewer.title_of(approval.item);
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("Confirm close: '{name}' has unsaved changes."),
-                    );
-                    if ui.button("Discard & Close").clicked() {
-                        self.viewer.dirty_items.remove(&approval.item);
-                        self.workspace.resolve_close(
-                            approval.token,
-                            CloseDecision::Approve,
-                            &self.viewer,
-                        );
-                    }
-                    if ui.button("Keep Open").clicked() {
-                        self.workspace.resolve_close(
-                            approval.token,
-                            CloseDecision::Veto,
-                            &self.viewer,
-                        );
-                    }
+            .and_then(|plan| plan.pending_items.first().map(|&item| (plan.scope, item)));
+        if let Some((scope, approval)) = pending_first {
+            let name = self.viewer.title_of(approval.item);
+            let (message, discard) = if matches!(scope, CloseScope::Surface(_)) {
+                (
+                    format!("Close Workbench? '{name}' has unsaved changes."),
+                    "Discard & Close Window",
+                )
+            } else {
+                (
+                    format!("Confirm close: '{name}' has unsaved changes."),
+                    "Discard & Close",
+                )
+            };
+            let warning = ui.visuals().warn_fg_color;
+            let banner = egui::Frame::side_top_panel(ui.style())
+                .fill(ui.visuals().panel_fill.lerp_to_gamma(warning, 0.12))
+                .stroke(egui::Stroke::new(1.0, warning))
+                .inner_margin(egui::Margin::symmetric(12, 6));
+            egui::Panel::top("close_confirm_banner")
+                .frame(banner)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(message).strong().color(warning));
+                        if ui.button(discard).clicked() {
+                            self.viewer.dirty_items.remove(&approval.item);
+                            self.workspace.resolve_close(
+                                approval.token,
+                                CloseDecision::Approve,
+                                &self.viewer,
+                            );
+                        }
+                        if ui.button("Keep Open").clicked() {
+                            self.workspace.resolve_close(
+                                approval.token,
+                                CloseDecision::Veto,
+                                &self.viewer,
+                            );
+                        }
+                    });
                 });
-            });
         }
 
         // Main dockspace surface (plus automatic `show_viewport_immediate` pop-outs!).
