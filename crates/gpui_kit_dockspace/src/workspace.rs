@@ -21,9 +21,9 @@ use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKey
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Entity,
-    EventEmitter, FocusHandle, Hitbox, HitboxId, Modifiers, Pixels, Point, ScrollHandle,
-    SharedString, Subscription, Task, Window, point, px,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity, EventEmitter,
+    FocusHandle, Hitbox, HitboxId, Modifiers, Pixels, Point, ScrollHandle, SharedString,
+    Subscription, Task, Window, point, px,
 };
 
 #[cfg(feature = "native-multiview")]
@@ -34,11 +34,25 @@ use crate::multiview_bridge::{
 };
 use crate::panel::{DockPanel, DockPanelHandle};
 use crate::skin::{DockChromeSkin, GpuiKitDockSkin, OverlayRenderContext};
+mod primary_close;
+use primary_close::PrimaryClose;
+mod tab_context_menu;
+use tab_context_menu::TabContextMenu;
+mod tab_press;
+pub(crate) use tab_press::TabPressPart;
+use tab_press::{TabPress, tab_pointer_travel};
 #[path = "surface_windows.rs"]
 mod surface_windows;
 pub use surface_windows::PopOutWindowCustomizer;
 pub(crate) use surface_windows::SurfaceInstance;
 use surface_windows::{LivePreviewMount, SurfaceWindowState};
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabBatchClose {
+    All,
+    Others(TabKey),
+    RightOf(TabKey),
+}
 
 /// Minimum pointer travel in logical pixels before a tab or pane press becomes a docking drag.
 const DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -310,7 +324,9 @@ pub struct DockWorkspace {
     hovered_tab: Option<(NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
     pending_drag: Option<PendingDrag>,
-    tab_body_click: Option<(SurfaceId, NodeId, TabKey)>,
+    tab_press: Option<TabPress>,
+    last_tab_click: Option<TabPress>,
+    tab_context_menu: Option<TabContextMenu>,
     active_gesture_surface: Option<SurfaceInstance>,
     gesture_capture: Option<(SurfaceInstance, AnyWindowHandle, HitboxId)>,
     active_floating_move: Option<(SurfaceId, FloatingId)>,
@@ -322,6 +338,7 @@ pub struct DockWorkspace {
     last_pointer_state: Option<(SurfaceInstance, Point<Pixels>)>,
     resize_hover: Option<ResizeHover>,
     close_plan_handler: Option<ClosePlanHandler>,
+    primary_close: Option<PrimaryClose>,
     external_drop_handler: Option<ExternalDropHandler>,
     external_drag_pointer: Option<ExternalDragPointer>,
     external_drop_allowed: bool,
@@ -429,7 +446,9 @@ impl DockWorkspace {
                 hovered_tab: None,
                 tab_scroll_handles: BTreeMap::new(),
                 pending_drag: None,
-                tab_body_click: None,
+                tab_press: None,
+                last_tab_click: None,
+                tab_context_menu: None,
                 active_gesture_surface: None,
                 gesture_capture: None,
                 active_floating_move: None,
@@ -441,6 +460,7 @@ impl DockWorkspace {
                 last_pointer_state: None,
                 resize_hover: None,
                 close_plan_handler: None,
+                primary_close: None,
                 external_drop_handler: None,
                 external_drag_pointer: None,
                 external_drop_allowed: false,
@@ -494,7 +514,7 @@ impl DockWorkspace {
             return false;
         }
         self.direction = direction;
-        self.tab_body_click = None;
+        self.last_tab_click = None;
         self.cancel_gestures()
     }
 
@@ -780,6 +800,36 @@ impl DockWorkspace {
         }
     }
 
+    fn visible_items_in_tab(&self, key: TabKey) -> impl Iterator<Item = ItemId> + '_ {
+        self.close_scope_items(tab_close_scope(key))
+            .into_iter()
+            .filter(|&item| self.dockspace.is_item_open(item))
+    }
+
+    pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
+        self.close_scope_items(tab_close_scope(key))
+            .into_iter()
+            .any(|item| {
+                self.detached_panel(item).map_or_else(
+                    || {
+                        self.panels
+                            .get(&item)
+                            .is_some_and(|panel| panel.is_dirty(cx))
+                    },
+                    |detached| detached.dirty,
+                )
+            })
+    }
+
+    pub(crate) fn can_zoom_target_in_chrome(
+        &self,
+        surface: SurfaceId,
+        target: ZoomTarget,
+        cx: &App,
+    ) -> bool {
+        self.dockspace.can_zoom(surface, target).is_ok() && self.zoom_panels_allow(target, cx)
+    }
+
     /// Returns whether the live container and its selected panel allow zooming.
     #[must_use]
     pub fn can_zoom_tabs(&self, tabs: &SolvedTabs, cx: &App) -> bool {
@@ -795,10 +845,7 @@ impl DockWorkspace {
         node: NodeId,
         cx: &App,
     ) -> bool {
-        self.dockspace
-            .can_zoom(surface, ZoomTarget::Node(node))
-            .is_ok()
-            && self.zoom_panels_allow(ZoomTarget::Node(node), cx)
+        self.can_zoom_target_in_chrome(surface, ZoomTarget::Node(node), cx)
     }
 
     pub(crate) fn can_zoom_tab_key(
@@ -863,7 +910,10 @@ impl DockWorkspace {
     /// Returns whether any docking drag, resize, or armed tab/pane gesture is currently active.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
-        self.pending_drag.is_some() || self.dockspace.is_dragging() || self.dockspace.is_resizing()
+        self.tab_press.is_some()
+            || self.pending_drag.is_some()
+            || self.dockspace.is_dragging()
+            || self.dockspace.is_resizing()
     }
 
     /// Selects `key` inside `tabs_node`, updating the focused container and scrolling the tab into view.
@@ -879,78 +929,6 @@ impl DockWorkspace {
         self.reveal_tab_in_scroll(tabs_node, key);
         self.sync_and_notify(cx);
         Ok(changed)
-    }
-
-    pub(crate) fn handle_tab_body_click(
-        &mut self,
-        surface: SurfaceId,
-        node: NodeId,
-        key: TabKey,
-        event: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let first_tab = self.take_double_click_origin(surface, node, event);
-        let selected = first_tab.unwrap_or(key);
-        if self.select_tab(node, selected, window, cx).is_err() {
-            return;
-        }
-        if first_tab.is_some() || matches!(event, ClickEvent::Touch(_) if event.click_count() == 2)
-        {
-            self.zoom_from_tab_click(surface, node, selected, window, cx);
-        } else if matches!(event, ClickEvent::Mouse(_) if event.click_count() == 1) {
-            self.tab_body_click = Some((surface, node, key));
-        }
-    }
-
-    pub(crate) fn handle_tab_close_click(
-        &mut self,
-        surface: SurfaceId,
-        node: NodeId,
-        key: TabKey,
-        event: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(first_tab) = self.take_double_click_origin(surface, node, event) {
-            self.zoom_from_tab_click(surface, node, first_tab, window, cx);
-        } else {
-            self.request_close_tab_key(key, window, cx);
-        }
-    }
-
-    fn take_double_click_origin(
-        &mut self,
-        surface: SurfaceId,
-        node: NodeId,
-        event: &ClickEvent,
-    ) -> Option<TabKey> {
-        if matches!(event, ClickEvent::Mouse(_) if event.click_count() == 2) {
-            let (first_surface, first_node, key) = self.tab_body_click.take()?;
-            return ((first_surface, first_node) == (surface, node)).then_some(key);
-        }
-        None
-    }
-
-    fn zoom_from_tab_click(
-        &mut self,
-        surface: SurfaceId,
-        node: NodeId,
-        key: TabKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.dockspace.can_unzoom(surface) || self.can_zoom_tab_key(surface, node, key, cx) {
-            let _ = self.toggle_zoom(surface, ZoomTarget::Node(node), window, cx);
-        }
-    }
-
-    pub(crate) fn clear_tab_body_click(&mut self, _: &mut Context<Self>) {
-        self.tab_body_click = None;
-    }
-
-    pub(crate) const fn has_tab_body_click(&self) -> bool {
-        self.tab_body_click.is_some()
     }
 
     /// Activates `item`, selecting all ancestor tabs (including nested layout tabs) and emitting [`DockEffect::FocusItem`].
@@ -989,7 +967,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(node) = self.focused_tabs_node(surface, window, cx) else {
+        let Some(node) = self.cyclable_tabs_node(surface, window, cx) else {
             return false;
         };
         let previous = self.dockspace.tabs_members(node).and_then(|members| {
@@ -1351,7 +1329,7 @@ impl DockWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<FloatingId, DockError> {
-        let title = self.title_for_tab_key(key, cx);
+        let title = key.item().map(|item| self.title_for_item(item, cx));
         let bounds = LogicalRect::new(96.0, 72.0, 460.0, 320.0).expect("valid float bounds");
         let id = self.dockspace.float_source(
             DragSource::Tab {
@@ -1360,7 +1338,7 @@ impl DockWorkspace {
             },
             surface,
             bounds,
-            Some(title.to_string()),
+            title,
         )?;
         self.sync_and_notify(cx);
         Ok(id)
@@ -1406,7 +1384,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<SurfaceId, DockError> {
-        let title = self.title_for_tab_key(key, cx);
+        let title = key.item().map(|item| self.title_for_item(item, cx));
         let min_sizing = key
             .item()
             .and_then(|id| self.panels.get(&id))
@@ -1420,7 +1398,7 @@ impl DockWorkspace {
                 key,
             },
             preferred,
-            Some(title.to_string()),
+            title,
         )?;
         self.sync_and_notify(cx);
         Ok(surface)
@@ -1502,7 +1480,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_batch(tabs_node, keep, false, window, cx);
+        self.close_tab_batch(tabs_node, TabBatchClose::Others(keep), window, cx);
     }
 
     /// Requests closing every visible closable tab physically to the right of `anchor`.
@@ -1513,7 +1491,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_batch(tabs_node, anchor, true, window, cx);
+        self.close_tab_batch(tabs_node, TabBatchClose::RightOf(anchor), window, cx);
     }
 
     /// Requests closing every visible closable tab in `tabs_node`.
@@ -1523,49 +1501,70 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keys = self
-            .dockspace
-            .tabs_members(tabs_node)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|member| member.visible)
-            .map(|member| member.key);
-        self.close_visible_tab_items(keys, window, cx);
+        self.close_tab_batch(tabs_node, TabBatchClose::All, window, cx);
     }
 
     fn close_tab_batch(
         &mut self,
         tabs_node: NodeId,
-        anchor: TabKey,
-        right_only: bool,
+        batch: TabBatchClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(members) = self.dockspace.tabs_members(tabs_node) else {
-            return;
-        };
-        let Some(anchor_index) = members.iter().position(|member| member.key == anchor) else {
-            return;
-        };
-        let rtl = self.tab_bar_is_rtl(tabs_node, cx);
-        let keys = members
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, member)| {
-                (member.visible
-                    && index != anchor_index
-                    && (!right_only
-                        || if rtl {
-                            index < anchor_index
-                        } else {
-                            index > anchor_index
-                        }))
-                .then_some(member.key)
-            });
-        self.close_visible_tab_items(keys, window, cx);
+        for scope in self.tab_batch_scopes(tabs_node, batch, cx) {
+            let _ = self.request_close(scope, window, cx);
+        }
     }
 
-    pub(crate) fn tab_bar_is_rtl(&self, tabs_node: NodeId, cx: &App) -> bool {
+    pub(crate) fn can_close_tab_batch(
+        &self,
+        tabs_node: NodeId,
+        batch: TabBatchClose,
+        cx: &App,
+    ) -> bool {
+        self.primary_close.is_none()
+            && self
+                .tab_batch_scopes(tabs_node, batch, cx)
+                .into_iter()
+                .any(|scope| self.can_close_scope_in_chrome(scope, cx))
+    }
+
+    fn tab_batch_scopes(
+        &self,
+        tabs_node: NodeId,
+        batch: TabBatchClose,
+        cx: &App,
+    ) -> Vec<CloseScope> {
+        let Some(members) = self.dockspace.tabs_members(tabs_node) else {
+            return Vec::new();
+        };
+        let anchor_index = match batch {
+            TabBatchClose::All => None,
+            TabBatchClose::Others(key) | TabBatchClose::RightOf(key) => {
+                let Some(index) = members.iter().position(|member| member.key == key) else {
+                    return Vec::new();
+                };
+                Some(index)
+            }
+        };
+        let rtl = matches!(batch, TabBatchClose::RightOf(_)) && self.tab_bar_is_rtl(tabs_node, cx);
+        members
+            .into_iter()
+            .enumerate()
+            .filter(|(index, member)| {
+                member.visible
+                    && match batch {
+                        TabBatchClose::All => true,
+                        TabBatchClose::Others(_) => Some(*index) != anchor_index,
+                        TabBatchClose::RightOf(_) if rtl => Some(*index) < anchor_index,
+                        TabBatchClose::RightOf(_) => Some(*index) > anchor_index,
+                    }
+            })
+            .map(|(_, member)| tab_close_scope(member.key))
+            .collect()
+    }
+
+    fn tab_bar_is_rtl(&self, tabs_node: NodeId, cx: &App) -> bool {
         self.measured_tab_bars
             .values()
             .flatten()
@@ -1577,33 +1576,6 @@ impl DockWorkspace {
                 },
                 MeasuredTabBar::physically_rtl,
             )
-    }
-
-    fn visible_items_in_tab(&self, key: TabKey) -> impl Iterator<Item = ItemId> + '_ {
-        self.close_scope_items(tab_close_scope(key))
-            .into_iter()
-            .filter(|&item| self.dockspace.is_item_open(item))
-    }
-
-    pub(crate) fn can_batch_close_tab(&self, key: TabKey, cx: &App) -> bool {
-        self.visible_items_in_tab(key)
-            .any(|item| self.can_close_scope_in_chrome(CloseScope::Item(item), cx))
-    }
-
-    fn close_visible_tab_items(
-        &mut self,
-        keys: impl Iterator<Item = TabKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let snapshot: Vec<_> = keys
-            .flat_map(|key| self.visible_items_in_tab(key))
-            .map(CloseScope::Item)
-            .filter(|&scope| self.can_close_scope(scope, cx))
-            .collect();
-        for scope in snapshot {
-            let _ = self.request_close(scope, window, cx);
-        }
     }
 
     /// Requests closing a tab key (`Item` or nested `Layout` tab), running approval hooks if needed.
@@ -1651,7 +1623,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<CloseOutcome, DockError> {
-        if !self.can_close_scope(scope, cx) {
+        if self.primary_close.is_some() || !self.can_close_scope(scope, cx) {
             return Ok(CloseOutcome::Vetoed);
         }
         let already_pending = self
@@ -1663,53 +1635,7 @@ impl DockWorkspace {
         if let CloseOutcome::Pending(plan) = &outcome
             && !already_pending
         {
-            let plan = plan.clone();
-            let weak = cx.weak_entity();
-            // Hooks may synchronously edit the workspace or invalidate sibling tokens.
-            window.defer(cx, move |window, cx| {
-                let Some(workspace) = weak.upgrade() else {
-                    return;
-                };
-                for approval in &plan.pending_items {
-                    if !workspace
-                        .read(cx)
-                        .dockspace
-                        .is_close_token_valid(approval.token)
-                    {
-                        continue;
-                    }
-                    if !workspace.read(cx).can_close_scope(plan.scope, cx) {
-                        workspace.update(cx, |ws, cx| {
-                            ws.resolve_close(approval.token, CloseDecision::Veto, cx)
-                        });
-                        return;
-                    }
-                    let panel = workspace.read(cx).panel(approval.item);
-                    if let Some(decision) =
-                        panel.and_then(|panel| panel.on_close_request(approval.token, window, cx))
-                    {
-                        workspace
-                            .update(cx, |ws, cx| ws.resolve_close(approval.token, decision, cx));
-                    }
-                }
-                let live_plan = workspace
-                    .read(cx)
-                    .dockspace
-                    .pending_close_plans()
-                    .into_iter()
-                    .find(|pending| pending.request_id == plan.request_id);
-                if let Some(live_plan) = live_plan {
-                    if !workspace.read(cx).can_close_scope(live_plan.scope, cx) {
-                        if let Some(approval) = live_plan.pending_items.first() {
-                            workspace.update(cx, |ws, cx| {
-                                ws.resolve_close(approval.token, CloseDecision::Veto, cx)
-                            });
-                        }
-                    } else if let Some(handler) = workspace.read(cx).close_plan_handler.clone() {
-                        handler(live_plan, window, cx);
-                    }
-                }
-            });
+            Self::dispatch_close_plan(plan.clone(), window, cx);
         }
         self.sync_and_notify(cx);
         Ok(outcome)
@@ -1722,6 +1648,9 @@ impl DockWorkspace {
         decision: CloseDecision,
         cx: &mut Context<Self>,
     ) -> CloseResolution {
+        if let Some(resolution) = self.resolve_primary_close(token, decision, cx) {
+            return resolution;
+        }
         if !self.dockspace.is_close_token_valid(token) {
             return CloseResolution::Stale;
         }
@@ -2118,6 +2047,7 @@ impl DockWorkspace {
     fn cancel_gestures(&mut self) -> bool {
         let cancelled = self.has_active_gesture() || self.external_drag_pointer.is_some();
         self.dockspace.cancel_all_gestures();
+        self.last_tab_click = None;
         self.clear_gesture_state();
         self.external_drag_pointer = None;
         cancelled
@@ -2126,6 +2056,7 @@ impl DockWorkspace {
     fn clear_gesture_state(&mut self) {
         invalidate_monitor_cache();
         self.pending_drag = None;
+        self.tab_press = None;
         self.active_gesture_surface = None;
         self.active_floating_move = None;
         self.active_resize_cursor = None;
@@ -2139,7 +2070,7 @@ impl DockWorkspace {
     fn reset_interaction_state(&mut self) {
         self.cancel_gestures();
         self.hovered_tab = None;
-        self.tab_body_click = None;
+        self.last_tab_click = None;
         self.resize_hover = None;
         self.measured_tab_bars.clear();
     }
@@ -2325,6 +2256,39 @@ impl DockWorkspace {
             .all_tabs()
             .any(|tabs| tabs.node == node)
             .then_some(node)
+    }
+
+    fn cyclable_tabs_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
+        let node = self.focused_node(surface, window, cx)?;
+        let items = self.dockspace.items_in_node(node);
+        let layout = self.last_layouts.get(&surface)?;
+        // The solver visits an enclosing tab bar before the selected layout's child bars.
+        layout
+            .all_tabs()
+            .filter(|tabs| {
+                focus_node_is_visible(layout, tabs.node)
+                    && (tabs.node == node
+                        || tabs
+                            .selected
+                            .and_then(TabKey::layout_node)
+                            .is_some_and(|child| {
+                                let descendants = self.dockspace.items_in_node(child);
+                                items.iter().any(|item| descendants.contains(item))
+                            }))
+                    && self
+                        .dockspace
+                        .tabs_members(tabs.node)
+                        .is_some_and(|members| {
+                            members
+                                .iter()
+                                .filter(|member| member.visible)
+                                .take(2)
+                                .count()
+                                == 2
+                        })
+            })
+            .last()
+            .map(|tabs| tabs.node)
     }
 
     pub(crate) fn focus_pane(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
@@ -2565,22 +2529,24 @@ impl DockWorkspace {
         {
             record.drop_hitboxes = drop_hitboxes;
             self.measured_tab_bars.insert(instance.surface, bars);
+            self.validate_tab_targets(instance);
         }
     }
 
     pub(crate) fn handle_window_deactivated(
         &mut self,
         instance: SurfaceInstance,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.matches_window(instance, window) {
+            self.dismiss_tab_context_menu(instance, window, cx);
             self.clear_resize_hover(instance, cx);
             if self
-                .tab_body_click
-                .is_some_and(|(surface, ..)| surface == instance.surface)
+                .last_tab_click
+                .is_some_and(|click| click.target.instance == instance)
             {
-                self.tab_body_click = None;
+                self.last_tab_click = None;
             }
             if self.active_gesture_surface == Some(instance) {
                 self.cancel_active_gestures(cx);
@@ -2909,6 +2875,11 @@ impl DockWorkspace {
     ) {
         let surface = instance.surface;
         self.last_pointer_state = Some((instance, window_pos));
+        if let Some(press) = &mut self.tab_press
+            && press.target.instance == instance
+        {
+            press.cancelled |= tab_pointer_travel(press.start, window_pos);
+        }
 
         // 1. Active resize gesture (with mid-drag Alt transition for floating moves!).
         if self.dockspace.is_resizing() {
@@ -2946,26 +2917,24 @@ impl DockWorkspace {
         }
 
         // 2. Promote armed tab/pane press into active docking drag once past threshold.
-        if let Some(pending) = &self.pending_drag {
-            let dx = f32::from(window_pos.x - pending.start_pos.x);
-            let dy = f32::from(window_pos.y - pending.start_pos.y);
-            if dx.hypot(dy) >= DRAG_THRESHOLD_PX {
-                let pending = self.pending_drag.take().expect("pending");
-                let (_, origin) = self.surface_logical_bounds(pending.surface);
-                let start_local = point_to_logical(pending.start_pos, origin);
-                let (grab_offset, size) =
-                    self.drag_geometry_for_source(pending.surface, pending.source, start_local);
-                self.active_drag_title = pending.title;
-                if let Ok(source_surface) =
-                    self.dockspace
-                        .begin_drag(pending.source, grab_offset, Some(size))
-                {
-                    self.active_gesture_surface = self.current_surface_instance(source_surface);
-                    self.active_floating_move = None;
-                    self.active_resize_cursor = None;
-                } else {
-                    self.clear_gesture_state();
-                }
+        if let Some(pending) = &self.pending_drag
+            && tab_pointer_travel(pending.start_pos, window_pos)
+        {
+            let pending = self.pending_drag.take().expect("pending");
+            let (_, origin) = self.surface_logical_bounds(pending.surface);
+            let start_local = point_to_logical(pending.start_pos, origin);
+            let (grab_offset, size) =
+                self.drag_geometry_for_source(pending.surface, pending.source, start_local);
+            self.active_drag_title = pending.title;
+            if let Ok(source_surface) =
+                self.dockspace
+                    .begin_drag(pending.source, grab_offset, Some(size))
+            {
+                self.active_gesture_surface = self.current_surface_instance(source_surface);
+                self.active_floating_move = None;
+                self.active_resize_cursor = None;
+            } else {
+                self.clear_gesture_state();
             }
         }
 
@@ -3077,7 +3046,7 @@ impl DockWorkspace {
         window_pos: Point<Pixels>,
         modifiers: Modifiers,
         surface_unoccluded: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.pending_drag = None;
@@ -3127,6 +3096,11 @@ impl DockWorkspace {
                     self.dockspace.cancel_drag();
                 }
             }
+        } else if let Some(press) = self.tab_press.take() {
+            self.clear_gesture_state();
+            self.finish_tab_press(press, window_pos, window, cx);
+            self.sync_and_notify(cx);
+            return;
         }
         self.clear_gesture_state();
         self.sync_and_notify(cx);
@@ -3412,14 +3386,11 @@ impl DockWorkspace {
         }
     }
 
-    fn title_for_tab_key(&self, key: TabKey, cx: &App) -> SharedString {
-        match key {
-            TabKey::Item(id) => self.panels.get(&id).map_or_else(
-                || SharedString::from(format!("Panel {}", id.get())),
-                |h| h.title_text(cx),
-            ),
-            TabKey::Layout(node) => SharedString::from(format!("Group {}", node.get())),
-        }
+    fn title_for_item(&self, item: ItemId, cx: &App) -> String {
+        self.panels.get(&item).map_or_else(
+            || format!("Panel {}", item.get()),
+            |panel| panel.title_text(cx).to_string(),
+        )
     }
 
     fn title_for_floating(&self, floating: FloatingId, cx: &App) -> SharedString {
@@ -3442,6 +3413,7 @@ impl DockWorkspace {
 
     /// Publishes semantic events and queues window effects against their exact surface instance.
     fn sync_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.cancel_stale_primary_close();
         if self.has_active_gesture() {
             self.resize_hover = None;
         }

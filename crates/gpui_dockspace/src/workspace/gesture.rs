@@ -96,6 +96,79 @@ impl Gesture {
     }
 }
 
+const DRAG_THRESHOLD: Pixels = gpui::px(5.0);
+
+fn moved_beyond_threshold(start: Point<Pixels>, position: Point<Pixels>) -> bool {
+    let travel = position - start;
+    travel.x.abs().max(travel.y.abs()) >= DRAG_THRESHOLD
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabPressPart {
+    Body(TabKey),
+    Close(TabKey),
+    Header(Option<TabKey>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TabTarget {
+    pub(crate) stamp: Stamp,
+    pub(crate) node: NodeId,
+    pub(crate) part: TabPressPart,
+}
+
+impl TabTarget {
+    pub(crate) fn accepts_second_click(self, previous: Self) -> bool {
+        self.stamp == previous.stamp
+            && self.node == previous.node
+            && (self.part == previous.part
+                // Revealing the selected tab can move its close slot under the pointer.
+                || matches!(
+                    (previous.part, self.part),
+                    (TabPressPart::Body(first), TabPressPart::Close(second)) if first == second
+                ))
+    }
+
+    pub(crate) fn is_live(self, ws: &DockWorkspace, window: &Window) -> bool {
+        let Some(frame) = ws.mounted_frame(self.stamp, window) else {
+            return false;
+        };
+        let Some(bar) = frame.tabs.iter().find(|bar| bar.node == self.node) else {
+            return false;
+        };
+        match self.part {
+            TabPressPart::Body(key) | TabPressPart::Close(key) => {
+                bar.is_tab_visible(key)
+                    && ws.core.tabs_members(self.node).is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|member| member.visible && member.key == key)
+                    })
+            }
+            TabPressPart::Header(key) => ws.core.tabs_members(self.node).is_some_and(|members| {
+                members
+                    .iter()
+                    .find(|member| member.visible && member.selected)
+                    .map(|member| member.key)
+                    == key
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TabPress {
+    pub(crate) target: TabTarget,
+    pub(crate) start: Point<Pixels>,
+    pub(crate) double_click: bool,
+}
+
+impl TabPress {
+    pub(crate) fn stationary(self, position: Point<Pixels>) -> bool {
+        !moved_beyond_threshold(self.start, position)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DragHover {
     stamp: Stamp,
@@ -120,14 +193,15 @@ impl DockWorkspace {
 
     /// Cancels all docking gestures and popups, including a tab press below the drag threshold.
     pub fn cancel_active_gestures(&mut self, cx: &mut Context<Self>) {
-        self.clear_interaction();
+        self.clear_interaction(cx);
         self.flush_effects(cx);
     }
 
-    pub(crate) fn clear_interaction(&mut self) {
+    pub(crate) fn clear_interaction(&mut self, cx: &mut Context<Self>) {
         self.gesture = None;
-        self.pressed_tab = None;
-        self.menu = None;
+        self.tab_press = None;
+        self.last_tab_click = None;
+        self.clear_menu(cx);
         self.chrome_hover = None;
         self.chrome_pointer = None;
         self.hover = None;
@@ -138,7 +212,12 @@ impl DockWorkspace {
 
     pub(crate) fn lost_capture(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
         if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
-            || self.pressed_tab.is_some_and(|(owner, _)| owner == stamp)
+            || self
+                .tab_press
+                .is_some_and(|press| press.target.stamp == stamp)
+            || self
+                .last_tab_click
+                .is_some_and(|click| click.target.stamp == stamp)
             || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
             || self.hover.is_some_and(|hover| hover.stamp == stamp)
             || self.chrome_pointer == Some(stamp)
@@ -286,7 +365,7 @@ impl DockWorkspace {
                 "drag source belongs to another surface",
             ));
         }
-        self.clear_interaction();
+        self.clear_interaction(cx);
         self.gesture = Some(Gesture::Armed {
             stamp,
             source,
@@ -410,7 +489,7 @@ impl DockWorkspace {
         });
         self.hover = None;
         self.chrome_hover = None;
-        self.menu = None;
+        self.clear_menu(cx);
         self.flush_effects(cx);
         Ok(())
     }
@@ -440,6 +519,13 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_press.is_some_and(|press| {
+            press.target.stamp == stamp
+                && (event.pressed_button != Some(MouseButton::Left)
+                    || !press.stationary(event.position))
+        }) {
+            self.tab_press = None;
+        }
         if self.gesture.is_some_and(|gesture| gesture.stamp() == stamp) {
             if event.pressed_button == Some(MouseButton::Left) {
                 self.move_gesture(stamp, event.position, event.modifiers, window, cx);
@@ -498,8 +584,7 @@ impl DockWorkspace {
                 rect,
                 ..
             } => {
-                let travel = position - start;
-                if travel.x.abs().max(travel.y.abs()) < gpui::px(5.0) {
+                if !moved_beyond_threshold(start, position) {
                     return;
                 }
                 let origin = local_point(start, frame.bounds.origin).unwrap_or(at);
@@ -578,11 +663,7 @@ impl DockWorkspace {
                     true
                 }
             };
-            let pressed_tab = self
-                .pressed_tab
-                .filter(|_| matches!(gesture, Gesture::Armed { .. }));
-            self.clear_interaction();
-            self.pressed_tab = pressed_tab;
+            self.clear_interaction(cx);
             self.flush_effects(cx);
             return consumed;
         }
@@ -605,10 +686,23 @@ impl DockWorkspace {
             .hover
             .map(|hover| hover.stamp.surface)
             .filter(|&surface| surface != origin.surface);
+        let source = self.core.active_drag_source();
         let moved = destination
-            .and_then(|_| self.core.active_drag_source())
+            .and(source)
             .map(|source| self.source_items(source));
         let result = self.core.commit_drag();
+        if matches!(result, Ok(dockspace::DragCommitOutcome::Docked))
+            && let Some(DragSource::Tab { tabs, key }) = source
+            && self.core.tabs_members(tabs).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|member| member.key == key && member.visible)
+            })
+        {
+            // A reorder in the original strip keeps the dragged tab selected after edge scrolling.
+            let _ = self.core.select_tab(tabs, key);
+            self.reveal_selected_tab(tabs);
+        }
         if let Some(destination) = destination
             && matches!(
                 result,

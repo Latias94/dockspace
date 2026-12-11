@@ -134,6 +134,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        let close = workspace.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                .unwrap_or(true)
+        });
         let synthetic_tab_drag = capture.is_some_and(CaptureScene::is_tab_drag);
         let host = window.window_handle();
         let keep_open = cx.focus_handle().tab_stop(true);
@@ -369,7 +375,6 @@ impl Render for Workbench {
         let ws = self.workspace.read(cx);
         let theme = ws.theme();
         let pending_close = ws
-            .dockspace()
             .pending_close_plans()
             .into_iter()
             .flat_map(|plan| plan.pending_items)
@@ -883,6 +888,14 @@ impl Options {
     }
 }
 
+fn workbench_core() -> Result<Dockspace, DockError> {
+    let policy = DockPolicy::default().with_item_rule(
+        RUNBOOK,
+        ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+    );
+    Dockspace::from_layout(initial_layout()?, policy)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Options {
         exit_after,
@@ -890,11 +903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         theme,
         capture,
     } = Options::parse(std::env::args_os().skip(1))?;
-    let policy = DockPolicy::default().with_item_rule(
-        RUNBOOK,
-        ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
-    );
-    let core = Dockspace::from_layout(initial_layout()?, policy)?;
+    let core = workbench_core()?;
     let startup_error = Rc::new(RefCell::new(None));
     let report_error = startup_error.clone();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -942,7 +951,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
     use super::*;
+
+    #[gpui::test]
+    fn main_window_close_uses_the_runbook_confirmation_in_a_pop_out(cx: &mut TestAppContext) {
+        let main = cx.open_window(size(px(1260.0), px(800.0)), |window, cx| {
+            Workbench::new(
+                workbench_core().unwrap(),
+                PathBuf::from("relay-layout.json"),
+                Theme::Dark,
+                None,
+                window,
+                cx,
+            )
+        });
+        let mut ui = VisualTestContext::from_window(main.into(), cx);
+        ui.update(|window, cx| window.draw(cx).clear(cx));
+        let (workspace, surface) = main
+            .update(cx, |this, window, cx| {
+                let workspace = this.workspace.clone();
+                let surface = workspace.update(cx, |ws, cx| {
+                    let tabs = ws.dockspace().item_location(RUNBOOK).unwrap().node;
+                    ws.pop_out(
+                        DragSource::Tab {
+                            tabs,
+                            key: RUNBOOK.into(),
+                        },
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                });
+                (workspace, surface)
+            })
+            .unwrap();
+        ui.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        for decision in [CloseDecision::Veto, CloseDecision::Approve] {
+            assert!(!ui.simulate_close());
+            let token = ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let plans = ws.pending_close_plans();
+                let [plan] = plans.as_slice() else {
+                    panic!("expected the pop-out close plan");
+                };
+                assert_eq!(plan.scope, dockspace::CloseScope::Surface(surface));
+                let [approval] = plan.pending_items.as_slice() else {
+                    panic!("expected a runbook confirmation");
+                };
+                assert_eq!(approval.item, RUNBOOK);
+                assert!(ws.dockspace().is_item_open(EDITOR));
+                approval.token
+            });
+            main.update(cx, |this, window, cx| {
+                this.command(Command::ResolveClose(token, decision), window, cx);
+            })
+            .unwrap();
+            ui.run_until_parked();
+            if decision == CloseDecision::Veto {
+                assert_eq!(cx.windows().len(), 2);
+                ui.update(|_, cx| {
+                    assert!(workspace.read(cx).pending_close_plans().is_empty());
+                });
+            }
+        }
+        assert!(cx.windows().is_empty());
+        assert!(workspace.read_with(cx, |ws, _| ws.dockspace().all_items().is_empty()));
+    }
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         Options::parse(args.iter().copied().map(OsString::from))

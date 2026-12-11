@@ -12,8 +12,9 @@ use dockspace::{
 use gpui_kit::base::{Root, test_support};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, IntoElement,
-    Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, Role, SharedString,
-    Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, point, px, size,
+    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, Role,
+    SharedString, Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, point,
+    px, size,
 };
 use gpui_kit_dockspace::{DockPanel, DockSurfaceView, DockWorkspace};
 
@@ -444,6 +445,150 @@ fn observed(window: &Window, id: &ElementId) -> Option<Bounds<Pixels>> {
     test_support::find(window, &[], id)
         .filter(test_support::ElementSnapshot::visible)
         .map(|element| element.bounds())
+}
+
+#[gpui_kit::test]
+fn moving_tab_body_and_close_button_keep_their_pressed_target(cx: &mut TestAppContext) {
+    for close in [false, true] {
+        let main = MAIN_SURFACE;
+        let mut ui = Ui::new(cx);
+        let node = ui.node(DRAG);
+        let close_id = ("dockspace-tab-close", (node.get() << 16) ^ 1);
+        ui.collapse();
+        ui.in_flight(1);
+        if close {
+            ui.click(main, ui.tab(main, DRAG), MouseButton::Left);
+        }
+        let at = if close {
+            ui.painted(main, close_id).center()
+        } else {
+            ui.tab(main, DRAG)
+        };
+        ui.window(main).simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            // The OS can group a recent click on the tab and a press on its close button.
+            click_count: if close { 2 } else { 1 },
+            ..MouseDownEvent::default()
+        });
+        assert_eq!(
+            ui.read(|ws| ws.dockspace().item_location(DRAG).unwrap().active),
+            close
+        );
+        ui.in_flight(8);
+        let moved = ui.read(|ws| ws.measured_tab_bounds(main, node, DRAG.into()).unwrap());
+        assert!(
+            !moved.contains(&at),
+            "the tab must move out from under the stationary pointer"
+        );
+        ui.release(at);
+        assert!(ui.frame(main).zoomed.is_none());
+        assert_eq!(
+            ui.read(|ws| ws.dockspace().item_location(DRAG).map(|loc| loc.active)),
+            (!close).then_some(true)
+        );
+        ui.window(main).update(|window, _| window.remove_window());
+    }
+}
+
+#[gpui_kit::test]
+fn moving_tabs_reject_cross_target_double_clicks_and_cancel_moved_or_unmounted_presses(
+    cx: &mut TestAppContext,
+) {
+    let main = MAIN_SURFACE;
+    let mut ui = Ui::new(cx);
+    let node = ui.node(DRAG);
+    ui.collapse();
+    ui.in_flight(1);
+    let pane = ui
+        .frame(main)
+        .all_panes()
+        .find(|pane| pane.item == EDITOR)
+        .unwrap()
+        .clip_bounds;
+    ui.click(
+        main,
+        bounds(pane, ui.origin(main)).center(),
+        MouseButton::Left,
+    );
+    ui.in_flight(1);
+    for (target, double) in [(DRAG, false), (EDITOR, false), (EDITOR, true)] {
+        let at = ui.tab(main, target);
+        ui.window(main).simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..MouseDownEvent::default()
+        });
+        ui.release(at);
+        assert!(ui.read(|ws| ws.dockspace().item_location(target).unwrap().active));
+        assert_eq!(
+            ui.frame(main).zoomed,
+            double.then_some(ZoomTarget::Node(node))
+        );
+    }
+    assert_eq!(ui.frame(main).zoomed, Some(ZoomTarget::Node(node)));
+    let close = ui
+        .painted(main, ("dockspace-tab-close", node.get() << 16))
+        .center();
+    ui.press(close);
+    ui.move_held(point(close.x, close.y + px(20.0)));
+    ui.move_held(close);
+    ui.release(close);
+    assert!(ui.read(|ws| ws.dockspace().is_item_open(EDITOR)));
+
+    let at = ui.tab(main, DRAG);
+    ui.press(at);
+    ui.window(main).update(|_, cx| {
+        ui.workspace.update(cx, |ws, cx| {
+            ws.dockspace_mut().set_item_visibility(DRAG, false).unwrap();
+            ws.flush_effects(cx);
+        });
+    });
+    ui.draw();
+    assert!(ui.read(|ws| ws.measured_tab_bounds(main, node, DRAG.into()).is_none()));
+    ui.window(main).update(|_, cx| {
+        ui.workspace.update(cx, |ws, cx| {
+            ws.dockspace_mut().set_item_visibility(DRAG, true).unwrap();
+            ws.flush_effects(cx);
+        });
+    });
+    ui.draw();
+    assert!(ui.read(|ws| ws.measured_tab_bounds(main, node, DRAG.into()).is_some()));
+    ui.release(at);
+    assert!(ui.read(|ws| ws.dockspace().item_location(EDITOR).unwrap().active));
+}
+
+#[gpui_kit::test]
+fn context_menu_keeps_its_tab_while_the_drawer_spring_moves_it(cx: &mut TestAppContext) {
+    let main = MAIN_SURFACE;
+    let mut ui = Ui::new(cx);
+    let original = ui.node(DRAG);
+    ui.collapse();
+    ui.in_flight(1);
+    let at = ui.tab(main, DRAG);
+    ui.click(main, at, MouseButton::Right);
+    ui.in_flight(8);
+    assert!(!ui.read(|ws| {
+        ws.measured_tab_bounds(main, original, DRAG.into())
+            .unwrap()
+            .contains(&at)
+    }));
+    let at = ui.window(main).update(|window, _| {
+        test_support::snapshots(window)
+            .into_iter()
+            .find(|item| {
+                item.visible()
+                    && item.role() == Some(Role::MenuItem)
+                    && item.label() == Some("Split Right")
+            })
+            .expect("the original tab context menu remains open")
+            .bounds()
+            .center()
+    });
+    ui.click(main, at, MouseButton::Left);
+    assert_ne!(ui.node(DRAG), original);
+    assert_eq!(ui.node(EDITOR), original);
 }
 
 fn bounds_match(expected: Bounds<Pixels>, painted: Bounds<Pixels>) -> bool {
