@@ -1,0 +1,828 @@
+//! Pointer handling for docking drags, floating moves, and resizes.
+
+use std::time::Duration;
+
+use dockspace::{
+    ActiveResizeTarget, Axis, DockSide, DragCommitOutcome, DragModifiers, DragSource, FloatingId,
+    JunctionId, LogicalPoint, NodeId, ResizeEdge, SplitterAdjustment, SplitterId, SurfaceId,
+    TabKey,
+};
+use gpui::{Context, CursorStyle, Modifiers, Pixels, Point, SharedString, Window};
+
+use crate::multiview_bridge::{invalidate_monitor_cache, point_to_logical};
+
+use super::tab_press::tab_pointer_travel;
+use super::{DockWorkspace, PendingDrag, ResizeHover, SurfaceInstance, WorkspaceMetrics};
+
+const RESIZE_HOVER_DELAY: Duration = Duration::from_millis(130);
+
+impl DockWorkspace {
+    /// Returns whether any docking drag, resize, or armed tab/pane gesture is currently active.
+    #[must_use]
+    pub fn has_active_gesture(&self) -> bool {
+        self.tab_press.is_some()
+            || self.pending_drag.is_some()
+            || self.dockspace.is_dragging()
+            || self.dockspace.is_resizing()
+    }
+
+    /// Arms a tab drag gesture from `start_pos`; once the pointer moves past the drag threshold,
+    /// `dockspace` begins dragging `DragSource::Tab { tabs: tabs_node, key }`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_tab_drag(
+        &mut self,
+        surface: SurfaceId,
+        tabs_node: NodeId,
+        key: TabKey,
+        start_pos: Point<Pixels>,
+        title: SharedString,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.arm_drag(
+            surface,
+            DragSource::Tab {
+                tabs: tabs_node,
+                key,
+            },
+            start_pos,
+            title,
+            window,
+        );
+    }
+
+    /// Arms a drag of the entire tab group from `start_pos`.
+    pub fn arm_tabs_group_drag(
+        &mut self,
+        surface: SurfaceId,
+        tabs_node: NodeId,
+        start_pos: Point<Pixels>,
+        title: SharedString,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.arm_drag(
+            surface,
+            DragSource::Tabs(tabs_node),
+            start_pos,
+            title,
+            window,
+        );
+    }
+
+    /// Arms a bare-pane drag gesture from `start_pos` so custom pane headers can start drags.
+    pub fn arm_pane_drag(
+        &mut self,
+        surface: SurfaceId,
+        pane_node: NodeId,
+        start_pos: Point<Pixels>,
+        title: SharedString,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.arm_drag(
+            surface,
+            DragSource::Pane(pane_node),
+            start_pos,
+            title,
+            window,
+        );
+    }
+
+    pub(super) fn arm_drag(
+        &mut self,
+        surface: SurfaceId,
+        source: DragSource,
+        start_pos: Point<Pixels>,
+        title: SharedString,
+        window: &mut Window,
+    ) {
+        let Some(instance) = self
+            .current_surface_instance(surface)
+            .filter(|&instance| self.matches_window(instance, window))
+        else {
+            return;
+        };
+        if self.has_active_gesture() || self.dockspace.can_drag(source).is_err() {
+            return;
+        }
+        self.pending_drag = Some(PendingDrag {
+            surface,
+            source,
+            start_pos,
+            title,
+        });
+        invalidate_monitor_cache();
+        self.active_gesture_surface = Some(instance);
+        self.last_pointer_state = Some((instance, start_pos));
+        self.claim_gesture_pointer(instance, window);
+    }
+
+    /// Starts moving a contained floating frame (or docking it immediately when `modifiers.alt` is held).
+    pub fn begin_floating_move_or_drag(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.dockspace.bring_floating_to_front(surface, floating);
+        let (_, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        if modifiers.alt {
+            let (grab_offset, size) =
+                self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
+            self.active_drag_title = self.title_for_floating(floating, cx);
+            if let Ok(source_surface) =
+                self.dockspace
+                    .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
+            {
+                self.active_gesture_surface = self.current_surface_instance(source_surface);
+                self.active_floating_move = None;
+                self.active_resize_cursor = None;
+            }
+        } else if self
+            .dockspace
+            .begin_floating_move(surface, floating, local)
+            .is_ok()
+        {
+            self.active_gesture_surface = self.current_surface_instance(surface);
+            self.active_floating_move = Some((surface, floating));
+            self.active_resize_cursor = Some(CursorStyle::ClosedHand);
+            self.last_pointer_state = self
+                .active_gesture_surface
+                .map(|instance| (instance, window_pos));
+        }
+        self.sync_and_notify(cx);
+    }
+
+    /// Starts resizing a split or grid divider at `window_pos`.
+    pub fn begin_splitter_drag(
+        &mut self,
+        surface: SurfaceId,
+        splitter: SplitterId,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        let axis = self
+            .last_layouts
+            .get(&surface)
+            .and_then(|l| l.all_splitters().find(|s| s.id == splitter))
+            .map(|s| s.axis);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        if self
+            .dockspace
+            .begin_splitter_resize(surface, splitter, local, bounds, self.direction, &metrics)
+            .is_ok()
+        {
+            self.active_gesture_surface = self.current_surface_instance(surface);
+            self.active_floating_move = None;
+            self.active_resize_cursor = axis.map(|a| match a {
+                Axis::Horizontal => CursorStyle::ResizeLeftRight,
+                Axis::Vertical => CursorStyle::ResizeUpDown,
+            });
+        }
+        self.sync_and_notify(cx);
+    }
+
+    pub(crate) fn equalize_splitters(
+        &mut self,
+        surface: SurfaceId,
+        splitters: impl IntoIterator<Item = SplitterId>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bounds, _) = self.surface_logical_bounds(surface);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        for splitter in splitters {
+            let _ = self.dockspace.adjust_splitter(
+                surface,
+                splitter,
+                SplitterAdjustment::Equalize { all: false },
+                bounds,
+                self.direction,
+                &metrics,
+            );
+        }
+        self.sync_and_notify(cx);
+    }
+
+    pub(crate) fn begin_junction_drag(
+        &mut self,
+        surface: SurfaceId,
+        junction: JunctionId,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        if self
+            .dockspace
+            .begin_junction_resize(surface, junction, local, bounds, self.direction, &metrics)
+            .is_ok()
+        {
+            self.active_gesture_surface = self.current_surface_instance(surface);
+            self.active_floating_move = None;
+            self.active_resize_cursor = Some(CursorStyle::Crosshair);
+        }
+        self.sync_and_notify(cx);
+    }
+
+    pub(crate) fn begin_edge_dock_drag(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        if self
+            .dockspace
+            .begin_edge_dock_resize(surface, side, local, bounds, self.direction, &metrics)
+            .is_ok()
+        {
+            self.active_gesture_surface = self.current_surface_instance(surface);
+            self.active_floating_move = None;
+            self.active_resize_cursor = Some(match side.physical(self.direction) {
+                DockSide::Left | DockSide::Right => CursorStyle::ResizeLeftRight,
+                DockSide::Top | DockSide::Bottom => CursorStyle::ResizeUpDown,
+            });
+        }
+        self.sync_and_notify(cx);
+    }
+
+    pub(crate) fn begin_floating_resize_drag(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        edge: ResizeEdge,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        if self
+            .dockspace
+            .begin_floating_resize(surface, floating, edge, local)
+            .is_ok()
+        {
+            self.active_gesture_surface = self.current_surface_instance(surface);
+            self.active_floating_move = None;
+            self.active_resize_cursor = Some(match edge {
+                ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+                ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+                ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+                ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+            });
+        }
+        self.sync_and_notify(cx);
+    }
+
+    /// Cancels any active drag, resize, or armed tab/pane gesture cleanly.
+    ///
+    /// Returns `true` if any active gesture was cancelled.
+    pub fn cancel_active_gestures(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.cancel_gestures();
+        if cancelled {
+            self.sync_and_notify(cx);
+        }
+        cancelled
+    }
+
+    pub(super) fn cancel_gestures(&mut self) -> bool {
+        let cancelled = self.has_active_gesture() || self.external_drag_pointer.is_some();
+        self.dockspace.cancel_all_gestures();
+        self.last_tab_click = None;
+        self.clear_gesture_state();
+        self.external_drag_pointer = None;
+        cancelled
+    }
+
+    pub(super) fn clear_gesture_state(&mut self) {
+        invalidate_monitor_cache();
+        self.pending_drag = None;
+        self.tab_press = None;
+        self.active_gesture_surface = None;
+        self.active_floating_move = None;
+        self.active_resize_cursor = None;
+        self.drag_pointer = None;
+        self.drag_drop_allowed = true;
+        self.last_pointer_state = None;
+        self.active_drag_modifiers = DragModifiers::default();
+        self.active_drag_title = SharedString::default();
+    }
+
+    pub(super) fn reset_interaction_state(&mut self) {
+        self.cancel_gestures();
+        self.hovered_tab = None;
+        self.last_tab_click = None;
+        self.resize_hover = None;
+        self.measured_tab_bars.clear();
+    }
+
+    pub(crate) fn active_gesture_cursor(&self, instance: SurfaceInstance) -> Option<CursorStyle> {
+        let owns_gesture = self.owns_gesture(instance);
+        if self.dockspace.is_dragging()
+            && (owns_gesture
+                || self
+                    .drag_pointer
+                    .is_some_and(|(surface, _)| surface == instance.surface))
+        {
+            Some(if self.drag_drop_allowed {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OperationNotAllowed
+            })
+        } else if owns_gesture && self.dockspace.is_resizing() {
+            self.active_resize_cursor
+        } else if self
+            .external_drag_pointer
+            .is_some_and(|pointer| pointer.instance == instance)
+            && !self.external_drop_allowed
+        {
+            Some(CursorStyle::OperationNotAllowed)
+        } else {
+            None
+        }
+    }
+
+    fn drag_geometry_for_source(
+        &self,
+        surface: SurfaceId,
+        source: DragSource,
+        local_pos: LogicalPoint,
+    ) -> (LogicalPoint, (f64, f64)) {
+        let bounds = self
+            .last_layouts
+            .get(&surface)
+            .and_then(|layout| match source {
+                DragSource::Floating(id) => layout
+                    .contained
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.outer_bounds),
+                DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
+                    layout.all_tabs().find(|t| t.node == tabs).map(|t| t.bounds)
+                }
+                DragSource::Pane(node) => layout.node_bounds(node),
+                DragSource::Root(_) => None,
+            });
+        let (w, h) = bounds.map_or((440.0, 320.0), |r| {
+            (
+                r.width().clamp(280.0, 640.0),
+                r.height().clamp(200.0, 480.0),
+            )
+        });
+        let grab = bounds.map_or_else(
+            || LogicalPoint::new(24.0, 14.0).unwrap_or(LogicalPoint::ZERO),
+            |r| {
+                let gx = (local_pos.x() - r.x()).clamp(16.0, (w - 16.0).max(16.0));
+                let gy = (local_pos.y() - r.y()).clamp(8.0, 28.0);
+                LogicalPoint::new(gx, gy).unwrap_or(LogicalPoint::ZERO)
+            },
+        );
+        (grab, (w, h))
+    }
+
+    pub(crate) fn gesture_belongs_to(&self, surface: SurfaceId) -> bool {
+        self.active_gesture_surface
+            .is_none_or(|owner| self.current_surface_instance(surface) == Some(owner))
+    }
+
+    pub(crate) fn routes_gesture_to(&self, instance: SurfaceInstance) -> bool {
+        self.has_active_gesture()
+            && (self.active_gesture_surface == Some(instance) || self.is_dragging())
+    }
+
+    pub(crate) fn owns_gesture(&self, instance: SurfaceInstance) -> bool {
+        self.has_active_gesture() && self.active_gesture_surface == Some(instance)
+    }
+
+    pub(crate) fn gesture_capture_lost(&self, instance: SurfaceInstance, window: &Window) -> bool {
+        self.owns_gesture(instance)
+            && self.gesture_capture.is_some_and(|(owner, _, hitbox)| {
+                owner == instance && window.captured_hitbox() != Some(hitbox)
+            })
+    }
+
+    pub(super) fn claim_gesture_pointer(&mut self, instance: SurfaceInstance, window: &mut Window) {
+        if self.owns_gesture(instance)
+            && self.matches_window(instance, window)
+            && self.gesture_capture.is_none()
+            && let Some(hitbox) = self
+                .windows
+                .windows
+                .get(&instance)
+                .and_then(|record| record.drop_hitboxes.first())
+        {
+            window.capture_pointer(hitbox.id);
+            self.gesture_capture = Some((instance, window.window_handle(), hitbox.id));
+        }
+    }
+
+    pub(super) fn sync_gesture_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some((instance, handle, hitbox)) = self.gesture_capture {
+            if !self.owns_gesture(instance) {
+                self.gesture_capture = None;
+                let workspace = cx.weak_entity();
+                cx.defer(move |cx| {
+                    if workspace.upgrade().is_some_and(|ws| {
+                        ws.read(cx)
+                            .gesture_capture
+                            .is_some_and(|(owner, _, current)| {
+                                owner == instance && current == hitbox
+                            })
+                    }) {
+                        return;
+                    }
+                    let _ = handle.update(cx, |_, window, _| {
+                        if window.captured_hitbox() == Some(hitbox) {
+                            window.release_pointer();
+                        }
+                    });
+                });
+            }
+        } else if self.has_active_gesture()
+            && let Some(instance) = self.active_gesture_surface
+            && let Some(handle) = self
+                .windows
+                .windows
+                .get(&instance)
+                .map(|record| record.handle)
+        {
+            let workspace = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ =
+                        workspace.update(cx, |ws, _| ws.claim_gesture_pointer(instance, window));
+                });
+            });
+        }
+    }
+
+    pub(crate) fn resize_hover(&self, instance: SurfaceInstance) -> Option<&ActiveResizeTarget> {
+        let hover = self.resize_hover.as_ref()?;
+        (hover.instance == instance && hover.timer.is_none()).then_some(&hover.target)
+    }
+
+    pub(crate) fn resize_hover_target(
+        &self,
+        instance: SurfaceInstance,
+    ) -> Option<&ActiveResizeTarget> {
+        let hover = self.resize_hover.as_ref()?;
+        (hover.instance == instance).then_some(&hover.target)
+    }
+
+    fn update_resize_hover(
+        &mut self,
+        instance: SurfaceInstance,
+        target: Option<ActiveResizeTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .resize_hover
+            .as_ref()
+            .map(|hover| (hover.instance, &hover.target))
+            == target.as_ref().map(|target| (instance, target))
+        {
+            return;
+        }
+        let was_revealed = self
+            .resize_hover
+            .as_ref()
+            .is_some_and(|hover| hover.timer.is_none());
+        self.resize_hover = target.map(|target| {
+            let expected = target.clone();
+            let timer = cx.background_executor().timer(RESIZE_HOVER_DELAY);
+            let task = cx.spawn(async move |ws, cx| {
+                timer.await;
+                let _ = ws.update(cx, |ws, cx| {
+                    if ws.live_surface_instance(instance)
+                        && let Some(hover) = &mut ws.resize_hover
+                        && hover.instance == instance
+                        && hover.target == expected
+                    {
+                        hover.timer = None;
+                        cx.notify();
+                    }
+                });
+            });
+            ResizeHover {
+                instance,
+                target,
+                timer: Some(task),
+            }
+        });
+        if was_revealed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_resize_hover(&mut self, instance: SurfaceInstance, cx: &mut Context<Self>) {
+        if self
+            .resize_hover
+            .as_ref()
+            .is_some_and(|hover| hover.instance == instance)
+        {
+            self.update_resize_hover(instance, None, cx);
+        }
+    }
+
+    pub(crate) fn is_resizing(&self) -> bool {
+        self.dockspace.is_resizing()
+    }
+
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.dockspace.is_dragging()
+    }
+
+    pub(crate) fn handle_window_deactivated(
+        &mut self,
+        instance: SurfaceInstance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.matches_window(instance, window) {
+            self.dismiss_tab_context_menu(instance, window, cx);
+            self.clear_resize_hover(instance, cx);
+            if self
+                .last_tab_click
+                .is_some_and(|click| click.target.instance == instance)
+            {
+                self.last_tab_click = None;
+            }
+            if self.active_gesture_surface == Some(instance) {
+                self.cancel_active_gestures(cx);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_pointer_move(
+        &mut self,
+        instance: SurfaceInstance,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        resize_hover: Option<ActiveResizeTarget>,
+        surface_unoccluded: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = instance.surface;
+        self.last_pointer_state = Some((instance, window_pos));
+        if let Some(press) = &mut self.tab_press
+            && press.target.instance == instance
+        {
+            press.cancelled |= tab_pointer_travel(press.start, window_pos);
+        }
+
+        // 1. Active resize gesture (with mid-drag Alt transition for floating moves!).
+        if self.dockspace.is_resizing() {
+            if modifiers.alt
+                && let Some((fl_surface, floating)) = self.active_floating_move
+                && fl_surface == surface
+            {
+                self.transition_floating_move_to_dock_drag(
+                    surface,
+                    floating,
+                    window_pos,
+                    modifiers,
+                    surface_unoccluded,
+                    window,
+                    cx,
+                );
+                return;
+            }
+            let (_, origin) = self.surface_logical_bounds(surface);
+            let local = point_to_logical(window_pos, origin);
+            let metrics = WorkspaceMetrics {
+                panels: &self.panels,
+                skin: &self.skin,
+                cx,
+                detached: self.live_preview_mount.as_ref(),
+            };
+            if self
+                .dockspace
+                .update_resize(local, &metrics)
+                .unwrap_or(false)
+            {
+                self.sync_and_notify(cx);
+            }
+            return;
+        }
+
+        // 2. Promote armed tab/pane press into active docking drag once past threshold.
+        if let Some(pending) = &self.pending_drag
+            && tab_pointer_travel(pending.start_pos, window_pos)
+        {
+            let pending = self.pending_drag.take().expect("pending");
+            let (_, origin) = self.surface_logical_bounds(pending.surface);
+            let start_local = point_to_logical(pending.start_pos, origin);
+            let (grab_offset, size) =
+                self.drag_geometry_for_source(pending.surface, pending.source, start_local);
+            self.active_drag_title = pending.title;
+            if let Ok(source_surface) =
+                self.dockspace
+                    .begin_drag(pending.source, grab_offset, Some(size))
+            {
+                self.active_gesture_surface = self.current_surface_instance(source_surface);
+                self.active_floating_move = None;
+                self.active_resize_cursor = None;
+            } else {
+                self.clear_gesture_state();
+            }
+        }
+
+        // 3. Active docking drag.
+        if self.dockspace.is_dragging() {
+            let _ = self.dispatch_drag_update(
+                surface,
+                window_pos,
+                modifiers,
+                surface_unoccluded,
+                window,
+                cx,
+            );
+            self.sync_and_notify(cx);
+            return;
+        }
+
+        self.update_resize_hover(instance, resize_hover, cx);
+    }
+
+    pub(crate) fn handle_modifiers_changed(
+        &mut self,
+        surface: SurfaceId,
+        modifiers: Modifiers,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.gesture_belongs_to(surface) {
+            return;
+        }
+        let Some((instance, window_pos)) = self.last_pointer_state else {
+            return;
+        };
+        if instance.surface != surface || !self.matches_window(instance, window) {
+            return;
+        }
+        let surface_unoccluded = self.window_record(surface).is_some_and(|rec| {
+            rec.drop_hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(window_pos, window))
+        });
+        if modifiers.alt
+            && self.dockspace.is_resizing()
+            && let Some((fl_surface, floating)) = self.active_floating_move
+            && fl_surface == surface
+        {
+            self.transition_floating_move_to_dock_drag(
+                surface,
+                floating,
+                window_pos,
+                modifiers,
+                surface_unoccluded,
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.dockspace.is_dragging() {
+            let _ = self.dispatch_drag_update(
+                surface,
+                window_pos,
+                modifiers,
+                surface_unoccluded,
+                window,
+                cx,
+            );
+            self.sync_and_notify(cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_floating_move_to_dock_drag(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        surface_unoccluded: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(window_pos, origin);
+        let (grab_offset, size) =
+            self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
+        if let Ok(source_surface) = self
+            .dockspace
+            .transition_floating_move_to_drag(grab_offset, Some(size))
+        {
+            self.active_floating_move = None;
+            self.active_resize_cursor = None;
+            self.active_drag_title = self.title_for_floating(floating, cx);
+            self.active_gesture_surface = self.current_surface_instance(source_surface);
+            let _ = self.dispatch_drag_update(
+                surface,
+                window_pos,
+                modifiers,
+                surface_unoccluded,
+                window,
+                cx,
+            );
+            self.sync_and_notify(cx);
+        }
+    }
+
+    pub(crate) fn handle_pointer_up(
+        &mut self,
+        surface: SurfaceId,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        surface_unoccluded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_drag = None;
+        if self.dockspace.is_resizing() {
+            let (_, origin) = self.surface_logical_bounds(surface);
+            let local = point_to_logical(window_pos, origin);
+            let metrics = WorkspaceMetrics {
+                panels: &self.panels,
+                skin: &self.skin,
+                cx,
+                detached: self.live_preview_mount.as_ref(),
+            };
+            let _ = self.dockspace.update_resize(local, &metrics);
+            let _ = self.dockspace.commit_resize();
+            self.clear_gesture_state();
+            self.sync_and_notify(cx);
+            return;
+        }
+        if self.dockspace.is_dragging() {
+            let origin = self.active_gesture_surface.map(|instance| instance.surface);
+            let updated = self.dispatch_drag_update(
+                surface,
+                window_pos,
+                modifiers,
+                surface_unoccluded,
+                window,
+                cx,
+            );
+            let moved = self
+                .dockspace
+                .active_drag_source()
+                .map_or_else(Vec::new, |source| self.drag_source_items(source, origin));
+            match updated.and_then(|_| self.dockspace.commit_drag()) {
+                Ok(DragCommitOutcome::NoOp) => {}
+                Ok(_) => {
+                    if let Some((item, location)) = moved.into_iter().find_map(|item| {
+                        let location = self.dockspace.item_location(item)?;
+                        (Some(location.surface) != origin && location.active)
+                            .then_some((item, location))
+                    }) {
+                        self.focused_nodes.entry(location.surface).or_default().node =
+                            Some(location.node);
+                        let _ = self.dockspace.activate_item(item);
+                    }
+                }
+                Err(_) => {
+                    self.dockspace.cancel_drag();
+                }
+            }
+        } else if let Some(press) = self.tab_press.take() {
+            self.clear_gesture_state();
+            self.finish_tab_press(press, window_pos, window, cx);
+            self.sync_and_notify(cx);
+            return;
+        }
+        self.clear_gesture_state();
+        self.sync_and_notify(cx);
+    }
+}

@@ -1,17 +1,24 @@
 //! Asynchronous window lifecycle for a `DockWorkspace`.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
+use dockspace::{
+    CloseScope, DockEffect, DragSource, ItemId, PaneSizing, PhysicalRect, SurfaceId, SurfaceKind,
+    ViewportPlacement,
+};
 use gpui::{
-    AnyView, EntityId, IntoElement, ParentElement as _, Render, Styled as _, WeakEntity, WindowId,
-    WindowOptions, div,
+    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, WeakEntity, Window,
+    WindowId, WindowOptions, div,
 };
 
-use super::*;
+use super::{DockWorkspace, tab_close_scope};
 use crate::multiview_bridge::{
     SurfaceWindowRecord, apply_window_placement, pop_out_window_options,
     provisional_window_options, viewport_placement,
 };
+use crate::panel::DockPanelHandle;
 use crate::view::{DockSurfaceView, ProvisionalDragView};
 
 /// Identity allocated before submitting an asynchronous open to GPUI.

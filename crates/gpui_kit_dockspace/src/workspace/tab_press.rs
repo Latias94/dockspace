@@ -1,7 +1,10 @@
 use dockspace::{DragSource, NodeId, SurfaceId, TabKey, ZoomTarget};
 use gpui::{ClickEvent, Context, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window};
 
-use super::{DRAG_THRESHOLD_PX, DockWorkspace, SurfaceInstance, has_focus_area};
+use super::{DockWorkspace, SurfaceInstance, has_focus_area};
+
+/// Minimum pointer travel in logical pixels before a tab or pane press becomes a docking drag.
+const DRAG_THRESHOLD_PX: f32 = 5.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabPressPart {

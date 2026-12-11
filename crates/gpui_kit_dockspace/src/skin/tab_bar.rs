@@ -1,0 +1,715 @@
+//! Native tab chrome and the prepaint bridge for measuring its slots.
+
+use std::time::Duration;
+
+use dockspace::{DockSide, DragSource, ItemId, TabKey, TabMemberInfo, ZoomTarget};
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, Bounds, CursorStyle, Element, ElementId,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled,
+    Window, div, point, prelude::FluentBuilder as _, px, size,
+};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    tab::{Tab, TabBar, TabVariant},
+    tooltip::Tooltip,
+};
+
+use crate::panel::DockPanelHandle;
+use crate::workspace::TabPressPart;
+
+use super::{
+    DOCK_BACK_SVG, GpuiKitDockSkin, MeasuredTabSlot, TabBarRenderContext, TabSlotRecorder,
+    dock_accent_color,
+};
+
+mod menu;
+use menu::TabActions;
+
+const CHEVRONS_UP_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 6 3-3 3 3"/><path d="m5 10 3 3 3-3"/></svg>"#;
+
+pub(super) fn render(
+    skin: &GpuiKitDockSkin,
+    ctx: &TabBarRenderContext<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let tab_bar_bg = cx.theme().tab_bar;
+    let muted_fg = cx.theme().muted_foreground;
+    let dirty_color = cx.theme().warning;
+    let focus_accent = dock_accent_color(cx.theme(), skin.accent_color);
+    let node_id = ctx.tabs.node;
+    let surface = ctx.surface;
+    let visible_members: Vec<(usize, &TabMemberInfo)> = ctx
+        .tabs
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.visible)
+        .collect();
+    let selected_idx = visible_members
+        .iter()
+        .position(|(_, m)| Some(m.key) == ctx.tabs.selected)
+        .unwrap_or(0);
+    let gpui_rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
+    ctx.tab_slot_recorder
+        .record_layout_direction(gpui_rtl, usize::from(gpui_rtl));
+
+    let mut bar = TabBar::new(("dockspace-tabbar", node_id.get()))
+        .with_variant(skin.tab_variant)
+        .menu(false)
+        .when_some(skin.tab_max_width, |bar, w| bar.max_width(px(w)))
+        .track_scroll(&ctx.scroll_handle)
+        .selected_index(selected_idx)
+        .h_full()
+        .w_full()
+        .bg(tab_bar_bg);
+
+    // Precompute per-tab metadata for native right-click context menus & named tab list.
+    let tab_metas: Vec<(TabKey, SharedString, bool, Option<DockPanelHandle>)> = visible_members
+        .iter()
+        .map(|(_, member)| {
+            let key = member.key;
+            let panel = match key {
+                TabKey::Item(item_id) => (ctx.lookup_panel)(item_id),
+                TabKey::Layout(_) => None,
+            };
+            (
+                key,
+                tab_plain_title(
+                    skin,
+                    member,
+                    panel.as_ref(),
+                    ctx.detached_panel_title.as_ref(),
+                    cx,
+                ),
+                (ctx.can_close_member)(key),
+                panel,
+            )
+        })
+        .collect();
+    let actions = TabActions {
+        workspace: ctx.workspace.clone(),
+        surface,
+        node: node_id,
+        dock_back: ctx.can_dock_surface_back,
+        labels: skin.labels.clone(),
+    };
+    // Keep Kit's keyboard and touch entry points. Mouse menus follow the dock tab
+    // identity because its native trigger can move away from the opening point.
+    if !tab_metas.is_empty() {
+        let actions = actions.clone();
+        let keys: Vec<_> = tab_metas.iter().map(|meta| meta.0).collect();
+        bar = bar.context_menu(move |tab_idx, menu, window, cx| {
+            if let Some(&key) = keys.get(tab_idx) {
+                actions.menu(key, menu, window, cx)
+            } else {
+                menu
+            }
+        });
+    }
+
+    for ((model_ordinal, member), (_, plain_title, can_close, panel_handle)) in
+        visible_members.iter().zip(&tab_metas)
+    {
+        let key = member.key;
+        let is_selected = Some(key) == ctx.tabs.selected;
+        let is_hovered = ctx.hovered_tab == Some(key);
+        let is_being_dragged = matches!(
+            ctx.active_drag_source,
+            Some(DragSource::Tab { tabs, key: k }) if tabs == node_id && k == key
+        ) || ctx.active_drag_source == Some(DragSource::Tabs(node_id));
+        let title_el = panel_handle.as_ref().map_or_else(
+            || plain_title.clone().into_any_element(),
+            |panel| panel.title(window, cx),
+        );
+        let tab_icon = match key {
+            TabKey::Item(_) => panel_handle.as_ref().and_then(|h| h.tab_icon(cx)),
+            TabKey::Layout(_) => Some(Icon::new(IconName::LayoutDashboard).text_color(muted_fg)),
+        };
+        let tab_tooltip = panel_handle.as_ref().and_then(|h| h.tab_tooltip(cx));
+        let layout_tooltip = member.layout_title.clone().map(SharedString::from);
+        let can_drag = (ctx.can_drag_member)(key);
+        let ws_select = ctx.workspace.clone();
+        let ws_drag = ctx.workspace.clone();
+        let ws_close = ctx.workspace.clone();
+        let ws_middle = ctx.workspace.clone();
+        let ws_hover = ctx.workspace.clone();
+        let item_uid = (node_id.get() << 16) ^ (*model_ordinal as u64);
+        let is_dirty = ctx.workspace.read(cx).tab_is_dirty(key, cx);
+        let show_dirty_dot = is_dirty && (!is_hovered || !*can_close);
+        let show_close_button = *can_close && !show_dirty_dot && (is_selected || is_hovered);
+        let dwell = ctx
+            .hovered_tab_dwell
+            .filter(|dwell| dwell.tab == key && !is_selected);
+        let close_tooltip = format!("{} — {}", skin.labels.close_tab, plain_title);
+        let drag_title = plain_title.clone();
+
+        let expand_tab_padding = !matches!(skin.tab_variant, TabVariant::Underline);
+        let tab_content = h_flex()
+            .id(("dockspace-tab-item", item_uid))
+            .relative()
+            .h_full()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .when(expand_tab_padding, |d| d.mx(px(-12.0)).px(px(12.0)))
+            .when_some(tab_tooltip, |d, tip| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .when_some(layout_tooltip, |d, title| {
+                d.tooltip(move |window, cx| {
+                    let title = title.clone();
+                    Tooltip::element(move |_, _| {
+                        div().id(title.clone()).test_support().child(title.clone())
+                    })
+                    .build(window, cx)
+                })
+            })
+            .when(can_drag, Styled::cursor_pointer)
+            .when(is_being_dragged, |d| d.opacity(0.45))
+            .test_support()
+            .when_some(tab_icon, |d, icon| d.child(icon.xsmall()))
+            .child(
+                div()
+                    .id(("dockspace-tab-drag", item_uid))
+                    .min_w_0()
+                    .truncate()
+                    .when(is_selected && !ctx.is_focused_container, |d| {
+                        d.text_color(muted_fg)
+                    })
+                    .test_support()
+                    .child(title_el),
+            )
+            .when(*can_close || is_dirty, |this| {
+                let slot = div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(show_dirty_dot, |slot| {
+                        slot.child(
+                            div()
+                                .id(("dockspace-tab-dirty", item_uid))
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(dirty_color)
+                                .test_support(),
+                        )
+                    })
+                    .when(show_close_button, |slot| {
+                        let ws_press = ws_close.clone();
+                        slot.child(
+                            Button::new(("dockspace-tab-close", item_uid))
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .icon(IconName::Close)
+                                .tooltip(close_tooltip)
+                                .capture_any_mouse_down(move |ev, window, cx| {
+                                    ws_press.update(cx, |ws, _| {
+                                        ws.press_tab(
+                                            surface,
+                                            (node_id, key),
+                                            TabPressPart::Close,
+                                            ev,
+                                            None,
+                                            window,
+                                        );
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    ws_close.update(cx, |ws, cx| {
+                                        ws.activate_tab_control(
+                                            surface,
+                                            (node_id, key),
+                                            TabPressPart::Close,
+                                            event,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    });
+                if is_dirty && *can_close {
+                    let phase = if show_dirty_dot {
+                        "dockspace-dirty-dot"
+                    } else {
+                        "dockspace-dirty-close"
+                    };
+                    this.child(slot.with_animation(
+                        (phase, item_uid),
+                        Animation::new(Duration::from_millis(100)),
+                        |slot, progress| slot.opacity(0.45 + 0.55 * progress),
+                    ))
+                } else {
+                    this.child(slot)
+                }
+            })
+            .when_some(dwell, |tab, dwell| {
+                let progress = if cx.reduce_motion() {
+                    1.0
+                } else {
+                    dwell.progress
+                };
+                tab.child(
+                    div()
+                        .id(("dockspace-tab-dwell", item_uid))
+                        .absolute()
+                        .bottom_0()
+                        .when(gpui_rtl, Styled::right_0)
+                        .when(!gpui_rtl, Styled::left_0)
+                        .w(gpui::relative(progress))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(focus_accent.opacity(0.65))
+                        .test_support(),
+                )
+            });
+
+        let measured_content =
+            ctx.tab_slot_recorder
+                .record_tab(key, *model_ordinal, is_selected, tab_content);
+
+        let context_actions = actions.clone();
+        let tab = Tab::new()
+            .selected(is_selected)
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                cx.stop_propagation();
+                context_actions.open_at(key, ev.position, window, cx);
+            })
+            .capture_any_mouse_down(move |ev, window, cx| {
+                ws_drag.update(cx, |ws, _| {
+                    ws.press_tab(
+                        surface,
+                        (node_id, key),
+                        TabPressPart::Body,
+                        ev,
+                        can_drag.then(|| drag_title.clone()),
+                        window,
+                    );
+                });
+            })
+            .when(*can_close, |tab| {
+                tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    cx.stop_propagation();
+                    ws_middle.update(cx, |ws, cx| ws.request_close_tab_key(key, window, cx));
+                })
+            })
+            .on_hover(move |hovered, _, cx| {
+                ws_hover.update(cx, |ws, cx| {
+                    ws.set_hovered_tab(node_id, key, *hovered, cx);
+                });
+            })
+            .child(measured_content)
+            .on_click(move |event, window, cx| {
+                ws_select.update(cx, |ws, cx| {
+                    ws.activate_tab_control(
+                        surface,
+                        (node_id, key),
+                        TabPressPart::Body,
+                        event,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        bar = bar.child(tab);
+    }
+
+    // Right-side suffix: container trailing slot (e.g. `+` button) + named Tab List + panel toolbar + Edge Dock collapse + Zoom + Actions menu.
+    let mut suffix = h_flex().items_center().gap_0p5().pr_1p5();
+    if let Some(trailing) = &skin.tab_bar_trailing
+        && let Some(el) = (trailing.0)(ctx, window, cx)
+    {
+        suffix = suffix.child(el);
+    }
+    if skin.show_tab_list_button && visible_members.len() > 1 {
+        let ws_list = ctx.workspace.clone();
+        let items_list: Vec<(TabKey, SharedString, bool)> = tab_metas
+            .iter()
+            .map(|(k, title, ..)| (*k, title.clone(), Some(*k) == ctx.tabs.selected))
+            .collect();
+        suffix = suffix.child(
+            Button::new(("dockspace-tab-list", node_id.get()))
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(Icon::default().data(CHEVRONS_UP_DOWN_SVG))
+                .tooltip(skin.labels.list_tabs.clone())
+                .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                    menu = menu.scrollable(true);
+                    for (key, title, selected) in &items_list {
+                        let ws = ws_list.clone();
+                        let key = *key;
+                        menu = menu.item(
+                            PopupMenuItem::new(title.clone())
+                                .checked(*selected)
+                                .on_click(move |_, window, cx| {
+                                    ws.update(cx, |ws, cx| {
+                                        let _ = ws.select_tab(node_id, key, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        );
+    }
+
+    if let Some(panel) = &ctx.active_panel {
+        for btn in panel.toolbar_buttons(window, cx) {
+            suffix = suffix.child(btn);
+        }
+    }
+
+    if ctx.can_dock_surface_back {
+        let ws_dock_back = ctx.workspace.clone();
+        suffix = suffix.child(
+            Button::new(("dockspace-surface-dockback", node_id.get()))
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(Icon::default().data(DOCK_BACK_SVG))
+                .tooltip(skin.labels.dock_back_to_main.clone())
+                .on_click(move |_, _window, cx| {
+                    ws_dock_back.update(cx, |ws, cx| {
+                        let _ = ws.dock_surface_back_to_primary(surface, cx);
+                    });
+                }),
+        );
+    }
+
+    if let Some((logical_side, physical_side)) = ctx.collapsible_edge_dock {
+        let ws_collapse = ctx.workspace.clone();
+        let collapse_icon = match physical_side {
+            DockSide::Left => IconName::PanelLeftClose,
+            DockSide::Right => IconName::PanelRightClose,
+            DockSide::Top => IconName::ChevronUp,
+            DockSide::Bottom => IconName::PanelBottom,
+        };
+        suffix = suffix.child(
+            Button::new(("dockspace-collapse-dock", node_id.get()))
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(collapse_icon)
+                .tooltip(skin.labels.collapse_dock.clone())
+                .on_click(move |_, window, cx| {
+                    ws_collapse.update(cx, |ws, cx| {
+                        let _ = ws.toggle_edge_dock(surface, logical_side, window, cx);
+                    });
+                }),
+        );
+    }
+
+    if (skin.show_zoom_button || ctx.can_unzoom) && ctx.can_zoom_container {
+        let ws_zoom = ctx.workspace.clone();
+        let is_zoomed = ctx.can_unzoom;
+        let tooltip = if is_zoomed {
+            skin.labels.restore_layout.clone()
+        } else {
+            skin.labels.maximize_panel.clone()
+        };
+        suffix = suffix.child(
+            Button::new(("dockspace-zoom", node_id.get()))
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(if is_zoomed {
+                    IconName::Minimize
+                } else {
+                    IconName::Maximize
+                })
+                .tooltip(tooltip)
+                .on_click(move |_, window, cx| {
+                    ws_zoom.update(cx, |ws, cx| {
+                        let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
+                    });
+                }),
+        );
+    }
+
+    if skin.show_default_actions_menu
+        && let Some(key) = ctx.tabs.selected
+    {
+        suffix = suffix.child(actions.button(key));
+    }
+
+    if (ctx.can_drag_group || ctx.can_zoom_container) && !visible_members.is_empty() {
+        let workspace = ctx.workspace.clone();
+        let can_drag_group = ctx.can_drag_group;
+        let selected = ctx.tabs.selected;
+        let title = ctx
+            .tabs
+            .selected
+            .and_then(|key| tab_metas.iter().find(|(member, ..)| *member == key))
+            .map_or_else(
+                || format!("{}{}", skin.labels.default_group_prefix, node_id.get()).into(),
+                |(_, title, ..)| title.clone(),
+            );
+        bar = bar.last_empty_space(
+            div()
+                .id(("dockspace-tabs-group-drag", node_id.get()))
+                .flex_1()
+                .min_w(px(12.0))
+                .self_stretch()
+                .when(can_drag_group, |d| d.cursor(CursorStyle::OpenHand))
+                .test_support()
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    if let Some(key) = selected {
+                        workspace.update(cx, |ws, _| {
+                            ws.press_tab(
+                                surface,
+                                (node_id, key),
+                                TabPressPart::Group,
+                                ev,
+                                can_drag_group.then(|| title.clone()),
+                                window,
+                            );
+                        });
+                    }
+                }),
+        );
+    }
+
+    bar = bar.suffix(ctx.tab_slot_recorder.record_suffix(suffix));
+    div()
+        .id(("dockspace-tabbar-wrap", node_id.get()))
+        .relative()
+        .w_full()
+        .h_full()
+        .test_support()
+        .child(bar)
+        .when(
+            skin.show_focus_accent_bar && ctx.is_focused_container,
+            |wrap| {
+                wrap.child(
+                    div()
+                        .id(("dockspace-focus-bar", node_id.get()))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(focus_accent)
+                        .test_support(),
+                )
+            },
+        )
+        .into_any_element()
+}
+
+pub(super) fn tab_plain_title(
+    skin: &GpuiKitDockSkin,
+    member: &TabMemberInfo,
+    panel: Option<&DockPanelHandle>,
+    detached: Option<&(ItemId, SharedString)>,
+    cx: &App,
+) -> SharedString {
+    match member.key {
+        TabKey::Item(item_id) => panel.map_or_else(
+            || {
+                detached.filter(|(item, _)| *item == item_id).map_or_else(
+                    || {
+                        SharedString::from(format!(
+                            "{}{}",
+                            skin.labels.default_panel_prefix,
+                            item_id.get()
+                        ))
+                    },
+                    |(_, title)| title.clone(),
+                )
+            },
+            |h| h.title_text(cx),
+        ),
+        TabKey::Layout(node_id) => {
+            SharedString::from(member.layout_title.clone().unwrap_or_else(|| {
+                format!("{}{}", skin.labels.default_group_prefix, node_id.get())
+            }))
+        }
+    }
+}
+
+impl TabSlotRecorder {
+    /// Creates a fresh per-frame recorder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps a tab item element without adding a layout node, recording its exact prepainted bounds.
+    #[must_use]
+    pub fn record_tab(
+        &self,
+        key: TabKey,
+        ordinal: usize,
+        selected: bool,
+        element: impl IntoElement,
+    ) -> AnyElement {
+        TabSlotMeasureElement {
+            child: element.into_any_element(),
+            recorder: self.clone(),
+            kind: MeasureKind::Tab {
+                key,
+                ordinal,
+                selected,
+            },
+        }
+        .into_any_element()
+    }
+
+    /// Wraps the right-side toolbar suffix without adding a layout node so drag drops over
+    /// toolbar buttons clear the tab insertion slot cleanly.
+    #[must_use]
+    pub fn record_suffix(&self, element: impl IntoElement) -> AnyElement {
+        TabSlotMeasureElement {
+            child: element.into_any_element(),
+            recorder: self.clone(),
+            kind: MeasureKind::Suffix,
+        }
+        .into_any_element()
+    }
+
+    /// Records the physical horizontal direction and RTL leading child count used to render this bar
+    /// so single-tab drop slots and RTL scroll reveals match the native tab strip identically.
+    pub fn record_layout_direction(&self, rtl: bool, rtl_leading_children: usize) {
+        let mut guard = self.inner.borrow_mut();
+        guard.rendered_rtl = Some(rtl);
+        guard.rtl_leading_children = rtl_leading_children;
+    }
+
+    pub(crate) fn scroll_order(&self) -> Option<(bool, usize)> {
+        let bar = self.inner.borrow();
+        Some((bar.rendered_rtl?, bar.rtl_leading_children))
+    }
+
+    pub(crate) fn take(
+        &self,
+    ) -> (
+        Vec<MeasuredTabSlot>,
+        Option<Bounds<Pixels>>,
+        Option<bool>,
+        usize,
+    ) {
+        let mut guard = self.inner.borrow_mut();
+        let mut tabs = std::mem::take(&mut guard.tabs);
+        // `TabBar` may prepaint tabs in physical (reversed) order under RTL; normalize to logical
+        // ordinal order so `MeasuredTabBar::physically_rtl` and slot/gap resolution always agree.
+        tabs.sort_by_key(|t| t.ordinal);
+        (
+            tabs,
+            guard.suffix_bounds.take(),
+            guard.rendered_rtl.take(),
+            std::mem::take(&mut guard.rtl_leading_children),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MeasureKind {
+    Tab {
+        key: TabKey,
+        ordinal: usize,
+        selected: bool,
+    },
+    Suffix,
+}
+
+struct TabSlotMeasureElement {
+    child: AnyElement,
+    recorder: TabSlotRecorder,
+    kind: MeasureKind,
+}
+
+fn intersect_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    let min_x = a.origin.x.max(b.origin.x);
+    let min_y = a.origin.y.max(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    Bounds::new(
+        point(min_x, min_y),
+        size((max_x - min_x).max(px(0.0)), (max_y - min_y).max(px(0.0))),
+    )
+}
+
+impl Element for TabSlotMeasureElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let visible_bounds = intersect_bounds(bounds, window.content_mask().bounds);
+        {
+            let mut rec = self.recorder.inner.borrow_mut();
+            match self.kind {
+                MeasureKind::Tab {
+                    key,
+                    ordinal,
+                    selected,
+                } => {
+                    rec.tabs.push(MeasuredTabSlot {
+                        key,
+                        ordinal,
+                        selected,
+                        bounds,
+                        visible_bounds,
+                    });
+                }
+                MeasureKind::Suffix => {
+                    rec.suffix_bounds = Some(visible_bounds);
+                }
+            }
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
