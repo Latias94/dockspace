@@ -611,12 +611,20 @@ impl DockSurface {
 }
 
 /// Complete declarative docking layout used to initialize or reset a [`crate::Dockspace`].
+///
+/// [`Self::single`] and [`Self::new`] initialize both visibility sets. Exhaustive struct literals
+/// and patterns must account for [`Self::placeholder_hidden_items`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockLayout {
     /// All logical surfaces in the workspace (the first is the primary main surface).
     pub surfaces: Vec<DockSurface>,
-    /// Initial set of hidden items (must belong to `surfaces`).
+    /// Explicitly hidden items (must belong to `surfaces`). These are saved as external keys.
     pub hidden_items: BTreeSet<ItemId>,
+    /// Items temporarily hidden during restoration (must belong to `surfaces`).
+    ///
+    /// This set carries restore-time visibility through the declarative layout. Only
+    /// [`Self::hidden_items`] is persisted, and it takes precedence when an item is in both sets.
+    pub placeholder_hidden_items: BTreeSet<ItemId>,
 }
 
 impl DockLayout {
@@ -629,6 +637,7 @@ impl DockLayout {
                 DockRoot::new(MAIN_ROOT, node),
             )],
             hidden_items: BTreeSet::new(),
+            placeholder_hidden_items: BTreeSet::new(),
         }
     }
 
@@ -643,13 +652,17 @@ impl DockLayout {
         Ok(Self {
             surfaces,
             hidden_items: BTreeSet::new(),
+            placeholder_hidden_items: BTreeSet::new(),
         })
     }
 
     /// Marks initial items as hidden while preserving their slots and split weights.
     #[must_use]
     pub fn with_hidden_items(mut self, items: impl IntoIterator<Item = ItemId>) -> Self {
-        self.hidden_items.extend(items);
+        for item in items {
+            self.placeholder_hidden_items.remove(&item);
+            self.hidden_items.insert(item);
+        }
         self
     }
 

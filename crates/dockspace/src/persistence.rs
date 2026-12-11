@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{DockError, PersistenceError};
+use crate::geometry::scaled_sum;
 use crate::geometry::{Axis, DockSide, LogicalRect, PhysicalRect};
 use crate::ids::{FloatingId, ItemId, RootId, SurfaceId};
 use crate::model::{
@@ -288,8 +289,8 @@ pub enum UnknownKeyPolicy {
     /// Keep unknown placeholder items visible in the restored layout (default).
     #[default]
     KeepVisible,
-    /// Retain unknown placeholder items in the layout & [`ItemKeyMap`] (preserving slots & weights across saves),
-    /// while automatically adding them to `hidden_items` so no placeholder card renders in the UI.
+    /// Retain unknown items in the layout and [`ItemKeyMap`] to preserve their slots and weights.
+    /// Hide them temporarily via [`DockLayout::placeholder_hidden_items`] during this restore.
     HidePlaceholder,
     /// Remove unknown items completely during restore instead of keeping placeholder slots.
     Prune,
@@ -442,7 +443,7 @@ pub struct DockDocument {
     /// [`SavedNode::Grid::children`], and [`SavedTab::Layout::node`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<SavedNode>,
-    /// Hidden items recorded by durable [`ExternalKey`].
+    /// Explicitly hidden items recorded by durable [`ExternalKey`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden_keys: BTreeSet<ExternalKey>,
 }
@@ -484,14 +485,12 @@ impl DockDocument {
                     size: dock.size,
                     collapsible: (dock.collapsible != defaults.collapsible)
                         .then_some(dock.collapsible),
-                    min_size: ((dock.min_size - defaults.min_size).abs() >= 1e-9)
+                    min_size: (dock.min_size.to_bits() != defaults.min_size.to_bits())
                         .then_some(dock.min_size),
                     max_size: dock.max_size,
-                    collapsed_strip_extent: ((dock.collapsed_strip_extent
-                        - defaults.collapsed_strip_extent)
-                        .abs()
-                        >= 1e-9)
-                        .then_some(dock.collapsed_strip_extent),
+                    collapsed_strip_extent: (dock.collapsed_strip_extent.to_bits()
+                        != defaults.collapsed_strip_extent.to_bits())
+                    .then_some(dock.collapsed_strip_extent),
                     auto_collapse_below_main_min: (dock.auto_collapse_below_main_min
                         != defaults.auto_collapse_below_main_min)
                         .then_some(dock.auto_collapse_below_main_min),
@@ -567,7 +566,7 @@ impl DockDocument {
         let doc = self.migrate_to_current()?;
         let mut staged_keys = keys.clone();
         let mut report = RestoreReport::default();
-        let mut auto_hide = BTreeSet::new();
+        let mut placeholder_hidden_items = BTreeSet::new();
         let mut visit_state = vec![0_u8; doc.nodes.len()];
         let mut built_nodes: Vec<Option<DockNode>> = vec![None; doc.nodes.len()];
         let mut surfaces = Vec::with_capacity(doc.surfaces.len());
@@ -585,7 +584,7 @@ impl DockDocument {
                         unknown_policy,
                         &mut is_known,
                         &mut report,
-                        &mut auto_hide,
+                        &mut placeholder_hidden_items,
                     )
                 })
                 .transpose()?
@@ -627,7 +626,7 @@ impl DockDocument {
                     unknown_policy,
                     &mut is_known,
                     &mut report,
-                    &mut auto_hide,
+                    &mut placeholder_hidden_items,
                 )? {
                     edge_docks.push(EdgeDockSpec {
                         side: dock.side,
@@ -654,7 +653,7 @@ impl DockDocument {
                     unknown_policy,
                     &mut is_known,
                     &mut report,
-                    &mut auto_hide,
+                    &mut placeholder_hidden_items,
                 )? {
                     floating.push(FloatingSpec {
                         id: fl.id,
@@ -690,17 +689,19 @@ impl DockDocument {
             items
         });
 
-        let mut hidden_items = auto_hide;
+        let mut hidden_items = BTreeSet::new();
         for hk in doc.hidden_keys {
             if let Some(id) = staged_keys.id_of(&hk)
                 && retained.as_ref().is_none_or(|items| items.contains(&id))
             {
+                placeholder_hidden_items.remove(&id);
                 hidden_items.insert(id);
             }
         }
         let layout = DockLayout {
             surfaces,
             hidden_items,
+            placeholder_hidden_items,
         };
         WorkspaceTree::from_layout(layout.clone())?;
         *keys = staged_keys;
@@ -743,17 +744,17 @@ fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
     if weights.len() <= 1 {
         return Vec::new();
     }
-    if weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+    if weights.iter().any(|w| *w <= 0.0 || !w.is_finite()) {
         return weights.to_vec();
     }
-    let sum: f64 = weights.iter().sum();
-    if !sum.is_finite() || sum <= 0.0 {
-        return Vec::new();
-    }
-    let mean = sum / (weights.len() as f64);
+    let Some((scale, sum)) = scaled_sum(weights.iter().copied()) else {
+        return weights.to_vec();
+    };
+    let share = |weight: f64| (weight / scale) / sum;
+    let mean = 1.0 / (weights.len() as f64);
     if weights
         .iter()
-        .all(|w| (*w - mean).abs() <= mean * 1e-9 + 1e-12)
+        .all(|&weight| (share(weight) - mean).abs() <= mean * 1e-9 + 1e-12)
     {
         return Vec::new();
     }
@@ -770,7 +771,7 @@ fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
         .iter()
         .enumerate()
         .map(|(index, w)| {
-            prefix += w / sum;
+            prefix += share(*w);
             let remaining = weights.len() - index - 1;
             let boundary = if remaining == 0 {
                 UNITS
@@ -958,7 +959,7 @@ fn load_root(
     unknown_policy: UnknownKeyPolicy,
     is_known: &mut impl FnMut(&ExternalKey) -> bool,
     report: &mut RestoreReport,
-    auto_hide: &mut BTreeSet<ItemId>,
+    placeholder_hidden_items: &mut BTreeSet<ItemId>,
 ) -> Result<Option<DockRoot>, DockError> {
     let Some(node) = load_node_iterative(
         root.root,
@@ -969,7 +970,7 @@ fn load_root(
         unknown_policy,
         is_known,
         report,
-        auto_hide,
+        placeholder_hidden_items,
     )?
     else {
         return Ok(None);
@@ -998,7 +999,7 @@ fn load_node_iterative(
     unknown_policy: UnknownKeyPolicy,
     is_known: &mut impl FnMut(&ExternalKey) -> bool,
     report: &mut RestoreReport,
-    auto_hide: &mut BTreeSet<ItemId>,
+    placeholder_hidden_items: &mut BTreeSet<ItemId>,
 ) -> Result<Option<DockNode>, DockError> {
     let mut stack = vec![LoadFrame::Enter(root_idx)];
 
@@ -1070,7 +1071,7 @@ fn load_node_iterative(
                         unknown_policy,
                         is_known,
                         report,
-                        auto_hide,
+                        placeholder_hidden_items,
                     )
                     .map(DockNode::Pane),
                     SavedNode::Tabs {
@@ -1088,7 +1089,7 @@ fn load_node_iterative(
                                     unknown_policy,
                                     is_known,
                                     report,
-                                    auto_hide,
+                                    placeholder_hidden_items,
                                 )
                                 .map(TabDecl::Item),
                                 SavedTab::Layout { title, node } => {
@@ -1175,7 +1176,7 @@ fn resolve_key(
     unknown_policy: UnknownKeyPolicy,
     is_known: &mut impl FnMut(&ExternalKey) -> bool,
     report: &mut RestoreReport,
-    auto_hide: &mut BTreeSet<ItemId>,
+    placeholder_hidden_items: &mut BTreeSet<ItemId>,
 ) -> Option<ItemId> {
     let known = is_known(&key);
     if !known && unknown_policy == UnknownKeyPolicy::Prune {
@@ -1186,7 +1187,7 @@ fn resolve_key(
     if !known {
         report.unknown_keys.push((id, key));
         if unknown_policy == UnknownKeyPolicy::HidePlaceholder {
-            auto_hide.insert(id);
+            placeholder_hidden_items.insert(id);
         }
     }
     Some(id)

@@ -13,12 +13,12 @@ use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
     DropGuideCluster, GuideClusterScope, LayoutMetrics, SolvedOverlay, SurfaceLayout,
     TabDwellIndicator, TabGapIndicator, build_local_drop_guides, build_outer_root_guides,
-    solve_surface,
+    should_show_tab_bar, solve_surface,
 };
 use crate::model::ZoomTarget;
 #[cfg(feature = "multiview")]
 use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
-use crate::policy::{DockPolicy, LayoutConfig, TabBarVisibility};
+use crate::policy::{DockPolicy, LayoutConfig};
 #[cfg(feature = "multiview")]
 use crate::tree::Surface;
 use crate::tree::{NodeKind, WorkspaceTree};
@@ -245,11 +245,15 @@ pub(crate) struct DwellTimer {
     pub(crate) tabs_node: NodeId,
     pub(crate) tab: TabKey,
     started: Duration,
-    pub(crate) deadline: Duration,
+    duration: Duration,
     sampled_at: Duration,
 }
 
 impl DwellTimer {
+    pub(crate) fn deadline(self) -> Duration {
+        self.started.saturating_add(self.duration)
+    }
+
     pub(crate) fn sample(&mut self, now: Duration) {
         self.sampled_at = self.sampled_at.max(now);
     }
@@ -261,13 +265,12 @@ impl DwellTimer {
         zoom: Option<ZoomTarget>,
     ) -> bool {
         is_inactive_visible_tab(tree, self.tabs_node, self.tab)
-            && (zoom == Some(ZoomTarget::Node(self.tabs_node))
-                || policy.effective_tab_bar_visibility(active_node_item(tree, self.tabs_node))
-                    != TabBarVisibility::Hidden)
+            && tab_header_enabled(tree, policy, self.tabs_node, zoom)
     }
 
-    pub(crate) fn indicator(self, duration: Duration) -> TabDwellIndicator {
+    pub(crate) fn indicator(self) -> TabDwellIndicator {
         let elapsed = self.sampled_at.saturating_sub(self.started);
+        let duration = self.deadline().saturating_sub(self.started);
         let progress = if duration.is_zero() {
             1.0
         } else {
@@ -299,8 +302,15 @@ pub(crate) struct ActiveDrag {
 impl ActiveDrag {
     pub(crate) fn clear_target(&mut self) {
         self.viewport = None;
+        self.invalidate_target();
+    }
+
+    pub(crate) fn invalidate_target(&mut self) {
         self.target = None;
-        self.overlay = SolvedOverlay::default();
+        self.overlay = SolvedOverlay {
+            drop_allowed: false,
+            ..SolvedOverlay::default()
+        };
         self.dwell = None;
     }
 
@@ -325,6 +335,18 @@ pub(crate) struct ExternalDragState {
     pub(crate) target: Option<ExternalDropTarget>,
     pub(crate) overlay: SolvedOverlay,
     pub(crate) dwell: Option<DwellTimer>,
+}
+
+impl ExternalDragState {
+    pub(crate) fn invalidate_target(&mut self) {
+        self.target = None;
+        self.overlay = SolvedOverlay {
+            is_external_drag: true,
+            drop_allowed: false,
+            ..SolvedOverlay::default()
+        };
+        self.dwell = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -797,6 +819,25 @@ fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<ItemId> {
     }
 }
 
+pub(crate) fn tab_header_enabled(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    node: NodeId,
+    zoom: Option<ZoomTarget>,
+) -> bool {
+    let Some(NodeKind::Tabs { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind) else {
+        return false;
+    };
+    zoom == Some(ZoomTarget::Node(node))
+        || should_show_tab_bar(
+            policy.effective_tab_bar_visibility(active_node_item(tree, node)),
+            children
+                .iter()
+                .filter(|tab| tree.is_tab_key_visible(tab.key))
+                .count(),
+        )
+}
+
 pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
     if !policy.allow_tab_merge {
         return false;
@@ -1052,17 +1093,17 @@ pub(crate) fn update_dwell_timer(
             && existing.tab == hovered_key
         {
             existing.sample(now);
-            return Some(existing.deadline);
+            return Some(existing.deadline());
         }
-        let deadline = now.saturating_add(config.hover_tab_dwell);
-        *current = Some(DwellTimer {
+        let timer = DwellTimer {
             tabs_node: slot.tabs_node,
             tab: hovered_key,
             started: now,
-            deadline,
+            duration: config.hover_tab_dwell,
             sampled_at: now,
-        });
-        return Some(deadline);
+        };
+        *current = Some(timer);
+        return Some(timer.deadline());
     }
     *current = None;
     None
@@ -1125,6 +1166,10 @@ pub(crate) fn step_active_drag(
             metrics,
             &BTreeMap::new(),
         )?;
+        let viewport = DragViewport::from(&layout);
+        if drag.viewport != Some(viewport) {
+            drag.clear_target();
+        }
         let can_drag = can_drag_source(tree, policy, drag.source);
         let (mut target, mut overlay) = resolve_surface_drop(
             tree,
@@ -1153,7 +1198,7 @@ pub(crate) fn step_active_drag(
             overlay.floating_preview = Some(bounds);
             overlay.drop_allowed = true;
         }
-        drag.viewport = Some(DragViewport::from(&layout));
+        drag.viewport = Some(viewport);
         drag.target = target;
         drag.overlay = overlay;
         update_dwell_timer(

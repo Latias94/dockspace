@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::{
-    ContainerChromeKind, GuideClusterScope, LayoutMetrics, RootChrome, SolvedTree, SurfaceLayout,
-    apply_content_insets, build_solved_edge_dock, carve_edge, clamp_leaf_bounds, solve_floating,
-    solve_root_tree, tabs_geometry,
+    ContainerChromeKind, GuideClusterScope, LayoutMetrics, ResolvedGridShape, RootChrome,
+    SolvedTree, SurfaceLayout, apply_content_insets, build_solved_edge_dock, carve_edge,
+    clamp_leaf_bounds, solve_floating, solve_root_tree, tabs_geometry,
 };
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
@@ -24,6 +24,7 @@ pub(crate) struct MotionTracker {
 struct SurfaceMotion {
     last_viewport: Option<(LogicalRect, LayoutDirection)>,
     nodes: BTreeMap<NodeId, RectMotion>,
+    grid_splitters: BTreeMap<SplitterId, GridSplitterMotion>,
     edge_docks: BTreeMap<(DockSide, RootId), EdgeMotion>,
     floating: BTreeMap<FloatingId, RectMotion>,
     drop_preview: Option<RectMotion>,
@@ -34,6 +35,20 @@ struct SurfaceMotion {
 struct EdgeMotion {
     extent: RectMotion,
     open: bool,
+    grid_shapes: BTreeMap<NodeId, ResolvedGridShape>,
+}
+
+#[derive(Clone, Debug)]
+struct GridSplitterMotion {
+    shape: ResolvedGridShape,
+    before: RectMotion,
+    after: RectMotion,
+}
+
+fn grid_node(splitter: SplitterId) -> NodeId {
+    match splitter {
+        SplitterId::GridTrack { node, .. } | SplitterId::Split { node, .. } => node,
+    }
 }
 
 impl MotionTracker {
@@ -85,6 +100,9 @@ impl MotionTracker {
             // Preserve hidden sibling/drawer/floating tracks while zoomed so unzooming animates
             // smoothly back instead of flashing in 1 frame, while still pruning deleted nodes.
             motion.nodes.retain(|node, _| tree.nodes.contains_key(node));
+            motion
+                .grid_splitters
+                .retain(|&id, _| tree.nodes.contains_key(&grid_node(id)));
             motion.edge_docks.retain(|&(side, root), _| {
                 surface
                     .edge_docks
@@ -110,6 +128,9 @@ impl MotionTracker {
                 live_nodes.extend(solved.node_bounds.keys().copied());
             }
             motion.nodes.retain(|node, _| live_nodes.contains(node));
+            motion
+                .grid_splitters
+                .retain(|&id, _| live_nodes.contains(&grid_node(id)));
             motion.edge_docks.retain(|&(side, root), _| {
                 layout
                     .edge_docks
@@ -191,7 +212,11 @@ impl Animator<'_> {
                 .or_insert_with(|| EdgeMotion {
                     extent: RectMotion::new(extent),
                     open: dock.open,
+                    grid_shapes: BTreeMap::new(),
                 });
+            if let Some(solved) = &dock.tree {
+                tracker.grid_shapes.clone_from(&solved.grid_shapes);
+            }
             let sample = sample_rect(&mut tracker.extent, extent, self.transition, self.now);
             tracker.open = dock.open || (sample.is_active() && tracker.open);
             let changing = sample.is_active() || sample.rect() != extent;
@@ -213,7 +238,7 @@ impl Animator<'_> {
                     layout.bounds,
                     layout.direction,
                     self.metrics,
-                    &empty_grids,
+                    &tracker.grid_shapes,
                     &mut overflow,
                 )?;
                 dock.resize_handle = None;
@@ -247,7 +272,10 @@ impl Animator<'_> {
                     main_bounds.clamp_to(layout.bounds),
                     layout.direction,
                     self.metrics,
-                    &empty_grids,
+                    layout
+                        .main
+                        .as_ref()
+                        .map_or(&empty_grids, |tree| &tree.grid_shapes),
                     &mut overflow,
                 )?);
             }
@@ -297,7 +325,7 @@ impl Animator<'_> {
                     layout.bounds,
                     layout.direction,
                     self.metrics,
-                    &empty_grids,
+                    &floating.tree.grid_shapes,
                 )?;
                 for slot in &mut floating.resize_edges {
                     slot.operable = false;
@@ -327,6 +355,9 @@ impl Animator<'_> {
             self.motion
                 .nodes
                 .retain(|node, _| !tree.node_bounds.contains_key(node));
+            self.motion
+                .grid_splitters
+                .retain(|&id, _| !tree.grid_shapes.contains_key(&grid_node(id)));
             for splitter in &mut tree.splitters {
                 splitter.operable = false;
             }
@@ -348,6 +379,7 @@ impl Animator<'_> {
                 *bounds = sample.rect();
             }
         }
+        moving |= self.sample_grid_splitters(tree)?;
         if moving {
             // Keep visual hairlines aligned with interpolated sibling bounds (non-operable during motion)
             // instead of blacking out every 1px divider for 200ms.
@@ -405,30 +437,95 @@ impl Animator<'_> {
             tabs.content_clip = clips[&tabs.node];
         }
         for pane in &mut tree.panes {
+            let slot = if let Some(tabs) = pane.tabs_node {
+                tab_contents[&tabs]
+            } else {
+                let outer = tree.node_bounds[&pane.node];
+                let insets = self.metrics.chrome_insets(
+                    chrome.query(
+                        pane.node,
+                        ContainerChromeKind::Pane,
+                        Some(pane.item),
+                        1,
+                        false,
+                    ),
+                    self.config,
+                );
+                apply_content_insets(outer, insets)?
+            };
             if moved.contains(&pane.node) {
-                let slot = if let Some(tabs) = pane.tabs_node {
-                    tab_contents[&tabs]
-                } else {
-                    let outer = tree.node_bounds[&pane.node];
-                    let insets = self.metrics.chrome_insets(
-                        chrome.query(
-                            pane.node,
-                            ContainerChromeKind::Pane,
-                            Some(pane.item),
-                            1,
-                            false,
-                        ),
-                        self.config,
-                    );
-                    apply_content_insets(outer, insets)?
-                };
-                pane.layout_bounds = clamp_leaf_bounds(slot, self.metrics.pane_sizing(pane.item))?;
+                pane.layout_bounds = clamp_leaf_bounds(
+                    slot,
+                    self.metrics.pane_sizing(pane.item),
+                    self.config.overflow_policy,
+                )?;
             }
             // The clip also follows moving ancestors when a pane's own slot is stationary.
-            let clipped = pane.layout_bounds.clamp_to(clips[&pane.node]);
-            if pane.clip_bounds != clipped {
-                pane.clip_bounds = clipped;
+            pane.clip_bounds = pane
+                .layout_bounds
+                .clamp_to(slot.clamp_to(clips[&pane.node]));
+        }
+        Ok(moving)
+    }
+
+    fn sample_grid_splitters(&mut self, tree: &mut SolvedTree) -> Result<bool, DockError> {
+        let mut moving = false;
+        for splitter in &mut tree.splitters {
+            let SplitterId::GridTrack { node, axis, .. } = splitter.id else {
+                continue;
+            };
+            let shape = tree.grid_shapes[&node];
+            let seed = || GridSplitterMotion {
+                shape,
+                before: RectMotion::new(splitter.before_bounds),
+                after: RectMotion::new(splitter.after_bounds),
+            };
+            let track = self
+                .motion
+                .grid_splitters
+                .entry(splitter.id)
+                .or_insert_with(seed);
+            if track.shape != shape {
+                // Track indices are meaningful within the resolved shape. Rebase across reflow.
+                *track = seed();
             }
+            let before = sample_rect(
+                &mut track.before,
+                splitter.before_bounds,
+                self.transition,
+                self.now,
+            );
+            let after = sample_rect(
+                &mut track.after,
+                splitter.after_bounds,
+                self.transition,
+                self.now,
+            );
+            if !before.is_active()
+                && !after.is_active()
+                && before.rect() == splitter.before_bounds
+                && after.rect() == splitter.after_bounds
+            {
+                continue;
+            }
+            moving = true;
+            let parent = tree.node_bounds[&node];
+            let before = before.rect();
+            let after = after.rect();
+            // The static solver supplies the adjacent track rectangles even for empty cells,
+            // in physical order for both LTR and RTL.
+            splitter.draw_bounds = match axis {
+                Axis::Horizontal => {
+                    let x = before.max().x();
+                    LogicalRect::new(x, parent.y(), (after.x() - x).max(0.0), parent.height())?
+                }
+                Axis::Vertical => {
+                    let y = before.max().y();
+                    LogicalRect::new(parent.x(), y, parent.width(), (after.y() - y).max(0.0))?
+                }
+            };
+            splitter.before_bounds = before;
+            splitter.after_bounds = after;
         }
         Ok(moving)
     }
@@ -534,62 +631,7 @@ fn project_animated_splitters(
                         _ => None,
                     })
             }
-            SplitterId::GridTrack { node, axis, index } => {
-                workspace
-                    .nodes
-                    .get(&node)
-                    .and_then(|entry| match &entry.kind {
-                        NodeKind::Grid {
-                            shape, children, ..
-                        } => {
-                            let visible: Vec<NodeId> = children
-                                .iter()
-                                .copied()
-                                .filter(|cid| solved.node_bounds.contains_key(cid))
-                                .collect();
-                            let parent = solved.node_bounds.get(&node).copied().unwrap_or(clip);
-                            let resolved = super::resolve_grid_shape(*shape, visible.len(), parent);
-                            match axis {
-                                Axis::Horizontal => {
-                                    let a = *solved.node_bounds.get(visible.get(index)?)?;
-                                    let b = *solved.node_bounds.get(visible.get(index + 1)?)?;
-                                    let (left, right) =
-                                        if a.x() <= b.x() { (a, b) } else { (b, a) };
-                                    let mid_x = f64::midpoint(left.max().x(), right.x());
-                                    LogicalRect::new(
-                                        mid_x - thickness * 0.5,
-                                        parent.y(),
-                                        thickness,
-                                        parent.height(),
-                                    )
-                                    .ok()
-                                }
-                                Axis::Vertical => {
-                                    let a = *solved
-                                        .node_bounds
-                                        .get(visible.get(index.checked_mul(resolved.columns)?)?)?;
-                                    let b =
-                                        *solved
-                                            .node_bounds
-                                            .get(visible.get(
-                                                (index + 1).checked_mul(resolved.columns)?,
-                                            )?)?;
-                                    let (top, bottom) =
-                                        if a.y() <= b.y() { (a, b) } else { (b, a) };
-                                    let mid_y = f64::midpoint(top.max().y(), bottom.y());
-                                    LogicalRect::new(
-                                        parent.x(),
-                                        mid_y - thickness * 0.5,
-                                        parent.width(),
-                                        thickness,
-                                    )
-                                    .ok()
-                                }
-                            }
-                        }
-                        _ => None,
-                    })
-            }
+            SplitterId::GridTrack { .. } => Some(splitter.draw_bounds),
         };
         if let Some(draw_bounds) = projected {
             let clamped = draw_bounds.clamp_to(clip);

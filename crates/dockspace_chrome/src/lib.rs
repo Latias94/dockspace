@@ -102,9 +102,9 @@ pub struct SolvedTabItem {
     pub full_bounds: LogicalRect,
     /// Visible clipped rectangle inside the strip viewport.
     pub visible_bounds: LogicalRect,
-    /// Unclipped label text layout rectangle inside `full_bounds` (stable origin even when scrolled off the left edge).
+    /// Label layout rectangle inside `full_bounds`, with an origin that scrolls with the tab.
     pub text_layout_bounds: LogicalRect,
-    /// Viewport-clipped label text draw/clip rectangle.
+    /// Viewport-clipped label rectangle, with zero width when the label is fully clipped.
     pub text_bounds: LogicalRect,
     /// Viewport-clipped trailing slot for status or close chrome, when allocated.
     pub trailing_slot_bounds: Option<LogicalRect>,
@@ -320,17 +320,22 @@ impl SolvedTabStrip {
                 None
             };
             let pad = (horizontal_padding * 0.5).max(2.0);
+            let tab_w = full_bounds.width();
+            let text_start = pad.min(tab_w);
+            let text_end = (tab_w - pad - close_w).max(text_start);
             let text_x = match direction {
-                LayoutDirection::Ltr => full_bounds.x() + pad,
-                LayoutDirection::Rtl => full_bounds.x() + pad + close_w,
+                LayoutDirection::Ltr => full_bounds.x() + text_start,
+                LayoutDirection::Rtl => full_bounds.max().x() - text_end,
             };
-            let text_w = (full_bounds.width() - pad * 2.0 - close_w).max(0.0);
-            let text_layout_bounds =
-                LogicalRect::new(text_x, full_bounds.y(), text_w, full_bounds.height())
-                    .unwrap_or(full_bounds);
-            let text_bounds = text_layout_bounds
-                .intersect(visible_bounds)
-                .unwrap_or(visible_bounds);
+            let text_layout_bounds = LogicalRect::new(
+                text_x.clamp(full_bounds.x(), full_bounds.max().x()),
+                full_bounds.y(),
+                text_end - text_start,
+                full_bounds.height(),
+            )
+            .unwrap_or(full_bounds)
+            .clamp_to(full_bounds);
+            let text_bounds = text_layout_bounds.clamp_to(visible_bounds);
 
             tabs.push(SolvedTabItem {
                 key: member.key,
@@ -555,11 +560,14 @@ impl SolvedPopupMenu {
         let bounds = LogicalRect::new(x, y, popup_w, popup_h)
             .unwrap_or(popup_plane)
             .clamp_to(popup_plane);
+        // Reduce each inset independently to leave room for a row on tight planes.
+        let pad_x = pad.min((bounds.width() - 1.0).max(0.0) * 0.5);
+        let pad_y = pad.min((bounds.height() - row_h).max(0.0) * 0.5);
         let viewport = LogicalRect::new(
-            bounds.x() + pad.min(bounds.width() * 0.5),
-            bounds.y() + pad.min(bounds.height() * 0.5),
-            (bounds.width() - pad * 2.0).max(0.0),
-            (bounds.height() - pad * 2.0).max(0.0),
+            bounds.x() + pad_x,
+            bounds.y() + pad_y,
+            bounds.width() - pad_x * 2.0,
+            bounds.height() - pad_y * 2.0,
         )
         .unwrap_or(bounds)
         .clamp_to(bounds);
