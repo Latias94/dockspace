@@ -23,6 +23,13 @@ pub struct EguiDockStyle {
     pub tab_strip: TabStripConfig,
     /// Show quick Float and Pop Out buttons in addition to the panel actions menu.
     pub show_inline_float_buttons: bool,
+    /// Draw a four-sided accent outline around focused docked containers.
+    ///
+    /// Defaults to `false`. Docked tab groups indicate focus with a 2-point top accent
+    /// on the selected tab and focused/unfocused tab colors. Set this to `true` to add
+    /// the outline using [`Self::focused_border_color`]. Focused bare panes, tab groups
+    /// with hidden headers, and contained floating windows use that color in either mode.
+    pub show_docked_focus_border: bool,
     /// Background color of the workspace backdrop behind splits and empty surfaces.
     pub workspace_bg: Color32,
     /// Pane content background color.
@@ -91,7 +98,7 @@ impl EguiDockStyle {
                 tab_bar_height: 30.0,
                 floating_title_height: 28.0,
                 border_width: 1.0,
-                container_corner_radius: CornerRadius::same(4),
+                container_corner_radius: CornerRadius::ZERO,
                 floating_corner_radius: CornerRadius::same(8),
                 tab_strip: TabStripConfig {
                     min_tab_width: 76.0,
@@ -103,6 +110,7 @@ impl EguiDockStyle {
                     spacing: 2.0,
                 },
                 show_inline_float_buttons: false,
+                show_docked_focus_border: false,
                 workspace_bg: Color32::from_rgb(18, 20, 26),
                 pane_bg: Color32::from_rgb(24, 27, 34),
                 tab_bar_bg: Color32::from_rgb(20, 23, 30),
@@ -132,7 +140,7 @@ impl EguiDockStyle {
                 tab_bar_height: 30.0,
                 floating_title_height: 28.0,
                 border_width: 1.0,
-                container_corner_radius: CornerRadius::same(4),
+                container_corner_radius: CornerRadius::ZERO,
                 floating_corner_radius: CornerRadius::same(8),
                 tab_strip: TabStripConfig {
                     min_tab_width: 76.0,
@@ -144,6 +152,7 @@ impl EguiDockStyle {
                     spacing: 2.0,
                 },
                 show_inline_float_buttons: false,
+                show_docked_focus_border: false,
                 workspace_bg: Color32::from_rgb(232, 236, 243),
                 pane_bg: Color32::from_rgb(250, 251, 253),
                 tab_bar_bg: Color32::from_rgb(238, 241, 247),

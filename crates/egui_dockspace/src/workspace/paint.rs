@@ -1,0 +1,873 @@
+//! Shared chrome painting, action icons, and drag overlays.
+
+use super::EguiDockWorkspace;
+use super::focus::allows_workspace_interaction;
+use super::gestures::{Gesture, pointer_press};
+use crate::style::EguiDockStyle;
+use dockspace::{
+    Axis, DockSide, DropGuideButton, GuideClusterScope, LayoutDirection, LogicalPoint, LogicalRect,
+    SolvedOverlay, SurfaceLayout,
+};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
+    Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+};
+use std::hash::Hash;
+
+pub(super) const ACTION_BUTTON_WIDTH: f32 = 20.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ActionIcon {
+    Float,
+    PopOut,
+    Zoom,
+    Unzoom,
+    DockBack,
+    Close,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    Ellipsis,
+    LayoutGrid,
+    Check,
+    SplitRight,
+    SplitDown,
+    Ban,
+    PanelLeftClose,
+    PanelLeftOpen,
+    PanelRightClose,
+    PanelRightOpen,
+    PanelTopClose,
+    PanelTopOpen,
+    PanelBottomClose,
+    PanelBottomOpen,
+}
+
+impl ActionIcon {
+    pub(super) const fn panel(side: DockSide, open: bool) -> Self {
+        match (side, open) {
+            (DockSide::Left, false) => Self::PanelLeftClose,
+            (DockSide::Left, true) => Self::PanelLeftOpen,
+            (DockSide::Right, false) => Self::PanelRightClose,
+            (DockSide::Right, true) => Self::PanelRightOpen,
+            (DockSide::Top, false) => Self::PanelTopClose,
+            (DockSide::Top, true) => Self::PanelTopOpen,
+            (DockSide::Bottom, false) => Self::PanelBottomClose,
+            (DockSide::Bottom, true) => Self::PanelBottomOpen,
+        }
+    }
+}
+
+impl EguiDockWorkspace {
+    pub(super) fn render_overlay(
+        &self,
+        solved: &SurfaceLayout,
+        avail: Rect,
+        overlay: &SolvedOverlay,
+        ui: &Ui,
+        style: &EguiDockStyle,
+    ) {
+        let surface = solved.surface;
+        let clip = avail.intersect(ui.clip_rect());
+        let painter = ui
+            .ctx()
+            .layer_painter(LayerId::new(
+                Order::Tooltip,
+                self.widget_id(("overlay", surface)),
+            ))
+            .with_clip_rect(clip);
+
+        let target_painter = |floating| match floating {
+            None => Some(ui.painter_at(clip)),
+            Some(target) => solved
+                .contained
+                .iter()
+                .enumerate()
+                .find(|(_, frame)| frame.id == target && !self.is_dragged_float(frame.id))
+                .map(|(rank, frame)| {
+                    ui.ctx()
+                        .layer_painter(self.floating_layer(surface, rank, ui.layer_id()))
+                        .with_clip_rect(to_egui_rect(frame.clip_bounds, avail).intersect(clip))
+                }),
+        };
+        let preview_painter = target_painter(overlay.target_floating);
+        if let Some(preview) = overlay.drop_preview
+            && let Some(preview_painter) = preview_painter.as_ref()
+        {
+            preview_painter.rect(
+                to_egui_rect(preview, avail).shrink(1.0),
+                CornerRadius::same(4),
+                style.drop_preview_fill,
+                Stroke::new(1.5, style.accent),
+                StrokeKind::Inside,
+            );
+        }
+
+        if let Some(gap) = overlay.tab_gap
+            && let Some(strip) = self.last_tab_strips.get(&(surface, gap.tabs_node))
+            && let Some(preview_painter) = preview_painter.as_ref()
+        {
+            let next = strip.tabs.iter().find(|tab| tab.ordinal >= gap.index);
+            let last = strip.tabs.last();
+            let gap_x = match strip.direction {
+                LayoutDirection::Ltr => next
+                    .map(|tab| tab.full_bounds.x())
+                    .or_else(|| last.map(|tab| tab.full_bounds.max().x()))
+                    .unwrap_or(strip.viewport.x()),
+                LayoutDirection::Rtl => next
+                    .map(|tab| tab.full_bounds.max().x())
+                    .or_else(|| last.map(|tab| tab.full_bounds.x()))
+                    .unwrap_or(strip.viewport.max().x()),
+            };
+            let viewport = to_egui_rect(strip.viewport, avail);
+            preview_painter.rect_filled(
+                to_egui_rect(gap.header_bounds, avail),
+                CornerRadius::same(3),
+                style.accent.gamma_multiply(0.085),
+            );
+            let inset = 3.0_f32.min(viewport.width() * 0.5);
+            let hat_x =
+                (avail.min.x + gap_x as f32).clamp(viewport.min.x + inset, viewport.max.x - inset);
+            let top = Pos2::new(hat_x, viewport.min.y + 4.0);
+            let bottom = Pos2::new(hat_x, viewport.max.y - 4.0);
+            preview_painter.line_segment([top, bottom], Stroke::new(2.0, style.accent));
+            preview_painter.circle_filled(top, 2.8, style.accent);
+            preview_painter.circle_filled(bottom, 2.8, style.accent);
+        }
+
+        if let Some(float_bounds) = overlay.floating_preview {
+            let title = match &self.gesture {
+                Gesture::Drag { title, .. } if !title.is_empty() => title.as_str(),
+                _ => "Floating Panel",
+            };
+            paint_float_preview(&painter, to_egui_rect(float_bounds, avail), title, style);
+        }
+
+        for cluster in &overlay.guide_clusters {
+            let floating = cluster.root.and_then(|root| {
+                solved
+                    .contained
+                    .iter()
+                    .find(|frame| frame.root == root)
+                    .map(|frame| frame.id)
+            });
+            let Some(guide_painter) = target_painter(floating) else {
+                continue;
+            };
+            if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
+                && !cluster.buttons.is_empty()
+            {
+                let mut hull = to_egui_rect(cluster.buttons[0].bounds, avail);
+                for b in &cluster.buttons[1..] {
+                    hull = hull.union(to_egui_rect(b.bounds, avail));
+                }
+                guide_painter.rect(
+                    hull.expand(6.0),
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(
+                        style.tab_bar_bg.r(),
+                        style.tab_bar_bg.g(),
+                        style.tab_bar_bg.b(),
+                        200,
+                    ),
+                    style.border_stroke(),
+                    StrokeKind::Inside,
+                );
+            }
+            for btn in &cluster.buttons {
+                paint_guide_button(&guide_painter, avail, btn, cluster.scope, style);
+            }
+        }
+        if let Gesture::Drag { title, .. } = &self.gesture
+            && let Some(source) = self.dockspace.active_drag_source()
+            && let Some(pointer) = ui.ctx().input(|input| input.pointer.latest_pos())
+            && self.dock_point(surface, pointer, ui.ctx()).is_some()
+        {
+            let shift = ui.ctx().input(|input| input.modifiers.shift);
+            let float_mode = self.docking_with_shift != shift;
+            let can_float = self.dockspace.can_float(source).is_ok();
+            let dock_hint = if self.docking_with_shift {
+                "Hold Shift to dock"
+            } else {
+                "Release Shift to dock"
+            };
+            if overlay.drop_allowed {
+                let hint = if float_mode {
+                    format!("Floating · {dock_hint}")
+                } else if overlay.floating_preview.is_some() {
+                    "Floating · Move onto a dock target to dock".to_owned()
+                } else if can_float {
+                    if self.docking_with_shift {
+                        "Release Shift to float"
+                    } else {
+                        "Shift: Float"
+                    }
+                    .to_owned()
+                } else {
+                    "Docking".to_owned()
+                };
+                paint_drag_pill(
+                    &painter,
+                    clip,
+                    pointer,
+                    &format!("{title} · {hint}"),
+                    false,
+                    style,
+                );
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::NoDrop);
+                let hint = if float_mode && !can_float {
+                    format!("Cannot float · {dock_hint}")
+                } else {
+                    "Drop not allowed".to_owned()
+                };
+                paint_drag_pill(&painter, clip, pointer, &hint, true, style);
+            }
+        }
+    }
+}
+
+pub(super) fn logical_bounds(rect: Rect) -> LogicalRect {
+    LogicalRect::new(
+        0.0,
+        0.0,
+        f64::from(rect.width()).max(1.0),
+        f64::from(rect.height()).max(1.0),
+    )
+    .expect("valid surface bounds")
+}
+
+#[must_use]
+pub(super) fn to_egui_rect(r: LogicalRect, origin: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(origin.min.x + r.x() as f32, origin.min.y + r.y() as f32),
+        Vec2::new(r.width() as f32, r.height() as f32),
+    )
+}
+
+#[must_use]
+pub(super) fn to_egui_pos(p: LogicalPoint, origin: Rect) -> Pos2 {
+    Pos2::new(origin.min.x + p.x() as f32, origin.min.y + p.y() as f32)
+}
+
+#[must_use]
+pub(super) fn to_local_point(pos: Pos2, origin: Rect) -> LogicalPoint {
+    LogicalPoint::new(
+        f64::from(pos.x - origin.min.x),
+        f64::from(pos.y - origin.min.y),
+    )
+    .unwrap_or(LogicalPoint::ZERO)
+}
+
+pub(super) const fn top_corners(radius: CornerRadius) -> CornerRadius {
+    CornerRadius {
+        nw: radius.nw,
+        ne: radius.ne,
+        sw: 0,
+        se: 0,
+    }
+}
+
+pub(super) fn paint_divider(
+    painter: &Painter,
+    rect: Rect,
+    axis: Axis,
+    highlight: Option<f32>,
+    style: &EguiDockStyle,
+) {
+    let (length, size) = match axis {
+        Axis::Horizontal => (rect.height(), Vec2::new(1.0, rect.height())),
+        Axis::Vertical => (rect.width(), Vec2::new(rect.width(), 1.0)),
+    };
+    painter.rect_filled(
+        Rect::from_center_size(rect.center(), size),
+        CornerRadius::ZERO,
+        style.border_color,
+    );
+    if let Some(extent) = highlight {
+        let extent = extent.min(length);
+        let size = match axis {
+            Axis::Horizontal => Vec2::new(2.5, extent),
+            Axis::Vertical => Vec2::new(extent, 2.5),
+        };
+        painter.rect_filled(
+            Rect::from_center_size(rect.center(), size),
+            CornerRadius::same(2),
+            style.splitter_hover,
+        );
+    }
+}
+
+pub(super) fn paint_edge_strip(
+    painter: &Painter,
+    rect: Rect,
+    side: DockSide,
+    titles: &[String],
+    hovered: bool,
+    style: &EguiDockStyle,
+) {
+    let background = if hovered {
+        style.tab_hover_bg
+    } else {
+        style.collapsed_strip_bg
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, background);
+    let edge = match side {
+        DockSide::Left => [rect.right_top(), rect.right_bottom()],
+        DockSide::Right => [rect.left_top(), rect.left_bottom()],
+        DockSide::Top => [rect.left_bottom(), rect.right_bottom()],
+        DockSide::Bottom => [rect.left_top(), rect.right_top()],
+    };
+    painter.line_segment(edge, style.border_stroke());
+    let icon = ActionIcon::panel(side, true);
+    if matches!(side, DockSide::Top | DockSide::Bottom) {
+        let icon_center = Pos2::new((rect.min.x + 15.0).min(rect.center().x), rect.center().y);
+        paint_action_icon(painter, icon_center, icon, style.text_active);
+        painter.text(
+            Pos2::new(icon_center.x + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            titles.join("  ·  "),
+            FontId::proportional(12.0),
+            style.text_inactive,
+        );
+    } else {
+        let icon_center = Pos2::new(rect.center().x, (rect.min.y + 15.0).min(rect.center().y));
+        paint_action_icon(painter, icon_center, icon, style.text_active);
+        let width = (rect.width() - 6.0).clamp(0.0, 19.0);
+        if width < 10.0 {
+            return;
+        }
+        for (index, title) in titles.iter().enumerate() {
+            let y = icon_center.y + 24.0 + index as f32 * 22.0;
+            if y + 9.0 >= rect.max.y {
+                break;
+            }
+            let center = Pos2::new(icon_center.x, y);
+            let badge = Rect::from_center_size(center, Vec2::new(width, 18.0));
+            painter.rect_filled(badge, CornerRadius::same(4), style.tab_active_bg);
+            if let Some(initial) = title.chars().find(|character| character.is_alphanumeric()) {
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    initial.to_uppercase().to_string(),
+                    FontId::proportional(10.0),
+                    style.text_inactive,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn paint_floating_shadow(
+    painter: &Painter,
+    rect: Rect,
+    frontmost: bool,
+    style: &EguiDockStyle,
+) {
+    let elevation = if frontmost { 1.0 } else { 0.58 };
+    for (spread, offset, blur, alpha) in [
+        (7.5, 6.0, 13.0, 0.24),
+        (4.5, 4.0, 8.0, 0.33),
+        (1.5, 2.0, 4.0, 0.49),
+    ] {
+        let bounds = rect
+            .translate(Vec2::new(0.0, offset * elevation))
+            .expand(spread * elevation);
+        painter.add(
+            egui::epaint::RectShape::filled(
+                bounds,
+                style.floating_corner_radius,
+                style.floating_shadow.gamma_multiply(alpha * elevation),
+            )
+            .with_blur_width(blur * elevation),
+        );
+    }
+}
+
+fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiDockStyle) {
+    paint_floating_shadow(painter, rect, true, style);
+    painter.rect_filled(rect, style.floating_corner_radius, style.float_preview_fill);
+    let title_rect =
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().min(29.0)));
+    painter.rect_filled(
+        title_rect,
+        top_corners(style.floating_corner_radius),
+        style.floating_title_bg.gamma_multiply(0.94),
+    );
+    painter.line_segment(
+        [title_rect.left_bottom(), title_rect.right_bottom()],
+        style.border_stroke(),
+    );
+    let badge = Rect::from_center_size(
+        Pos2::new(title_rect.max.x - 29.0, title_rect.center().y),
+        Vec2::new(43.0, 17.0),
+    );
+    painter.with_clip_rect(title_rect).rect_filled(
+        badge,
+        CornerRadius::same(5),
+        style.drop_preview_fill,
+    );
+    painter.with_clip_rect(title_rect).text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        "Float",
+        FontId::proportional(11.0),
+        style.text_active,
+    );
+    let label_clip = Rect::from_min_max(
+        title_rect.min,
+        Pos2::new(badge.min.x - 5.0, title_rect.max.y),
+    );
+    painter.with_clip_rect(label_clip).text(
+        Pos2::new(title_rect.min.x + 10.0, title_rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.0),
+        style.text_active,
+    );
+    painter.rect_stroke(
+        rect,
+        style.floating_corner_radius,
+        Stroke::new(1.5, style.float_preview_stroke),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_drag_pill(
+    painter: &Painter,
+    clip: Rect,
+    cursor: Pos2,
+    label: &str,
+    invalid: bool,
+    style: &EguiDockStyle,
+) {
+    let font = FontId::proportional(12.0);
+    let text = painter.layout_no_wrap(label.to_owned(), font, style.text_active);
+    let icon_width = if invalid { 16.0 } else { 0.0 };
+    let size = Vec2::new(
+        (text.size().x + 20.0 + icon_width).min(clip.width()),
+        25.0_f32.min(clip.height()),
+    );
+    let x = (cursor.x + 15.0).min(clip.max.x - size.x).max(clip.min.x);
+    let y = if cursor.y + 20.0 + size.y <= clip.max.y {
+        cursor.y + 20.0
+    } else {
+        cursor.y - size.y - 8.0
+    };
+    let rect = Rect::from_min_size(Pos2::new(x, y.max(clip.min.y)), size);
+    let border = if invalid {
+        style.dirty_indicator_color
+    } else {
+        style.focused_border_color
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        style.tab_active_bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    if invalid {
+        paint_action_icon(
+            painter,
+            Pos2::new(rect.min.x + 12.0, rect.center().y),
+            ActionIcon::Ban,
+            border,
+        );
+    }
+    painter
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .galley(
+            Pos2::new(
+                rect.min.x + 10.0 + icon_width,
+                rect.center().y - text.size().y * 0.5,
+            ),
+            text,
+            style.text_active,
+        );
+}
+
+fn paint_guide_button(
+    painter: &Painter,
+    avail: Rect,
+    btn: &DropGuideButton,
+    scope: GuideClusterScope,
+    style: &EguiDockStyle,
+) {
+    let r = to_egui_rect(btn.bounds, avail);
+    let bg = if !btn.enabled {
+        style.guide_bg.gamma_multiply(0.63)
+    } else if btn.active {
+        style.guide_hover_bg
+    } else {
+        style.guide_bg
+    };
+    let stroke = if btn.active {
+        Stroke::new(1.5, Color32::WHITE)
+    } else {
+        Stroke::new(1.0, style.border_color)
+    };
+    painter.rect(r, CornerRadius::same(5), bg, stroke, StrokeKind::Inside);
+
+    let fg = if !btn.enabled {
+        style.text_inactive.gamma_multiply(0.55)
+    } else if btn.active {
+        Color32::WHITE
+    } else {
+        style.accent
+    };
+    if matches!(scope, GuideClusterScope::OuterRoot(_))
+        && let Some(side) = btn.physical_side
+    {
+        let outward = side_normal(side);
+        let edge = r.center() + outward * 5.7;
+        let tangent = outward.rot90() * 5.0;
+        let stroke = Stroke::new(1.5, fg);
+        painter.line_segment([edge - tangent, edge + tangent], stroke);
+        paint_arrow(painter, edge - outward * 11.0, edge - outward * 2.7, stroke);
+        return;
+    }
+    let inner = r.shrink((r.width().min(r.height()) * 0.24).clamp(4.0, 7.0));
+    painter.rect_stroke(
+        inner,
+        CornerRadius::same(2),
+        Stroke::new(1.0, fg),
+        StrokeKind::Inside,
+    );
+    let fill = match btn.physical_side {
+        None => inner.shrink(2.0),
+        Some(DockSide::Left) => {
+            Rect::from_min_max(inner.min, Pos2::new(inner.center().x, inner.max.y))
+        }
+        Some(DockSide::Right) => {
+            Rect::from_min_max(Pos2::new(inner.center().x, inner.min.y), inner.max)
+        }
+        Some(DockSide::Top) => {
+            Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.center().y))
+        }
+        Some(DockSide::Bottom) => {
+            Rect::from_min_max(Pos2::new(inner.min.x, inner.center().y), inner.max)
+        }
+    };
+    painter.rect_filled(
+        fill.intersect(inner.shrink(1.0)),
+        CornerRadius::same(1),
+        fg.gamma_multiply(0.75),
+    );
+}
+
+pub(super) fn action_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    icon: ActionIcon,
+    tooltip: &str,
+    enabled: bool,
+    style: &EguiDockStyle,
+) -> bool {
+    if !rect.is_positive() {
+        return false;
+    }
+    let enabled = enabled && allows_workspace_interaction(ui);
+    let response = ui.interact(
+        rect,
+        id.with(icon),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
+    let painter = ui.painter_at(rect);
+    let color = if enabled && (response.hovered() || response.has_focus()) {
+        painter.rect_filled(rect.shrink(2.0), CornerRadius::same(4), style.tab_hover_bg);
+        style.text_active
+    } else if !enabled {
+        style.text_inactive.gamma_multiply(0.5)
+    } else {
+        style.text_inactive
+    };
+    paint_action_icon(&painter, rect.center(), icon, color);
+    enabled
+        && response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+            .clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn press_or_keyboard_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    icon: ActionIcon,
+    label: &str,
+    enabled: bool,
+    presented_hit: Option<bool>,
+    style: &EguiDockStyle,
+) -> bool {
+    let clicked = action_button(ui, rect, id, icon, label, enabled, style);
+    let ctx = ui.ctx();
+    enabled
+        && allows_workspace_interaction(ui)
+        && (pointer_press(ctx, PointerButton::Primary).is_some_and(|pos| {
+            presented_hit.unwrap_or_else(|| {
+                rect.intersect(ui.clip_rect()).contains(pos)
+                    && ctx.layer_id_at(pos) == Some(ui.layer_id())
+            })
+        }) || (clicked
+            && !ctx.input(|input| input.pointer.button_clicked(PointerButton::Primary))))
+}
+
+fn side_normal(side: DockSide) -> Vec2 {
+    match side {
+        DockSide::Left => -Vec2::X,
+        DockSide::Right => Vec2::X,
+        DockSide::Top => -Vec2::Y,
+        DockSide::Bottom => Vec2::Y,
+    }
+}
+
+fn paint_arrow(painter: &Painter, start: Pos2, end: Pos2, stroke: Stroke) {
+    let direction = (end - start).normalized();
+    let arms = direction.rot90() * 2.1;
+    let base = end - direction * 2.6;
+    painter.line_segment([start, end], stroke);
+    painter.line_segment([base + arms, end], stroke);
+    painter.line_segment([base - arms, end], stroke);
+}
+
+fn paint_panel_icon(painter: &Painter, center: Pos2, side: DockSide, open: bool, stroke: Stroke) {
+    let normal = side_normal(side);
+    let tangent = normal.rot90();
+    let frame = Rect::from_center_size(center, Vec2::splat(12.0));
+    painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let divider = center + normal * 2.4;
+    painter.line_segment([divider - tangent * 4.7, divider + tangent * 4.7], stroke);
+    let direction = if open { -normal } else { normal };
+    let arrow = center - normal * 1.6;
+    paint_arrow(
+        painter,
+        arrow - direction * 2.3,
+        arrow + direction * 2.3,
+        stroke,
+    );
+}
+
+/// Paints crisp font-independent geometric chrome icons (zero tofu boxes on any OS/font/DPI).
+pub(super) fn paint_action_icon(painter: &Painter, c: Pos2, icon: ActionIcon, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    match icon {
+        ActionIcon::Close => {
+            let d = 3.5;
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                s,
+            );
+        }
+        ActionIcon::Float => {
+            // Two overlapping rounded frames representing contained floating window.
+            let back = Rect::from_min_max(
+                Pos2::new(c.x - 1.5, c.y - 4.5),
+                Pos2::new(c.x + 4.5, c.y + 1.5),
+            );
+            let front = Rect::from_min_max(
+                Pos2::new(c.x - 4.5, c.y - 1.5),
+                Pos2::new(c.x + 1.5, c.y + 4.5),
+            );
+            painter.rect_stroke(back, CornerRadius::same(1), s, StrokeKind::Inside);
+            painter.rect_stroke(front, CornerRadius::same(1), s, StrokeKind::Inside);
+        }
+        ActionIcon::PopOut => {
+            // Open frame with diagonal arrow pointing out top-right.
+            let x0 = c.x - 4.0;
+            let y0 = c.y - 4.0;
+            let x1 = c.x + 4.0;
+            let y1 = c.y + 4.0;
+            painter.line_segment([Pos2::new(c.x - 0.5, y0), Pos2::new(x0, y0)], s);
+            painter.line_segment([Pos2::new(x0, y0), Pos2::new(x0, y1)], s);
+            painter.line_segment([Pos2::new(x0, y1), Pos2::new(x1, y1)], s);
+            painter.line_segment([Pos2::new(x1, y1), Pos2::new(x1, c.y + 0.5)], s);
+            painter.line_segment([Pos2::new(c.x - 0.5, c.y + 0.5), Pos2::new(x1, y0)], s);
+            painter.line_segment([Pos2::new(x1 - 3.2, y0), Pos2::new(x1, y0)], s);
+            painter.line_segment([Pos2::new(x1, y0), Pos2::new(x1, y0 + 3.2)], s);
+        }
+        ActionIcon::Zoom => {
+            // Two outward corner brackets (top-right and bottom-left).
+            let d = 4.0;
+            let arm = 3.2;
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + d - arm, c.y - d),
+                    Pos2::new(c.x + d, c.y - d),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + d, c.y - d),
+                    Pos2::new(c.x + d, c.y - d + arm),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - d, c.y + d - arm),
+                    Pos2::new(c.x - d, c.y + d),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - d, c.y + d),
+                    Pos2::new(c.x - d + arm, c.y + d),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
+                s,
+            );
+        }
+        ActionIcon::Unzoom => {
+            // Compact inner square indicating restore from zoom.
+            let r = Rect::from_center_size(c, Vec2::splat(6.5));
+            painter.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(r.min.x, r.min.y + 2.0),
+                    Pos2::new(r.max.x, r.min.y + 2.0),
+                ],
+                s,
+            );
+        }
+        ActionIcon::DockBack => {
+            // Return-to-dock arrow pointing left into a sidebar frame.
+            let x0 = c.x - 4.0;
+            let x1 = c.x + 4.0;
+            painter.line_segment([Pos2::new(x0, c.y - 4.0), Pos2::new(x0, c.y + 4.0)], s);
+            painter.line_segment([Pos2::new(x1, c.y), Pos2::new(x0 + 2.0, c.y)], s);
+            painter.line_segment(
+                [Pos2::new(x0 + 4.5, c.y - 2.5), Pos2::new(x0 + 2.0, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(x0 + 4.5, c.y + 2.5), Pos2::new(x0 + 2.0, c.y)],
+                s,
+            );
+        }
+        ActionIcon::ChevronLeft => {
+            painter.line_segment(
+                [Pos2::new(c.x + 1.8, c.y - 3.2), Pos2::new(c.x - 1.8, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 1.8, c.y), Pos2::new(c.x + 1.8, c.y + 3.2)],
+                s,
+            );
+        }
+        ActionIcon::ChevronRight => {
+            painter.line_segment(
+                [Pos2::new(c.x - 1.8, c.y - 3.2), Pos2::new(c.x + 1.8, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 1.8, c.y), Pos2::new(c.x - 1.8, c.y + 3.2)],
+                s,
+            );
+        }
+        ActionIcon::ChevronDown => {
+            painter.line_segment(
+                [Pos2::new(c.x - 3.2, c.y - 1.5), Pos2::new(c.x, c.y + 1.8)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + 1.8), Pos2::new(c.x + 3.2, c.y - 1.5)],
+                s,
+            );
+        }
+        ActionIcon::Ellipsis => {
+            for offset in [-3.8, 0.0, 3.8] {
+                painter.circle_filled(c + Vec2::X * offset, 1.05, color);
+            }
+        }
+        ActionIcon::LayoutGrid => {
+            for x in [-2.8, 2.8] {
+                for y in [-2.8, 2.8] {
+                    let tile = Rect::from_center_size(c + Vec2::new(x, y), Vec2::splat(4.1));
+                    painter.rect_stroke(
+                        tile,
+                        CornerRadius::same(1),
+                        Stroke::new(1.0, color),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        ActionIcon::Check => {
+            let elbow = c + Vec2::new(-1.0, 2.6);
+            painter.line_segment([c + Vec2::new(-4.0, -0.3), elbow], s);
+            painter.line_segment([elbow, c + Vec2::new(4.2, -3.0)], s);
+        }
+        ActionIcon::SplitRight | ActionIcon::SplitDown => {
+            let frame = Rect::from_center_size(c, Vec2::new(12.0, 10.0));
+            painter.rect_stroke(frame, CornerRadius::same(1), s, StrokeKind::Inside);
+            let min = if icon == ActionIcon::SplitRight {
+                Pos2::new(c.x + 0.5, frame.min.y + 2.0)
+            } else {
+                Pos2::new(frame.min.x + 2.0, c.y + 0.5)
+            };
+            painter.rect_filled(
+                Rect::from_min_max(min, frame.max - Vec2::splat(2.0)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        ActionIcon::Ban => {
+            painter.circle_stroke(c, 4.9, s);
+            let diagonal = Vec2::splat(3.4);
+            painter.line_segment([c - diagonal, c + diagonal], s);
+        }
+        ActionIcon::PanelLeftClose | ActionIcon::PanelLeftOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Left,
+                icon == ActionIcon::PanelLeftOpen,
+                s,
+            );
+        }
+        ActionIcon::PanelRightClose | ActionIcon::PanelRightOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Right,
+                icon == ActionIcon::PanelRightOpen,
+                s,
+            );
+        }
+        ActionIcon::PanelTopClose | ActionIcon::PanelTopOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Top,
+                icon == ActionIcon::PanelTopOpen,
+                s,
+            );
+        }
+        ActionIcon::PanelBottomClose | ActionIcon::PanelBottomOpen => {
+            paint_panel_icon(
+                painter,
+                c,
+                DockSide::Bottom,
+                icon == ActionIcon::PanelBottomOpen,
+                s,
+            );
+        }
+    }
+}
