@@ -25,19 +25,19 @@ Four reference adapters live in this repository:
 
 To prevent crash-only or model-only tests from missing real desktop UX regressions (such as trapped bare panes after dragging a nested layout tab, unreachable floating titlebars after viewport shrink shocks, or occluded drag guides), this repository enforces four complementary test layers:
 
-1. **Layer 1 — Stateful core property & operability oracle** (`crates/dockspace/tests/proptests.rs`):
-   - Drives random sequences of splits, drags (explicitly covering `TabKey::Layout(_)` as well as `TabKey::Item(_)`), floats, pop-outs, dock-backs, swaps, zooms, and reloads.
+1. **Layer 1 — Stateful core property, fuzz & operability oracle** (`crates/dockspace/tests/proptests.rs`, `fuzz/fuzz_targets/fuzz_dockspace_state_machine.rs`):
+   - Drives random sequences of splits, drags (explicitly covering `TabKey::Layout(_)` as well as `TabKey::Item(_)`), floats, pop-outs, dock-backs, swaps, zooms, `split_tab`, animated frames (`solve_frame_animated`), and reloads.
    - Asserts not only memory/tree validity, but also **Interactive Operability**: no item with `Tabs` or `Floating` chrome may degrade into an un-tabbed bare `Pane` outside a `Floating` frame unless explicitly moved via low-level bare-pane APIs.
-2. **Layer 2 — Real flagship workbench & multi-surface chaos** (`crates/dockspace/tests/workbench_chaos.rs`, `crates/dockspace/tests/multiview_stress.rs`):
-   - Exercises real production workbench topologies (bare-pane nested `Compare Split` layout tabs + 2x2 shared-track `Grid` + collapsible `EdgeDock`s + contained floating frames + central anchors) across LTR/RTL and multi-seed chaos sequences (`1,440` single-surface + `1,536` 1–4 window multi-surface steps covering negative-coordinate multi-monitor tear-off, zoom × close/split/dock-back, and Schema v4 persistence round-trips).
-3. **Layer 3 — Real-event Semantic UI Monkey & Multiview UX stress per desktop adapter**:
-   - `crates/gpui_dockspace/tests/{ui_monkey,multiview_stress}.rs` (`#[gpui::test]` + `VisualTestContext`, 360 single-window monkey steps + 17 multi-window tear-off/cross-window/zoom/overflow stress journeys)
-   - `crates/gpui_kit_dockspace/tests/{ui_monkey,multiview_stress}.rs` (`#[gpui_kit::test]` on both `gpui-pre` and `gpui-fast`, 360 single-window monkey steps + 18 multi-window tear-off/cross-window/zoom/overflow stress journeys)
-   - `crates/egui_dockspace/tests/{ui_monkey,multiview_stress}.rs` (`egui::Context::run_ui` + `RawInput`, 500 single-window monkey steps + 16 immediate/native-multiview tear-off/zoom/overflow stress journeys + strict deregistered-item `PaneViewer`)
-   - Dynamically discovers live hit targets from each solved frame (tabs, close buttons, overflow strips, splitters, 4-way junctions, floating titlebars, local compass buttons, outer-root pills, context menus, collapsed EdgeDock rails) and enforces a **Universal Per-Step UX Invariant Oracle**: zero stuck gestures, zero trapped bare panes, protected/dirty item integrity, live visible focus validity, reachable floating titlebars, non-overlapping unoccluded drag guides, and replayable `(seed, direction, step)` transcripts.
-   - Any bug uncovered by a Monkey seed must be fixed in adapter/core source code with its failing seed kept permanently — never by weakening invariants.
+2. **Layer 2 — Real flagship workbench, multi-surface & mid-animation interrupt chaos** (`crates/dockspace/tests/{workbench_chaos,multiview_stress,motion_interrupt}.rs`):
+   - Exercises real production workbench topologies (bare-pane nested `Compare Split` layout tabs + 2x2 shared-track `Grid` + collapsible `EdgeDock`s + contained floating frames + central anchors) across LTR/RTL, multi-seed chaos (`1,440` single-surface + `1,536` 1–4 window multi-surface steps covering negative-coordinate multi-monitor tear-off, zoom × close/split/dock-back, and Schema v4 round-trips), and live full-motion spring retargeting (`solve_frame_animated` interrupted mid-flight every 16ms–48ms with bounded settling parity against static `solve_frame`).
+3. **Layer 3 — Real-event Semantic UI Monkey, Multiview & Motion-Interrupt stress per desktop adapter**:
+   - `crates/gpui_dockspace/tests/{ui_monkey,multiview_stress,motion_interrupt}.rs` (`#[gpui::test]` + `VisualTestContext`, 360 single-window monkey steps, 17 multi-window tear-off/cross-window/zoom/overflow stress journeys, and 4 full-motion mid-spring interrupt journeys)
+   - `crates/gpui_kit_dockspace/tests/{ui_monkey,multiview_stress,motion_interrupt}.rs` (`#[gpui_kit::test]` on both `gpui-pre` and `gpui-fast`, 360 single-window monkey steps, 18 multi-window stress journeys, and 4 full-motion mid-spring interrupt journeys)
+   - `crates/egui_dockspace/tests/{ui_monkey,multiview_stress,motion_interrupt}.rs` (`egui::Context::run_ui` + `RawInput`, 500 single-window monkey steps, 16 immediate/native-multiview stress journeys, 7 full-motion mid-spring interrupt + seeded chaos journeys, and strict deregistered-item `PaneViewer`)
+   - Dynamically discovers live hit targets from each solved frame (tabs, close buttons, overflow strips, splitters, 4-way junctions, floating titlebars, local compass buttons, outer-root pills, context menus, collapsed EdgeDock rails) and enforces a **Universal Per-Step UX Invariant Oracle**: zero stuck gestures, zero trapped bare panes, protected/dirty item integrity, live visible focus validity, reachable floating titlebars, non-overlapping unoccluded drag guides, bounded animation settling (zero infinite repaint loops), and replayable `(seed, direction, step)` transcripts.
+   - Any bug uncovered by a Monkey or motion-interrupt seed must be fixed in adapter/core source code with its failing seed kept permanently — never by weakening invariants.
 4. **Layer 4 — Live OS / multi-window & cross-platform verification**:
-   - Real Win32 DWM titlebar/viewport smoke, headless Linux/Wasm target checks, and real Apple Silicon macOS compilation and test execution.
+   - Real Win32 DWM titlebar/viewport smoke, headless Linux/Wasm target checks, `fuzz` compile/clippy verification, `integration/eframe-multiview-demo` patch/clippy verification, and real Apple Silicon macOS compilation, headless `dockspace_os` AppKit unit tests, plus main-thread Retina desktop `cargo run --locked -p dockspace_os --example macos_gui_smoke`.
 
 ## Required verification journeys
 
@@ -69,25 +69,30 @@ Every production adapter should verify the following end-to-end journeys using r
 ## Running the test suites
 
 ```sh
-# Core engine (unit, audit/consumer regressions, proptests, workbench_chaos), chrome solver, and OS bridge
+# Core engine (unit, audit/consumer regressions, proptests, workbench_chaos, multiview_stress, motion_interrupt), chrome solver, and OS bridge
 cargo nextest run --locked -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+cargo nextest run --locked -p dockspace --no-default-features
 
-# Standalone GPUI 0.3 adapter (integration + UI Monkey + multiview stress)
+# Standalone GPUI 0.3 adapter (integration + UI Monkey + multiview + motion interrupt)
 cargo nextest run --locked -p gpui_dockspace
-cargo nextest run --locked -p gpui_dockspace --test ui_monkey --test multiview_stress
+cargo nextest run --locked -p gpui_dockspace --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit adapter on default gpui-pre backend (integration + UI Monkey + multiview stress)
+# Flagship gpui-kit adapter on default gpui-pre backend
 cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview
-cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --test ui_monkey --test multiview_stress
+cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit adapter on gpui-fast backend (integration + UI Monkey + multiview stress)
+# Flagship gpui-kit adapter on gpui-fast backend (with and without native-multiview)
 cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview
-cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview --test ui_monkey --test multiview_stress
+cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support
 
-# Official egui 0.38 adapter (full features, no-default-features, UI Monkey + multiview stress)
+# Official egui 0.38 adapter (full features, no-default-features, UI Monkey + multiview + motion interrupt)
 cargo nextest run --locked -p egui_dockspace --all-features
-cargo nextest run --locked -p egui_dockspace --all-features --test ui_monkey --test multiview_stress
+cargo nextest run --locked -p egui_dockspace --all-features --test ui_monkey --test multiview_stress --test motion_interrupt
 cargo nextest run --locked -p egui_dockspace --no-default-features
+
+# Fuzz target compile/lint gate & macOS AppKit main-thread GUI smoke (on macOS desktop)
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+cargo run --locked -p dockspace_os --example macos_gui_smoke
 
 # Standalone desktop & TUI demos
 cargo nextest run --locked --manifest-path integration/gpui-demo/Cargo.toml
