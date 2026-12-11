@@ -331,7 +331,7 @@ impl DockWorkspace {
                 title,
             } => {
                 if self.is_pop_out(surface) {
-                    let title = title.map_or_else(|| self.labels.window.clone(), Into::into);
+                    let title = self.pop_out_title(surface, title, cx);
                     self.reserve_window(surface, title, placement, None, cx);
                 }
             }
@@ -400,11 +400,11 @@ impl DockWorkspace {
                 });
             }
             DockEffect::UpdateSurfaceTitle { surface, title } => {
-                let title = title.map_or_else(|| self.labels.window.clone(), Into::into);
+                let title = self.pop_out_title(surface, title, cx);
                 self.change_window(surface, cx, |slot| slot.title = title);
             }
             DockEffect::ActivateSurface { surface } => {
-                self.change_window(surface, cx, |slot| slot.activate = true);
+                self.activate_surface_window(surface, cx);
             }
             DockEffect::FocusItem { surface, item } => {
                 if let Some(location) = self
@@ -431,6 +431,31 @@ impl DockWorkspace {
                     });
                 }
             }
+        }
+    }
+
+    fn pop_out_title(&self, surface: SurfaceId, title: Option<String>, cx: &App) -> SharedString {
+        if let Some(title) = title {
+            return title.into();
+        }
+        if let Some(root) = self.core.main_root(surface)
+            && let [item] = self.core.items_in_root(root).as_slice()
+            && let Some(panel) = self.panel(*item)
+        {
+            return panel.title(cx);
+        }
+        self.labels.window.clone()
+    }
+
+    pub(crate) fn activate_surface_window(&mut self, surface: SurfaceId, cx: &mut Context<Self>) {
+        if surface == self.core.primary_surface() {
+            if let Some(handle) = self.surface_window_handle(surface) {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+        } else {
+            self.change_window(surface, cx, |slot| slot.activate = true);
         }
     }
 
@@ -698,17 +723,31 @@ fn launch_window(
         } else {
             let close = workspace.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                close
-                    .update(cx, |ws, cx| {
-                        if ws.window_stamp(window) == Some(stamp) {
-                            let _ = ws.request_close(
-                                dockspace::CloseScope::Surface(stamp.surface),
-                                window,
-                                cx,
-                            );
-                        }
+                if close
+                    .upgrade()
+                    .is_none_or(|ws| ws.read(cx).window_stamp(window) != Some(stamp))
+                {
+                    return true;
+                }
+                // An immediate approval can destroy the window. Let the platform close
+                // callback return before committing a request that may retire its own window.
+                let close = close.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = cx.update(|window, cx| {
+                            let _ = close.update(cx, |ws, cx| {
+                                if ws.window_stamp(window) == Some(stamp) {
+                                    let _ = ws.request_close(
+                                        dockspace::CloseScope::Surface(stamp.surface),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        });
                     })
-                    .is_err()
+                    .detach();
+                false
             });
             let root = cx.new(|cx| DockSurfaceView::for_instance(workspace, stamp, cx));
             if let Some(customizer) = customizer {

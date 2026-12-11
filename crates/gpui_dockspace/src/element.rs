@@ -317,7 +317,7 @@ pub(crate) struct Painting {
     children: Vec<Mounted>,
     resize: Vec<(ResizeControl, Hitbox)>,
     floats: Vec<(FloatingId, Hitbox)>,
-    panes: Vec<(NodeId, Hitbox)>,
+    panes: Vec<(NodeId, ItemId, Hitbox)>,
     popup: Option<(Bounds<Pixels>, f64)>,
     valid: bool,
     animation: bool,
@@ -514,7 +514,7 @@ impl Painter<'_> {
                 })
                 .unwrap_or(pane.node);
             let hitbox = self.hitbox(clip, HitboxBehavior::Normal);
-            self.painting.panes.push((focus_node, hitbox));
+            self.painting.panes.push((focus_node, pane.item, hitbox));
         }
         for splitter in &tree.splitters {
             if splitter.operable
@@ -935,7 +935,7 @@ impl Painter<'_> {
         let font_size = self.skin.tab_text_size();
         let (offset, reveal) = self
             .workspace
-            .update(self.cx, |ws, _| ws.tab_scroll(tabs.node, tabs.selected));
+            .update(self.cx, |ws, _| ws.tab_scroll(tabs.node, &tabs.members));
         let direction = self.direction;
         let solve = |bounds, offset| {
             SolvedTabStrip::solve(
@@ -1636,12 +1636,20 @@ impl DockspaceElement {
                     return ws.begin_resize(stamp, control, event, cx).is_ok();
                 }
                 if matches!(event.button, MouseButton::Left | MouseButton::Right) {
-                    if let Some((node, _)) = panes
+                    if let Some((node, item, _)) = panes
                         .iter()
                         .rev()
-                        .find(|(_, hit)| hit.is_hovered_at(event.position, window))
+                        .find(|(_, _, hit)| hit.is_hovered_at(event.position, window))
                     {
-                        focus_surface_if_needed(ws, stamp, window, cx);
+                        if ws
+                            .focused_item(window, cx)
+                            .is_some_and(|focused| focused != *item)
+                            && let Some(frame) = ws.mounted_frame(stamp, window)
+                        {
+                            frame.focus.focus(window, cx);
+                        } else {
+                            focus_surface_if_needed(ws, stamp, window, cx);
+                        }
                         ws.focus_node(stamp.surface, *node, cx);
                     }
                     if let Some((floating, _)) = floats
