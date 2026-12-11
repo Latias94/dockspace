@@ -441,7 +441,18 @@ pub(crate) fn resolve_surface_drop(
             affinity && can_split_node(tree, policy, node),
         )
     });
+    let over_dockable_grid_cell = hovered_container.is_some_and(|(_, node, _, allow_center, _)| {
+        allow_center
+            && matches!(
+                tree.nodes.get(&node).map(|node| &node.kind),
+                Some(NodeKind::Grid { .. })
+            )
+    });
     let outer = layout.main.as_ref().and_then(|main| {
+        // The grid cell owns its entire visible drop area, including any overlapping root guides.
+        if over_dockable_grid_cell {
+            return None;
+        }
         let root = tree.surfaces.get(&layout.surface)?.main_root?;
         let solved_root = main
             .tabs
@@ -741,6 +752,18 @@ fn find_leaf_in_tree(
     if let Some(found) = candidates.pop() {
         return Some(found);
     }
+    if let Some(cell) =
+        solved.empty_grid_cells.iter().rev().find(|cell| {
+            cell.bounds.contains(point) && !is_self_drop_node(tree, excluded, cell.grid)
+        })
+    {
+        return Some((
+            cell.root,
+            cell.grid,
+            cell.bounds,
+            can_drop_at_center(tree, policy, cell.grid),
+        ));
+    }
     // If the pointer rests on an internal splitter seam inside an active layout tab, keep the
     // compass anchored on the nearest reachable child leaf rather than flashing the parent wrapper.
     active_layout_subtrees
@@ -839,13 +862,18 @@ pub(crate) fn tab_header_enabled(
 }
 
 pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
+    let kind = tree.nodes.get(&node).map(|n| &n.kind);
+    if let Some(NodeKind::Grid {
+        shape, children, ..
+    }) = kind
+    {
+        return policy.allow_docking && !policy.locked && shape.has_room(children.len());
+    }
     if !policy.allow_tab_merge {
         return false;
     }
-    if matches!(
-        tree.nodes.get(&node).map(|n| &n.kind),
-        Some(NodeKind::Tabs { central: true, .. })
-    ) && !policy.allow_central_center_drop
+    if matches!(kind, Some(NodeKind::Tabs { central: true, .. }))
+        && !policy.allow_central_center_drop
     {
         return false;
     }
@@ -867,7 +895,12 @@ pub(crate) fn can_drop_into_tab_gap(
 }
 
 pub(crate) fn can_split_node(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {
-    if !policy.allow_split {
+    if !policy.allow_split
+        || matches!(
+            tree.nodes.get(&node).map(|n| &n.kind),
+            Some(NodeKind::Grid { .. })
+        )
+    {
         return false;
     }
     active_node_item(tree, node).is_none_or(|item| policy.can_split_item(item))

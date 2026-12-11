@@ -25,7 +25,10 @@ pub enum RootAllocation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum GridShape {
-    /// Explicit nonzero `(rows, columns)` dimensions; unused tail cells remain empty.
+    /// Explicit nonzero `(rows, columns)` dimensions with shared tracks in a full grid.
+    /// Sparse grids compact in row order, retaining shared tracks when the surviving cells
+    /// form a rectangle of at least two rows and two columns. Otherwise, nonempty rows
+    /// become horizontal splits where needed and stack vertically. A sole child is unwrapped.
     Fixed {
         /// Number of horizontal rows.
         rows: NonZeroUsize,
@@ -34,6 +37,15 @@ pub enum GridShape {
     },
     /// Automatically resolve balanced `(rows, columns)` from child count and available aspect ratio.
     Auto,
+}
+
+impl GridShape {
+    pub(crate) fn has_room(self, child_count: usize) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Fixed { rows, columns } => child_count < rows.get().saturating_mul(columns.get()),
+        }
+    }
 }
 
 /// One direct child declared inside a composed [`DockNode::Tabs`].

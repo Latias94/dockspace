@@ -727,10 +727,11 @@ fn animated_sparse_grid_keeps_its_true_track_boundaries() {
         (Axis::Vertical, fixed_grid(3, 1)),
     ] {
         for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
-            let grid = DockNode::grid(shape, [pane(1), pane(2)]).unwrap();
+            let grid = DockNode::grid(shape, [pane(1), pane(2), pane(4)]).unwrap();
             let split = DockNode::equal_split(axis, [grid, pane(3)]).unwrap();
             let mut ds =
                 Dockspace::from_layout(DockLayout::single(split), DockPolicy::new()).unwrap();
+            ds.set_item_visibility(item(4), false).unwrap();
             let bounds = rect(900.0, 900.0);
             let frame = |ds: &mut Dockspace, ms| {
                 ds.solve_frame_animated(
@@ -750,6 +751,13 @@ fn animated_sparse_grid_keeps_its_true_track_boundaries() {
                 .solve(MAIN_SURFACE, bounds, direction, &DefaultMetrics)
                 .unwrap();
             assert!(start.motion_active && moving.motion_active);
+            assert_eq!(
+                before
+                    .all_splitters()
+                    .filter(|s| matches!(s.id, SplitterId::GridTrack { .. }))
+                    .count(),
+                2
+            );
             for initial in before
                 .all_splitters()
                 .filter(|s| matches!(s.id, SplitterId::GridTrack { .. }))

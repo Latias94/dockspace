@@ -909,7 +909,7 @@ impl Dockspace {
         if zoomed_node.is_some_and(|node| self.tree.node_contains_node(tabs_node, node)) {
             self.commit_dock_edit_revealing_payload(staged, surface, focus_item.as_slice())?;
         } else {
-            self.commit_structural_edit(staged);
+            self.commit_structural_edit(staged)?;
         }
         self.bump_layout_version();
         if let Some(item) = focus_item {
@@ -918,7 +918,8 @@ impl Dockspace {
         Ok(true)
     }
 
-    /// Inserts a brand-new `item` into an existing target node (`Tabs` or `Pane`) at `zone` (or `tab_index`).
+    /// Inserts a brand-new `item` at `zone` in an existing target node, or at `tab_index` in `Tabs`.
+    /// A center insertion into a grid adds a new tabbed cell if the grid has room.
     pub fn add_item(
         &mut self,
         item: ItemId,
@@ -928,7 +929,7 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_into_target(pane_node, None, target_node, zone, tab_index, true, true)?;
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.bump_layout_version();
         Ok(())
     }
@@ -942,7 +943,7 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_at_root_edge(pane_node, None, root, side, true)?;
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.bump_layout_version();
         Ok(())
     }
@@ -992,7 +993,7 @@ impl Dockspace {
         }
         let mut staged = self.committed_tree_clone();
         staged.swap_nodes(a, b)?;
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.bump_layout_version();
         Ok(())
     }
@@ -1033,7 +1034,7 @@ impl Dockspace {
             let moved_items = collect_source_items(&self.tree, source);
             self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
         } else {
-            self.commit_structural_edit(staged);
+            self.commit_structural_edit(staged)?;
         }
         self.bump_layout_version();
         Ok(())
@@ -1058,7 +1059,7 @@ impl Dockspace {
             ));
         }
         staged.install_main_root(surface, tabs_id, None)?;
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.effects.push(DockEffect::FocusItem { surface, item });
         self.bump_layout_version();
         Ok(tabs_id)
@@ -1076,7 +1077,7 @@ impl Dockspace {
         staged.persistent_surface(surface)?;
         let bounds = self.clamped_floating_bounds(surface, bounds)?;
         let floating = staged.install_floating(surface, tabs_id, bounds, title)?;
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
@@ -1138,7 +1139,7 @@ impl Dockspace {
         } else {
             self.tree.hidden_items.insert(item);
         }
-        let report = self.tree.normalize();
+        let report = self.tree.normalize()?;
         self.emit_normalize_report(report);
         self.discard_drop_target(loc.surface);
         if !visible
@@ -1226,7 +1227,7 @@ impl Dockspace {
                 },
             );
         }
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.bump_layout_version();
         Ok(())
     }
@@ -1515,7 +1516,7 @@ impl Dockspace {
                 viewport_placement: preferred_placement,
             },
         );
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         self.events.push(DockEvent::SurfaceOpened {
             surface: surface_id,
         });
@@ -1660,7 +1661,7 @@ impl Dockspace {
         }
         destination.contained.extend(failed.contained);
         staged.surfaces.insert(primary, destination);
-        let mut report = staged.normalize();
+        let mut report = staged.normalize()?;
         report.retired_surfaces.push(failed_surface);
         self.commit_tree(staged);
         self.emit_normalize_report(report);
@@ -1790,7 +1791,7 @@ impl Dockspace {
         for &item in items {
             staged.remove_item(item)?;
         }
-        self.commit_structural_edit(staged);
+        self.commit_structural_edit(staged)?;
         let items = items.to_vec();
         self.events.push(DockEvent::ItemsClosed {
             items: items.clone(),
@@ -2534,7 +2535,7 @@ impl Dockspace {
                     staged.ensure_dockable_split_child(payload, title.clone())?
                 };
                 staged.install_main_root(surface, placed, title)?;
-                self.commit_structural_edit(staged);
+                self.commit_structural_edit(staged)?;
                 self.bump_layout_version();
                 Ok(DragCommitOutcome::Docked)
             }
@@ -2766,10 +2767,11 @@ impl Dockspace {
         self.tree = staged;
     }
 
-    fn commit_structural_edit(&mut self, mut staged: WorkspaceTree) {
-        let report = staged.normalize();
+    fn commit_structural_edit(&mut self, mut staged: WorkspaceTree) -> Result<(), DockError> {
+        let report = staged.normalize()?;
         self.commit_tree(staged);
         self.emit_normalize_report(report);
+        Ok(())
     }
 
     fn commit_dock_edit_revealing_payload(
@@ -2782,7 +2784,7 @@ impl Dockspace {
             .surfaces
             .get_mut(&surface)
             .is_some_and(|target| target.zoomed.take().is_some());
-        let report = staged.normalize();
+        let report = staged.normalize()?;
         let mut visible = None;
         for &item in moved_items {
             if let Some(loc) = staged.item_location(item) {
@@ -2905,14 +2907,20 @@ impl Dockspace {
             .node;
         let anchor = find_central_tabs(&self.tree, main_node).unwrap_or(main_node);
         self.validate_class_affinity(source, anchor)?;
-        if matches!(
-            self.tree.nodes.get(&anchor).map(|n| &n.kind),
-            Some(NodeKind::Tabs { .. })
-        ) && self.validate_center_drop(anchor).is_ok()
+        let anchor_kind = self.tree.nodes.get(&anchor).map(|n| &n.kind);
+        if matches!(anchor_kind, Some(NodeKind::Tabs { .. }))
+            && self.validate_center_drop(anchor).is_ok()
         {
             return Ok(Some((anchor, DropZone::Center)));
         }
-        self.validate_split_drop(anchor)?;
+        if matches!(anchor_kind, Some(NodeKind::Grid { .. })) {
+            // Automatic dock-back can split the whole grid root at its outer edge.
+            if !can_split_root(&self.tree, &self.policy, root) {
+                return Err(DockError::PolicyRejected("policy forbids split drop"));
+            }
+        } else {
+            self.validate_split_drop(anchor)?;
+        }
         Ok(Some((anchor, DropZone::Right)))
     }
 
@@ -3061,7 +3069,7 @@ impl Dockspace {
             let moved_items = collect_source_items(&self.tree, source);
             self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
         } else {
-            self.commit_structural_edit(staged);
+            self.commit_structural_edit(staged)?;
         }
         self.bump_layout_version();
         Ok(DragCommitOutcome::Docked)
@@ -3093,10 +3101,10 @@ impl Dockspace {
     fn validate_center_drop(&self, node: NodeId) -> Result<(), DockError> {
         if !matches!(
             self.tree.nodes.get(&node).map(|n| &n.kind),
-            Some(NodeKind::Pane { .. } | NodeKind::Tabs { .. })
+            Some(NodeKind::Pane { .. } | NodeKind::Tabs { .. } | NodeKind::Grid { .. })
         ) {
             return Err(DockError::InvalidMove(
-                "center drop requires a Tabs or Pane target",
+                "center drop requires a Tabs, Pane, or Grid target",
             ));
         }
         if !crate::interaction::can_drop_at_center(&self.tree, &self.policy, node) {

@@ -418,6 +418,13 @@ pub struct SolvedJunction {
     pub operable: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SolvedGridEmptyCell {
+    pub(crate) root: RootId,
+    pub(crate) grid: NodeId,
+    pub(crate) bounds: LogicalRect,
+}
+
 /// Solved geometry for one root subtree (main area, edge dock, or floating root).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolvedTree {
@@ -435,6 +442,7 @@ pub struct SolvedTree {
     pub node_bounds: BTreeMap<NodeId, LogicalRect>,
     /// Resolved grid shapes for every active `Grid` node.
     pub grid_shapes: BTreeMap<NodeId, ResolvedGridShape>,
+    pub(crate) empty_grid_cells: Vec<SolvedGridEmptyCell>,
 }
 
 /// Solved layout for one collapsible edge drawer.
@@ -2424,19 +2432,20 @@ fn solve_node(
                 &mut out.splitters,
             )?;
 
-            for (idx, cid) in children.iter().enumerate() {
+            let capacity = resolved.rows.saturating_mul(resolved.columns);
+            let cell_bounds = |idx: usize| {
+                let row = row_rects[idx / resolved.columns];
+                let col = col_rects[idx % resolved.columns];
+                LogicalRect::from_min_max(
+                    LogicalPoint::new(col.x(), row.y())?,
+                    LogicalPoint::new(col.max().x(), row.max().y())?,
+                )
+            };
+            for (idx, cid) in children.iter().take(capacity).enumerate() {
                 if !tree.is_node_visible(*cid) {
                     continue;
                 }
-                let r = idx / resolved.columns;
-                let c = idx % resolved.columns;
-                if r >= resolved.rows {
-                    break;
-                }
-                let cell = LogicalRect::from_min_max(
-                    LogicalPoint::new(col_rects[c].x(), row_rects[r].y())?,
-                    LogicalPoint::new(col_rects[c].max().x(), row_rects[r].max().y())?,
-                )?;
+                let cell = cell_bounds(idx)?;
                 solve_node(
                     tree,
                     policy,
@@ -2453,6 +2462,15 @@ fn solve_node(
                     out,
                     overflowed,
                 )?;
+            }
+            for idx in children.len()..capacity {
+                if let Some(bounds) = cell_bounds(idx)?.intersect(clip) {
+                    out.empty_grid_cells.push(SolvedGridEmptyCell {
+                        root: root_id,
+                        grid: node_id,
+                        bounds,
+                    });
+                }
             }
         }
     }
