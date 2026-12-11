@@ -111,6 +111,16 @@ impl Render for DockSurfaceView {
                     }
                 });
             });
+            let restore_focus = cx.on_focus_lost(window, |this, window, cx| {
+                if window
+                    .focused(cx)
+                    .is_some_and(|focus| !focus.is_rendered(window))
+                    && let Some(target) = window.focus_lost_restore_target(cx)
+                    && this.focus.contains(&target, window)
+                {
+                    target.focus(window, cx);
+                }
+            });
             #[cfg(feature = "native-multiview")]
             let appearance = Some(cx.observe_window_appearance(window, |this, window, cx| {
                 crate::multiview_bridge::sync_dark_titlebar(
@@ -122,7 +132,7 @@ impl Render for DockSurfaceView {
             let appearance = None;
             self.window_observers = Some((
                 id,
-                [activation, visibility, bounds, focus]
+                [activation, visibility, bounds, focus, restore_focus]
                     .into_iter()
                     .chain(appearance)
                     .collect(),

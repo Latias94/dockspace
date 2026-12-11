@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +7,7 @@ use dockspace::{
     CloseToken, ContainerChromeKind, ContainerChromeQuery, DesktopDragInput, DockError, DockEvent,
     DockLayout, Dockspace, DragSource, FloatingChromeQuery, FloatingId, ItemId, LayoutConfig,
     LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId,
-    SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
+    SurfaceKind, SurfaceLayout, TabKey, TabMemberInfo, ZoomTarget,
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Keystroke, Pixels,
@@ -64,6 +64,12 @@ impl LayoutMetrics for Metrics<'_> {
     }
 }
 
+#[derive(Default)]
+struct TabScroll {
+    offset: f64,
+    selection: Option<(TabKey, usize)>,
+}
+
 /// The GPUI host for a single [`Dockspace`], shared by its primary and pop-out surfaces.
 ///
 /// Subscribe to [`DockEvent`] to observe layout edits and recorded native viewport changes.
@@ -92,7 +98,7 @@ pub struct DockWorkspace {
     drag_scroll_task: Option<Task<()>>,
     close_handler: Option<CloseHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
-    scroll: BTreeMap<NodeId, (f64, Option<TabKey>)>,
+    scroll: BTreeMap<NodeId, TabScroll>,
     started_at: Instant,
     #[cfg(feature = "motion")]
     motion: Option<(dockspace::MotionSettings, dockspace::MotionPreference)>,
@@ -175,6 +181,12 @@ impl DockWorkspace {
 
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
+        for surface in self.core.surfaces() {
+            // An empty Central anchor stays valid in core even after its last tab leaves.
+            if self.core.can_unzoom(surface) && self.core.active_items(surface).is_empty() {
+                let _ = self.core.unzoom(surface);
+            }
+        }
         for effect in self.core.drain_effects() {
             self.apply_effect(effect, cx);
         }
@@ -493,7 +505,33 @@ impl DockWorkspace {
         surface: SurfaceId,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
-        self.edit(cx, |core| core.dock_back_to_primary(surface))
+        let returning: BTreeSet<_> = self
+            .core
+            .main_root(surface)
+            .map(DragSource::Root)
+            .into_iter()
+            .flat_map(|source| self.source_items(source))
+            .collect();
+        self.core.dock_back_to_primary(surface)?;
+        let primary = self.core.primary_surface();
+        let active_return = |core: &Dockspace| {
+            core.active_items(primary)
+                .into_iter()
+                .find(|item| returning.contains(item))
+        };
+        let item = match active_return(&self.core) {
+            None if self.core.can_unzoom(primary) => {
+                let _ = self.core.unzoom(primary);
+                active_return(&self.core)
+            }
+            item => item,
+        };
+        if let Some(item) = item {
+            let _ = self.core.activate_item(item);
+        }
+        self.flush_effects(cx);
+        self.activate_surface_window(primary, cx);
+        Ok(())
     }
 
     /// Docks a contained frame back into its surface's main tree.
@@ -752,10 +790,10 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_zoom(&self, surface: SurfaceId, node: NodeId, cx: &App) -> bool {
-        self.core.can_zoom(surface, ZoomTarget::Node(node)).is_ok()
-            && self
-                .core
-                .items_in_node(node)
+        let items = self.core.items_in_node(node);
+        !items.is_empty()
+            && self.core.can_zoom(surface, ZoomTarget::Node(node)).is_ok()
+            && items
                 .iter()
                 .all(|item| self.panels.get(item).is_none_or(|panel| panel.zoomable(cx)))
     }
@@ -804,7 +842,7 @@ impl DockWorkspace {
         limit: f64,
         cx: &mut Context<Self>,
     ) {
-        let current = &mut self.scroll.entry(node).or_default().0;
+        let current = &mut self.scroll.entry(node).or_default().offset;
         let offset = (*current + delta).clamp(0.0, limit);
         if (*current - offset).abs() > f64::EPSILON {
             *current = offset;
@@ -812,19 +850,25 @@ impl DockWorkspace {
         }
     }
 
-    pub(crate) fn tab_scroll(&mut self, node: NodeId, selected: Option<TabKey>) -> (f64, bool) {
-        let (offset, last_selection) = self.scroll.entry(node).or_default();
-        let reveal = *last_selection != selected;
-        *last_selection = selected;
-        (*offset, reveal)
+    pub(crate) fn tab_scroll(&mut self, node: NodeId, members: &[TabMemberInfo]) -> (f64, bool) {
+        // Closing or reordering preceding tabs can move a selection without changing its key.
+        let selection = members
+            .iter()
+            .filter(|tab| tab.visible)
+            .enumerate()
+            .find_map(|(index, tab)| tab.selected.then_some((tab.key, index)));
+        let scroll = self.scroll.entry(node).or_default();
+        let reveal = scroll.selection != selection;
+        scroll.selection = selection;
+        (scroll.offset, reveal)
     }
 
     pub(crate) fn sync_scroll(&mut self, node: NodeId, offset: f64) {
-        self.scroll.entry(node).or_default().0 = offset;
+        self.scroll.entry(node).or_default().offset = offset;
     }
 
     pub(crate) fn reveal_selected_tab(&mut self, node: NodeId) {
-        self.scroll.entry(node).or_default().1 = None;
+        self.scroll.entry(node).or_default().selection = None;
     }
 
     pub(crate) fn frame(&self, stamp: Stamp) -> Option<&FrameGeometry> {

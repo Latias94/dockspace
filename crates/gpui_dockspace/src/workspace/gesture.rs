@@ -559,7 +559,7 @@ impl DockWorkspace {
                 Gesture::Armed { .. } => false,
                 Gesture::Drag(_) => {
                     self.update_drag(stamp, event.position, event.modifiers, window, cx);
-                    let _ = self.core.commit_drag();
+                    self.commit_pointer_drop(stamp, cx);
                     true
                 }
                 Gesture::Resize { .. } => {
@@ -598,6 +598,32 @@ impl DockWorkspace {
         }
         self.clear_external_hover(stamp, cx);
         false
+    }
+
+    fn commit_pointer_drop(&mut self, origin: Stamp, cx: &mut Context<Self>) {
+        let destination = self
+            .hover
+            .map(|hover| hover.stamp.surface)
+            .filter(|&surface| surface != origin.surface);
+        let moved = destination
+            .and_then(|_| self.core.active_drag_source())
+            .map(|source| self.source_items(source));
+        let result = self.core.commit_drag();
+        if let Some(destination) = destination
+            && matches!(
+                result,
+                Ok(dockspace::DragCommitOutcome::Docked | dockspace::DragCommitOutcome::Floated(_))
+            )
+        {
+            if let Some(item) = moved.into_iter().flatten().find(|&item| {
+                self.core
+                    .item_location(item)
+                    .is_some_and(|location| location.surface == destination && location.active)
+            }) {
+                let _ = self.core.activate_item(item);
+            }
+            self.activate_surface_window(destination, cx);
+        }
     }
 
     fn update_drag(
