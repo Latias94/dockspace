@@ -21,7 +21,7 @@ use crate::interaction::{
     DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
     can_drop_into_tab_gap, can_float_source, can_split_root, clamp_floating_bounds,
     collect_source_items, constrain_floating_position, drag_local_sample, resolve_surface_drop,
-    step_active_drag, to_external_target, update_dwell_timer,
+    step_active_drag, tab_header_enabled, to_external_target, update_dwell_timer,
 };
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, SolvedOverlay, SurfaceLayout, solve_surface,
@@ -503,7 +503,7 @@ impl Dockspace {
         self.live_drag_dwell()
             .into_iter()
             .chain(self.live_external_dwell())
-            .map(|(_, timer)| timer.deadline)
+            .map(|(_, timer)| timer.deadline())
             .min()
     }
 
@@ -625,6 +625,23 @@ impl Dockspace {
         }) {
             self.external_drag = None;
         }
+        let gap_is_clipped = |overlay: &SolvedOverlay| {
+            overlay
+                .tab_gap
+                .is_some_and(|gap| !layout.has_visible_tab_header(gap.tabs_node))
+        };
+        if let Some(drag) = &mut self.active_drag
+            && drag.viewport == Some(viewport)
+            && gap_is_clipped(&drag.overlay)
+        {
+            drag.invalidate_target();
+        }
+        if let Some(drag) = &mut self.external_drag
+            && drag.viewport == viewport
+            && gap_is_clipped(&drag.overlay)
+        {
+            drag.invalidate_target();
+        }
         self.prune_dwell_timers(Some(layout));
     }
 
@@ -664,9 +681,25 @@ impl Dockspace {
         } else {
             return None;
         };
+        if let Some(gap) = &mut overlay.tab_gap {
+            if !layout.has_visible_tab_header(gap.tabs_node) {
+                return Some(SolvedOverlay {
+                    drop_allowed: false,
+                    is_external_drag: overlay.is_external_drag,
+                    ..SolvedOverlay::default()
+                });
+            }
+            if let Some(header) = layout
+                .all_tabs()
+                .find(|tabs| tabs.node == gap.tabs_node)
+                .and_then(|tabs| tabs.header_bounds)
+            {
+                gap.header_bounds = header;
+            }
+        }
         overlay.hovered_tab_dwell = dwell
             .filter(|(_, timer)| layout.has_visible_tab_header(timer.tabs_node))
-            .map(|(_, timer)| timer.indicator(self.config.hover_tab_dwell));
+            .map(|(_, timer)| timer.indicator());
         Some(overlay)
     }
 
@@ -708,7 +741,7 @@ impl Dockspace {
         if visible.is_empty() {
             return Ok(None);
         }
-        let current = children.get(*selected).map(|entry| entry.key);
+        let current = self.tree.active_tab_key(children, *selected);
         let index = visible
             .iter()
             .position(|&key| Some(key) == current)
@@ -730,18 +763,20 @@ impl Dockspace {
         emit_focus: bool,
     ) -> Result<bool, DockError> {
         let changed = self.tree.select_tab(tabs_node, key)?;
-        if changed {
-            self.restore_blank_zoom_for_node(tabs_node);
+        if changed && let Some((surface, _)) = self.tree.find_surface_and_root_of_node(tabs_node) {
+            if self
+                .zoomed(surface)
+                .is_some_and(|target| !self.tree.zoom_target_is_valid(surface, target))
+            {
+                self.clear_zoom(surface);
+            } else {
+                // A dwell activates the contents below an accepted gap, so the pointer can
+                // still be over the same header after the transition.
+                self.revalidate_drag_targets(surface, (!emit_focus).then_some(tabs_node));
+            }
         }
-        if emit_focus
-            && let Some(item) = self.active_tab_item(key)
-            && let Some(loc) = self.tree.item_location(item)
-            && loc.active
-        {
-            self.effects.push(DockEffect::FocusItem {
-                surface: loc.surface,
-                item,
-            });
+        if emit_focus && let Some(item) = self.active_tab_item(key) {
+            self.request_focus_if_active(item);
         }
         if changed {
             self.events.push(DockEvent::TabSelected {
@@ -765,17 +800,18 @@ impl Dockspace {
     }
 
     /// Atomically activates every enclosing layout tab (and opens any collapsed edge dock) for `item`.
+    /// Exits zoom on the owning surface when it excludes `item`.
     pub fn activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
-        let changed = self.tree.activate_item(item)?;
+        let mut changed = self.tree.activate_item(item)?;
         if let Some(loc) = self.tree.item_location(item) {
-            if changed {
-                self.restore_blank_zoom_for_node(loc.node);
+            if !loc.active {
+                changed |= self.clear_zoom(loc.surface);
             }
-            self.effects.push(DockEffect::FocusItem {
-                surface: loc.surface,
-                item,
-            });
+            if changed {
+                self.discard_drop_target(loc.surface);
+            }
         }
+        self.request_focus_if_active(item);
         if changed {
             self.events.push(DockEvent::ItemActivated { item });
             self.bump_layout_version();
@@ -783,18 +819,20 @@ impl Dockspace {
         Ok(changed)
     }
 
-    fn restore_blank_zoom_for_node(&mut self, node: NodeId) {
-        if let Some((surface, _)) = self.tree.find_surface_and_root_of_node(node)
-            && self
-                .zoomed(surface)
-                .is_some_and(|target| !self.tree.zoom_target_is_valid(surface, target))
+    fn request_focus_if_active(&mut self, item: ItemId) {
+        if let Some(loc) = self.tree.item_location(item)
+            && loc.visible
+            && loc.active
         {
-            self.clear_zoom(surface);
+            self.effects.push(DockEffect::FocusItem {
+                surface: loc.surface,
+                item,
+            });
         }
     }
 
     /// Reveals a hidden item, activates its enclosing tabs or edge dock, and requests focus.
-    /// Returns whether visibility, selection, or the open state of a drawer changed.
+    /// Returns whether visibility, selection, the open state of a drawer, or zoom changed.
     pub fn reveal_and_activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
         self.try_transaction(|staged| {
             let revealed = staged.set_item_visibility(item, true)?;
@@ -1083,23 +1121,39 @@ impl Dockspace {
     /// Like [`Self::add_item`] and [`Self::remove_item`], this is a host-level lifecycle operation
     /// (for example hot plugin toggling or revocation) and remains permitted when [`DockPolicy::locked`]
     /// disables user dragging/resizing.
+    /// Setting visibility explicitly replaces any temporary hide from document restoration.
+    /// Returns `true` when effective visibility or its persisted intent changes.
     pub fn set_item_visibility(&mut self, item: ItemId, visible: bool) -> Result<bool, DockError> {
-        if self.tree.item_location(item).is_none() {
-            return Err(DockError::UnknownItem(item));
-        }
-        let currently_visible = !self.tree.hidden_items.contains(&item);
-        if currently_visible == visible {
+        let loc = self
+            .tree
+            .item_location(item)
+            .ok_or(DockError::UnknownItem(item))?;
+        if loc.visible == visible && !self.tree.placeholder_hidden_items.contains(&item) {
             return Ok(false);
         }
-        let mut staged = self.committed_tree_clone();
+        self.cancel_resize();
+        self.tree.placeholder_hidden_items.remove(&item);
         if visible {
-            staged.hidden_items.remove(&item);
+            self.tree.hidden_items.remove(&item);
         } else {
-            staged.hidden_items.insert(item);
+            self.tree.hidden_items.insert(item);
         }
-        self.commit_structural_edit(staged);
-        self.events
-            .push(DockEvent::ItemVisibilityChanged { item, visible });
+        let report = self.tree.normalize();
+        self.emit_normalize_report(report);
+        self.discard_drop_target(loc.surface);
+        if !visible
+            && self.active_drag.as_ref().is_some_and(|drag| {
+                collect_source_items(&self.tree, drag.source)
+                    .into_iter()
+                    .all(|item| self.tree.is_item_hidden(item))
+            })
+        {
+            self.cancel_drag();
+        }
+        if loc.visible != visible {
+            self.events
+                .push(DockEvent::ItemVisibilityChanged { item, visible });
+        }
         self.bump_layout_version();
         Ok(true)
     }
@@ -2316,7 +2370,7 @@ impl Dockspace {
         let internal = self
             .active_drag
             .as_mut()
-            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline));
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline()));
         let internal_fired = internal.is_some_and(|timer| {
             self.select_tab_internal(timer.tabs_node, timer.tab, false)
                 .unwrap_or(false)
@@ -2324,7 +2378,7 @@ impl Dockspace {
         let external = self
             .external_drag
             .as_mut()
-            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline));
+            .and_then(|drag| drag.dwell.take_if(|timer| now >= timer.deadline()));
         let external_fired = external.is_some_and(|timer| {
             self.select_tab_internal(timer.tabs_node, timer.tab, false)
                 .unwrap_or(false)
@@ -2536,17 +2590,37 @@ impl Dockspace {
     }
 
     fn discard_drop_target(&mut self, surface: SurfaceId) {
+        self.revalidate_drag_targets(surface, None);
+    }
+
+    fn revalidate_drag_targets(&mut self, surface: SurfaceId, dwell_tabs: Option<NodeId>) {
+        let retained_gap = dwell_tabs.filter(|&node| {
+            tab_header_enabled(&self.tree, &self.policy, node, self.zoomed(surface))
+                && self.focusable_tabs_nodes(surface).contains(&node)
+        });
+        let keep_gap = |overlay: &SolvedOverlay, source| {
+            retained_gap.is_some_and(|node| {
+                overlay.tab_gap.is_some_and(|gap| gap.tabs_node == node)
+                    && can_drop_into_tab_gap(&self.tree, &self.policy, source, node)
+            })
+        };
         if let Some(drag) = &mut self.active_drag
             && drag.viewport.is_some_and(|v| v.surface == surface)
         {
-            drag.clear_target();
+            if keep_gap(&drag.overlay, Some(drag.source)) {
+                drag.dwell = None;
+            } else {
+                drag.invalidate_target();
+            }
         }
-        if self
-            .external_drag
-            .as_ref()
-            .is_some_and(|drag| drag.viewport.surface == surface)
+        if let Some(drag) = &mut self.external_drag
+            && drag.viewport.surface == surface
         {
-            self.external_drag = None;
+            if keep_gap(&drag.overlay, None) {
+                drag.dwell = None;
+            } else {
+                drag.invalidate_target();
+            }
         }
     }
 
@@ -2563,7 +2637,7 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
         now: Duration,
     ) -> Result<ExternalDragPreview, DockError> {
-        let mut dwell = self.external_drag.take().and_then(|drag| drag.dwell);
+        let previous = self.external_drag.take();
         self.tree.persistent_surface(surface)?;
         let empty_frozen = BTreeMap::new();
         let layout = solve_surface(
@@ -2576,6 +2650,10 @@ impl Dockspace {
             metrics,
             &empty_frozen,
         )?;
+        let viewport = DragViewport::from(&layout);
+        let mut dwell = previous
+            .filter(|drag| drag.viewport == viewport)
+            .and_then(|drag| drag.dwell);
         let (target, mut overlay) = resolve_surface_drop(
             &self.tree,
             &self.policy,
@@ -2592,12 +2670,12 @@ impl Dockspace {
         let external_target = target.and_then(to_external_target);
         overlay.is_external_drag = true;
         self.external_drag = Some(ExternalDragState {
-            viewport: DragViewport::from(&layout),
+            viewport,
             target: external_target,
             overlay: overlay.clone(),
             dwell,
         });
-        overlay.hovered_tab_dwell = dwell.map(|timer| timer.indicator(self.config.hover_tab_dwell));
+        overlay.hovered_tab_dwell = dwell.map(DwellTimer::indicator);
         Ok(ExternalDragPreview {
             target: external_target,
             overlay,

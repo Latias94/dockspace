@@ -280,6 +280,35 @@ impl PaneSizingBuilder {
     }
 }
 
+/// Computes a finite sum in scaled units for nonnegative, finite track sizes or weights.
+/// The usual case keeps scale one. Rescaling also avoids losing subnormal proportions.
+pub(crate) fn scaled_sum(values: impl Iterator<Item = f64> + Clone) -> Option<(f64, f64)> {
+    let mut largest = 0.0_f64;
+    let mut sum = 0.0;
+    for value in values.clone() {
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        largest = largest.max(value);
+        sum += value;
+    }
+    if largest == 0.0 {
+        return None;
+    }
+    if sum.is_finite() && sum >= f64::MIN_POSITIVE {
+        Some((1.0, sum))
+    } else {
+        Some((largest, values.map(|value| value / largest).sum()))
+    }
+}
+
+/// Returns a track's share of the scaled sum, using equal shares for an all-zero input.
+pub(crate) fn weight_share(weight: f64, scaled_sum: Option<(f64, f64)>, count: usize) -> f64 {
+    scaled_sum.map_or(1.0 / (count as f64), |(scale, sum)| {
+        (weight.max(0.0) / scale) / sum
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +424,19 @@ mod tests {
                 .build()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn scaled_sums_preserve_proportions_at_finite_extremes() {
+        for unit in [1.0, f64::from_bits(1), f64::MAX / 2.0] {
+            let values = [2.0 * unit, unit, 0.0];
+            let sum = scaled_sum(values.into_iter());
+            assert!(sum.unwrap().1.is_finite());
+            let [first, second, zero] = values.map(|value| weight_share(value, sum, values.len()));
+            assert!((first - 2.0 / 3.0).abs() < f64::EPSILON);
+            assert!((second - 1.0 / 3.0).abs() < f64::EPSILON);
+            assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+        }
+        assert!(scaled_sum([0.0, 0.0].into_iter()).is_none());
     }
 }

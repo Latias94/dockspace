@@ -117,6 +117,7 @@ pub(crate) struct WorkspaceTree {
     pub(crate) roots: BTreeMap<RootId, Root>,
     pub(crate) nodes: BTreeMap<NodeId, Node>,
     pub(crate) hidden_items: BTreeSet<ItemId>,
+    pub(crate) placeholder_hidden_items: BTreeSet<ItemId>,
     pub(crate) item_generations: BTreeMap<ItemId, u64>,
 }
 
@@ -147,6 +148,7 @@ impl WorkspaceTree {
             roots: BTreeMap::new(),
             nodes: BTreeMap::new(),
             hidden_items: BTreeSet::new(),
+            placeholder_hidden_items: BTreeSet::new(),
             item_generations: BTreeMap::new(),
         };
 
@@ -231,12 +233,18 @@ impl WorkspaceTree {
             );
         }
 
-        for hidden in layout.hidden_items {
-            if !seen_items.contains(&hidden) {
-                return Err(DockError::UnknownItem(hidden));
-            }
-            tree.hidden_items.insert(hidden);
+        if let Some(&hidden) = layout
+            .hidden_items
+            .iter()
+            .chain(&layout.placeholder_hidden_items)
+            .find(|&item| !seen_items.contains(item))
+        {
+            return Err(DockError::UnknownItem(hidden));
         }
+        tree.placeholder_hidden_items = layout.placeholder_hidden_items;
+        tree.hidden_items = layout.hidden_items;
+        tree.placeholder_hidden_items
+            .retain(|item| !tree.hidden_items.contains(item));
 
         tree.reserve_id(max_external_id);
         tree.normalize();
@@ -304,6 +312,7 @@ impl WorkspaceTree {
         DockLayout {
             surfaces,
             hidden_items: self.hidden_items.clone(),
+            placeholder_hidden_items: self.placeholder_hidden_items.clone(),
         }
     }
 
@@ -707,6 +716,8 @@ impl WorkspaceTree {
         }
         self.nodes.retain(|id, _| reachable_nodes.contains(id));
         self.hidden_items.retain(|id| reachable_items.contains(id));
+        self.placeholder_hidden_items
+            .retain(|id| reachable_items.contains(id));
         self.item_generations
             .retain(|id, _| reachable_items.contains(id));
 
@@ -794,9 +805,14 @@ impl WorkspaceTree {
                     }
                 }
                 restore_selected_after_removal(&new_children, &mut selected, &mru, selected_key);
-                // If selected tab is hidden, promote best visible tab via MRU.
-                let selected_visible = self.is_tab_key_visible(new_children[selected].key);
-                if !selected_visible
+                // Keep a temporarily missing tab selected in the durable layout. Presentation
+                // will use a visible fallback until the placeholder returns.
+                let key = new_children[selected].key;
+                if !self.is_tab_key_visible(key)
+                    && (self.placeholder_hidden_items.is_empty()
+                        || !self.is_tab_key_visible_with(key, &|item| {
+                            self.hidden_items.contains(&item)
+                        }))
                     && let Some(best_key) =
                         mru.iter().copied().find(|k| self.is_tab_key_visible(*k))
                     && let Some(idx) = new_children.iter().position(|e| e.key == best_key)
@@ -847,7 +863,7 @@ impl WorkspaceTree {
                         for sub in sub_children {
                             flattened.push(SplitChild {
                                 node: sub.node,
-                                weight: (sub.weight * scale).max(1e-9),
+                                weight: (sub.weight * scale).max(f64::from_bits(1)),
                             });
                         }
                         self.nodes.remove(&surviving);
@@ -958,7 +974,7 @@ impl WorkspaceTree {
                     && Self::surface_roots(surface).any(|rid| self.root_contains_node(rid, node_id))
             }
             ZoomTarget::Item(item_id) => {
-                if self.hidden_items.contains(&item_id) {
+                if self.is_item_hidden(item_id) {
                     return false;
                 }
                 Self::surface_roots(surface).any(|rid| {
@@ -985,7 +1001,7 @@ impl WorkspaceTree {
             return false;
         };
         match &node.kind {
-            NodeKind::Pane { item } => !self.hidden_items.contains(item),
+            NodeKind::Pane { item } => !self.is_item_hidden(*item),
             NodeKind::Tabs {
                 children, selected, ..
             } => match self.active_tab_key(children, *selected) {
@@ -1039,10 +1055,18 @@ impl WorkspaceTree {
         }
     }
 
+    pub(crate) fn is_item_hidden(&self, item: ItemId) -> bool {
+        self.hidden_items.contains(&item) || self.placeholder_hidden_items.contains(&item)
+    }
+
     pub(crate) fn is_tab_key_visible(&self, key: TabKey) -> bool {
+        self.is_tab_key_visible_with(key, &|item| self.is_item_hidden(item))
+    }
+
+    fn is_tab_key_visible_with(&self, key: TabKey, is_hidden: &impl Fn(ItemId) -> bool) -> bool {
         match key {
-            TabKey::Item(item) => !self.hidden_items.contains(&item),
-            TabKey::Layout(sub) => self.is_node_visible(sub),
+            TabKey::Item(item) => !is_hidden(item),
+            TabKey::Layout(sub) => self.is_node_visible_with(sub, is_hidden),
         }
     }
 
@@ -1059,21 +1083,29 @@ impl WorkspaceTree {
     }
 
     pub(crate) fn is_node_visible(&self, node_id: NodeId) -> bool {
+        self.is_node_visible_with(node_id, &|item| self.is_item_hidden(item))
+    }
+
+    fn is_node_visible_with(&self, node_id: NodeId, is_hidden: &impl Fn(ItemId) -> bool) -> bool {
         let Some(node) = self.nodes.get(&node_id) else {
             return false;
         };
         match &node.kind {
-            NodeKind::Pane { item } => !self.hidden_items.contains(item),
+            NodeKind::Pane { item } => !is_hidden(*item),
             NodeKind::Tabs {
                 children, central, ..
             } => {
                 (*central && children.is_empty())
-                    || children.iter().any(|e| self.is_tab_key_visible(e.key))
+                    || children
+                        .iter()
+                        .any(|e| self.is_tab_key_visible_with(e.key, is_hidden))
             }
-            NodeKind::Split { children, .. } => {
-                children.iter().any(|c| self.is_node_visible(c.node))
-            }
-            NodeKind::Grid { children, .. } => children.iter().any(|c| self.is_node_visible(*c)),
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .any(|c| self.is_node_visible_with(c.node, is_hidden)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .any(|&c| self.is_node_visible_with(c, is_hidden)),
         }
     }
 
@@ -1136,17 +1168,15 @@ impl WorkspaceTree {
         };
         match &node.kind {
             NodeKind::Pane { item } => {
-                if !self.hidden_items.contains(item) {
+                if !self.is_item_hidden(*item) {
                     out.push(*item);
                 }
             }
             NodeKind::Tabs {
                 children, selected, ..
             } => {
-                if let Some(entry) = children.get(*selected)
-                    && self.is_tab_key_visible(entry.key)
-                {
-                    match entry.key {
+                if let Some(key) = self.active_tab_key(children, *selected) {
+                    match key {
                         TabKey::Item(item) => out.push(item),
                         TabKey::Layout(sub) => self.collect_active_node_items(sub, out),
                     }
@@ -1334,7 +1364,7 @@ impl WorkspaceTree {
         zoom_item: Option<ItemId>,
     ) -> Option<ItemLocation> {
         let node = self.nodes.get(&node_id)?;
-        let visible = !self.hidden_items.contains(&target);
+        let visible = !self.is_item_hidden(target);
         // Entering the zoomed node activates presentation for it and its active descendants,
         // matching `active_items_on_surface` and `solve_surface`.
         let effective_active = if zoom_node == Some(node_id) {
@@ -1361,13 +1391,9 @@ impl WorkspaceTree {
             NodeKind::Tabs {
                 children, selected, ..
             } => {
-                let effective_sel = children
-                    .get(*selected)
-                    .filter(|e| self.is_tab_key_visible(e.key))
-                    .map(|_| *selected)
-                    .or_else(|| children.iter().position(|e| self.is_tab_key_visible(e.key)));
+                let effective_sel = self.active_tab_key(children, *selected);
                 for (idx, entry) in children.iter().enumerate() {
-                    let is_selected = effective_sel == Some(idx);
+                    let is_selected = effective_sel == Some(entry.key);
                     match entry.key {
                         TabKey::Item(item) if item == target => {
                             return Some(ItemLocation {
@@ -1465,16 +1491,16 @@ impl WorkspaceTree {
         else {
             return None;
         };
+        let active = self.active_tab_key(children, *selected);
         Some(
             children
                 .iter()
-                .enumerate()
-                .map(|(idx, entry)| TabMemberInfo {
+                .map(|entry| TabMemberInfo {
                     key: entry.key,
                     item: entry.key.item(),
                     layout_title: entry.layout_title.clone(),
                     visible: self.is_tab_key_visible(entry.key),
-                    selected: idx == *selected,
+                    selected: active == Some(entry.key),
                 })
                 .collect(),
         )
@@ -1516,7 +1542,7 @@ impl WorkspaceTree {
 
     /// Atomically activates every enclosing layout tab and opens an enclosing edge dock so `item` becomes visible.
     pub(crate) fn activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
-        if self.hidden_items.contains(&item) {
+        if self.is_item_hidden(item) {
             return Err(DockError::ItemHidden(item));
         }
         let Some(loc) = self.item_location(item) else {
@@ -1902,6 +1928,7 @@ impl WorkspaceTree {
             self.nodes.remove(&loc.node);
         }
         self.hidden_items.remove(&item);
+        self.placeholder_hidden_items.remove(&item);
         self.item_generations.remove(&item);
         Ok(())
     }
@@ -2263,16 +2290,12 @@ fn restore_selected_after_removal(
 }
 
 pub(crate) fn normalize_split_weights(children: &mut [SplitChild]) {
-    let sum: f64 = children.iter().map(|c| c.weight).sum();
-    if sum.is_finite() && sum > 0.0 {
-        for child in children.iter_mut() {
-            child.weight /= sum;
-        }
-    } else if !children.is_empty() {
-        let equal = 1.0 / (children.len() as f64);
-        for child in children.iter_mut() {
-            child.weight = equal;
-        }
+    use crate::geometry::{scaled_sum, weight_share};
+    let sum = scaled_sum(children.iter().map(|c| c.weight));
+    let count = children.len();
+    for child in children {
+        // An extreme ratio can underflow, but a split still needs positive weights.
+        child.weight = weight_share(child.weight, sum, count).max(f64::from_bits(1));
     }
 }
 

@@ -3,11 +3,14 @@
 use std::collections::BTreeMap;
 
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
+use crate::geometry::{
+    Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge, scaled_sum,
+    weight_share,
+};
 use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId, TabKey};
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout, compute_grid_track_bounds,
-    measure_node_bounds, measure_surface_main_min, solve_surface,
+    measure_node_bounds, solve_edge_dock_budget, solve_surface,
 };
 use crate::policy::{DockPolicy, LayoutConfig, ResizePropagation};
 use crate::tree::{NodeKind, WorkspaceTree, normalize_split_weights};
@@ -1217,16 +1220,10 @@ fn adjust_touching_descendant(
                     }
                 }
             };
-            let w_sum: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+            let weight_sum = scaled_sum(weights.iter().copied());
             let mut track_extents: Vec<f64> = weights
                 .iter()
-                .map(|w| {
-                    if w_sum > 0.0 {
-                        old_avail * (w.max(0.0) / w_sum)
-                    } else {
-                        old_avail / (track_count as f64)
-                    }
-                })
+                .map(|&w| old_avail * weight_share(w, weight_sum, track_count))
                 .collect();
             // Refine track extents from solved cell bounds where present.
             for (ci, cid) in children.iter().enumerate() {
@@ -1715,42 +1712,15 @@ pub(crate) fn apply_edge_dock_resize(
     pointer: LogicalPoint,
     metrics: &dyn LayoutMetrics,
 ) -> Result<bool, DockError> {
-    let empty_frozen = BTreeMap::new();
-    let (main_min_w, main_min_h) = measure_surface_main_min(
-        tree,
-        policy,
-        config,
-        surface_id,
-        surface_bounds,
-        metrics,
-        &empty_frozen,
-    );
-    let opposite = match side {
-        DockSide::Left => DockSide::Right,
-        DockSide::Right => DockSide::Left,
-        DockSide::Top => DockSide::Bottom,
-        DockSide::Bottom => DockSide::Top,
-    };
-    let opposite_reserved = tree
+    let physical = side.physical(direction);
+    let surface = tree
         .surfaces
         .get(&surface_id)
-        .and_then(|s| s.edge_docks.get(&opposite))
-        .map_or(0.0, |d| {
-            if d.open {
-                d.min_size
-            } else {
-                d.collapsed_strip_extent.max(0.0)
-            }
-        });
-
-    let physical = side.physical(direction);
-    let Some(surface) = tree.surfaces.get_mut(&surface_id) else {
-        return Err(DockError::UnknownSurface(surface_id));
-    };
-    let Some(dock) = surface.edge_docks.get_mut(&side) else {
-        return Err(DockError::InvalidLayout("edge dock not present on surface"));
-    };
-
+        .ok_or(DockError::UnknownSurface(surface_id))?;
+    let dock = surface
+        .edge_docks
+        .get(&side)
+        .ok_or(DockError::InvalidLayout("edge dock not present on surface"))?;
     let signed_delta = match physical {
         DockSide::Left => pointer.x() - origin.x(),
         DockSide::Right => origin.x() - pointer.x(),
@@ -1763,39 +1733,46 @@ pub(crate) fn apply_edge_dock_resize(
         dock.collapsed_strip_extent
     };
     let raw_extent = base_extent + signed_delta;
-    let max_allowed = match physical.axis() {
-        Axis::Horizontal => {
-            (surface_bounds.width() - main_min_w - opposite_reserved).max(dock.min_size)
-        }
-        Axis::Vertical => {
-            (surface_bounds.height() - main_min_h - opposite_reserved).max(dock.min_size)
-        }
-    };
-    let effective_max = dock
-        .max_size
-        .map_or(max_allowed, |m| m.min(max_allowed))
-        .max(dock.min_size);
-
-    let prev_open = dock.open;
-    let prev_size = dock.size;
-
     let can_toggle = dock.collapsible && policy.allow_edge_dock_toggle;
-    if can_toggle {
+    let open = if can_toggle {
         let collapse_midpoint = f64::midpoint(dock.min_size, dock.collapsed_strip_extent);
         let snap_threshold = collapse_midpoint.max(config.edge_dock_collapse_threshold);
-        if raw_extent < snap_threshold {
-            dock.open = false;
-            // Restore original pre-drag reopen width so collapse outcome never depends on intermediate pointer samples!
-            dock.size = initial_stored_size;
-        } else {
-            dock.open = true;
-            dock.size = raw_extent.clamp(dock.min_size, effective_max);
-        }
-    } else if dock.open {
-        dock.size = raw_extent.clamp(dock.min_size, effective_max);
-    }
-
-    Ok(dock.open != prev_open || (dock.size - prev_size).abs() > 1e-6)
+        raw_extent >= snap_threshold
+    } else {
+        dock.open
+    };
+    let extent = if open {
+        let requested = raw_extent.clamp(dock.min_size, dock.max_size.unwrap_or(f64::MAX));
+        let budget = solve_edge_dock_budget(
+            tree,
+            policy,
+            config,
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+            &BTreeMap::new(),
+            Some((side, requested)),
+        )?;
+        budget
+            .open_extent(side)
+            .unwrap_or(requested)
+            .clamp(dock.min_size, requested)
+    } else if can_toggle {
+        // Preserve the pre-drag reopen size across intermediate pointer samples.
+        initial_stored_size
+    } else {
+        dock.size
+    };
+    let changed = dock.open != open || (dock.size - extent).abs() > 1e-6;
+    let dock = tree
+        .surfaces
+        .get_mut(&surface_id)
+        .and_then(|s| s.edge_docks.get_mut(&side))
+        .expect("located edge dock");
+    dock.open = open;
+    dock.size = extent;
+    Ok(changed)
 }
 
 /// Computes resized bounds for a contained floating frame dragged by `edge`.
