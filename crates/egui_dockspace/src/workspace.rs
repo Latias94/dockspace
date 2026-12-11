@@ -159,6 +159,15 @@ struct TabPress {
     reveal_offset: Option<f64>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PresentedPress {
+    accessible: bool,
+    floating: Option<FloatingId>,
+    focus: Option<NodeId>,
+    tab_hit: Option<(NodeId, TabStripHit)>,
+    panel_menu: Option<NodeId>,
+}
+
 struct TabClick {
     press: TabPress,
     pos: Pos2,
@@ -391,6 +400,7 @@ pub struct EguiDockWorkspace {
     used_tab_suffixes: BTreeMap<(SurfaceId, NodeId), LogicalRect>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
     tab_press: Option<TabPress>,
+    middle_tab_press: Option<TabClickTarget>,
     last_tab_click: Option<TabClick>,
     divider_hovers: BTreeMap<SurfaceId, DividerHover>,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
@@ -440,6 +450,7 @@ impl EguiDockWorkspace {
             used_tab_suffixes: BTreeMap::new(),
             focused_nodes: BTreeMap::new(),
             tab_press: None,
+            middle_tab_press: None,
             last_tab_click: None,
             divider_hovers: BTreeMap::new(),
             last_layouts: BTreeMap::new(),
@@ -700,6 +711,7 @@ impl EguiDockWorkspace {
         self.focused_nodes.clear();
         self.pending_focus_items.clear();
         self.tab_press = None;
+        self.middle_tab_press = None;
         self.last_tab_click = None;
         self.divider_hovers.clear();
         invalidate_monitor_cache();
@@ -792,6 +804,7 @@ impl EguiDockWorkspace {
             || self.dockspace.is_resizing();
         self.gesture = Gesture::Idle;
         self.tab_press = None;
+        self.middle_tab_press = None;
         self.pending_cross_viewport_drop = None;
         self.dockspace.cancel_all_gestures();
         invalidate_monitor_cache();
@@ -1331,6 +1344,8 @@ impl EguiDockWorkspace {
                         self.pending_cross_viewport_drop = None;
                         self.dockspace.cancel_drag();
                     }
+                    self.middle_tab_press
+                        .take_if(|press| press.surface == surface);
                     self.last_layouts.remove(&surface);
                     if let Some(viewport) = self
                         .surface_mounts
@@ -1720,7 +1735,23 @@ impl EguiDockWorkspace {
         let style = self.resolve_style(ui.visuals());
         let avail = ui.available_rect_before_wrap();
         let interactive = allows_workspace_interaction(ui);
+        let any_press = any_pointer_press(&ctx);
+        let presented_press =
+            any_press.and_then(|pos| self.presented_press(surface, pos, avail, ui));
         self.remember_surface_mount(surface, viewport, ui);
+        if self
+            .middle_tab_press
+            .is_some_and(|press| press.surface == surface)
+            && ctx.input(|input| {
+                !input.focused
+                    || input.viewport().focused == Some(false)
+                    || input.pointer.button_pressed(PointerButton::Middle)
+                    || (!input.pointer.button_down(PointerButton::Middle)
+                        && !input.pointer.button_clicked(PointerButton::Middle))
+            })
+        {
+            self.middle_tab_press = None;
+        }
         if let Some(mut drop) = self
             .pending_cross_viewport_drop
             .take_if(|drop| drop.surface == surface)
@@ -1774,14 +1805,18 @@ impl EguiDockWorkspace {
         };
         let mut tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
 
-        let any_press = any_pointer_press(&ctx);
+        let pressed_float = presented_press.map_or_else(
+            || {
+                any_press
+                    .and_then(|pos| self.dock_point(surface, pos, &ctx))
+                    .and_then(|point| self.visible_float_at(&solved, point))
+                    .map(|floating| floating.id)
+            },
+            |press| press.floating,
+        );
         let lifted = matches!(self.gesture, Gesture::Idle)
-            && any_press
-                .and_then(|pos| self.dock_point(surface, pos, &ctx))
-                .and_then(|point| self.visible_float_at(&solved, point))
-                .is_some_and(|fl| {
-                    self.dockspace.bring_floating_to_front(surface, fl.id) == Ok(true)
-                });
+            && pressed_float
+                .is_some_and(|id| self.dockspace.bring_floating_to_front(surface, id) == Ok(true));
         let observing_gesture = self.gesture.surface() == Some(surface);
         if observing_gesture && !interactive {
             self.cancel_active_gestures();
@@ -1819,7 +1854,7 @@ impl EguiDockWorkspace {
         }
 
         let pointer_pos = PointerSample::read(&ctx).pos;
-        self.update_focus(&solved, any_press, ui);
+        self.update_focus(&solved, any_press, presented_press, ui);
         let shortcut_version = self.dockspace.version();
         self.handle_tab_shortcuts(&solved, any_press, ui, viewer);
         if self.dockspace.version() != shortcut_version {
@@ -1830,17 +1865,25 @@ impl EguiDockWorkspace {
             };
             tab_bars = self.prepare_surface(&current, ui, &style, viewer);
             solved = current;
-            self.update_focus(&solved, None, ui);
+            self.update_focus(&solved, None, None, ui);
         }
         let interaction_pos = any_press
             .or_else(|| ctx.input(|input| input.pointer.press_origin()))
             .or(pointer_pos);
-        let top_floating_at_pointer = interaction_pos.and_then(|pos| {
-            let point = to_local_point(pos, avail);
-            self.visible_float_at(&solved, point).map(|fl| fl.id)
-        });
+        let top_floating_at_pointer = presented_press.map_or_else(
+            || {
+                interaction_pos.and_then(|pos| {
+                    let point = to_local_point(pos, avail);
+                    self.visible_float_at(&solved, point).map(|fl| fl.id)
+                })
+            },
+            |press| press.floating,
+        );
         let occluded = !interactive
-            || interaction_pos.is_some_and(|pos| self.dock_point(surface, pos, &ctx).is_none());
+            || presented_press.map_or_else(
+                || interaction_pos.is_some_and(|pos| self.dock_point(surface, pos, &ctx).is_none()),
+                |press| !press.accessible,
+            );
         let popup_occludes = pointer_pos.is_some_and(|pos| self.popup_covers(surface, pos));
 
         // Block scroll & zoom gestures from leaking into underlying pane scroll areas during active
@@ -1866,12 +1909,14 @@ impl EguiDockWorkspace {
 
         let version = self.dockspace.version();
         let was_resizing = self.dockspace.is_resizing();
+        let was_dragging = self.dockspace.active_drag_source().is_some();
         if let Some(main_tree) = &solved.main {
             self.render_tree_chrome(
                 surface,
                 avail,
                 main_tree,
                 occluded || top_floating_at_pointer.is_some(),
+                presented_press,
                 ui,
                 &style,
                 viewer,
@@ -1885,6 +1930,7 @@ impl EguiDockWorkspace {
                 avail,
                 dock,
                 occluded || top_floating_at_pointer.is_some(),
+                presented_press,
                 ui,
                 &style,
                 viewer,
@@ -1905,7 +1951,16 @@ impl EguiDockWorkspace {
             let blocked = occluded || top_floating_at_pointer.is_some_and(|top| top != fl.id);
             if !self.is_dragged_float(fl.id) {
                 self.render_floating(
-                    surface, avail, fl, rank, blocked, ui, &style, viewer, &tab_bars,
+                    surface,
+                    avail,
+                    fl,
+                    rank,
+                    blocked,
+                    presented_press,
+                    ui,
+                    &style,
+                    viewer,
+                    &tab_bars,
                 );
             }
         }
@@ -1913,20 +1968,39 @@ impl EguiDockWorkspace {
         self.render_overflow_menu(surface, avail, &solved, popup_wheel_y, ui, &style, viewer);
         self.render_context_menu(surface, &solved, popup_wheel_y, ui, &style, viewer);
         self.drain_core_outputs();
-        if self.dockspace.version() != version || self.dockspace.is_resizing() != was_resizing {
+        if self.dockspace.version() != version
+            || self.dockspace.is_resizing() != was_resizing
+            || self.dockspace.active_drag_source().is_some() != was_dragging
+        {
             ctx.request_repaint();
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
+                for rank in 0..solved.contained.len() {
+                    Self::clear_layer_paint(
+                        &ctx,
+                        self.floating_layer(surface, rank, ui.layer_id()),
+                    );
+                }
                 self.clear_floating_layers(surface, &ctx);
                 return;
             };
             let bars = self.prepare_surface(&current, ui, &style, viewer);
-            if solved.zoomed.is_some() && current.zoomed.is_none() {
-                // Using the new geometry for pane bodies also requires restoring their floating
-                // titlebars in this pass. The release belongs to the zoom control just handled.
-                for (rank, frame) in current.contained.iter().enumerate() {
-                    self.render_floating(
-                        surface, avail, frame, rank, true, ui, &style, viewer, &bars,
+            let floats_changed = solved.contained != current.contained
+                || self.dockspace.active_drag_source().is_some() != was_dragging;
+            if floats_changed {
+                // Keep floating chrome, z-order, and titlebar hit bounds synchronized with pane
+                // bodies when a floating move/resize, unzoom, or menu action mutates `contained`.
+                for rank in 0..solved.contained.len() {
+                    Self::clear_layer_paint(
+                        &ctx,
+                        self.floating_layer(surface, rank, ui.layer_id()),
                     );
+                }
+                for (rank, frame) in current.contained.iter().enumerate() {
+                    if !self.is_dragged_float(frame.id) {
+                        self.render_floating(
+                            surface, avail, frame, rank, true, None, ui, &style, viewer, &bars,
+                        );
+                    }
                 }
             }
             solved = current;
@@ -1940,6 +2014,10 @@ impl EguiDockWorkspace {
         if interactive && let Some(overlay) = &solved.overlay {
             self.render_overlay(&solved, avail, overlay, ui, &style);
         }
+        if !ctx.input(|input| input.pointer.button_down(PointerButton::Middle)) {
+            self.middle_tab_press
+                .take_if(|press| press.surface == surface);
+        }
         if self
             .divider_hovers
             .get(&surface)
@@ -1949,41 +2027,61 @@ impl EguiDockWorkspace {
         }
     }
 
-    fn update_focus(&mut self, solved: &SurfaceLayout, press: Option<Pos2>, ui: &Ui) {
+    fn focus_target_at(&self, solved: &SurfaceLayout, point: LogicalPoint) -> Option<NodeId> {
+        let surface = solved.surface;
+        if let Some(frame) = self.visible_float_at(solved, point) {
+            focus_at(&frame.tree, point).or_else(|| {
+                let mut targets = frame
+                    .tree
+                    .tabs
+                    .iter()
+                    .filter(|tabs| tabs.selected.is_some());
+                targets
+                    .clone()
+                    .find(|tabs| self.focused_nodes.get(&surface) == Some(&tabs.node))
+                    .or_else(|| targets.next())
+                    .map(|tabs| tabs.node)
+                    .or_else(|| frame.tree.panes.first().map(|pane| pane.node))
+            })
+        } else {
+            solved
+                .main
+                .iter()
+                .chain(
+                    solved
+                        .edge_docks
+                        .iter()
+                        .filter_map(|dock| dock.tree.as_ref()),
+                )
+                .find_map(|tree| focus_at(tree, point))
+        }
+    }
+
+    fn update_focus(
+        &mut self,
+        solved: &SurfaceLayout,
+        press: Option<Pos2>,
+        presented_press: Option<PresentedPress>,
+        ui: &Ui,
+    ) {
         let surface = solved.surface;
         let ctx = ui.ctx();
         let interactive = allows_workspace_interaction(ui);
-        if interactive
-            && !self.gesture.blocks_widgets()
-            && let Some(point) = press.and_then(|pos| self.dock_point(surface, pos, ctx))
-        {
-            let hit = if let Some(frame) = self.visible_float_at(solved, point) {
-                focus_at(&frame.tree, point).or_else(|| {
-                    let mut targets = frame
-                        .tree
-                        .tabs
-                        .iter()
-                        .filter(|tabs| tabs.selected.is_some());
-                    targets
-                        .clone()
-                        .find(|tabs| self.focused_nodes.get(&surface) == Some(&tabs.node))
-                        .or_else(|| targets.next())
-                        .map(|tabs| tabs.node)
-                        .or_else(|| frame.tree.panes.first().map(|pane| pane.node))
-                })
-            } else {
+        if interactive && !self.gesture.blocks_widgets() {
+            let hit = presented_press.map_or_else(
+                || {
+                    press
+                        .and_then(|pos| self.dock_point(surface, pos, ctx))
+                        .and_then(|point| self.focus_target_at(solved, point))
+                },
+                |press| press.focus,
+            );
+            if let Some(node) = hit.filter(|node| {
                 solved
-                    .main
-                    .iter()
-                    .chain(
-                        solved
-                            .edge_docks
-                            .iter()
-                            .filter_map(|dock| dock.tree.as_ref()),
-                    )
-                    .find_map(|tree| focus_at(tree, point))
-            };
-            if let Some(node) = hit {
+                    .all_tabs()
+                    .any(|tabs| tabs.node == *node && tabs.selected.is_some())
+                    || solved.all_panes().any(|pane| pane.node == *node)
+            }) {
                 self.focused_nodes.insert(surface, node);
                 self.claim_keyboard(surface, ctx);
                 return;
@@ -2372,6 +2470,73 @@ impl EguiDockWorkspace {
         Some(to_local_point(pos, mount.rect))
     }
 
+    fn presented_press(
+        &self,
+        surface: SurfaceId,
+        pos: Pos2,
+        avail: Rect,
+        ui: &Ui,
+    ) -> Option<PresentedPress> {
+        let layout = self.last_layouts.get(&surface)?;
+        let mount = self.surface_mounts.get(&surface)?;
+        if !layout.motion_active
+            || layout.direction != self.direction
+            || mount.rect != avail
+            || mount.clip != avail.intersect(ui.clip_rect())
+        {
+            return None;
+        }
+        // Resolve the receiver from the last presentation before advancing the spring.
+        let Some(point) = self.dock_point(surface, pos, ui.ctx()) else {
+            return Some(PresentedPress::default());
+        };
+        let floating = self.visible_float_at(layout, point);
+        let mut press = PresentedPress {
+            accessible: true,
+            floating: floating.map(|frame| frame.id),
+            focus: self.focus_target_at(layout, point),
+            ..Default::default()
+        };
+        let tabs = layout
+            .all_tabs()
+            .filter(|tabs| {
+                let owner = layout
+                    .contained
+                    .iter()
+                    .find(|frame| frame.root == tabs.root);
+                owner.map(|frame| frame.id) == press.floating
+                    && tabs
+                        .header_bounds
+                        .is_some_and(|header| header.contains(point))
+            })
+            .last();
+        if let Some(tabs) = tabs
+            && let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node))
+            && !self
+                .used_tab_suffixes
+                .get(&(surface, tabs.node))
+                .is_some_and(|bounds| bounds.contains(point))
+        {
+            press.tab_hit = strip.hit_test(point).map(|hit| (tabs.node, hit));
+            // The panel menu is the final trailing action whenever the header has room.
+            if let Some(header) = tabs.header_bounds
+                && tabs.selected.is_some()
+                && header.width() >= f64::from(ACTION_BUTTON_WIDTH)
+                && match layout.direction {
+                    LayoutDirection::Ltr => {
+                        point.x() >= header.max().x() - f64::from(ACTION_BUTTON_WIDTH)
+                    }
+                    LayoutDirection::Rtl => {
+                        point.x() <= header.x() + f64::from(ACTION_BUTTON_WIDTH)
+                    }
+                }
+            {
+                press.panel_menu = Some(tabs.node);
+            }
+        }
+        Some(press)
+    }
+
     fn floating_layer(&self, surface: SurfaceId, rank: usize, parent: LayerId) -> LayerId {
         // Layers stay in stack order while widget IDs follow the float when its rank changes.
         LayerId::new(
@@ -2382,6 +2547,14 @@ impl EguiDockWorkspace {
 
     fn popup_layer(&self, surface: SurfaceId, popup: &'static str) -> LayerId {
         LayerId::new(Order::Foreground, self.widget_id((popup, surface)))
+    }
+
+    fn clear_layer_paint(ctx: &Context, layer: LayerId) {
+        ctx.graphics_mut(|graphics| {
+            if let Some(list) = graphics.get_mut(layer) {
+                *list = egui::layers::PaintList::default();
+            }
+        });
     }
 
     fn clear_area(ctx: &Context, layer: LayerId) {
@@ -2867,6 +3040,7 @@ impl EguiDockWorkspace {
         avail: Rect,
         tree: &SolvedTree,
         occluded: bool,
+        presented_press: Option<PresentedPress>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -2903,7 +3077,16 @@ impl EguiDockWorkspace {
                 && let Some(bar) = bars.get(&tabs.node)
             {
                 self.render_tab_bar(
-                    surface, avail, tabs, header, bar, occluded, ui, style, viewer,
+                    surface,
+                    avail,
+                    tabs,
+                    header,
+                    bar,
+                    occluded,
+                    presented_press,
+                    ui,
+                    style,
+                    viewer,
                 );
             }
         }
@@ -3041,17 +3224,18 @@ impl EguiDockWorkspace {
     ) -> TabBar {
         let policy = self.dockspace.policy();
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
+        let floating = self.dockspace.floating_id_for_root(surface, tabs.root);
         let source = tabs.selected.map(|key| tab_source(tabs.node, key));
         let actions = TabBarActions {
             collapse: collapsible_edge.filter(|_| !policy.locked),
             dock_back: is_pop_out_surface
-                && !tabs.is_floating
+                && floating.is_none()
                 && self.dockspace.can_dock_back(surface).is_ok(),
             float: style.show_inline_float_buttons
-                && !tabs.is_floating
+                && floating.is_none()
                 && source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
             pop_out: style.show_inline_float_buttons
-                && !tabs.is_floating
+                && floating.is_none()
                 && source.is_some_and(|source| self.can_pop_out_from(surface, source)),
             zoom: self.zoom_action(surface, tabs, tabs.selected, viewer),
             menu: tabs.selected.is_some(),
@@ -3180,6 +3364,7 @@ impl EguiDockWorkspace {
         header_logical: LogicalRect,
         bar: &TabBar,
         occluded: bool,
+        presented_press: Option<PresentedPress>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -3403,8 +3588,17 @@ impl EguiDockWorkspace {
         ] {
             if let Some(btn_logical) = opt_rect {
                 let r = to_egui_rect(btn_logical, avail);
-                let id = self.widget_id(("strip_control", tabs.node));
-                if press_or_keyboard_button(ui, r, id, icon, label, interactive && enabled, style) {
+                let id = self.widget_id(("strip_control", surface, tabs.node, tabs.is_floating));
+                if press_or_keyboard_button(
+                    ui,
+                    r,
+                    id,
+                    icon,
+                    label,
+                    interactive && enabled,
+                    presented_press.map(|press| press.tab_hit == Some((tabs.node, hit_kind))),
+                    style,
+                ) {
                     match hit_kind {
                         TabStripHit::ScrollBackward | TabStripHit::ScrollForward => {
                             let delta = if hit_kind == TabStripHit::ScrollBackward {
@@ -3460,7 +3654,7 @@ impl EguiDockWorkspace {
 
         let action_w = actions.width() as f32;
         if action_w > 0.0 {
-            let actions_id = self.widget_id(("tab_actions", tabs.node));
+            let actions_id = self.widget_id(("tab_actions", surface, tabs.node, tabs.is_floating));
             let mut cursor_x = match self.direction {
                 LayoutDirection::Ltr => header_rect.max.x - action_w,
                 LayoutDirection::Rtl => header_rect.min.x + action_w,
@@ -3488,6 +3682,7 @@ impl EguiDockWorkspace {
                         icon,
                         tooltip,
                         interactive,
+                        presented_press.map(|press| press.panel_menu == Some(tabs.node)),
                         style,
                     )
                 } else {
@@ -3546,6 +3741,64 @@ impl EguiDockWorkspace {
         }
 
         // Tab strip pointer interactions (wheel scroll, click, middle-click close, right-click menu, drag arm).
+        let hit_at = |pos: Pos2| {
+            (ui.is_enabled()
+                && ui.clip_rect().contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                && !(used_suffix.is_positive() && used_suffix.contains(pos)))
+            .then(|| strip.hit_test(to_local_point(pos, avail)))
+            .flatten()
+        };
+        let hit_on_press = |pos| {
+            presented_press.map_or_else(
+                || hit_at(pos),
+                |press| {
+                    press
+                        .tab_hit
+                        .filter(|(node, _)| *node == tabs.node)
+                        .map(|(_, hit)| hit)
+                        .filter(|hit| match hit {
+                            TabStripHit::TabBody(key) | TabStripHit::TabClose(key) => tabs
+                                .members
+                                .iter()
+                                .any(|member| member.visible && member.key == *key),
+                            _ => true,
+                        })
+                },
+            )
+        };
+        // A middle click owns the tab it pressed, even if a spring moves the tab
+        // away from the pointer before egui reports the click on release.
+        if interactive {
+            if !occluded
+                && let Some(pos) = pointer_press(ui.ctx(), PointerButton::Middle)
+                && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) =
+                    hit_on_press(pos)
+            {
+                self.middle_tab_press = Some(TabClickTarget {
+                    surface,
+                    node: tabs.node,
+                    key: Some(key),
+                });
+            }
+            if pointer_click(ui.ctx(), PointerButton::Middle).is_some()
+                && let Some(press) = self
+                    .middle_tab_press
+                    .take_if(|press| press.surface == surface && press.node == tabs.node)
+                && let Some(key) = press.key
+                && self
+                    .dockspace
+                    .tabs_members(tabs.node)
+                    .is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|member| member.visible && member.key == key)
+                    })
+            {
+                let _ = self.request_close(tab_close_scope(key), viewer);
+                return;
+            }
+        }
         if occluded || !interactive {
             return;
         }
@@ -3562,16 +3815,8 @@ impl EguiDockWorkspace {
             }
         }
 
-        let hit_at = |pos: Pos2| {
-            (ui.is_enabled()
-                && ui.clip_rect().contains(pos)
-                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-                && !(used_suffix.is_positive() && used_suffix.contains(pos)))
-            .then(|| strip.hit_test(to_local_point(pos, avail)))
-            .flatten()
-        };
         if let Some(pos) = pointer_press(ui.ctx(), PointerButton::Primary)
-            && let Some(hit) = hit_at(pos)
+            && let Some(hit) = hit_on_press(pos)
             && !matches!(
                 hit,
                 TabStripHit::ScrollBackward
@@ -3644,12 +3889,8 @@ impl EguiDockWorkspace {
                 }
                 _ => {}
             }
-        } else if let Some(pos) = pointer_click(ui.ctx(), PointerButton::Middle)
-            && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) = hit_at(pos)
-        {
-            let _ = self.request_close(tab_close_scope(key), viewer);
         } else if let Some(pos) = pointer_press(ui.ctx(), PointerButton::Secondary)
-            && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) = hit_at(pos)
+            && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) = hit_on_press(pos)
         {
             self.open_context_menu(
                 TabContextMenuState::new(surface, tabs.node, key, pos, Align2::LEFT_TOP),
@@ -3702,6 +3943,7 @@ impl EguiDockWorkspace {
         avail: Rect,
         dock: &SolvedEdgeDock,
         occluded: bool,
+        presented_press: Option<PresentedPress>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -3709,7 +3951,17 @@ impl EguiDockWorkspace {
     ) {
         if dock.open {
             if let Some(tree) = &dock.tree {
-                self.render_tree_chrome(surface, avail, tree, occluded, ui, style, viewer, bars);
+                self.render_tree_chrome(
+                    surface,
+                    avail,
+                    tree,
+                    occluded,
+                    presented_press,
+                    ui,
+                    style,
+                    viewer,
+                    bars,
+                );
             }
             if let Some(handle_logical) = dock.resize_handle {
                 let r = to_egui_rect(handle_logical, avail);
@@ -4103,6 +4355,7 @@ impl EguiDockWorkspace {
         fl: &SolvedFloating,
         rank: usize,
         occluded: bool,
+        presented_press: Option<PresentedPress>,
         ui: &mut Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -4329,6 +4582,7 @@ impl EguiDockWorkspace {
                 ActionIcon::Ellipsis,
                 "Panel actions",
                 interactive,
+                None,
                 style,
             ) {
                 self.toggle_panel_actions(surface, node, key, rect, ui.ctx());
@@ -4352,7 +4606,15 @@ impl EguiDockWorkspace {
         // Render floating body tree + its internal splitters & 4-way junctions.
         fl_ui.set_clip_rect(clip);
         self.render_tree_chrome(
-            surface, avail, &fl.tree, occluded, &mut fl_ui, style, viewer, bars,
+            surface,
+            avail,
+            &fl.tree,
+            occluded,
+            presented_press,
+            &mut fl_ui,
+            style,
+            viewer,
+            bars,
         );
         self.render_splitters_and_junctions_slice(
             surface,
@@ -4788,17 +5050,7 @@ impl EguiDockWorkspace {
             return;
         };
 
-        let floating = solved
-            .contained
-            .iter()
-            .find(|frame| {
-                frame
-                    .tree
-                    .tabs
-                    .iter()
-                    .any(|tabs| tabs.node == menu.tabs_node)
-            })
-            .map(|frame| frame.id);
+        let floating = self.dockspace.floating_id_for_root(surface, tabs.root);
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
         let source = tab_source(menu.tabs_node, menu.key);
         let policy = self.dockspace.policy();
@@ -4816,7 +5068,7 @@ impl EguiDockWorkspace {
                 .map(|(side, physical)| PanelAction::CollapseDrawer(side, physical)),
         ];
         let window_actions = [
-            (!tabs.is_floating && self.dockspace.can_float(source).is_ok())
+            (floating.is_none() && self.dockspace.can_float(source).is_ok())
                 .then_some(PanelAction::Float),
             self.can_pop_out_from(surface, source)
                 .then_some(PanelAction::PopOut),
@@ -5895,6 +6147,7 @@ fn action_button(
             .clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn press_or_keyboard_button(
     ui: &Ui,
     rect: Rect,
@@ -5902,6 +6155,7 @@ fn press_or_keyboard_button(
     icon: ActionIcon,
     label: &str,
     enabled: bool,
+    presented_hit: Option<bool>,
     style: &EguiDockStyle,
 ) -> bool {
     let clicked = action_button(ui, rect, id, icon, label, enabled, style);
@@ -5909,8 +6163,10 @@ fn press_or_keyboard_button(
     enabled
         && allows_workspace_interaction(ui)
         && (pointer_press(ctx, PointerButton::Primary).is_some_and(|pos| {
-            rect.intersect(ui.clip_rect()).contains(pos)
-                && ctx.layer_id_at(pos) == Some(ui.layer_id())
+            presented_hit.unwrap_or_else(|| {
+                rect.intersect(ui.clip_rect()).contains(pos)
+                    && ctx.layer_id_at(pos) == Some(ui.layer_id())
+            })
         }) || (clicked
             && !ctx.input(|input| input.pointer.button_clicked(PointerButton::Primary))))
 }

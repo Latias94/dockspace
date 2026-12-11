@@ -1893,10 +1893,11 @@ impl Harness {
                     {
                         add("pop-out", menu("Pop Out to OS Window"));
                     }
-                    if !tabs.is_floating && core.can_dock_back(surface).is_ok() {
+                    let is_floating = core.floating_id_for_root(surface, tabs.root).is_some();
+                    if !is_floating && core.can_dock_back(surface).is_ok() {
                         add("dock-back", menu("Dock Back"));
                     }
-                    if tabs.is_floating {
+                    if is_floating {
                         add("float-dock-back", menu("Dock Back"));
                     } else if layout.contained.len() < 3 && core.can_float(source).is_ok() {
                         add("float", menu("Float in Window"));
