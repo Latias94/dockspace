@@ -619,7 +619,6 @@ fn build_floating_layer(
     let origin = chrome.bounds.origin;
     let outer = logical_to_bounds(floating.outer_bounds, origin);
     let clip = logical_to_bounds(floating.clip_bounds, origin);
-    let title_bounds = logical_to_bounds(floating.title_bounds, origin);
     window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
     // This probe belongs to the floating layer. The frame blocks the probes of surfaces
     // underneath it, while occluding children of this float can still block its probe.
@@ -640,9 +639,13 @@ fn build_floating_layer(
         lookup_panel: &panel_lookup,
         border_width: chrome.floating_border_width,
     };
-    let title = chrome
-        .skin
-        .render_floating_title_bar(context.clone(), window, cx);
+    let title = context.visible_title_bounds().map(|bounds| {
+        let bounds = logical_to_bounds(bounds, origin);
+        let title = chrome
+            .skin
+            .render_floating_title_bar(context.clone(), window, cx);
+        (title, bounds)
+    });
 
     // Prepaint the solved chrome and panes as children of the skinned frame. Their coordinates
     // remain surface-local, while the frame determines the surrounding visual treatment.
@@ -655,7 +658,9 @@ fn build_floating_layer(
         move |_, window, cx| {
             let mut layers = Layers::default();
             window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                layers.mount(title, title_bounds, clip, window, cx);
+                if let Some((title, title_bounds)) = title {
+                    layers.mount(title, title_bounds, title_bounds, window, cx);
+                }
                 build_tree_layers(
                     &inner_chrome,
                     Some(floating_id),
@@ -898,17 +903,22 @@ impl Element for DockspaceElement {
             }
         }
 
+        if let Some(instance) = instance {
+            let tab_bars = std::mem::take(&mut layers.geometry.tab_bars);
+            let menu = self.workspace.update(cx, |ws, cx| {
+                ws.record_surface_hitboxes(instance, window, drop_hitboxes.clone(), tab_bars);
+                ws.render_tab_context_menu(instance, window, cx)
+            });
+            if let Some(menu) = menu {
+                layers.mount(menu, bounds, bounds, window, cx);
+            }
+        }
         let TreeGeometry {
             splitters,
             junctions,
             panes,
-            tab_bars,
+            ..
         } = layers.geometry;
-        if let Some(instance) = instance {
-            self.workspace.update(cx, |ws, _| {
-                ws.record_surface_hitboxes(instance, window, drop_hitboxes.clone(), tab_bars);
-            });
-        }
         DockspacePrepaintState {
             instance,
             drop_hitboxes,
@@ -1002,6 +1012,26 @@ impl Element for DockspaceElement {
             }
         });
 
+        let ws_press = self.workspace.clone();
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+            let ws = ws_press.read(cx);
+            if phase != DispatchPhase::Capture || !ws.matches_window(instance, window) {
+                return;
+            }
+            let active = ws.has_active_gesture();
+            if active || ws.has_last_tab_click() {
+                ws_press.update(cx, |ws, cx| {
+                    ws.begin_tab_mouse_down(ev);
+                    if active {
+                        ws.cancel_active_gestures(cx);
+                    }
+                });
+                if active && ev.button != MouseButton::Left {
+                    cx.stop_propagation();
+                }
+            }
+        });
+
         paint_children(&mut prepaint.children, window, cx);
         if self
             .workspace
@@ -1077,18 +1107,6 @@ impl Element for DockspaceElement {
                 return;
             }
             if phase == DispatchPhase::Capture {
-                if (ev.button != MouseButton::Left || ev.click_count != 2)
-                    && ws_down.read(cx).has_tab_body_click()
-                {
-                    ws_down.update(cx, DockWorkspace::clear_tab_body_click);
-                }
-                if ws_down.read(cx).has_active_gesture() {
-                    ws_down.update(cx, DockWorkspace::cancel_active_gestures);
-                    if ev.button != MouseButton::Left {
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
                 if matches!(ev.button, MouseButton::Left | MouseButton::Right) {
                     let front_float = floats_down
                         .iter()
@@ -1327,14 +1345,20 @@ impl Element for DockspaceElement {
             if phase != DispatchPhase::Capture {
                 return;
             }
-            let (has_gesture, was_active_drag_or_resize) = {
+            let (has_gesture, consumes_release) = {
                 let ws = ws_up.read(cx);
+                if !ws.matches_window(instance, window) {
+                    return;
+                }
                 (
-                    ws.routes_gesture_to(instance) && ws.matches_window(instance, window),
-                    ws.dockspace().is_dragging() || ws.dockspace().is_resizing(),
+                    ws.routes_gesture_to(instance),
+                    ws.owns_tab_press(instance) || ws.is_dragging() || ws.is_resizing(),
                 )
             };
             if !has_gesture {
+                if ws_up.read(cx).has_last_tab_click() {
+                    ws_up.update(cx, |ws, _| ws.clear_last_tab_click());
+                }
                 return;
             }
             if ev.button != MouseButton::Left
@@ -1344,7 +1368,7 @@ impl Element for DockspaceElement {
                 ws_up.update(cx, |ws, cx| {
                     let _ = ws.cancel_active_gestures(cx);
                 });
-                if was_active_drag_or_resize {
+                if consumes_release {
                     cx.stop_propagation();
                 }
                 return;
@@ -1356,8 +1380,7 @@ impl Element for DockspaceElement {
             ws_up.update(cx, |ws, cx| {
                 ws.handle_pointer_up(surface, pos, ev.modifiers, surface_unoccluded, window, cx);
             });
-            // Stop propagation only when finishing a real drag/resize (never swallow a plain tab click!).
-            if was_active_drag_or_resize {
+            if consumes_release {
                 cx.stop_propagation();
             }
         });

@@ -1,13 +1,16 @@
 use dockspace::{
-    CloseScope, DragSource, DropZone, LayoutDirection, LogicalPoint, LogicalRect, NodeId, TabKey,
+    CloseScope, DragSource, DropZone, FloatingId, LayoutDirection, LogicalPoint, LogicalRect,
+    NodeId, TabKey,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Entity, HitboxBehavior, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled, Window, div, px,
+    App, Context, Entity, FocusHandle, HitboxBehavior, InteractiveElement as _, IntoElement as _,
+    Keystroke, Modifiers, ParentElement as _, SharedString, Styled, Window, div, px,
 };
 
-use super::{Action, FrameGeometry, Painter, bounds_at, tab_title};
+use super::{
+    Action, FrameGeometry, Painter, bounds_at, floating_controls, floating_panel, tab_title,
+};
 use crate::multiview_bridge::Stamp;
 use crate::workspace::tab_scope;
 use crate::{DockIcon, DockWorkspace, PanelMenuItem};
@@ -21,12 +24,14 @@ pub(super) enum MenuKind {
     Tabs(NodeId),
     Context(NodeId, TabKey),
     Actions(NodeId, TabKey),
+    Floating(FloatingId),
 }
 
 impl MenuKind {
-    const fn node(self) -> NodeId {
+    const fn id(self) -> u64 {
         match self {
-            Self::Tabs(node) | Self::Context(node, _) | Self::Actions(node, _) => node,
+            Self::Tabs(node) | Self::Context(node, _) | Self::Actions(node, _) => node.get(),
+            Self::Floating(id) => id.get(),
         }
     }
 }
@@ -38,23 +43,53 @@ pub(crate) struct Menu {
     kind: MenuKind,
     anchor: LogicalRect,
     focused: Option<Command>,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
 }
 
 impl Menu {
-    pub(super) const fn new(stamp: Stamp, kind: MenuKind, anchor: LogicalRect) -> Self {
+    pub(super) fn open(
+        stamp: Stamp,
+        kind: MenuKind,
+        anchor: LogicalRect,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let previous_focus = window.focused(cx);
+        let focus = cx.focus_handle().tab_stop(false);
+        focus.focus(window, cx);
         Self {
             stamp,
             kind,
             anchor,
             scroll: 0.0,
             focused: None,
+            focus,
+            previous_focus,
         }
     }
 
-    pub(super) fn matches(&self, stamp: Stamp, kind: MenuKind, anchor: LogicalRect) -> bool {
-        self.stamp == stamp
-            && self.kind == kind
-            && (!matches!(kind, MenuKind::Context(..)) || self.anchor == anchor)
+    pub(super) fn matches(&self, stamp: Stamp, kind: MenuKind) -> bool {
+        self.stamp == stamp && self.kind == kind
+    }
+
+    pub(crate) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    fn restore_focus(self, fallback: Option<FocusHandle>, window: &mut Window, cx: &mut App) {
+        if self.is_focused(window) {
+            if let Some(focus) = self
+                .previous_focus
+                .into_iter()
+                .chain(fallback)
+                .find(|focus| focus.is_rendered(window))
+            {
+                focus.focus(window, cx);
+            } else {
+                window.blur(cx);
+            }
+        }
     }
 
     pub(super) fn on_trigger(&self, frame: &FrameGeometry, at: LogicalPoint) -> bool {
@@ -66,23 +101,36 @@ impl Menu {
         match self.kind {
             MenuKind::Context(node, key) => {
                 let bar = frame.tabs.iter().find(|bar| bar.node == node)?;
-                let tab = bar.strip.tabs.iter().find(|tab| tab.key == key)?;
-                let at = self.anchor.min();
-                let position = bounds_at(self.anchor, frame.bounds.origin).origin;
-                (tab.visible_bounds.contains(at) && bar.hitbox.bounds.contains(&position))
-                    .then_some(self.anchor)
+                bar.is_tab_visible(key).then_some(self.anchor)
             }
             _ => frame
                 .menu_anchors
                 .iter()
-                .find_map(|&(kind, bounds)| (kind == self.kind).then_some(bounds)),
+                .find_map(|(kind, bounds, _)| (*kind == self.kind).then_some(*bounds)),
         }
     }
 
     fn rows(&self, ws: &DockWorkspace, cx: &App) -> Vec<Row> {
-        let node = self.kind.node();
-        let members = ws.core.tabs_members(node);
         let surface = self.stamp.surface;
+        let node = match self.kind {
+            MenuKind::Tabs(node) | MenuKind::Context(node, _) | MenuKind::Actions(node, _) => node,
+            MenuKind::Floating(id) => {
+                let Some(floating) = ws
+                    .last_layout(surface)
+                    .and_then(|layout| layout.contained.iter().find(|floating| floating.id == id))
+                else {
+                    return Vec::new();
+                };
+                let [dock_back, pop_out, close] = floating_controls(ws, floating, &ws.labels, cx);
+                let mut rows = vec![Row::from_control(dock_back), Row::from_control(pop_out)];
+                if let Some((_, key)) = floating_panel(floating) {
+                    rows.extend(panel_rows(ws, key, cx));
+                }
+                rows.push(Row::from_control(close).section_start());
+                return rows;
+            }
+        };
+        let members = ws.core.tabs_members(node);
         if ws
             .core
             .items_in_node(node)
@@ -118,6 +166,7 @@ impl Menu {
                     .collect();
             }
             MenuKind::Context(_, key) | MenuKind::Actions(_, key) => key,
+            MenuKind::Floating(_) => unreachable!(),
         };
         let location = key.item().and_then(|item| ws.core.item_location(item));
         let source = if let Some(members) = &members {
@@ -212,24 +261,7 @@ impl Menu {
                 Action::DockBack(float),
             ));
         }
-        if let Some(panel) = key.item().and_then(|item| ws.panel(item)) {
-            let mut counts = std::collections::BTreeMap::new();
-            for (index, item) in panel.context_menu_actions(cx).into_iter().enumerate() {
-                let count = counts.entry(item.label.clone()).or_insert(0);
-                let command = Command::Panel(item.label.clone(), *count);
-                *count += 1;
-                rows.push(Row {
-                    label: item.label.clone(),
-                    icon: item.icon,
-                    enabled: item.enabled,
-                    command,
-                    custom: Some(item),
-                    close: None,
-                    section_start: index == 0,
-                    selected: false,
-                });
-            }
-        }
+        rows.extend(panel_rows(ws, key, cx));
         let can_close = |key| ws.can_close_scope(tab_scope(key), cx);
         rows.push(
             Row::command(
@@ -339,8 +371,8 @@ impl Menu {
     ) {
         let ws = workspace.read(cx);
         let current = ws.menu.as_ref().filter(|menu| {
-            menu.matches(self.stamp, self.kind, self.anchor)
-                && ws.focused_within_surface(self.stamp, window, cx)
+            menu.focus == self.focus
+                && menu.is_focused(window)
                 && ws
                     .frame(self.stamp)
                     .is_some_and(|frame| menu.anchor(frame).is_some())
@@ -353,6 +385,33 @@ impl Menu {
             row.execute(self.stamp, workspace, close, window, cx);
         }
     }
+}
+
+fn panel_rows(ws: &DockWorkspace, key: TabKey, cx: &App) -> Vec<Row> {
+    let Some(panel) = key.item().and_then(|item| ws.panel(item)) else {
+        return Vec::new();
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    panel
+        .context_menu_actions(cx)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let count = counts.entry(item.label.clone()).or_insert(0);
+            let command = Command::Panel(item.label.clone(), *count);
+            *count += 1;
+            Row {
+                label: item.label.clone(),
+                icon: item.icon,
+                enabled: item.enabled,
+                command,
+                custom: Some(item),
+                close: None,
+                section_start: index == 0,
+                selected: false,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, PartialEq)]
@@ -380,6 +439,10 @@ struct Row {
 }
 
 impl Row {
+    fn from_control((icon, label, enabled, action): super::Control) -> Self {
+        Self::command(&label, icon, enabled, action)
+    }
+
     fn command(label: &SharedString, icon: DockIcon, enabled: bool, action: Action) -> Self {
         Self {
             label: label.clone(),
@@ -413,22 +476,44 @@ impl Row {
         } else if let Command::Dock(action) = self.command {
             workspace.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
         } else if let Some(item) = self.custom {
-            dismiss_menu(workspace, cx);
+            workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
             window.defer(cx, move |window, cx| (item.callback)(window, cx));
         }
     }
 }
 
-fn dismiss_menu(workspace: &Entity<DockWorkspace>, cx: &mut App) {
-    workspace.update(cx, |ws, cx| {
-        ws.menu = None;
+impl DockWorkspace {
+    pub(crate) fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stamp) = self.window_stamp(window)
+            && let Some(menu) = self.menu.take_if(|menu| menu.stamp == stamp)
+        {
+            let fallback = self
+                .mounted_frame(stamp, window)
+                .map(|frame| frame.focus.clone());
+            menu.restore_focus(fallback, window, cx);
+            cx.notify();
+        } else {
+            self.clear_menu(cx);
+        }
+    }
+
+    pub(crate) fn clear_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else { return };
+        if let Some(slot) = self.windows.get(menu.stamp)
+            && let Some(handle) = slot.handle
+        {
+            let fallback = slot.frame.as_ref().map(|frame| frame.focus.clone());
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| menu.restore_focus(fallback, window, cx));
+            });
+        }
         cx.notify();
-    });
+    }
 }
 
 pub(crate) fn intercept_menu_key(
     workspace: &Entity<DockWorkspace>,
-    key: &str,
+    keystroke: &Keystroke,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -436,8 +521,14 @@ pub(crate) fn intercept_menu_key(
     let Some(stamp) = ws.window_stamp(window) else {
         return false;
     };
-    if key == "escape"
-        && ws.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
+    let key = keystroke.key.as_str();
+    let plain = keystroke.modifiers == Modifiers::none();
+    if plain
+        && key == "escape"
+        && (ws.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
+            || ws
+                .tab_press
+                .is_some_and(|press| press.target.stamp == stamp))
         && ws.mounted_frame(stamp, window).is_some_and(|frame| {
             window.focused(cx).is_none_or(|focus| {
                 !focus.is_rendered(window) || frame.focus.contains(&focus, window)
@@ -450,22 +541,25 @@ pub(crate) fn intercept_menu_key(
         let Some(mut menu) = ws.menu.clone().filter(|menu| menu.stamp == stamp) else {
             return false;
         };
-        let Some(anchor) = ws
-            .mounted_frame(stamp, window)
-            .filter(|_| ws.focused_within_surface(stamp, window, cx))
-            .and_then(|frame| menu.anchor(frame))
-        else {
-            dismiss_menu(workspace, cx);
+        if !menu.is_focused(window) {
+            workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
             return false;
-        };
-        if key == "escape" {
-            dismiss_menu(workspace, cx);
+        }
+        if !plain || !matches!(key, "escape" | "enter" | "up" | "down") {
             return true;
         }
+        let anchor = ws
+            .mounted_frame(stamp, window)
+            .and_then(|frame| menu.anchor(frame));
+        if key == "escape" || anchor.is_none() {
+            workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
+            return true;
+        }
+        let Some(anchor) = anchor else { return true };
         let rows = menu.rows(ws, cx);
         if rows.is_empty() {
-            dismiss_menu(workspace, cx);
-            return false;
+            workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
+            return true;
         }
         let current = match &menu.focused {
             Some(command) => rows.iter().position(|row| &row.command == command),
@@ -527,7 +621,16 @@ impl Painter<'_> {
             bounds_at(bounds, self.frame.bounds.origin),
             geometry.max_scroll,
         ));
-        self.draw(self.skin.render_popup(self.theme), bounds, plane);
+        self.draw(
+            div()
+                .id("dock-menu-focus")
+                .track_focus(&menu.focus)
+                .size_full()
+                .child(self.skin.render_popup(self.theme))
+                .into_any_element(),
+            bounds,
+            plane,
+        );
         let theme = self.theme;
         let inner = geometry.inner;
         for (index, (row, top)) in rows.into_iter().zip(geometry.tops).enumerate() {
@@ -553,7 +656,7 @@ impl Painter<'_> {
             else {
                 continue;
             };
-            let group: SharedString = format!("menu-{}-{index}", menu.kind.node().get()).into();
+            let group: SharedString = format!("menu-{}-{index}", menu.kind.id()).into();
             let color = if row.enabled {
                 theme.text
             } else {

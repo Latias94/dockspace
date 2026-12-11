@@ -15,8 +15,8 @@ use std::time::Duration;
 #[cfg(feature = "motion")]
 use dockspace::MotionSettings;
 use dockspace::{
-    Axis, CloseDecision, ClosePlan, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy,
-    DockRoot, DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
+    Axis, CloseDecision, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy, DockRoot,
+    DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
     ItemPolicyRule, LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing,
     RootAllocation, RootId, TabDecl, TabKey,
 };
@@ -184,7 +184,6 @@ struct WorkbenchShell {
     workspace: Entity<DockWorkspace>,
     surface_view: Entity<DockSurfaceView>,
     dark_mode: bool,
-    pending_closes: Vec<ClosePlan>,
     demo_mode: DemoMode,
     demo_applied: bool,
 }
@@ -286,17 +285,7 @@ impl WorkbenchShell {
         workspace.update(cx, |ws, cx| {
             ws.set_motion_settings(MotionSettings::snappy_spring(), cx);
         });
-        let shell_weak = cx.weak_entity();
-        workspace.update(cx, |ws, _| {
-            ws.on_close_plan(move |plan, _window, cx| {
-                if let Some(shell) = shell_weak.upgrade() {
-                    shell.update(cx, |shell, cx| {
-                        shell.pending_closes.push(plan);
-                        cx.notify();
-                    });
-                }
-            });
-        });
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         if matches!(
             demo_mode,
             DemoMode::CompassDrag | DemoMode::FloatPreview | DemoMode::ContextMenu
@@ -488,11 +477,10 @@ impl WorkbenchShell {
         });
 
         let ws_for_close = workspace.downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            if let Some(ws) = ws_for_close.upgrade() {
-                ws.update(cx, DockWorkspace::shutdown_pop_out_windows);
-            }
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            ws_for_close
+                .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                .unwrap_or(true)
         });
 
         let ws_clone = workspace.clone();
@@ -511,7 +499,6 @@ impl WorkbenchShell {
             workspace,
             surface_view,
             dark_mode,
-            pending_closes: Vec::new(),
             demo_mode,
             demo_applied: false,
         }
@@ -632,10 +619,11 @@ impl Render for WorkbenchShell {
         let ws_rtl = self.workspace.clone();
         let ws_pop = self.workspace.clone();
 
-        let pending_banner = self.pending_closes.first().map(|plan| {
+        let pending_closes = self.workspace.read(cx).pending_close_plans();
+        let pending_banner = pending_closes.first().map(|plan| {
             let tokens: Vec<CloseToken> = plan.pending_items.iter().map(|i| i.token).collect();
             let count = tokens.len();
-            let queued = self.pending_closes.len();
+            let queued = pending_closes.len();
             let tokens_approve = tokens.clone();
             let tokens_cancel = tokens;
             let ws_approve = self.workspace.clone();
@@ -671,36 +659,28 @@ impl Render for WorkbenchShell {
                                 .danger()
                                 .xsmall()
                                 .label("Close Anyway")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.pending_closes.is_empty() {
-                                        this.pending_closes.remove(0);
-                                    }
+                                .on_click(move |_, _, cx| {
                                     ws_approve.update(cx, |ws, cx| {
                                         for &token in &tokens_approve {
                                             let _ =
                                                 ws.resolve_close(token, CloseDecision::Approve, cx);
                                         }
                                     });
-                                    cx.notify();
-                                })),
+                                }),
                         )
                         .child(
                             Button::new("confirm-close-cancel")
                                 .ghost()
                                 .xsmall()
                                 .label("Keep Open")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.pending_closes.is_empty() {
-                                        this.pending_closes.remove(0);
-                                    }
+                                .on_click(move |_, _, cx| {
                                     ws_cancel.update(cx, |ws, cx| {
                                         for &token in &tokens_cancel {
                                             let _ =
                                                 ws.resolve_close(token, CloseDecision::Veto, cx);
                                         }
                                     });
-                                    cx.notify();
-                                })),
+                                }),
                         ),
                 )
         });

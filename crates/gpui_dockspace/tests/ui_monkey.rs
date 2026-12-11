@@ -980,10 +980,11 @@ impl Frame<'_> {
 
 fn title_grip(paint: Painted, floating: &SolvedFloating) -> Option<LogicalRect> {
     let grip = paint.grip()?;
+    let visible = floating.title_bounds.intersect(floating.clip_bounds)?;
     // GPUI snaps painted edges to device pixels.
-    ((paint.bounds.x() - floating.title_bounds.x()).abs() <= 1.0
-        && (paint.bounds.y() - floating.title_bounds.y()).abs() <= 1.0
-        && (paint.bounds.width() - floating.title_bounds.width()).abs() <= 1.0)
+    ((paint.bounds.x() - visible.x()).abs() <= 1.0
+        && (paint.bounds.y() - visible.y()).abs() <= 1.0
+        && (paint.bounds.width() - visible.width()).abs() <= 1.0)
         .then_some(grip)
 }
 

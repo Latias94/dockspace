@@ -23,7 +23,7 @@ use crate::{
 
 mod gesture;
 use gesture::{ChromeHover, DragHover, HoverTimer};
-pub(crate) use gesture::{Gesture, ResizeControl, ResizeHover};
+pub(crate) use gesture::{Gesture, ResizeControl, ResizeHover, TabPress, TabPressPart, TabTarget};
 
 pub(crate) type CloseHandler = Rc<dyn Fn(ClosePlan, &mut Window, &mut App)>;
 pub(crate) type ExternalDropHandler =
@@ -89,14 +89,15 @@ pub struct DockWorkspace {
     pub(crate) gesture: Option<Gesture>,
     pub(crate) menu: Option<Menu>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
-    pub(crate) pressed_tab: Option<(Stamp, NodeId)>,
+    pub(crate) tab_press: Option<TabPress>,
+    pub(crate) last_tab_click: Option<TabPress>,
     panel_observations: BTreeMap<ItemId, Subscription>,
     chrome_hover: Option<ChromeHover>,
     pub(crate) chrome_pointer: Option<Stamp>,
     hover: Option<DragHover>,
     hover_timer: Option<HoverTimer>,
     drag_scroll_task: Option<Task<()>>,
-    close_handler: Option<CloseHandler>,
+    pub(crate) close_handler: Option<CloseHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
     scroll: BTreeMap<NodeId, TabScroll>,
     started_at: Instant,
@@ -112,13 +113,8 @@ impl DockWorkspace {
     pub fn new(mut core: Dockspace, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         let keyboard = cx.intercept_keystrokes(move |event, window, cx| {
-            if event.keystroke.modifiers == gpui::Modifiers::none()
-                && matches!(
-                    event.keystroke.key.as_str(),
-                    "escape" | "up" | "down" | "enter"
-                )
-                && let Some(workspace) = weak.upgrade()
-                && intercept_menu_key(&workspace, &event.keystroke.key, window, cx)
+            if let Some(workspace) = weak.upgrade()
+                && intercept_menu_key(&workspace, &event.keystroke, window, cx)
             {
                 cx.stop_propagation();
             }
@@ -147,7 +143,8 @@ impl DockWorkspace {
             gesture: None,
             menu: None,
             focused_nodes: BTreeMap::new(),
-            pressed_tab: None,
+            tab_press: None,
+            last_tab_click: None,
             panel_observations: BTreeMap::new(),
             chrome_hover: None,
             chrome_pointer: None,
@@ -181,6 +178,7 @@ impl DockWorkspace {
 
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
+        self.cancel_stale_primary_close();
         for surface in self.core.surfaces() {
             // An empty Central anchor stays valid in core even after its last tab leaves.
             if self.core.can_unzoom(surface) && self.core.active_items(surface).is_empty() {
@@ -269,7 +267,7 @@ impl DockWorkspace {
 
     /// Replaces the chrome renderer and its layout metrics.
     pub fn set_skin(&mut self, skin: impl DockChromeSkin, cx: &mut Context<Self>) {
-        self.clear_interaction();
+        self.clear_interaction(cx);
         self.skin = Rc::new(skin);
         self.flush_effects(cx);
     }
@@ -277,7 +275,7 @@ impl DockWorkspace {
     /// Sets the layout and tab strip direction for every surface.
     pub fn set_direction(&mut self, direction: LayoutDirection, cx: &mut Context<Self>) {
         if self.direction != direction {
-            self.clear_interaction();
+            self.clear_interaction(cx);
             self.direction = direction;
             self.scroll.clear();
             self.flush_effects(cx);
@@ -393,7 +391,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.core.reset_layout(layout)?;
-        self.clear_interaction();
+        self.clear_interaction(cx);
         self.focused_nodes.clear();
         self.flush_effects(cx);
         Ok(())
@@ -440,7 +438,7 @@ impl DockWorkspace {
         let report = self
             .core
             .load_document_with_policy(document, keys, policy, is_known)?;
-        self.clear_interaction();
+        self.clear_interaction(cx);
         self.focused_nodes.clear();
         self.flush_effects(cx);
         Ok(report)
@@ -557,7 +555,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<CloseOutcome, DockError> {
-        if !self.can_close_scope(scope, cx) {
+        if self.primary_close_pending() || !self.can_close_scope(scope, cx) {
             return Ok(CloseOutcome::Vetoed);
         }
         let existing = self
@@ -569,40 +567,7 @@ impl DockWorkspace {
         if let CloseOutcome::Pending(plan) = &outcome
             && !existing
         {
-            let weak = cx.weak_entity();
-            let mut plan = plan.clone();
-            window.defer(cx, move |window, cx| {
-                let Some(workspace) = weak.upgrade() else {
-                    return;
-                };
-                let mut outstanding = Vec::new();
-                for approval in plan.pending_items {
-                    let ws = workspace.read(cx);
-                    if !ws.core.is_close_token_valid(approval.token) {
-                        continue;
-                    }
-                    let decision = if ws.can_close_scope(plan.scope, cx) {
-                        ws.panel(approval.item)
-                            .and_then(|panel| panel.on_close_request(approval.token, window, cx))
-                    } else {
-                        Some(CloseDecision::Veto)
-                    };
-                    if let Some(decision) = decision {
-                        workspace
-                            .update(cx, |ws, cx| ws.resolve_close(approval.token, decision, cx));
-                    } else {
-                        outstanding.push(approval);
-                    }
-                }
-                let ws = workspace.read(cx);
-                outstanding.retain(|approval| ws.core.is_close_token_valid(approval.token));
-                if !outstanding.is_empty()
-                    && let Some(handler) = ws.close_handler.clone()
-                {
-                    plan.pending_items = outstanding;
-                    handler(plan, window, cx);
-                }
-            });
+            Self::dispatch_close_plan(plan.clone(), window, cx);
         }
         Ok(outcome)
     }
@@ -614,6 +579,9 @@ impl DockWorkspace {
         decision: CloseDecision,
         cx: &mut Context<Self>,
     ) -> CloseResolution {
+        if let Some(resolution) = self.resolve_primary_close(token, decision, cx) {
+            return resolution;
+        }
         if !self.core.is_close_token_valid(token) {
             return CloseResolution::Stale;
         }
@@ -842,13 +810,15 @@ impl DockWorkspace {
         delta: f64,
         limit: f64,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let current = &mut self.scroll.entry(node).or_default().offset;
         let offset = (*current + delta).clamp(0.0, limit);
-        if (*current - offset).abs() > f64::EPSILON {
-            *current = offset;
-            cx.notify();
+        if (*current - offset).abs() <= f64::EPSILON {
+            return false;
         }
+        *current = offset;
+        cx.notify();
+        true
     }
 
     pub(crate) fn tab_scroll(&mut self, node: NodeId, members: &[TabMemberInfo]) -> (f64, bool) {
@@ -892,7 +862,7 @@ impl DockWorkspace {
             frame.bounds != bounds || (frame.scale - window.scale_factor()).abs() > f32::EPSILON
         }) && self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
         {
-            self.clear_interaction();
+            self.clear_interaction(cx);
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, Self::flush_effects);
@@ -1062,17 +1032,27 @@ impl DockWorkspace {
                     .filter_map(|ghost| ghost.item)
                     .any(|item| old.mounted.contains(&item) && !frame.mounted.contains(&item))
             });
+        if self.menu.as_ref().is_some_and(|menu| {
+            menu.stamp == stamp && (!menu.is_focused(window) || menu.anchor(&frame).is_none())
+        }) {
+            self.clear_menu(cx);
+        }
         if let Some(slot) = self.windows.get_mut(stamp) {
             first_pop_out_frame =
                 slot.frame.is_none() && stamp.surface != self.core.primary_surface();
-            if self
-                .menu
-                .as_ref()
-                .is_some_and(|menu| menu.stamp == stamp && menu.anchor(&frame).is_none())
-            {
-                self.menu = None;
-            }
             slot.frame = Some(frame);
+        }
+        if self
+            .tab_press
+            .is_some_and(|press| press.target.stamp == stamp && !press.target.is_live(self, window))
+        {
+            self.tab_press = None;
+        }
+        if self
+            .last_tab_click
+            .is_some_and(|click| click.target.stamp == stamp && !click.target.is_live(self, window))
+        {
+            self.last_tab_click = None;
         }
         if released || first_pop_out_frame {
             cx.notify();
@@ -1145,29 +1125,8 @@ impl DockWorkspace {
         });
         match key.key.as_str() {
             "tab" if ctrl => {
-                let mut candidates = Vec::new();
-                if let Some(item) = item
-                    && let Some(location) = self.core.item_location(item)
-                {
-                    if location.tab_index.is_some() {
-                        candidates.push(location.node);
-                    }
-                    if let Some(layout) = self.last_layout(surface) {
-                        let enclosing: Vec<_> = layout
-                            .all_tabs()
-                            .filter(|tabs| tabs.root == location.root && tabs.node != location.node)
-                            .filter(|tabs| {
-                                tabs.selected
-                                    .and_then(TabKey::layout_node)
-                                    .is_some_and(|layout| {
-                                        self.core.items_in_node(layout).contains(&item)
-                                    })
-                            })
-                            .map(|tabs| tabs.node)
-                            .collect();
-                        candidates.extend(enclosing.into_iter().rev());
-                    }
-                }
+                let mut candidates =
+                    item.map_or_else(Vec::new, |item| self.enclosing_tabs(surface, item));
                 if let Some(focused) = self.focused_node(surface)
                     && !candidates.contains(&focused)
                 {
@@ -1194,14 +1153,23 @@ impl DockWorkspace {
                 self.select_tab(node, next, cx).unwrap_or(false) || restored
             }
             "w" if (ctrl || cmd) && !key.modifiers.shift => {
-                let scope = item.map(CloseScope::Item).or_else(|| {
-                    self.core
-                        .tabs_members(self.focused_node(surface)?)
-                        .and_then(|members| {
-                            members.into_iter().find(|tab| tab.selected && tab.visible)
+                let scope = if let Some(item) = zoomed {
+                    Some(CloseScope::Item(item))
+                } else if let Some(item) = item {
+                    self.enclosing_tabs(surface, item)
+                        .into_iter()
+                        .find_map(|node| self.selected_tab_scope(node))
+                        .or(Some(CloseScope::Item(item)))
+                } else {
+                    self.focused_node(surface).and_then(|node| {
+                        self.selected_tab_scope(node).or_else(|| {
+                            self.last_layout(surface)?
+                                .all_panes()
+                                .find(|pane| pane.node == node)
+                                .map(|pane| CloseScope::Item(pane.item))
                         })
-                        .map(|tab| tab_scope(tab.key))
-                });
+                    })
+                };
                 let Some(scope) = scope else { return false };
                 let pending = self
                     .core
@@ -1215,6 +1183,49 @@ impl DockWorkspace {
                 }
             }
             _ => false,
+        }
+    }
+
+    fn enclosing_tabs(&self, surface: SurfaceId, item: ItemId) -> Vec<NodeId> {
+        let Some(location) = self.core.item_location(item) else {
+            return Vec::new();
+        };
+        let mut nodes: Vec<_> =
+            self.last_layout(surface)
+                .into_iter()
+                .flat_map(|layout| {
+                    layout.all_tabs().filter(|tabs| {
+                        tabs.root == location.root
+                            && tabs.bounds.intersect(layout.bounds).is_some()
+                            && (tabs.node == location.node && location.tab_index.is_some()
+                                || tabs.selected.and_then(TabKey::layout_node).is_some_and(
+                                    |node| self.core.items_in_node(node).contains(&item),
+                                ))
+                    })
+                })
+                .map(|tabs| tabs.node)
+                .collect();
+        nodes.reverse();
+        nodes
+    }
+
+    fn selected_tab_scope(&self, node: NodeId) -> Option<CloseScope> {
+        self.core
+            .tabs_members(node)?
+            .into_iter()
+            .find(|tab| tab.selected && tab.visible)
+            .map(|tab| tab_scope(tab.key))
+    }
+
+    pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
+        let dirty = |item| {
+            self.panels
+                .get(&item)
+                .is_some_and(|panel| panel.is_dirty(cx))
+        };
+        match key {
+            TabKey::Item(item) => dirty(item),
+            TabKey::Layout(node) => self.core.items_in_node(node).into_iter().any(dirty),
         }
     }
 

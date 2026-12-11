@@ -8,7 +8,7 @@ use std::time::Duration;
 use dockspace::{
     Axis, ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragModifiers,
     DragSource, DropZone, FloatingChromeQuery, FloatingId, GuideClusterScope, ItemId, LayoutConfig,
-    LayoutDirection, NodeId, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay,
+    LayoutDirection, NodeId, RootId, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay,
     SolvedSplitter, SolvedTabs, SurfaceId, TabDwellIndicator, TabKey, TabMemberInfo, ZoomTarget,
 };
 use gpui::{
@@ -24,14 +24,14 @@ use gpui_kit::component::{
     StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     tab::{Tab, TabBar, TabVariant},
     tooltip::Tooltip,
     v_flex,
 };
 
 use crate::panel::DockPanelHandle;
-use crate::workspace::DockWorkspace;
+use crate::workspace::{DockWorkspace, TabBatchClose, TabPressPart};
 
 /// Prepainted geometry of one visible tab item inside a native tab bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -304,6 +304,16 @@ pub struct FloatingChromeContext<'a> {
     pub lookup_panel: &'a dyn Fn(ItemId) -> Option<DockPanelHandle>,
     /// Configured frame border width in logical pixels.
     pub border_width: Pixels,
+}
+
+impl FloatingChromeContext<'_> {
+    /// The portion of the title bar visible inside the containing surface, in logical pixels.
+    #[must_use]
+    pub fn visible_title_bounds(&self) -> Option<dockspace::LogicalRect> {
+        self.floating
+            .title_bounds
+            .intersect(self.floating.clip_bounds)
+    }
 }
 
 /// Context for rendering a collapsed edge dock strip.
@@ -897,22 +907,25 @@ fn split_tab_actions(
     menu
 }
 
-#[derive(Clone, Copy)]
-enum TabDockBack {
-    Surface,
-    Floating(FloatingId),
-}
-
 #[derive(Clone)]
 struct TabActions {
     workspace: Entity<DockWorkspace>,
     surface: SurfaceId,
     node: NodeId,
-    dock_back: Option<TabDockBack>,
+    dock_back: bool,
     labels: DockSkinLabels,
 }
 
 impl TabActions {
+    fn open_at(&self, key: TabKey, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            self.menu(key, menu, window, cx)
+        });
+        self.workspace.update(cx, |ws, cx| {
+            ws.open_tab_context_menu(self.surface, (self.node, key), position, menu, window, cx);
+        });
+    }
+
     fn button(self, key: TabKey) -> impl IntoElement {
         Button::new(("dockspace-more", self.node.get()))
             .ghost()
@@ -939,32 +952,25 @@ impl TabActions {
         let Some(members) = dockspace.tabs_members(node) else {
             return menu;
         };
-        let Some(anchor) = members
+        if !members
             .iter()
-            .position(|member| member.visible && member.key == key)
-        else {
+            .any(|member| member.visible && member.key == key)
+        {
             return menu;
-        };
+        }
         let source = DragSource::Tab { tabs: node, key };
         let can_split = dockspace.can_split_tab(node, key).is_ok();
-        let can_float = !matches!(dock_back, Some(TabDockBack::Floating(_)))
-            && dockspace.can_float(source).is_ok();
+        let can_float = dockspace.can_float(source).is_ok();
         let can_pop_out = dockspace.can_pop_out(source).is_ok();
         let can_restore = dockspace.can_unzoom(surface);
         let can_zoom = can_restore || ws.can_zoom_tab_key(surface, node, key, cx);
         let can_close = ws.can_close_scope_in_chrome(crate::workspace::tab_close_scope(key), cx);
-        let rtl = ws.tab_bar_is_rtl(node, cx);
-        let (mut can_close_all, mut can_close_other, mut can_close_right) = (false, false, false);
-        for (index, member) in members.iter().enumerate() {
-            if member.visible && ws.can_batch_close_tab(member.key, cx) {
-                can_close_all = true;
-                can_close_other |= index != anchor;
-                can_close_right |= if rtl { index < anchor } else { index > anchor };
-            }
-        }
+        let can_close_all = ws.can_close_tab_batch(node, TabBatchClose::All, cx);
+        let can_close_other = ws.can_close_tab_batch(node, TabBatchClose::Others(key), cx);
+        let can_close_right = ws.can_close_tab_batch(node, TabBatchClose::RightOf(key), cx);
         let panel = key.item().and_then(|item| ws.panel(item));
         let dock_back =
-            dock_back.filter(|_| !dockspace.policy().locked && dockspace.policy().allow_docking);
+            *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
 
         if can_split {
             menu = split_tab_actions(menu, workspace, node, key, labels);
@@ -990,7 +996,7 @@ impl TabActions {
             ));
         }
 
-        if can_float || can_pop_out || dock_back.is_some() {
+        if can_float || can_pop_out || dock_back {
             menu = menu.separator();
         }
         if can_float {
@@ -1017,25 +1023,14 @@ impl TabActions {
                     }),
             );
         }
-        if let Some(dock_back) = dock_back {
+        if dock_back {
             let workspace = workspace.clone();
-            let label = match dock_back {
-                TabDockBack::Surface => &labels.dock_back_to_main,
-                TabDockBack::Floating(_) => &labels.dock_back,
-            };
             menu = menu.item(
-                PopupMenuItem::new(label.clone())
+                PopupMenuItem::new(labels.dock_back_to_main.clone())
                     .icon(Icon::default().data(DOCK_BACK_SVG))
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |_, _, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = match dock_back {
-                                TabDockBack::Surface => {
-                                    ws.dock_surface_back_to_primary(surface, cx)
-                                }
-                                TabDockBack::Floating(floating) => {
-                                    ws.dock_floating_back(surface, floating, window, cx)
-                                }
-                            };
+                            let _ = ws.dock_surface_back_to_primary(surface, cx);
                         });
                     }),
             );
@@ -1084,6 +1079,115 @@ impl TabActions {
                     workspace.update(cx, |ws, cx| ws.close_all_tabs(node, window, cx));
                 },
             ));
+        }
+        menu
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FloatingAction {
+    DockBack,
+    PopOut,
+    Close,
+}
+
+impl FloatingAction {
+    fn appearance(self, labels: &DockSkinLabels) -> (&'static str, SharedString, Icon) {
+        match self {
+            Self::DockBack => (
+                "dockspace-float-dockback",
+                labels.dock_back.clone(),
+                Icon::default().data(DOCK_BACK_SVG),
+            ),
+            Self::PopOut => (
+                "dockspace-float-popout",
+                labels.pop_out_to_os_window.clone(),
+                Icon::new(IconName::ExternalLink),
+            ),
+            Self::Close => (
+                "dockspace-float-close",
+                labels.close_floating_window.clone(),
+                Icon::new(IconName::Close),
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FloatingActions {
+    workspace: Entity<DockWorkspace>,
+    surface: SurfaceId,
+    id: FloatingId,
+    root: RootId,
+    panel: Option<(TabKey, ZoomTarget)>,
+    controls: [(FloatingAction, bool); 3],
+    labels: DockSkinLabels,
+}
+
+impl FloatingActions {
+    fn run(&self, action: FloatingAction, window: &mut Window, cx: &mut App) {
+        cx.stop_propagation();
+        self.workspace.update(cx, |ws, cx| match action {
+            FloatingAction::DockBack => {
+                let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+            }
+            FloatingAction::PopOut => {
+                let _ = ws.pop_out_floating(self.id, window, cx);
+            }
+            FloatingAction::Close => ws.request_close_root(self.root, window, cx),
+        });
+    }
+
+    fn button(&self, action: FloatingAction, enabled: bool, width: Pixels) -> Button {
+        let (id, label, icon) = action.appearance(&self.labels);
+        let actions = self.clone();
+        Button::new((id, self.id.get()))
+            .ghost()
+            .xsmall()
+            .compact()
+            .w(width)
+            .px_0()
+            .flex_shrink_0()
+            .icon(icon)
+            .disabled(!enabled)
+            .tooltip(label)
+            .on_click(move |_, window, cx| actions.run(action, window, cx))
+    }
+
+    fn menu(&self, mut menu: PopupMenu, window: &mut Window, cx: &mut App) -> PopupMenu {
+        menu = menu.scrollable(true);
+        if let Some((key, target)) = self.panel {
+            let ws = self.workspace.read(cx);
+            let restore = ws.dockspace().can_unzoom(self.surface);
+            if restore || ws.can_zoom_target_in_chrome(self.surface, target, cx) {
+                let (label, icon) = if restore {
+                    (&self.labels.restore_layout, IconName::Minimize)
+                } else {
+                    (&self.labels.maximize_panel, IconName::Maximize)
+                };
+                let workspace = self.workspace.clone();
+                let surface = self.surface;
+                menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
+                    move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.toggle_zoom(surface, target, window, cx);
+                        });
+                    },
+                ));
+            }
+            if let Some(panel) = key.item().and_then(|item| ws.panel(item)) {
+                menu = panel.popup_menu(menu.separator(), window, cx);
+            }
+        }
+        for (action, enabled) in self.controls {
+            let (_, label, icon) = action.appearance(&self.labels);
+            let actions = self.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .disabled(!enabled)
+                    .on_click(move |_, window, cx| actions.run(action, window, cx)),
+            );
         }
         menu
     }
@@ -1594,9 +1698,11 @@ impl DockChromeSkin for GpuiKitDockSkin {
             workspace: ctx.workspace.clone(),
             surface,
             node: node_id,
-            dock_back: ctx.can_dock_surface_back.then_some(TabDockBack::Surface),
+            dock_back: ctx.can_dock_surface_back,
             labels: self.labels.clone(),
         };
+        // Keep Kit's keyboard and touch entry points. Mouse menus follow the dock tab
+        // identity because its native trigger can move away from the opening point.
         if !tab_metas.is_empty() {
             let actions = actions.clone();
             let keys: Vec<_> = tab_metas.iter().map(|meta| meta.0).collect();
@@ -1630,6 +1736,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 }
             };
             let tab_tooltip = panel_handle.as_ref().and_then(|h| h.tab_tooltip(cx));
+            let layout_tooltip = member.layout_title.clone().map(SharedString::from);
             let can_drag = (ctx.can_drag_member)(key);
             let ws_select = ctx.workspace.clone();
             let ws_drag = ctx.workspace.clone();
@@ -1637,9 +1744,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let ws_middle = ctx.workspace.clone();
             let ws_hover = ctx.workspace.clone();
             let item_uid = (node_id.get() << 16) ^ (*model_ordinal as u64);
-            let is_dirty = panel_handle
-                .as_ref()
-                .is_some_and(|panel| panel.is_dirty(cx));
+            let is_dirty = ctx.workspace.read(cx).tab_is_dirty(key, cx);
             let show_dirty_dot = is_dirty && (!is_hovered || !*can_close);
             let show_close_button = *can_close && !show_dirty_dot && (is_selected || is_hovered);
             let dwell = ctx
@@ -1649,9 +1754,6 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let drag_title = plain_title.clone();
 
             let expand_tab_padding = !matches!(self.tab_variant, TabVariant::Underline);
-            // Attach left-click drag arming on `tab_content` (a child of `Tab`) so it fires
-            // BEFORE `gpui_base::Tab`'s own `on_mouse_down` (which calls `stop_propagation()`),
-            // and span `Tab`'s 12px horizontal padding so there is zero dead drag zone.
             let tab_content = h_flex()
                 .id(("dockspace-tab-item", item_uid))
                 .relative()
@@ -1663,22 +1765,16 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 .when_some(tab_tooltip, |d, tip| {
                     d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 })
-                .when(can_drag, |d| {
-                    d.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                            ws_drag.update(cx, |ws, cx| {
-                                ws.arm_tab_drag(
-                                    surface,
-                                    node_id,
-                                    key,
-                                    ev.position,
-                                    drag_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
+                .when_some(layout_tooltip, |d, title| {
+                    d.tooltip(move |window, cx| {
+                        let title = title.clone();
+                        Tooltip::element(move |_, _| {
+                            div().id(title.clone()).test_support().child(title.clone())
                         })
+                        .build(window, cx)
+                    })
                 })
+                .when(can_drag, Styled::cursor_pointer)
                 .when(is_being_dragged, |d| d.opacity(0.45))
                 .test_support()
                 .when_some(tab_icon, |d, icon| d.child(icon.xsmall()))
@@ -1702,9 +1798,17 @@ impl DockChromeSkin for GpuiKitDockSkin {
                         .items_center()
                         .justify_center()
                         .when(show_dirty_dot, |slot| {
-                            slot.child(div().size(px(7.0)).rounded_full().bg(dirty_color))
+                            slot.child(
+                                div()
+                                    .id(("dockspace-tab-dirty", item_uid))
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(dirty_color)
+                                    .test_support(),
+                            )
                         })
                         .when(show_close_button, |slot| {
+                            let ws_press = ws_close.clone();
                             slot.child(
                                 Button::new(("dockspace-tab-close", item_uid))
                                     .ghost()
@@ -1712,14 +1816,31 @@ impl DockChromeSkin for GpuiKitDockSkin {
                                     .compact()
                                     .icon(IconName::Close)
                                     .tooltip(close_tooltip)
+                                    .capture_any_mouse_down(move |ev, window, cx| {
+                                        ws_press.update(cx, |ws, _| {
+                                            ws.press_tab(
+                                                surface,
+                                                (node_id, key),
+                                                TabPressPart::Close,
+                                                ev,
+                                                None,
+                                                window,
+                                            );
+                                        });
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .on_click(move |event, window, cx| {
                                         cx.stop_propagation();
                                         ws_close.update(cx, |ws, cx| {
-                                            ws.handle_tab_close_click(
-                                                surface, node_id, key, event, window, cx,
+                                            ws.activate_tab_control(
+                                                surface,
+                                                (node_id, key),
+                                                TabPressPart::Close,
+                                                event,
+                                                window,
+                                                cx,
                                             );
                                         });
                                     }),
@@ -1765,8 +1886,25 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 ctx.tab_slot_recorder
                     .record_tab(key, *model_ordinal, is_selected, tab_content);
 
+            let context_actions = actions.clone();
             let tab = Tab::new()
                 .selected(is_selected)
+                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    context_actions.open_at(key, ev.position, window, cx);
+                })
+                .capture_any_mouse_down(move |ev, window, cx| {
+                    ws_drag.update(cx, |ws, _| {
+                        ws.press_tab(
+                            surface,
+                            (node_id, key),
+                            TabPressPart::Body,
+                            ev,
+                            can_drag.then(|| drag_title.clone()),
+                            window,
+                        );
+                    });
+                })
                 .when(*can_close, |tab| {
                     tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                         cx.stop_propagation();
@@ -1781,7 +1919,14 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 .child(measured_content)
                 .on_click(move |event, window, cx| {
                     ws_select.update(cx, |ws, cx| {
-                        ws.handle_tab_body_click(surface, node_id, key, event, window, cx);
+                        ws.activate_tab_control(
+                            surface,
+                            (node_id, key),
+                            TabPressPart::Body,
+                            event,
+                            window,
+                            cx,
+                        );
                     });
                 });
             bar = bar.child(tab);
@@ -1909,7 +2054,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
         if (ctx.can_drag_group || ctx.can_zoom_container) && !visible_members.is_empty() {
             let workspace = ctx.workspace.clone();
             let can_drag_group = ctx.can_drag_group;
-            let can_zoom = ctx.can_zoom_container;
+            let selected = ctx.tabs.selected;
             let title = ctx
                 .tabs
                 .selected
@@ -1927,21 +2072,18 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .when(can_drag_group, |d| d.cursor(CursorStyle::OpenHand))
                     .test_support()
                     .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                        workspace.update(cx, |ws, cx| {
-                            if ev.click_count == 2 && can_zoom {
-                                let _ =
-                                    ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
-                            } else if can_drag_group {
-                                ws.arm_tabs_group_drag(
+                        if let Some(key) = selected {
+                            workspace.update(cx, |ws, _| {
+                                ws.press_tab(
                                     surface,
-                                    node_id,
-                                    ev.position,
-                                    title.clone(),
+                                    (node_id, key),
+                                    TabPressPart::Group,
+                                    ev,
+                                    can_drag_group.then(|| title.clone()),
                                     window,
-                                    cx,
                                 );
-                            }
-                        });
+                            });
+                        }
                     }),
             );
         }
@@ -1979,9 +2121,11 @@ impl DockChromeSkin for GpuiKitDockSkin {
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let Some(visible) = ctx.visible_title_bounds() else {
+            return div().into_any_element();
+        };
         let theme = cx.theme();
         let fl_id = ctx.floating.id;
-        let root_id = ctx.floating.root;
         let surface = ctx.surface;
         let sole_tab = ctx.floating.tree.tabs.first().and_then(|tabs| {
             if tabs.header_bounds.is_some() || Some(tabs.bounds) != ctx.floating.tree.bounds {
@@ -1991,35 +2135,79 @@ impl DockChromeSkin for GpuiKitDockSkin {
             let member = visible.next()?;
             visible.next().is_none().then_some((tabs.node, member))
         });
-        let sole_panel = sole_tab
-            .and_then(|(_, member)| member.item)
-            .and_then(ctx.lookup_panel);
-        let is_dirty = sole_panel.as_ref().is_some_and(|panel| panel.is_dirty(cx));
-        let title: SharedString = ctx.floating.title.clone().map_or_else(
-            || {
-                sole_tab.map_or_else(
-                    || format!("{}{}", self.labels.default_floating_prefix, fl_id.get()).into(),
-                    |(_, member)| self.tab_plain_title(member, sole_panel.as_ref(), None, cx),
+        let panel = sole_tab
+            .map(|(node, member)| (member.key, ZoomTarget::Node(node)))
+            .or(match ctx.floating.tree.panes.as_slice() {
+                [pane] if ctx.floating.tree.tabs.is_empty() => {
+                    Some((TabKey::Item(pane.item), ZoomTarget::Item(pane.item)))
+                }
+                _ => None,
+            });
+        let ws = ctx.workspace.read(cx);
+        let rtl = ws.direction() == LayoutDirection::Rtl;
+        let is_dirty = panel.is_some_and(|(key, _)| ws.tab_is_dirty(key, cx));
+        let title = if let Some(title) = &ctx.floating.title {
+            title.clone().into()
+        } else if let Some((key, _)) = panel {
+            let handle = key.item().and_then(ctx.lookup_panel);
+            if let Some((_, member)) = sole_tab {
+                self.tab_plain_title(member, handle.as_ref(), None, cx)
+            } else {
+                handle.map_or_else(
+                    || {
+                        format!(
+                            "{}{}",
+                            self.labels.default_panel_prefix,
+                            key.item().expect("bare pane").get()
+                        )
+                        .into()
+                    },
+                    |panel| panel.title_text(cx),
                 )
-            },
-            SharedString::from,
-        );
-
+            }
+        } else {
+            format!("{}{}", self.labels.default_floating_prefix, fl_id.get()).into()
+        };
+        let actions = FloatingActions {
+            workspace: ctx.workspace.clone(),
+            surface,
+            id: fl_id,
+            root: ctx.floating.root,
+            panel,
+            controls: [
+                (FloatingAction::DockBack, ctx.can_dock_back),
+                (FloatingAction::PopOut, ctx.can_pop_out),
+                (FloatingAction::Close, ctx.can_close),
+            ],
+            labels: self.labels.clone(),
+        };
+        let individual = actions
+            .controls
+            .into_iter()
+            .filter(|(action, enabled)| *enabled || matches!(action, FloatingAction::Close));
+        let panel_menu = panel.is_some() && self.show_default_actions_menu;
+        let visible_width = visible.width();
+        let full_width =
+            24.0 + 20.0 * (individual.clone().count() + usize::from(panel_menu)) as f64;
+        let compact = visible_width < full_width;
+        let control_width = if compact {
+            // The solver keeps a title slice visible even when most of the frame is off-screen.
+            // On a very small viewport, split that slice between the grip and the overflow menu.
+            px((visible_width - 24.0).clamp(visible_width.min(20.0) / 2.0, 20.0) as f32)
+        } else {
+            px(20.0)
+        };
         let ws_drag = ctx.workspace.clone();
-        let ws_dock = ctx.workspace.clone();
-        let ws_pop = ctx.workspace.clone();
-        let ws_close = ctx.workspace.clone();
-
-        // Title drag handle is strictly separated as a sibling from the action buttons so
-        // clicking `Dock Back`, `Pop Out`, or `Close` never triggers a floating move gesture.
         let drag_handle = div()
             .id(("dockspace-float-drag", fl_id.get()))
             .flex_1()
             .h_full()
             .min_w_0()
             .flex()
+            .when(rtl, Styled::flex_row_reverse)
             .items_center()
-            .gap_1p5()
+            .gap_1()
+            .px_1()
             .cursor(CursorStyle::OpenHand)
             .test_support()
             .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
@@ -2028,7 +2216,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
                 });
                 cx.stop_propagation();
             })
-            .when(is_dirty, |handle| {
+            .when(is_dirty && visible_width >= 32.0, |handle| {
                 handle.child(
                     div()
                         .id(("dockspace-float-dirty", fl_id.get()))
@@ -2041,6 +2229,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             })
             .child(
                 div()
+                    .min_w_0()
                     .text_xs()
                     .font_semibold()
                     .text_color(if ctx.floating.is_frontmost {
@@ -2051,14 +2240,39 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     .truncate()
                     .child(title),
             );
-
+        let drag_handle = if panel.is_some() || compact {
+            let actions = actions.clone();
+            drag_handle
+                .context_menu(move |menu, window, cx| actions.menu(menu, window, cx))
+                .into_any_element()
+        } else {
+            drag_handle.into_any_element()
+        };
+        let mut controls = h_flex().when(rtl, Styled::flex_row_reverse).items_center();
+        if panel_menu || compact {
+            let actions = actions.clone();
+            controls = controls.child(
+                Button::new(("dockspace-float-more", fl_id.get()))
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .w(control_width)
+                    .px_0()
+                    .flex_shrink_0()
+                    .icon(IconName::Ellipsis)
+                    .tooltip(self.labels.panel_actions.clone())
+                    .dropdown_menu(move |menu, window, cx| actions.menu(menu, window, cx)),
+            );
+        }
+        if !compact {
+            controls = controls.children(
+                individual.map(|(action, enabled)| actions.button(action, enabled, control_width)),
+            );
+        }
         h_flex()
             .id(("dockspace-float-title", fl_id.get()))
-            .w_full()
-            .h_full()
-            .px_2p5()
-            .gap_1()
-            .justify_between()
+            .size_full()
+            .when(rtl, Styled::flex_row_reverse)
             .items_center()
             .bg(if ctx.floating.is_frontmost {
                 theme.title_bar
@@ -2069,76 +2283,7 @@ impl DockChromeSkin for GpuiKitDockSkin {
             .border_color(theme.border)
             .test_support()
             .child(drag_handle)
-            .child(
-                h_flex()
-                    .gap_0p5()
-                    .items_center()
-                    .when(self.show_default_actions_menu, |actions| {
-                        actions.when_some(sole_tab, |actions, (node, member)| {
-                            actions.child(
-                                TabActions {
-                                    workspace: ctx.workspace.clone(),
-                                    surface,
-                                    node,
-                                    dock_back: Some(TabDockBack::Floating(fl_id)),
-                                    labels: self.labels.clone(),
-                                }
-                                .button(member.key),
-                            )
-                        })
-                    })
-                    .when(ctx.can_dock_back, |actions| {
-                        actions.child(
-                            Button::new(("dockspace-float-dockback", fl_id.get()))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(Icon::default().data(DOCK_BACK_SVG))
-                                .tooltip(self.labels.dock_back.clone())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ws_dock.update(cx, |ws, cx| {
-                                        let _ = ws.dock_floating_back(surface, fl_id, window, cx);
-                                    });
-                                }),
-                        )
-                    })
-                    .when(ctx.can_pop_out, |actions| {
-                        actions.child(
-                            Button::new(("dockspace-float-popout", fl_id.get()))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(IconName::ExternalLink)
-                                .tooltip(self.labels.pop_out_to_os_window.clone())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ws_pop.update(cx, |ws, cx| {
-                                        let _ = ws.pop_out_floating(fl_id, window, cx);
-                                    });
-                                }),
-                        )
-                    })
-                    // Keep the top-right Close slot anchored (disabled when vetoed) so `Dock Back`
-                    // or `Pop Out` never shifts into the close corner on non-closable floats.
-                    .child(
-                        Button::new(("dockspace-float-close", fl_id.get()))
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .icon(IconName::Close)
-                            .disabled(!ctx.can_close)
-                            .tooltip(self.labels.close_floating_window.clone())
-                            .when(ctx.can_close, |btn| {
-                                btn.on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ws_close.update(cx, |ws, cx| {
-                                        ws.request_close_root(root_id, window, cx);
-                                    });
-                                })
-                            }),
-                    ),
-            )
+            .child(controls)
             .into_any_element()
     }
 

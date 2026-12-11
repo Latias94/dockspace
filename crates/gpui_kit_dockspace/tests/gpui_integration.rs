@@ -11,10 +11,14 @@ use dockspace::{
     Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken,
     ContainerChromeQuery, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface,
     DropZone, EdgeDockSpec, FloatingChromeQuery, FloatingId, FloatingSpec, ItemId, ItemPolicyRule,
-    LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootId, SurfaceId, TabKey, ZoomTarget,
+    LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootId, SurfaceId, TabKey,
+    ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{ExternalKey, ItemKeyMap, UnknownKeyPolicy};
+use gpui_kit as gpui;
+use gpui_kit::base::{Root, test_support};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta,
@@ -32,6 +36,7 @@ struct DemoPanel {
     closable: bool,
     fixed_width: Option<f64>,
     zoomable: bool,
+    dirty: bool,
     defer_close: bool,
     last_token: Rc<Cell<Option<CloseToken>>>,
     scroll_hits: Rc<Cell<usize>>,
@@ -47,6 +52,7 @@ impl DemoPanel {
             closable: true,
             fixed_width: None,
             zoomable: true,
+            dirty: false,
             defer_close: false,
             last_token: Rc::new(Cell::new(None)),
             scroll_hits: Rc::new(Cell::new(0)),
@@ -98,6 +104,18 @@ impl DockPanel for DemoPanel {
         self.zoomable
     }
 
+    fn is_dirty(&self, _cx: &App) -> bool {
+        self.dirty
+    }
+
+    fn popup_menu(&self, menu: PopupMenu, _: &Window, _: &App) -> PopupMenu {
+        if self.dirty {
+            menu.item(PopupMenuItem::new("Save draft").on_click(|_, _, _| {}))
+        } else {
+            menu
+        }
+    }
+
     fn on_close_request(
         &mut self,
         token: CloseToken,
@@ -118,20 +136,779 @@ fn logical_center(rect: LogicalRect, origin: Point<Pixels>) -> Point<Pixels> {
     point(origin.x + px(c.x() as f32), origin.y + px(c.y() as f32))
 }
 
+fn redraw(ui: &mut VisualTestContext) {
+    ui.run_until_parked();
+    ui.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}
+
+fn popup_item(window: &Window, label: &str) -> Option<gpui::Bounds<Pixels>> {
+    let menu = test_support::find(window, &[], &"popup-menu".into())?;
+    test_support::snapshots(window)
+        .into_iter()
+        .find(|element| {
+            element.path().starts_with(menu.path())
+                && element.role() == Some(gpui::Role::MenuItem)
+                && element.label() == Some(label)
+        })
+        .map(|element| element.bounds())
+}
+
+fn right_click(ui: &mut VisualTestContext, at: Point<Pixels>) {
+    ui.simulate_mouse_move(at, None, Modifiers::none());
+    ui.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    ui.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    redraw(ui);
+}
+
+fn control_bounds(
+    ui: &mut VisualTestContext,
+    id: impl Into<gpui::ElementId>,
+) -> gpui::Bounds<Pixels> {
+    let id = id.into();
+    ui.update(|window, _| {
+        test_support::find(window, &[], &id)
+            .filter(test_support::ElementSnapshot::visible)
+            .unwrap_or_else(|| panic!("missing visible control {id:?}"))
+            .bounds()
+    })
+}
+
 #[gpui_kit::test]
-fn batch_close_preserves_hidden_layout_tab_descendants(cx: &mut TestAppContext) {
+fn tab_batch_menu_and_execution_agree_on_atomic_layout_close(cx: &mut TestAppContext) {
+    let [anchor, confirm, sibling, pinned, pinned_sibling] =
+        [11, 12, 13, 14, 15].map(|n| ItemId::try_new(n).unwrap());
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::single(DockNode::central_composed_tabs([
+            anchor.into(),
+            DockNode::tabs([confirm, sibling]).named_tab("Compare Split"),
+            DockNode::tabs([pinned_sibling, pinned]).named_tab("Pinned layout"),
+        ]));
+        let policy = DockPolicy::default()
+            .with_item_rule(
+                confirm,
+                ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+            )
+            .with_item_rule(
+                pinned,
+                ItemPolicyRule::default().with_close(ClosePolicy::Disabled),
+            );
+        DockWorkspace::new(layout, policy, cx).unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        Root::new(view, window, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let (node, key) = ui.update(|_, cx| {
+        let ds = workspace.read(cx).dockspace();
+        let node = ds.item_location(anchor).unwrap().node;
+        (node, ds.tabs_members(node).unwrap()[1].key)
+    });
+    let show_menu = |ui: &mut VisualTestContext| {
+        let at = ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .measured_tab_bounds(MAIN_SURFACE, node, anchor.into())
+                .unwrap()
+                .center()
+        });
+        right_click(ui, at);
+    };
+    show_menu(&mut ui);
+    let at = ui.update(|window, _| {
+        assert!(popup_item(window, "Close Other Tabs").is_some());
+        popup_item(window, "Close Tabs to the Right")
+            .expect("batch menu action")
+            .center()
+    });
+    ui.simulate_click(at, Modifiers::none());
+    redraw(&mut ui);
+    let token = ui.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let plans = ws.pending_close_plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].scope, CloseScope::Node(key.layout_node().unwrap()));
+        assert!(ws.dockspace().is_item_open(confirm));
+        assert!(ws.dockspace().is_item_open(sibling));
+        plans[0].pending_items[0].token
+    });
+    ui.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(matches!(
+                ws.resolve_close(token, CloseDecision::Approve, cx),
+                CloseResolution::Completed { .. }
+            ));
+            assert!(ws.dockspace().item_location(confirm).is_none());
+            assert!(ws.dockspace().item_location(sibling).is_none());
+            assert!(ws.dockspace().is_item_open(pinned));
+            assert!(ws.dockspace().is_item_open(pinned_sibling));
+        });
+    });
+    redraw(&mut ui);
+    show_menu(&mut ui);
+    ui.update(|window, _| {
+        assert!(popup_item(window, "Close All Tabs").is_some());
+        assert!(popup_item(window, "Close Other Tabs").is_none());
+        assert!(popup_item(window, "Close Tabs to the Right").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn named_layout_tab_keeps_its_title_in_floating_and_os_windows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for pop_out in [false, true] {
+        let anchor = ItemId::const_new::<1>();
+        let baseline = ItemId::const_new::<2>();
+        let candidate = ItemId::const_new::<3>();
+        let compare =
+            DockNode::equal_split(Axis::Horizontal, [baseline, candidate].map(DockNode::pane))
+                .unwrap();
+        let pop_out_title = Rc::new(RefCell::new(None));
+        let workspace = cx.update(|cx| {
+            let workspace = DockWorkspace::new(
+                DockLayout::single(DockNode::central_composed_tabs([
+                    anchor.into(),
+                    compare.named_tab("Compare Split"),
+                ])),
+                DockPolicy::default(),
+                cx,
+            )
+            .unwrap();
+            let pop_out_title = pop_out_title.clone();
+            workspace.update(cx, |ws, _| {
+                ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_options(
+                    move |_, options, _| {
+                        *pop_out_title.borrow_mut() =
+                            options.titlebar.as_ref().and_then(|bar| bar.title.clone());
+                        Ok(())
+                    },
+                ));
+            });
+            workspace
+        });
+        let host = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        redraw(&mut ui);
+        let surface = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let node = ws.dockspace().item_location(anchor).unwrap().node;
+                let key = ws.dockspace().tabs_members(node).unwrap()[1].key;
+                if pop_out {
+                    ws.pop_out_tab(node, key, window, cx).unwrap()
+                } else {
+                    ws.float_tab(MAIN_SURFACE, node, key, window, cx).unwrap();
+                    MAIN_SURFACE
+                }
+            })
+        });
+        redraw(&mut ui);
+        if pop_out {
+            assert_eq!(pop_out_title.borrow().as_deref(), Some("Compare Split"));
+            assert!(ui.update(|_, cx| workspace.read(cx).surface_window_handle(surface).is_some()));
+        } else {
+            ui.update(|_, cx| {
+                let frame = &workspace
+                    .read(cx)
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .contained[0];
+                assert_eq!(frame.title.as_deref(), Some("Compare Split"));
+            });
+        }
+        ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            assert_eq!(ds.item_location(baseline).unwrap().surface, surface);
+            assert_eq!(
+                ds.item_location(baseline).unwrap().root,
+                ds.item_location(candidate).unwrap().root
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn cycling_skips_single_visible_nested_tabs_and_bubbles_without_an_ancestor(
+    cx: &mut TestAppContext,
+) {
+    struct Host {
+        surface: Entity<DockSurfaceView>,
+        unhandled: Rc<Cell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let unhandled = self.unhandled.clone();
+            div()
+                .size_full()
+                .on_key_down(move |event, _, _| {
+                    if event.keystroke.modifiers.control && event.keystroke.key == "tab" {
+                        unhandled.set(unhandled.get() + 1);
+                    }
+                })
+                .child(self.surface.clone())
+        }
+    }
+
+    let [before, nested, hidden, after] = [1, 2, 3, 4].map(|n| ItemId::try_new(n).unwrap());
+    let unhandled = Rc::new(Cell::new(0));
+    let single_visible = || DockNode::tabs([nested, hidden]);
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::single(
+            DockNode::central_composed_tabs([
+                before.into(),
+                single_visible().named_tab("Compare Split"),
+                after.into(),
+            ])
+            .with_selected(1),
+        )
+        .with_hidden_items([hidden]);
+        DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap()
+    });
+    let host = cx.add_window(|_, cx| Host {
+        surface: cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)),
+        unhandled: unhandled.clone(),
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    let focus_child = |ui: &mut VisualTestContext| {
+        redraw(ui);
+        let at = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let pane = ws
+                .last_layout(MAIN_SURFACE)
+                .unwrap()
+                .all_panes()
+                .find(|pane| pane.item == nested)
+                .unwrap();
+            logical_center(pane.clip_bounds, ws.surface_origin(MAIN_SURFACE).unwrap())
+        });
+        ui.simulate_click(at, Modifiers::none());
+        redraw(ui);
+    };
+    focus_child(&mut ui);
+    for (key, expected) in [
+        ("ctrl-tab", after),
+        ("ctrl-shift-tab", nested),
+        ("ctrl-shift-tab", before),
+    ] {
+        ui.simulate_keystrokes(key);
+        redraw(&mut ui);
+        assert!(
+            ui.update(|_, cx| workspace
+                .read(cx)
+                .dockspace()
+                .item_location(expected)
+                .unwrap()
+                .active),
+            "{key}"
+        );
+    }
+    assert_eq!(unhandled.get(), 0);
+    ui.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            let layout = DockLayout::single(DockNode::central_composed_tabs([
+                single_visible().named_tab("Compare Split")
+            ]))
+            .with_hidden_items([hidden]);
+            ws.reset_layout(layout, cx).unwrap();
+        });
+    });
+    focus_child(&mut ui);
+    ui.simulate_keystrokes("ctrl-tab ctrl-shift-tab");
+    assert_eq!(unhandled.get(), 2);
+    assert!(ui.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(nested)
+            .unwrap()
+            .active
+    }));
+}
+
+#[gpui_kit::test]
+fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
+    cx: &mut TestAppContext,
+) {
+    let primary = ItemId::const_new::<1>();
+    let unsaved = ItemId::const_new::<2>();
+    let immediate = ItemId::const_new::<3>();
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let confirm = ItemPolicyRule {
+            close: Some(ClosePolicy::Confirm),
+            ..ItemPolicyRule::default()
+        };
+        let policy = DockPolicy::default()
+            .with_item_rule(primary, confirm.clone())
+            .with_item_rule(unsaved, confirm);
+        DockWorkspace::new(
+            DockLayout::single(DockNode::central_tabs([primary, unsaved, immediate])),
+            policy,
+            cx,
+        )
+        .unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let close = workspace.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                .unwrap_or(true)
+        });
+        DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let (unsaved_surface, immediate_surface) = ui.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let tabs = ws.dockspace().item_location(primary).unwrap().node;
+            let pop = ws.pop_out_tab(tabs, unsaved.into(), window, cx).unwrap();
+            let other = ws.pop_out_tab(tabs, immediate.into(), window, cx).unwrap();
+            (pop, other)
+        })
+    });
+    ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 3);
+
+    let set_policy = |cx: &mut TestAppContext, policy| {
+        cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                *ws.dockspace_mut().policy_mut() = policy;
+                ws.flush_effects(cx);
+            });
+        });
+    };
+    let original = cx.read(|cx| workspace.read(cx).dockspace().policy().clone());
+    set_policy(
+        cx,
+        original.clone().with_item_rule(
+            immediate,
+            ItemPolicyRule::default().with_close(ClosePolicy::Disabled),
+        ),
+    );
+    assert!(!ui.simulate_close());
+    assert!(cx.read(|cx| workspace.read(cx).pending_close_plans().is_empty()));
+    assert_eq!(cx.windows().len(), 3);
+    set_policy(cx, original);
+
+    let tokens = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let plans = workspace.read(cx).pending_close_plans();
+            assert_eq!(plans.len(), 2);
+            [MAIN_SURFACE, unsaved_surface].map(|surface| {
+                plans
+                    .iter()
+                    .find(|plan| plan.scope == CloseScope::Surface(surface))
+                    .unwrap()
+                    .pending_items[0]
+                    .token
+            })
+        })
+    };
+    let resolve = |cx: &mut TestAppContext, token, decision| {
+        cx.update(|cx| workspace.update(cx, |ws, cx| ws.resolve_close(token, decision, cx)))
+    };
+
+    assert!(!ui.simulate_close());
+    let [main_token, pop_token] = tokens(cx);
+    assert!(!ui.simulate_close());
+    assert_eq!(tokens(cx), [main_token, pop_token]);
+    assert!(matches!(
+        resolve(cx, main_token, CloseDecision::Approve),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert!(matches!(
+        resolve(cx, pop_token, CloseDecision::Veto),
+        CloseResolution::Cancelled { .. }
+    ));
+    ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 3);
+    cx.read(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.pending_close_plans(), [] as [dockspace::ClosePlan; 0]);
+        assert!(ws.dockspace().is_item_open(primary));
+        assert_eq!(
+            ws.dockspace().item_location(immediate).unwrap().surface,
+            immediate_surface
+        );
+    });
+
+    assert!(!ui.simulate_close());
+    let [main_token, pop_token] = tokens(cx);
+    assert!(matches!(
+        resolve(cx, pop_token, CloseDecision::Approve),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert_eq!(cx.windows().len(), 3);
+    assert!(matches!(
+        resolve(cx, main_token, CloseDecision::Approve),
+        CloseResolution::Completed { .. }
+    ));
+    ui.run_until_parked();
+    assert_eq!(cx.windows(), [] as [gpui::AnyWindowHandle; 0]);
+    assert!(cx.read(|cx| workspace.read(cx).dockspace().all_items().is_empty()));
+}
+
+#[gpui_kit::test]
+fn clipped_floating_titlebars_keep_controls_and_the_grip_in_view_in_both_directions(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let anchor = ItemId::const_new::<1>();
+    let item = ItemId::const_new::<2>();
+    let floating = FloatingId::const_new::<1>();
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        for compact in [false, true] {
+            let rtl = direction == LayoutDirection::Rtl;
+            let width = if compact && rtl { 150.0 } else { 800.0 };
+            let x = match (rtl, compact) {
+                (false, false) => 680.0,
+                (false, true) => 752.0,
+                (true, false) => -185.0,
+                (true, true) => -213.0,
+            };
+            let workspace = cx.update(|cx| {
+                let layout = DockLayout::new([DockSurface::new(
+                    MAIN_SURFACE,
+                    DockRoot::new(MAIN_ROOT, DockNode::central_tabs([anchor])),
+                )
+                .with_floating(FloatingSpec::new(
+                    floating,
+                    DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item)),
+                    LogicalRect::new(x, 48.0, 300.0, 175.0).unwrap(),
+                ))])
+                .unwrap();
+                let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+                let panel = cx.new(|cx| {
+                    let mut panel = DemoPanel::new("Draft", "Unsaved draft", cx);
+                    panel.dirty = true;
+                    panel
+                });
+                workspace.update(cx, |ws, cx| {
+                    ws.set_direction(direction, cx);
+                    ws.register_panel(item, panel, cx);
+                });
+                workspace
+            });
+            let host = cx.add_window(|window, cx| {
+                let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+                Root::new(view, window, cx)
+            });
+            let mut ui = VisualTestContext::from_window(host.into(), cx);
+            ui.simulate_resize(gpui::size(px(width), px(440.0)));
+            redraw(&mut ui);
+            let slice = ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let frame = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+                let visible = frame.title_bounds.intersect(frame.clip_bounds).unwrap();
+                assert!(visible.width() < frame.title_bounds.width());
+                gpui::Bounds::new(
+                    ws.surface_origin(MAIN_SURFACE).unwrap()
+                        + point(px(visible.x() as f32), px(visible.y() as f32)),
+                    gpui::size(px(visible.width() as f32), px(visible.height() as f32)),
+                )
+            });
+            let grip = control_bounds(&mut ui, ("dockspace-float-drag", floating.get()));
+            let more = control_bounds(&mut ui, ("dockspace-float-more", floating.get()));
+            let dirty = control_bounds(&mut ui, ("dockspace-float-dirty", floating.get()));
+            assert!(
+                grip.size.width >= px(24.0),
+                "{direction:?} {compact}: {grip:?}"
+            );
+            assert!(grip.contains(&dirty.center()));
+            assert_eq!(more.center().x < grip.center().x, rtl);
+            let inside = |bounds: gpui::Bounds<Pixels>| {
+                assert!(bounds.left() >= slice.left() - px(0.75));
+                assert!(bounds.right() <= slice.right() + px(0.75));
+                assert!(slice.contains(&bounds.center()));
+            };
+            inside(grip);
+            inside(more);
+
+            if compact {
+                ui.update(|window, _| {
+                    assert!(
+                        test_support::find(
+                            window,
+                            &[],
+                            &("dockspace-float-close", floating.get()).into()
+                        )
+                        .is_none()
+                    );
+                });
+            } else {
+                for id in [
+                    "dockspace-float-dockback",
+                    "dockspace-float-popout",
+                    "dockspace-float-close",
+                ] {
+                    let bounds = control_bounds(&mut ui, (id, floating.get()));
+                    inside(bounds);
+                    assert_eq!(bounds.center().x < more.center().x, rtl);
+                    assert!(!grip.contains(&bounds.center()));
+                }
+            }
+
+            right_click(&mut ui, grip.center());
+            ui.update(|window, _| {
+                assert!(popup_item(window, "Save draft").is_some());
+                assert!(popup_item(window, "Dock into Layout (or Alt+Drag)").is_some());
+                assert!(popup_item(window, "Pop Out to OS Window").is_some());
+            });
+            ui.simulate_keystrokes("escape");
+            redraw(&mut ui);
+            ui.simulate_click(more.center(), Modifiers::none());
+            redraw(&mut ui);
+            ui.update(|window, _| assert!(popup_item(window, "Save draft").is_some()));
+            ui.simulate_keystrokes("escape");
+            redraw(&mut ui);
+            ui.simulate_mouse_down(grip.center(), MouseButton::Left, Modifiers::none());
+            assert!(ui.update(|_, cx| workspace.read(cx).dockspace().is_resizing()));
+            ui.simulate_mouse_up(grip.center(), MouseButton::Left, Modifiers::none());
+            redraw(&mut ui);
+            if compact {
+                let more = control_bounds(&mut ui, ("dockspace-float-more", floating.get()));
+                ui.simulate_click(more.center(), Modifiers::none());
+                redraw(&mut ui);
+                // The narrow window may clip the scrollable menu. Keyboard navigation can
+                // still reach the Close action from the visible overflow trigger.
+                ui.simulate_keystrokes("up enter");
+            } else {
+                let at =
+                    control_bounds(&mut ui, ("dockspace-float-dockback", floating.get())).center();
+                ui.simulate_click(at, Modifiers::none());
+            }
+            redraw(&mut ui);
+            ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let floating = &ws.last_layout(MAIN_SURFACE).unwrap().contained;
+                assert_eq!(floating.len(), 0, "{direction:?}, compact={compact}");
+                assert_eq!(ws.dockspace().is_item_open(item), !compact);
+            });
+            host.update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn truncated_layout_tab_shows_full_title_and_dirty_state_from_inactive_descendants(
+    cx: &mut TestAppContext,
+) {
+    const TITLE: &str = "Compare Split — baseline and candidate with a long named layout title";
+    let anchor = ItemId::const_new::<1>();
+    let visible = ItemId::const_new::<2>();
+    let dirty = ItemId::const_new::<3>();
+    let (workspace, panel) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::single(DockNode::central_composed_tabs([
+            anchor.into(),
+            DockNode::tabs([visible, dirty]).named_tab(TITLE),
+        ]));
+        let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let panel = cx.new(|cx| {
+            let mut panel = DemoPanel::new("Candidate", "Unsaved candidate", cx);
+            panel.dirty = true;
+            panel
+        });
+        ws.update(cx, |ws, cx| ws.register_panel(dirty, panel.clone(), cx));
+        (ws, panel)
+    });
+    let host = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        Root::new(view, window, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let uid = ui.update(|_, cx| {
+        let ds = workspace.read(cx).dockspace();
+        assert!(!ds.item_location(dirty).unwrap().active);
+        (ds.item_location(anchor).unwrap().node.get() << 16) ^ 1
+    });
+    let indicator = control_bounds(&mut ui, ("dockspace-tab-dirty", uid));
+    let label = control_bounds(&mut ui, ("dockspace-tab-drag", uid));
+    assert!(label.size.width < px(220.0));
+    assert!(label.right() <= indicator.right());
+    ui.simulate_mouse_move(label.center(), None, Modifiers::none());
+    redraw(&mut ui);
+    ui.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    redraw(&mut ui);
+    let tooltip = control_bounds(&mut ui, TITLE);
+    assert!(
+        tooltip.size.width > label.size.width,
+        "full title must fit the tooltip"
+    );
+    ui.simulate_mouse_move(point(px(20.0), px(200.0)), None, Modifiers::none());
+    ui.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.dirty = false;
+            cx.notify();
+        });
+        workspace.update(cx, DockWorkspace::flush_effects);
+    });
+    redraw(&mut ui);
+    ui.update(|window, _| {
+        assert!(test_support::find(window, &[], &("dockspace-tab-dirty", uid).into()).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn popup_menus_isolate_text_entry_and_keyboard_button_activation(cx: &mut TestAppContext) {
+    use gpui_kit::component::{
+        button::Button,
+        input::{Input, InputState},
+    };
+
+    struct KeyboardPanel {
+        input: Entity<InputState>,
+        button: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for KeyboardPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div().size_full().child(Input::new(&self.input)).child(
+                Button::new("background-button")
+                    .label("Apply")
+                    .track_focus(&self.button)
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+            )
+        }
+    }
+
+    impl DockPanel for KeyboardPanel {
+        fn title_text(&self, _: &App) -> SharedString {
+            "Editor".into()
+        }
+    }
+
+    let first = ItemId::const_new::<1>();
+    let other = ItemId::const_new::<2>();
+    let clicks = Rc::new(Cell::new(0));
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        DockWorkspace::new(
+            DockLayout::single(DockNode::central_tabs([first, other])),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap()
+    });
+    let panel = Rc::new(RefCell::new(None));
+    let host = cx.add_window(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let button = cx.focus_handle();
+        *panel.borrow_mut() = Some((input.clone(), button.clone()));
+        let editor = cx.new(|_| KeyboardPanel {
+            input,
+            button,
+            clicks: clicks.clone(),
+        });
+        workspace.update(cx, |ws, cx| ws.register_panel(first, editor, cx));
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        Root::new(view, window, cx)
+    });
+    let (input, button) = panel.borrow_mut().take().unwrap();
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let (node, other_tab) = ui.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let node = ws.dockspace().item_location(first).unwrap().node;
+        (
+            node,
+            ws.measured_tab_bounds(MAIN_SURFACE, node, other.into())
+                .unwrap()
+                .center(),
+        )
+    });
+    let editor = ui.update(|_, cx| gpui::Focusable::focus_handle(input.read(cx), cx));
+    let space = |ui: &mut VisualTestContext| {
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        ui.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        ui.simulate_event(gpui::KeyUpEvent { keystroke });
+    };
+    for trigger in [None, Some("dockspace-more"), Some("dockspace-tab-list")] {
+        for (focus, is_button) in [(&editor, false), (&button, true)] {
+            ui.update(|window, cx| focus.focus(window, cx));
+            redraw(&mut ui);
+            let original_value = ui.update(|_, cx| input.read(cx).value());
+            let original_clicks = clicks.get();
+            if let Some(id) = trigger {
+                let bounds = control_bounds(&mut ui, (id, node.get()));
+                ui.simulate_click(bounds.center(), Modifiers::none());
+                redraw(&mut ui);
+            } else {
+                right_click(&mut ui, other_tab);
+            }
+            assert!(
+                ui.update(|window, _| window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("PopupMenu"))),
+                "{trigger:?}"
+            );
+            ui.simulate_keystrokes("a b c");
+            space(&mut ui);
+            assert_eq!(ui.update(|_, cx| input.read(cx).value()), original_value);
+            assert_eq!(clicks.get(), original_clicks);
+            ui.simulate_keystrokes("escape");
+            redraw(&mut ui);
+            assert!(
+                ui.update(|window, _| focus.is_focused(window)),
+                "{trigger:?}"
+            );
+            if is_button {
+                space(&mut ui);
+                assert_eq!(clicks.get(), original_clicks + 1);
+            } else {
+                ui.simulate_keystrokes("a b c");
+                assert_eq!(
+                    ui.update(|_, cx| input.read(cx).value().to_string()),
+                    format!("{original_value}abc")
+                );
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn batch_close_uses_whole_layout_scopes_and_skips_hidden_tabs(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let anchor = ItemId::const_new::<1>();
     let visible = ItemId::const_new::<2>();
     let hidden = ItemId::const_new::<3>();
-    for close_all in [false, true] {
+    let disabled = ItemId::const_new::<4>();
+    let sibling = ItemId::const_new::<5>();
+    let hidden_tab = ItemId::const_new::<6>();
+    for batch in ["other", "right", "all"] {
         let workspace = cx.update(|cx| {
             let layout = DockLayout::single(DockNode::central_composed_tabs([
                 dockspace::TabDecl::Item(anchor),
                 DockNode::tabs([visible, hidden]).named_tab("Layout"),
+                DockNode::tabs([sibling, disabled]).named_tab("Pinned layout"),
+                dockspace::TabDecl::Item(hidden_tab),
             ]))
-            .with_hidden_items([hidden]);
-            DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap()
+            .with_hidden_items([hidden, hidden_tab]);
+            let policy = DockPolicy::default().with_item_rule(
+                disabled,
+                ItemPolicyRule {
+                    close: Some(ClosePolicy::Disabled),
+                    ..ItemPolicyRule::default()
+                },
+            );
+            DockWorkspace::new(layout, policy, cx).unwrap()
         });
         let window =
             cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
@@ -140,14 +917,20 @@ fn batch_close_preserves_hidden_layout_tab_descendants(cx: &mut TestAppContext) 
         vcx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let node = ws.dockspace().item_location(anchor).unwrap().node;
-                if close_all {
-                    ws.close_all_tabs(node, window, cx);
-                } else {
-                    ws.close_other_tabs(node, TabKey::Item(anchor), window, cx);
+                match batch {
+                    "other" => ws.close_other_tabs(node, TabKey::Item(anchor), window, cx),
+                    "right" => ws.close_tabs_to_right(node, TabKey::Item(anchor), window, cx),
+                    _ => ws.close_all_tabs(node, window, cx),
                 }
                 assert!(ws.dockspace().item_location(visible).is_none());
-                assert_eq!(ws.dockspace().item_location(anchor).is_none(), close_all);
-                assert!(!ws.dockspace().item_location(hidden).unwrap().visible);
+                assert!(ws.dockspace().item_location(sibling).is_some(), "{batch}");
+                assert!(ws.dockspace().item_location(disabled).is_some());
+                assert!(ws.dockspace().item_location(hidden).is_none());
+                assert_eq!(
+                    ws.dockspace().item_location(anchor).is_none(),
+                    batch == "all"
+                );
+                assert!(!ws.dockspace().item_location(hidden_tab).unwrap().visible);
             });
         });
     }
@@ -3476,23 +4259,9 @@ fn dock_floating_back_button_restores_float_to_main_and_close_other_tabs_respect
     });
     vcx.run_until_parked();
 
-    // 2. Click the real `Dock Back` button (to the left of the rightmost `Close` button).
-    let dock_back_pt = vcx.update(|_, cx| {
-        let ws = workspace.read(cx);
-        let fl = ws
-            .last_layout(MAIN_SURFACE)
-            .unwrap()
-            .contained
-            .iter()
-            .find(|f| f.id == float_id)
-            .expect("floating window");
-        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
-        // Titlebar actions when `allow_multiview == false`: [Dock Back (20px), gap (2px), Close (20px)], right pad 10px.
-        point(
-            origin.x + px((fl.title_bounds.max().x() - 42.0) as f32),
-            origin.y + px(fl.title_bounds.center().y() as f32),
-        )
-    });
+    // 2. Click the Dock Back button at its painted position.
+    let dock_back_pt =
+        control_bounds(&mut vcx, ("dockspace-float-dockback", float_id.get())).center();
     vcx.simulate_click(dock_back_pt, Modifiers::none());
     vcx.run_until_parked();
 

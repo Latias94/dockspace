@@ -114,6 +114,7 @@ pub(super) struct LivePreviewMount {
     pub(super) sizing: PaneSizing,
     pub(super) closable: bool,
     pub(super) zoomable: bool,
+    pub(super) dirty: bool,
     ready: bool,
 }
 
@@ -180,6 +181,7 @@ impl DockWorkspace {
     }
 
     fn close_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        self.cancel_primary_close();
         self.cancel_gestures();
         let primary = self.dockspace.primary_surface();
         for surface in self
@@ -384,6 +386,7 @@ impl DockWorkspace {
         };
         self.windows.windows.remove(&instance);
         self.release_live_preview(instance);
+        self.forget_tab_context_menu(instance);
         let surface = instance.surface;
         let Some(state) = self
             .surface_windows
@@ -400,6 +403,9 @@ impl DockWorkspace {
             self.cancel_gestures();
         }
         match kind {
+            SurfaceKind::Main => {
+                self.cancel_primary_close();
+            }
             SurfaceKind::PopOut
                 if !self.shutting_down
                     && (closing
@@ -755,6 +761,7 @@ impl DockWorkspace {
                 sizing: panel.sizing(cx),
                 closable: panel.closable(cx),
                 zoomable: panel.zoomable(cx),
+                dirty: panel.is_dirty(cx),
                 ready: false,
             });
             Some((origin, ghost))

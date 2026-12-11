@@ -106,8 +106,7 @@ impl Render for DockSurfaceView {
             let focus = cx.on_focus_out(&self.focus, window, move |this, _, _, cx| {
                 this.workspace.update(cx, |ws, cx| {
                     if ws.menu.as_ref().is_some_and(|menu| menu.stamp == stamp) {
-                        ws.menu = None;
-                        cx.notify();
+                        ws.clear_menu(cx);
                     }
                 });
             });

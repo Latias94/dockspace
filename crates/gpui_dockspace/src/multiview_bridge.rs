@@ -17,6 +17,9 @@ use crate::element::FrameGeometry;
 use crate::view::{DockSurfaceView, ProvisionalDragView, WindowRoot};
 use crate::workspace::DockWorkspace;
 
+mod primary_close;
+use primary_close::PrimaryClose;
+
 /// Monotonic identity of one host window reservation within a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceInstanceId(u64);
@@ -126,6 +129,7 @@ struct RetiringWindow {
 pub(crate) struct WindowRegistry {
     pub(crate) slots: BTreeMap<SurfaceId, WindowSlot>,
     retiring: BTreeMap<WindowId, RetiringWindow>,
+    primary_close: Option<PrimaryClose>,
     next_instance: u64,
     placement_version: u64,
     shutting_down: bool,
@@ -141,6 +145,7 @@ impl WindowRegistry {
                 WindowSlot::new(SurfaceInstanceId(1), SharedString::default(), None),
             )]),
             retiring: BTreeMap::new(),
+            primary_close: None,
             next_instance: 1,
             placement_version: 0,
             shutting_down: false,
@@ -226,6 +231,7 @@ impl DockWorkspace {
     /// Closes live pop-outs and recovers their panels to the primary surface, even under locked policy.
     /// Pending opens are cancelled and their contents are recovered immediately.
     pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        self.cancel_primary_close();
         self.cancel_active_gestures(cx);
         let primary = self.core.primary_surface();
         for surface in self
@@ -251,8 +257,9 @@ impl DockWorkspace {
 
     /// Cancels opens and closes secondary windows as the app exits, preserving their saved layout.
     pub fn shutdown_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        self.cancel_primary_close();
         self.windows.shutting_down = true;
-        self.clear_interaction();
+        self.clear_interaction(cx);
         let primary = self.core.primary_surface();
         let secondary: Vec<_> = self
             .windows
@@ -311,7 +318,7 @@ impl DockWorkspace {
             .remove(&stamp.surface)
             .is_some_and(|slot| slot.ghost.is_some());
         if ghost {
-            self.clear_interaction();
+            self.clear_interaction(cx);
         } else {
             self.lost_capture(stamp, cx);
         }
@@ -606,7 +613,7 @@ impl DockWorkspace {
             return;
         };
         if slot.ghost.is_some() {
-            self.clear_interaction();
+            self.clear_interaction(cx);
         }
         self.retire_window(stamp.surface, cx);
         if !self.windows.shutting_down && self.is_pop_out(stamp.surface) {
@@ -830,6 +837,13 @@ struct WindowUpdate {
     simulated_desktop: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundsApplication {
+    Applied,
+    ResizeOnly,
+    Failed,
+}
+
 fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
     let Some(workspace) = weak.upgrade() else {
         return;
@@ -857,11 +871,11 @@ fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
     let target = update
         .placement
         .map(|desire| window_bounds(desire.placement, cx));
-    let changed = update.handle.update(cx, |_, window, cx| {
+    let application = update.handle.update(cx, |_, window, cx| {
         if let Some(title) = &update.title {
             window.set_window_title(title);
         }
-        let success = apply_bounds(window, &update, target);
+        let application = apply_bounds(window, &update, target);
         if update.activate {
             window.activate_window();
         }
@@ -870,9 +884,10 @@ fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
             // Re-read the backend's updated client size and DPI before the next frame.
             window.bounds_changed(cx);
         }
-        success
+        application
     });
-    if !changed.unwrap_or(false) {
+    let application = application.unwrap_or(BoundsApplication::Failed);
+    if application == BoundsApplication::Failed {
         if update.ghost.is_some() {
             workspace.update(cx, |ws, cx| {
                 ws.open_failed(stamp, "Could not configure tear-off preview".into(), cx);
@@ -888,7 +903,9 @@ fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
     }
     workspace.update(cx, |ws, _| {
         if let Some(slot) = ws.windows.get_mut(stamp) {
-            if let Some(placement) = update.placement {
+            if application == BoundsApplication::Applied
+                && let Some(placement) = update.placement
+            {
                 slot.applied = Some(placement.version);
             }
             if let Some(title) = update.title {
@@ -900,62 +917,27 @@ fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
             }
         }
     });
-    if update.ghost.is_none() {
+    if application == BoundsApplication::Applied && update.ghost.is_none() {
         let _ = update.handle.update(cx, |_, window, cx| {
             workspace.update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
         });
     }
 }
 
-fn apply_bounds(window: &mut Window, update: &WindowUpdate, target: Option<WindowBounds>) -> bool {
+fn apply_bounds(
+    window: &mut Window,
+    update: &WindowUpdate,
+    target: Option<WindowBounds>,
+) -> BoundsApplication {
     #[cfg(feature = "native-multiview")]
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && dockspace_os::NativeWindowKey::from_handle(handle).is_some()
     {
-        if let Some(ghost) = &update.ghost {
-            if ghost.applied_options.is_none() {
-                return update.placement.is_some_and(|desired| {
-                    let bounds = desired.placement.bounds;
-                    dockspace_os::configure_provisional_window(
-                        handle,
-                        bounds.min(),
-                        bounds.size(),
-                        ghost.visible,
-                    ) && (ghost.passthrough
-                        || dockspace_os::set_hit_test_passthrough(handle, false))
-                });
-            }
-            let moved = update.placement.is_none_or(|desired| {
-                let rect = desired.placement.bounds;
-                dockspace_os::move_window(handle, rect.min(), Some(rect.size()))
-            });
-            let (visible, passthrough) = ghost.applied_options.unwrap_or_default();
-            return moved
-                && (ghost.visible == visible
-                    || dockspace_os::set_window_visible(handle, ghost.visible))
-                && (ghost.passthrough == passthrough
-                    || dockspace_os::set_hit_test_passthrough(handle, ghost.passthrough));
-        }
-        if let Some(desired) = update.placement {
-            use dockspace_os::NativeWindowState::{Maximized, Normal};
-            let caps = dockspace_os::capabilities();
-            let Some(bounds) =
-                native_target(desired.placement, caps.desktop_coordinates_are_logical)
-            else {
-                return false;
-            };
-            let state =
-                dockspace_os::window_placement_snapshot(handle).map(|snapshot| snapshot.state);
-            if state.is_some_and(|state| state != Normal)
-                && !dockspace_os::set_window_state(handle, Normal)
-            {
-                return false;
-            }
-            return dockspace_os::move_window(handle, bounds.min(), Some(bounds.size()))
-                && (desired.placement.state == ViewportWindowState::Normal
-                    || dockspace_os::set_window_state(handle, Maximized));
-        }
-        return true;
+        return if apply_native_bounds(handle, update) {
+            BoundsApplication::Applied
+        } else {
+            BoundsApplication::Failed
+        };
     }
     if let Some(bounds) = target {
         window.resize(bounds.get_bounds().size);
@@ -965,7 +947,68 @@ fn apply_bounds(window: &mut Window, update: &WindowUpdate, target: Option<Windo
             window.zoom_window();
         }
     }
-    update.ghost.is_none() || update.simulated_desktop
+    if update.ghost.is_some() {
+        return if update.simulated_desktop {
+            BoundsApplication::Applied
+        } else {
+            BoundsApplication::Failed
+        };
+    }
+    if update.placement.is_some_and(|desired| {
+        logical_window_bounds(desired.placement).origin
+            != window.window_bounds().get_bounds().origin
+    }) {
+        // GPUI can resize the existing window here. Retain the requested origin and keep
+        // observation gated until a placement can be applied in full.
+        BoundsApplication::ResizeOnly
+    } else {
+        BoundsApplication::Applied
+    }
+}
+
+#[cfg(feature = "native-multiview")]
+fn apply_native_bounds(handle: raw_window_handle::WindowHandle<'_>, update: &WindowUpdate) -> bool {
+    if let Some(ghost) = &update.ghost {
+        if ghost.applied_options.is_none() {
+            return update.placement.is_some_and(|desired| {
+                let bounds = desired.placement.bounds;
+                dockspace_os::configure_provisional_window(
+                    handle,
+                    bounds.min(),
+                    bounds.size(),
+                    ghost.visible,
+                ) && (ghost.passthrough || dockspace_os::set_hit_test_passthrough(handle, false))
+            });
+        }
+        let moved = update.placement.is_none_or(|desired| {
+            let rect = desired.placement.bounds;
+            dockspace_os::move_window(handle, rect.min(), Some(rect.size()))
+        });
+        let (visible, passthrough) = ghost.applied_options.unwrap_or_default();
+        return moved
+            && (ghost.visible == visible
+                || dockspace_os::set_window_visible(handle, ghost.visible))
+            && (ghost.passthrough == passthrough
+                || dockspace_os::set_hit_test_passthrough(handle, ghost.passthrough));
+    }
+    if let Some(desired) = update.placement {
+        use dockspace_os::NativeWindowState::{Maximized, Normal};
+        let caps = dockspace_os::capabilities();
+        let Some(bounds) = native_target(desired.placement, caps.desktop_coordinates_are_logical)
+        else {
+            return false;
+        };
+        let state = dockspace_os::window_placement_snapshot(handle).map(|snapshot| snapshot.state);
+        if state.is_some_and(|state| state != Normal)
+            && !dockspace_os::set_window_state(handle, Normal)
+        {
+            return false;
+        }
+        return dockspace_os::move_window(handle, bounds.min(), Some(bounds.size()))
+            && (desired.placement.state == ViewportWindowState::Normal
+                || dockspace_os::set_window_state(handle, Maximized));
+    }
+    true
 }
 
 fn can_apply_native_bounds(handle: AnyWindowHandle, cx: &mut App) -> bool {
@@ -1098,20 +1141,24 @@ fn native_placement(bounds: PhysicalRect) -> ViewportPlacement {
     ViewportPlacement::physical(bounds)
 }
 
-fn window_bounds(placement: ViewportPlacement, cx: &App) -> WindowBounds {
+fn logical_window_bounds(placement: ViewportPlacement) -> Bounds<gpui::Pixels> {
     let scale = if placement.coordinate_space == ViewportCoordinateSpace::Physical {
         placement.scale_factor.max(0.25)
     } else {
         1.0
     };
     let rect = placement.bounds;
-    let mut bounds = Bounds::new(
+    Bounds::new(
         gpui::point(px((rect.x() / scale) as f32), px((rect.y() / scale) as f32)),
         gpui::size(
             px((rect.width() / scale) as f32),
             px((rect.height() / scale) as f32),
         ),
-    );
+    )
+}
+
+fn window_bounds(placement: ViewportPlacement, cx: &App) -> WindowBounds {
+    let mut bounds = logical_window_bounds(placement);
     let displays = cx.displays();
     if !displays
         .iter()

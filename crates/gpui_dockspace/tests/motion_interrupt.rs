@@ -14,8 +14,9 @@ use dockspace::{
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
-    Modifiers, MouseButton, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
-    Subscription, TestAppContext, VisualTestContext, Window, canvas, div, point, px, size,
+    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    SharedString, Styled as _, Subscription, TestAppContext, VisualTestContext, Window, canvas,
+    div, point, px, size,
 };
 use gpui_dockspace::DockWorkspace;
 use gpui_dockspace::{
@@ -914,4 +915,137 @@ fn direction_flip_pop_out_and_dock_back_interrupt_motion(cx: &mut TestAppContext
         Some(key)
     );
     ui.settle();
+}
+
+#[gpui::test]
+fn moving_tab_body_and_close_keep_their_pressed_target(cx: &mut TestAppContext) {
+    let main = MAIN_SURFACE;
+    for close in [false, true] {
+        let mut ui = Ui::new(cx);
+        ui.collapse();
+        ui.in_flight(1);
+        if close {
+            ui.click(main, ui.tab(main, DRAG, "Notes"), MouseButton::Left);
+        }
+        let body = ui.read(|ws| ws.tab_bounds(main, DRAG.into()).unwrap());
+        let at = if close {
+            ui.control(main, DockIcon::Close, rect(body))
+        } else {
+            ui.tab(main, DRAG, "Notes")
+        };
+        ui.window(main).simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            click_count: if close { 2 } else { 1 },
+            ..MouseDownEvent::default()
+        });
+        assert_eq!(
+            ui.read(|ws| ws.dockspace().active_items(main).contains(&DRAG)),
+            close
+        );
+        ui.in_flight(8);
+        let moved = ui.read(|ws| ws.tab_bounds(main, DRAG.into()).unwrap());
+        assert!(
+            !moved.contains(&at),
+            "the tab must slide past the stationary pointer"
+        );
+        ui.release(at);
+        assert!(ui.frame(main).zoomed.is_none());
+        if close {
+            assert!(!ui.read(|ws| ws.dockspace().is_item_open(DRAG)));
+        } else {
+            assert!(ui.read(|ws| ws.dockspace().active_items(main).contains(&DRAG)));
+        }
+    }
+}
+
+#[gpui::test]
+fn motion_cannot_turn_a_pane_or_other_tab_click_into_tab_zoom(cx: &mut TestAppContext) {
+    let main = MAIN_SURFACE;
+    let mut ui = Ui::new(cx);
+    ui.collapse();
+    ui.in_flight(1);
+    let body = ui
+        .frame(main)
+        .all_panes()
+        .find(|pane| pane.item == EDITOR)
+        .unwrap()
+        .clip_bounds;
+    ui.click(main, center(body), MouseButton::Left);
+    ui.in_flight(3);
+    let at = ui.tab(main, DRAG, "Notes");
+    let mut window = ui.window(main);
+    window.simulate_event(MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..MouseDownEvent::default()
+    });
+    ui.release(at);
+    assert!(ui.frame(main).zoomed.is_none());
+    assert!(ui.read(|ws| ws.dockspace().active_items(main).contains(&DRAG)));
+
+    let at = ui.tab(main, EDITOR, "Editor");
+    window.simulate_event(MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..MouseDownEvent::default()
+    });
+    ui.release(at);
+    assert!(ui.frame(main).zoomed.is_none());
+    assert!(ui.read(|ws| ws.dockspace().active_items(main).contains(&EDITOR)));
+}
+
+#[gpui::test]
+fn moving_tab_press_cancels_on_pointer_travel_or_unmount(cx: &mut TestAppContext) {
+    let main = MAIN_SURFACE;
+    let mut ui = Ui::new(cx);
+    ui.collapse();
+    ui.in_flight(1);
+    let body = ui.read(|ws| ws.tab_bounds(main, EDITOR.into()).unwrap());
+    let close = ui.control(main, DockIcon::Close, rect(body));
+    ui.press(close);
+    ui.move_held(point(close.x, close.y + px(24.0)));
+    ui.move_held(close);
+    ui.release(close);
+    assert!(ui.read(|ws| ws.dockspace().is_item_open(EDITOR)));
+
+    let at = ui.tab(main, DRAG, "Notes");
+    ui.press(at);
+    ui.window(main).update(|_, cx| {
+        ui.workspace.update(cx, |ws, cx| {
+            ws.edit(cx, |core| core.set_item_visibility(DRAG, false))
+                .unwrap();
+        });
+    });
+    ui.draw();
+    assert!(ui.read(|ws| ws.tab_bounds(main, DRAG.into()).is_none()));
+    ui.window(main).update(|_, cx| {
+        ui.workspace.update(cx, |ws, cx| {
+            ws.edit(cx, |core| core.set_item_visibility(DRAG, true))
+                .unwrap();
+        });
+    });
+    ui.draw();
+    assert!(ui.read(|ws| ws.tab_bounds(main, DRAG.into()).is_some()));
+    ui.release(at);
+    assert!(ui.read(|ws| ws.dockspace().active_items(main).contains(&EDITOR)));
+}
+
+#[gpui::test]
+fn moving_tab_context_menu_keeps_its_original_target(cx: &mut TestAppContext) {
+    let main = MAIN_SURFACE;
+    let mut ui = Ui::new(cx);
+    ui.collapse();
+    ui.in_flight(1);
+    let at = ui.tab(main, DRAG, "Notes");
+    let home = ui.node(DRAG);
+    ui.click(main, at, MouseButton::Right);
+    ui.in_flight(8);
+    let moved = ui.read(|ws| ws.tab_bounds(main, DRAG.into()).unwrap());
+    assert!(!moved.contains(&at));
+    ui.keys(main, "down enter");
+    assert_ne!(ui.node(DRAG), home, "menu still splits its original tab");
+    assert_eq!(ui.node(EDITOR), home);
 }
