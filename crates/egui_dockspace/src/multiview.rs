@@ -81,6 +81,87 @@ pub trait NativeViewportHandles {
         viewport: ViewportId,
         f: impl FnOnce(WindowHandle<'_>) -> R,
     ) -> Option<R>;
+
+    /// Reports whether desktop sampling is available for this mounted viewport.
+    fn can_sample_desktop(&self, viewport: ViewportId) -> bool {
+        self.supports_live_tear_off()
+            && dockspace_os::capabilities().supports_live_tear_off()
+            && self.with_window_handle(viewport, |_| ()).is_some()
+    }
+
+    /// Samples desktop geometry and Z-order for the tracked windows. An optional provisional
+    /// viewport is excluded from hit-testing. Custom window backends may supply their own data.
+    fn desktop_snapshot(
+        &self,
+        viewports: &[ViewportId],
+        provisional: Option<ViewportId>,
+    ) -> Option<NativeDesktopSnapshot> {
+        sample_native_desktop(viewports, provisional, self)
+    }
+
+    /// Updates a realized tear-off preview. On its first successful update the backend configures
+    /// the preview as non-activating and click-through. Returning `false` retries configuration.
+    fn update_provisional_window(
+        &self,
+        viewport: ViewportId,
+        bounds: PhysicalRect,
+        visible: bool,
+        configured: bool,
+    ) -> bool {
+        self.with_window_handle(viewport, |handle| {
+            if configured {
+                let _ = dockspace_os::move_window(handle, bounds.min(), Some(bounds.size()));
+                let _ = dockspace_os::set_window_visible(handle, visible);
+                true
+            } else {
+                dockspace_os::configure_provisional_window(
+                    handle,
+                    bounds.min(),
+                    bounds.size(),
+                    visible,
+                )
+            }
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Geometry returned by a native window backend in desktop coordinates.
+#[cfg(feature = "native-multiview")]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeWindowGeometry {
+    /// Whole window, including decorations.
+    pub outer_bounds: PhysicalRect,
+    /// Desktop origin of the window's drawable client area.
+    pub client_origin: PhysicalPoint,
+}
+
+/// The top window under the desktop cursor after excluding the provisional viewport.
+#[cfg(feature = "native-multiview")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWindowHit {
+    /// The pointer lies over the desktop.
+    Desktop,
+    /// The pointer lies over a window not tracked by the workspace.
+    Foreign,
+    /// The pointer lies over this tracked viewport, including its decorations.
+    Viewport(ViewportId),
+}
+
+/// Desktop sampling result before converting window client coordinates into docking coordinates.
+#[cfg(feature = "native-multiview")]
+#[derive(Clone, Debug)]
+pub struct NativeDesktopSnapshot {
+    /// Global cursor position.
+    pub cursor: PhysicalPoint,
+    /// Topmost window at the cursor.
+    pub hit: NativeWindowHit,
+    /// Working areas used to position tear-offs, in the same coordinates as `cursor`.
+    pub monitors: Vec<MonitorWorkArea>,
+    /// Native geometry for the requested realized viewports.
+    pub windows: BTreeMap<ViewportId, NativeWindowGeometry>,
+    /// Whether the desktop units are already logical points.
+    pub coordinates_are_logical: bool,
 }
 
 /// Fallback [`NativeViewportHandles`] implementation for pure official `egui`/`eframe` hosts
@@ -506,21 +587,17 @@ pub(crate) struct TrackedSurfaceRect {
     pub(crate) is_focused: bool,
 }
 
-/// Samples global desktop cursor, cached monitor work areas, and Z-order topmost window via
-/// `dockspace_os`, mapping hits back onto live `dockspace` surfaces.
 #[cfg(feature = "native-multiview")]
-pub(crate) fn sample_desktop_drag(
-    surfaces: &BTreeMap<SurfaceId, TrackedSurfaceRect>,
+fn sample_native_desktop(
+    viewports: &[ViewportId],
     provisional_viewport: Option<ViewportId>,
-    handles: &impl NativeViewportHandles,
-) -> Option<DesktopDragInput> {
+    handles: &(impl NativeViewportHandles + ?Sized),
+) -> Option<NativeDesktopSnapshot> {
     let caps = dockspace_os::capabilities();
     if !caps.supports_live_tear_off() {
         return None;
     }
     let cursor = dockspace_os::desktop_cursor_position()?;
-    let monitors = cached_monitor_work_areas();
-
     let mut excluded = Vec::new();
     if let Some(prov_vid) = provisional_viewport
         && let Some(Some(key)) = handles.with_window_handle(prov_vid, NativeWindowKey::from_handle)
@@ -529,26 +606,74 @@ pub(crate) fn sample_desktop_drag(
     }
 
     let top_key = dockspace_os::window_at_desktop_point(cursor, &excluded);
+    let mut hit = if top_key.is_some() {
+        NativeWindowHit::Foreign
+    } else {
+        NativeWindowHit::Desktop
+    };
+    let mut windows = BTreeMap::new();
+    for &viewport in viewports {
+        let Some(Some((native_key, geometry))) = handles.with_window_handle(viewport, |wh| {
+            let outer_bounds = dockspace_os::window_outer_bounds(wh)?;
+            Some((
+                NativeWindowKey::from_handle(wh),
+                NativeWindowGeometry {
+                    outer_bounds,
+                    client_origin: dockspace_os::window_client_origin(wh)
+                        .unwrap_or_else(|| outer_bounds.min()),
+                },
+            ))
+        }) else {
+            continue;
+        };
+        windows.insert(viewport, geometry);
+        if top_key.is_some() && native_key == top_key {
+            hit = NativeWindowHit::Viewport(viewport);
+        }
+    }
+    Some(NativeDesktopSnapshot {
+        cursor,
+        hit,
+        monitors: cached_monitor_work_areas(),
+        windows,
+        coordinates_are_logical: caps.desktop_coordinates_are_logical,
+    })
+}
+
+/// Maps native desktop window hits to workspace-local coordinates.
+#[cfg(feature = "native-multiview")]
+pub(crate) fn sample_desktop_drag(
+    surfaces: &BTreeMap<SurfaceId, TrackedSurfaceRect>,
+    provisional_viewport: Option<ViewportId>,
+    handles: &impl NativeViewportHandles,
+) -> Option<DesktopDragInput> {
+    let ids = surfaces
+        .values()
+        .map(|tracked| tracked.viewport_id)
+        .collect::<Vec<_>>();
+    let NativeDesktopSnapshot {
+        cursor,
+        hit,
+        monitors,
+        windows,
+        coordinates_are_logical,
+    } = handles.desktop_snapshot(&ids, provisional_viewport)?;
     let mut hovered_surface = None;
     let mut hovered_local_pos = None;
     let mut matched_own_window = false;
     let mut viewports = Vec::with_capacity(surfaces.len());
 
     for (&surface, tracked) in surfaces {
-        let probed = handles.with_window_handle(tracked.viewport_id, |wh| {
-            (
-                NativeWindowKey::from_handle(wh),
-                dockspace_os::window_outer_bounds(wh),
-                dockspace_os::window_client_origin(wh),
-            )
-        });
-        let Some((native_key, Some(outer_bounds), opt_client_origin)) = probed else {
+        let Some(&NativeWindowGeometry {
+            outer_bounds,
+            client_origin,
+        }) = windows.get(&tracked.viewport_id)
+        else {
             continue;
         };
-        let client_origin = opt_client_origin.unwrap_or_else(|| outer_bounds.min());
         let scale = ScaleFactor::new(f64::from(tracked.pixels_per_point).max(0.25))
             .unwrap_or_else(|_| ScaleFactor::new(1.0).expect("1.0"));
-        let unit_scale = if caps.desktop_coordinates_are_logical {
+        let unit_scale = if coordinates_are_logical {
             1.0
         } else {
             scale.get()
@@ -577,7 +702,7 @@ pub(crate) fn sample_desktop_drag(
             is_focused: tracked.is_focused,
         });
 
-        if top_key.is_some() && native_key == top_key {
+        if hit == NativeWindowHit::Viewport(tracked.viewport_id) {
             matched_own_window = true;
             if client_bounds.contains(cursor) {
                 hovered_surface = Some(surface);
@@ -588,7 +713,7 @@ pub(crate) fn sample_desktop_drag(
         }
     }
 
-    let over_foreign_window = top_key.is_some() && !matched_own_window;
+    let over_foreign_window = hit == NativeWindowHit::Foreign;
     let over_own_chrome = matched_own_window && hovered_surface.is_none();
 
     (!viewports.is_empty()).then_some(DesktopDragInput {
@@ -600,45 +725,4 @@ pub(crate) fn sample_desktop_drag(
         monitors,
         viewports,
     })
-}
-
-/// Applies `dockspace_os::configure_provisional_window` when `handles` has a realized native window.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn configure_provisional_native(
-    viewport: ViewportId,
-    bounds: PhysicalRect,
-    visible: bool,
-    handles: &impl NativeViewportHandles,
-) -> bool {
-    handles
-        .with_window_handle(viewport, |wh| {
-            dockspace_os::configure_provisional_window(wh, bounds.min(), bounds.size(), visible)
-        })
-        .unwrap_or(false)
-}
-
-/// Moves a live OS window via `dockspace_os::move_window`.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn move_window_native(
-    viewport: ViewportId,
-    bounds: PhysicalRect,
-    handles: &impl NativeViewportHandles,
-) -> bool {
-    handles
-        .with_window_handle(viewport, |wh| {
-            dockspace_os::move_window(wh, bounds.min(), Some(bounds.size()))
-        })
-        .unwrap_or(false)
-}
-
-/// Toggles native visibility of a provisional preview window without stealing focus.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn set_window_visible_native(
-    viewport: ViewportId,
-    visible: bool,
-    handles: &impl NativeViewportHandles,
-) -> bool {
-    handles
-        .with_window_handle(viewport, |wh| dockspace_os::set_window_visible(wh, visible))
-        .unwrap_or(false)
 }
