@@ -115,6 +115,11 @@ impl TabSlotRecorder {
         guard.rtl_leading_children = rtl_leading_children;
     }
 
+    pub(crate) fn scroll_order(&self) -> Option<(bool, usize)> {
+        let bar = self.inner.borrow();
+        Some((bar.rendered_rtl?, bar.rtl_leading_children))
+    }
+
     pub(crate) fn take(
         &self,
     ) -> (
@@ -552,6 +557,8 @@ pub trait DockChromeSkin: 'static {
     /// Renders the pane slot while its live view is mounted in a tear-off window.
     fn render_dragging_out(&self, cx: &App) -> AnyElement {
         div()
+            .id("dockspace-dragging-out")
+            .test_support()
             .size_full()
             .flex()
             .items_center()
@@ -1708,10 +1715,12 @@ impl DockChromeSkin for GpuiKitDockSkin {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_click(move |_, window, cx| {
+                                    .on_click(move |event, window, cx| {
                                         cx.stop_propagation();
                                         ws_close.update(cx, |ws, cx| {
-                                            ws.request_close_tab_key(key, window, cx);
+                                            ws.handle_tab_close_click(
+                                                surface, node_id, key, event, window, cx,
+                                            );
                                         });
                                     }),
                             )
@@ -1770,9 +1779,9 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     });
                 })
                 .child(measured_content)
-                .on_click(move |_, window, cx| {
+                .on_click(move |event, window, cx| {
                     ws_select.update(cx, |ws, cx| {
-                        let _ = ws.select_tab(node_id, key, window, cx);
+                        ws.handle_tab_body_click(surface, node_id, key, event, window, cx);
                     });
                 });
             bar = bar.child(tab);

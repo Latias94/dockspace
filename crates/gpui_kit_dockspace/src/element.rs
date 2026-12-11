@@ -480,6 +480,11 @@ fn build_tree_layers(
                 window,
                 cx,
             );
+            chrome.workspace.read(cx).reveal_selected_tab_for_prepaint(
+                chrome.surface,
+                tabs,
+                recorder.scroll_order(),
+            );
             let handle = chrome.workspace.update(cx, |ws, cx| {
                 ws.ownership_focus_handle(chrome.surface, FocusOwner::TabBar(tabs.node), cx)
             });
@@ -505,6 +510,7 @@ fn build_tree_layers(
 
             layers.geometry.tab_bars.push(MeasuredTabBar {
                 node: tabs.node,
+                selected: tabs.selected,
                 floating_owner,
                 header_local: header_rect,
                 suffix_local,
@@ -614,7 +620,7 @@ fn build_floating_layer(
     let outer = logical_to_bounds(floating.outer_bounds, origin);
     let clip = logical_to_bounds(floating.clip_bounds, origin);
     let title_bounds = logical_to_bounds(floating.title_bounds, origin);
-    let frame_hitbox = window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
+    window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
     // This probe belongs to the floating layer. The frame blocks the probes of surfaces
     // underneath it, while occluding children of this float can still block its probe.
     let drop_hitbox = window.insert_hitbox(clip, HitboxBehavior::Normal);
@@ -692,7 +698,7 @@ fn build_floating_layer(
 
     FloatingHitboxes {
         id: floating.id,
-        frame_hitbox,
+        frame_hitbox: window.insert_hitbox(clip, HitboxBehavior::Normal),
         drop_hitbox,
         edge_hitboxes,
     }
@@ -1071,6 +1077,11 @@ impl Element for DockspaceElement {
                 return;
             }
             if phase == DispatchPhase::Capture {
+                if (ev.button != MouseButton::Left || ev.click_count != 2)
+                    && ws_down.read(cx).has_tab_body_click()
+                {
+                    ws_down.update(cx, DockWorkspace::clear_tab_body_click);
+                }
                 if ws_down.read(cx).has_active_gesture() {
                     ws_down.update(cx, DockWorkspace::cancel_active_gestures);
                     if ev.button != MouseButton::Left {
@@ -1082,8 +1093,13 @@ impl Element for DockspaceElement {
                     let front_float = floats_down
                         .iter()
                         .rev()
-                        .find(|frame| frame.frame_hitbox.bounds.contains(&ev.position))
+                        .find(|frame| frame.frame_hitbox.is_hovered_at(ev.position, window))
                         .map(|frame| frame.id);
+                    if let Some(floating) = front_float {
+                        ws_down.update(cx, |ws, cx| {
+                            ws.bring_floating_to_front(surface, floating, cx);
+                        });
+                    }
                     if let Some(pane) = panes_down.iter().rev().find(|pane| {
                         pane.floating_owner == front_float
                             && pane.hitbox.is_hovered_at(ev.position, window)
@@ -1115,8 +1131,7 @@ impl Element for DockspaceElement {
             let pos = ev.position;
 
             // Check floating windows front-to-back first. Inside the frontmost hovered float:
-            //   1) resize edges -> 2) internal junctions -> 3) internal splitters -> 4) bring to front
-            // without swallowing floating titlebar action buttons (`Pop Out` / `Close`) or inner widgets.
+            //   1) resize edges -> 2) internal junctions -> 3) internal splitters.
             for fl in floats_down.iter().rev() {
                 for (edge, ehb) in &fl.edge_hitboxes {
                     if ehb.is_hovered_at(pos, window) {
@@ -1135,7 +1150,6 @@ impl Element for DockspaceElement {
                         if j.hitbox.is_hovered_at(pos, window) {
                             let jid = j.id.clone();
                             ws_down.update(cx, |ws, cx| {
-                                ws.bring_floating_to_front(surface, fl.id, cx);
                                 if ev.click_count >= 2 {
                                     ws.equalize_splitters(surface, jid.arms, cx);
                                 } else {
@@ -1153,7 +1167,6 @@ impl Element for DockspaceElement {
                         if s.hitbox.is_hovered_at(pos, window) {
                             let sid = s.id;
                             ws_down.update(cx, |ws, cx| {
-                                ws.bring_floating_to_front(surface, fl.id, cx);
                                 if ev.click_count >= 2 {
                                     ws.equalize_splitters(surface, [sid], cx);
                                 } else {
@@ -1164,9 +1177,6 @@ impl Element for DockspaceElement {
                             return;
                         }
                     }
-                    ws_down.update(cx, |ws, cx| {
-                        ws.bring_floating_to_front(surface, fl.id, cx);
-                    });
                     // Do NOT call `stop_propagation` so floating titlebar drag/buttons and inner
                     // widgets handle clicks normally; return so occluded background splitters are skipped!
                     return;
