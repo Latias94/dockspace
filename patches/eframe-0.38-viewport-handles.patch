@@ -1,23 +1,31 @@
 diff --git a/src/epi.rs b/src/epi.rs
-index 6e72d9d..58c40b8 100644
+index 6e72d9d2..d9f96c4b 100644
 --- a/src/epi.rs
 +++ b/src/epi.rs
-@@ -771,6 +771,14 @@ pub struct Frame {
+@@ -771,6 +771,10 @@ pub struct Frame {
      #[cfg(not(target_arch = "wasm32"))]
      pub(crate) window: Option<std::sync::Arc<winit::window::Window>>,
- 
-+    /// Live [`winit::window::Window`] handles indexed by [`egui::ViewportId`] across all open viewports.
+
++    /// Live viewport windows owned by the native integration.
 +    #[cfg(not(target_arch = "wasm32"))]
-+    pub(crate) viewport_windows: std::sync::Arc<
-+        std::sync::Mutex<
-+            std::collections::HashMap<egui::ViewportId, std::sync::Arc<winit::window::Window>>,
-+        >,
-+    >,
++    pub(crate) viewport_windows: ViewportWindows,
 +
      /// Raw platform window handle
      #[cfg(not(target_arch = "wasm32"))]
      pub(crate) raw_window_handle: Result<RawWindowHandle, HandleError>,
-@@ -827,6 +835,8 @@ impl Frame {
+@@ -788,6 +792,11 @@ pub struct Frame {
+     pub(crate) embedded_views: crate::EmbeddedViews,
+ }
+
++#[cfg(not(target_arch = "wasm32"))]
++pub(crate) type ViewportWindows = std::sync::Arc<
++    std::sync::Mutex<egui::ViewportIdMap<std::sync::Weak<winit::window::Window>>>,
++>;
++
+ // Implementing `Clone` would violate the guarantees of `HasWindowHandle` and `HasDisplayHandle`.
+ #[cfg(not(target_arch = "wasm32"))]
+ assert_not_impl_any!(Frame: Clone);
+@@ -827,6 +836,8 @@ impl Frame {
              #[cfg(not(target_arch = "wasm32"))]
              window: None,
              #[cfg(not(target_arch = "wasm32"))]
@@ -26,53 +34,81 @@ index 6e72d9d..58c40b8 100644
              activation_token: None,
              storage: None,
              #[cfg(feature = "wgpu_no_default_features")]
-@@ -874,6 +884,21 @@ impl Frame {
+@@ -874,6 +885,25 @@ impl Frame {
          self.window.as_ref()
      }
- 
-+    /// Access any live [`winit::window::Window`] managed by `eframe` by its [`egui::ViewportId`],
-+    /// including secondary pop-out or immediate viewports.
+
++    /// Borrow the native window of a live viewport for the duration of `f`.
 +    ///
-+    /// Returns `None` if the viewport has no active native window or when running headless.
++    /// Returns `None` when the viewport has no native window or when running headless.
++    ///
++    /// ```compile_fail
++    /// fn retain_window(frame: &eframe::Frame, id: egui::ViewportId) {
++    ///     let _retained = frame.with_viewport_window(id, |window| window);
++    /// }
++    /// ```
 +    #[cfg(not(target_arch = "wasm32"))]
-+    pub fn viewport_window(
++    pub fn with_viewport_window<R>(
 +        &self,
 +        id: egui::ViewportId,
-+    ) -> Option<std::sync::Arc<winit::window::Window>> {
-+        self.viewport_windows
-+            .lock()
-+            .ok()
-+            .and_then(|map| map.get(&id).cloned())
++        f: impl FnOnce(&winit::window::Window) -> R,
++    ) -> Option<R> {
++        let window = self.viewport_windows.lock().ok()?.get(&id)?.upgrade()?;
++        Some(f(window.as_ref()))
 +    }
 +
      /// Position the native macOS "traffic lights" (close/minimize/maximize buttons)
      /// in a custom title bar.
      ///
+@@ -1273,3 +1303,24 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++#[test]
++#[expect(clippy::used_underscore_items)]
++fn with_viewport_window_skips_absent_and_expired_windows() {
++    let frame = Frame::_new_kittest();
++    let id = egui::ViewportId::from_hash_of("retired viewport");
++    assert_eq!(
++        frame.with_viewport_window(id, |_| unreachable!()),
++        None::<()>
++    );
++    frame
++        .viewport_windows
++        .lock()
++        .expect("viewport window registry")
++        .insert(id, std::sync::Weak::new());
++    assert_eq!(
++        frame.with_viewport_window(id, |_| unreachable!()),
++        None::<()>
++    );
++}
 diff --git a/src/native/epi_integration.rs b/src/native/epi_integration.rs
-index 58a561e..1837a9f 100644
+index 58a561e5..2004fdd1 100644
 --- a/src/native/epi_integration.rs
 +++ b/src/native/epi_integration.rs
-@@ -237,6 +237,10 @@ impl EpiIntegration {
+@@ -237,6 +237,9 @@ impl EpiIntegration {
              #[cfg(feature = "wgpu_no_default_features")]
              wgpu_render_state,
              window: Some(Arc::clone(window)),
-+            viewport_windows: Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
-+                egui::ViewportId::ROOT,
-+                Arc::clone(window),
-+            )]))),
++            viewport_windows: Arc::new(std::sync::Mutex::new(
++                core::iter::once((egui::ViewportId::ROOT, Arc::downgrade(window))).collect(),
++            )),
              raw_display_handle: window.display_handle().map(|h| h.as_raw()),
              raw_window_handle: window.window_handle().map(|h| h.as_raw()),
              activation_token: None,
 diff --git a/src/native/glow_integration.rs b/src/native/glow_integration.rs
-index 785f51c..6424971 100644
+index 785f51c9..24dcf508 100644
 --- a/src/native/glow_integration.rs
 +++ b/src/native/glow_integration.rs
 @@ -132,6 +132,7 @@ struct GlutinWindowContext {
      viewports: OrderedViewportIdMap<Viewport>,
      viewport_from_window: HashMap<WindowId, ViewportId>,
      window_from_viewport: OrderedViewportIdMap<WindowId>,
-+    viewport_windows: Arc<std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>>,
- 
++    viewport_windows: crate::epi::ViewportWindows,
+
      focused_viewport: Option<ViewportId>,
  }
 @@ -364,6 +365,7 @@ impl<'app> GlowWinitApp<'app> {
@@ -80,7 +116,7 @@ index 785f51c..6424971 100644
              None,
          );
 +        glutin.viewport_windows = Arc::clone(&integration.frame.viewport_windows);
- 
+
          {
              let event_loop_proxy = Arc::clone(&self.repaint_proxy);
 @@ -1361,6 +1363,7 @@ impl GlutinWindowContext {
@@ -90,15 +126,15 @@ index 785f51c..6424971 100644
 +            viewport_windows: Default::default(),
              focused_viewport: Some(ViewportId::ROOT),
          };
- 
+
 @@ -1485,6 +1488,9 @@ impl GlutinWindowContext {
- 
+
          self.viewport_from_window.insert(window.id(), viewport_id);
          self.window_from_viewport.insert(viewport_id, window.id());
 +        if let Ok(mut map) = self.viewport_windows.lock() {
-+            map.insert(viewport_id, Arc::clone(window));
++            map.insert(viewport_id, Arc::downgrade(window));
 +        }
- 
+
          Ok(())
      }
 @@ -1496,6 +1502,11 @@ impl GlutinWindowContext {
@@ -113,7 +149,20 @@ index 785f51c..6424971 100644
          self.current_viewport = None;
          if let Some(current) = self.current_gl_context.take() {
              log::debug!("context is current, so making it non-current");
-@@ -1567,6 +1578,9 @@ impl GlutinWindowContext {
+@@ -1561,12 +1572,20 @@ impl GlutinWindowContext {
+         }
+
+         // GC old viewports
+-        self.viewports
+-            .retain(|id, _| viewport_output.contains_key(id));
++        self.viewports.retain(|id, viewport| {
++            let keep = viewport_output.contains_key(id);
++            if !keep && let Some(window) = &viewport.window {
++                window.set_visible(false);
++            }
++            keep
++        });
+         self.viewport_from_window
              .retain(|_, id| viewport_output.contains_key(id));
          self.window_from_viewport
              .retain(|id, _| viewport_output.contains_key(id));
@@ -121,66 +170,116 @@ index 785f51c..6424971 100644
 +            map.retain(|id, _| viewport_output.contains_key(id));
 +        }
      }
- 
+
      fn handle_viewport_output(
-@@ -1594,6 +1608,9 @@ impl GlutinWindowContext {
-             let viewport = initialize_or_update_viewport(
-                 &mut self.viewports,
-                 &mut self.current_viewport,
-+                &self.viewport_windows,
-+                &mut self.viewport_from_window,
-+                &mut self.window_from_viewport,
-                 ids,
-                 class,
-                 builder,
-@@ -1626,6 +1643,9 @@
- fn initialize_or_update_viewport<'a>(
-     viewports: &'a mut OrderedViewportIdMap<Viewport>,
-     current_viewport: &mut Option<ViewportId>,
-+    viewport_windows: &std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>,
-+    viewport_from_window: &mut HashMap<WindowId, ViewportId>,
-+    window_from_viewport: &mut OrderedViewportIdMap<WindowId>,
+@@ -1591,14 +1610,7 @@ impl GlutinWindowContext {
+         {
+             let ids = ViewportIdPair::from_self_and_parent(viewport_id, parent);
+
+-            let viewport = initialize_or_update_viewport(
+-                &mut self.viewports,
+-                &mut self.current_viewport,
+-                ids,
+-                class,
+-                builder,
+-                viewport_ui_cb,
+-            );
++            let viewport = initialize_or_update_viewport(self, ids, class, builder, viewport_ui_cb);
+
+             let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
+
+@@ -1623,18 +1635,26 @@ impl GlutinWindowContext {
+     }
+ }
+
+-fn initialize_or_update_viewport<'a>(
+-    viewports: &'a mut OrderedViewportIdMap<Viewport>,
+-    current_viewport: &mut Option<ViewportId>,
++fn initialize_or_update_viewport(
++    glutin: &mut GlutinWindowContext,
      ids: ViewportIdPair,
      class: ViewportClass,
      mut builder: ViewportBuilder,
-@@ -1685,7 +1705,13 @@
+-    viewport_ui_cb: Option<Arc<dyn Fn(&mut egui::Ui) + Send + Sync>>,
+-) -> &'a mut Viewport {
++    viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
++) -> &mut Viewport {
+     profiling::function_scope!();
+
+     use std::collections::btree_map::Entry;
+
++    let GlutinWindowContext {
++        viewports,
++        current_viewport,
++        viewport_windows,
++        viewport_from_window,
++        window_from_viewport,
++        ..
++    } = glutin;
++
+     if builder.icon.is_none() {
+         // Inherit icon from parent
+         builder.icon = viewports
+@@ -1685,7 +1705,14 @@ fn initialize_or_update_viewport<'a>(
                      ids.this,
                      viewport.builder.title
                  );
 -                viewport.window = None;
++                if let Some(window) = viewport.window.take() {
++                    window.set_visible(false);
++                    viewport_from_window.remove(&window.id());
++                }
 +                if let Ok(mut map) = viewport_windows.lock() {
 +                    map.remove(&ids.this);
-+                }
-+                if let Some(window) = viewport.window.take() {
-+                    viewport_from_window.remove(&window.id());
 +                }
 +                window_from_viewport.remove(&ids.this);
                  viewport.egui_winit = None;
                  viewport.gl_surface = None;
                  if *current_viewport == Some(ids.this) {
-@@ -1748,6 +1774,9 @@
-         initialize_or_update_viewport(
-             &mut glutin.viewports,
-             &mut glutin.current_viewport,
-+            &glutin.viewport_windows,
-+            &mut glutin.viewport_from_window,
-+            &mut glutin.window_from_viewport,
-             ids,
-             ViewportClass::Immediate,
-             builder,
+@@ -1745,14 +1772,7 @@ fn render_immediate_viewport(
+         let mut glutin = glutin.borrow_mut();
+         let glutin = &mut *glutin;
+
+-        initialize_or_update_viewport(
+-            &mut glutin.viewports,
+-            &mut glutin.current_viewport,
+-            ids,
+-            ViewportClass::Immediate,
+-            builder,
+-            None,
+-        );
++        initialize_or_update_viewport(glutin, ids, ViewportClass::Immediate, builder, None);
+
+         let ret = event_loop_context::with_current_event_loop(|event_loop| {
+             glutin.initialize_window(viewport_id, event_loop)
 diff --git a/src/native/wgpu_integration.rs b/src/native/wgpu_integration.rs
-index a67fd18..409c3d4 100644
+index a67fd18e..619a601f 100644
 --- a/src/native/wgpu_integration.rs
 +++ b/src/native/wgpu_integration.rs
-@@ -88,6 +88,7 @@ pub struct SharedState {
+@@ -88,6 +88,9 @@ pub struct SharedState {
      viewports: Viewports,
      painter: egui_wgpu::winit::Painter,
      viewport_from_window: HashMap<WindowId, ViewportId>,
-+    viewport_windows: Arc<std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>>,
++    viewport_windows: crate::epi::ViewportWindows,
++    /// Texture changes from immediate passes that had no native window to paint into.
++    unpainted_textures: TexturesDelta,
      focused_viewport: Option<ViewportId>,
      resized_viewport: Option<ViewportId>,
- 
-@@ -164,6 +165,7 @@ impl<'app> WgpuWinitApp<'app> {
+
+@@ -95,6 +98,12 @@ pub struct SharedState {
+     clipboard_shortcuts: bool,
+ }
+
++impl Drop for SharedState {
++    fn drop(&mut self) {
++        self.unpainted_textures.clear();
++    }
++}
++
+ pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
+
+ pub struct Viewport {
+@@ -164,6 +173,7 @@ impl<'app> WgpuWinitApp<'app> {
              viewports,
              painter,
              viewport_from_window,
@@ -188,7 +287,7 @@ index a67fd18..409c3d4 100644
              clipboard_shortcuts,
              ..
          } = &mut *shared;
-@@ -173,6 +175,7 @@ impl<'app> WgpuWinitApp<'app> {
+@@ -173,6 +183,7 @@ impl<'app> WgpuWinitApp<'app> {
                  event_loop,
                  &running.integration.egui_ctx,
                  viewport_from_window,
@@ -196,7 +295,7 @@ index a67fd18..409c3d4 100644
                  painter,
                  *clipboard_shortcuts,
              );
-@@ -185,6 +188,7 @@ impl<'app> WgpuWinitApp<'app> {
+@@ -185,6 +196,7 @@ impl<'app> WgpuWinitApp<'app> {
              egui_ctx,
              viewports,
              viewport_from_window,
@@ -204,7 +303,8 @@ index a67fd18..409c3d4 100644
              painter,
              clipboard_shortcuts,
              ..
-@@ -198,10 +202,13 @@ impl<'app> WgpuWinitApp<'app> {
+@@ -197,11 +209,14 @@ impl<'app> WgpuWinitApp<'app> {
+             self.native_options.viewport.clone(),
              None,
              painter,
 +            viewport_from_window,
@@ -218,7 +318,8 @@ index a67fd18..409c3d4 100644
              painter,
              *clipboard_shortcuts,
          );
-@@ -212,6 +219,13 @@ impl<'app> WgpuWinitApp<'app> {
+@@ -211,7 +226,14 @@ impl<'app> WgpuWinitApp<'app> {
+     fn drop_window(&mut self) -> Result<(), egui_wgpu::WgpuError> {
          if let Some(running) = &mut self.running {
              let mut shared = running.shared.borrow_mut();
 -            shared.viewports.remove(&ViewportId::ROOT);
@@ -226,33 +327,38 @@ index a67fd18..409c3d4 100644
 +                map.remove(&ViewportId::ROOT);
 +            }
 +            if let Some(viewport) = shared.viewports.remove(&ViewportId::ROOT)
-+                && let Some(window) = viewport.window
++                && let Some(window) = &viewport.window
 +            {
 +                shared.viewport_from_window.remove(&window.id());
 +            }
              pollster::block_on(shared.painter.set_window(ViewportId::ROOT, None))?;
          }
          Ok(())
-@@ -369,6 +383,7 @@ impl<'app> WgpuWinitApp<'app> {
+@@ -369,6 +391,8 @@ impl<'app> WgpuWinitApp<'app> {
          let shared = Rc::new(RefCell::new(SharedState {
              egui_ctx,
              viewport_from_window,
 +            viewport_windows: Arc::clone(&integration.frame.viewport_windows),
++            unpainted_textures: Default::default(),
              viewports,
              painter,
              focused_viewport: Some(ViewportId::ROOT),
-@@ -782,6 +797,7 @@ impl WgpuWinitRunning<'_> {
+@@ -782,6 +806,8 @@ impl WgpuWinitRunning<'_> {
              viewports,
              painter,
              viewport_from_window,
 +            viewport_windows,
++            unpainted_textures,
              ..
          } = &mut *shared_mut;
- 
-@@ -795,7 +811,13 @@ impl WgpuWinitRunning<'_> {
- 
+
+@@ -793,9 +819,16 @@ impl WgpuWinitRunning<'_> {
+             viewport_output,
+         } = full_output;
+
++        pending_deltas.append(core::mem::take(unpainted_textures));
          pending_deltas.append(textures_delta);
- 
+
 -        remove_viewports_not_in(viewports, painter, viewport_from_window, &viewport_output);
 +        remove_viewports_not_in(
 +            viewports,
@@ -261,53 +367,63 @@ index a67fd18..409c3d4 100644
 +            viewport_windows,
 +            &viewport_output,
 +        );
- 
+
          // Synchronization between the integration layer and the painter layer
          if let Some(surface_config) = integration.frame.wgpu_surface_config {
-@@ -900,11 +922,15 @@ impl WgpuWinitRunning<'_> {
+@@ -892,21 +925,15 @@ impl WgpuWinitRunning<'_> {
+             0.0
+         };
+
+-        let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
+-
+         handle_viewport_output(
+             &integration.egui_ctx,
+             &viewport_output,
              viewports,
              painter,
              viewport_from_window,
 +            viewport_windows,
          );
- 
-         // Prune dead viewports:
-         viewports.retain(|id, _| active_viewports_ids.contains(id));
-         viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
-+        if let Ok(mut map) = viewport_windows.lock() {
-+            map.retain(|id, _| active_viewports_ids.contains(id));
-+        }
-         painter.gc_viewports(&active_viewports_ids);
- 
+
+-        // Prune dead viewports:
+-        viewports.retain(|id, _| active_viewports_ids.contains(id));
+-        viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
+-        painter.gc_viewports(&active_viewports_ids);
+-
          let window = viewport_from_window
-@@ -1131,6 +1157,7 @@ impl Viewport {
+             .get(&window_id)
+             .and_then(|id| viewports.get(id))
+@@ -1131,6 +1158,7 @@ impl Viewport {
          event_loop: &ActiveEventLoop,
          egui_ctx: &egui::Context,
          windows_id: &mut HashMap<WindowId, ViewportId>,
-+        viewport_windows: &std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>,
++        viewport_windows: &crate::epi::ViewportWindows,
          painter: &mut egui_wgpu::winit::Painter,
          clipboard_shortcuts: bool,
      ) {
-@@ -1144,12 +1171,12 @@ impl Viewport {
- 
+@@ -1144,14 +1172,13 @@ impl Viewport {
+
          match egui_winit::create_window(egui_ctx, event_loop, &self.builder) {
              Ok(window) => {
 -                windows_id.insert(window.id(), viewport_id);
 -
                  let window = Arc::new(window);
- 
+
                  if let Err(err) =
                      pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))
                  {
                      log::error!("on set_window: viewport_id {viewport_id:?} {err}");
-+                    let _ = pollster::block_on(painter.set_window(viewport_id, None));
 +                    return;
                  }
-@@ -1168,4 +1195,8 @@ impl Viewport {
+
+                 let mut egui_winit = egui_winit::State::new(
+@@ -1166,6 +1193,10 @@ impl Viewport {
+                 self.egui_winit = Some(egui_winit);
+
                  egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
 +                windows_id.insert(window.id(), viewport_id);
 +                if let Ok(mut map) = viewport_windows.lock() {
-+                    map.insert(viewport_id, Arc::clone(&window));
++                    map.insert(viewport_id, Arc::downgrade(&window));
 +                }
                  self.window = Some(window);
              }
@@ -320,7 +436,7 @@ index a67fd18..409c3d4 100644
              clipboard_shortcuts,
              ..
          } = &mut *shared.borrow_mut();
-@@ -1246,13 +1278,16 @@ fn render_immediate_viewport(
+@@ -1246,6 +1278,8 @@ fn render_immediate_viewport(
              builder,
              None,
              painter,
@@ -329,7 +445,7 @@ index a67fd18..409c3d4 100644
          );
          if viewport.window.is_none() {
              event_loop_context::with_current_event_loop(|event_loop| {
-                 viewport.initialize_window(
+@@ -1253,18 +1287,32 @@ fn render_immediate_viewport(
                      event_loop,
                      egui_ctx,
                      viewport_from_window,
@@ -337,52 +453,112 @@ index a67fd18..409c3d4 100644
                      painter,
                      *clipboard_shortcuts,
                  );
-@@ -1296,6 +1331,7 @@ fn render_immediate_viewport(
+             });
+         }
+
+-        let (Some(window), Some(egui_winit)) = (&viewport.window, &mut viewport.egui_winit) else {
+-            return;
++        let mut input = if let (Some(window), Some(egui_winit)) =
++            (&viewport.window, &mut viewport.egui_winit)
++        {
++            egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
++            egui_winit.take_egui_input(window)
++        } else {
++            // show_viewport_immediate requires a callback result even if no native window
++            // could be attached. Run a pass for the same viewport with no OS input.
++            egui::RawInput {
++                viewport_id: ids.this,
++                screen_rect: viewport
++                    .builder
++                    .inner_size
++                    .map(|size| egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
++                max_texture_side: painter.max_texture_side(),
++                focused: false,
++                ..Default::default()
++            }
+         };
+-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+-
+-        let mut input = egui_winit.take_egui_input(window);
+         input.viewports = viewports
+             .iter()
+             .map(|(id, viewport)| (*id, viewport.info.clone()))
+@@ -1296,19 +1344,26 @@ fn render_immediate_viewport(
          viewports,
          painter,
          viewport_from_window,
 +        viewport_windows,
++        unpainted_textures,
          ..
      } = &mut *shared_mut;
- 
-@@ -1350,6 +1386,7 @@ fn render_immediate_viewport(
+
+     let Some(viewport) = viewports.get_mut(&ids.this) else {
+         warn!("Viewport disappeared unexpectedly!");
++        unpainted_textures.append(textures_delta);
+         return;
+     };
+-    viewport.pending_delta.append(textures_delta);
+-
+     viewport.info.events.clear(); // they should have been processed
+     let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
++        // Font and image updates are shared by all viewports. The next paint consumes them.
++        unpainted_textures.append(textures_delta);
+         return;
+     };
++    viewport
++        .pending_delta
++        .append(core::mem::take(unpainted_textures));
++    viewport.pending_delta.append(textures_delta);
+
+     {
+         profiling::scope!("set_window");
+@@ -1350,6 +1405,7 @@ fn render_immediate_viewport(
          viewports,
          painter,
          viewport_from_window,
 +        viewport_windows,
      );
  }
- 
-@@ -1357,6 +1394,7 @@ pub(crate) fn remove_viewports_not_in(
+
+@@ -1357,13 +1413,23 @@ pub(crate) fn remove_viewports_not_in(
      viewports: &mut Viewports,
      painter: &mut egui_wgpu::winit::Painter,
      viewport_from_window: &mut HashMap<WindowId, ViewportId>,
-+    viewport_windows: &std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>,
++    viewport_windows: &crate::epi::ViewportWindows,
      viewport_output: &OrderedViewportIdMap<ViewportOutput>,
  ) {
      let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
-@@ -1364,6 +1402,9 @@ pub(crate) fn remove_viewports_not_in(
+
      // Prune dead viewports:
-     viewports.retain(|id, _| active_viewports_ids.contains(id));
+-    viewports.retain(|id, _| active_viewports_ids.contains(id));
++    viewports.retain(|id, viewport| {
++        let keep = active_viewports_ids.contains(id);
++        if !keep && let Some(window) = &viewport.window {
++            window.set_visible(false);
++        }
++        keep
++    });
      viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
 +    if let Ok(mut map) = viewport_windows.lock() {
 +        map.retain(|id, _| active_viewports_ids.contains(id));
 +    }
      painter.gc_viewports(&active_viewports_ids);
  }
- 
-@@ -1374,6 +1415,7 @@ fn handle_viewport_output(
+
+@@ -1374,6 +1440,7 @@ fn handle_viewport_output(
      viewports: &mut Viewports,
      painter: &mut egui_wgpu::winit::Painter,
      viewport_from_window: &mut HashMap<WindowId, ViewportId>,
-+    viewport_windows: &std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>,
++    viewport_windows: &crate::epi::ViewportWindows,
  ) {
      for (
          viewport_id,
-@@ -1392,4 +1434,12 @@ fn handle_viewport_output(
+@@ -1389,8 +1456,16 @@ fn handle_viewport_output(
+     {
+         let ids = ViewportIdPair::from_self_and_parent(viewport_id, parent);
+
 -        let viewport =
 -            initialize_or_update_viewport(viewports, ids, class, builder, viewport_ui_cb, painter);
--
 +        let viewport = initialize_or_update_viewport(
 +            viewports,
 +            ids,
@@ -393,12 +569,13 @@ index a67fd18..409c3d4 100644
 +            viewport_from_window,
 +            viewport_windows,
 +        );
-+
+
          let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
-@@ -1413,7 +1463,13 @@ fn handle_viewport_output(
+
+@@ -1413,16 +1488,25 @@ fn handle_viewport_output(
          }
      }
- 
+
 -    remove_viewports_not_in(viewports, painter, viewport_from_window, viewport_output);
 +    remove_viewports_not_in(
 +        viewports,
@@ -408,27 +585,115 @@ index a67fd18..409c3d4 100644
 +        viewport_output,
 +    );
  }
- 
+
++#[expect(clippy::too_many_arguments)]
  fn initialize_or_update_viewport<'a>(
-@@ -1423,5 +1479,7 @@ fn initialize_or_update_viewport<'a>(
+     viewports: &'a mut Viewports,
+     ids: ViewportIdPair,
+     class: ViewportClass,
      mut builder: ViewportBuilder,
-     viewport_ui_cb: Option<Arc<dyn Fn(&mut egui::Ui) + Send + Sync>>,
+-    viewport_ui_cb: Option<Arc<dyn Fn(&mut egui::Ui) + Send + Sync>>,
++    viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
      painter: &mut egui_wgpu::winit::Painter,
 +    viewport_from_window: &mut HashMap<WindowId, ViewportId>,
-+    viewport_windows: &std::sync::Mutex<std::collections::HashMap<ViewportId, Arc<Window>>>,
++    viewport_windows: &crate::epi::ViewportWindows,
  ) -> &'a mut Viewport {
      use std::collections::btree_map::Entry;
-@@ -1477,7 +1535,12 @@ fn initialize_or_update_viewport<'a>(
+
+@@ -1477,14 +1561,17 @@ fn initialize_or_update_viewport<'a>(
                      ids.this,
                      viewport.builder.title
                  );
 -                viewport.window = None;
+-                viewport.egui_winit = None;
+-                if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
+-                    log::error!(
+-                        "when rendering viewport_id={:?}, set_window Error {err}",
+-                        viewport.ids.this
+-                    );
++                if let Some(window) = viewport.window.take() {
++                    window.set_visible(false);
++                    viewport_from_window.remove(&window.id());
++                    // set_window(id, None) clears the entire painter. Keep every other surface.
++                    let live = viewport_from_window.values().copied().collect();
++                    painter.gc_viewports(&live);
+                 }
 +                if let Ok(mut map) = viewport_windows.lock() {
 +                    map.remove(&ids.this);
 +                }
-+                if let Some(window) = viewport.window.take() {
-+                    viewport_from_window.remove(&window.id());
-+                }
-                 viewport.egui_winit = None;
-                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
-                     log::error!(
++                viewport.egui_winit = None;
+             }
+
+             viewport.deferred_commands.append(&mut delta_commands);
+@@ -1493,3 +1580,71 @@ fn initialize_or_update_viewport<'a>(
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn immediate_viewport_without_a_native_window_returns_the_callback_result() {
++        let ctx = egui::Context::default();
++        ctx.set_embed_viewports(false);
++        let painter = pollster::block_on(egui_wgpu::winit::Painter::new(
++            ctx.clone(),
++            Default::default(),
++            false,
++            Default::default(),
++        ));
++        let shared = Rc::new(RefCell::new(SharedState {
++            egui_ctx: ctx.clone(),
++            viewports: Default::default(),
++            painter,
++            viewport_from_window: Default::default(),
++            viewport_windows: Default::default(),
++            unpainted_textures: Default::default(),
++            focused_viewport: None,
++            resized_viewport: None,
++            clipboard_shortcuts: true,
++        }));
++        let weak = Rc::downgrade(&shared);
++        let beginning = Instant::now();
++        egui::Context::set_immediate_viewport_renderer(move |_, viewport| {
++            let shared = weak.upgrade().expect("test viewport renderer state");
++            render_immediate_viewport(beginning, &shared, viewport);
++        });
++
++        let child = ViewportId::from_hash_of("windowless child");
++        let grandchild = ViewportId::from_hash_of("windowless grandchild");
++        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
++            let result = ui.ctx().show_viewport_immediate(
++                child,
++                ViewportBuilder::default(),
++                |ui, class| {
++                    assert!(matches!(class, ViewportClass::Immediate));
++                    assert_eq!(ui.ctx().viewport_id(), child);
++                    let texture = ui.ctx().load_texture(
++                        "fallback texture",
++                        egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
++                        Default::default(),
++                    );
++                    let nested = ui.ctx().show_viewport_immediate(
++                        grandchild,
++                        ViewportBuilder::default(),
++                        |ui, _| {
++                            assert_eq!(ui.ctx().viewport_id(), grandchild);
++                            41
++                        },
++                    );
++                    (nested + 1, texture)
++                },
++            );
++            assert_eq!(result.0, 42);
++            assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
++            let shared = shared.borrow();
++            assert!(shared.viewports[&child].window.is_none());
++            assert!(shared.viewports[&grandchild].window.is_none());
++            assert!(shared.unpainted_textures.set.contains_key(&result.1.id()));
++        });
++        output.textures_delta.clear();
++    }
++}

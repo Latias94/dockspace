@@ -27,8 +27,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MONITORINFOF_PRIMARY, RemovePropW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
     SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows_sys::core::{BOOL, PCWSTR};
 
@@ -104,23 +104,44 @@ fn raw_window_rect(hwnd: HWND) -> Option<RECT> {
     (ok != 0).then_some(rect)
 }
 
-fn valid_dwm_extended_frame_rect(win_rect: RECT, ext_rect: RECT) -> Option<RECT> {
-    if ext_rect.right <= ext_rect.left || ext_rect.bottom <= ext_rect.top {
-        return None;
+#[derive(Clone, Copy, Default)]
+struct DwmFrameInsets {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl DwmFrameInsets {
+    fn measure(outer: RECT, visible: RECT) -> Option<Self> {
+        if visible.right <= visible.left || visible.bottom <= visible.top {
+            return None;
+        }
+        // Freshly created or uncomposed windows can report stale or zero DWM bounds.
+        let insets = Self {
+            left: visible.left.checked_sub(outer.left)?,
+            top: visible.top.checked_sub(outer.top)?,
+            right: outer.right.checked_sub(visible.right)?,
+            bottom: outer.bottom.checked_sub(visible.bottom)?,
+        };
+        [insets.left, insets.top, insets.right, insets.bottom]
+            .into_iter()
+            .all(|edge| (0..=32).contains(&edge))
+            .then_some(insets)
     }
-    // On Windows 10/11, a valid extended frame is inset inward from `GetWindowRect` by the
-    // invisible DWM resize shadow (typically 0..=8px, up to ~16px at high DPI). Freshly created
-    // `WS_EX_NOREDIRECTIONBITMAP` / uncomposed windows can briefly report stale or zero bounds;
-    // reject any rect outside this inward-inset envelope and fall back to `GetWindowRect`.
-    let valid_edge = |inset: i32| (0..=32).contains(&inset);
-    if valid_edge(ext_rect.left - win_rect.left)
-        && valid_edge(ext_rect.top - win_rect.top)
-        && valid_edge(win_rect.right - ext_rect.right)
-        && valid_edge(win_rect.bottom - ext_rect.bottom)
-    {
-        Some(ext_rect)
-    } else {
-        None
+
+    fn visible_bounds(self, outer: RECT) -> Option<PhysicalRect> {
+        let rect = RECT {
+            left: outer.left.checked_add(self.left)?,
+            top: outer.top.checked_add(self.top)?,
+            right: outer.right.checked_sub(self.right)?,
+            bottom: outer.bottom.checked_sub(self.bottom)?,
+        };
+        if rect.right > rect.left && rect.bottom > rect.top {
+            rect_to_physical(rect)
+        } else {
+            None
+        }
     }
 }
 
@@ -128,7 +149,7 @@ fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
     let win_rect = raw_window_rect(hwnd)?;
     Some(
         dwm_extended_frame_rect(hwnd)
-            .and_then(|ext| valid_dwm_extended_frame_rect(win_rect, ext))
+            .filter(|&ext| DwmFrameInsets::measure(win_rect, ext).is_some())
             .unwrap_or(win_rect),
     )
 }
@@ -140,42 +161,42 @@ fn placement_rect_to_screen(
     monitor_rect: RECT,
     work_rect: RECT,
     ex_style: u32,
-) -> Option<PhysicalRect> {
+) -> RECT {
     if ex_style & WS_EX_TOOLWINDOW != 0 {
-        return rect_to_physical(rc_normal);
+        return rc_normal;
     }
     let dx = work_rect.left.saturating_sub(monitor_rect.left);
     let dy = work_rect.top.saturating_sub(monitor_rect.top);
-    rect_to_physical(RECT {
+    RECT {
         left: rc_normal.left.saturating_add(dx),
         top: rc_normal.top.saturating_add(dy),
         right: rc_normal.right.saturating_add(dx),
         bottom: rc_normal.bottom.saturating_add(dy),
-    })
+    }
 }
 
-/// Expands a desired visible-frame target rect into the outer `SetWindowPos` rect by compensating
-/// for Windows 10/11's invisible DWM resize shadow border (`ext_rect` inset inside `win_rect`).
-fn compensate_dwm_frame_insets(
+/// Expands a desired visible-frame target into the outer `SetWindowPos` rectangle.
+fn outer_window_position(
     target_origin: PhysicalPoint,
     target_size: Option<PhysicalSize>,
-    win_rect: RECT,
-    ext_rect: RECT,
+    insets: Option<DwmFrameInsets>,
 ) -> (i32, i32, i32, i32) {
-    let left_inset = (ext_rect.left - win_rect.left).clamp(0, 32);
-    let top_inset = (ext_rect.top - win_rect.top).clamp(0, 32);
-    let right_inset = (win_rect.right - ext_rect.right).clamp(0, 32);
-    let bottom_inset = (win_rect.bottom - ext_rect.bottom).clamp(0, 32);
-    let x = (target_origin.x().round() as i32).saturating_sub(left_inset);
-    let y = (target_origin.y().round() as i32).saturating_sub(top_inset);
+    let DwmFrameInsets {
+        left,
+        top,
+        right,
+        bottom,
+    } = insets.unwrap_or_default();
+    let x = (target_origin.x().round() as i32).saturating_sub(left);
+    let y = (target_origin.y().round() as i32).saturating_sub(top);
     let (w, h) = match target_size {
         Some(size) => (
             (size.width().round().max(1.0) as i32)
-                .saturating_add(left_inset)
-                .saturating_add(right_inset),
+                .saturating_add(left)
+                .saturating_add(right),
             (size.height().round().max(1.0) as i32)
-                .saturating_add(top_inset)
-                .saturating_add(bottom_inset),
+                .saturating_add(top)
+                .saturating_add(bottom),
         ),
         None => (0, 0),
     };
@@ -215,7 +236,7 @@ pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowP
     let normal_bounds = if state == NativeWindowState::Normal {
         visible_window_rect(hwnd).and_then(rect_to_physical)
     } else {
-        extended_style(hwnd).and_then(|style| restored_bounds(wp.rcNormalPosition, style))
+        restored_bounds(hwnd, &wp, state)
     };
     Some(NativeWindowPlacementSnapshot {
         normal_bounds,
@@ -224,23 +245,66 @@ pub(crate) fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowP
     })
 }
 
-fn restored_bounds(rect: RECT, ex_style: u32) -> Option<PhysicalRect> {
+fn restored_bounds(
+    hwnd: HWND,
+    placement: &WINDOWPLACEMENT,
+    state: NativeWindowState,
+) -> Option<PhysicalRect> {
+    let rect = placement.rcNormalPosition;
+    let ex_style = extended_style(hwnd)?;
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
     };
-    if ex_style & WS_EX_TOOLWINDOW == 0 {
-        // SAFETY: `rect` is a readable `RECT` and `monitor` is writable with `cbSize` initialized.
-        let found = unsafe {
-            let hmon = MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST);
-            !hmon.is_null() && GetMonitorInfoW(hmon, &raw mut monitor) != 0
-        };
-        if !found {
-            monitor.rcMonitor = rect;
-            monitor.rcWork = rect;
-        }
+    // SAFETY: `rect` is readable and `monitor` is writable with `cbSize` initialized.
+    let found = unsafe {
+        let hmon = MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST);
+        !hmon.is_null() && GetMonitorInfoW(hmon, &raw mut monitor) != 0
+    };
+    if !found {
+        return None;
     }
-    placement_rect_to_screen(rect, monitor.rcMonitor, monitor.rcWork, ex_style)
+    let restored = placement_rect_to_screen(rect, monitor.rcMonitor, monitor.rcWork, ex_style);
+    let visible = dwm_extended_frame_rect(hwnd).filter(|visible| {
+        state != NativeWindowState::Minimized
+            || (placement.flags & WPF_RESTORETOMAXIMIZED == 0
+                && !could_be_maximized_frame(*visible, monitor.rcWork))
+    });
+    measured_restored_bounds(restored, raw_window_rect(hwnd)?, visible)
+}
+
+fn could_be_maximized_frame(visible: RECT, work_area: RECT) -> bool {
+    // A minimized window may still report its preceding maximized frame. Work-area
+    // clipping can place its visible edges on or near the work-area edges.
+    [
+        visible.left.abs_diff(work_area.left),
+        visible.top.abs_diff(work_area.top),
+        visible.right.abs_diff(work_area.right),
+        visible.bottom.abs_diff(work_area.bottom),
+    ]
+    .into_iter()
+    .all(|edge| edge <= 32)
+}
+
+fn measured_restored_bounds(
+    restored: RECT,
+    current: RECT,
+    visible: Option<RECT>,
+) -> Option<PhysicalRect> {
+    let visible = visible?;
+    // DWM can retain the restored frame across a state change. Accept it only when it is
+    // consistent with the restored placement and distinguishable from the current frame.
+    if rect_contains(current, visible) {
+        return None;
+    }
+    DwmFrameInsets::measure(restored, visible)?.visible_bounds(restored)
+}
+
+fn rect_contains(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
 }
 
 pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
@@ -265,34 +329,15 @@ pub(crate) fn move_window(
         return false;
     };
     // SAFETY: `IsWindowVisible` and `IsIconic` safely inspect `hwnd`.
-    let dwm_rects = unsafe {
+    let insets = unsafe {
         if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-            raw_window_rect(hwnd).and_then(|win_rect| {
-                let ext_rect = dwm_extended_frame_rect(hwnd)
-                    .and_then(|ext| valid_dwm_extended_frame_rect(win_rect, ext))?;
-                Some((win_rect, ext_rect))
-            })
+            raw_window_rect(hwnd)
+                .and_then(|outer| DwmFrameInsets::measure(outer, dwm_extended_frame_rect(hwnd)?))
         } else {
             None
         }
     };
-    let (x, y, w, h) = if let Some((win_rect, ext_rect)) = dwm_rects {
-        compensate_dwm_frame_insets(outer_origin, outer_size, win_rect, ext_rect)
-    } else {
-        let (w, h) = match outer_size {
-            Some(size) => (
-                size.width().round().max(1.0) as i32,
-                size.height().round().max(1.0) as i32,
-            ),
-            None => (0, 0),
-        };
-        (
-            outer_origin.x().round() as i32,
-            outer_origin.y().round() as i32,
-            w,
-            h,
-        )
-    };
+    let (x, y, w, h) = outer_window_position(outer_origin, outer_size, insets);
     let size_flag = if outer_size.is_some() { 0 } else { SWP_NOSIZE };
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | size_flag;
     // SAFETY: `SetWindowPos` safely validates `hwnd`; `null_mut()` is ignored when `SWP_NOZORDER` is set.
@@ -942,7 +987,7 @@ mod tests {
             0,
         );
         assert_eq!(
-            bottom_bar,
+            rect_to_physical(bottom_bar),
             PhysicalRect::new(100.0, 80.0, 600.0, 420.0).ok()
         );
 
@@ -969,7 +1014,7 @@ mod tests {
             0,
         );
         assert_eq!(
-            top_left_bar,
+            rect_to_physical(top_left_bar),
             PhysicalRect::new(68.0, 42.0, 400.0, 300.0).ok()
         );
 
@@ -995,7 +1040,10 @@ mod tests {
             },
             0,
         );
-        assert_eq!(neg_mon, PhysicalRect::new(-1200.0, 90.0, 600.0, 500.0).ok());
+        assert_eq!(
+            rect_to_physical(neg_mon),
+            PhysicalRect::new(-1200.0, 90.0, 600.0, 500.0).ok()
+        );
     }
 
     #[test]
@@ -1018,58 +1066,141 @@ mod tests {
             bottom: 550,
         };
         assert_eq!(
-            placement_rect_to_screen(normal, monitor, work, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
+            rect_to_physical(placement_rect_to_screen(
+                normal,
+                monitor,
+                work,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            )),
             PhysicalRect::new(-1200.0, 50.0, 600.0, 500.0).ok(),
         );
     }
 
     #[test]
-    fn compensate_dwm_frame_insets_eliminates_seven_pixel_shadow_drift() {
-        let target_origin = PhysicalPoint::new(200.0, 120.0).unwrap();
-        let target_size = Some(PhysicalSize::new(600.0, 400.0).unwrap());
-        // Typical Windows 10/11 decorated window: 7px invisible border on left/right/bottom.
-        let win_rect = RECT {
-            left: 193,
-            top: 120,
-            right: 807,
-            bottom: 527,
+    fn position_and_snapshot_round_trip_an_asymmetric_visible_frame() {
+        let target = PhysicalRect::new(-800.0, 120.0, 600.0, 400.0).unwrap();
+        let outer = RECT {
+            left: -807,
+            top: 116,
+            right: -189,
+            bottom: 528,
         };
-        let ext_rect = RECT {
-            left: 200,
+        let visible = RECT {
+            left: -800,
             top: 120,
-            right: 800,
+            right: -200,
             bottom: 520,
         };
+        let insets = DwmFrameInsets::measure(outer, visible);
         assert_eq!(
-            compensate_dwm_frame_insets(target_origin, target_size, win_rect, ext_rect),
-            (193, 120, 614, 407)
+            outer_window_position(target.min(), Some(target.size()), insets),
+            (-807, 116, 618, 412)
         );
-        // Borderless popup: zero insets -> exact pass-through.
         assert_eq!(
-            compensate_dwm_frame_insets(target_origin, target_size, ext_rect, ext_rect),
-            (200, 120, 600, 400)
+            outer_window_position(target.min(), None, insets),
+            (-807, 116, 0, 0)
         );
-        // Abnormal/uncomposed huge inset is clamped safely to <= 32px per edge.
-        let bad_win = RECT {
-            left: 0,
-            top: 0,
-            right: 1000,
-            bottom: 1000,
+        assert_eq!(insets.unwrap().visible_bounds(outer), Some(target));
+        let tiny = RECT {
+            right: outer.left + 12,
+            ..outer
         };
-        let bad_ext = RECT {
-            left: 200,
-            top: 200,
-            right: 600,
-            bottom: 600,
-        };
+        assert_eq!(insets.unwrap().visible_bounds(tiny), None);
         assert_eq!(
-            compensate_dwm_frame_insets(target_origin, target_size, bad_win, bad_ext),
-            (168, 88, 664, 464)
+            outer_window_position(
+                target.min(),
+                Some(target.size()),
+                DwmFrameInsets::measure(visible, visible)
+            ),
+            (-800, 120, 600, 400)
         );
     }
 
     #[test]
-    fn native_window_state_changes_keep_restored_bounds() {
+    fn restored_frame_uses_the_workspace_offset_before_measuring_insets() {
+        let monitor = RECT {
+            left: -1600,
+            top: -900,
+            right: 0,
+            bottom: 0,
+        };
+        let work = RECT {
+            left: -1552,
+            top: -868,
+            ..monitor
+        };
+        let placement = RECT {
+            left: -1000,
+            top: -500,
+            right: -386,
+            bottom: -93,
+        };
+        let restored = placement_rect_to_screen(placement, monitor, work, 0);
+        let visible = RECT {
+            left: -945,
+            top: -468,
+            right: -345,
+            bottom: -68,
+        };
+        let iconic = RECT {
+            left: -32_000,
+            top: -32_000,
+            right: -31_840,
+            bottom: -31_970,
+        };
+        assert_eq!(
+            measured_restored_bounds(restored, iconic, Some(visible)),
+            PhysicalRect::new(-945.0, -468.0, 600.0, 400.0).ok()
+        );
+        assert_eq!(measured_restored_bounds(restored, iconic, None), None);
+        assert_eq!(
+            measured_restored_bounds(restored, iconic, Some(iconic)),
+            None
+        );
+    }
+
+    #[test]
+    fn restored_frame_rejects_maximized_and_invalid_dwm_measurements() {
+        let work = RECT {
+            left: 0,
+            top: 40,
+            right: 1200,
+            bottom: 800,
+        };
+        let maximized = RECT {
+            left: -8,
+            top: 32,
+            right: 1208,
+            bottom: 808,
+        };
+        let almost_full = RECT {
+            left: -4,
+            top: 39,
+            right: 1204,
+            bottom: 806,
+        };
+        assert!(could_be_maximized_frame(work, work));
+        assert!(could_be_maximized_frame(almost_full, work));
+        assert!(DwmFrameInsets::measure(almost_full, work).is_some());
+        assert_eq!(
+            measured_restored_bounds(almost_full, maximized, Some(work)),
+            None
+        );
+        for invalid in [
+            RECT::default(),
+            RECT { left: -5, ..work },
+            RECT { right: 400, ..work },
+            RECT {
+                left: i32::MIN,
+                ..work
+            },
+        ] {
+            assert!(DwmFrameInsets::measure(almost_full, invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn native_window_placement_reports_state_when_restored_bounds_are_unavailable() {
         // SAFETY: `BUTTON` is a built-in class and the window has no parent or creation data.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1112,13 +1243,12 @@ mod tests {
         let placement = window_placement(guard.handle()).expect("placement on minimized hwnd");
         assert_eq!(placement.state, NativeWindowState::Minimized);
         assert!(!placement.desktop_coordinates_are_logical);
-        let normal = placement
-            .normal_bounds
-            .expect("Win32 keeps restored bounds");
-        assert!(
-            normal.x() > -10_000.0 && normal.y() > -10_000.0,
-            "unexpected restored placement {normal:?}"
-        );
+        if let Some(normal) = placement.normal_bounds {
+            assert!(
+                normal.x() > -10_000.0 && normal.y() > -10_000.0,
+                "unexpected restored placement {normal:?}"
+            );
+        }
         assert!(set_window_state(guard.handle(), NativeWindowState::Normal));
         assert_eq!(
             window_placement(guard.handle()).unwrap().state,
