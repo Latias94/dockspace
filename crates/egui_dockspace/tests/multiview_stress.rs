@@ -1262,11 +1262,27 @@ fn immediate_compare_focus_split_resize_zoom_and_close() {
     assert!(pane.tabs_node.is_none());
     let at = h.center(child, pane.clip_bounds);
     h.primary(child, at);
-    let focus = EguiDockStyle::from_visuals(&egui::Visuals::dark()).focused_border_color;
-    let parent = rect(h.tabs(child, wrapper).bounds, Pos2::ZERO);
+    let style = EguiDockStyle::from_visuals(&egui::Visuals::dark());
+    let header = rect(h.tabs(child, wrapper).header_bounds.unwrap(), Pos2::ZERO);
+    let selected = h
+        .strip(child, wrapper)
+        .tabs
+        .iter()
+        .find(|tab| tab.key == key && tab.selected)
+        .expect("the comparison tab is selected in its wrapper");
+    let selected = rect(selected.visible_bounds, Pos2::ZERO);
+    let accent = Rect::from_min_max(selected.min, pos2(selected.max.x, selected.min.y + 2.0));
+    assert!(header.contains_rect(accent));
     assert!(
         h.output_matches(child, |shape| match &shape.shape {
-            Shape::Rect(r) if r.stroke.color == focus && r.rect == parent => Some(()),
+            Shape::Rect(r)
+                if r.fill == style.accent
+                    && r.stroke.is_empty()
+                    && r.rect == accent
+                    && shape.clip_rect.contains_rect(accent) =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .is_some(),

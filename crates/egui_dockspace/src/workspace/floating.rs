@@ -1,0 +1,520 @@
+//! Contained floating frames and their layer stack.
+
+use super::EguiDockWorkspace;
+use super::focus::{allows_workspace_interaction, paint_keyboard_accent};
+use super::gestures::{Gesture, pointer_press, resize_drag_points};
+use super::menus::TabContextMenuState;
+use super::paint::{
+    ACTION_BUTTON_WIDTH, ActionIcon, action_button, paint_floating_shadow,
+    press_or_keyboard_button, to_egui_rect, to_local_point, top_corners,
+};
+use super::surface::{PresentedPress, ViewerMetrics};
+use super::tab_bar::TabBar;
+use crate::multiview::invalidate_monitor_cache;
+use crate::pane::PaneViewer;
+use crate::style::EguiDockStyle;
+use dockspace::{
+    CloseScope, DragSource, FloatingId, LayoutDirection, LogicalPoint, NodeId, ResizeEdge,
+    SolvedFloating, SurfaceId, SurfaceLayout, TabKey,
+};
+use egui::{
+    Align2, Context, CursorIcon, FontId, LayerId, Order, PointerButton, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
+};
+use std::collections::BTreeMap;
+
+impl EguiDockWorkspace {
+    pub(super) fn floating_layer(
+        &self,
+        surface: SurfaceId,
+        rank: usize,
+        parent: LayerId,
+    ) -> LayerId {
+        // Layers stay in stack order while widget IDs follow the float when its rank changes.
+        LayerId::new(
+            parent.order.max(Order::Middle),
+            self.widget_id(("float_layer", surface, rank)),
+        )
+    }
+
+    pub(super) fn clear_floating_layers(&mut self, surface: SurfaceId, ctx: &Context) {
+        for layer in self.floating_layers.remove(&surface).into_iter().flatten() {
+            Self::clear_area(ctx, layer);
+        }
+    }
+
+    pub(super) fn is_dragged_float(&self, id: FloatingId) -> bool {
+        self.dockspace.active_drag_source() == Some(DragSource::Floating(id))
+    }
+
+    pub(super) fn visible_float_at<'layout>(
+        &self,
+        layout: &'layout SurfaceLayout,
+        point: LogicalPoint,
+    ) -> Option<&'layout SolvedFloating> {
+        layout
+            .contained
+            .iter()
+            .rev()
+            .find(|frame| !self.is_dragged_float(frame.id) && frame.clip_bounds.contains(point))
+    }
+
+    pub(super) fn sync_floating_layers(&mut self, solved: &SurfaceLayout, ui: &Ui) {
+        let surface = solved.surface;
+        let mount = self.surface_mounts[&surface];
+        let mut layers = Vec::with_capacity(solved.contained.len());
+        for (rank, floating) in solved.contained.iter().enumerate() {
+            let layer = self.floating_layer(surface, rank, mount.layer);
+            let rect = to_egui_rect(floating.clip_bounds, mount.rect).intersect(mount.clip);
+            ui.ctx().memory_mut(|mem| {
+                mem.areas_mut().set_state(
+                    layer,
+                    egui::AreaState {
+                        pivot_pos: Some(rect.min),
+                        size: Some(rect.size().max(Vec2::ZERO)),
+                        interactable: rect.is_positive() && !self.is_dragged_float(floating.id),
+                        ..Default::default()
+                    },
+                );
+            });
+            if mount.layer.order == layer.order {
+                ui.ctx().set_sublayer(mount.layer, layer);
+            }
+            layers.push(layer);
+        }
+        if let Some(previous) = self.floating_layers.insert(surface, layers) {
+            for layer in previous.into_iter().skip(solved.contained.len()) {
+                Self::clear_area(ui.ctx(), layer);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn render_floating(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        fl: &SolvedFloating,
+        rank: usize,
+        occluded: bool,
+        presented_press: Option<PresentedPress>,
+        ui: &mut Ui,
+        style: &EguiDockStyle,
+        viewer: &mut impl PaneViewer,
+        bars: &BTreeMap<NodeId, TabBar>,
+    ) {
+        let outer = to_egui_rect(fl.outer_bounds, avail);
+        let clip = to_egui_rect(fl.clip_bounds, avail).intersect(ui.clip_rect());
+        let layer_id = self.floating_layer(surface, rank, ui.layer_id());
+        let mut fl_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt(self.widget_id(("float_chrome", surface, fl.id)))
+                .layer_id(layer_id)
+                .max_rect(outer),
+        );
+        fl_ui.set_clip_rect(clip);
+        let title_rect = to_egui_rect(fl.title_bounds, avail);
+        let title = fl
+            .title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                fl.tree
+                    .panes
+                    .first()
+                    .map(|p| viewer.title(p.item).text().to_owned())
+            })
+            .unwrap_or_else(|| format!("Floating #{}", fl.id.get()));
+
+        let source = DragSource::Floating(fl.id);
+        let can_dock_back = self.dockspace.can_drag(source).is_ok();
+        let can_pop_out = self.can_pop_out_from(surface, source);
+        let can_close = self.can_close_scope(CloseScope::Root(fl.root), viewer);
+        let title_target = match fl.tree.tabs.as_slice() {
+            [tabs] if tabs.header_bounds.is_none() => tabs.selected.map(|key| (tabs.node, key)),
+            [] => match fl.tree.panes.as_slice() {
+                [pane] => Some((pane.node, TabKey::Item(pane.item))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let menu_target = title_target.or_else(|| {
+            fl.tree
+                .tabs
+                .iter()
+                .find_map(|tabs| tabs.selected.map(|key| (tabs.node, key)))
+                .or_else(|| {
+                    fl.tree
+                        .panes
+                        .first()
+                        .map(|pane| (pane.node, TabKey::Item(pane.item)))
+                })
+        });
+        let visible_title = title_rect.intersect(clip);
+        let visible_width = if visible_title.is_positive() {
+            visible_title.width()
+        } else {
+            0.0
+        };
+        let min_grip = 24.0_f32.min(visible_width * 0.5);
+        let menu_width = if menu_target.is_some() && visible_width >= 28.0 {
+            ACTION_BUTTON_WIDTH.min(visible_width - min_grip)
+        } else {
+            0.0
+        };
+        let mut inline = [can_dock_back, can_pop_out, can_close];
+        let inline_width = |buttons: &[bool; 3]| {
+            buttons.iter().filter(|&&enabled| enabled).count() as f32 * ACTION_BUTTON_WIDTH
+        };
+        if inline_width(&inline) + menu_width + min_grip > visible_width {
+            inline.fill(false);
+        }
+        let buttons_w = inline_width(&inline) + menu_width;
+        let drag_rect = match self.direction {
+            LayoutDirection::Ltr => Rect::from_min_max(
+                visible_title.min,
+                Pos2::new(visible_title.max.x - buttons_w, visible_title.max.y),
+            ),
+            LayoutDirection::Rtl => Rect::from_min_max(
+                Pos2::new(visible_title.min.x + buttons_w, visible_title.min.y),
+                visible_title.max,
+            ),
+        };
+        let floating_id = self.widget_id(("float", surface, fl.id));
+        if drag_rect.is_positive()
+            && !occluded
+            && allows_workspace_interaction(&fl_ui)
+            && !self.gesture.blocks_widgets()
+        {
+            if let Some((node, key)) = menu_target
+                && let Some(pos) = pointer_press(ui.ctx(), PointerButton::Secondary)
+                && drag_rect.contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(layer_id)
+            {
+                let mut menu = TabContextMenuState::new(surface, node, key, pos, Align2::LEFT_TOP);
+                menu.floating_root = Some(fl.id);
+                self.open_context_menu(menu, ui.ctx());
+            }
+            let drag_resp = fl_ui
+                .interact(
+                    drag_rect,
+                    floating_id.with("title"),
+                    Sense::CLICK | Sense::DRAG,
+                )
+                .on_hover_cursor(CursorIcon::Grab);
+            if let Some((start_local, cur_local)) = resize_drag_points(&drag_resp, avail) {
+                let alt = ui.ctx().input(|i| i.modifiers.alt);
+                if alt && can_dock_back {
+                    let (grab_offset, size) = self.drag_geometry_for_source(
+                        surface,
+                        DragSource::Floating(fl.id),
+                        start_local,
+                    );
+                    if let Ok(source_surface) = self.dockspace.begin_drag(
+                        DragSource::Floating(fl.id),
+                        grab_offset,
+                        Some(size),
+                    ) {
+                        self.gesture = Gesture::Drag {
+                            surface: source_surface,
+                            title: title.clone(),
+                        };
+                        invalidate_monitor_cache();
+                        self.drain_core_outputs();
+                        Self::clear_area(ui.ctx(), layer_id);
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                } else if self
+                    .dockspace
+                    .begin_floating_move(surface, fl.id, start_local)
+                    .is_ok()
+                {
+                    let metrics = ViewerMetrics { viewer, style };
+                    let _ = self.dockspace.update_resize(cur_local, &metrics);
+                    self.gesture = Gesture::Resize {
+                        surface,
+                        moving: Some(fl.id),
+                        cursor: CursorIcon::Grabbing,
+                        divider: None,
+                    };
+                }
+                self.drain_core_outputs();
+            }
+        }
+
+        let float_painter = fl_ui
+            .painter()
+            .with_clip_rect(avail.intersect(ui.clip_rect()));
+        paint_floating_shadow(&float_painter, outer, fl.is_frontmost, style);
+        float_painter.rect_filled(outer, style.floating_corner_radius, style.pane_bg);
+        let title_bg = if fl.is_frontmost {
+            style.floating_title_bg
+        } else {
+            style
+                .floating_title_bg
+                .lerp_to_gamma(style.tab_bar_bg, 0.48)
+        };
+        float_painter.rect_filled(
+            title_rect,
+            top_corners(style.floating_corner_radius),
+            title_bg,
+        );
+        if drag_rect.is_positive() {
+            let title_painter = fl_ui.painter_at(drag_rect);
+            let dirty = title_target.is_some_and(|(_, key)| self.tab_is_dirty(key, viewer));
+            let (mut text_x, alignment, advance) = match self.direction {
+                LayoutDirection::Ltr => (drag_rect.min.x + 10.0, Align2::LEFT_CENTER, 1.0),
+                LayoutDirection::Rtl => (drag_rect.max.x - 10.0, Align2::RIGHT_CENTER, -1.0),
+            };
+            if dirty && drag_rect.width() >= 17.0 {
+                title_painter.circle_filled(
+                    Pos2::new(text_x + 3.0 * advance, drag_rect.center().y),
+                    3.2,
+                    style.dirty_indicator_color,
+                );
+                text_x += 13.0 * advance;
+            }
+            title_painter.text(
+                Pos2::new(text_x, drag_rect.center().y),
+                alignment,
+                &title,
+                FontId::proportional(13.0),
+                if fl.is_frontmost {
+                    style.text_active
+                } else {
+                    style.text_inactive
+                },
+            );
+        }
+
+        let interactive =
+            !occluded && allows_workspace_interaction(&fl_ui) && !self.gesture.blocks_widgets();
+        let mut bx = match self.direction {
+            LayoutDirection::Ltr => drag_rect.max.x,
+            LayoutDirection::Rtl => drag_rect.min.x,
+        };
+        let direction = self.direction;
+        let mut next_button_rect = |width| {
+            let next = match direction {
+                LayoutDirection::Ltr => bx + width,
+                LayoutDirection::Rtl => bx - width,
+            };
+            let rect = Rect::from_min_max(
+                Pos2::new(bx.min(next), visible_title.min.y),
+                Pos2::new(bx.max(next), visible_title.max.y),
+            );
+            bx = next;
+            rect
+        };
+
+        if inline[0]
+            && action_button(
+                &fl_ui,
+                next_button_rect(ACTION_BUTTON_WIDTH),
+                floating_id,
+                ActionIcon::DockBack,
+                "Dock back into main workspace",
+                interactive,
+                style,
+            )
+        {
+            let _ = self.dockspace.dock_floating_back(surface, fl.id, None);
+            self.drain_core_outputs();
+            return;
+        }
+        if inline[1]
+            && action_button(
+                &fl_ui,
+                next_button_rect(ACTION_BUTTON_WIDTH),
+                floating_id,
+                ActionIcon::PopOut,
+                "Pop out to OS window",
+                interactive,
+                style,
+            )
+        {
+            let _ = self.dockspace.pop_out(source, None, Some(title));
+            self.drain_core_outputs();
+            return;
+        }
+        if menu_width > 0.0
+            && let Some((node, key)) = menu_target
+        {
+            let rect = next_button_rect(menu_width);
+            if press_or_keyboard_button(
+                &fl_ui,
+                rect,
+                floating_id,
+                ActionIcon::Ellipsis,
+                "Panel actions",
+                interactive,
+                None,
+                style,
+            ) {
+                self.toggle_panel_actions(surface, node, key, Some(fl.id), rect, ui.ctx());
+            }
+        }
+        if inline[2]
+            && action_button(
+                &fl_ui,
+                next_button_rect(ACTION_BUTTON_WIDTH),
+                floating_id,
+                ActionIcon::Close,
+                "Close floating window",
+                interactive,
+                style,
+            )
+        {
+            let _ = self.request_close(CloseScope::Root(fl.root), viewer);
+            return;
+        }
+
+        // Render floating body tree + its internal splitters & 4-way junctions.
+        fl_ui.set_clip_rect(clip);
+        self.render_tree_chrome(
+            surface,
+            avail,
+            &fl.tree,
+            occluded,
+            presented_press,
+            &mut fl_ui,
+            style,
+            viewer,
+            bars,
+        );
+        self.render_splitters_and_junctions_slice(
+            surface,
+            avail,
+            Some(fl.id),
+            &fl.tree.splitters,
+            &fl.tree.junctions,
+            occluded,
+            &mut fl_ui,
+            style,
+            viewer,
+        );
+
+        // 8-way edge/corner resize slots.
+        if !occluded && !self.gesture.blocks_widgets() {
+            for slot in &fl.resize_edges {
+                if !slot.operable {
+                    continue;
+                }
+                let r = to_egui_rect(slot.hit_bounds, avail);
+                let resp = fl_ui.interact(
+                    r,
+                    self.widget_id(("float_edge", surface, fl.id, slot.edge)),
+                    Sense::click_and_drag(),
+                );
+                let cursor = match slot.edge {
+                    ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::ResizeVertical,
+                    ResizeEdge::Left | ResizeEdge::Right => CursorIcon::ResizeHorizontal,
+                    ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorIcon::ResizeNwSe,
+                    ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorIcon::ResizeNeSw,
+                };
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(cursor);
+                }
+                if !self.gesture.blocks_widgets()
+                    && resp.drag_started_by(PointerButton::Primary)
+                    && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+                {
+                    let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let start_local = to_local_point(origin, avail);
+                    let cur_local = to_local_point(pos, avail);
+                    if self
+                        .dockspace
+                        .begin_floating_resize(surface, fl.id, slot.edge, start_local)
+                        .is_ok()
+                    {
+                        let metrics = ViewerMetrics { viewer, style };
+                        let _ = self.dockspace.update_resize(cur_local, &metrics);
+                        self.gesture = Gesture::Resize {
+                            surface,
+                            moving: None,
+                            cursor,
+                            divider: None,
+                        };
+                        self.drain_core_outputs();
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_floating_contents(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        floating: &SolvedFloating,
+        rank: usize,
+        ui: &mut Ui,
+        style: &EguiDockStyle,
+        viewer: &mut impl PaneViewer,
+    ) {
+        let outer = to_egui_rect(floating.outer_bounds, avail);
+        let clip = to_egui_rect(floating.clip_bounds, avail).intersect(ui.clip_rect());
+        let mut content = ui.new_child(
+            UiBuilder::new()
+                .id_salt(self.widget_id(("float_content", surface, floating.id)))
+                .layer_id(self.floating_layer(surface, rank, ui.layer_id()))
+                .max_rect(outer),
+        );
+        let float_painter = content.painter_at(avail);
+        content.set_clip_rect(clip);
+        self.render_tree_contents(surface, avail, &floating.tree, &mut content, style, viewer);
+        self.render_tree_borders(surface, avail, &floating.tree, true, &content, style);
+
+        // Finish the floating layer after both its chrome and its pane contents.
+        let title_rect = to_egui_rect(floating.title_bounds, avail);
+        float_painter.line_segment(
+            [title_rect.left_bottom(), title_rect.right_bottom()],
+            style.border_stroke(),
+        );
+        float_painter.rect_stroke(
+            outer,
+            style.floating_corner_radius,
+            style.border_stroke(),
+            StrokeKind::Inside,
+        );
+        if floating
+            .tree
+            .tabs
+            .iter()
+            .map(|tabs| tabs.node)
+            .chain(floating.tree.panes.iter().map(|pane| pane.node))
+            .any(|node| self.node_has_focus(surface, node, &content))
+        {
+            paint_keyboard_accent(
+                &float_painter,
+                egui::epaint::RectShape::stroke(
+                    outer,
+                    style.floating_corner_radius,
+                    Stroke::new(style.border_width, style.focused_border_color),
+                    StrokeKind::Inside,
+                ),
+            );
+        }
+    }
+
+    pub(super) fn title_for_floating(
+        &self,
+        fid: FloatingId,
+        viewer: &mut impl PaneViewer,
+    ) -> String {
+        for layout in self.last_layouts.values() {
+            if let Some(fl) = layout.contained.iter().find(|f| f.id == fid) {
+                if let Some(t) = fl.title.as_deref().filter(|t| !t.is_empty()) {
+                    return t.to_owned();
+                }
+                if let Some(pane) = fl.tree.panes.first() {
+                    return viewer.title(pane.item).text().to_owned();
+                }
+            }
+        }
+        format!("Floating #{}", fid.get())
+    }
+}

@@ -17,8 +17,9 @@ use dockspace::{
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
 use egui::{
-    Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
-    Rect, Vec2, ViewportCommand, ViewportEvent, ViewportId, WidgetText,
+    Color32, Context, CornerRadius, Event, FullOutput, Key, Modifiers, MouseWheelUnit,
+    PointerButton, Pos2, RawInput, Rect, Stroke, StrokeKind, Vec2, ViewportCommand, ViewportEvent,
+    ViewportId, Visuals, WidgetText,
 };
 use egui_dockspace::{EguiDockStyle, EguiDockWorkspace, PaneViewer, PopOutCloseBehavior};
 
@@ -475,6 +476,251 @@ fn painted_rects(frame: &FullOutput) -> impl Iterator<Item = &egui::epaint::Rect
         egui::Shape::Rect(rect) => Some(rect),
         _ => None,
     })
+}
+
+const DOCKED_ORIGIN: Pos2 = Pos2::new(13.35, 17.65);
+const PANE_FILL: Color32 = Color32::from_rgb(71, 49, 83);
+
+struct OpaquePane;
+
+impl PaneViewer for OpaquePane {
+    fn title(&mut self, item: ItemId) -> WidgetText {
+        format!("Pane {}", item.get()).into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _item: ItemId) {
+        ui.painter()
+            .rect_filled(ui.max_rect().expand(4.0), CornerRadius::ZERO, PANE_FILL);
+    }
+}
+
+fn docked_frame(
+    node: DockNode,
+    style: &EguiDockStyle,
+    direction: LayoutDirection,
+    scale: f32,
+) -> (EguiDockWorkspace, FullOutput, Pos2) {
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(node), DockPolicy::default()).unwrap();
+    ws.set_style(style.clone());
+    ws.set_direction(direction);
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 520.0))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    let mut origin = Pos2::ZERO;
+    let mut output = Context::default().run_ui(input, |ui| {
+        let mut dock = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(DOCKED_ORIGIN, Vec2::new(605.25, 410.5))),
+        );
+        origin = dock.available_rect_before_wrap().min;
+        ws.show(&mut dock, &mut OpaquePane);
+    });
+    output.textures_delta.clear();
+    assert!((output.pixels_per_point - scale).abs() < f32::EPSILON);
+    (ws, output, origin)
+}
+
+fn docked_rect(bounds: LogicalRect, origin: Pos2) -> Rect {
+    Rect::from_min_size(
+        origin + Vec2::new(bounds.x() as f32, bounds.y() as f32),
+        Vec2::new(bounds.width() as f32, bounds.height() as f32),
+    )
+}
+
+fn outline_index(
+    output: &FullOutput,
+    bounds: LogicalRect,
+    origin: Pos2,
+    radius: CornerRadius,
+    stroke: Stroke,
+) -> Option<usize> {
+    painted_rects(output).position(|shape| {
+        shape.rect == docked_rect(bounds, origin)
+            && shape.corner_radius == radius
+            && shape.fill == Color32::TRANSPARENT
+            && shape.stroke == stroke
+            && shape.stroke_kind == StrokeKind::Inside
+    })
+}
+
+#[test]
+fn regression_docked_tab_focus_outline_is_opt_in_and_paints_last() {
+    let item = ItemId::const_new::<1>();
+    for visuals in [Visuals::dark(), Visuals::light()] {
+        let mut style = EguiDockStyle::from_visuals(&visuals);
+        assert_eq!(style.container_corner_radius, CornerRadius::ZERO);
+        assert_eq!(style.floating_corner_radius, CornerRadius::same(8));
+        assert!(!style.show_docked_focus_border);
+
+        for outline in [false, true] {
+            style.show_docked_focus_border = outline;
+            let (ws, output, origin) = docked_frame(
+                DockNode::central_tabs([item]),
+                &style,
+                LayoutDirection::Ltr,
+                1.25,
+            );
+            let tabs = &main_tree(&ws).tabs[0];
+            let header = docked_rect(tabs.header_bounds.expect("docked header"), origin);
+            let strip = ws.last_tab_strip(MAIN_SURFACE, tabs.node).unwrap();
+            let selected = strip.tabs.iter().find(|tab| tab.selected).unwrap();
+            assert_eq!(selected.key, TabKey::Item(item));
+            let selected = docked_rect(selected.visible_bounds, origin);
+            let accent_rect = Rect::from_min_max(
+                selected.min,
+                Pos2::new(selected.max.x, selected.min.y + 2.0),
+            );
+            assert!(header.contains_rect(accent_rect));
+            let header_index = painted_rects(&output)
+                .position(|shape| shape.rect == header && shape.fill == style.tab_bar_bg)
+                .expect("tab header fill");
+            let accent = painted_rects(&output)
+                .position(|shape| {
+                    shape.rect == accent_rect
+                        && shape.fill == style.accent
+                        && shape.corner_radius == CornerRadius::ZERO
+                        && shape.stroke.is_empty()
+                })
+                .expect("2-point accent on the selected tab");
+            let pane = painted_rects(&output)
+                .position(|shape| shape.fill == PANE_FILL)
+                .expect("opaque pane content");
+            let border = outline_index(
+                &output,
+                tabs.bounds,
+                origin,
+                CornerRadius::ZERO,
+                style.border_stroke(),
+            )
+            .expect("docked container border");
+
+            assert!(header_index < accent && accent < pane && pane < border);
+            let focus_stroke = Stroke::new(style.border_width, style.focused_border_color);
+            let focus = outline_index(
+                &output,
+                tabs.bounds,
+                origin,
+                CornerRadius::ZERO,
+                focus_stroke,
+            );
+            assert_eq!(
+                painted_rects(&output)
+                    .filter(|shape| shape.stroke == focus_stroke)
+                    .count(),
+                usize::from(outline)
+            );
+            if outline {
+                assert!(border < focus.expect("opt-in four-sided focus outline"));
+            }
+        }
+    }
+}
+
+#[test]
+fn regression_rounded_docked_header_keeps_accent_inside_and_border_above_paint() {
+    let item = ItemId::const_new::<1>();
+    let style = EguiDockStyle {
+        container_corner_radius: CornerRadius::same(6),
+        ..EguiDockStyle::default()
+    };
+    let header_radius = CornerRadius {
+        nw: 6,
+        ne: 6,
+        ..CornerRadius::ZERO
+    };
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        for scale in [1.25, 1.5, 1.75] {
+            let (ws, output, origin) =
+                docked_frame(DockNode::central_tabs([item]), &style, direction, scale);
+            let tabs = &main_tree(&ws).tabs[0];
+            let outer = docked_rect(tabs.bounds, origin);
+            let header = docked_rect(tabs.header_bounds.expect("docked header"), origin);
+            assert!(
+                outer
+                    .shrink(style.border_width - 0.001)
+                    .contains_rect(header)
+            );
+            let header_index = painted_rects(&output)
+                .position(|shape| {
+                    shape.rect == header
+                        && shape.fill == style.tab_bar_bg
+                        && shape.corner_radius == header_radius
+                })
+                .expect("header uses only the container's top corner radii");
+            let pane = painted_rects(&output)
+                .position(|shape| shape.fill == PANE_FILL)
+                .expect("opaque pane content");
+            let border = outline_index(
+                &output,
+                tabs.bounds,
+                origin,
+                style.container_corner_radius,
+                style.border_stroke(),
+            )
+            .expect("rounded docked container border");
+            let accent = painted_rects(&output)
+                .find(|shape| shape.fill == style.accent)
+                .expect("selected tab accent");
+            let selected = &ws.last_tab_strip(MAIN_SURFACE, tabs.node).unwrap().tabs[0];
+            assert!(selected.selected);
+            assert!(docked_rect(selected.visible_bounds, origin).contains_rect(accent.rect));
+            assert!(header.contains_rect(accent.rect));
+            assert!((accent.rect.height() - 2.0).abs() < 0.001);
+            assert!(accent.rect.min.x >= header.min.x + f32::from(header_radius.nw));
+            assert!(accent.rect.max.x <= header.max.x - f32::from(header_radius.ne));
+            assert!(
+                header_index < pane && pane < border,
+                "{direction:?}, {scale}x"
+            );
+        }
+    }
+}
+
+#[test]
+fn regression_bare_docked_pane_focus_outline_paints_over_content() {
+    let item = ItemId::const_new::<1>();
+    let style = EguiDockStyle::default();
+    let (ws, output, origin) =
+        docked_frame(DockNode::pane(item), &style, LayoutDirection::Ltr, 1.5);
+    let tree = main_tree(&ws);
+    assert_eq!(tree.tabs, []);
+    let [pane] = tree.panes.as_slice() else {
+        panic!("expected one bare pane");
+    };
+    assert_eq!(pane.item, item);
+    assert!(pane.tabs_node.is_none());
+    let content = painted_rects(&output)
+        .position(|shape| {
+            shape.fill == PANE_FILL
+                && shape
+                    .rect
+                    .contains_rect(docked_rect(pane.layout_bounds, origin))
+        })
+        .expect("opaque pane content reaching the border");
+    let border = outline_index(
+        &output,
+        pane.layout_bounds,
+        origin,
+        style.container_corner_radius,
+        style.border_stroke(),
+    )
+    .expect("bare pane border");
+    let focus = outline_index(
+        &output,
+        pane.layout_bounds,
+        origin,
+        style.container_corner_radius,
+        Stroke::new(style.border_width, style.focused_border_color),
+    )
+    .expect("bare pane focus outline");
+    assert!(content < border && border < focus);
+    assert!(painted_rects(&output).all(|shape| shape.fill != style.accent));
 }
 
 #[test]

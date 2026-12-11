@@ -1,0 +1,765 @@
+//! Docking and resize gestures, including native desktop drag sampling.
+
+use super::EguiDockWorkspace;
+use super::paint::{logical_bounds, to_egui_pos, to_local_point};
+use super::surface::ViewerMetrics;
+use super::tab_bar::{TabBar, collapsible_drawer};
+use crate::multiview::invalidate_monitor_cache;
+#[cfg(feature = "native-multiview")]
+use crate::multiview::{NativeViewportHandles, TrackedSurfaceRect, sample_desktop_drag};
+use crate::pane::PaneViewer;
+use crate::style::EguiDockStyle;
+#[cfg(feature = "native-multiview")]
+use dockspace::SurfaceKind;
+use dockspace::{
+    DesktopDragInput, DockError, DragModifiers, DragSource, DragUpdate, ExternalDropTarget,
+    FloatingId, ItemId, LayoutDirection, LogicalPoint, NodeId, SolvedTabs, SurfaceId, TabDropSlot,
+    TabKey,
+};
+use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+const DRAG_THRESHOLD_PT: f32 = 5.0;
+const DRAG_SCROLL_EDGE_PT: f64 = 24.0;
+const DRAG_SCROLL_SPEED_PT: f64 = 1000.0;
+
+#[derive(Default)]
+pub(super) enum Gesture {
+    #[default]
+    Idle,
+    Armed(PendingDrag),
+    Drag {
+        surface: SurfaceId,
+        title: String,
+    },
+    Resize {
+        surface: SurfaceId,
+        cursor: CursorIcon,
+        moving: Option<FloatingId>,
+        divider: Option<Id>,
+    },
+    External {
+        surface: SurfaceId,
+        target: Option<ExternalDropTarget>,
+    },
+}
+
+impl Gesture {
+    pub(super) fn surface(&self) -> Option<SurfaceId> {
+        match *self {
+            Self::Idle => None,
+            Self::Armed(ref pending) => Some(pending.surface),
+            Self::Drag { surface, .. }
+            | Self::Resize { surface, .. }
+            | Self::External { surface, .. } => Some(surface),
+        }
+    }
+
+    pub(super) const fn blocks_widgets(&self) -> bool {
+        matches!(
+            self,
+            Self::Drag { .. } | Self::Resize { .. } | Self::External { .. }
+        )
+    }
+}
+
+pub(super) struct PointerSample {
+    pub(super) pos: Option<Pos2>,
+    released: bool,
+    down: bool,
+    gone: bool,
+    modifiers: Modifiers,
+}
+
+impl PointerSample {
+    pub(super) fn read(ctx: &Context) -> Self {
+        ctx.input(|input| {
+            let release = input.events.iter().rev().find_map(|event| match event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                } => Some((*pos, *modifiers)),
+                _ => None,
+            });
+            Self {
+                pos: release
+                    .map(|(pos, _)| pos)
+                    .or_else(|| input.pointer.latest_pos()),
+                released: release.is_some(),
+                down: input.pointer.primary_down(),
+                gone: input.pointer.latest_pos().is_none()
+                    && input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, Event::PointerGone)),
+                modifiers: release.map_or(input.modifiers, |(_, mods)| mods),
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingDrag {
+    surface: SurfaceId,
+    source: DragSource,
+    start_pos: Pos2,
+    title: String,
+}
+
+pub(super) struct CrossViewportDrop {
+    pub(super) surface: SurfaceId,
+    pub(super) point: LogicalPoint,
+    pub(super) first_target_pass: Option<u64>,
+}
+
+pub(super) type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
+
+impl EguiDockWorkspace {
+    /// Arms a docking drag from a custom frameless bare [`dockspace::DockNode::Pane`] header (or
+    /// any item's tab) when the user presses primary pointer at `pointer_pos`.
+    ///
+    /// Returns `true` if `item` exists on `surface` and policy permits dragging it.
+    pub fn arm_pane_drag(
+        &mut self,
+        surface: SurfaceId,
+        item: ItemId,
+        pointer_pos: Pos2,
+        title: impl Into<String>,
+    ) -> bool {
+        let Some(loc) = self.dockspace.item_location(item) else {
+            return false;
+        };
+        if loc.surface != surface || !loc.visible {
+            return false;
+        }
+        let source = if loc.tab_index.is_some() {
+            DragSource::Tab {
+                tabs: loc.node,
+                key: TabKey::Item(item),
+            }
+        } else {
+            DragSource::Pane(loc.node)
+        };
+        self.arm_drag(surface, source, pointer_pos, title.into())
+    }
+
+    /// Starts an external data drag overlay (for example, dragging a file from a project tree onto
+    /// `dockspace` 5-way drop guides without mutating workspace topology).
+    pub fn begin_external_drag(
+        &mut self,
+        surface: SurfaceId,
+        _title: impl Into<String>,
+    ) -> Result<(), DockError> {
+        if self.dockspace.surface_kind(surface).is_none() {
+            return Err(DockError::UnknownSurface(surface));
+        }
+        let _ = self.cancel_active_gestures();
+        self.gesture = Gesture::External {
+            surface,
+            target: None,
+        };
+        Ok(())
+    }
+
+    /// Returns whether an external data drag overlay is currently active.
+    #[must_use]
+    pub const fn is_external_dragging(&self) -> bool {
+        matches!(self.gesture, Gesture::External { .. })
+    }
+
+    /// Returns the most recently resolved [`ExternalDropTarget`] during an external drag.
+    #[must_use]
+    pub const fn last_external_drop_target(&self) -> Option<ExternalDropTarget> {
+        match self.gesture {
+            Gesture::External { target, .. } => target,
+            _ => None,
+        }
+    }
+
+    /// Ends an active external data drag overlay and returns the final resolved drop target.
+    pub fn finish_external_drag(&mut self) -> Option<ExternalDropTarget> {
+        if !self.is_external_dragging() {
+            return None;
+        }
+        self.gesture = Gesture::Idle;
+        let target = self.dockspace.clear_external_drag();
+        self.drain_core_outputs();
+        target
+    }
+
+    /// Cancels any active drag, resize, or external drag gesture cleanly.
+    pub fn cancel_active_gestures(&mut self) -> bool {
+        let cancelled = !matches!(self.gesture, Gesture::Idle)
+            || self.dockspace.is_dragging()
+            || self.dockspace.is_resizing();
+        self.gesture = Gesture::Idle;
+        self.tab_press = None;
+        self.middle_tab_press = None;
+        self.pending_cross_viewport_drop = None;
+        self.dockspace.cancel_all_gestures();
+        invalidate_monitor_cache();
+        if cancelled {
+            self.drain_core_outputs();
+        }
+        cancelled
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn step_active_gestures(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        now: Duration,
+        ui: &Ui,
+        style: &EguiDockStyle,
+        viewer: &mut impl PaneViewer,
+        tab_bars: &mut BTreeMap<NodeId, TabBar>,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) {
+        let ctx = ui.ctx();
+        let cancel = ctx.input(|input| {
+            input.key_pressed(Key::Escape)
+                || input.pointer.button_pressed(PointerButton::Secondary)
+                || !input.focused
+                || input.viewport().focused == Some(false)
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::WindowFocused(false)))
+        });
+        if cancel {
+            self.cancel_active_gestures();
+            return;
+        }
+
+        let pointer = PointerSample::read(ctx);
+        if pointer.gone && !pointer.released && self.is_external_dragging() {
+            self.cancel_active_gestures();
+            ctx.request_repaint();
+            return;
+        }
+        if let Gesture::External { target, .. } = &mut self.gesture {
+            *target = None;
+            let metrics = ViewerMetrics {
+                viewer: &*viewer,
+                style,
+            };
+            let preview = pointer
+                .pos
+                .and_then(|pos| self.dock_point(surface, pos, ctx))
+                .and_then(|local| {
+                    let slot = self.tab_slot_at(surface, local);
+                    self.dockspace
+                        .update_external_drag(
+                            surface,
+                            local,
+                            logical_bounds(avail),
+                            self.direction,
+                            slot,
+                            &metrics,
+                            now,
+                        )
+                        .ok()
+                });
+            if let Some(preview) = preview {
+                self.gesture = Gesture::External {
+                    surface,
+                    target: preview.target,
+                };
+            } else {
+                self.dockspace.clear_external_drag();
+            }
+            self.drain_core_outputs();
+            ctx.request_repaint();
+            return;
+        }
+
+        if !pointer.released
+            && (!pointer.down || (pointer.gone && !matches!(self.gesture, Gesture::Drag { .. })))
+        {
+            self.cancel_active_gestures();
+            return;
+        }
+        if let Gesture::Armed(pending) = &self.gesture {
+            if !pointer
+                .pos
+                .is_some_and(|pos| pos.distance(pending.start_pos) >= DRAG_THRESHOLD_PT)
+            {
+                if pointer.released {
+                    self.gesture = Gesture::Idle;
+                }
+                return;
+            }
+            let (grab, size) = self.drag_geometry_for_source(
+                pending.surface,
+                pending.source,
+                to_local_point(pending.start_pos, avail),
+            );
+            let Gesture::Armed(pending) = std::mem::take(&mut self.gesture) else {
+                return;
+            };
+            self.tab_press = None;
+            if let Ok(surface) = self.dockspace.begin_drag(pending.source, grab, Some(size)) {
+                self.gesture = Gesture::Drag {
+                    surface,
+                    title: pending.title,
+                };
+                invalidate_monitor_cache();
+            }
+        }
+
+        if let Gesture::Resize { moving, .. } = self.gesture {
+            let local = pointer.pos.map(|pos| to_local_point(pos, avail));
+            if pointer.modifiers.alt
+                && let Some(fid) = moving
+                && let Some(local) = local
+            {
+                let (grab, size) =
+                    self.drag_geometry_for_source(surface, DragSource::Floating(fid), local);
+                if let Ok(surface) = self
+                    .dockspace
+                    .transition_floating_move_to_drag(grab, Some(size))
+                {
+                    self.gesture = Gesture::Drag {
+                        surface,
+                        title: self.title_for_floating(fid, viewer),
+                    };
+                    invalidate_monitor_cache();
+                }
+            }
+            if matches!(self.gesture, Gesture::Resize { .. }) {
+                let metrics = ViewerMetrics {
+                    viewer: &*viewer,
+                    style,
+                };
+                if let Some(local) = local {
+                    let _ = self.dockspace.update_resize(local, &metrics);
+                }
+                if pointer.released {
+                    if self.dockspace.commit_resize().is_err() {
+                        self.dockspace.cancel_resize();
+                    }
+                    self.gesture = Gesture::Idle;
+                }
+                self.drain_core_outputs();
+                return;
+            }
+        }
+
+        if matches!(self.gesture, Gesture::Drag { .. }) {
+            let drag_modifiers = DragModifiers {
+                suppress_docking: self.docking_with_shift != pointer.modifiers.shift,
+                preserve_group_as_layout_tab: pointer.modifiers.alt,
+            };
+
+            let mut desktop = self.sample_desktop(
+                #[cfg(feature = "native-multiview")]
+                handles,
+            );
+            if pointer.released && pointer.gone {
+                desktop = None;
+            }
+            if pointer.pos.is_none() && desktop.is_none() {
+                self.cancel_active_gestures();
+                return;
+            }
+            let desktop_target = desktop
+                .as_mut()
+                .and_then(|sample| self.desktop_drop_target(sample, ctx));
+            let local_target = if desktop.is_none() {
+                pointer
+                    .pos
+                    .and_then(|pos| self.dock_point(surface, pos, ctx))
+            } else {
+                None
+            };
+            let target = desktop_target.or_else(|| local_target.map(|point| (surface, point)));
+
+            let tab_slot = target.and_then(|(s, lp)| self.tab_slot_at(s, lp));
+            let mut update = DragUpdate {
+                surface: local_target.map(|_| surface),
+                local_pos: local_target,
+                surface_bounds: local_target.map(|_| logical_bounds(avail)),
+                direction: self.direction,
+                tab_slot,
+                modifiers: drag_modifiers,
+                now,
+                desktop,
+            };
+            let metrics = ViewerMetrics { viewer, style };
+            let updated = self.dockspace.update_drag(&update, &metrics);
+            if !pointer.released
+                && updated.as_ref().is_ok_and(|status| {
+                    matches!(status.target, Some(dockspace::DragTarget::TabGap { .. }))
+                })
+                && let Some((_, local)) = target
+                && let Some(slot) = tab_slot.filter(|slot| slot.surface == surface)
+                && let Some(bar) = tab_bars.get_mut(&slot.tabs_node)
+                && self.scroll_tabs_during_drag(slot, local, bar, ui, style, viewer)
+            {
+                // The insertion marker and the next release must use the strip we paint now.
+                update.tab_slot = self.tab_slot_at(surface, local);
+                let _ = self
+                    .dockspace
+                    .update_drag(&update, &ViewerMetrics { viewer, style });
+            }
+            if let Some((target_surf, _)) = desktop_target
+                && target_surf != surface
+                && let Some(viewport) = self
+                    .surface_mounts
+                    .get(&target_surf)
+                    .and_then(|mount| mount.viewport)
+            {
+                ctx.request_repaint_of(viewport);
+            }
+            if pointer.released {
+                let valid = updated.is_ok_and(|status| status.target.is_some());
+                if valid
+                    && let Some((surface, point)) = desktop_target
+                    && self
+                        .surface_mounts
+                        .get(&surface)
+                        .and_then(|mount| mount.viewport)
+                        .is_some_and(|viewport| viewport != ctx.viewport_id())
+                {
+                    self.pending_cross_viewport_drop = Some(CrossViewportDrop {
+                        surface,
+                        point,
+                        first_target_pass: None,
+                    });
+                } else {
+                    self.finish_tab_drag(valid, ctx);
+                }
+            }
+            self.drain_core_outputs();
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn finish_tab_drag(&mut self, valid: bool, ctx: &Context) {
+        if !valid || self.dockspace.commit_drag().is_err() {
+            self.dockspace.cancel_drag();
+        }
+        self.gesture = Gesture::Idle;
+        invalidate_monitor_cache();
+        for surface in self.dockspace.surfaces() {
+            ctx.request_repaint_of(self.viewport_id(surface));
+        }
+    }
+
+    fn desktop_drop_target(
+        &self,
+        sample: &mut DesktopDragInput,
+        ctx: &Context,
+    ) -> Option<(SurfaceId, LogicalPoint)> {
+        if !sample.over_foreign_window
+            && !sample.over_own_chrome
+            && let Some((sid, point)) = sample.hovered_surface.zip(sample.hovered_local_pos)
+            && let Some(mount) = self.surface_mounts.get(&sid)
+            && self
+                .dock_point(sid, to_egui_pos(point, mount.rect), ctx)
+                .is_some()
+        {
+            return Some((sid, point));
+        }
+        if sample.hovered_surface.is_some()
+            || (sample.over_foreign_window
+                && sample
+                    .viewports
+                    .iter()
+                    .any(|vp| vp.outer_bounds.contains(sample.cursor)))
+        {
+            sample.over_own_chrome = true;
+        }
+        sample.hovered_surface = None;
+        sample.hovered_local_pos = None;
+        None
+    }
+
+    fn sample_desktop(
+        &mut self,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) -> Option<DesktopDragInput> {
+        if let Some(sampler) = &mut self.desktop_drag_sampler {
+            return sampler();
+        }
+        #[cfg(feature = "native-multiview")]
+        if self.native_tear_off_available
+            && let Some(handles) = handles
+        {
+            let mut tracked = BTreeMap::new();
+            for (&sid, mount) in &self.surface_mounts {
+                if !matches!(
+                    self.dockspace.surface_kind(sid),
+                    Some(SurfaceKind::Main | SurfaceKind::PopOut)
+                ) {
+                    continue;
+                }
+                let Some(viewport_id) = mount.viewport else {
+                    continue;
+                };
+                tracked.insert(
+                    sid,
+                    TrackedSurfaceRect {
+                        viewport_id,
+                        widget_rect: mount.rect,
+                        pixels_per_point: mount.pixels_per_point,
+                        native_pixels_per_point: mount.native_pixels_per_point,
+                        is_focused: mount.focused,
+                    },
+                );
+            }
+            let prov_vid = self
+                .provisional
+                .as_ref()
+                .map(|p| self.viewport_id(p.surface));
+            return sample_desktop_drag(&tracked, prov_vid, handles);
+        }
+        None
+    }
+
+    fn tab_slot_at(&self, surface: SurfaceId, local: LogicalPoint) -> Option<TabDropSlot> {
+        let layout = self.last_layouts.get(&surface)?;
+        let tabs_iter: Vec<&SolvedTabs> = if let Some(frame) = self.visible_float_at(layout, local)
+        {
+            frame.tree.tabs.iter().collect()
+        } else {
+            layout
+                .main
+                .iter()
+                .flat_map(|t| t.tabs.iter())
+                .chain(
+                    layout
+                        .edge_docks
+                        .iter()
+                        .filter_map(|d| d.tree.as_ref())
+                        .flat_map(|t| t.tabs.iter()),
+                )
+                .collect()
+        };
+        for tabs in tabs_iter {
+            let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) else {
+                continue;
+            };
+            if !strip.header_bounds.contains(local) {
+                continue;
+            }
+            if strip.scroll_backward.is_some_and(|r| r.contains(local))
+                || strip.scroll_forward.is_some_and(|r| r.contains(local))
+                || strip.overflow_menu.is_some_and(|r| r.contains(local))
+                || self
+                    .used_tab_suffixes
+                    .get(&(surface, tabs.node))
+                    .is_some_and(|r| r.contains(local))
+            {
+                return None;
+            }
+            let hovered_tab = strip
+                .tabs
+                .iter()
+                .find(|t| t.visible_bounds.contains(local))
+                .and_then(|t| (!t.selected).then_some(t.key));
+            return Some(TabDropSlot {
+                surface,
+                tabs_node: tabs.node,
+                index: strip.drop_index_at(local),
+                hovered_tab,
+            });
+        }
+        None
+    }
+
+    fn scroll_tabs_during_drag(
+        &mut self,
+        slot: TabDropSlot,
+        point: LogicalPoint,
+        bar: &mut TabBar,
+        ui: &Ui,
+        style: &EguiDockStyle,
+        viewer: &mut impl PaneViewer,
+    ) -> bool {
+        let strip = &bar.strip;
+        if strip.max_scroll_offset == 0.0 || !strip.viewport.contains(point) {
+            return false;
+        }
+        let edge = DRAG_SCROLL_EDGE_PT.min(strip.viewport.width() * 0.25);
+        let x = match strip.direction {
+            LayoutDirection::Ltr => point.x() - strip.viewport.x(),
+            LayoutDirection::Rtl => strip.viewport.max().x() - point.x(),
+        };
+        let backward = (1.0 - x / edge).clamp(0.0, 1.0);
+        let forward = (1.0 - (strip.viewport.width() - x) / edge).clamp(0.0, 1.0);
+        let dt = f64::from(ui.input(|input| input.stable_dt)).clamp(0.0, 0.05);
+        let offset = (strip.scroll_offset + (forward - backward) * DRAG_SCROLL_SPEED_PT * dt)
+            .clamp(0.0, strip.max_scroll_offset);
+        if (offset - strip.scroll_offset).abs() <= f64::EPSILON {
+            return false;
+        }
+        let layout = &self.last_layouts[&slot.surface];
+        let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
+            return false;
+        };
+        let Some(header) = tabs.header_bounds else {
+            return false;
+        };
+        self.tab_scroll_offsets.insert(tabs.node, offset);
+        *bar = self.prepare_tab_bar(
+            slot.surface,
+            tabs,
+            header,
+            collapsible_drawer(layout, tabs),
+            ui,
+            style,
+            viewer,
+        );
+        self.last_tab_strips
+            .insert((slot.surface, tabs.node), bar.strip.clone());
+        true
+    }
+
+    pub(super) fn arm_drag(
+        &mut self,
+        surface: SurfaceId,
+        source: DragSource,
+        start_pos: Pos2,
+        title: String,
+    ) -> bool {
+        if !matches!(self.gesture, Gesture::Idle) || self.dockspace.can_drag(source).is_err() {
+            return false;
+        }
+        self.gesture = Gesture::Armed(PendingDrag {
+            surface,
+            source,
+            start_pos,
+            title,
+        });
+        true
+    }
+
+    pub(super) fn drag_geometry_for_source(
+        &self,
+        surface: SurfaceId,
+        source: DragSource,
+        local_pos: LogicalPoint,
+    ) -> (LogicalPoint, (f64, f64)) {
+        let bounds = self
+            .last_layouts
+            .get(&surface)
+            .and_then(|layout| match source {
+                DragSource::Floating(id) => layout
+                    .contained
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.outer_bounds),
+                DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
+                    layout.all_tabs().find(|t| t.node == tabs).map(|t| t.bounds)
+                }
+                DragSource::Pane(node) => layout.node_bounds(node),
+                DragSource::Root(_) => None,
+            });
+        let (w, h) = bounds.map_or((440.0, 320.0), |r| {
+            (
+                r.width().clamp(280.0, 640.0),
+                r.height().clamp(200.0, 480.0),
+            )
+        });
+        let grab = bounds.map_or_else(
+            || LogicalPoint::new(24.0, 14.0).unwrap_or(LogicalPoint::ZERO),
+            |r| {
+                let gx = (local_pos.x() - r.x()).clamp(16.0, (w - 16.0).max(16.0));
+                let gy = (local_pos.y() - r.y()).clamp(8.0, 28.0);
+                LogicalPoint::new(gx, gy).unwrap_or(LogicalPoint::ZERO)
+            },
+        );
+        (grab, (w, h))
+    }
+
+    pub(super) fn drag_source_items(&self) -> Vec<ItemId> {
+        let Some(source) = self.dockspace.active_drag_source() else {
+            return Vec::new();
+        };
+        match source {
+            DragSource::Tab {
+                key: TabKey::Item(item),
+                ..
+            } => vec![item],
+            DragSource::Pane(node)
+            | DragSource::Tabs(node)
+            | DragSource::Tab {
+                key: TabKey::Layout(node),
+                ..
+            } => self.dockspace.items_in_node(node),
+            DragSource::Root(root) => self.dockspace.items_in_root(root),
+            DragSource::Floating(floating) => self
+                .gesture
+                .surface()
+                .and_then(|surface| self.dockspace.floating_root(surface, floating))
+                .map_or_else(Vec::new, |root| self.dockspace.items_in_root(root)),
+        }
+    }
+}
+
+pub(super) fn pointer_press(ctx: &Context, button: PointerButton) -> Option<Pos2> {
+    ctx.input(|input| {
+        input.events.iter().rev().find_map(|event| match *event {
+            Event::PointerButton {
+                pos,
+                button: actual,
+                pressed: true,
+                ..
+            } if actual == button => Some(pos),
+            _ => None,
+        })
+    })
+}
+
+pub(super) fn any_pointer_press(ctx: &Context) -> Option<Pos2> {
+    ctx.input(|input| {
+        input.events.iter().rev().find_map(|event| match *event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary | PointerButton::Secondary | PointerButton::Middle,
+                pressed: true,
+                ..
+            } => Some(pos),
+            _ => None,
+        })
+    })
+}
+
+pub(super) fn pointer_click(ctx: &Context, button: PointerButton) -> Option<Pos2> {
+    ctx.input(|input| {
+        if !input.pointer.button_clicked(button) {
+            return None;
+        }
+        input.events.iter().rev().find_map(|event| match *event {
+            Event::PointerButton {
+                pos,
+                button: actual,
+                pressed: false,
+                ..
+            } if actual == button => Some(pos),
+            _ => None,
+        })
+    })
+}
+
+pub(super) fn resize_drag_points(
+    response: &egui::Response,
+    avail: Rect,
+) -> Option<(LogicalPoint, LogicalPoint)> {
+    if !response.drag_started_by(PointerButton::Primary) {
+        return None;
+    }
+    response.ctx.input(|input| {
+        let position = input.pointer.interact_pos()?;
+        let origin = input.pointer.press_origin().unwrap_or(position);
+        Some((
+            to_local_point(origin, avail),
+            to_local_point(position, avail),
+        ))
+    })
+}

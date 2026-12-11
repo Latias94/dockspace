@@ -1,0 +1,744 @@
+//! Managed pop-outs, provisional tear-off viewports, and window geometry synchronization.
+
+use super::EguiDockWorkspace;
+use super::focus::allows_workspace_interaction;
+use super::gestures::{Gesture, pointer_press};
+use super::paint::{ACTION_BUTTON_WIDTH, ActionIcon, action_button, top_corners};
+use super::surface::surface_roots;
+use crate::multiview::{
+    InitialPopOutPlacement, fallback_monitor_bounds, placement_to_egui_rect,
+    pop_out_viewport_builder, provisional_viewport_builder, viewport_placement_from_egui,
+};
+#[cfg(feature = "native-multiview")]
+use crate::multiview::{
+    NativePlacementResult, NativePlacementUpdate, NativeViewportHandles,
+    apply_native_viewport_placement, native_viewport_placement,
+};
+use crate::pane::PaneViewer;
+use dockspace::{
+    CloseScope, DockEffect, DragSource, ItemId, PhysicalRect, SurfaceId, SurfaceKind, TabKey,
+    ViewportPlacement, ViewportWindowState,
+};
+use egui::{
+    Align2, Context, CursorIcon, FontId, Id, LayerId, Layout, Order, PointerButton, Pos2, Rect,
+    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand, ViewportId,
+};
+#[cfg(feature = "native-multiview")]
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub(super) struct ProvisionalViewportState {
+    pub(super) surface: SurfaceId,
+    pub(super) bounds: PhysicalRect,
+    pub(super) title: String,
+    pub(super) preview_item: Option<ItemId>,
+    pub(super) visible: bool,
+    #[cfg(feature = "native-multiview")]
+    pub(super) native_configured: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingPopOutPlacement {
+    pub(super) placement: ViewportPlacement,
+    restore_requested: bool,
+}
+
+impl PendingPopOutPlacement {
+    fn new(placement: ViewportPlacement) -> Self {
+        Self {
+            placement,
+            restore_requested: false,
+        }
+    }
+}
+
+impl EguiDockWorkspace {
+    pub(super) fn pop_out_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        self.dockspace
+            .surfaces()
+            .into_iter()
+            .filter(|&sid| self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut))
+    }
+
+    pub(super) fn show_pop_out(
+        &mut self,
+        sid: SurfaceId,
+        index: usize,
+        ui: &Ui,
+        viewer: &mut impl PaneViewer,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) {
+        // An earlier viewport can retire a window in the current pass.
+        if self.dockspace.surface_kind(sid) != Some(SurfaceKind::PopOut) {
+            return;
+        }
+        let ctx = ui.ctx();
+        let vid = self.viewport_id(sid);
+        let title = self
+            .pop_out_titles
+            .get(&sid)
+            .cloned()
+            .or_else(|| {
+                self.dockspace
+                    .active_items(sid)
+                    .into_iter()
+                    .next()
+                    .map(|item| viewer.title(item).text().to_owned())
+            })
+            .unwrap_or_else(|| format!("Window {}", sid.get()));
+        let initial_placement = self.initial_pop_out_placements.remove(&sid);
+        let content = ctx.content_rect();
+        let offset = 56.0 + (index % 8) as f32 * 28.0;
+        let position = content.min + Vec2::splat(offset);
+        let embed = ctx.embed_viewports();
+        let host_scale = ctx.pixels_per_point();
+        let host_reports_frames = ctx.input(|input| {
+            input.viewport().outer_rect.is_some() || input.viewport().inner_rect.is_some()
+        });
+        let fallback_bounds = if embed {
+            Some(content)
+        } else {
+            ctx.input(|input| fallback_monitor_bounds(input.viewport()))
+        };
+        let mut builder =
+            pop_out_viewport_builder(&title, initial_placement, host_scale, fallback_bounds);
+        if let Some(InitialPopOutPlacement::Saved(placement)) = initial_placement {
+            self.pending_placement_updates
+                .insert(sid, PendingPopOutPlacement::new(placement));
+        }
+        if !embed
+            && initial_placement.is_some()
+            && egui::AreaState::load(ctx, Id::unique(vid)).is_none()
+        {
+            ctx.memory_mut(|memory| {
+                memory.areas_mut().set_state(
+                    LayerId::new(Order::Middle, Id::unique(vid)),
+                    egui::AreaState {
+                        pivot_pos: Some(position),
+                        interactable: false,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        if embed {
+            let limit = (content.size() - Vec2::splat(82.0)).max(Vec2::splat(1.0));
+            builder
+                .inner_size
+                .get_or_insert(Vec2::new(560.0, 420.0).min(limit));
+            let position = builder.position.unwrap_or(position);
+            let mut window = egui::Window::from_viewport(vid, builder)
+                .title_bar(false)
+                .drag_area(egui::WindowDrag::Off)
+                .collapsible(false)
+                .enabled(ui.is_enabled())
+                .default_pos(position);
+            if let Some(pending) = self.pending_placement_updates.remove(&sid) {
+                let (pos, size, maximized) = placement_to_egui_rect(
+                    pending.placement,
+                    f64::from(host_scale),
+                    fallback_bounds,
+                );
+                let (pos, size) = if maximized {
+                    (content.min, content.size())
+                } else {
+                    (pos, size.min(content.size()))
+                };
+                window = window.current_pos(pos).min_size(size).max_size(size);
+            }
+            if let Some(response) = window.show(ctx, |pop_ui| {
+                let drag_delta = self.render_embedded_header(sid, &title, pop_ui, viewer);
+                if self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut) {
+                    self.render_surface_internal(
+                        sid,
+                        None,
+                        pop_ui,
+                        viewer,
+                        #[cfg(feature = "native-multiview")]
+                        handles,
+                    );
+                }
+                drag_delta
+            }) && let Some(delta) = response.inner.filter(|delta| *delta != Vec2::ZERO)
+            {
+                let layer = embedded_window_layer(vid);
+                if let Some(mut area) = egui::AreaState::load(ctx, layer.id) {
+                    let bounds = area.rect();
+                    let upper = (content.max - bounds.size()).max(content.min);
+                    area.set_left_top_pos((bounds.min + delta).clamp(content.min, upper));
+                    ctx.memory_mut(|memory| memory.areas_mut().set_state(layer, area));
+                    ctx.move_to_top(layer);
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            ctx.show_viewport_immediate(vid, builder, |pop_ui, _| {
+                self.handle_pop_out_close_request(sid, pop_ui.ctx(), viewer);
+                let monitor = fallback_bounds
+                    .map(|rect| rect / (pop_ui.ctx().pixels_per_point() / host_scale));
+                if !self.apply_pending_pop_out_placement(
+                    sid,
+                    vid,
+                    pop_ui.ctx(),
+                    monitor,
+                    host_reports_frames,
+                    #[cfg(feature = "native-multiview")]
+                    handles,
+                ) {
+                    self.record_pop_out_placement(
+                        sid,
+                        vid,
+                        pop_ui.ctx(),
+                        #[cfg(feature = "native-multiview")]
+                        handles,
+                    );
+                }
+                if self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut) {
+                    self.render_surface_internal(
+                        sid,
+                        Some(vid),
+                        pop_ui,
+                        viewer,
+                        #[cfg(feature = "native-multiview")]
+                        handles,
+                    );
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "native-multiview")]
+    pub(super) fn set_native_tear_off_available(
+        &mut self,
+        handles: Option<&impl NativeViewportHandles>,
+        ctx: &Context,
+    ) {
+        let available =
+            handles.is_some_and(|handles| handles.can_sample_desktop(ctx.viewport_id()));
+        if self.native_tear_off_available != available {
+            self.native_tear_off_available = available;
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn show_provisional_viewport(
+        &mut self,
+        ctx: &Context,
+        viewer: &mut impl PaneViewer,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) {
+        if let Some(prov) = self.provisional.clone() {
+            let prov_vid = self.viewport_id(prov.surface);
+            if ctx.embed_viewports() {
+                if prov.visible {
+                    ctx.show_viewport_immediate(
+                        prov_vid,
+                        provisional_viewport_builder(
+                            prov.bounds,
+                            &prov.title,
+                            true,
+                            ctx.pixels_per_point(),
+                            false,
+                        ),
+                        |ghost_ui, _| self.render_provisional(&prov, ghost_ui, viewer),
+                    );
+                }
+            } else {
+                #[cfg(feature = "native-multiview")]
+                let native_managed = handles.is_some() && prov.native_configured;
+                #[cfg(not(feature = "native-multiview"))]
+                let native_managed = false;
+                let builder = provisional_viewport_builder(
+                    prov.bounds,
+                    &prov.title,
+                    prov.visible,
+                    ctx.pixels_per_point(),
+                    native_managed,
+                );
+                ctx.show_viewport_immediate(prov_vid, builder, |ghost_ui, class| {
+                    #[cfg(feature = "native-multiview")]
+                    if class != egui::ViewportClass::EmbeddedWindow
+                        && let Some(handles) = handles
+                        && let Some(state) = &mut self.provisional
+                    {
+                        state.native_configured = handles.update_provisional_window(
+                            prov_vid,
+                            state.bounds,
+                            state.visible,
+                            state.native_configured,
+                        );
+                    }
+                    let _ = class;
+                    self.render_provisional(&prov, ghost_ui, viewer);
+                });
+            }
+        }
+    }
+
+    pub(super) fn render_provisional(
+        &mut self,
+        prov: &ProvisionalViewportState,
+        ui: &mut Ui,
+        viewer: &mut impl PaneViewer,
+    ) {
+        if !prov.visible
+            || prov
+                .preview_item
+                .is_some_and(|item| !self.mark_item_rendered(ui.ctx(), item))
+        {
+            return;
+        }
+        let style = self.resolve_style(ui.visuals());
+        let rect = ui.available_rect_before_wrap();
+        let fill = if prov.preview_item.is_some() {
+            style.pane_bg
+        } else {
+            style.float_preview_fill
+        };
+        ui.painter().rect(
+            rect.shrink(1.0),
+            style.floating_corner_radius,
+            fill,
+            Stroke::new(2.0, style.float_preview_stroke),
+            StrokeKind::Inside,
+        );
+        let inner = rect.shrink(2.0);
+        let mut content = ui.new_child(
+            UiBuilder::new()
+                .id_salt(self.widget_id(("provisional", prov.surface)))
+                .max_rect(inner)
+                .layout(Layout::top_down(egui::Align::Min)),
+        );
+        content.set_clip_rect(inner.intersect(ui.clip_rect()));
+        viewer.provisional_preview_ui(&mut content, &prov.title, prov.preview_item);
+    }
+
+    fn render_embedded_header(
+        &mut self,
+        surface: SurfaceId,
+        title: &str,
+        ui: &mut Ui,
+        viewer: &mut impl PaneViewer,
+    ) -> Vec2 {
+        let scope = CloseScope::Surface(surface);
+        let style = self.resolve_style(ui.visuals());
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), style.floating_title_height),
+            Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            top_corners(style.floating_corner_radius),
+            style.floating_title_bg,
+        );
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            style.border_stroke(),
+        );
+        let close = Rect::from_min_size(
+            rect.right_top() - Vec2::X * ACTION_BUTTON_WIDTH,
+            Vec2::new(ACTION_BUTTON_WIDTH, rect.height()),
+        );
+        let dock_back = close.translate(-Vec2::X * ACTION_BUTTON_WIDTH);
+        let label_rect = Rect::from_min_max(rect.min, Pos2::new(dock_back.min.x, rect.max.y));
+        painter.with_clip_rect(label_rect).text(
+            Pos2::new(rect.min.x + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.0),
+            style.text_active,
+        );
+        let id = self.widget_id(("embedded_header", surface));
+        let drag = ui
+            .interact(label_rect, id.with("drag"), Sense::DRAG)
+            .on_hover_cursor(CursorIcon::Grab);
+        let interactive = allows_workspace_interaction(ui) && !self.gesture.blocks_widgets();
+        if interactive
+            && pointer_press(ui.ctx(), PointerButton::Primary).is_some_and(|pos| {
+                label_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            })
+        {
+            self.claim_keyboard(surface, ui.ctx());
+        }
+        if action_button(
+            ui,
+            dock_back,
+            id,
+            ActionIcon::DockBack,
+            "Dock Back",
+            interactive && self.dockspace.can_dock_back(surface).is_ok(),
+            &style,
+        ) {
+            let _ = self.dock_surface_back(surface);
+        } else if action_button(
+            ui,
+            close,
+            id,
+            ActionIcon::Close,
+            "Close window",
+            interactive && self.can_close_scope(scope, viewer),
+            &style,
+        ) {
+            let _ = self.request_close(scope, viewer);
+        }
+        if interactive && drag.dragged_by(PointerButton::Primary) {
+            drag.drag_delta()
+        } else {
+            Vec2::ZERO
+        }
+    }
+
+    pub(super) fn drain_core_outputs(&mut self) {
+        self.drained_events.extend(self.dockspace.drain_events());
+        for effect in self.dockspace.drain_effects() {
+            if let Some(effects) = &mut self.host_effects {
+                effects.push(effect.clone());
+            }
+            match effect {
+                DockEffect::OpenSurface {
+                    surface,
+                    placement,
+                    title,
+                } => {
+                    self.initial_pop_out_placements.insert(
+                        surface,
+                        placement.map_or(
+                            InitialPopOutPlacement::DefaultSize,
+                            InitialPopOutPlacement::Saved,
+                        ),
+                    );
+                    self.set_pop_out_title(surface, title);
+                }
+                DockEffect::CloseSurface { surface } => {
+                    if self
+                        .pending_cross_viewport_drop
+                        .as_ref()
+                        .is_some_and(|drop| drop.surface == surface)
+                    {
+                        self.pending_cross_viewport_drop = None;
+                        self.dockspace.cancel_drag();
+                    }
+                    self.middle_tab_press
+                        .take_if(|press| press.surface == surface);
+                    self.last_layouts.remove(&surface);
+                    if let Some(viewport) = self
+                        .surface_mounts
+                        .remove(&surface)
+                        .and_then(|m| m.viewport)
+                        && !self
+                            .surface_mounts
+                            .values()
+                            .any(|m| m.viewport == Some(viewport))
+                    {
+                        self.render_passes.remove(&viewport);
+                    }
+                    self.focused_nodes.remove(&surface);
+                    self.divider_hovers.remove(&surface);
+                    self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
+                    self.pending_tab_reveals
+                        .retain(|(sid, _), _| *sid != surface);
+                    self.revealed_closes.retain(|(sid, _), _| *sid != surface);
+                    self.used_tab_suffixes.retain(|(sid, _), _| *sid != surface);
+                    self.pending_activate_surfaces.retain(|sid| *sid != surface);
+                    self.pending_focus_items.remove(&surface);
+                    self.pop_out_titles.remove(&surface);
+                    self.initial_pop_out_placements.remove(&surface);
+                    self.pending_placement_updates.remove(&surface);
+                    if self
+                        .provisional
+                        .as_ref()
+                        .is_some_and(|p| p.surface == surface)
+                    {
+                        self.provisional = None;
+                    }
+                }
+                DockEffect::CreateProvisionalSurface {
+                    surface,
+                    bounds,
+                    title,
+                } => {
+                    self.provisional = Some(ProvisionalViewportState {
+                        surface,
+                        bounds,
+                        title: title.unwrap_or_else(|| match &self.gesture {
+                            Gesture::Drag { title, .. } => title.clone(),
+                            _ => String::new(),
+                        }),
+                        preview_item: self.provisional_preview_item(),
+                        visible: true,
+                        #[cfg(feature = "native-multiview")]
+                        native_configured: false,
+                    });
+                }
+                DockEffect::MoveSurface { surface, bounds } => {
+                    if let Some(prov) = &mut self.provisional
+                        && prov.surface == surface
+                    {
+                        prov.bounds = bounds;
+                    }
+                }
+                DockEffect::UpdateSurfacePlacement { surface, placement } => {
+                    if let Some(initial) = self.initial_pop_out_placements.get_mut(&surface) {
+                        *initial = InitialPopOutPlacement::Saved(placement);
+                    } else {
+                        self.pending_placement_updates
+                            .insert(surface, PendingPopOutPlacement::new(placement));
+                    }
+                }
+                DockEffect::UpdateSurfaceTitle { surface, title } => {
+                    self.set_pop_out_title(surface, title);
+                }
+                DockEffect::SetSurfaceVisible { surface, visible } => {
+                    if let Some(prov) = &mut self.provisional
+                        && prov.surface == surface
+                    {
+                        prov.visible = visible;
+                    }
+                }
+                DockEffect::SetSurfacePassthrough { .. } => {}
+                DockEffect::ActivateSurface { surface } => {
+                    self.queue_managed_focus(surface);
+                }
+                DockEffect::FocusItem { surface, item } => {
+                    self.queue_item_focus(surface, item);
+                }
+            }
+        }
+        if (matches!(self.gesture, Gesture::Drag { .. }) && !self.dockspace.is_dragging())
+            || (matches!(self.gesture, Gesture::Resize { .. }) && !self.dockspace.is_resizing())
+            || self
+                .gesture
+                .surface()
+                .is_some_and(|sid| self.dockspace.surface_kind(sid).is_none())
+        {
+            self.gesture = Gesture::Idle;
+        }
+    }
+
+    fn provisional_preview_item(&self) -> Option<ItemId> {
+        let mut visible = self
+            .drag_source_items()
+            .into_iter()
+            .filter(|item| self.dockspace.is_item_open(*item));
+        let first = visible.next()?;
+        visible.next().is_none().then_some(first)
+    }
+
+    fn set_pop_out_title(&mut self, surface: SurfaceId, title: Option<String>) {
+        if let Some(title) = title {
+            self.pop_out_titles.insert(surface, title);
+        } else {
+            self.pop_out_titles.remove(&surface);
+        }
+    }
+
+    pub(super) fn queue_managed_focus(&mut self, surface: SurfaceId) {
+        if self.host_effects.is_none() && !self.pending_activate_surfaces.contains(&surface) {
+            self.pending_activate_surfaces.push(surface);
+        }
+    }
+
+    fn apply_pending_pop_out_placement(
+        &mut self,
+        surface: SurfaceId,
+        vid: ViewportId,
+        ctx: &Context,
+        fallback_bounds: Option<Rect>,
+        host_reports_frames: bool,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) -> bool {
+        let Some(pending) = self.pending_placement_updates.get_mut(&surface) else {
+            return false;
+        };
+        let placement = pending.placement;
+        #[cfg(feature = "native-multiview")]
+        if let Some(handles) = handles {
+            match apply_native_viewport_placement(vid, placement, handles) {
+                NativePlacementUpdate::Applied(placement) => {
+                    self.pending_placement_updates.remove(&surface);
+                    let _ = self.dockspace.record_viewport_placement(surface, placement);
+                    return true;
+                }
+                NativePlacementUpdate::Retry => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return true;
+                }
+                NativePlacementUpdate::Unavailable => {}
+            }
+        }
+        let (minimized, maximized, frame_size) = ctx.input(|input| {
+            let info = input.viewport();
+            (
+                info.minimized == Some(true),
+                info.maximized == Some(true),
+                info.outer_rect
+                    .zip(info.inner_rect)
+                    .filter(|(outer, inner)| {
+                        outer.is_positive()
+                            && outer.is_finite()
+                            && inner.is_positive()
+                            && inner.is_finite()
+                    })
+                    .map(|(outer, inner)| (outer.size() - inner.size()).max(Vec2::ZERO)),
+            )
+        });
+        if !pending.restore_requested && (minimized || maximized) {
+            ctx.send_viewport_cmd_to(vid, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(vid, ViewportCommand::Maximized(false));
+            pending.restore_requested = true;
+            ctx.request_repaint();
+            return true;
+        }
+        // Wait until the decorated frame has been realized. While a correction is pending,
+        // keep the saved outer bounds instead of recording the temporary inner-size hint.
+        let frame_size = match frame_size {
+            Some(frame_size) => frame_size,
+            // Some integrations (e.g. Wayland) cannot report desktop window rectangles.
+            // Preserve their size and presentation-state restore using the available geometry.
+            None if !host_reports_frames && !minimized => Vec2::ZERO,
+            None => return true,
+        };
+        let (pos, size, maximized) = placement_to_egui_rect(
+            placement,
+            f64::from(ctx.pixels_per_point()),
+            fallback_bounds,
+        );
+        ctx.send_viewport_cmd_to(vid, ViewportCommand::OuterPosition(pos));
+        ctx.send_viewport_cmd_to(
+            vid,
+            ViewportCommand::InnerSize((size - frame_size).max(Vec2::splat(1.0))),
+        );
+        ctx.send_viewport_cmd_to(vid, ViewportCommand::Maximized(maximized));
+        self.pending_placement_updates.remove(&surface);
+        if let Ok(bounds) = PhysicalRect::new(
+            f64::from(pos.x),
+            f64::from(pos.y),
+            f64::from(size.x),
+            f64::from(size.y),
+        ) {
+            let ppp = ctx.pixels_per_point();
+            let scale_factor =
+                ctx.input(|input| input.viewport().native_pixels_per_point.unwrap_or(ppp));
+            let _ = self.dockspace.record_viewport_placement(
+                surface,
+                ViewportPlacement {
+                    bounds,
+                    coordinate_space: dockspace::ViewportCoordinateSpace::Logical,
+                    scale_factor: f64::from(scale_factor).max(0.25),
+                    state: placement.state,
+                },
+            );
+        }
+        true
+    }
+
+    fn record_pop_out_placement(
+        &mut self,
+        surface: SurfaceId,
+        vid: ViewportId,
+        ctx: &Context,
+        #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
+    ) {
+        if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let previous = self.dockspace.surface_viewport_placement(surface);
+        let egui_placement = || ctx.input(|i| viewport_placement_from_egui(i.viewport(), ppp));
+        let fallback = || {
+            egui_placement().map(|placement| {
+                if placement.state == ViewportWindowState::Maximized {
+                    previous
+                        .unwrap_or(placement)
+                        .with_state(ViewportWindowState::Maximized)
+                } else {
+                    placement
+                }
+            })
+        };
+        #[cfg(feature = "native-multiview")]
+        let placement = match handles.map_or(NativePlacementResult::Unavailable, |h| {
+            native_viewport_placement(
+                vid,
+                ctx.input(|i| i.viewport().native_pixels_per_point.unwrap_or(ppp)),
+                h,
+            )
+        }) {
+            NativePlacementResult::Ready(p) => Some(p),
+            NativePlacementResult::StateOnly(state) => previous
+                .or_else(egui_placement)
+                .map(|placement| placement.with_state(state)),
+            NativePlacementResult::Minimized => None,
+            NativePlacementResult::Unavailable => fallback(),
+        };
+        #[cfg(not(feature = "native-multiview"))]
+        let placement = {
+            let _ = vid;
+            fallback()
+        };
+        let Some(placement) = placement else {
+            // Minimized window: preserve previously recorded normal placement untouched.
+            return;
+        };
+        let _ = self.dockspace.record_viewport_placement(surface, placement);
+    }
+
+    pub(super) fn can_pop_out_from(&self, surface: SurfaceId, source: DragSource) -> bool {
+        if self.dockspace.can_pop_out(source).is_err() {
+            return false;
+        }
+        if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
+            return true;
+        }
+        let layout = self.dockspace.to_layout();
+        let visible = |item: &ItemId| !layout.hidden_items.contains(item);
+        let moved = match source {
+            DragSource::Tab {
+                key: TabKey::Item(item),
+                ..
+            } => usize::from(visible(&item)),
+            DragSource::Tab {
+                key: TabKey::Layout(node),
+                ..
+            }
+            | DragSource::Pane(node)
+            | DragSource::Tabs(node) => self
+                .dockspace
+                .items_in_node(node)
+                .iter()
+                .filter(|item| visible(item))
+                .count(),
+            DragSource::Floating(id) => {
+                self.dockspace.floating_root(surface, id).map_or(0, |root| {
+                    self.dockspace
+                        .items_in_root(root)
+                        .iter()
+                        .filter(|item| visible(item))
+                        .count()
+                })
+            }
+            DragSource::Root(root) => self
+                .dockspace
+                .items_in_root(root)
+                .iter()
+                .filter(|item| visible(item))
+                .count(),
+        };
+        layout
+            .surfaces
+            .iter()
+            .find(|candidate| candidate.id == surface)
+            .into_iter()
+            .flat_map(surface_roots)
+            .flat_map(|root| self.dockspace.items_in_root(root))
+            .filter(visible)
+            .take(moved + 1)
+            .count()
+            > moved
+    }
+}
+
+pub(super) fn embedded_window_layer(viewport: ViewportId) -> LayerId {
+    LayerId::new(Order::Middle, Id::unique(viewport))
+}
