@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use super::edge_docks::carve_edge;
+use super::measure::{RootChrome, apply_content_insets, clamp_leaf_bounds, tabs_geometry};
+use super::solve_tree::{build_solved_edge_dock, solve_floating, solve_root_tree};
 use super::{
-    ContainerChromeKind, GuideClusterScope, LayoutMetrics, ResolvedGridShape, RootChrome,
-    SolvedTree, SurfaceLayout, apply_content_insets, build_solved_edge_dock, carve_edge,
-    clamp_leaf_bounds, solve_floating, solve_root_tree, tabs_geometry,
+    ContainerChromeKind, GuideClusterScope, LayoutMetrics, ResolvedGridShape, SolvedTree,
+    SurfaceLayout,
 };
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};

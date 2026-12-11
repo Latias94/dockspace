@@ -1,0 +1,545 @@
+//! Discrete resize commands and interactive resize or move sessions.
+
+use std::collections::BTreeMap;
+
+use super::Dockspace;
+use crate::error::DockError;
+use crate::events::DockEvent;
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
+use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId};
+use crate::layout::{LayoutMetrics, ResolvedGridShape, SurfaceLayout, solve_surface};
+use crate::resize::{
+    ActiveResize, ActiveResizeTarget, SplitterAdjustment, SplitterRange, apply_edge_dock_resize,
+    apply_junction_delta, apply_splitter_adjustment, apply_splitter_delta,
+    collect_layout_grid_shapes, compute_floating_resized_bounds, query_splitter_range,
+    restore_weights_snapshot,
+};
+use crate::tree::WorkspaceTree;
+
+impl Dockspace {
+    /// Returns whether a splitter, junction, edge-dock, or floating resize/move gesture is active.
+    #[must_use]
+    pub const fn is_resizing(&self) -> bool {
+        self.active_resize.is_some()
+    }
+
+    /// Returns the target of the current resize or floating move gesture, if any.
+    pub fn active_resize_target(&self) -> Option<ActiveResizeTarget> {
+        self.active_resize.as_ref().map(ActiveResize::target)
+    }
+
+    /// Applies a keyboard or accessibility [`SplitterAdjustment`] to `splitter`.
+    pub fn adjust_splitter(
+        &mut self,
+        surface: SurfaceId,
+        splitter: SplitterId,
+        adjustment: SplitterAdjustment,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<bool, DockError> {
+        self.tree.persistent_surface(surface)?;
+        let conflicts = self.resize_conflicts_with_splitter(surface, splitter);
+        let mut staged = if conflicts {
+            self.committed_tree_clone()
+        } else {
+            self.tree.clone()
+        };
+        let changed = apply_splitter_adjustment(
+            &mut staged,
+            &self.policy,
+            &self.config,
+            surface,
+            splitter,
+            adjustment,
+            surface_bounds,
+            direction,
+            metrics,
+        )?;
+        if conflicts {
+            self.commit_tree(staged);
+        } else if changed {
+            self.tree = staged;
+        }
+        if changed {
+            self.bump_layout_version();
+        }
+        Ok(changed)
+    }
+
+    /// Queries the feasible `[min, max]` normalized range for `splitter`.
+    pub fn splitter_range(
+        &self,
+        surface: SurfaceId,
+        splitter: SplitterId,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<SplitterRange, DockError> {
+        query_splitter_range(
+            &self.tree,
+            &self.policy,
+            &self.config,
+            surface,
+            splitter,
+            surface_bounds,
+            direction,
+            metrics,
+        )
+    }
+
+    /// Starts an interactive split/grid divider drag (freezing Auto Grid shapes for the gesture).
+    pub fn begin_splitter_resize(
+        &mut self,
+        surface: SurfaceId,
+        splitter: SplitterId,
+        origin: LogicalPoint,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        self.tree.persistent_surface(surface)?;
+        let layout = self.solve_committed_resize(
+            &self.committed_tree(),
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+        )?;
+        let solved = layout
+            .all_splitters()
+            .find(|s| s.id == splitter)
+            .ok_or(DockError::UnknownSplitter(splitter))?;
+        if !solved.operable {
+            return Err(DockError::PolicyRejected("splitter is not operable"));
+        }
+        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
+        self.cancel_all_gestures();
+        self.active_resize = Some(ActiveResize::Splitter {
+            surface,
+            splitter,
+            axis: solved.axis,
+            origin,
+            direction,
+            surface_bounds,
+            initial_weights: BTreeMap::new(),
+            frozen_grids,
+        });
+        Ok(())
+    }
+
+    /// Starts an interactive atomic 2-axis junction drag (validating the junction is currently solved & operable).
+    pub fn begin_junction_resize(
+        &mut self,
+        surface: SurfaceId,
+        junction: JunctionId,
+        origin: LogicalPoint,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        self.tree.persistent_surface(surface)?;
+        let layout = self.solve_committed_resize(
+            &self.committed_tree(),
+            surface,
+            surface_bounds,
+            direction,
+            metrics,
+        )?;
+        let solved =
+            layout
+                .all_junctions()
+                .find(|j| j.id == junction)
+                .ok_or(DockError::InvalidLayout(
+                    "junction does not exist in solved surface layout",
+                ))?;
+        if !solved.operable {
+            return Err(DockError::PolicyRejected("junction is not operable"));
+        }
+        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
+        self.cancel_all_gestures();
+        self.active_resize = Some(ActiveResize::Junction {
+            surface,
+            junction,
+            origin,
+            direction,
+            surface_bounds,
+            initial_weights: BTreeMap::new(),
+            frozen_grids,
+        });
+        Ok(())
+    }
+
+    /// Starts resizing a collapsible edge dock, capturing both its displayed extent and stored reopen width.
+    pub fn begin_edge_dock_resize(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        origin: LogicalPoint,
+        surface_bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        let committed = self.committed_tree();
+        let dock = committed
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
+        let initial_stored_size = dock.size;
+        let started_open = dock.open;
+        let layout =
+            self.solve_committed_resize(&committed, surface, surface_bounds, direction, metrics)?;
+        let initial_displayed_extent = layout
+            .edge_docks
+            .iter()
+            .find(|d| d.side == side)
+            .map_or(initial_stored_size, |d| d.bounds.axis_extent(side.axis()));
+        self.cancel_all_gestures();
+        self.active_resize = Some(ActiveResize::EdgeDock {
+            surface,
+            side,
+            direction,
+            surface_bounds,
+            origin,
+            initial_stored_size,
+            initial_displayed_extent,
+            started_open,
+        });
+        Ok(())
+    }
+
+    /// Starts moving a contained floating frame by its title bar.
+    pub fn begin_floating_move(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        origin: LogicalPoint,
+    ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        self.tree.persistent_surface(surface)?;
+        let initial_bounds = self
+            .floating_bounds(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
+        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
+        self.cancel_all_gestures();
+        let _ = self.bring_floating_to_front(surface, floating);
+        self.active_resize = Some(ActiveResize::FloatingMove {
+            surface,
+            floating,
+            origin,
+            initial_bounds,
+            initial_displayed_bounds,
+        });
+        Ok(())
+    }
+
+    /// Starts resizing a contained floating frame by one of its 8 edges/corners.
+    pub fn begin_floating_resize(
+        &mut self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        edge: ResizeEdge,
+        origin: LogicalPoint,
+    ) -> Result<(), DockError> {
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        self.tree.persistent_surface(surface)?;
+        let initial_bounds = self
+            .floating_bounds(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
+        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
+        self.cancel_all_gestures();
+        let _ = self.bring_floating_to_front(surface, floating);
+        self.active_resize = Some(ActiveResize::FloatingResize {
+            surface,
+            floating,
+            edge,
+            origin,
+            initial_bounds,
+            initial_displayed_bounds,
+        });
+        Ok(())
+    }
+
+    /// Updates the currently active splitter, junction, edge dock, or floating transform drag.
+    pub fn update_resize(
+        &mut self,
+        pointer: LogicalPoint,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<bool, DockError> {
+        let Some(mut active) = self.active_resize.take() else {
+            return Err(DockError::GestureConflict("no active resize session"));
+        };
+        let result = match &mut active {
+            ActiveResize::Splitter {
+                surface,
+                splitter,
+                axis,
+                origin,
+                direction,
+                surface_bounds,
+                initial_weights,
+                frozen_grids,
+            } => {
+                restore_weights_snapshot(&mut self.tree, initial_weights);
+                let raw_delta = match axis {
+                    Axis::Horizontal => pointer.x() - origin.x(),
+                    Axis::Vertical => pointer.y() - origin.y(),
+                };
+                let delta = if *axis == Axis::Horizontal && *direction == LayoutDirection::Rtl {
+                    -raw_delta
+                } else {
+                    raw_delta
+                };
+                apply_splitter_delta(
+                    &mut self.tree,
+                    &self.policy,
+                    &self.config,
+                    *surface,
+                    *splitter,
+                    delta,
+                    *surface_bounds,
+                    *direction,
+                    metrics,
+                    frozen_grids,
+                    Some(initial_weights),
+                )
+            }
+            ActiveResize::Junction {
+                surface,
+                junction,
+                origin,
+                direction,
+                surface_bounds,
+                initial_weights,
+                frozen_grids,
+            } => {
+                restore_weights_snapshot(&mut self.tree, initial_weights);
+                let dx_raw = pointer.x() - origin.x();
+                let dx = if *direction == LayoutDirection::Rtl {
+                    -dx_raw
+                } else {
+                    dx_raw
+                };
+                let dy = pointer.y() - origin.y();
+                apply_junction_delta(
+                    &mut self.tree,
+                    &self.policy,
+                    &self.config,
+                    *surface,
+                    junction,
+                    dx,
+                    dy,
+                    *surface_bounds,
+                    *direction,
+                    metrics,
+                    frozen_grids,
+                    initial_weights,
+                )
+            }
+            ActiveResize::EdgeDock {
+                surface,
+                side,
+                direction,
+                surface_bounds,
+                origin,
+                initial_stored_size,
+                initial_displayed_extent,
+                started_open,
+            } => apply_edge_dock_resize(
+                &mut self.tree,
+                &self.policy,
+                &self.config,
+                *surface,
+                *side,
+                *direction,
+                *surface_bounds,
+                *origin,
+                *initial_stored_size,
+                *initial_displayed_extent,
+                *started_open,
+                pointer,
+                metrics,
+            ),
+            ActiveResize::FloatingMove {
+                surface,
+                floating,
+                origin,
+                initial_displayed_bounds,
+                ..
+            } => {
+                let dx = pointer.x() - origin.x();
+                let dy = pointer.y() - origin.y();
+                initial_displayed_bounds
+                    .translate(dx, dy)
+                    .map_err(DockError::from)
+                    .and_then(|bounds| self.clamped_floating_bounds(*surface, bounds))
+                    .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
+            }
+            ActiveResize::FloatingResize {
+                surface,
+                floating,
+                edge,
+                origin,
+                initial_displayed_bounds,
+                ..
+            } => {
+                let dx = pointer.x() - origin.x();
+                let dy = pointer.y() - origin.y();
+                compute_floating_resized_bounds(
+                    *initial_displayed_bounds,
+                    *edge,
+                    dx,
+                    dy,
+                    self.last_surface_bounds.get(surface).copied(),
+                    &self.config,
+                )
+                .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
+            }
+        };
+        self.active_resize = Some(active);
+        result
+    }
+
+    /// Commits the active resize/move gesture and emits durable layout notifications.
+    pub fn commit_resize(&mut self) -> Result<bool, DockError> {
+        let Some(active) = self.active_resize.take() else {
+            return Ok(false);
+        };
+        #[cfg(feature = "motion")]
+        self.settle_surface_motion(active.surface());
+        match active {
+            ActiveResize::EdgeDock {
+                surface,
+                side,
+                started_open,
+                ..
+            } => {
+                let now_open = self.is_edge_dock_open(surface, side);
+                if now_open != started_open {
+                    self.events.push(DockEvent::EdgeDockToggled {
+                        surface,
+                        side,
+                        open: now_open,
+                    });
+                }
+                self.bump_layout_version();
+            }
+            ActiveResize::FloatingMove {
+                surface, floating, ..
+            }
+            | ActiveResize::FloatingResize {
+                surface, floating, ..
+            } => {
+                if let Some(bounds) = self
+                    .tree
+                    .surfaces
+                    .get(&surface)
+                    .and_then(|s| s.contained.iter().find(|f| f.id == floating))
+                    .map(|f| f.bounds)
+                {
+                    self.events.push(DockEvent::FloatingUpdated {
+                        surface,
+                        floating,
+                        bounds,
+                    });
+                }
+                self.bump_layout_version();
+            }
+            ActiveResize::Splitter { .. } | ActiveResize::Junction { .. } => {
+                self.bump_layout_version();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cancels the active resize/move gesture and restores exact pre-gesture geometry/weights.
+    pub fn cancel_resize(&mut self) -> bool {
+        let Some(active) = self.active_resize.take() else {
+            return false;
+        };
+        active.restore(&mut self.tree);
+        #[cfg(feature = "motion")]
+        self.settle_surface_motion(active.surface());
+        true
+    }
+
+    pub(super) fn active_frozen_grids(&self) -> &BTreeMap<NodeId, ResolvedGridShape> {
+        static EMPTY: BTreeMap<NodeId, ResolvedGridShape> = BTreeMap::new();
+        match &self.active_resize {
+            Some(
+                ActiveResize::Splitter { frozen_grids, .. }
+                | ActiveResize::Junction { frozen_grids, .. },
+            ) => frozen_grids,
+            _ => &EMPTY,
+        }
+    }
+
+    fn solve_committed_resize(
+        &self,
+        tree: &WorkspaceTree,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<SurfaceLayout, DockError> {
+        solve_surface(
+            tree,
+            &self.policy,
+            &self.config,
+            surface,
+            bounds,
+            direction,
+            metrics,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn resize_conflicts_with_splitter(&self, surface: SurfaceId, splitter: SplitterId) -> bool {
+        let node_of = |id| match id {
+            SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+        };
+        let root_of = |id| self.tree.find_surface_and_root_of_node(node_of(id));
+        // A splitter can also update its descendants' weights. Gestures on the same root
+        // share geometry and must use the committed baseline for a discrete adjustment.
+        match &self.active_resize {
+            Some(ActiveResize::Splitter {
+                splitter: active, ..
+            }) => root_of(splitter).is_some_and(|root| root_of(*active) == Some(root)),
+            Some(ActiveResize::Junction { junction, .. }) => {
+                root_of(splitter) == Some((surface, junction.root))
+            }
+            Some(ActiveResize::EdgeDock {
+                surface: active, ..
+            }) => surface == *active,
+            Some(
+                ActiveResize::FloatingMove {
+                    surface: active,
+                    floating,
+                    ..
+                }
+                | ActiveResize::FloatingResize {
+                    surface: active,
+                    floating,
+                    ..
+                },
+            ) => root_of(splitter).is_some_and(|(sid, root)| {
+                (sid == *active) && self.floating_root(*active, *floating) == Some(root)
+            }),
+            None => false,
+        }
+    }
+}

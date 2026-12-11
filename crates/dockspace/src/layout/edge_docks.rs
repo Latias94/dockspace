@@ -2,12 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    FastMap, LayoutMetrics, NodeMemo, ResolvedGridShape, RootChrome, carve_edge,
-    fast_map_with_capacity, precompute_grid_shapes, premeasure_node,
-};
+use super::measure::{NodeMemo, RootChrome, precompute_grid_shapes, premeasure_node};
+use super::{FastMap, LayoutMetrics, ResolvedGridShape, fast_map_with_capacity};
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect, LogicalSize};
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, LogicalSize};
 use crate::ids::NodeId;
 use crate::model::GridShape;
 use crate::policy::{DockPolicy, LayoutConfig};
@@ -555,4 +553,42 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         auto_collapsed,
         overflowed: fit.overflowed,
     })
+}
+
+// Carve in physical directions. Both the static solve and animated frames share this partition.
+pub(super) fn carve_edge(
+    remaining: &mut LogicalRect,
+    side: DockSide,
+    extent: f64,
+) -> Result<LogicalRect, DockError> {
+    let x = remaining.x();
+    let y = remaining.y();
+    let right = remaining.max().x();
+    let bottom = remaining.max().y();
+    let (dock_min, dock_max, main_min, main_max) = match side {
+        DockSide::Left => {
+            let boundary = (x + extent).min(right);
+            ((x, y), (boundary, bottom), (boundary, y), (right, bottom))
+        }
+        DockSide::Right => {
+            let boundary = (right - extent).max(x);
+            ((boundary, y), (right, bottom), (x, y), (boundary, bottom))
+        }
+        DockSide::Top => {
+            let boundary = (y + extent).min(bottom);
+            ((x, y), (right, boundary), (x, boundary), (right, bottom))
+        }
+        DockSide::Bottom => {
+            let boundary = (bottom - extent).max(y);
+            ((x, boundary), (right, bottom), (x, y), (right, boundary))
+        }
+    };
+    let rect = |min: (f64, f64), max: (f64, f64)| {
+        LogicalRect::from_min_max(
+            LogicalPoint::new(min.0, min.1)?,
+            LogicalPoint::new(max.0, max.1)?,
+        )
+    };
+    *remaining = rect(main_min, main_max)?;
+    Ok(rect(dock_min, dock_max)?)
 }
