@@ -127,6 +127,54 @@ fn materialize(shape: &ShapeOp, next_id: &mut u64) -> DockNode {
     }
 }
 
+fn collect_items_with_chrome(node: &DockNode, inside_chrome: bool, out: &mut BTreeSet<ItemId>) {
+    match node {
+        DockNode::Pane(id) => {
+            if inside_chrome {
+                out.insert(*id);
+            }
+        }
+        DockNode::Tabs { tabs, .. } => {
+            for entry in tabs {
+                match entry {
+                    TabDecl::Item(id) => {
+                        out.insert(*id);
+                    }
+                    TabDecl::Layout { node, .. } => {
+                        collect_items_with_chrome(node, true, out);
+                    }
+                }
+            }
+        }
+        DockNode::Split { children, .. } => {
+            for (child, _) in children {
+                collect_items_with_chrome(child, inside_chrome, out);
+            }
+        }
+        DockNode::Grid { children, .. } => {
+            for child in children {
+                collect_items_with_chrome(child, inside_chrome, out);
+            }
+        }
+    }
+}
+
+fn items_with_interactive_chrome(layout: &DockLayout) -> BTreeSet<ItemId> {
+    let mut out = BTreeSet::new();
+    for surface in &layout.surfaces {
+        if let Some(main) = &surface.main {
+            collect_items_with_chrome(&main.node, false, &mut out);
+        }
+        for dock in &surface.edge_docks {
+            collect_items_with_chrome(&dock.root.node, false, &mut out);
+        }
+        for fl in &surface.floating {
+            collect_items_with_chrome(&fl.root.node, true, &mut out);
+        }
+    }
+    out
+}
+
 /// Independent oracle: derives expected active items directly from a declarative [`DockNode`]
 /// when all items are visible and initial selection is index 0.
 fn expected_active_items_decl(node: &DockNode, out: &mut BTreeSet<ItemId>) {
@@ -397,6 +445,27 @@ enum MachineOp {
         policy_idx: u8,
         drop_one_known: bool,
     },
+    SplitAnyTab {
+        tabs_idx: usize,
+        member_idx: usize,
+        zone_idx: u8,
+    },
+    DragAnyTab {
+        tabs_idx: usize,
+        member_idx: usize,
+        tx: f64,
+        ty: f64,
+        shift: bool,
+        alt: bool,
+    },
+    FloatOrPopOutAnyTab {
+        tabs_idx: usize,
+        member_idx: usize,
+        pop_out: bool,
+    },
+    DockFloatingBack {
+        float_idx: usize,
+    },
     FailedOpAtomicity,
 }
 
@@ -488,6 +557,37 @@ fn arb_machine_op() -> impl Strategy<Value = MachineOp> {
                 MachineOp::FailedOpAtomicity
             }
         }),
+        3 => (0usize..16, 0usize..8, 1u8..5).prop_map(|(tabs_idx, member_idx, zone_idx)| {
+            MachineOp::SplitAnyTab {
+                tabs_idx,
+                member_idx,
+                zone_idx,
+            }
+        }),
+        3 => (
+            0usize..16,
+            0usize..8,
+            0.0f64..1200.0,
+            0.0f64..800.0,
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(|(tabs_idx, member_idx, tx, ty, shift, alt)| MachineOp::DragAnyTab {
+                tabs_idx,
+                member_idx,
+                tx,
+                ty,
+                shift,
+                alt,
+            }),
+        2 => (0usize..16, 0usize..8, any::<bool>()).prop_map(
+            |(tabs_idx, member_idx, pop_out)| MachineOp::FloatOrPopOutAnyTab {
+                tabs_idx,
+                member_idx,
+                pop_out,
+            },
+        ),
+        2 => (0usize..8).prop_map(|float_idx| MachineOp::DockFloatingBack { float_idx }),
         2 => Just(MachineOp::FailedOpAtomicity),
     ]
 }
@@ -650,6 +750,7 @@ proptest! {
 
         let mut ds = Dockspace::from_layout(DockLayout::single(root), policy).expect("valid");
         let mut live_items: BTreeSet<ItemId> = ds.all_items().into_iter().collect();
+        let mut chromed_items: BTreeSet<ItemId> = items_with_interactive_chrome(&ds.to_layout());
         let mut pending_tokens: Vec<CloseToken> = Vec::new();
         let mut next_edge_root = 500u64;
         let bounds = LogicalRect::new(0.0, 0.0, 1200.0, 800.0).expect("bounds");
@@ -658,6 +759,7 @@ proptest! {
         let mut clock_ms = 100u64;
 
         for op in ops {
+            let op_debug = format!("{op:?}");
             clock_ms += 250;
             let now = Duration::from_millis(clock_ms);
             let items: Vec<ItemId> = ds.all_items();
@@ -716,10 +818,19 @@ proptest! {
                     }
                 }
                 MachineOp::SwapNodes(a, b) if items.len() >= 2 => {
-                    let na = ds.item_location(items[a % items.len()]).map(|l| l.node);
-                    let nb = ds.item_location(items[b % items.len()]).map(|l| l.node);
-                    if let (Some(na), Some(nb)) = (na, nb) {
-                        let _ = ds.swap_nodes(na, nb);
+                    let item_a = items[a % items.len()];
+                    let item_b = items[b % items.len()];
+                    let loc_a = ds.item_location(item_a);
+                    let loc_b = ds.item_location(item_b);
+                    if let (Some(la), Some(lb)) = (loc_a, loc_b)
+                        && ds.swap_nodes(la.node, lb.node).is_ok()
+                    {
+                        if la.tab_index.is_none() {
+                            chromed_items.remove(&item_a);
+                        }
+                        if lb.tab_index.is_none() {
+                            chromed_items.remove(&item_b);
+                        }
                     }
                 }
                 MachineOp::DockSourceAtRootEdge(i, side_idx) if items.len() > 1 => {
@@ -733,7 +844,13 @@ proptest! {
                         } else {
                             DragSource::Pane(loc.node)
                         };
-                        let _ = ds.dock_source_at_root_edge(src, MAIN_ROOT, side_from_u8(side_idx));
+                        if ds
+                            .dock_source_at_root_edge(src, MAIN_ROOT, side_from_u8(side_idx))
+                            .is_ok()
+                            && matches!(src, DragSource::Pane(_))
+                        {
+                            chromed_items.remove(&pick);
+                        }
                     }
                 }
                 MachineOp::Zoom(i) if !items.is_empty() => {
@@ -917,7 +1034,10 @@ proptest! {
                             let _ = ds.update_drag(&update, &m);
                             let _ = ds.poll_timers(now + Duration::from_secs(1));
                             if commit {
-                                let _ = ds.commit_drag();
+                                if ds.commit_drag().is_ok() && matches!(source, DragSource::Pane(_))
+                                {
+                                    chromed_items.remove(&pick);
+                                }
                             } else {
                                 assert!(ds.cancel_drag());
                                 // Cancelled drag MUST NOT alter item set (dwell may have switched a tab).
@@ -992,7 +1112,13 @@ proptest! {
                         } else {
                             DragSource::Pane(loc.node)
                         };
-                        let _ = ds.pop_out(src, None, Some("Pop".into()));
+                        if ds
+                            .pop_out(src, None, Some("Pop".into()))
+                            .is_ok()
+                            && matches!(src, DragSource::Pane(_))
+                        {
+                            chromed_items.remove(&pick);
+                        }
                     }
                 }
                 MachineOp::DockBack {
@@ -1093,6 +1219,102 @@ proptest! {
                         }
                     }
                 }
+                MachineOp::SplitAnyTab {
+                    tabs_idx,
+                    member_idx,
+                    zone_idx,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let tabs: Vec<_> = solved.all_tabs().collect();
+                        if !tabs.is_empty() {
+                            let t = tabs[tabs_idx % tabs.len()];
+                            if !t.members.is_empty() {
+                                let key = t.members[member_idx % t.members.len()].key;
+                                let zone = match zone_idx % 4 {
+                                    0 => DropZone::Left,
+                                    1 => DropZone::Right,
+                                    2 => DropZone::Top,
+                                    _ => DropZone::Bottom,
+                                };
+                                let _ = ds.split_tab(t.node, key, zone);
+                            }
+                        }
+                    }
+                }
+                MachineOp::DragAnyTab {
+                    tabs_idx,
+                    member_idx,
+                    tx,
+                    ty,
+                    shift,
+                    alt,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let tabs: Vec<_> = solved.all_tabs().collect();
+                        if !tabs.is_empty() {
+                            let t = tabs[tabs_idx % tabs.len()];
+                            if !t.members.is_empty() {
+                                let key = t.members[member_idx % t.members.len()].key;
+                                let src = DragSource::Tab { tabs: t.node, key };
+                                if ds
+                                    .begin_drag(src, LogicalPoint::ZERO, Some((300.0, 220.0)))
+                                    .is_ok()
+                                {
+                                    let update = DragUpdate {
+                                        surface: Some(MAIN_SURFACE),
+                                        local_pos: LogicalPoint::new(tx, ty).ok(),
+                                        surface_bounds: Some(bounds),
+                                        direction: dir,
+                                        tab_slot: None,
+                                        modifiers: DragModifiers {
+                                            suppress_docking: shift,
+                                            preserve_group_as_layout_tab: alt,
+                                        },
+                                        now,
+                                        #[cfg(feature = "multiview")]
+                                        desktop: None,
+                                    };
+                                    let _ = ds.update_drag(&update, &m);
+                                    let _ = ds.commit_drag();
+                                }
+                            }
+                        }
+                    }
+                }
+                MachineOp::FloatOrPopOutAnyTab {
+                    tabs_idx,
+                    member_idx,
+                    pop_out,
+                } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m) {
+                        let tabs: Vec<_> = solved.all_tabs().collect();
+                        if !tabs.is_empty() {
+                            let t = tabs[tabs_idx % tabs.len()];
+                            if !t.members.is_empty() {
+                                let key = t.members[member_idx % t.members.len()].key;
+                                let src = DragSource::Tab { tabs: t.node, key };
+                                if pop_out {
+                                    let _ = ds.pop_out(src, None, None);
+                                } else {
+                                    let _ = ds.float_source(
+                                        src,
+                                        MAIN_SURFACE,
+                                        LogicalRect::new(40.0, 40.0, 320.0, 220.0).expect("r"),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                MachineOp::DockFloatingBack { float_idx } => {
+                    if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
+                        && !solved.contained.is_empty()
+                    {
+                        let fl = &solved.contained[float_idx % solved.contained.len()];
+                        let _ = ds.dock_floating_back(MAIN_SURFACE, fl.id, None);
+                    }
+                }
                 MachineOp::FailedOpAtomicity => {
                     let before_layout = ds.to_layout();
                     let before_ver = ds.version();
@@ -1106,6 +1328,18 @@ proptest! {
 
             let _ = ds.drain_events();
             let _ = ds.drain_effects();
+            // Interactive operability invariant: no live item that possessed a Tabs or Floating
+            // handle may ever degrade into a trapped bare Pane outside Tabs and Floating frames.
+            let now_chromed = items_with_interactive_chrome(&ds.to_layout());
+            for item in &chromed_items {
+                if live_items.contains(item) {
+                    assert!(
+                        now_chromed.contains(item),
+                        "item {item:?} lost its Tabs/Floating interactive chrome after {op_debug} and became a trapped bare Pane"
+                    );
+                }
+            }
+            chromed_items = now_chromed;
             assert_full_workspace_invariants(&ds, bounds, dir, &m, Some(&live_items));
         }
     }

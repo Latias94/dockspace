@@ -4610,3 +4610,95 @@ fn pending_close_approvals_require_live_tokens_and_viewer_permissions() {
         CloseResolution::Stale
     );
 }
+
+#[test]
+fn splitting_bare_pane_layout_tab_keeps_tab_bar_and_focuses_wrapper_on_pane_click() {
+    let editor = ItemId::const_new::<1>();
+    let rev23 = ItemId::const_new::<2>();
+    let rev24 = ItemId::const_new::<3>();
+    let compare = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(rev23), DockNode::pane(rev24)],
+    )
+    .unwrap();
+    let layout = DockLayout::single(DockNode::central_composed_tabs([
+        editor.into(),
+        compare.named_tab("Compare Split"),
+    ]));
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    #[cfg(feature = "motion")]
+    ws.set_motion_settings(dockspace::MotionSettings {
+        mode: dockspace::MotionMode::Off,
+        ..dockspace::MotionSettings::default()
+    });
+    let mut viewer = TestViewer::new(&[
+        (editor, "main.rs"),
+        (rev23, "Baseline"),
+        (rev24, "Candidate"),
+    ]);
+    let mut h = HeadlessHarness::new(960.0, 640.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let central = ws.dockspace().item_location(editor).unwrap().node;
+    let compare_key = ws.dockspace().tabs_members(central).unwrap()[1].key;
+    assert!(
+        ws.dockspace_mut()
+            .split_tab(central, compare_key, DropZone::Right)
+            .unwrap()
+    );
+    let out = h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.2);
+    assert!(
+        text_center(&out, "Compare Split").is_some(),
+        "Compare Split must render its tab label after splitting out"
+    );
+    let solved = ws.last_layout(MAIN_SURFACE).unwrap().clone();
+    let split_tabs = solved
+        .all_tabs()
+        .find(|tabs| {
+            tabs.node != central
+                && tabs.members.len() == 1
+                && tabs.members[0].key == compare_key
+                && tabs.members[0].layout_title.as_deref() == Some("Compare Split")
+        })
+        .expect("split Compare Split must retain a dedicated Tabs container");
+    assert!(split_tabs.header_bounds.is_some());
+
+    // First click editor to move focus to central, then click bare Baseline inside Compare Split.
+    let editor_pane = solved
+        .all_panes()
+        .find(|pane| pane.item == editor)
+        .expect("visible editor pane");
+    h.click(
+        &mut ws,
+        &mut viewer,
+        Pos2::new(
+            editor_pane.clip_bounds.center().x() as f32,
+            editor_pane.clip_bounds.center().y() as f32,
+        ),
+    );
+    let baseline = solved
+        .all_panes()
+        .find(|pane| pane.item == rev23)
+        .expect("visible Baseline pane");
+    let click_pt = Pos2::new(
+        baseline.clip_bounds.center().x() as f32,
+        baseline.clip_bounds.center().y() as f32,
+    );
+    h.click(&mut ws, &mut viewer, click_pt);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }],
+        Modifiers::CTRL,
+        0.4,
+    );
+    assert!(ws.dockspace().is_item_open(editor));
+    assert!(ws.dockspace().item_location(rev23).is_none());
+    assert!(ws.dockspace().item_location(rev24).is_none());
+}

@@ -1657,6 +1657,10 @@ impl WorkspaceTree {
                 if !self.nodes.contains_key(&sub_node) {
                     return Err(DockError::UnknownNode(sub_node));
                 }
+                let fallback_title = self
+                    .nodes
+                    .get(&sub_node)
+                    .map(|n| default_layout_title(&n.kind).to_owned());
                 let mut title = None;
                 for node in self.nodes.values_mut() {
                     if let NodeKind::Tabs {
@@ -1671,14 +1675,14 @@ impl WorkspaceTree {
                     {
                         let prev_selected = children.get(*selected).map(|e| e.key);
                         let removed = children.remove(idx);
-                        title = removed.layout_title;
+                        title = removed.layout_title.or(fallback_title);
                         mru.retain(|k| *k != TabKey::Layout(sub_node));
                         restore_selected_after_removal(children, selected, mru, prev_selected);
                         return Ok((sub_node, title));
                     }
                 }
                 self.detach_node_from_parent(sub_node)?;
-                Ok((sub_node, title))
+                Ok((sub_node, title.or(fallback_title)))
             }
         }
     }
@@ -1989,7 +1993,7 @@ impl WorkspaceTree {
                 };
                 let before = matches!(zone, DropZone::Left | DropZone::Top);
                 let placed_payload = if wrap_pane_in_tabs {
-                    self.ensure_dockable_split_child(payload_node)?
+                    self.ensure_dockable_split_child(payload_node, layout_title)?
                 } else {
                     payload_node
                 };
@@ -2034,6 +2038,7 @@ impl WorkspaceTree {
     pub(crate) fn dock_node_at_root_edge(
         &mut self,
         payload_node: NodeId,
+        layout_title: Option<String>,
         root_id: RootId,
         side: DockSide,
         wrap_pane_in_tabs: bool,
@@ -2047,7 +2052,7 @@ impl WorkspaceTree {
             return Err(DockError::InvalidMove("cannot dock a root into itself"));
         }
         let placed = if wrap_pane_in_tabs {
-            self.ensure_dockable_split_child(payload_node)?
+            self.ensure_dockable_split_child(payload_node, layout_title)?
         } else {
             payload_node
         };
@@ -2090,9 +2095,26 @@ impl WorkspaceTree {
         Ok(())
     }
 
+    pub(crate) fn has_bare_pane_outside_tabs(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        match &node.kind {
+            NodeKind::Pane { .. } => true,
+            NodeKind::Tabs { .. } => false,
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .any(|child| self.has_bare_pane_outside_tabs(child.node)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .any(|&child| self.has_bare_pane_outside_tabs(child)),
+        }
+    }
+
     pub(crate) fn ensure_dockable_split_child(
         &mut self,
         node_id: NodeId,
+        layout_title: Option<String>,
     ) -> Result<NodeId, DockError> {
         match self.nodes.get(&node_id).map(|n| &n.kind) {
             Some(NodeKind::Pane { item }) => {
@@ -2114,6 +2136,32 @@ impl WorkspaceTree {
                     },
                 );
                 self.nodes.remove(&node_id);
+                Ok(tabs_id)
+            }
+            Some(kind @ (NodeKind::Split { .. } | NodeKind::Grid { .. })) => {
+                let title = layout_title.filter(|t| !t.trim().is_empty()).or_else(|| {
+                    self.has_bare_pane_outside_tabs(node_id)
+                        .then(|| default_layout_title(kind).to_owned())
+                });
+                let Some(title) = title else {
+                    return Ok(node_id);
+                };
+                let tabs_id = self.alloc_node_id()?;
+                self.nodes.insert(
+                    tabs_id,
+                    Node {
+                        id: tabs_id,
+                        kind: NodeKind::Tabs {
+                            children: vec![TabEntry {
+                                key: TabKey::Layout(node_id),
+                                layout_title: Some(title),
+                            }],
+                            selected: 0,
+                            mru: vec![TabKey::Layout(node_id)],
+                            central: false,
+                        },
+                    },
+                );
                 Ok(tabs_id)
             }
             _ => Ok(node_id),
@@ -2142,12 +2190,7 @@ impl WorkspaceTree {
                 children
             }
             NodeKind::Tabs { .. } | NodeKind::Split { .. } | NodeKind::Grid { .. } => {
-                let fallback = match kind {
-                    NodeKind::Split { .. } => "Split",
-                    NodeKind::Grid { .. } => "Grid",
-                    NodeKind::Tabs { .. } => "Tabs",
-                    NodeKind::Pane { .. } => "Pane",
-                };
+                let fallback = default_layout_title(&kind);
                 let title = layout_title
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or_else(|| fallback.to_owned());
@@ -2201,5 +2244,14 @@ pub(crate) fn normalize_split_weights(children: &mut [SplitChild]) {
         for child in children.iter_mut() {
             child.weight = equal;
         }
+    }
+}
+
+fn default_layout_title(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Split { .. } => "Split",
+        NodeKind::Grid { .. } => "Grid",
+        NodeKind::Tabs { .. } => "Tabs",
+        NodeKind::Pane { .. } => "Pane",
     }
 }

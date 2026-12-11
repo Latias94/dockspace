@@ -486,8 +486,21 @@ impl Painter<'_> {
                 pane.layout_bounds,
                 clip,
             );
+            let focus_node = pane
+                .tabs_node
+                .or_else(|| {
+                    tree.tabs
+                        .iter()
+                        .rev()
+                        .find(|tabs| {
+                            tabs.selected.is_some()
+                                && tabs.content_clip.contains(pane.clip_bounds.center())
+                        })
+                        .map(|tabs| tabs.node)
+                })
+                .unwrap_or(pane.node);
             let hitbox = self.hitbox(clip, HitboxBehavior::Normal);
-            self.painting.panes.push((pane.node, hitbox));
+            self.painting.panes.push((focus_node, hitbox));
         }
         for splitter in &tree.splitters {
             if splitter.operable

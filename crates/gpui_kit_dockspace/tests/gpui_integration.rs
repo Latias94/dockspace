@@ -230,7 +230,7 @@ fn popover_content_blocks_dockspace_shortcuts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn splitting_layout_tab_keeps_shortcuts_on_moved_container_after_flattening(
+fn splitting_layout_tab_preserves_wrapper_and_keeps_shortcuts_on_moved_container(
     cx: &mut TestAppContext,
 ) {
     cx.update(gpui_kit::init);
@@ -291,8 +291,21 @@ fn splitting_layout_tab_keeps_shortcuts_on_moved_container_after_flattening(
                 )
                 .unwrap();
                 assert!(ws.split_tab(node, key, DropZone::Right, cx).unwrap());
-                assert_eq!(ws.dockspace().items_in_node(layout_node), []);
+                assert_eq!(ws.dockspace().items_in_node(layout_node).len(), 3);
                 assert!(ws.dockspace().item_location(selected).unwrap().active);
+                assert!(
+                    ws.dockspace()
+                        .focusable_tabs_nodes(MAIN_SURFACE)
+                        .into_iter()
+                        .any(|tabs| {
+                            ws.dockspace().tabs_members(tabs).is_some_and(|m| {
+                                m.len() == 1
+                                    && m[0].key == key
+                                    && m[0].layout_title.as_deref() == Some("Layout")
+                            })
+                        }),
+                    "split layout tab must retain its enclosing Tabs wrapper and title"
+                );
             });
         });
         vcx.run_until_parked();

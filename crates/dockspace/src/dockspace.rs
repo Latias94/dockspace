@@ -875,7 +875,7 @@ impl Dockspace {
         side: DockSide,
     ) -> Result<(), DockError> {
         let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
-        staged.dock_node_at_root_edge(pane_node, root, side, true)?;
+        staged.dock_node_at_root_edge(pane_node, None, root, side, true)?;
         self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
@@ -950,9 +950,9 @@ impl Dockspace {
         }
         self.validate_root_class_affinity(source, target_root)?;
         let mut staged = self.committed_tree_clone();
-        let (payload_node, _) = Self::detach_drag_source_from(&mut staged, source)?;
+        let (payload_node, title) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
-        staged.dock_node_at_root_edge(payload_node, target_root, side, wrap_pane)?;
+        staged.dock_node_at_root_edge(payload_node, title, target_root, side, wrap_pane)?;
         self.commit_structural_edit(staged);
         self.bump_layout_version();
         Ok(())
@@ -1021,7 +1021,7 @@ impl Dockspace {
         let placed = if matches!(source, DragSource::Pane(_)) {
             payload_node
         } else {
-            staged.ensure_dockable_split_child(payload_node)?
+            staged.ensure_dockable_split_child(payload_node, extracted_title.clone())?
         };
         let floating =
             staged.install_floating(surface, placed, bounds, title.or(extracted_title))?;
@@ -1388,7 +1388,7 @@ impl Dockspace {
         let placed = if matches!(source, DragSource::Pane(_)) {
             payload_node
         } else {
-            staged.ensure_dockable_split_child(payload_node)?
+            staged.ensure_dockable_split_child(payload_node, extracted_title.clone())?
         };
         let title = window_title.or(extracted_title);
         let root_id = staged.insert_weighted_root(placed, title.clone())?;
@@ -1527,7 +1527,7 @@ impl Dockspace {
                     .get(&recovered_root)
                     .ok_or(DockError::UnknownRoot(recovered_root))?
                     .node;
-                staged.dock_node_at_root_edge(node, existing_root, DockSide::Right, false)?;
+                staged.dock_node_at_root_edge(node, None, existing_root, DockSide::Right, false)?;
             } else {
                 destination.main_root = Some(recovered_root);
             }
@@ -1543,7 +1543,7 @@ impl Dockspace {
                     Axis::Horizontal => DockSide::Bottom,
                     Axis::Vertical => DockSide::Right,
                 };
-                staged.dock_node_at_root_edge(node, existing.root, append_side, false)?;
+                staged.dock_node_at_root_edge(node, None, existing.root, append_side, false)?;
             } else {
                 destination.edge_docks.insert(side, dock);
             }
@@ -2414,7 +2414,7 @@ impl Dockspace {
                 let placed = if matches!(source, DragSource::Pane(_)) {
                     payload
                 } else {
-                    staged.ensure_dockable_split_child(payload)?
+                    staged.ensure_dockable_split_child(payload, title.clone())?
                 };
                 staged.install_main_root(surface, placed, title)?;
                 self.commit_structural_edit(staged);
@@ -2730,11 +2730,17 @@ impl Dockspace {
         target: Option<(NodeId, DropZone)>,
     ) -> Result<(), DockError> {
         let mut staged = self.committed_tree_clone();
+        let root_title = staged
+            .roots
+            .values()
+            .find(|r| r.node == payload)
+            .and_then(|r| r.title.clone());
         staged.detach_node_from_parent(payload)?;
         if let Some((node, zone)) = target {
-            staged.dock_node_into_target(payload, None, node, zone, None, true, true)?;
+            staged.dock_node_into_target(payload, root_title, node, zone, None, true, true)?;
         } else {
-            staged.install_main_root(destination, payload, None)?;
+            let placed = staged.ensure_dockable_split_child(payload, root_title.clone())?;
+            staged.install_main_root(destination, placed, root_title)?;
         }
         self.commit_structural_edit(staged);
         self.bump_layout_version();

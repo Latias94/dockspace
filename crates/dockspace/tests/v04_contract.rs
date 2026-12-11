@@ -180,7 +180,7 @@ fn split_tab_exits_container_zoom_in_the_same_edit_before_focusing_the_split() {
 }
 
 #[test]
-fn split_layout_tab_focuses_its_first_active_item_even_if_the_split_is_flattened() {
+fn split_layout_tab_preserves_tab_wrapper_title_and_focuses_its_first_active_item() {
     let group = DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([B]), DockNode::tabs([C])])
         .unwrap();
     let layout = DockLayout::single(DockNode::composed_tabs([
@@ -203,6 +203,20 @@ fn split_layout_tab_focuses_its_first_active_item_even_if_the_split_is_flattened
     );
     assert!(ds.item_location(B).unwrap().active);
     assert!(ds.item_location(C).unwrap().active);
+    let wrapper_tabs = ds
+        .focusable_tabs_nodes(MAIN_SURFACE)
+        .into_iter()
+        .find(|&node| {
+            ds.tabs_members(node).is_some_and(|members| {
+                members.len() == 1
+                    && members[0].key == key
+                    && members[0].layout_title.as_deref() == Some("Group")
+            })
+        });
+    assert!(
+        wrapper_tabs.is_some(),
+        "splitting a named layout tab must preserve its enclosing Tabs wrapper and title"
+    );
 }
 
 #[test]

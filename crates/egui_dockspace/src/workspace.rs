@@ -1351,7 +1351,14 @@ impl EguiDockWorkspace {
                         if loc.tab_index.is_some() {
                             self.focus_tab(surface, loc.node, TabKey::Item(item));
                         } else {
-                            self.focused_nodes.insert(surface, loc.node);
+                            let focus_node = self
+                                .dockspace
+                                .focusable_tabs_nodes(surface)
+                                .into_iter()
+                                .rev()
+                                .find(|&tabs| self.dockspace.items_in_node(tabs).contains(&item))
+                                .unwrap_or(loc.node);
+                            self.focused_nodes.insert(surface, focus_node);
                         }
                         if let Some(fid) = loc.floating {
                             let _ = self.dockspace.bring_floating_to_front(surface, fid);
@@ -5019,7 +5026,7 @@ fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<NodeId> {
             tree.panes
                 .iter()
                 .find(|pane| pane.clip_bounds.contains(point))
-                .map(|pane| pane.node)
+                .and_then(|pane| pane.tabs_node)
         })
         .or_else(|| {
             tree.tabs
@@ -5027,6 +5034,12 @@ fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<NodeId> {
                 .rev()
                 .find(|tabs| tabs.selected.is_some() && tabs.content_clip.contains(point))
                 .map(|tabs| tabs.node)
+        })
+        .or_else(|| {
+            tree.panes
+                .iter()
+                .find(|pane| pane.clip_bounds.contains(point))
+                .map(|pane| pane.node)
         })
 }
 

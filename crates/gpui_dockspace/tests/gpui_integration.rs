@@ -2208,3 +2208,74 @@ fn schema_v4_round_trip_preserves_durable_surfaces_and_cancels_armed_drag(cx: &m
     });
     assert!(!work.read(|ws| ws.dockspace().item_location(B).unwrap().visible));
 }
+
+#[gpui::test]
+fn splitting_bare_pane_layout_tab_keeps_tab_bar_and_focuses_wrapper_on_pane_click(
+    cx: &mut TestAppContext,
+) {
+    let compare = DockNode::equal_split(Axis::Horizontal, [C, D].map(DockNode::pane)).unwrap();
+    let layout = DockLayout::single(DockNode::central_composed_tabs([
+        A.into(),
+        compare.named_tab("Compare Split"),
+    ]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let _ = work.panel(A, "relay.rs");
+    let _ = work.panel(C, "Baseline");
+    let _ = work.panel(D, "Candidate");
+    work.frame();
+
+    let central = work.tabs(A);
+    let compare_key = work.read(|ws| ws.dockspace().tabs_members(central).unwrap()[1].key);
+    work.update(|ws, _, cx| {
+        assert!(
+            ws.edit(cx, |core| core.split_tab(
+                central,
+                compare_key,
+                dockspace::DropZone::Right
+            ))
+            .unwrap()
+        );
+    });
+    work.frame();
+
+    let solved = work.layout();
+    let split_tabs = solved
+        .all_tabs()
+        .find(|tabs| {
+            tabs.node != central
+                && tabs.members.len() == 1
+                && tabs.members[0].key == compare_key
+                && tabs.members[0].layout_title.as_deref() == Some("Compare Split")
+        })
+        .expect("split Compare Split must retain a dedicated Tabs container and title");
+    assert!(
+        split_tabs.header_bounds.is_some(),
+        "Compare Split must render a visible tab bar header after splitting out"
+    );
+
+    // Focus back on A, then click inside the bare Baseline pane: focus must resolve to `split_tabs`.
+    let a_center = solved
+        .all_panes()
+        .find(|pane| pane.item == A)
+        .expect("visible A pane")
+        .clip_bounds
+        .center();
+    work.click(point(px(a_center.x() as f32), px(a_center.y() as f32)));
+    assert_eq!(work.read(|ws| ws.focused_node(MAIN_SURFACE)), Some(central));
+
+    let baseline_center = solved
+        .all_panes()
+        .find(|pane| pane.item == C)
+        .expect("visible Baseline pane")
+        .clip_bounds
+        .center();
+    work.click(point(
+        px(baseline_center.x() as f32),
+        px(baseline_center.y() as f32),
+    ));
+    assert_eq!(
+        work.read(|ws| ws.focused_node(MAIN_SURFACE)),
+        Some(split_tabs.node),
+        "clicking a bare pane inside Compare Split must focus its enclosing Tabs container"
+    );
+}
