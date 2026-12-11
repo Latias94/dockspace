@@ -902,28 +902,59 @@ impl DockWorkspace {
     }
 
     fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
+        let is_visible = |root, bounds: LogicalRect| {
+            let clip = layout
+                .contained
+                .iter()
+                .find(|floating| floating.root == root)
+                .map_or(layout.bounds, |floating| floating.clip_bounds);
+            bounds.intersect(clip).is_some()
+                && !layout
+                    .edge_docks
+                    .iter()
+                    .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+        };
+        let enclosing_tabs = |item, root| {
+            layout
+                .all_tabs()
+                .filter(|tabs| {
+                    tabs.root == root && self.core.items_in_node(tabs.node).contains(&item)
+                })
+                .last()
+        };
         let visible_tabs = || {
             layout
                 .all_tabs()
-                .filter(|tabs| tabs.bounds.intersect(layout.bounds).is_some())
+                .filter(|tabs| is_visible(tabs.root, tabs.bounds))
         };
-        let visible_panes = || {
-            layout
+        let visible_bare_panes = || {
+            layout.all_panes().filter(|pane| {
+                is_visible(pane.root, pane.clip_bounds)
+                    && enclosing_tabs(pane.item, pane.root).is_none()
+            })
+        };
+        if let Some(node) = self.focused_node(layout.surface) {
+            if visible_tabs().any(|tabs| tabs.node == node)
+                || visible_bare_panes().any(|pane| pane.node == node)
+            {
+                return;
+            }
+            if let Some(wrapper) = layout
                 .all_panes()
-                .filter(|pane| pane.clip_bounds.intersect(layout.bounds).is_some())
-        };
-        let focus = self.focused_node(layout.surface);
-        if focus.is_some_and(|node| {
-            visible_tabs().any(|tabs| tabs.node == node)
-                || visible_panes().any(|pane| pane.node == node)
-        }) {
-            return;
+                .find(|pane| pane.node == node && is_visible(pane.root, pane.clip_bounds))
+                .and_then(|pane| enclosing_tabs(pane.item, pane.root))
+                .filter(|tabs| is_visible(tabs.root, tabs.bounds))
+                .map(|tabs| tabs.node)
+            {
+                self.focused_nodes.insert(layout.surface, wrapper);
+                return;
+            }
         }
         let preferred = visible_tabs()
             .find(|tabs| tabs.is_central && tabs.selected.is_some())
             .or_else(|| visible_tabs().find(|tabs| tabs.selected.is_some()))
             .map(|tabs| tabs.node)
-            .or_else(|| visible_panes().next().map(|pane| pane.node));
+            .or_else(|| visible_bare_panes().next().map(|pane| pane.node));
         if let Some(node) = preferred {
             self.focused_nodes.insert(layout.surface, node);
         } else {

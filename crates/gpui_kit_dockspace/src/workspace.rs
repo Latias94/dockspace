@@ -3488,16 +3488,35 @@ fn has_focus_area(rect: LogicalRect) -> bool {
 }
 
 fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId) -> bool {
+    let root_clip = |root| {
+        layout
+            .contained
+            .iter()
+            .find(|floating| floating.root == root)
+            .map_or(layout.bounds, |floating| floating.clip_bounds)
+    };
+    let root_open = |root| {
+        !layout
+            .edge_docks
+            .iter()
+            .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+    };
     layout.all_tabs().any(|tabs| {
         tabs.node == node
+            && root_open(tabs.root)
             && (has_focus_area(tabs.content_clip)
                 || tabs
                     .header_bounds
-                    .and_then(|header| header.intersect(layout.bounds))
+                    .and_then(|header| header.intersect(root_clip(tabs.root)))
                     .is_some_and(has_focus_area))
-    }) || layout
-        .all_panes()
-        .any(|pane| pane.node == node && has_focus_area(pane.clip_bounds))
+    }) || layout.all_panes().any(|pane| {
+        pane.node == node
+            && root_open(pane.root)
+            && pane
+                .clip_bounds
+                .intersect(root_clip(pane.root))
+                .is_some_and(has_focus_area)
+    })
 }
 
 pub(crate) const fn tab_close_scope(key: TabKey) -> CloseScope {

@@ -663,6 +663,13 @@ impl SurfaceLayout {
             .chain(self.contained.iter().flat_map(|f| f.tree.tabs.iter()))
     }
 
+    fn root_clip_bounds(&self, root: RootId) -> LogicalRect {
+        self.contained
+            .iter()
+            .find(|frame| frame.root == root)
+            .map_or(self.bounds, |frame| frame.clip_bounds)
+    }
+
     /// Returns the tab groups with a visible member and on-screen bounds in solved paint order.
     ///
     /// Unlike [`crate::Dockspace::focusable_tabs_nodes`], this excludes edge drawers
@@ -671,11 +678,14 @@ impl SurfaceLayout {
         self.all_tabs()
             .filter(|tabs| {
                 tabs.selected.is_some()
-                    && tabs.bounds.intersect(self.bounds).is_some()
+                    && tabs
+                        .bounds
+                        .intersect(self.root_clip_bounds(tabs.root))
+                        .is_some()
                     && !self
                         .edge_docks
                         .iter()
-                        .any(|dock| dock.root == tabs.root && dock.auto_collapsed)
+                        .any(|dock| dock.root == tabs.root && (!dock.open || dock.auto_collapsed))
             })
             .map(|tabs| tabs.node)
             .collect()
@@ -688,15 +698,11 @@ impl SurfaceLayout {
         if self
             .edge_docks
             .iter()
-            .any(|dock| dock.root == tabs.root && dock.auto_collapsed)
+            .any(|dock| dock.root == tabs.root && (!dock.open || dock.auto_collapsed))
         {
             return false;
         }
-        let clip = self
-            .contained
-            .iter()
-            .find(|frame| frame.root == tabs.root)
-            .map_or(self.bounds, |frame| frame.clip_bounds);
+        let clip = self.root_clip_bounds(tabs.root);
         tabs.header_bounds
             .is_some_and(|header| header.intersect(clip).is_some())
     }
@@ -2960,6 +2966,36 @@ pub(crate) fn apply_content_insets(
     )
 }
 
+/// Per-zone availability mask for a local 5-way drop compass and magnetic targeting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalDropZones {
+    pub(crate) center: bool,
+    pub(crate) left: bool,
+    pub(crate) right: bool,
+    pub(crate) top: bool,
+    pub(crate) bottom: bool,
+}
+
+impl LocalDropZones {
+    pub(crate) const fn allows(self, zone: DropZone) -> bool {
+        match zone {
+            DropZone::Center => self.center,
+            DropZone::Left => self.left,
+            DropZone::Right => self.right,
+            DropZone::Top => self.top,
+            DropZone::Bottom => self.bottom,
+        }
+    }
+
+    pub(crate) const fn any(self) -> bool {
+        self.center || self.left || self.right || self.top || self.bottom
+    }
+
+    pub(crate) const fn any_split(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+
 /// Computes the responsive 5-way local drop-guide cluster clipped inside `node_bounds ∩ surface_bounds`
 /// and strictly disjoint from any outer root-edge pill band.
 #[allow(clippy::too_many_arguments)]
@@ -2971,8 +3007,7 @@ pub(crate) fn build_local_drop_guides(
     outer_clearance: Option<LogicalRect>,
     config: &LayoutConfig,
     direction: LayoutDirection,
-    allow_split: bool,
-    allow_center: bool,
+    zones: LocalDropZones,
 ) -> DropGuideCluster {
     let visible = node_bounds.clamp_to(surface_bounds);
     let usable = if let Some(clearance) = outer_clearance {
@@ -3036,7 +3071,7 @@ pub(crate) fn build_local_drop_guides(
         bounds: mk_clamped(center.x(), center.y()),
         preview_bounds: preview(DropZone::Center),
         active: false,
-        enabled: allow_center,
+        enabled: zones.center,
     });
 
     for (zone, cx, cy) in [
@@ -3053,7 +3088,7 @@ pub(crate) fn build_local_drop_guides(
                 bounds: rect,
                 preview_bounds: preview(zone),
                 active: false,
-                enabled: allow_split,
+                enabled: zones.allows(zone),
             });
         }
     }

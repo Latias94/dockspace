@@ -8,12 +8,12 @@ use crate::error::DockError;
 use crate::events::DockEffect;
 #[cfg(feature = "multiview")]
 use crate::geometry::PhysicalRect;
-use crate::geometry::{DockSide, DropZone, LayoutDirection, LogicalPoint, LogicalRect};
+use crate::geometry::{Axis, DockSide, DropZone, LayoutDirection, LogicalPoint, LogicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
-    DropGuideCluster, GuideClusterScope, LayoutMetrics, SolvedOverlay, SurfaceLayout,
-    TabDwellIndicator, TabGapIndicator, build_local_drop_guides, build_outer_root_guides,
-    should_show_tab_bar, solve_surface,
+    DropGuideCluster, GuideClusterScope, LayoutMetrics, LocalDropZones, SolvedOverlay,
+    SurfaceLayout, TabDwellIndicator, TabGapIndicator, build_local_drop_guides,
+    build_outer_root_guides, should_show_tab_bar, solve_surface,
 };
 use crate::model::ZoomTarget;
 #[cfg(feature = "multiview")]
@@ -433,16 +433,22 @@ pub(crate) fn resolve_surface_drop(
     }
     .map(|(root, node, bounds, allow_center)| {
         let affinity = can_dock_source_onto_node(tree, policy, excluded_source, node);
-        (
-            root,
-            node,
-            bounds,
-            affinity && allow_center,
-            affinity && can_split_node(tree, policy, node),
-        )
+        let allow_split = affinity && can_split_node(tree, policy, node);
+        let zones = LocalDropZones {
+            center: affinity && allow_center,
+            left: allow_split
+                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Left),
+            right: allow_split
+                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Right),
+            top: allow_split
+                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Top),
+            bottom: allow_split
+                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Bottom),
+        };
+        (root, node, bounds, zones)
     });
-    let over_dockable_grid_cell = hovered_container.is_some_and(|(_, node, _, allow_center, _)| {
-        allow_center
+    let over_dockable_grid_cell = hovered_container.is_some_and(|(_, node, _, zones)| {
+        zones.center
             && matches!(
                 tree.nodes.get(&node).map(|node| &node.kind),
                 Some(NodeKind::Grid { .. })
@@ -475,6 +481,16 @@ pub(crate) fn resolve_surface_drop(
             )
         })
         .flatten()
+        .map(|(mut cluster, clearance)| {
+            for btn in &mut cluster.buttons {
+                if let Some(side) = btn.zone.side()
+                    && is_redundant_root_edge(tree, excluded_source, root, side)
+                {
+                    btn.enabled = false;
+                }
+            }
+            (cluster, clearance)
+        })
     });
 
     let mut clusters = Vec::new();
@@ -482,27 +498,25 @@ pub(crate) fn resolve_surface_drop(
     let mut best_preview: Option<LogicalRect> = None;
 
     if hovered_container.is_some() || outer.is_some() {
-        let local_cluster_idx =
-            if let Some((root_id, node_id, node_bounds, allow_center, allow_split)) =
-                hovered_container
-                && (allow_center || allow_split)
-            {
-                let local = build_local_drop_guides(
-                    node_id,
-                    root_id,
-                    node_bounds,
-                    layout.bounds,
-                    outer.as_ref().map(|(_, clearance)| *clearance),
-                    config,
-                    layout.direction,
-                    allow_split,
-                    allow_center,
-                );
-                clusters.push(local);
-                Some(0usize)
-            } else {
-                None
-            };
+        let local_cluster_idx = if let Some((root_id, node_id, node_bounds, zones)) =
+            hovered_container
+            && zones.any()
+        {
+            let local = build_local_drop_guides(
+                node_id,
+                root_id,
+                node_bounds,
+                layout.bounds,
+                outer.as_ref().map(|(_, clearance)| *clearance),
+                config,
+                layout.direction,
+                zones,
+            );
+            clusters.push(local);
+            Some(0usize)
+        } else {
+            None
+        };
 
         if let Some((cluster, _)) = outer {
             clusters.push(cluster);
@@ -511,11 +525,15 @@ pub(crate) fn resolve_surface_drop(
         // Pass 1: Direct hit across all buttons takes strict priority over radial/hysteresis zones.
         // Outer root pills sit cleanly outside the local compass band; check outer then local.
         let mut matched: Option<(usize, usize)> = None;
+        let mut over_disabled_button = false;
         for (ci, cluster) in clusters.iter().enumerate().rev() {
             for (bi, btn) in cluster.buttons.iter().enumerate() {
-                if btn.enabled && btn.bounds.contains(point) {
-                    matched = Some((ci, bi));
-                    break;
+                if btn.bounds.contains(point) {
+                    if btn.enabled {
+                        matched = Some((ci, bi));
+                        break;
+                    }
+                    over_disabled_button = true;
                 }
             }
             if matched.is_some() {
@@ -526,10 +544,14 @@ pub(crate) fn resolve_surface_drop(
         // (inspired by Dear ImGui's anti-flicker ring) so sweeping diagonally across gaps
         // between arms transitions smoothly instead of falling back to magnetic targeting.
         if matched.is_none()
+            && !over_disabled_button
             && let Some(local_ci) = local_cluster_idx
-            && let Some(bi) = hit_local_compass_polar(&clusters[local_ci], point)
         {
-            matched = Some((local_ci, bi));
+            match hit_local_compass_polar(&clusters[local_ci], point) {
+                PolarCompassHit::Button(bi) => matched = Some((local_ci, bi)),
+                PolarCompassHit::Disabled => over_disabled_button = true,
+                PolarCompassHit::Outside => {}
+            }
         }
         // Pass 2: Fall back to previous target's hysteresis band only when no button is directly hit.
         if matched.is_none() {
@@ -586,18 +608,17 @@ pub(crate) fn resolve_surface_drop(
         // If no explicit guide button is hovered, apply gentle magnetic edge/center targeting
         // when pointer is directly over the container (gives instant intuitive feedback like Dear ImGui / Zed!).
         if best_target.is_none()
-            && let Some((_, node_id, node_bounds, allow_local_center, allow_local_split)) =
-                hovered_container
+            && !over_disabled_button
+            && let Some((_, node_id, node_bounds, zones)) = hovered_container
             && node_bounds.contains(point)
-            && (allow_local_center || allow_local_split)
+            && zones.any()
         {
             let zone = magnetic_zone(
                 node_bounds,
                 point,
                 layout.direction,
                 config.edge_drop_fraction,
-                allow_local_split,
-                allow_local_center,
+                zones,
             );
             if let Some(z) = zone {
                 let mut activated = false;
@@ -955,19 +976,28 @@ pub(crate) fn can_dock_source_onto_root(
     policy.can_dock_item_groups(&source_items, &target_items)
 }
 
-fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> Option<usize> {
+enum PolarCompassHit {
+    Outside,
+    Disabled,
+    Button(usize),
+}
+
+fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> PolarCompassHit {
     if cluster.buttons.len() < 2 {
-        return None;
+        return PolarCompassHit::Outside;
     }
-    let (center_idx, center_btn) = cluster
+    let Some((center_idx, center_btn)) = cluster
         .buttons
         .iter()
         .enumerate()
-        .find(|(_, btn)| btn.zone == DropZone::Center)?;
+        .find(|(_, btn)| btn.zone == DropZone::Center)
+    else {
+        return PolarCompassHit::Outside;
+    };
     let center = center_btn.bounds.center();
     let btn_ext = center_btn.bounds.width().max(center_btn.bounds.height());
     if btn_ext <= 1e-3 {
-        return None;
+        return PolarCompassHit::Outside;
     }
     let mut max_arm_dist: f64 = 0.0;
     for btn in &cluster.buttons {
@@ -978,7 +1008,7 @@ fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> O
         }
     }
     if max_arm_dist <= 1e-3 {
-        return None;
+        return PolarCompassHit::Outside;
     }
     let dx = point.x() - center.x();
     let dy = point.y() - center.y();
@@ -986,7 +1016,11 @@ fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> O
     let r_center = btn_ext * 0.72;
     let r_outer = max_arm_dist + btn_ext * 0.52;
     if dist2 < r_center * r_center {
-        return center_btn.enabled.then_some(center_idx);
+        return if center_btn.enabled {
+            PolarCompassHit::Button(center_idx)
+        } else {
+            PolarCompassHit::Disabled
+        };
     }
     if dist2 <= r_outer * r_outer {
         let side = if dx.abs() >= dy.abs() {
@@ -1000,14 +1034,18 @@ fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> O
         } else {
             DockSide::Bottom
         };
-        return cluster
+        return match cluster
             .buttons
             .iter()
             .enumerate()
-            .find(|(_, btn)| btn.enabled && btn.physical_side == Some(side))
-            .map(|(bi, _)| bi);
+            .find(|(_, btn)| btn.physical_side == Some(side))
+        {
+            Some((bi, btn)) if btn.enabled => PolarCompassHit::Button(bi),
+            Some(_) => PolarCompassHit::Disabled,
+            None => PolarCompassHit::Outside,
+        };
     }
-    None
+    PolarCompassHit::Outside
 }
 
 fn is_self_drop_root(tree: &WorkspaceTree, excluded: Option<DragSource>, root_id: RootId) -> bool {
@@ -1052,6 +1090,93 @@ fn is_self_drop_node(tree: &WorkspaceTree, excluded: Option<DragSource>, target:
     }
 }
 
+fn vacated_source_node(tree: &WorkspaceTree, source: Option<DragSource>) -> Option<NodeId> {
+    match source? {
+        DragSource::Pane(src) | DragSource::Tabs(src) => Some(src),
+        DragSource::Tab { tabs, .. } => {
+            if let Some(NodeKind::Tabs {
+                children, central, ..
+            }) = tree.nodes.get(&tabs).map(|n| &n.kind)
+                && children.len() <= 1
+                && !*central
+            {
+                Some(tabs)
+            } else {
+                None
+            }
+        }
+        DragSource::Root(_) | DragSource::Floating(_) => None,
+    }
+}
+
+fn is_redundant_local_split(
+    tree: &WorkspaceTree,
+    source: Option<DragSource>,
+    target_node: NodeId,
+    zone: DropZone,
+) -> bool {
+    let zone_axis = match zone {
+        DropZone::Left | DropZone::Right => Axis::Horizontal,
+        DropZone::Top | DropZone::Bottom => Axis::Vertical,
+        DropZone::Center => return false,
+    };
+    let Some(src_node) = vacated_source_node(tree, source) else {
+        return false;
+    };
+    if src_node == target_node {
+        return false;
+    }
+    tree.nodes.values().any(|node| {
+        let NodeKind::Split { axis, children } = &node.kind else {
+            return false;
+        };
+        if *axis != zone_axis {
+            return false;
+        }
+        let Some(target_idx) = children.iter().position(|child| child.node == target_node) else {
+            return false;
+        };
+        let Some(src_idx) = children.iter().position(|child| child.node == src_node) else {
+            return false;
+        };
+        match zone {
+            DropZone::Left | DropZone::Top => src_idx + 1 == target_idx,
+            DropZone::Right | DropZone::Bottom => target_idx + 1 == src_idx,
+            DropZone::Center => false,
+        }
+    })
+}
+
+fn is_redundant_root_edge(
+    tree: &WorkspaceTree,
+    source: Option<DragSource>,
+    root_id: RootId,
+    side: DockSide,
+) -> bool {
+    let Some(src_node) = vacated_source_node(tree, source) else {
+        return false;
+    };
+    let Some(root_node) = tree.roots.get(&root_id).map(|root| root.node) else {
+        return false;
+    };
+    let Some(NodeKind::Split { axis, children }) =
+        tree.nodes.get(&root_node).map(|node| &node.kind)
+    else {
+        return false;
+    };
+    if *axis != side.axis() || children.len() < 2 {
+        return false;
+    }
+    match side {
+        DockSide::Left | DockSide::Top => {
+            children.first().is_some_and(|child| child.node == src_node)
+        }
+        DockSide::Right | DockSide::Bottom => {
+            children.last().is_some_and(|child| child.node == src_node)
+        }
+    }
+}
+
 fn is_sole_tab_self_center(
     tree: &WorkspaceTree,
     excluded: Option<DragSource>,
@@ -1071,8 +1196,7 @@ fn magnetic_zone(
     point: LogicalPoint,
     direction: LayoutDirection,
     edge_fraction: f64,
-    allow_split: bool,
-    allow_center: bool,
+    zones: LocalDropZones,
 ) -> Option<DropZone> {
     let f = edge_fraction.clamp(0.05, 0.45);
     let w = bounds.width();
@@ -1080,13 +1204,13 @@ fn magnetic_zone(
     if w <= 1e-3 || h <= 1e-3 {
         return None;
     }
-    if !allow_split {
-        return allow_center.then_some(DropZone::Center);
+    if !zones.any_split() {
+        return zones.center.then_some(DropZone::Center);
     }
     let rx = (point.x() - bounds.x()) / w;
     let ry = (point.y() - bounds.y()) / h;
 
-    if rx < f {
+    let edge = if rx < f {
         Some(DockSide::Left.physical(direction).as_drop_zone())
     } else if rx > 1.0 - f {
         Some(DockSide::Right.physical(direction).as_drop_zone())
@@ -1094,11 +1218,13 @@ fn magnetic_zone(
         Some(DropZone::Top)
     } else if ry > 1.0 - f {
         Some(DropZone::Bottom)
-    } else if allow_center {
-        Some(DropZone::Center)
     } else {
         None
+    };
+    if let Some(zone) = edge {
+        return zones.allows(zone).then_some(zone);
     }
+    zones.center.then_some(DropZone::Center)
 }
 
 /// Updates dwell timer when hovering over an inactive tab during drag / external drag.

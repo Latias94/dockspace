@@ -3081,3 +3081,53 @@ fn truncated_layout_tab_exposes_its_full_title_and_aggregates_dirty_status(
             .is_some()
     );
 }
+
+#[gpui::test]
+fn splitting_layout_tab_and_activating_bare_pane_focus_enclosing_tabs_container(
+    cx: &mut TestAppContext,
+) {
+    let compare = DockNode::equal_split(Axis::Horizontal, [C, D].map(DockNode::pane)).unwrap();
+    let layout = DockLayout::single(DockNode::central_composed_tabs([
+        A.into(),
+        compare.named_tab("Compare Split"),
+    ]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let central = work.tabs(A);
+    let compare_key = work.read(|ws| ws.dockspace().tabs_members(central).unwrap()[1].key);
+    work.frame();
+
+    // Activating an inner bare pane inside a Layout tab must focus the enclosing Tabs container,
+    // never the inner bare Pane node.
+    work.update(|ws, _, cx| {
+        ws.activate_item(C, cx).unwrap();
+    });
+    work.frame();
+    assert_eq!(work.read(|ws| ws.focused_node(MAIN_SURFACE)), Some(central));
+
+    // Splitting the Layout tab out wraps it in a new Tabs container; FocusItem emitted for C
+    // must resolve to that new enclosing Tabs container rather than C's bare Pane node.
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.split_tab(central, compare_key, dockspace::DropZone::Right)
+        })
+        .unwrap();
+    });
+    work.frame();
+    let compare_wrapper = work.read(|ws| {
+        let solved = ws.last_layout(MAIN_SURFACE).unwrap();
+        solved
+            .all_tabs()
+            .find(|tabs| {
+                tabs.node != central && ws.dockspace().items_in_node(tabs.node).contains(&C)
+            })
+            .map(|tabs| tabs.node)
+            .expect("enclosing Tabs container for split layout tab")
+    });
+    let bare_pane_node = work.read(|ws| ws.dockspace().item_location(C).unwrap().node);
+    assert_ne!(bare_pane_node, compare_wrapper);
+    assert_eq!(
+        work.read(|ws| ws.focused_node(MAIN_SURFACE)),
+        Some(compare_wrapper),
+        "focus must resolve to the enclosing Tabs container, not the wrapped bare Pane"
+    );
+}

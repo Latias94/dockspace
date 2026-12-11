@@ -4335,7 +4335,10 @@ fn local_five_way_compass_polar_quadrant_eliminates_diagonal_gap_flicker() {
         DockLayout::single(
             DockNode::equal_split(
                 Axis::Horizontal,
-                [DockNode::tabs([item(1)]), DockNode::tabs([item(2)])],
+                [
+                    DockNode::tabs([item(1)]),
+                    DockNode::tabs([item(2), item(3)]),
+                ],
             )
             .unwrap(),
         ),

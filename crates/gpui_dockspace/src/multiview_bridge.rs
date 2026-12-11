@@ -417,9 +417,19 @@ impl DockWorkspace {
                 if let Some(location) = self
                     .core
                     .item_location(item)
-                    .filter(|location| location.active)
+                    .filter(|location| location.active && location.surface == surface)
                 {
-                    self.focus_node(surface, location.node, cx);
+                    let focus_node = if location.tab_index.is_some() {
+                        location.node
+                    } else {
+                        self.core
+                            .focusable_tabs_nodes(surface)
+                            .into_iter()
+                            .rev()
+                            .find(|&tabs| self.core.items_in_node(tabs).contains(&item))
+                            .unwrap_or(location.node)
+                    };
+                    self.focus_node(surface, focus_node, cx);
                 }
                 if let Some(stamp) = self.stamp_for(surface) {
                     let weak = cx.weak_entity();

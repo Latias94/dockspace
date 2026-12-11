@@ -523,3 +523,216 @@ fn nested_auto_grid_tail_targets_only_the_visible_part_of_its_cell() {
         }
     }
 }
+
+#[test]
+fn redundant_adjacent_sibling_and_outer_root_guides_are_disabled_in_ltr_and_rtl() {
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        // 1. Two-way Horizontal split with a sole-tab non-central right sibling:
+        //    dragging item(2) over item(1) must disable LocalNode(left) Right and OuterRoot Right,
+        //    including direct button hit, polar gap, and magnetic seam edge, while keeping other zones enabled.
+        let mut ds = workspace(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::central_tabs([item(1)]), DockNode::tabs([item(2)])],
+            )
+            .unwrap(),
+        );
+        let left_node = node(&ds, 1);
+        let right_node = node(&ds, 2);
+        let solved = solve(&ds, direction);
+        let left_bounds = solved
+            .all_tabs()
+            .find(|t| t.node == left_node)
+            .unwrap()
+            .bounds;
+
+        ds.begin_drag(
+            DragSource::Tab {
+                tabs: right_node,
+                key: item(2).into(),
+            },
+            LogicalPoint::ZERO,
+            None,
+        )
+        .unwrap();
+        let _ = update_drag(&mut ds, left_bounds.center(), direction);
+        let overlay = solve(&ds, direction).overlay.expect("overlay");
+        let local = overlay
+            .guide_clusters
+            .iter()
+            .find(|c| c.scope == GuideClusterScope::LocalNode(left_node))
+            .expect("local cluster");
+        let center_btn = local
+            .buttons
+            .iter()
+            .find(|b| b.zone == DropZone::Center)
+            .expect("center button");
+        assert_eq!(
+            update_drag(&mut ds, center_btn.bounds.center(), direction),
+            Some(center_target(left_node))
+        );
+        let right_btn = local
+            .buttons
+            .iter()
+            .find(|b| b.zone == DropZone::Right)
+            .expect("right button");
+        assert!(
+            !right_btn.enabled,
+            "{direction:?}: redundant adjacent Right button must be disabled"
+        );
+        for zone in [
+            DropZone::Center,
+            DropZone::Left,
+            DropZone::Top,
+            DropZone::Bottom,
+        ] {
+            assert!(
+                local
+                    .buttons
+                    .iter()
+                    .find(|b| b.zone == zone)
+                    .is_some_and(|b| b.enabled),
+                "{direction:?}: {zone:?} must stay enabled"
+            );
+        }
+        let outer = overlay
+            .guide_clusters
+            .iter()
+            .find(|c| c.scope == GuideClusterScope::OuterRoot(MAIN_ROOT))
+            .expect("outer cluster");
+        let outer_right = outer
+            .buttons
+            .iter()
+            .find(|b| b.zone == DropZone::Right)
+            .expect("outer right pill");
+        assert!(
+            !outer_right.enabled,
+            "{direction:?}: redundant OuterRoot Right pill must be disabled"
+        );
+        for zone in [DropZone::Left, DropZone::Top, DropZone::Bottom] {
+            assert!(
+                outer
+                    .buttons
+                    .iter()
+                    .find(|b| b.zone == zone)
+                    .is_some_and(|b| b.enabled),
+                "{direction:?}: outer {zone:?} must stay enabled"
+            );
+        }
+
+        // Hovering the disabled Right compass button, disabled outer Right pill, or facing seam edge
+        // must never dock (no Node/RootEdge target); with contained floating disabled it yields None.
+        let seam_x = match direction {
+            LayoutDirection::Ltr => left_bounds.max().x() - 4.0,
+            LayoutDirection::Rtl => left_bounds.x() + 4.0,
+        };
+        let seam_point = LogicalPoint::new(seam_x, left_bounds.center().y()).unwrap();
+        for probe in [
+            right_btn.bounds.center(),
+            outer_right.bounds.center(),
+            seam_point,
+        ] {
+            let target = update_drag(&mut ds, probe, direction);
+            assert!(
+                !matches!(
+                    target,
+                    Some(DragTarget::Node { .. } | DragTarget::RootEdge { .. })
+                ),
+                "{direction:?}: redundant guide point {probe:?} unexpectedly docked: {target:?}"
+            );
+        }
+        ds.policy_mut().allow_contained_floating = false;
+        for probe in [
+            right_btn.bounds.center(),
+            outer_right.bounds.center(),
+            seam_point,
+        ] {
+            assert_eq!(update_drag(&mut ds, probe, direction), None);
+        }
+        ds.policy_mut().allow_contained_floating = true;
+        ds.cancel_drag();
+
+        // 2. Dragging the sole tab of a *central* anchor keeps adjacent Left enabled on the right sibling
+        //    because the empty central anchor stays behind in the tree.
+        let right_bounds = solve(&ds, direction)
+            .all_tabs()
+            .find(|t| t.node == right_node)
+            .unwrap()
+            .bounds;
+        ds.begin_drag(
+            DragSource::Tab {
+                tabs: left_node,
+                key: item(1).into(),
+            },
+            LogicalPoint::ZERO,
+            None,
+        )
+        .unwrap();
+        let _ = update_drag(&mut ds, right_bounds.center(), direction);
+        let central_overlay = solve(&ds, direction).overlay.expect("overlay");
+        let right_local = central_overlay
+            .guide_clusters
+            .iter()
+            .find(|c| c.scope == GuideClusterScope::LocalNode(right_node))
+            .expect("right local cluster");
+        assert!(
+            right_local
+                .buttons
+                .iter()
+                .find(|b| b.zone == DropZone::Left)
+                .is_some_and(|b| b.enabled),
+            "{direction:?}: dragging sole tab of a central anchor leaves anchor behind so Left must stay enabled"
+        );
+        ds.cancel_drag();
+
+        // 3. Dragging a non-vacated right sibling (2 tabs) or into a perpendicular nested split child
+        //    keeps LocalNode Right enabled.
+        let mut nested = workspace(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::equal_split(
+                        Axis::Vertical,
+                        [DockNode::tabs([item(1)]), DockNode::tabs([item(2)])],
+                    )
+                    .unwrap(),
+                    DockNode::tabs([item(3)]),
+                ],
+            )
+            .unwrap(),
+        );
+        let top_left = node(&nested, 1);
+        let right_col = node(&nested, 3);
+        let top_left_bounds = solve(&nested, direction)
+            .all_tabs()
+            .find(|t| t.node == top_left)
+            .unwrap()
+            .bounds;
+        nested
+            .begin_drag(
+                DragSource::Tab {
+                    tabs: right_col,
+                    key: item(3).into(),
+                },
+                LogicalPoint::ZERO,
+                None,
+            )
+            .unwrap();
+        let _ = update_drag(&mut nested, top_left_bounds.center(), direction);
+        let nested_overlay = solve(&nested, direction).overlay.expect("overlay");
+        let top_left_local = nested_overlay
+            .guide_clusters
+            .iter()
+            .find(|c| c.scope == GuideClusterScope::LocalNode(top_left))
+            .expect("top-left local cluster");
+        assert!(
+            top_left_local
+                .buttons
+                .iter()
+                .find(|b| b.zone == DropZone::Right)
+                .is_some_and(|b| b.enabled),
+            "{direction:?}: nested perpendicular child Right split genuinely changes layout and must stay enabled"
+        );
+        nested.cancel_drag();
+    }
+}

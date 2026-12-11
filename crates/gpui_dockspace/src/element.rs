@@ -522,12 +522,13 @@ impl Painter<'_> {
             let focus_node = pane
                 .tabs_node
                 .or_else(|| {
+                    let ws = self.workspace.read(self.cx);
                     tree.tabs
                         .iter()
                         .rev()
                         .find(|tabs| {
                             tabs.selected.is_some()
-                                && tabs.content_clip.contains(pane.clip_bounds.center())
+                                && ws.core.items_in_node(tabs.node).contains(&pane.item)
                         })
                         .map(|tabs| tabs.node)
                 })

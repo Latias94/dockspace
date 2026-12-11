@@ -2537,6 +2537,51 @@ impl EguiDockWorkspace {
         let surface = solved.surface;
         let ctx = ui.ctx();
         let interactive = allows_workspace_interaction(ui);
+        let canonical_focus = |node: NodeId| -> Option<NodeId> {
+            let root_clip = |root| {
+                solved
+                    .contained
+                    .iter()
+                    .find(|floating| floating.root == root)
+                    .map_or(solved.bounds, |floating| floating.clip_bounds)
+            };
+            let root_open = |root| {
+                !solved
+                    .edge_docks
+                    .iter()
+                    .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+            };
+            if solved.all_tabs().any(|tabs| {
+                tabs.node == node
+                    && tabs.selected.is_some()
+                    && root_open(tabs.root)
+                    && tabs.bounds.intersect(root_clip(tabs.root)).is_some()
+            }) {
+                return Some(node);
+            }
+            let pane = solved.all_panes().find(|pane| {
+                pane.node == node
+                    && root_open(pane.root)
+                    && pane.clip_bounds.intersect(root_clip(pane.root)).is_some()
+            })?;
+            if let Some(enclosing) = solved
+                .all_tabs()
+                .filter(|tabs| {
+                    tabs.root == pane.root
+                        && self.dockspace.items_in_node(tabs.node).contains(&pane.item)
+                })
+                .last()
+            {
+                return (enclosing.selected.is_some()
+                    && root_open(enclosing.root)
+                    && enclosing
+                        .bounds
+                        .intersect(root_clip(enclosing.root))
+                        .is_some())
+                .then_some(enclosing.node);
+            }
+            Some(pane.node)
+        };
         if interactive && !self.gesture.blocks_widgets() {
             let hit = presented_press.map_or_else(
                 || {
@@ -2546,30 +2591,31 @@ impl EguiDockWorkspace {
                 },
                 |press| press.focus,
             );
-            if let Some(node) = hit.filter(|node| {
-                solved
-                    .all_tabs()
-                    .any(|tabs| tabs.node == *node && tabs.selected.is_some())
-                    || solved.all_panes().any(|pane| pane.node == *node)
-            }) {
+            if let Some(node) = hit.and_then(canonical_focus) {
                 self.focused_nodes.insert(surface, node);
                 self.claim_keyboard(surface, ctx);
                 return;
             }
         }
-        if !self.focused_nodes.get(&surface).is_some_and(|node| {
-            solved
-                .all_tabs()
-                .any(|tabs| tabs.node == *node && tabs.selected.is_some())
-                || solved.all_panes().any(|pane| pane.node == *node)
-        }) {
+        if let Some(node) = self
+            .focused_nodes
+            .get(&surface)
+            .copied()
+            .and_then(canonical_focus)
+        {
+            self.focused_nodes.insert(surface, node);
+        } else {
             let main_tabs = || solved.main.iter().flat_map(|tree| &tree.tabs);
             let default_focus = main_tabs()
                 .find(|tabs| tabs.is_central && tabs.selected.is_some())
                 .or_else(|| main_tabs().find(|tabs| tabs.selected.is_some()))
                 .or_else(|| solved.all_tabs().find(|tabs| tabs.selected.is_some()))
                 .map(|tabs| tabs.node)
-                .or_else(|| solved.all_panes().next().map(|pane| pane.node));
+                .or_else(|| {
+                    solved
+                        .all_panes()
+                        .find_map(|pane| canonical_focus(pane.node))
+                });
             if let Some(node) = default_focus {
                 self.focused_nodes.insert(surface, node);
             } else {

@@ -1804,6 +1804,11 @@ mod monkey {
                 }
                 actions.push(Action::Resize(hit));
             }
+            let handles = self
+                .layout
+                .edge_docks
+                .iter()
+                .filter_map(|dock| dock.resize_handle);
             for dock in self
                 .layout
                 .edge_docks
@@ -1817,10 +1822,17 @@ mod monkey {
                 } else if matches!(dock.side, DockSide::Left | DockSide::Right) {
                     dock.collapsed_strip_bounds.map(|rect| self.bounds(rect))
                 } else {
-                    self.observed(&("dockspace-edge-strip", dock.side as u64).into())
+                    dock.collapsed_strip_bounds.and_then(|strip| {
+                        self.observed(&("dockspace-edge-strip", dock.side as u64).into())
+                            .map(|button| button.intersect(&self.bounds(strip)))
+                    })
                 };
                 if let Some(bounds) = bounds
-                    && let Some(pos) = self.exposed(bounds, None, |_| true)
+                    && let Some(pos) = self.exposed(bounds, None, |pos| {
+                        handles
+                            .clone()
+                            .all(|handle| !self.bounds(handle).contains(&pos))
+                    })
                 {
                     actions.push(Action::DockRail {
                         pos,
@@ -1864,7 +1876,31 @@ mod monkey {
             }
             Action::DockRail { pos, side, open } => {
                 ui.click(*pos, MouseButton::Left);
-                ui.frame(|f| assert_eq!(f.dock(*side).open, *open));
+                ui.read(|ws, _, _| {
+                    let spec = ws
+                        .dockspace()
+                        .to_layout()
+                        .surfaces
+                        .into_iter()
+                        .find(|s| s.id == MAIN_SURFACE)
+                        .unwrap()
+                        .edge_docks
+                        .into_iter()
+                        .find(|d| d.side == *side)
+                        .unwrap();
+                    assert_eq!(spec.open, *open, "edge dock model intent did not toggle");
+                });
+                ui.frame(|f| {
+                    let dock = f.dock(*side);
+                    if *open {
+                        assert!(
+                            dock.open || dock.auto_collapsed,
+                            "opened edge dock must either open or auto-collapse under tight viewport"
+                        );
+                    } else {
+                        assert!(!dock.open && !dock.auto_collapsed);
+                    }
+                });
             }
         }
         action.coverage()
@@ -2182,8 +2218,22 @@ mod monkey {
             .map(count)
             .min()
             .expect("no live actions");
-        kinds.retain(|&kind| count(kind) <= minimum + 1);
-        let kind = rng.choose(&kinds).unwrap();
+        let kind = if minimum == 0
+            && kinds.contains(&Coverage::Zoom(true))
+            && count(Coverage::Zoom(true)) == 0
+        {
+            // Zoom(true) is only reachable while zoomed, before another action auto-unzooms.
+            Coverage::Zoom(true)
+        } else {
+            kinds.retain(|&kind| {
+                if minimum == 0 {
+                    count(kind) == 0
+                } else {
+                    count(kind) <= minimum + 1
+                }
+            });
+            rng.choose(&kinds).unwrap()
+        };
         let mut candidates: Vec<_> = actions
             .into_iter()
             .filter(|a| a.coverage() == kind)
