@@ -33,6 +33,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+dockspace = { workspace = true, features = ["serde"] }
 gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
