@@ -319,3 +319,77 @@ pub(crate) fn native_monitors() -> Vec<NativeMonitor> {
     }
     out
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::ptr::{NonNull, null_mut};
+
+    use objc2::MainThreadMarker;
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSAppearance;
+    use objc2_foundation::ns_string;
+    use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, WebWindowHandle, WindowHandle};
+
+    use crate::{
+        NativeWindowState, capabilities, configure_provisional_window, monitor_work_areas,
+        move_window, set_window_dark_mode, set_window_state, set_window_visible,
+        window_client_origin, window_outer_bounds, window_placement_snapshot,
+    };
+    use dockspace::{PhysicalPoint, PhysicalSize};
+
+    #[test]
+    fn window_operations_reject_invalid_handles() {
+        let null_handle = NonNull::new(null_mut()).map(AppKitWindowHandle::new);
+        assert!(null_handle.is_none());
+        let foreign = RawWindowHandle::Web(WebWindowHandle::new(1));
+        // SAFETY: A web window handle contains only an integer ID.
+        let handle = unsafe { WindowHandle::borrow_raw(foreign) };
+        let origin = PhysicalPoint::new(50.0, 70.0).unwrap();
+        let size = PhysicalSize::new(300.0, 240.0).unwrap();
+
+        assert!(!set_window_dark_mode(handle, true));
+        assert!(!set_window_dark_mode(handle, false));
+        assert!(!set_window_visible(handle, true));
+        for state in [
+            NativeWindowState::Normal,
+            NativeWindowState::Minimized,
+            NativeWindowState::Maximized,
+        ] {
+            assert!(!set_window_state(handle, state));
+        }
+        assert!(!move_window(handle, origin, None));
+        assert!(!move_window(handle, origin, Some(size)));
+        assert!(window_outer_bounds(handle).is_none());
+        assert!(window_client_origin(handle).is_none());
+        assert!(window_placement_snapshot(handle).is_none());
+        assert!(!configure_provisional_window(handle, origin, size, true));
+    }
+
+    #[test]
+    fn aqua_appearances_are_resolved_at_runtime() {
+        autoreleasepool(|_| {
+            for name in [
+                ns_string!("NSAppearanceNameDarkAqua"),
+                ns_string!("NSAppearanceNameAqua"),
+            ] {
+                let appearance =
+                    NSAppearance::appearanceNamed(name).expect("available AppKit appearance");
+                assert_eq!(&*appearance.name(), name);
+            }
+        });
+    }
+
+    #[test]
+    fn appkit_capabilities_and_monitor_probe_are_safe_off_main() {
+        let caps = capabilities();
+        assert!(caps.supports_live_tear_off());
+        assert!(caps.desktop_coordinates_are_logical);
+        let monitors = std::thread::spawn(|| {
+            assert!(MainThreadMarker::new().is_none());
+            monitor_work_areas()
+        })
+        .join()
+        .expect("worker thread should not panic");
+        assert_eq!(monitors, [] as [dockspace::MonitorWorkArea; 0]);
+    }
+}

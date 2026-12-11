@@ -17,6 +17,12 @@ struct FuzzInput {
 }
 
 #[derive(Arbitrary, Debug)]
+struct SourcePick {
+    index: u8,
+    layout: bool,
+}
+
+#[derive(Arbitrary, Debug)]
 enum FuzzOp {
     Activate(u8),
     SelectTab(u8, u8),
@@ -29,9 +35,9 @@ enum FuzzOp {
     AddItemAtRootEdge(u8),
     RemoveItem(u8),
     SwapNodes(u8, u8),
-    DockAtRootEdge(u8, u8),
+    DockAtRootEdge(SourcePick, u8),
     Zoom(u8),
-    Unzoom,
+    Unzoom(u8),
     SetEdgeDock {
         side: u8,
         auto_collapse: bool,
@@ -62,7 +68,7 @@ enum FuzzOp {
         delta: i16,
     },
     InteractiveDrag {
-        item: u8,
+        source: SourcePick,
         tx: u16,
         ty: u16,
         shift: bool,
@@ -79,7 +85,7 @@ enum FuzzOp {
         use_tab_slot: bool,
         commit: bool,
     },
-    FloatSource(u8),
+    FloatSource(SourcePick),
     MoveOrResizeFloat {
         idx: u8,
         resize: bool,
@@ -88,7 +94,7 @@ enum FuzzOp {
         dy: i16,
         commit: bool,
     },
-    PopOut(u8),
+    PopOut(SourcePick),
     DockBack {
         pop_idx: u8,
         target_idx: u8,
@@ -109,6 +115,9 @@ enum FuzzOp {
         height: u16,
         use_spring: bool,
     },
+    DockBackToPrimary(u8),
+    DockFloatingBack(u8),
+    SplitTab(SourcePick, u8),
 }
 
 fn zone_from_u8(v: u8) -> DropZone {
@@ -127,6 +136,59 @@ fn side_from_u8(v: u8) -> DockSide {
         1 => DockSide::Right,
         2 => DockSide::Top,
         _ => DockSide::Bottom,
+    }
+}
+
+fn pick<T: Copy>(choices: &[T], index: u8) -> Option<T> {
+    choices
+        .get(usize::from(index) % choices.len().max(1))
+        .copied()
+}
+
+fn pick_source(
+    ds: &Dockspace,
+    items: &[ItemId],
+    source: SourcePick,
+    bounds: LogicalRect,
+    dir: LayoutDirection,
+) -> Option<(SurfaceId, DragSource)> {
+    if source.layout {
+        let mut candidates = Vec::new();
+        for surface in ds.surfaces() {
+            let solved = ds.solve(surface, bounds, dir, &DefaultMetrics).unwrap();
+            for tabs in solved.all_tabs() {
+                for member in &tabs.members {
+                    if member.visible && matches!(member.key, TabKey::Layout(_)) {
+                        candidates.push((
+                            surface,
+                            DragSource::Tab {
+                                tabs: tabs.node,
+                                key: member.key,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        return pick(&candidates, source.index);
+    }
+
+    let item = pick(items, source.index)?;
+    let loc = ds.item_location(item)?;
+    let source = if loc.tab_index.is_some() {
+        DragSource::Tab {
+            tabs: loc.node,
+            key: TabKey::Item(item),
+        }
+    } else {
+        DragSource::Pane(loc.node)
+    };
+    Some((loc.surface, source))
+}
+
+fn allow_explicit_pane(ds: &Dockspace, source: DragSource, allowed_bare: &mut BTreeSet<ItemId>) {
+    if let DragSource::Pane(node) = source {
+        allowed_bare.extend(ds.items_in_node(node));
     }
 }
 
@@ -280,6 +342,45 @@ fn collect_decl_items(node: &DockNode, out: &mut Vec<ItemId>) {
     }
 }
 
+fn collect_bare_panes(node: &DockNode, bare: &mut BTreeSet<ItemId>) {
+    match node {
+        DockNode::Pane(item) => {
+            bare.insert(*item);
+        }
+        DockNode::Tabs { .. } => {}
+        DockNode::Split { children, .. } => {
+            for (child, _) in children {
+                collect_bare_panes(child, bare);
+            }
+        }
+        DockNode::Grid { children, .. } => {
+            for child in children {
+                collect_bare_panes(child, bare);
+            }
+        }
+    }
+}
+
+fn assert_interactive_chrome(ds: &Dockspace, allowed_bare: &mut BTreeSet<ItemId>, step: usize) {
+    let layout = ds.to_layout();
+    let mut bare = BTreeSet::new();
+    for surface in &layout.surfaces {
+        for root in surface
+            .main
+            .iter()
+            .chain(surface.edge_docks.iter().map(|dock| &dock.root))
+        {
+            collect_bare_panes(&root.node, &mut bare);
+        }
+    }
+    assert!(
+        bare.is_subset(allowed_bare),
+        "step {step} stranded panes without Tabs or Floating chrome: {:?}",
+        bare.difference(allowed_bare).collect::<Vec<_>>()
+    );
+    *allowed_bare = bare;
+}
+
 fn assert_tree_valid(tree: &SolvedTree, clip: LogicalRect) {
     let eps = 1e-3;
     for pane in &tree.panes {
@@ -382,7 +483,10 @@ fuzz_target!(|input: FuzzInput| {
     let initial_vec: Vec<ItemId> = (1..=initial_count as u64)
         .map(|id| ItemId::try_from(id).unwrap())
         .collect();
-    let mut next_id = (initial_count as u64) + 1;
+    let compare_items = [initial_count as u64 + 1, initial_count as u64 + 2]
+        .map(|id| ItemId::try_from(id).unwrap());
+    let floating_item = ItemId::try_from(initial_count as u64 + 3).unwrap();
+    let mut next_id = floating_item.get() + 1;
     let mut next_edge_root = 1000u64;
 
     let mut policy = DockPolicy::default();
@@ -398,27 +502,44 @@ fuzz_target!(|input: FuzzInput| {
         }
     }
 
+    let compare = DockNode::equal_split(Axis::Horizontal, compare_items.map(DockNode::pane))
+        .unwrap()
+        .named_tab("Compare Split");
+    let central = DockNode::central_composed_tabs([initial_vec[0].into(), compare]);
     let root = if initial_vec.len() >= 2 {
         DockNode::equal_split(
             Axis::Horizontal,
-            [
-                DockNode::central_tabs([initial_vec[0]]),
-                DockNode::tabs(initial_vec[1..].iter().copied()),
-            ],
+            [central, DockNode::tabs(initial_vec[1..].iter().copied())],
         )
         .expect("initial split")
     } else {
-        DockNode::central_tabs(initial_vec.iter().copied())
+        central
     };
 
-    let mut ds = Dockspace::from_layout(DockLayout::single(root), policy).expect("init workspace");
+    let float_bounds = LogicalRect::new(40.0, 40.0, 320.0, 220.0).unwrap();
+    let layout = DockLayout::new([
+        DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, root)).with_floating(
+            FloatingSpec::new(
+                FloatingId::const_new::<1>(),
+                DockRoot::new(RootId::const_new::<2>(), DockNode::pane(floating_item)),
+                float_bounds,
+            ),
+        ),
+    ])
+    .unwrap();
+    let mut ds = Dockspace::from_layout(layout, policy).expect("init workspace");
     ds.config_mut().overflow_policy = if input.compress_overflow {
         PaneOverflowPolicy::Compress
     } else {
         PaneOverflowPolicy::Clip
     };
 
-    let mut expected_items: BTreeSet<ItemId> = initial_vec.into_iter().collect();
+    let mut expected_items: BTreeSet<ItemId> = initial_vec
+        .into_iter()
+        .chain(compare_items)
+        .chain([floating_item])
+        .collect();
+    let mut allowed_bare = BTreeSet::new();
     let mut pending_tokens: Vec<CloseToken> = Vec::new();
     let bounds = LogicalRect::new(0.0, 0.0, 1100.0, 720.0).expect("bounds");
     let dir = if input.rtl {
@@ -429,7 +550,7 @@ fuzz_target!(|input: FuzzInput| {
     let m = DefaultMetrics;
     let mut now = Duration::from_secs(1);
 
-    for op in input.ops.into_iter().take(48) {
+    for (step, op) in input.ops.into_iter().take(48).enumerate() {
         now += Duration::from_millis(50);
         let items = ds.all_items();
 
@@ -482,24 +603,22 @@ fuzz_target!(|input: FuzzInput| {
                 }
             }
             FuzzOp::SwapNodes(a, b) if items.len() >= 2 => {
-                if let (Some(la), Some(lb)) = (
-                    ds.item_location(items[usize::from(a) % items.len()]),
-                    ds.item_location(items[usize::from(b) % items.len()]),
-                ) {
-                    let _ = ds.swap_nodes(la.node, lb.node);
+                let left = items[usize::from(a) % items.len()];
+                let right = items[usize::from(b) % items.len()];
+                let left_loc = ds.item_location(left).unwrap();
+                let right_loc = ds.item_location(right).unwrap();
+                if ds.swap_nodes(left_loc.node, right_loc.node).is_ok() {
+                    if left_loc.tab_index.is_none() {
+                        allowed_bare.insert(left);
+                    }
+                    if right_loc.tab_index.is_none() {
+                        allowed_bare.insert(right);
+                    }
                 }
             }
-            FuzzOp::DockAtRootEdge(i, side) if items.len() > 1 => {
-                let pick = items[usize::from(i) % items.len()];
-                if let Some(loc) = ds.item_location(pick) {
-                    let src = if loc.tab_index.is_some() {
-                        DragSource::Tab {
-                            tabs: loc.node,
-                            key: TabKey::Item(pick),
-                        }
-                    } else {
-                        DragSource::Pane(loc.node)
-                    };
+            FuzzOp::DockAtRootEdge(source, side) if items.len() > 1 => {
+                if let Some((_, src)) = pick_source(&ds, &items, source, bounds, dir) {
+                    allow_explicit_pane(&ds, src, &mut allowed_bare);
                     let _ = ds.dock_source_at_root_edge(src, MAIN_ROOT, side_from_u8(side));
                 }
             }
@@ -508,8 +627,15 @@ fuzz_target!(|input: FuzzInput| {
                     let _ = ds.zoom(loc.surface, ZoomTarget::Node(loc.node));
                 }
             }
-            FuzzOp::Unzoom => {
-                let _ = ds.unzoom(MAIN_SURFACE);
+            FuzzOp::Unzoom(index) => {
+                let zoomed: Vec<_> = ds
+                    .surfaces()
+                    .into_iter()
+                    .filter(|&surface| ds.zoomed(surface).is_some())
+                    .collect();
+                if let Some(surface) = pick(&zoomed, index) {
+                    ds.unzoom(surface).unwrap();
+                }
             }
             FuzzOp::SetEdgeDock {
                 side,
@@ -680,7 +806,7 @@ fuzz_target!(|input: FuzzInput| {
                 }
             }
             FuzzOp::InteractiveDrag {
-                item,
+                source,
                 tx,
                 ty,
                 shift,
@@ -691,127 +817,118 @@ fuzz_target!(|input: FuzzInput| {
                 samples,
                 commit,
             } if items.len() > 1 => {
-                let pick = items[usize::from(item) % items.len()];
-                if let Some(loc) = ds.item_location(pick) {
-                    let src = if loc.tab_index.is_some() {
-                        DragSource::Tab {
-                            tabs: loc.node,
-                            key: TabKey::Item(pick),
-                        }
-                    } else {
-                        DragSource::Pane(loc.node)
-                    };
-                    if ds
+                if let Some((_, src)) = pick_source(&ds, &items, source, bounds, dir)
+                    && ds
                         .begin_drag(src, LogicalPoint::ZERO, Some((320.0, 220.0)))
                         .is_ok()
-                    {
-                        let lx = f64::from(tx % 1400) - 100.0;
-                        let ly = f64::from(ty % 900) - 80.0;
-                        let local_pt = LogicalPoint::new(lx, ly).ok();
-                        let tab_slot = if use_tab_slot {
-                            ds.solve(MAIN_SURFACE, bounds, dir, &m).ok().and_then(|s| {
-                                let t = s.all_tabs().next()?;
-                                let inactive = t
-                                    .members
-                                    .iter()
-                                    .find(|mem| mem.visible && Some(mem.key) != t.selected)
-                                    .map(|mem| mem.key);
-                                Some(TabDropSlot {
-                                    surface: MAIN_SURFACE,
-                                    tabs_node: t.node,
-                                    index: t.members.len(),
-                                    hovered_tab: inactive,
-                                })
+                {
+                    let lx = f64::from(tx % 1400) - 100.0;
+                    let ly = f64::from(ty % 900) - 80.0;
+                    let local_pt = LogicalPoint::new(lx, ly).ok();
+                    let tab_slot = if use_tab_slot {
+                        ds.solve(MAIN_SURFACE, bounds, dir, &m).ok().and_then(|s| {
+                            let t = s.all_tabs().next()?;
+                            let inactive = t
+                                .members
+                                .iter()
+                                .find(|mem| mem.visible && Some(mem.key) != t.selected)
+                                .map(|mem| mem.key);
+                            Some(TabDropSlot {
+                                surface: MAIN_SURFACE,
+                                tabs_node: t.node,
+                                index: t.members.len(),
+                                hovered_tab: inactive,
                             })
-                        } else {
-                            None
-                        };
-                        // Drains from earlier structural commands must not be interpreted as preview effects.
-                        ds.drain_effects();
-                        let mut preview = PreviewOracle::default();
-                        let mut update = DragUpdate {
-                            surface: Some(MAIN_SURFACE),
-                            local_pos: local_pt,
-                            surface_bounds: Some(bounds),
-                            direction: dir,
-                            tab_slot,
-                            modifiers: DragModifiers {
-                                suppress_docking: shift,
-                                preserve_group_as_layout_tab: alt,
-                            },
-                            now,
-                            desktop: None,
-                        };
-                        let surfaces = ds.surfaces();
-                        // Guarantee tear-off, mixed-DPI boundary traversal and sampling drop-out coverage
-                        // on desktop gestures, then let the arbitrary tail explore their interleavings.
-                        let mut observations = Vec::new();
-                        if use_desktop {
-                            observations.extend([
-                                (-1800.0, -580.0, false, true),
-                                (-1550.0, -150.0, false, true),
-                                (lx, ly, false, false),
-                            ]);
-                        }
-                        observations.push((lx, ly, over_foreign, use_desktop));
-                        observations.extend(samples.into_iter().take(12).map(
-                            |(x, y, foreign, use_desktop)| {
-                                (
-                                    f64::from(x) % 3500.0,
-                                    f64::from(y) % 1800.0,
-                                    foreign,
-                                    use_desktop,
-                                )
-                            },
-                        ));
-                        for (x, y, foreign, use_desktop) in observations {
-                            update.now += Duration::from_millis(16);
-                            update.desktop = use_desktop.then(|| {
-                                desktop_input(&surfaces, PhysicalPoint::new(x, y).unwrap(), foreign)
-                            });
-                            if let Some(desktop) = &update.desktop {
-                                update.surface = desktop.hovered_surface;
-                                update.local_pos = desktop.hovered_local_pos;
-                                update.surface_bounds = desktop
-                                    .hovered_surface
-                                    .and_then(|id| desktop.viewport(id).map(|v| v.logical_bounds));
-                            } else {
-                                update.surface = Some(MAIN_SURFACE);
-                                update.local_pos = LogicalPoint::new(x, y).ok();
-                                update.surface_bounds = Some(bounds);
-                            }
-                            let status = ds.update_drag(&update, &m);
-                            let effects = ds.drain_effects();
-                            if let Ok(status) = status {
-                                assert_eq!(status.effects, effects);
-                                preview.observe(&ds, effects);
-                                let native =
-                                    matches!(status.target, Some(DragTarget::NativeTearOff { .. }));
-                                assert_eq!(preview.visible, native);
-                                if !use_desktop {
-                                    assert!(
-                                        !preview.visible,
-                                        "desktop preview leaked into local fallback"
-                                    );
-                                }
-                            } else {
-                                preview.observe(&ds, effects);
-                            }
-                            assert_eq!(
-                                ds.all_items().into_iter().collect::<BTreeSet<_>>(),
-                                expected_items
-                            );
-                        }
-                        let _ = ds.poll_timers(update.now.saturating_add(Duration::from_secs(1)));
-                        if commit {
-                            let _ = ds.commit_drag();
-                        } else {
-                            assert!(ds.cancel_drag());
-                        }
-                        let effects = ds.drain_effects();
-                        preview.observe(&ds, effects);
-                        preview.finish(&ds);
+                        })
+                    } else {
+                        None
+                    };
+                    // Drains from earlier structural commands must not be interpreted as preview effects.
+                    ds.drain_effects();
+                    let mut preview = PreviewOracle::default();
+                    let mut update = DragUpdate {
+                        surface: Some(MAIN_SURFACE),
+                        local_pos: local_pt,
+                        surface_bounds: Some(bounds),
+                        direction: dir,
+                        tab_slot,
+                        modifiers: DragModifiers {
+                            suppress_docking: shift,
+                            preserve_group_as_layout_tab: alt,
+                        },
+                        now,
+                        desktop: None,
+                    };
+                    let surfaces = ds.surfaces();
+                    // Guarantee tear-off, mixed-DPI boundary traversal and sampling drop-out coverage
+                    // on desktop gestures, then let the arbitrary tail explore their interleavings.
+                    let mut observations = Vec::new();
+                    if use_desktop {
+                        observations.extend([
+                            (-1800.0, -580.0, false, true),
+                            (-1550.0, -150.0, false, true),
+                            (lx, ly, false, false),
+                        ]);
                     }
+                    observations.push((lx, ly, over_foreign, use_desktop));
+                    observations.extend(samples.into_iter().take(12).map(
+                        |(x, y, foreign, use_desktop)| {
+                            (
+                                f64::from(x) % 3500.0,
+                                f64::from(y) % 1800.0,
+                                foreign,
+                                use_desktop,
+                            )
+                        },
+                    ));
+                    for (x, y, foreign, use_desktop) in observations {
+                        update.now += Duration::from_millis(16);
+                        update.desktop = use_desktop.then(|| {
+                            desktop_input(&surfaces, PhysicalPoint::new(x, y).unwrap(), foreign)
+                        });
+                        if let Some(desktop) = &update.desktop {
+                            update.surface = desktop.hovered_surface;
+                            update.local_pos = desktop.hovered_local_pos;
+                            update.surface_bounds = desktop
+                                .hovered_surface
+                                .and_then(|id| desktop.viewport(id).map(|v| v.logical_bounds));
+                        } else {
+                            update.surface = Some(MAIN_SURFACE);
+                            update.local_pos = LogicalPoint::new(x, y).ok();
+                            update.surface_bounds = Some(bounds);
+                        }
+                        let status = ds.update_drag(&update, &m);
+                        let effects = ds.drain_effects();
+                        if let Ok(status) = status {
+                            assert_eq!(status.effects, effects);
+                            preview.observe(&ds, effects);
+                            let native =
+                                matches!(status.target, Some(DragTarget::NativeTearOff { .. }));
+                            assert_eq!(preview.visible, native);
+                            if !use_desktop {
+                                assert!(
+                                    !preview.visible,
+                                    "desktop preview leaked into local fallback"
+                                );
+                            }
+                        } else {
+                            preview.observe(&ds, effects);
+                        }
+                        assert_eq!(
+                            ds.all_items().into_iter().collect::<BTreeSet<_>>(),
+                            expected_items
+                        );
+                    }
+                    let _ = ds.poll_timers(update.now.saturating_add(Duration::from_secs(1)));
+                    if commit {
+                        allow_explicit_pane(&ds, src, &mut allowed_bare);
+                        let _ = ds.commit_drag();
+                    } else {
+                        assert!(ds.cancel_drag());
+                    }
+                    let effects = ds.drain_effects();
+                    preview.observe(&ds, effects);
+                    preview.finish(&ds);
                 }
             }
             FuzzOp::ExternalDrag {
@@ -844,25 +961,10 @@ fuzz_target!(|input: FuzzInput| {
                 let _ = commit;
                 let _ = ds.clear_external_drag();
             }
-            FuzzOp::FloatSource(i) if items.len() > 1 => {
-                let pick = items[usize::from(i) % items.len()];
-                if let Some(loc) = ds.item_location(pick)
-                    && loc.root == MAIN_ROOT
-                {
-                    let src = if loc.tab_index.is_some() {
-                        DragSource::Tab {
-                            tabs: loc.node,
-                            key: TabKey::Item(pick),
-                        }
-                    } else {
-                        DragSource::Pane(loc.node)
-                    };
-                    let _ = ds.float_source(
-                        src,
-                        MAIN_SURFACE,
-                        LogicalRect::new(40.0, 40.0, 320.0, 220.0).expect("r"),
-                        None,
-                    );
+            FuzzOp::FloatSource(source) if items.len() > 1 => {
+                if let Some((MAIN_SURFACE, src)) = pick_source(&ds, &items, source, bounds, dir) {
+                    allow_explicit_pane(&ds, src, &mut allowed_bare);
+                    let _ = ds.float_source(src, MAIN_SURFACE, float_bounds, None);
                 }
             }
             FuzzOp::MoveOrResizeFloat {
@@ -905,20 +1007,11 @@ fuzz_target!(|input: FuzzInput| {
                     }
                 }
             }
-            FuzzOp::PopOut(i) if items.len() > 1 => {
-                let pick = items[usize::from(i) % items.len()];
-                if let Some(loc) = ds.item_location(pick)
-                    && loc.surface == MAIN_SURFACE
+            FuzzOp::PopOut(source) if items.len() > 1 => {
+                if let Some((MAIN_SURFACE, src)) = pick_source(&ds, &items, source, bounds, dir)
                     && ds.surfaces().len() < 4
                 {
-                    let src = if loc.tab_index.is_some() {
-                        DragSource::Tab {
-                            tabs: loc.node,
-                            key: TabKey::Item(pick),
-                        }
-                    } else {
-                        DragSource::Pane(loc.node)
-                    };
+                    allow_explicit_pane(&ds, src, &mut allowed_bare);
                     let _ = ds.pop_out(
                         src,
                         Some(PhysicalRect::new(100.0, 100.0, 480.0, 320.0).expect("pr")),
@@ -950,6 +1043,28 @@ fuzz_target!(|input: FuzzInput| {
                     {
                         let _ = ds.dock_back(pop, loc.node, zone_from_u8(zone));
                     }
+                }
+            }
+            FuzzOp::DockBackToPrimary(index) => {
+                let popouts: Vec<_> = ds
+                    .surfaces()
+                    .into_iter()
+                    .filter(|&surface| ds.surface_kind(surface) == Some(SurfaceKind::PopOut))
+                    .collect();
+                if let Some(surface) = pick(&popouts, index) {
+                    let _ = ds.dock_back_to_primary(surface);
+                }
+            }
+            FuzzOp::DockFloatingBack(index) => {
+                if let Some(id) = pick(&ds.contained_floatings(MAIN_SURFACE), index) {
+                    let _ = ds.dock_floating_back(MAIN_SURFACE, id, None);
+                }
+            }
+            FuzzOp::SplitTab(source, zone) => {
+                if let Some((_, DragSource::Tab { tabs, key })) =
+                    pick_source(&ds, &items, source, bounds, dir)
+                {
+                    let _ = ds.split_tab(tabs, key, zone_from_u8(zone % 4 + 1));
                 }
             }
             FuzzOp::RequestClose { scope_kind, pick } if items.len() > 1 => {
@@ -1026,7 +1141,7 @@ fuzz_target!(|input: FuzzInput| {
                     };
                 }
                 let solved = ds
-                    .solve_frame(
+                    .solve_frame_animated(
                         MAIN_SURFACE,
                         frame_bounds,
                         dir,
@@ -1037,7 +1152,7 @@ fuzz_target!(|input: FuzzInput| {
                             preference: MotionPreference::Full,
                         }),
                     )
-                    .expect("solve_frame");
+                    .expect("solve_frame_animated");
                 for pane in solved.all_panes() {
                     assert!(
                         pane.layout_bounds.x().is_finite() && pane.layout_bounds.y().is_finite()
@@ -1051,6 +1166,7 @@ fuzz_target!(|input: FuzzInput| {
         }
 
         // Verify ALL workspace invariants & reference oracle after EVERY SINGLE step!
+        assert_interactive_chrome(&ds, &mut allowed_bare, step);
         assert_workspace_invariants(&ds, &expected_items, bounds, dir);
         // A settled solve, including overlays, is identical to a static solve. Use a clone
         // so checking this invariant does not discard the state machine's running trajectories.
@@ -1059,7 +1175,7 @@ fuzz_target!(|input: FuzzInput| {
         for surface in settled.surfaces() {
             let expected = settled.solve(surface, bounds, dir, &m).unwrap();
             let actual = settled
-                .solve_frame(
+                .solve_frame_animated(
                     surface,
                     bounds,
                     dir,
