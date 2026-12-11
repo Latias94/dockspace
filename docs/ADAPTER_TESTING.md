@@ -21,6 +21,24 @@ Four reference adapters live in this repository:
 | Focus & close | `DockEffect::FocusItem`, `ClosePlan` / `CloseToken` with per-item generation checks | Focus the target panel's focus handle, execute confirmation hooks outside workspace borrows (zero re-entrancy), and respect merged panel + policy capabilities |
 | Multi-window | `DockEffect::{OpenSurface, CloseSurface, CreateProvisionalSurface, MoveSurface, UpdateSurfacePlacement, SetSurfaceVisible, SetSurfacePassthrough}` | Idempotent `OpenSurface` per `SurfaceId`, startup opening of restored pop-out surfaces, `UpdateSurfacePlacement`/`MoveSurface` repositioning of live pop-outs with off-screen monitor work-area clamping, failure & unexpected-close recovery back to the primary surface (zero orphaned surfaces), live-borrowed `WindowHandle<'_>` calls, and cleanup on actual window destruction (`on_window_closed`) |
 
+## Four-layer verification pyramid
+
+To prevent crash-only or model-only tests from missing real desktop UX regressions (such as trapped bare panes after dragging a nested layout tab, unreachable floating titlebars after viewport shrink shocks, or occluded drag guides), this repository enforces four complementary test layers:
+
+1. **Layer 1 — Stateful core property & operability oracle** (`crates/dockspace/tests/proptests.rs`):
+   - Drives random sequences of splits, drags (explicitly covering `TabKey::Layout(_)` as well as `TabKey::Item(_)`), floats, pop-outs, dock-backs, swaps, zooms, and reloads.
+   - Asserts not only memory/tree validity, but also **Interactive Operability**: no item with `Tabs` or `Floating` chrome may degrade into an un-tabbed bare `Pane` outside a `Floating` frame unless explicitly moved via low-level bare-pane APIs.
+2. **Layer 2 — Real flagship workbench chaos** (`crates/dockspace/tests/workbench_chaos.rs`):
+   - Exercises real production workbench topologies (bare-pane nested `Compare Split` layout tabs + 2x2 shared-track `Grid` + collapsible `EdgeDock`s + contained floating frames + central anchors) across LTR/RTL and multi-seed chaos sequences (`1,440` steps) with Schema v4 persistence round-trips.
+3. **Layer 3 — Real-event Semantic UI Monkey & UX journeys per desktop adapter**:
+   - `crates/gpui_dockspace/tests/ui_monkey.rs` (`#[gpui::test]` + `VisualTestContext`, 360 LTR/RTL monkey steps + 3 deterministic journeys)
+   - `crates/gpui_kit_dockspace/tests/ui_monkey.rs` (`#[gpui_kit::test]` on both `gpui-pre` and `gpui-fast`, 360 LTR/RTL monkey steps + 3 deterministic journeys)
+   - `crates/egui_dockspace/tests/ui_monkey.rs` (`egui::Context::run_ui` + `RawInput`, 500 LTR/RTL monkey steps + 3 deterministic journeys + strict deregistered-item `PaneViewer`)
+   - Dynamically discovers live hit targets from each solved frame (tabs, close buttons, overflow strips, splitters, 4-way junctions, floating titlebars, local compass buttons, outer-root pills, context menus, collapsed EdgeDock rails) and enforces a **Universal Per-Step UX Invariant Oracle**: zero stuck gestures, zero trapped bare panes, protected/dirty item integrity, live visible focus validity, reachable floating titlebars, non-overlapping unoccluded drag guides, and replayable `(seed, direction, step)` transcripts.
+   - Any bug uncovered by a Monkey seed must be fixed in adapter/core source code with its failing seed kept permanently — never by weakening invariants.
+4. **Layer 4 — Live OS / multi-window & cross-platform verification**:
+   - Real Win32 DWM titlebar/viewport smoke, headless Linux/Wasm target checks, and real Apple Silicon macOS compilation and test execution.
+
 ## Required verification journeys
 
 Every production adapter should verify the following end-to-end journeys using real toolkit event dispatch (not only model-only assertions):
@@ -51,20 +69,28 @@ Every production adapter should verify the following end-to-end journeys using r
 ## Running the test suites
 
 ```sh
-# Core engine (unit, audit/consumer regressions, proptest invariants), chrome solver, and OS bridge
-cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+# Core engine (unit, audit/consumer regressions, proptests, workbench_chaos), chrome solver, and OS bridge
+cargo nextest run --locked -p dockspace -p dockspace_chrome -p dockspace_os --all-features
 
-# Flagship GPUI adapter on default gpui-pre backend
-cargo nextest run -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview,test-support
+# Standalone GPUI 0.3 adapter (integration + Semantic UI Monkey suite)
+cargo nextest run --locked -p gpui_dockspace
+cargo nextest run --locked -p gpui_dockspace --test ui_monkey
 
-# Flagship GPUI adapter on gpui-fast backend
-cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
+# Flagship gpui-kit adapter on default gpui-pre backend (integration + Semantic UI Monkey suite)
+cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview
+cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --test ui_monkey
 
-# Official egui 0.38 adapter (full features & minimal no-default-features)
-cargo nextest run -p egui_dockspace --all-features
-cargo nextest run -p egui_dockspace --no-default-features
+# Flagship gpui-kit adapter on gpui-fast backend (integration + Semantic UI Monkey suite)
+cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview
+cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview --test ui_monkey
 
-# Independent Ratatui TUI adapter integration tests & headless smoke
-cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
-cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
+# Official egui 0.38 adapter (full features, no-default-features, and Semantic UI Monkey suite)
+cargo nextest run --locked -p egui_dockspace --all-features
+cargo nextest run --locked -p egui_dockspace --all-features --test ui_monkey
+cargo nextest run --locked -p egui_dockspace --no-default-features
+
+# Standalone desktop & TUI demos
+cargo nextest run --locked --manifest-path integration/gpui-demo/Cargo.toml
+cargo nextest run --locked --manifest-path integration/ratatui-demo/Cargo.toml
+cargo run --locked --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```
