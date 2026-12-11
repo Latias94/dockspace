@@ -730,13 +730,25 @@ impl eframe::App for WorkbenchApp {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let automated_exit = self.screenshot_saved.load(Ordering::Acquire)
+            || self
+                .exit_after_ms
+                .is_some_and(|ms| self.started_at.elapsed() >= Duration::from_millis(ms));
+        if automated_exit {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                self.workspace.on_primary_viewport_closing(ctx);
+            }
+        } else {
+            self.workspace
+                .handle_primary_viewport_close_request(ctx, &mut self.viewer);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_os = "windows"))]
         let _ = frame;
         let ctx = ui.ctx().clone();
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.workspace.on_primary_viewport_closing(&ctx);
-        }
         if self.scene.is_some() && self.frames < 6 {
             ctx.request_repaint();
         }
@@ -744,7 +756,6 @@ impl eframe::App for WorkbenchApp {
         // Capture screenshot if requested via `--screenshot <path.png>`.
         if let Some(path) = self.screenshot_path.clone() {
             if self.screenshot_saved.load(Ordering::Acquire) {
-                self.workspace.on_primary_viewport_closing(&ctx);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else if !self.screenshot_requested && self.frames >= 6 {
                 self.screenshot_requested = true;
@@ -764,7 +775,6 @@ impl eframe::App for WorkbenchApp {
         if let Some(limit_ms) = self.exit_after_ms
             && self.started_at.elapsed() >= Duration::from_millis(limit_ms)
         {
-            self.workspace.on_primary_viewport_closing(&ctx);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 

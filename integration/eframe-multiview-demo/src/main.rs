@@ -1,7 +1,7 @@
 //! Live OS tear-off & cross-window docking demo over `eframe 0.38` + `egui_dockspace`.
 //!
 //! Requires `patches/eframe-0.38-viewport-handles.patch`, which adds
-//! `eframe::Frame::viewport_window(egui::ViewportId) -> Option<Arc<winit::window::Window>>`.
+//! `eframe::Frame::with_viewport_window` for scoped access to live viewport windows.
 //! See `README.md` in this directory for one-command setup via `scripts/apply_eframe_patch.py`.
 
 #![forbid(unsafe_code)]
@@ -22,7 +22,7 @@ const ITEM_EDITOR_B: ItemId = ItemId::const_new::<3>();
 const ITEM_INSPECTOR: ItemId = ItemId::const_new::<4>();
 const ITEM_LOG: ItemId = ItemId::const_new::<5>();
 
-/// Bridges patched `eframe::Frame::viewport_window` directly to `egui_dockspace::NativeViewportHandles`.
+/// Bridges patched `eframe::Frame::with_viewport_window` directly to `egui_dockspace::NativeViewportHandles`.
 struct PatchedEframeHandles<'a>(&'a eframe::Frame);
 
 impl NativeViewportHandles for PatchedEframeHandles<'_> {
@@ -31,9 +31,9 @@ impl NativeViewportHandles for PatchedEframeHandles<'_> {
         viewport: ViewportId,
         f: impl FnOnce(WindowHandle<'_>) -> R,
     ) -> Option<R> {
-        let window = self.0.viewport_window(viewport)?;
-        let handle = window.window_handle().ok()?;
-        Some(f(handle))
+        self.0
+            .with_viewport_window(viewport, |window| window.window_handle().ok().map(f))
+            .flatten()
     }
 }
 
@@ -120,10 +120,12 @@ impl MultiviewApp {
 }
 
 impl eframe::App for MultiviewApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.workspace
+            .handle_primary_viewport_close_request(ctx, &mut self.viewer);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if ui.ctx().input(|input| input.viewport().close_requested()) {
-            self.workspace.on_primary_viewport_closing(ui.ctx());
-        }
         let handles = PatchedEframeHandles(frame);
         egui::Panel::top("multiview_bar").show(ui, |ui| {
             ui.horizontal(|ui| {

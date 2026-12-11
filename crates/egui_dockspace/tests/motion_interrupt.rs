@@ -3,6 +3,8 @@
 #![cfg(feature = "motion")]
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -558,8 +560,9 @@ impl Harness {
     }
 
     fn title_grab(&self, id: FloatingId) -> Pos2 {
-        let title = self.floating(id).title_bounds;
-        self.hit_point(title_grab_band(title), Some(id), |_| true)
+        let grip = support::floating_title_grip(self.floating(id), self.ws.direction())
+            .expect("visible floating titlebar");
+        self.hit_point(grip, Some(id), |_| true)
             .expect("exposed floating titlebar label")
     }
 
@@ -817,16 +820,6 @@ impl Harness {
     }
 }
 
-fn title_grab_band(title: LogicalRect) -> LogicalRect {
-    // Reserve space for all four possible titlebar actions and avoid resize handles.
-    bounds(
-        title.x(),
-        title.y() + 7.0_f64.min(title.height() * 0.25),
-        (title.width() - 80.0).max(24.0_f64.min(title.width())),
-        (title.height() - 14.0).max(title.height() * 0.5),
-    )
-}
-
 fn assert_rects(rects: impl IntoIterator<Item = LogicalRect>) {
     for rect in rects {
         assert!(
@@ -933,9 +926,9 @@ fn assert_geometry(layout: &SurfaceLayout) {
             .chain(floating.resize_edges.iter().map(|edge| edge.hit_bounds)),
         );
         let title = floating.title_bounds;
-        let visible = title_grab_band(title)
+        let visible = title
             .intersect(layout.bounds)
-            .expect("floating label inside viewport");
+            .expect("floating titlebar inside viewport");
         assert!(
             visible.width() >= 24.0_f64.min(title.width()).min(layout.bounds.width() * 0.5) - 0.01
                 && title.intersect(layout.bounds).unwrap().height() >= title.height() - 0.01,
@@ -1097,6 +1090,28 @@ fn middle_click_keeps_the_pressed_tab_during_drawer_motion() {
                 "middle-click lost its pressed tab"
             );
             assert!(h.ws.dockspace().is_item_open(TERMINAL));
+        });
+    }
+}
+
+#[test]
+fn regression_double_click_keeps_the_pressed_tab_during_drawer_motion() {
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        replay(0xd0c1, direction, |h| {
+            let tab = h.tab(PROBLEMS);
+            h.primary(tab.pos);
+            h.press(tab.pos, PointerButton::Primary, Modifiers::NONE);
+            h.ws.dockspace_mut()
+                .set_edge_dock_size(MAIN_SURFACE, DockSide::Bottom, 280.0)
+                .unwrap();
+            h.idle(8);
+            h.assert_moving();
+            assert_eq!(h.strip(tab.node).hit_test(h.local(tab.pos)), None);
+            h.release(tab.pos, PointerButton::Primary, Modifiers::NONE);
+            assert_eq!(
+                h.ws.dockspace().zoomed(MAIN_SURFACE),
+                Some(ZoomTarget::Node(tab.node))
+            );
         });
     }
 }
