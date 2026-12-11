@@ -769,6 +769,7 @@ impl eframe::App for WorkbenchApp {
         }
 
         // Top toolbar.
+        let previous_theme = self.light_theme;
         egui::Panel::top("workbench_toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("dockspace v0.4.0").strong());
@@ -882,6 +883,11 @@ impl eframe::App for WorkbenchApp {
                 });
             });
         });
+        if self.light_theme != previous_theme {
+            // The root Ui was created before the toolbar changed the context theme.
+            // Match the style that immediate child viewports will use this pass.
+            ui.set_style(ctx.style_of(ctx.theme()));
+        }
 
         // Deferred ClosePolicy::Confirm banner.
         let pending_first = self
