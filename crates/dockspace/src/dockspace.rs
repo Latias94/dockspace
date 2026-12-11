@@ -18,10 +18,10 @@ use crate::ids::{
 };
 use crate::interaction::{
     ActiveDrag, DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
-    DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
+    DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
     can_drop_into_tab_gap, can_float_source, can_split_root, clamp_floating_bounds,
-    drag_local_sample, resolve_surface_drop, step_active_drag, to_external_target,
-    update_dwell_timer,
+    collect_source_items, constrain_floating_position, drag_local_sample, resolve_surface_drop,
+    step_active_drag, to_external_target, update_dwell_timer,
 };
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, SolvedOverlay, SurfaceLayout, solve_surface,
@@ -612,6 +612,19 @@ impl Dockspace {
     fn record_frame(&mut self, layout: &SurfaceLayout) {
         self.last_surface_bounds
             .insert(layout.surface, layout.bounds);
+        let viewport = DragViewport::from(layout);
+        if let Some(drag) = &mut self.active_drag
+            && drag
+                .viewport
+                .is_some_and(|old| old.surface == viewport.surface && old != viewport)
+        {
+            drag.clear_target();
+        }
+        if self.external_drag.as_ref().is_some_and(|drag| {
+            drag.viewport.surface == viewport.surface && drag.viewport != viewport
+        }) {
+            self.external_drag = None;
+        }
         self.prune_dwell_timers(Some(layout));
     }
 
@@ -639,12 +652,13 @@ impl Dockspace {
     }
 
     fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
+        let viewport = DragViewport::from(layout);
         let (mut overlay, dwell) = if let Some(drag) = &self.active_drag
-            && drag.hovered_surface == Some(layout.surface)
+            && drag.viewport == Some(viewport)
         {
             (drag.overlay.clone(), self.live_drag_dwell())
         } else if let Some(ext) = &self.external_drag
-            && ext.surface == layout.surface
+            && ext.viewport == viewport
         {
             (ext.overlay.clone(), self.live_external_dwell())
         } else {
@@ -716,6 +730,9 @@ impl Dockspace {
         emit_focus: bool,
     ) -> Result<bool, DockError> {
         let changed = self.tree.select_tab(tabs_node, key)?;
+        if changed {
+            self.restore_blank_zoom_for_node(tabs_node);
+        }
         if emit_focus
             && let Some(item) = self.active_tab_item(key)
             && let Some(loc) = self.tree.item_location(item)
@@ -751,6 +768,9 @@ impl Dockspace {
     pub fn activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
         let changed = self.tree.activate_item(item)?;
         if let Some(loc) = self.tree.item_location(item) {
+            if changed {
+                self.restore_blank_zoom_for_node(loc.node);
+            }
             self.effects.push(DockEffect::FocusItem {
                 surface: loc.surface,
                 item,
@@ -761,6 +781,16 @@ impl Dockspace {
             self.bump_layout_version();
         }
         Ok(changed)
+    }
+
+    fn restore_blank_zoom_for_node(&mut self, node: NodeId) {
+        if let Some((surface, _)) = self.tree.find_surface_and_root_of_node(node)
+            && self
+                .zoomed(surface)
+                .is_some_and(|target| !self.tree.zoom_target_is_valid(surface, target))
+        {
+            self.clear_zoom(surface);
+        }
     }
 
     /// Reveals a hidden item, activates its enclosing tabs or edge dock, and requests focus.
@@ -813,7 +843,8 @@ impl Dockspace {
 
     /// Moves a tab beside its current container in the given split direction and requests focus.
     /// Both containers stay in the same root. Invalid moves leave the workspace untouched.
-    /// If the source container was zoomed, the same edit exits zoom to reveal the new split.
+    /// If the source container or one of its descendants was zoomed, the same edit exits zoom
+    /// to reveal the new split.
     pub fn split_tab(
         &mut self,
         tabs_node: NodeId,
@@ -831,19 +862,16 @@ impl Dockspace {
             key,
         };
         let focus_item = self.active_tab_item(key);
-        let mut staged = self.stage_source_move_into_node(source, tabs_node, zone, None, true)?;
-        let unzoomed = staged.surfaces.get_mut(&surface).is_some_and(|surface| {
-            surface
-                .zoomed
-                .take_if(|zoom| *zoom == ZoomTarget::Node(tabs_node))
-                .is_some()
-        });
-        self.commit_structural_edit(staged);
-        if unzoomed {
-            self.events.push(DockEvent::ZoomChanged {
-                surface,
-                target: None,
-            });
+        let staged = self.stage_source_move_into_node(source, tabs_node, zone, None, true)?;
+        let zoomed_node = match self.zoomed(surface) {
+            Some(ZoomTarget::Node(node)) => Some(node),
+            Some(ZoomTarget::Item(item)) => self.item_location(item).map(|loc| loc.node),
+            _ => None,
+        };
+        if zoomed_node.is_some_and(|node| self.tree.node_contains_node(tabs_node, node)) {
+            self.commit_dock_edit_revealing_payload(staged, surface, focus_item.as_slice())?;
+        } else {
+            self.commit_structural_edit(staged);
         }
         self.bump_layout_version();
         if let Some(item) = focus_item {
@@ -953,7 +981,22 @@ impl Dockspace {
         let (payload_node, title) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
         staged.dock_node_at_root_edge(payload_node, title, target_root, side, wrap_pane)?;
-        self.commit_structural_edit(staged);
+        let exit_zoom = staged
+            .surfaces
+            .values()
+            .find(|surface| {
+                surface
+                    .zoomed
+                    .is_some_and(|target| target != ZoomTarget::Root(target_root))
+                    && WorkspaceTree::surface_roots(surface).any(|root| root == target_root)
+            })
+            .map(|surface| surface.id);
+        if let Some(surface) = exit_zoom {
+            let moved_items = collect_source_items(&self.tree, source);
+            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
+        } else {
+            self.commit_structural_edit(staged);
+        }
         self.bump_layout_version();
         Ok(())
     }
@@ -1025,7 +1068,7 @@ impl Dockspace {
         };
         let floating =
             staged.install_floating(surface, placed, bounds, title.or(extracted_title))?;
-        self.commit_structural_edit(staged);
+        self.commit_dock_edit_revealing_payload(staged, surface, &[])?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
@@ -1155,6 +1198,7 @@ impl Dockspace {
         }
         dock.open = !dock.open;
         let open = dock.open;
+        self.discard_drop_target(surface);
         self.events.push(DockEvent::EdgeDockToggled {
             surface,
             side,
@@ -1207,6 +1251,7 @@ impl Dockspace {
             extent.clamp(dock.min_size, m)
         });
         dock.size = clamped;
+        self.discard_drop_target(surface);
         self.bump_layout_version();
         Ok(())
     }
@@ -1255,6 +1300,7 @@ impl Dockspace {
             .ok_or(DockError::UnknownSurface(surface))?;
         if surf.zoomed != Some(target) {
             surf.zoomed = Some(target);
+            self.discard_drop_target(surface);
             self.events.push(DockEvent::ZoomChanged {
                 surface,
                 target: Some(target),
@@ -1267,19 +1313,27 @@ impl Dockspace {
     /// Exits temporary zoom on `surface`.
     pub fn unzoom(&mut self, surface: SurfaceId) -> Result<bool, DockError> {
         self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        if surf.zoomed.take().is_some() {
+        let changed = self.clear_zoom(surface);
+        if changed {
+            self.bump_layout_version();
+        }
+        Ok(changed)
+    }
+
+    fn clear_zoom(&mut self, surface: SurfaceId) -> bool {
+        let changed = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .is_some_and(|s| s.zoomed.take().is_some());
+        if changed {
+            self.discard_drop_target(surface);
             self.events.push(DockEvent::ZoomChanged {
                 surface,
                 target: None,
             });
-            self.bump_layout_version();
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        changed
     }
 
     /// Toggles zoom for `target` on `surface`.
@@ -1318,6 +1372,7 @@ impl Dockspace {
         }
         let item = surf.contained.remove(idx);
         surf.contained.push(item);
+        self.discard_drop_target(surface);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
@@ -1344,6 +1399,7 @@ impl Dockspace {
             self.cancel_resize();
         }
         self.write_floating_bounds(surface, floating, bounds);
+        self.discard_drop_target(surface);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
@@ -1479,7 +1535,7 @@ impl Dockspace {
             .get(&float_root)
             .ok_or(DockError::UnknownRoot(float_root))?
             .node;
-        let target = if let Some((node, zone)) = target {
+        let (destination, target) = if let Some((node, zone)) = target {
             let (destination, root) = self
                 .tree
                 .find_surface_and_root_of_node(node)
@@ -1491,11 +1547,11 @@ impl Dockspace {
                 ));
             }
             self.validate_dock_target(source, node, zone)?;
-            Some((node, zone))
+            (destination, Some((node, zone)))
         } else {
-            self.preferred_main_dock_target(source, surface)?
+            (surface, self.preferred_main_dock_target(source, surface)?)
         };
-        self.dock_payload_back(payload_node, surface, target)
+        self.dock_payload_back(payload_node, destination, target)
     }
 
     /// Recovers all roots from a failed pop-out to the primary surface and retires the pop-out.
@@ -1897,6 +1953,7 @@ impl Dockspace {
         let initial_bounds = self
             .floating_bounds(surface, floating)
             .ok_or(DockError::UnknownFloating(floating))?;
+        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingMove {
@@ -1904,6 +1961,7 @@ impl Dockspace {
             floating,
             origin,
             initial_bounds,
+            initial_displayed_bounds,
         });
         Ok(())
     }
@@ -1923,6 +1981,7 @@ impl Dockspace {
         let initial_bounds = self
             .floating_bounds(surface, floating)
             .ok_or(DockError::UnknownFloating(floating))?;
+        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingResize {
@@ -1931,6 +1990,7 @@ impl Dockspace {
             edge,
             origin,
             initial_bounds,
+            initial_displayed_bounds,
         });
         Ok(())
     }
@@ -2039,11 +2099,12 @@ impl Dockspace {
                 surface,
                 floating,
                 origin,
-                initial_bounds,
+                initial_displayed_bounds,
+                ..
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
-                initial_bounds
+                initial_displayed_bounds
                     .translate(dx, dy)
                     .map_err(DockError::from)
                     .and_then(|bounds| self.clamped_floating_bounds(*surface, bounds))
@@ -2054,12 +2115,13 @@ impl Dockspace {
                 floating,
                 edge,
                 origin,
-                initial_bounds,
+                initial_displayed_bounds,
+                ..
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
                 compute_floating_resized_bounds(
-                    *initial_bounds,
+                    *initial_displayed_bounds,
                     *edge,
                     dx,
                     dy,
@@ -2184,7 +2246,7 @@ impl Dockspace {
             source,
             grab_offset,
             floating_size: size,
-            hovered_surface: Some(source_surface),
+            viewport: None,
             modifiers: DragModifiers::default(),
             target: None,
             overlay: SolvedOverlay {
@@ -2291,7 +2353,7 @@ impl Dockspace {
     fn live_drag_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
         let drag = self.active_drag.as_ref()?;
         let timer = drag.dwell?;
-        let surface = drag.hovered_surface?;
+        let surface = drag.viewport?.surface;
         (!drag.modifiers.suppress_docking
             && drag.overlay.drop_allowed
             && can_drag_source(&self.tree, &self.policy, drag.source)
@@ -2302,8 +2364,9 @@ impl Dockspace {
     fn live_external_dwell(&self) -> Option<(SurfaceId, DwellTimer)> {
         let drag = self.external_drag.as_ref()?;
         let timer = drag.dwell?;
-        (drag.overlay.drop_allowed && self.dwell_target_is_valid(drag.surface, timer, None))
-            .then_some((drag.surface, timer))
+        let surface = drag.viewport.surface;
+        (drag.overlay.drop_allowed && self.dwell_target_is_valid(surface, timer, None))
+            .then_some((surface, timer))
     }
 
     fn dwell_target_is_valid(
@@ -2472,6 +2535,21 @@ impl Dockspace {
         true
     }
 
+    fn discard_drop_target(&mut self, surface: SurfaceId) {
+        if let Some(drag) = &mut self.active_drag
+            && drag.viewport.is_some_and(|v| v.surface == surface)
+        {
+            drag.clear_target();
+        }
+        if self
+            .external_drag
+            .as_ref()
+            .is_some_and(|drag| drag.viewport.surface == surface)
+        {
+            self.external_drag = None;
+        }
+    }
+
     /// Queries 5-way `DropGuides` & dwell-to-activate-tab for an external data drag (`AnyDrag`),
     /// without mutating workspace topology.
     #[allow(clippy::too_many_arguments)]
@@ -2514,7 +2592,7 @@ impl Dockspace {
         let external_target = target.and_then(to_external_target);
         overlay.is_external_drag = true;
         self.external_drag = Some(ExternalDragState {
-            surface,
+            viewport: DragViewport::from(&layout),
             target: external_target,
             overlay: overlay.clone(),
             dwell,
@@ -2614,6 +2692,43 @@ impl Dockspace {
         let report = staged.normalize();
         self.commit_tree(staged);
         self.emit_normalize_report(report);
+    }
+
+    fn commit_dock_edit_revealing_payload(
+        &mut self,
+        mut staged: WorkspaceTree,
+        surface: SurfaceId,
+        moved_items: &[ItemId],
+    ) -> Result<(), DockError> {
+        let unzoomed = staged
+            .surfaces
+            .get_mut(&surface)
+            .is_some_and(|target| target.zoomed.take().is_some());
+        let report = staged.normalize();
+        let mut visible = None;
+        for &item in moved_items {
+            if let Some(loc) = staged.item_location(item) {
+                if loc.active {
+                    visible = None;
+                    break;
+                }
+                if loc.visible && visible.is_none() {
+                    visible = Some(item);
+                }
+            }
+        }
+        if let Some(item) = visible {
+            staged.activate_item(item)?;
+        }
+        self.commit_tree(staged);
+        self.emit_normalize_report(report);
+        if unzoomed {
+            self.events.push(DockEvent::ZoomChanged {
+                surface,
+                target: None,
+            });
+        }
+        Ok(())
     }
 
     fn stage_item_insertion(
@@ -2730,6 +2845,8 @@ impl Dockspace {
         target: Option<(NodeId, DropZone)>,
     ) -> Result<(), DockError> {
         let mut staged = self.committed_tree_clone();
+        let mut moved_items = Vec::new();
+        staged.collect_node_items(payload, &mut moved_items);
         let root_title = staged
             .roots
             .values()
@@ -2742,9 +2859,21 @@ impl Dockspace {
             let placed = staged.ensure_dockable_split_child(payload, root_title.clone())?;
             staged.install_main_root(destination, placed, root_title)?;
         }
-        self.commit_structural_edit(staged);
+        self.commit_dock_edit_revealing_payload(staged, destination, &moved_items)?;
         self.bump_layout_version();
         Ok(())
+    }
+
+    fn displayed_floating_bounds(
+        &self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+    ) -> Result<LogicalRect, DockError> {
+        constrain_floating_position(
+            bounds,
+            self.last_surface_bounds.get(&surface).copied(),
+            &self.config,
+        )
     }
 
     fn clamped_floating_bounds(
@@ -2844,7 +2973,17 @@ impl Dockspace {
         self.validate_node_drop(surface, node)?;
         self.validate_dock_target(source, node, zone)?;
         let staged = self.stage_source_move_into_node(source, node, zone, index, merge_tabs)?;
-        self.commit_structural_edit(staged);
+        let exit_zoom = match self.zoomed(surface) {
+            Some(ZoomTarget::Item(_)) => true,
+            Some(ZoomTarget::Node(target)) => target == node && zone != DropZone::Center,
+            _ => false,
+        };
+        if exit_zoom {
+            let moved_items = collect_source_items(&self.tree, source);
+            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
+        } else {
+            self.commit_structural_edit(staged);
+        }
         self.bump_layout_version();
         Ok(DragCommitOutcome::Docked)
     }
@@ -3094,6 +3233,7 @@ impl Dockspace {
         #[cfg(feature = "multiview")]
         if let Some(prov) = drag.provisional {
             self.tree.surfaces.remove(&prov.surface);
+            self.last_surface_bounds.remove(&prov.surface);
             #[cfg(feature = "motion")]
             self.settle_surface_motion(prov.surface);
             self.effects.push(DockEffect::CloseSurface {

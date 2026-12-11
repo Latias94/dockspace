@@ -106,6 +106,7 @@ pub(crate) enum ActiveResize {
         floating: FloatingId,
         origin: LogicalPoint,
         initial_bounds: LogicalRect,
+        initial_displayed_bounds: LogicalRect,
     },
     FloatingResize {
         surface: SurfaceId,
@@ -113,6 +114,7 @@ pub(crate) enum ActiveResize {
         edge: ResizeEdge,
         origin: LogicalPoint,
         initial_bounds: LogicalRect,
+        initial_displayed_bounds: LogicalRect,
     },
 }
 

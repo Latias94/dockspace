@@ -738,6 +738,8 @@ impl DockDocument {
 /// Normalizes positive finite track weights to sum to `1.0` rounded to 6 decimal places,
 /// returning an empty `Vec` (omitted in JSON) when all weights are uniform.
 fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
+    const UNITS: usize = 1_000_000;
+
     if weights.len() <= 1 {
         return Vec::new();
     }
@@ -755,10 +757,35 @@ fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
     {
         return Vec::new();
     }
-    weights
+    if weights.len() > UNITS {
+        // There are too many tracks to represent all of them with positive millionths.
+        return weights.to_vec();
+    }
+
+    // Round cumulative shares so the encoded tracks add up to exactly one. Rounding each
+    // weight independently can change the proportions on every save/restore cycle.
+    let mut prefix = 0.0;
+    let mut assigned = 0;
+    let saved: Vec<_> = weights
         .iter()
-        .map(|w| ((w / sum) * 1_000_000.0).round().max(1.0) / 1_000_000.0)
-        .collect()
+        .enumerate()
+        .map(|(index, w)| {
+            prefix += w / sum;
+            let remaining = weights.len() - index - 1;
+            let boundary = if remaining == 0 {
+                UNITS
+            } else {
+                ((prefix * UNITS as f64).round() as usize).clamp(assigned + 1, UNITS - remaining)
+            };
+            let share = boundary - assigned;
+            assigned = boundary;
+            share as f64 / UNITS as f64
+        })
+        .collect();
+    if saved.iter().all(|w| w.to_bits() == saved[0].to_bits()) {
+        return Vec::new();
+    }
+    saved
 }
 
 fn validate_positive_weights(weights: &[f64]) -> Result<(), DockError> {

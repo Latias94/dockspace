@@ -204,7 +204,9 @@ impl SolvedTabStrip {
                 0.0
             }
         };
+        let avail_w = header_bounds.width();
         let visible_members = members.iter().enumerate().filter(|(_, m)| m.visible);
+        let lone_tab = visible_members.clone().take(2).count() == 1;
         let mut next_start = 0.0;
         let tab_spans: Vec<TabSpan> = visible_members
             .clone()
@@ -213,6 +215,8 @@ impl SolvedTabStrip {
                 let closable = closable(m);
                 let close_w = close_slot_width(closable);
                 let width = (text_w + horizontal_padding + close_w).clamp(min_width, max_width);
+                // A lone tab has no overflow controls. Keep its trailing close button reachable.
+                let width = if lone_tab { width.min(avail_w) } else { width };
                 let span = TabSpan {
                     key: m.key,
                     ordinal,
@@ -230,7 +234,6 @@ impl SolvedTabStrip {
             .map_or(0.0, |span| (span.start + span.width).min(f64::MAX));
         let overflows = content_width > header_bounds.width() + 0.5 && tab_spans.len() > 1;
 
-        let avail_w = header_bounds.width().max(0.0);
         let btn_w = nonnegative_finite(config.overflow_button_extent);
         let full_controls_w = btn_w * 3.0 + spacing * 3.0;
         // Only enable dual scroll buttons when a meaningful slice of tab strip remains visible.

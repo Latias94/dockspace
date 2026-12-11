@@ -1886,6 +1886,7 @@ fn solve_floating(
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
 ) -> Result<SolvedFloating, DockError> {
+    let outer = crate::interaction::constrain_floating_position(outer, Some(bounds), config)?;
     let clip = outer.clamp_to(bounds);
     let border = config.floating_border_width.max(0.0);
     let inner = LogicalRect::new(
@@ -1996,7 +1997,7 @@ fn build_solved_edge_dock(
                     hit,
                 )?,
             };
-            Some(handle)
+            handle.intersect(surface_bounds)
         };
 
     let collapsed_strip_bounds =
