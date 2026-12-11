@@ -443,11 +443,13 @@ pub trait DockChromeSkin: 'static {
     fn render_empty_central(
         &self,
         _surface: SurfaceId,
-        _tabs: &SolvedTabs,
+        tabs: &SolvedTabs,
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         div()
+            .id(("dockspace-empty-central", tabs.node.get()))
+            .test_support()
             .size_full()
             .flex()
             .items_center()
