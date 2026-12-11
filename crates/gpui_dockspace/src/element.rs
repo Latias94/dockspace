@@ -723,23 +723,39 @@ impl Painter<'_> {
                 );
             }
         }
-        let title_rect = self.header_content(floating.title_bounds, buttons.len() + status.len());
+        let control_count = buttons.len() + status.len();
+        let mut header = floating.title_bounds;
+        let mut grip = self.header_content(header, control_count);
+        if let Some(visible) = header.intersect(clip)
+            && grip.intersect(visible).is_none_or(|area| {
+                area.width()
+                    < self
+                        .header_content(visible, control_count)
+                        .width()
+                        .min(24.0)
+            })
+        {
+            // A frame can be clipped on the side that holds its controls, especially in RTL.
+            // Keep the drag area and controls in the visible title without moving the frame.
+            header = visible;
+            grip = self.header_content(header, control_count);
+        }
         self.draw(
             self.skin.render_title_bar(
                 title,
                 floating.is_frontmost,
                 self.direction,
-                px((floating.title_bounds.width() - title_rect.width()) as f32),
+                px((header.width() - grip.width()) as f32),
                 self.theme,
             ),
-            floating.title_bounds,
+            header,
             clip,
         );
-        if let Some(rect) = title_rect.intersect(clip) {
+        if let Some(rect) = grip.intersect(clip) {
             self.resize_hit(ResizeControl::FloatingMove(floating.id), rect);
         }
         self.header_controls(
-            floating.title_bounds,
+            header,
             clip,
             status,
             buttons,
