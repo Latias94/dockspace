@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dockspace::{
-    Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution,
-    CloseScope, CloseToken, ContainerChromeKind, ContainerChromeQuery, DesktopDragInput,
-    DockEffect, DockError, DockEvent, DockLayout, DockPolicy, DockSide, DockSurface, Dockspace,
-    DragModifiers, DragSource, DragUpdate, DropGuideButton, DropZone, ExternalDropTarget,
-    FloatingChromeQuery, FloatingId, GuideClusterScope, ItemId, LayoutConfig, LayoutDirection,
-    LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, PhysicalRect,
-    ResizeEdge, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter,
-    SolvedTabs, SolvedTree, SplitterAdjustment, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot,
-    TabKey, ViewportPlacement, ViewportWindowState, ZoomTarget,
+    ActiveResizeTarget, Axis, ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy,
+    CloseResolution, CloseScope, CloseToken, ContainerChromeKind, ContainerChromeQuery,
+    DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, DockSide,
+    DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, DropGuideButton, DropZone,
+    ExternalDropTarget, FloatingChromeQuery, FloatingId, GuideClusterScope, ItemId, LayoutConfig,
+    LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, MAIN_SURFACE, NodeId, PaneSizing,
+    PhysicalRect, ResizeEdge, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay,
+    SolvedSplitter, SolvedTabs, SolvedTree, SplitterAdjustment, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabDropSlot, TabKey, ViewportPlacement, ViewportWindowState, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -525,6 +525,12 @@ impl EguiDockWorkspace {
     #[must_use]
     pub const fn docking_with_shift(&self) -> bool {
         self.docking_with_shift
+    }
+
+    /// Returns whether a workspace gesture is armed or in progress, including external drags.
+    #[must_use]
+    pub const fn has_active_gesture(&self) -> bool {
+        !matches!(self.gesture, Gesture::Idle) || self.dockspace.has_active_gesture()
     }
 
     /// Configures the cascade when the host confirms closing the primary viewport.
@@ -2111,7 +2117,57 @@ impl EguiDockWorkspace {
             self.dockspace
                 .solve_frame(surface, bounds, self.direction, &metrics)
         };
-        solved.ok()
+        let solved = solved.ok()?;
+        if self.keep_floating_titlebars_reachable(&solved) {
+            // Bounds changes from the host must agree with both the painted and hit-tested
+            // float positions in this frame. Settle motion so the grab area is usable now.
+            return self
+                .dockspace
+                .solve_frame(surface, bounds, self.direction, &metrics)
+                .ok();
+        }
+        Some(solved)
+    }
+
+    fn keep_floating_titlebars_reachable(&mut self, layout: &SurfaceLayout) -> bool {
+        let surface = layout.bounds;
+        let moving = match self.dockspace.active_resize_target() {
+            Some(ActiveResizeTarget::Floating { surface, floating })
+                if surface == layout.surface =>
+            {
+                Some(floating)
+            }
+            _ => None,
+        };
+        let mut changed = false;
+        for floating in &layout.contained {
+            // The core owns bounds for a float under direct manipulation until release.
+            if moving == Some(floating.id) {
+                continue;
+            }
+            let title = floating.title_bounds;
+            let outer = floating.outer_bounds;
+            let left_inset = title.x() - outer.x();
+            let top_inset = title.y() - outer.y();
+            let grab_width = 24.0_f64.min(title.width()).min(surface.width() * 0.5);
+            // At most four controls occupy the trailing side of a contained titlebar.
+            let label_width =
+                (title.width() - 4.0 * f64::from(ACTION_BUTTON_WIDTH)).max(grab_width);
+            let min_x = surface.x() - left_inset - (label_width - grab_width);
+            let max_x = (surface.max().x() - left_inset - grab_width).max(min_x);
+            let max_y = (surface.max().y() - top_inset - title.height()).max(surface.y());
+            let x = outer.x().clamp(min_x, max_x);
+            let y = outer.y().clamp(surface.y(), max_y);
+            if ((x - outer.x()).abs() > 0.01 || (y - outer.y()).abs() > 0.01)
+                && let Ok(bounds) = LogicalRect::new(x, y, outer.width(), outer.height())
+            {
+                changed |= self
+                    .dockspace
+                    .set_floating_bounds(layout.surface, floating.id, bounds)
+                    .is_ok();
+            }
+        }
+        changed
     }
 
     fn prepare_surface(
@@ -2127,13 +2183,28 @@ impl EguiDockWorkspace {
         }
         let surface = solved.surface;
         self.sync_floating_layers(solved, ui);
-        self.last_layouts.insert(surface, solved.clone());
+        let previous = self.last_layouts.insert(surface, solved.clone());
+        let previous_selection: BTreeMap<_, _> = previous
+            .iter()
+            .flat_map(SurfaceLayout::all_tabs)
+            .filter_map(|tabs| tabs.selected.map(|key| (tabs.node, key)))
+            .collect();
         self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
         let mut bars = BTreeMap::new();
         for tabs in solved.all_tabs() {
             let Some(header) = tabs.header_bounds else {
                 continue;
             };
+            if let Some(selected) = tabs.selected
+                && previous.is_some()
+                && previous_selection.get(&tabs.node) != Some(&selected)
+            {
+                // A center drop, dock back, or close may select a different tab without an
+                // explicit selection command. Reveal it before preparing the new tab strip.
+                self.pending_tab_reveals
+                    .entry((surface, tabs.node))
+                    .or_insert(selected);
+            }
             let collapsible = collapsible_drawer(solved, tabs);
             let bar = self.prepare_tab_bar(surface, tabs, header, collapsible, ui, style, viewer);
             if self
@@ -3593,21 +3664,51 @@ impl EguiDockWorkspace {
     ) {
         let logical_bounds = logical_bounds(avail);
 
-        let pointer_over_junction = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|p| {
+        let pointer = ui
+            .ctx()
+            .input(|input| input.pointer.interact_pos())
+            .map(|pointer| to_local_point(pointer, avail));
+        let pointer_over_junction = pointer.is_some_and(|point| {
             junctions
                 .iter()
-                .any(|j| j.operable && to_egui_rect(j.hit_bounds, avail).contains(p))
+                .any(|j| j.operable && j.hit_bounds.contains(point))
         });
-        for splitter in splitters {
+        let nearest_splitter = |point| {
+            splitters
+                .iter()
+                .rev()
+                .filter(|splitter| splitter.operable && splitter.hit_bounds.contains(point))
+                .min_by(|left, right| {
+                    left.draw_bounds
+                        .distance_to_point(point)
+                        .total_cmp(&right.draw_bounds.distance_to_point(point))
+                })
+        };
+        // Expanded hitboxes can overlap when nested dividers nearly line up. egui gives the
+        // last overlapping widget priority, so register the closest divider last.
+        let nearest = pointer
+            .filter(|_| !pointer_over_junction)
+            .and_then(nearest_splitter);
+        let nearest_id = nearest.map(|splitter| splitter.id);
+        // egui hit-tests the previous frame. Keep widgets registered when the pointer is
+        // elsewhere so a move and press in the same input batch can still hit a divider.
+        let allows_interaction = allows_workspace_interaction(ui);
+        for splitter in splitters
+            .iter()
+            .filter(|splitter| Some(splitter.id) != nearest_id)
+            .chain(nearest)
+        {
             let id = self.widget_id(("splitter", surface, floating_owner, splitter.id));
             let response =
-                (!occluded && splitter.operable && !self.gesture.blocks_widgets()).then(|| {
-                    ui.interact(
-                        to_egui_rect(splitter.hit_bounds, avail),
-                        id,
-                        Sense::click_and_drag(),
-                    )
-                });
+                (allows_interaction && splitter.operable && !self.gesture.blocks_widgets())
+                    .then(|| {
+                        ui.interact(
+                            to_egui_rect(splitter.hit_bounds, avail),
+                            id,
+                            Sense::click_and_drag(),
+                        )
+                    })
+                    .filter(|_| !occluded);
             let cursor = splitter_cursor(splitter.axis);
             let highlight = self.divider_highlight(
                 surface,
@@ -3627,10 +3728,11 @@ impl EguiDockWorkspace {
                 .as_ref()
                 .is_some_and(egui::Response::double_clicked)
             {
+                let target = pointer.and_then(nearest_splitter).unwrap_or(splitter);
                 let metrics = ViewerMetrics { viewer, style };
                 let _ = self.dockspace.adjust_splitter(
                     surface,
-                    splitter.id,
+                    target.id,
                     SplitterAdjustment::Equalize { all: false },
                     logical_bounds,
                     self.direction,
@@ -3641,12 +3743,13 @@ impl EguiDockWorkspace {
                 .as_ref()
                 .and_then(|resp| resize_drag_points(resp, avail))
             {
+                let target = nearest_splitter(start_local).unwrap_or(splitter);
                 let metrics = ViewerMetrics { viewer, style };
                 if self
                     .dockspace
                     .begin_splitter_resize(
                         surface,
-                        splitter.id,
+                        target.id,
                         start_local,
                         logical_bounds,
                         self.direction,
@@ -3658,8 +3761,13 @@ impl EguiDockWorkspace {
                     self.gesture = Gesture::Resize {
                         surface,
                         moving: None,
-                        cursor,
-                        divider: Some(id),
+                        cursor: splitter_cursor(target.axis),
+                        divider: Some(self.widget_id((
+                            "splitter",
+                            surface,
+                            floating_owner,
+                            target.id,
+                        ))),
                     };
                     self.drain_core_outputs();
                 }
@@ -3673,8 +3781,9 @@ impl EguiDockWorkspace {
             }
             let r = to_egui_rect(junction.hit_bounds, avail);
             let id = self.widget_id(("junction", surface, floating_owner, &junction.id));
-            let response = (!occluded && !self.gesture.blocks_widgets())
-                .then(|| ui.interact(r, id, Sense::click_and_drag()));
+            let response = (allows_interaction && !self.gesture.blocks_widgets())
+                .then(|| ui.interact(r, id, Sense::click_and_drag()))
+                .filter(|_| !occluded);
             if let Some(length) = self.divider_highlight(
                 surface,
                 id,
