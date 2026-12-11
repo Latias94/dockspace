@@ -11,8 +11,8 @@ use dockspace::{
     CloseScope, CloseToken, DesktopDragInput, DockEvent, DockLayout, DockNode, DockPolicy,
     DockRoot, DockSide, DockSurface, Dockspace, DragSource, EdgeDockSpec, FloatingId, FloatingSpec,
     GridShape, ItemId, ItemPolicyRule, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
-    MAIN_SURFACE, NodeId, PhysicalPoint, PhysicalRect, RootId, SurfaceId, SurfaceLayout, TabKey,
-    ViewportPlacement, ZoomTarget,
+    MAIN_SURFACE, NodeId, PhysicalPoint, PhysicalRect, ResizeEdge, RootId, SurfaceId,
+    SurfaceLayout, TabKey, ViewportPlacement, ZoomTarget,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementInputHandler,
@@ -1911,6 +1911,161 @@ fn floating_frames_occlude_main_and_keep_internal_splitters_interactive(cx: &mut
     );
 }
 
+#[gpui::test]
+fn fractional_floating_border_paints_above_content_and_preserves_input(cx: &mut TestAppContext) {
+    struct BorderSkin {
+        width: Rc<Cell<Option<Pixels>>>,
+        show_border: bool,
+    }
+
+    impl DockChromeSkin for BorderSkin {
+        fn render_floating_border(
+            &self,
+            floating: &dockspace::SolvedFloating,
+            border_width: Pixels,
+            theme: DockTheme,
+        ) -> Option<AnyElement> {
+            self.width.set(Some(border_width));
+            if self.show_border {
+                DefaultGpuiDockSkin.render_floating_border(floating, border_width, theme)
+            } else {
+                None
+            }
+        }
+    }
+
+    let bounds = rect(123.35, 87.65, 305.4, 138.7);
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A])).with_floating(
+        FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(B)),
+            bounds,
+        ),
+    )])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (pane, _) = work.panel(B, "Floating panel");
+    let width = Rc::new(Cell::new(None));
+    let set_border = |work: &mut Fixture, show_border| {
+        width.set(None);
+        work.update(|ws, _, cx| {
+            ws.set_skin(
+                BorderSkin {
+                    width: width.clone(),
+                    show_border,
+                },
+                cx,
+            );
+        });
+        work.frame();
+        assert_eq!(width.get(), Some(px(1.0)));
+    };
+    set_border(&mut work, true);
+
+    for scale in [1.25, 1.5, 1.75] {
+        work.ui.simulate_scale_factor_change(scale);
+        work.frame();
+        let floating = work.layout().contained.remove(0);
+        assert_eq!(floating.outer_bounds, bounds);
+        assert_eq!(width.replace(None), Some(px(1.0)));
+        work.ui.update(|window, cx| {
+            let theme = work.ws.read(cx).theme();
+            let border_color = theme.accent.opacity(0.65);
+            let quads = window.painted_quads();
+            for (inner, fill) in [
+                (floating.title_bounds, theme.chrome),
+                (floating.content_bounds, theme.surface),
+            ] {
+                let sample =
+                    point(px((inner.max().x() - 1.0) as f32), center(inner).y).scale(scale);
+                let covers = |quad: &gpui::Quad| {
+                    quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+                };
+                let fill_index = quads
+                    .iter()
+                    .rposition(|quad| covers(quad) && quad.background == fill.into())
+                    .unwrap();
+                let border_index = quads
+                    .iter()
+                    .rposition(|quad| {
+                        covers(quad)
+                            && quad.border_color == border_color
+                            && quad.background.is_transparent()
+                    })
+                    .unwrap();
+                assert!(
+                    border_index > fill_index,
+                    "floating border at scale {scale}"
+                );
+            }
+        });
+    }
+
+    set_border(&mut work, false);
+    work.ui.update(|window, cx| {
+        let accent = work.ws.read(cx).theme().accent.opacity(0.65);
+        assert!(
+            !window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.border_color == accent)
+        );
+    });
+    set_border(&mut work, true);
+
+    let body = center(work.layout().contained[0].content_bounds);
+    work.click(body);
+    work.ui
+        .update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+
+    for edge in ResizeEdge::ALL {
+        let floating = work.layout().contained.remove(0);
+        let slot = floating
+            .resize_edges
+            .iter()
+            .find(|slot| slot.edge == edge)
+            .unwrap();
+        let start = center(slot.hit_bounds.intersect(floating.clip_bounds).unwrap());
+        let delta = point(
+            px(if edge.affects_left() { -12.0 } else { 12.0 }),
+            px(if edge.affects_top() { -12.0 } else { 12.0 }),
+        );
+        work.press(start);
+        assert_eq!(
+            work.read(|ws| ws.dockspace().active_resize_target()),
+            Some(ActiveResizeTarget::Floating {
+                surface: MAIN_SURFACE,
+                floating: FLOAT
+            }),
+            "{edge:?}"
+        );
+        work.drag_to(start + delta, Modifiers::none());
+        work.release(start + delta, Modifiers::none());
+        let after = work.layout().contained[0].outer_bounds;
+        let expected_width = floating.outer_bounds.width()
+            + if edge.affects_left() || edge.affects_right() {
+                12.0
+            } else {
+                0.0
+            };
+        let expected_height = floating.outer_bounds.height()
+            + if edge.affects_top() || edge.affects_bottom() {
+                12.0
+            } else {
+                0.0
+            };
+        assert!((after.width() - expected_width).abs() < 0.01, "{edge:?}");
+        assert!((after.height() - expected_height).abs() < 0.01, "{edge:?}");
+    }
+
+    let title = work.layout().contained[0].title_bounds;
+    work.click(point(px((title.max().x() - 13.0) as f32), center(title).y));
+    assert_eq!(
+        work.layout().contained,
+        [] as [dockspace::SolvedFloating; 0]
+    );
+}
+
 fn get_handle(work: &mut Fixture, surface: SurfaceId) -> AnyWindowHandle {
     work.read(|ws| ws.surface_window_handle(surface).expect("opened window"))
 }
@@ -2082,6 +2237,13 @@ fn primary_window_close_blocks_disabled_pop_outs_and_batches_confirmations(
         .with_item_rule(A, confirm.clone())
         .with_item_rule(B, confirm);
     let mut work = Fixture::new(cx, tabs_layout(), policy.clone());
+    let (_, main_panel) = work.panel(A, "Main draft");
+    let (_, pop_panel) = work.panel(B, "Pop-out draft");
+    let notifications = Rc::new(RefCell::new(Vec::new()));
+    work.update(|ws, _, _| {
+        let notifications = notifications.clone();
+        ws.on_close_plan(move |plan, _, _| notifications.borrow_mut().push(plan));
+    });
     let surface = work.pop_out(B);
     work.window
         .update(cx, |_, window, cx| {
@@ -2103,27 +2265,41 @@ fn primary_window_close_blocks_disabled_pop_outs_and_batches_confirmations(
     });
     assert!(!work.ui.simulate_close());
     assert!(work.read(|ws| ws.pending_close_plans().is_empty()));
+    assert!(notifications.borrow().is_empty());
     assert_eq!(cx.windows().len(), 2);
     work.update(|ws, _, cx| ws.edit(cx, |core| *core.policy_mut() = policy));
 
     for decision in [CloseDecision::Veto, CloseDecision::Approve] {
         assert!(!work.ui.simulate_close());
-        let [main_token, pop_token] = work.read(|ws| {
-            let plans = ws.pending_close_plans();
-            assert_eq!(plans.len(), 2);
-            [MAIN_SURFACE, surface].map(|surface| {
-                plans
-                    .iter()
-                    .find(|plan| plan.scope == CloseScope::Surface(surface))
-                    .unwrap()
-                    .pending_items[0]
-                    .token
-            })
+        let plans = work.read(DockWorkspace::pending_close_plans);
+        assert_eq!(plans.len(), 2);
+        let [main_token, pop_token] = [MAIN_SURFACE, surface].map(|surface| {
+            plans
+                .iter()
+                .find(|plan| plan.scope == CloseScope::Surface(surface))
+                .unwrap()
+                .pending_items[0]
+                .token
         });
+        assert_eq!(main_panel.close_requests.take(), [main_token]);
+        assert_eq!(pop_panel.close_requests.take(), [pop_token]);
+        assert_eq!(notifications.take(), plans);
+
+        assert!(!work.ui.simulate_close());
+        assert_eq!(notifications.take(), plans);
+        assert_eq!(work.read(DockWorkspace::pending_close_plans), plans);
         assert!(matches!(
             work.update(|ws, _, cx| ws.resolve_close(main_token, CloseDecision::Approve, cx)),
             CloseResolution::Waiting { remaining: 1, .. }
         ));
+
+        assert!(!work.ui.simulate_close());
+        let remaining = work.read(DockWorkspace::pending_close_plans);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].scope, CloseScope::Surface(surface));
+        assert_eq!(notifications.take(), remaining);
+        assert!(main_panel.close_requests.borrow().is_empty());
+        assert!(pop_panel.close_requests.borrow().is_empty());
         assert_eq!(cx.windows().len(), 2);
         assert!(work.read(|ws| ws.dockspace().is_item_open(A)));
         work.update(|ws, _, cx| {

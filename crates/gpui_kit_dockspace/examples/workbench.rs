@@ -15,8 +15,8 @@ use std::time::Duration;
 #[cfg(feature = "motion")]
 use dockspace::MotionSettings;
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseToken, DockLayout, DockNode, DockPolicy, DockRoot,
-    DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
+    Axis, CloseDecision, ClosePolicy, CloseScope, CloseToken, DockLayout, DockNode, DockPolicy,
+    DockRoot, DockSide, DockSurface, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId,
     ItemPolicyRule, LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing,
     RootAllocation, RootId, TabDecl, TabKey,
 };
@@ -472,8 +472,18 @@ impl WorkbenchShell {
                 ws.register_panel(id, entity, cx);
             });
         }
+        let host = window.window_handle();
+        let shell = cx.weak_entity();
         workspace.update(cx, |ws, cx| {
             let _ = ws.activate_item(editor_main, cx);
+            ws.on_close_plan(move |_, source, cx| {
+                if source.window_handle() == host {
+                    source.activate_window();
+                } else {
+                    let _ = host.update(cx, |_, window, _| window.activate_window());
+                }
+                let _ = shell.update(cx, |_, cx| cx.notify());
+            });
         });
 
         let ws_for_close = workspace.downgrade();
@@ -628,24 +638,46 @@ impl Render for WorkbenchShell {
             let tokens_cancel = tokens;
             let ws_approve = self.workspace.clone();
             let ws_cancel = self.workspace.clone();
-            let label = if queued > 1 {
-                format!(
-                    "Unsaved changes in {count} panel(s) ({queued} pending requests). Close without saving?"
+            let (label, approve_label) = if matches!(plan.scope, CloseScope::Surface(_)) {
+                (
+                    format!("Close window? Unsaved changes in {count} panel(s) will be discarded."),
+                    "Close Window Anyway",
                 )
             } else {
-                format!("Unsaved changes in {count} panel(s). Close without saving?")
+                (
+                    format!("Unsaved changes in {count} panel(s). Close without saving?"),
+                    "Close Anyway",
+                )
+            };
+            let label = if queued > 1 {
+                format!("{label} ({queued} pending requests)")
+            } else {
+                label
             };
             h_flex()
-                .h(px(34.0))
+                .relative()
+                .flex_none()
+                .min_h(px(34.0))
                 .px_3()
+                .py_1()
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .bg(theme.warning.opacity(0.14))
-                .border_b_1()
-                .border_color(theme.warning.opacity(0.45))
+                .bg(theme.warning.opacity(0.20))
+                .border_l_4()
+                .border_color(theme.warning)
                 .child(
                     div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .border_b_1()
+                        .border_color(theme.warning.opacity(0.65)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
                         .text_xs()
                         .font_semibold()
                         .text_color(theme.foreground)
@@ -653,12 +685,13 @@ impl Render for WorkbenchShell {
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .gap_1p5()
                         .child(
                             Button::new("confirm-close-approve")
                                 .danger()
                                 .xsmall()
-                                .label("Close Anyway")
+                                .label(approve_label)
                                 .on_click(move |_, _, cx| {
                                     ws_approve.update(cx, |ws, cx| {
                                         for &token in &tokens_approve {

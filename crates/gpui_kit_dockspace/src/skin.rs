@@ -439,15 +439,23 @@ pub trait DockChromeSkin: 'static {
             .size_full()
             .relative()
             .rounded(theme.radius_lg)
-            .border(ctx.border_width)
-            .border_color(if ctx.floating.is_frontmost {
-                theme.primary.opacity(0.65)
-            } else {
-                theme.border
-            })
             .bg(theme.background)
             .when(theme.shadow, gpui::Styled::shadow_lg)
             .child(content)
+            .when(ctx.border_width > px(0.0), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(theme.radius_lg)
+                        .border(ctx.border_width)
+                        .border_color(if ctx.floating.is_frontmost {
+                            theme.primary.opacity(0.65)
+                        } else {
+                            theme.border
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -2574,9 +2582,9 @@ impl DockChromeSkin for GpuiKitDockSkin {
         let use_shadow = theme.shadow;
         let mut root = v_flex()
             .size_full()
+            .relative()
             .rounded(theme.radius_lg)
-            .border_2()
-            .border_color(accent.opacity(0.92))
+            .p(px(2.0))
             .bg(theme.background.opacity(0.92))
             .when(use_shadow, gpui::Styled::shadow_lg)
             .overflow_hidden()
@@ -2639,6 +2647,14 @@ impl DockChromeSkin for GpuiKitDockSkin {
             );
         }
 
-        root.into_any_element()
+        root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(theme.radius_lg)
+                .border_2()
+                .border_color(accent.opacity(0.92)),
+        )
+        .into_any_element()
     }
 }

@@ -195,16 +195,38 @@ pub trait DockChromeSkin: 'static {
         div()
             .size_full()
             .rounded(self.floating_corner_radius())
-            .border_1()
-            .border_color(if floating.is_frontmost {
-                theme.accent.opacity(0.65)
-            } else {
-                theme.border
-            })
             .bg(theme.surface)
             .when(floating.is_frontmost, Styled::shadow_lg)
             .when(!floating.is_frontmost, Styled::shadow_md)
             .into_any_element()
+    }
+
+    /// Renders the outer border stroke above a contained floating frame's title bar and content.
+    ///
+    /// Painting the border as a transparent overlay after child content prevents fractional
+    /// display-scale pixel snapping from letting opaque title bars or panes cover 1px edges.
+    /// Overrides should keep the element non-interactive.
+    fn render_floating_border(
+        &self,
+        floating: &SolvedFloating,
+        border_width: Pixels,
+        theme: DockTheme,
+    ) -> Option<AnyElement> {
+        if border_width <= px(0.0) {
+            return None;
+        }
+        Some(
+            div()
+                .size_full()
+                .rounded(self.floating_corner_radius())
+                .border(border_width)
+                .border_color(if floating.is_frontmost {
+                    theme.accent.opacity(0.65)
+                } else {
+                    theme.border
+                })
+                .into_any_element(),
+        )
     }
 
     /// Renders the full title band underneath the action buttons.

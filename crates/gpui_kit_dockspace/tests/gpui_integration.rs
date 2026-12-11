@@ -8,11 +8,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken,
+    ActiveResizeTarget, Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken,
     ContainerChromeQuery, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface,
     DropZone, EdgeDockSpec, FloatingChromeQuery, FloatingId, FloatingSpec, ItemId, ItemPolicyRule,
-    LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, RootId, SurfaceId, TabKey,
-    ZoomTarget,
+    LayoutDirection, LogicalRect, MAIN_ROOT, MAIN_SURFACE, PaneSizing, ResizeEdge, RootId,
+    SurfaceId, TabKey, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{ExternalKey, ItemKeyMap, UnknownKeyPolicy};
@@ -38,6 +38,7 @@ struct DemoPanel {
     zoomable: bool,
     dirty: bool,
     defer_close: bool,
+    close_requests: usize,
     last_token: Rc<Cell<Option<CloseToken>>>,
     scroll_hits: Rc<Cell<usize>>,
     key_hits: Rc<Cell<usize>>,
@@ -54,6 +55,7 @@ impl DemoPanel {
             zoomable: true,
             dirty: false,
             defer_close: false,
+            close_requests: 0,
             last_token: Rc::new(Cell::new(None)),
             scroll_hits: Rc::new(Cell::new(0)),
             key_hits: Rc::new(Cell::new(0)),
@@ -122,6 +124,7 @@ impl DockPanel for DemoPanel {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<CloseDecision> {
+        self.close_requests += 1;
         if self.defer_close {
             self.last_token.set(Some(token));
             None
@@ -438,6 +441,7 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
     let primary = ItemId::const_new::<1>();
     let unsaved = ItemId::const_new::<2>();
     let immediate = ItemId::const_new::<3>();
+    let notifications = Rc::new(RefCell::new(Vec::new()));
     let workspace = cx.update(|cx| {
         gpui_kit::init(cx);
         let confirm = ItemPolicyRule {
@@ -453,6 +457,23 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
             cx,
         )
         .unwrap()
+    });
+    let panels = cx.update(|cx| {
+        let panels = ["Main draft", "Pop-out draft"].map(|title| {
+            cx.new(|cx| {
+                let mut panel = DemoPanel::new(title, "Unsaved draft", cx);
+                panel.defer_close = true;
+                panel
+            })
+        });
+        workspace.update(cx, |ws, cx| {
+            for (item, panel) in [primary, unsaved].into_iter().zip(&panels) {
+                ws.register_panel(item, panel.clone(), cx);
+            }
+            let notifications = notifications.clone();
+            ws.on_close_plan(move |plan, _, _| notifications.borrow_mut().push(plan));
+        });
+        panels
     });
     let host = cx.add_window(|window, cx| {
         let close = workspace.downgrade();
@@ -494,21 +515,20 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
     );
     assert!(!ui.simulate_close());
     assert!(cx.read(|cx| workspace.read(cx).pending_close_plans().is_empty()));
+    assert!(notifications.borrow().is_empty());
     assert_eq!(cx.windows().len(), 3);
     set_policy(cx, original);
 
-    let tokens = |cx: &mut TestAppContext| {
-        cx.read(|cx| {
-            let plans = workspace.read(cx).pending_close_plans();
-            assert_eq!(plans.len(), 2);
-            [MAIN_SURFACE, unsaved_surface].map(|surface| {
-                plans
-                    .iter()
-                    .find(|plan| plan.scope == CloseScope::Surface(surface))
-                    .unwrap()
-                    .pending_items[0]
-                    .token
-            })
+    let plans = |cx: &TestAppContext| cx.read(|cx| workspace.read(cx).pending_close_plans());
+    let tokens = |plans: &[dockspace::ClosePlan]| {
+        assert_eq!(plans.len(), 2);
+        [MAIN_SURFACE, unsaved_surface].map(|surface| {
+            plans
+                .iter()
+                .find(|plan| plan.scope == CloseScope::Surface(surface))
+                .unwrap()
+                .pending_items[0]
+                .token
         })
     };
     let resolve = |cx: &mut TestAppContext, token, decision| {
@@ -516,13 +536,32 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
     };
 
     assert!(!ui.simulate_close());
-    let [main_token, pop_token] = tokens(cx);
+    let initial = plans(cx);
+    let [main_token, pop_token] = tokens(&initial);
+    cx.read(|cx| {
+        for (panel, token) in panels.iter().zip([main_token, pop_token]) {
+            assert_eq!(panel.read(cx).last_token.get(), Some(token));
+            assert_eq!(panel.read(cx).close_requests, 1);
+        }
+    });
+    assert_eq!(notifications.take(), initial);
     assert!(!ui.simulate_close());
-    assert_eq!(tokens(cx), [main_token, pop_token]);
+    assert_eq!(notifications.take(), initial);
+    assert_eq!(plans(cx), initial);
     assert!(matches!(
         resolve(cx, main_token, CloseDecision::Approve),
         CloseResolution::Waiting { remaining: 1, .. }
     ));
+    assert!(!ui.simulate_close());
+    let remaining = plans(cx);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].scope, CloseScope::Surface(unsaved_surface));
+    assert_eq!(notifications.take(), remaining);
+    cx.read(|cx| {
+        for panel in &panels {
+            assert_eq!(panel.read(cx).close_requests, 1);
+        }
+    });
     assert!(matches!(
         resolve(cx, pop_token, CloseDecision::Veto),
         CloseResolution::Cancelled { .. }
@@ -540,7 +579,7 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
     });
 
     assert!(!ui.simulate_close());
-    let [main_token, pop_token] = tokens(cx);
+    let [main_token, pop_token] = tokens(&plans(cx));
     assert!(matches!(
         resolve(cx, pop_token, CloseDecision::Approve),
         CloseResolution::Waiting { remaining: 1, .. }
@@ -2473,6 +2512,164 @@ fn floating_internal_splitter_and_title_buttons_work_via_real_mouse_events(
         floats_remaining, 0,
         "clicking floating titlebar Close button must close the floating window"
     );
+}
+
+#[gpui_kit::test]
+fn fractional_floating_frame_border_paints_above_content_and_preserves_input(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let anchor = ItemId::const_new::<1>();
+    let item = ItemId::const_new::<2>();
+    let id = FloatingId::const_new::<1>();
+    let bounds = LogicalRect::new(123.35, 87.65, 305.4, 138.7).unwrap();
+    let (workspace, panel) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([anchor])),
+        )
+        .with_floating(FloatingSpec::new(
+            id,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(item)),
+            bounds,
+        ))])
+        .unwrap();
+        let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+        let panel = cx.new(|cx| DemoPanel::new("Floating panel", "Floating content", cx));
+        workspace.update(cx, |ws, cx| {
+            #[cfg(feature = "motion")]
+            ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+            ws.register_panel(item, panel.clone(), cx);
+        });
+        (workspace, panel)
+    });
+    let host = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        Root::new(view, window, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    let scale = 1.5;
+    cx.simulate_window_scale_factor_change(host.into(), scale);
+    redraw(&mut ui);
+
+    let (origin, body) = ui.update(|window, cx| {
+        let ws = workspace.read(cx);
+        let floating = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+        assert_eq!(floating.outer_bounds, bounds);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        let theme = cx.theme();
+        let border_color = theme.primary.opacity(0.65);
+        let quads = window.painted_quads();
+        for (inner, fill) in [
+            (floating.title_bounds, theme.title_bar),
+            (floating.content_bounds, theme.background),
+        ] {
+            let sample = point(
+                origin.x + px((inner.max().x() - 1.0) as f32),
+                logical_center(inner, origin).y,
+            )
+            .scale(scale);
+            let covers = |quad: &gpui::Quad| {
+                quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+            };
+            let fill_index = quads
+                .iter()
+                .rposition(|quad| covers(quad) && quad.background == fill.into())
+                .unwrap();
+            let border_index = quads
+                .iter()
+                .rposition(|quad| {
+                    covers(quad)
+                        && quad.border_color == border_color
+                        && quad.background.is_transparent()
+                })
+                .unwrap();
+            assert!(border_index > fill_index);
+        }
+        (origin, logical_center(floating.content_bounds, origin))
+    });
+    ui.simulate_click(body, Modifiers::none());
+    ui.update(|window, cx| assert!(panel.read(cx).focus_handle.is_focused(window)));
+
+    let solved = |ui: &mut VisualTestContext| {
+        ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .last_layout(MAIN_SURFACE)
+                .unwrap()
+                .contained[0]
+                .clone()
+        })
+    };
+    let drag = |ui: &mut VisualTestContext, start, end| {
+        ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            ui.update(|_, cx| workspace.read(cx).dockspace().active_resize_target()),
+            Some(ActiveResizeTarget::Floating {
+                surface: MAIN_SURFACE,
+                floating: id
+            })
+        );
+        ui.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        ui.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        redraw(ui);
+    };
+    let grip = control_bounds(&mut ui, ("dockspace-float-drag", id.get())).center();
+    drag(&mut ui, grip, grip + point(px(18.0), px(12.0)));
+    let moved = solved(&mut ui).outer_bounds;
+    assert!((moved.x() - bounds.x() - 18.0).abs() < 0.01);
+    assert!((moved.y() - bounds.y() - 12.0).abs() < 0.01);
+
+    for edge in ResizeEdge::ALL {
+        let floating = solved(&mut ui);
+        let slot = floating
+            .resize_edges
+            .iter()
+            .find(|slot| slot.edge == edge)
+            .unwrap();
+        let start = logical_center(
+            slot.hit_bounds.intersect(floating.clip_bounds).unwrap(),
+            origin,
+        );
+        let delta = point(
+            px(if edge.affects_left() { -12.0 } else { 12.0 }),
+            px(if edge.affects_top() { -12.0 } else { 12.0 }),
+        );
+        drag(&mut ui, start, start + delta);
+        let after = solved(&mut ui).outer_bounds;
+        let expected_width = floating.outer_bounds.width()
+            + if edge.affects_left() || edge.affects_right() {
+                12.0
+            } else {
+                0.0
+            };
+        let expected_height = floating.outer_bounds.height()
+            + if edge.affects_top() || edge.affects_bottom() {
+                12.0
+            } else {
+                0.0
+            };
+        assert!((after.width() - expected_width).abs() < 0.01, "{edge:?}");
+        assert!((after.height() - expected_height).abs() < 0.01, "{edge:?}");
+    }
+
+    let more = control_bounds(&mut ui, ("dockspace-float-more", id.get())).center();
+    ui.simulate_click(more, Modifiers::none());
+    redraw(&mut ui);
+    ui.update(|window, _| assert!(popup_item(window, "Dock into Layout (or Alt+Drag)").is_some()));
+    ui.simulate_keystrokes("escape");
+    redraw(&mut ui);
+    let close = control_bounds(&mut ui, ("dockspace-float-close", id.get())).center();
+    ui.simulate_click(close, Modifiers::none());
+    let remaining = ui.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .contained_floatings(MAIN_SURFACE)
+    });
+    assert_eq!(remaining, [] as [FloatingId; 0]);
 }
 
 #[gpui_kit::test]

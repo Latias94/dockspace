@@ -754,6 +754,19 @@ impl Painter<'_> {
         )
         .unwrap_or(clip);
         self.tree(&floating.tree, body_clip, Some(floating.id), None, overlay);
+        let border_width = px(self
+            .workspace
+            .read(self.cx)
+            .core
+            .config()
+            .floating_border_width
+            .max(0.0) as f32);
+        if let Some(border) = self
+            .skin
+            .render_floating_border(floating, border_width, self.theme)
+        {
+            self.draw(border, floating.outer_bounds, plane);
+        }
         // Corners take priority over edges when their expanded hit regions overlap.
         for edge in floating
             .resize_edges

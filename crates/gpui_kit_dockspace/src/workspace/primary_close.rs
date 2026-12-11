@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dockspace::{
-    CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution, CloseScope, CloseToken,
-    Dockspace, ItemId, SurfaceId,
+    CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseRequestId, CloseResolution,
+    CloseScope, CloseToken, Dockspace, ItemId, SurfaceId,
 };
-use gpui::{AnyWindowHandle, App, Context, Window};
+use gpui::{AnyWindowHandle, App, Context, Entity, Window};
 
 use super::{DockWorkspace, SurfaceInstance};
 
@@ -119,6 +119,7 @@ impl DockWorkspace {
     /// outstanding confirmation keeps every surface open. Resolve approvals through
     /// [`Self::resolve_close`]. After the final approval this gate resumes closing the
     /// primary window automatically. A same-surface prompt is reused when already pending.
+    /// Repeated requests notify the close-plan handler about the remaining confirmations.
     pub fn request_primary_window_close(
         &mut self,
         window: &mut Window,
@@ -134,6 +135,18 @@ impl DockWorkspace {
             self.sync_and_notify(cx);
         }
         if self.primary_close.is_some() {
+            if self.close_plan_handler.is_some() {
+                for plan in self.pending_close_plans() {
+                    let weak = cx.weak_entity();
+                    let request_id = plan.request_id;
+                    window.defer(cx, move |window, cx| {
+                        if let Some(workspace) = weak.upgrade() {
+                            Self::notify_close_plan(&workspace, request_id, window, cx);
+                        }
+                    });
+                }
+            }
+            cx.notify();
             return false;
         }
 
@@ -209,16 +222,25 @@ impl DockWorkspace {
                     workspace.update(cx, |ws, cx| ws.resolve_close(approval.token, decision, cx));
                 }
             }
-            let ws = workspace.read(cx);
-            if let Some(handler) = ws.close_plan_handler.clone()
-                && let Some(plan) = ws
-                    .pending_close_plans()
-                    .into_iter()
-                    .find(|pending| pending.request_id == plan.request_id)
-            {
-                handler(plan, window, cx);
-            }
+            Self::notify_close_plan(&workspace, plan.request_id, window, cx);
         });
+    }
+
+    fn notify_close_plan(
+        workspace: &Entity<Self>,
+        request_id: CloseRequestId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let ws = workspace.read(cx);
+        if let Some(handler) = ws.close_plan_handler.clone()
+            && let Some(plan) = ws
+                .pending_close_plans()
+                .into_iter()
+                .find(|pending| pending.request_id == request_id)
+        {
+            handler(plan, window, cx);
+        }
     }
 
     fn can_close_primary_surfaces(&self, close: &PrimaryClose, cx: &App) -> bool {

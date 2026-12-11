@@ -10,11 +10,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dockspace::{
-    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseToken, DockDocument, DockError,
-    DockEvent, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace,
-    DragSource, DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope,
-    ItemId, ItemKeyMap, ItemPolicyRule, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
-    MAIN_SURFACE, RootId, SurfaceId, TabKey, ZoomTarget,
+    Axis, CloseDecision, ClosePolicy, CloseResolution, CloseScope, CloseToken, DockDocument,
+    DockError, DockEvent, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface,
+    Dockspace, DragSource, DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape,
+    GuideClusterScope, ItemId, ItemKeyMap, ItemPolicyRule, LayoutDirection, LogicalPoint,
+    LogicalRect, MAIN_ROOT, MAIN_SURFACE, RootId, SurfaceId, TabKey, ZoomTarget,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
@@ -148,8 +148,9 @@ impl Workbench {
         let workbench = cx.weak_entity();
         workspace.update(cx, |ws, cx| {
             ws.set_theme(theme.colors(), cx);
+            let workbench_for_errors = workbench.clone();
             ws.on_window_error(move |surface, message, cx| {
-                let _ = workbench.update(cx, |this, cx| {
+                let _ = workbench_for_errors.update(cx, |this, cx| {
                     if this.pending_pop_out == Some(surface) {
                         this.pending_pop_out = None;
                     }
@@ -166,6 +167,7 @@ impl Workbench {
                     return;
                 }
                 if source.window_handle() == host {
+                    source.activate_window();
                     confirmation_focus.focus(source, cx);
                 } else {
                     let _ = host.update(cx, |_, window, cx| {
@@ -173,6 +175,7 @@ impl Workbench {
                         confirmation_focus.focus(window, cx);
                     });
                 }
+                let _ = workbench.update(cx, |_, cx| cx.notify());
             });
             if capture.is_some() {
                 ws.set_motion(None, cx);
@@ -374,12 +377,12 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let theme = ws.theme();
-        let pending_close = ws
-            .pending_close_plans()
-            .into_iter()
-            .flat_map(|plan| plan.pending_items)
-            .find(|approval| approval.item == RUNBOOK)
-            .map(|approval| approval.token);
+        let pending_close = ws.pending_close_plans().into_iter().find_map(|plan| {
+            plan.pending_items
+                .into_iter()
+                .find(|approval| approval.item == RUNBOOK)
+                .map(|approval| (plan.scope, approval.token))
+        });
         let tear_off = if !self.synthetic_tab_drag && ws.supports_live_tear_off(window) {
             "Drag outside to tear off · Shift to float · Alt to redock"
         } else {
@@ -506,10 +509,9 @@ impl Render for Workbench {
                 }
             })
             .child(header)
-            .children(
-                pending_close
-                    .map(|token| close_banner(token, theme, &self.keep_open, &self.discard, cx)),
-            )
+            .children(pending_close.map(|(scope, token)| {
+                close_banner(scope, token, theme, &self.keep_open, &self.discard, cx)
+            }))
             .child(
                 div()
                     .relative()
@@ -567,13 +569,26 @@ fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> State
 }
 
 fn close_banner(
+    scope: CloseScope,
     token: CloseToken,
     theme: DockTheme,
     keep_open: &FocusHandle,
     discard: &FocusHandle,
     cx: &Context<Workbench>,
 ) -> impl IntoElement {
+    let (prompt, approve_label) = if matches!(scope, CloseScope::Surface(_)) {
+        (
+            "Close Relay Workbench? runbook.md has unsaved changes.",
+            "Discard & close window",
+        )
+    } else {
+        (
+            "Discard unsaved changes to runbook.md?",
+            "Discard and close",
+        )
+    };
     div()
+        .relative()
         .flex()
         .flex_none()
         .items_center()
@@ -581,9 +596,9 @@ fn close_banner(
         .gap_3()
         .px_4()
         .py_2()
-        .bg(theme.selected)
-        .border_b_1()
-        .border_color(theme.accent.opacity(0.55))
+        .bg(theme.warning.opacity(0.18))
+        .border_l_4()
+        .border_color(theme.warning)
         .on_key_down(
             cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
@@ -598,32 +613,25 @@ fn close_banner(
         )
         .child(
             div()
-                .flex()
-                .flex_col()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .border_b_1()
+                .border_color(theme.warning.opacity(0.6)),
+        )
+        .child(
+            div()
                 .min_w_0()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.0))
-                        .child("Discard unsaved changes to runbook.md?"),
-                )
-                .child(
-                    div()
-                        .text_color(theme.muted)
-                        .text_size(px(11.0))
-                        .child("The draft will be lost if you close it."),
-                ),
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.0))
+                .child(prompt),
         )
         .child(
             div().flex().flex_none().gap_2().children(
                 [
                     ("keep-open", "Keep open", CloseDecision::Veto, keep_open),
-                    (
-                        "discard",
-                        "Discard and close",
-                        CloseDecision::Approve,
-                        discard,
-                    ),
+                    ("discard", approve_label, CloseDecision::Approve, discard),
                 ]
                 .into_iter()
                 .map(|(id, label, decision, focus)| {
@@ -992,13 +1000,14 @@ mod tests {
 
         for decision in [CloseDecision::Veto, CloseDecision::Approve] {
             assert!(!ui.simulate_close());
+            ui.update(|window, cx| window.draw(cx).clear(cx));
             let token = ui.update(|_, cx| {
                 let ws = workspace.read(cx);
                 let plans = ws.pending_close_plans();
                 let [plan] = plans.as_slice() else {
                     panic!("expected the pop-out close plan");
                 };
-                assert_eq!(plan.scope, dockspace::CloseScope::Surface(surface));
+                assert_eq!(plan.scope, CloseScope::Surface(surface));
                 let [approval] = plan.pending_items.as_slice() else {
                     panic!("expected a runbook confirmation");
                 };
@@ -1007,9 +1016,32 @@ mod tests {
                 approval.token
             });
             main.update(cx, |this, window, cx| {
-                this.command(Command::ResolveClose(token, decision), window, cx);
+                assert!(this.keep_open.is_focused(window));
+                this.discard.focus(window, cx);
+                assert!(this.discard.is_focused(window));
             })
             .unwrap();
+            assert!(!ui.simulate_close());
+            main.update(cx, |this, window, cx| {
+                assert!(this.keep_open.is_focused(window));
+                assert!(this.keep_open.is_rendered(window));
+                let plans = workspace.read(cx).pending_close_plans();
+                assert_eq!(plans.len(), 1);
+                assert_eq!(plans[0].pending_items[0].token, token);
+                if decision == CloseDecision::Approve {
+                    this.discard.focus(window, cx);
+                }
+            })
+            .unwrap();
+            ui.update(|window, cx| window.draw(cx).clear(cx));
+            if decision == CloseDecision::Approve {
+                ui.simulate_keystrokes("enter");
+                ui.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                });
+            } else {
+                ui.simulate_keystrokes("escape");
+            }
             ui.run_until_parked();
             if decision == CloseDecision::Veto {
                 assert_eq!(cx.windows().len(), 2);
