@@ -147,6 +147,37 @@ pub(crate) mod appkit {
 pub(crate) mod x11 {
     use dockspace::{PhysicalRect, PhysicalSize};
 
+    pub(crate) fn window_strut<E>(
+        partial: Option<[u32; 12]>,
+        legacy: impl FnOnce() -> Result<Option<[u32; 4]>, E>,
+    ) -> Result<Option<[u32; 12]>, E> {
+        if partial.is_some() {
+            return Ok(partial);
+        }
+        Ok(legacy()?.map(|[left, right, top, bottom]| {
+            // The legacy form reserves the entire length of each root edge.
+            let end = u32::MAX;
+            [left, right, top, bottom, 0, end, 0, end, 0, end, 0, end]
+        }))
+    }
+
+    pub(crate) fn work_area_offset(desktop: u32) -> Option<u32> {
+        desktop.checked_mul(4)
+    }
+
+    pub(crate) fn parse_work_area([x, y, width, height]: [u32; 4]) -> Option<PhysicalRect> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        PhysicalRect::new(
+            f64::from(x as i32),
+            f64::from(y as i32),
+            f64::from(width),
+            f64::from(height),
+        )
+        .ok()
+    }
+
     pub(crate) fn expand_client_bounds(
         client: PhysicalRect,
         [left, right, top, bottom]: [u32; 4],
@@ -175,15 +206,17 @@ pub(crate) mod x11 {
         )
     }
 
-    /// Insets the output only at root-edge reservations that overlap it. Strut ranges include
-    /// the final pixel, so a reservation ending at x=1279 does not affect an output at x=1280.
+    /// Insets the output at overlapping root-edge reservations. When they leave it unchanged,
+    /// use the desktop-wide work area if it intersects the output.
     pub(crate) fn output_work_area(
         bounds: PhysicalRect,
         root_size: PhysicalSize,
         struts: &[[u32; 12]],
+        work_area: Option<PhysicalRect>,
     ) -> PhysicalRect {
         let (mut left, mut top) = (bounds.x(), bounds.y());
         let (mut right, mut bottom) = (bounds.max().x(), bounds.max().y());
+        // Strut ranges include the final pixel.
         let overlaps = |start: f64, end: f64, range_start: u32, range_end: u32| {
             range_start <= range_end
                 && start < f64::from(range_end) + 1.0
@@ -226,10 +259,28 @@ pub(crate) mod x11 {
                 bottom = bottom.min(root_height - bottom_depth);
             }
         }
+        if let Some(reserved) = nonempty_area(left, top, right, bottom)
+            && reserved != bounds
+        {
+            return reserved;
+        }
+        work_area
+            .and_then(|area| {
+                nonempty_area(
+                    bounds.x().max(area.x()),
+                    bounds.y().max(area.y()),
+                    bounds.max().x().min(area.max().x()),
+                    bounds.max().y().min(area.max().y()),
+                )
+            })
+            .unwrap_or(bounds)
+    }
+
+    fn nonempty_area(left: f64, top: f64, right: f64, bottom: f64) -> Option<PhysicalRect> {
         if right > left && bottom > top {
-            PhysicalRect::new(left, top, right - left, bottom - top).unwrap_or(bounds)
+            PhysicalRect::new(left, top, right - left, bottom - top).ok()
         } else {
-            bounds
+            None
         }
     }
 
@@ -246,11 +297,11 @@ pub(crate) mod x11 {
             let bottom_left_panel = [0, 0, 0, 312, 0, 0, 0, 0, 0, 0, 0, 1279];
             let struts = [top_left_panel, bottom_left_panel];
             assert_eq!(
-                output_work_area(left, root_size, &struts),
+                output_work_area(left, root_size, &struts, None),
                 PhysicalRect::new(0.0, 24.0, 1280.0, 744.0).unwrap(),
             );
-            assert_eq!(output_work_area(right, root_size, &struts), right);
-            assert_eq!(output_work_area(left, root_size, &[]), left);
+            assert_eq!(output_work_area(right, root_size, &struts, None), right);
+            assert_eq!(output_work_area(left, root_size, &[], None), left);
         }
 
         #[test]
@@ -261,12 +312,84 @@ pub(crate) mod x11 {
             let left_panel = [40, 0, 0, 0, 700, 1499, 0, 0, 0, 0, 0, 0];
             let right_panel = [0, 36, 0, 0, 0, 0, 0, 699, 0, 0, 0, 0];
             assert_eq!(
-                output_work_area(upper, root_size, &[left_panel, right_panel]),
+                output_work_area(upper, root_size, &[left_panel, right_panel], None),
                 PhysicalRect::new(0.0, 0.0, 964.0, 700.0).unwrap(),
             );
             assert_eq!(
-                output_work_area(lower, root_size, &[left_panel, right_panel]),
+                output_work_area(lower, root_size, &[left_panel, right_panel], None),
                 PhysicalRect::new(40.0, 700.0, 960.0, 800.0).unwrap(),
+            );
+        }
+
+        #[test]
+        fn partial_strut_wins_even_when_it_explicitly_reserves_nothing() {
+            for partial in [[0; 12], [0, 0, 24, 0, 0, 0, 0, 0, 0, 1279, 0, 0]] {
+                assert_eq!(
+                    window_strut::<()>(Some(partial), || panic!("legacy property queried")),
+                    Ok(Some(partial))
+                );
+            }
+        }
+
+        #[test]
+        fn legacy_struts_reserve_all_four_edges_across_the_root() {
+            let root = PhysicalRect::new(0.0, 0.0, 3000.0, 1100.0).unwrap();
+            let legacy = window_strut(None, || Ok::<_, ()>(Some([10, 20, 30, 40])))
+                .unwrap()
+                .unwrap();
+            let left = PhysicalRect::new(0.0, 0.0, 1000.0, 800.0).unwrap();
+            let right = PhysicalRect::new(1000.0, 0.0, 2000.0, 1100.0).unwrap();
+            assert_eq!(
+                output_work_area(left, root.size(), &[legacy], None),
+                PhysicalRect::new(10.0, 30.0, 990.0, 770.0).unwrap()
+            );
+            assert_eq!(
+                output_work_area(right, root.size(), &[legacy], None),
+                PhysicalRect::new(1000.0, 30.0, 1980.0, 1030.0).unwrap()
+            );
+            assert_eq!(window_strut(None, || Ok::<_, ()>(None)), Ok(None));
+        }
+
+        #[test]
+        fn work_area_fallback_applies_only_to_outputs_untouched_by_struts() {
+            let root = PhysicalRect::new(0.0, 0.0, 3200.0, 1080.0).unwrap();
+            let left = PhysicalRect::new(0.0, 0.0, 1280.0, 800.0).unwrap();
+            let right = PhysicalRect::new(1280.0, 0.0, 1920.0, 1080.0).unwrap();
+            let struts = [[0, 0, 24, 0, 0, 0, 0, 0, 0, 1279, 0, 0]];
+            let wm = parse_work_area([0, 40, 3190, 1010]);
+            assert_eq!(
+                output_work_area(left, root.size(), &struts, wm),
+                PhysicalRect::new(0.0, 24.0, 1280.0, 776.0).unwrap()
+            );
+            assert_eq!(
+                output_work_area(right, root.size(), &struts, wm),
+                PhysicalRect::new(1280.0, 40.0, 1910.0, 1010.0).unwrap()
+            );
+            assert_eq!(output_work_area(root, root.size(), &[], wm), wm.unwrap());
+        }
+
+        #[test]
+        fn work_area_rejects_empty_rectangles_and_out_of_range_desktop_offsets() {
+            assert_eq!(work_area_offset(0), Some(0));
+            assert_eq!(work_area_offset(2), Some(8));
+            assert_eq!(work_area_offset(u32::MAX), None);
+            assert_eq!(parse_work_area([10, 10, 0, 600]), None);
+            assert_eq!(parse_work_area([10, 10, 800, 0]), None);
+
+            let output = PhysicalRect::new(200.0, 0.0, 800.0, 800.0).unwrap();
+            let root_size = PhysicalSize::new(1000.0, 800.0).unwrap();
+            assert_eq!(
+                output_work_area(output, root_size, &[], parse_work_area([0, 15, 200, 780])),
+                output
+            );
+            assert_eq!(
+                output_work_area(
+                    output,
+                    root_size,
+                    &[],
+                    parse_work_area([(-20_i32) as u32, 15, 1000, 780])
+                ),
+                PhysicalRect::new(200.0, 15.0, 780.0, 780.0).unwrap()
             );
         }
 

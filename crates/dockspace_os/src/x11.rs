@@ -9,16 +9,22 @@ use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
 use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::properties::WmSizeHints;
+use x11rb::protocol::Event;
 use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _,
-    EventMask, GetGeometryReply, GetPropertyReply, Gravity, MapState, Rectangle, StackMode, Window,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
+    ConfigureWindowAux, ConnectionExt as _, EventMask, GetGeometryReply, GetPropertyReply, Gravity,
+    MapState, Rectangle, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
 
-use crate::coords::x11::{expand_client_bounds, outer_to_client_size, output_work_area};
+use crate::coords::x11::{
+    expand_client_bounds, outer_to_client_size, output_work_area, parse_work_area, window_strut,
+    work_area_offset,
+};
+use crate::x11_input::InputShapes;
 use crate::{
     NativeMonitor, NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState,
     PlatformCapabilities,
@@ -57,6 +63,7 @@ struct X11Connection {
     conn: RustConnection,
     screen_num: usize,
     shape: Option<ShapeSupport>,
+    input_shapes: InputShapes<Rectangle>,
 }
 
 impl X11Connection {
@@ -114,10 +121,19 @@ impl X11Display {
                 conn,
                 screen_num,
                 shape: None,
+                input_shapes: InputShapes::default(),
             });
         }
         // Drop a failed transport without replaying requests on potentially stale XIDs.
-        let result = operation(cached.as_mut()?);
+        let x11 = cached.as_mut()?;
+        let result = (|| {
+            while let Some(event) = x11.conn.poll_for_event()? {
+                if let Event::DestroyNotify(event) = event {
+                    x11.input_shapes.forget(event.window);
+                }
+            }
+            operation(x11)
+        })();
         if matches!(&result, Err(ReplyError::ConnectionError(err)) if !matches!(err, ConnectionError::UnsupportedExtension))
         {
             *cached = None;
@@ -239,7 +255,14 @@ fn net_frame_extents(
 }
 
 fn fixed_cardinals<const N: usize>(prop: &GetPropertyReply) -> Option<[u32; N]> {
-    if prop.bytes_after != 0 || prop.value_len as usize != N {
+    if prop.bytes_after != 0 {
+        return None;
+    }
+    property_cardinals(prop)
+}
+
+fn property_cardinals<const N: usize>(prop: &GetPropertyReply) -> Option<[u32; N]> {
+    if prop.type_ != u32::from(AtomEnum::CARDINAL) || prop.value_len as usize != N {
         return None;
     }
     let mut values = prop.value32()?;
@@ -344,7 +367,7 @@ fn net_wm_state(conn: &RustConnection, window: Window) -> Result<NativeWindowSta
     else {
         return Ok(NativeWindowState::Normal);
     };
-    let states: Vec<Atom> = prop.value32().map(Iterator::collect).unwrap_or_default();
+    let states: Vec<Atom> = prop.value32().map_or_else(Vec::new, Iterator::collect);
     if states.is_empty() {
         return Ok(NativeWindowState::Normal);
     }
@@ -519,6 +542,51 @@ fn position_window(
     Ok(true)
 }
 
+fn snapshot_input_shape(
+    conn: &RustConnection,
+    window: Window,
+    destroyed: &mut Vec<Window>,
+) -> Result<Option<Vec<Rectangle>>, ReplyError> {
+    // StructureNotify is nonexclusive and belongs to this connection. Discard the snapshot
+    // when a preview is destroyed without being promoted back to an interactive window.
+    conn.change_window_attributes(
+        window,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+    )?
+    .check()?;
+    let rectangles = shape::get_rectangles(conn, window, SK::INPUT)?
+        .reply()?
+        .rectangles;
+    if rectangles.len() != 1 {
+        return Ok(Some(rectangles));
+    }
+
+    // ShapeGetRectangles reports one rectangle for a default shape as well as a custom rectangle.
+    // Xorg's zero-offset notification reports the actual `shaped` flag without moving the region.
+    shape::select_input(conn, window, true)?.check()?;
+    let result = shape::offset(conn, SK::INPUT, window, 0, 0)
+        .map(|request| (request.sequence_number(), request.check()));
+    let unsubscribe = shape::select_input(conn, window, false)?.check();
+    let (sequence, checked) = result?;
+    checked?;
+    unsubscribe?;
+    let mut shaped = true;
+    while let Some((event, event_sequence)) = conn.poll_for_event_with_sequence()? {
+        match event {
+            Event::ShapeNotify(event)
+                if event_sequence == sequence
+                    && event.affected_window == window
+                    && event.shape_kind == SK::INPUT =>
+            {
+                shaped = event.shaped;
+            }
+            Event::DestroyNotify(event) => destroyed.push(event.window),
+            _ => {}
+        }
+    }
+    Ok(shaped.then_some(rectangles))
+}
+
 fn set_input_passthrough(
     x11: &mut X11Connection,
     window: Window,
@@ -527,21 +595,33 @@ fn set_input_passthrough(
     if !matches!(x11.shape_support()?, ShapeSupport::Input) {
         return Ok(false);
     }
-    let request = if passthrough {
-        shape::rectangles(
-            &x11.conn,
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            window,
-            0,
-            0,
-            &[],
-        )
-    } else {
-        shape::mask(&x11.conn, SO::SET, SK::INPUT, window, 0, 0, x11rb::NONE)
-    };
-    request?.check()?;
+    let conn = &x11.conn;
+    let mut destroyed = Vec::new();
+    let result = x11.input_shapes.set_passthrough(
+        window,
+        passthrough,
+        || snapshot_input_shape(conn, window, &mut destroyed),
+        |saved| {
+            let request = match saved {
+                Some(rectangles) => shape::rectangles(
+                    conn,
+                    SO::SET,
+                    SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    rectangles,
+                ),
+                None => shape::mask(conn, SO::SET, SK::INPUT, window, 0, 0, x11rb::NONE),
+            };
+            request?.check()
+        },
+    );
+    for window in destroyed {
+        x11.input_shapes.forget(window);
+    }
+    result?;
     Ok(true)
 }
 
@@ -614,7 +694,8 @@ impl X11Display {
         .unwrap_or(false)
     }
 
-    /// Toggles the empty input shape of a window on this X screen, using SHAPE 1.1 or later.
+    /// Toggles passthrough on this X screen, restoring the previous input shape on disable.
+    /// Requires SHAPE 1.1 or later.
     pub fn set_hit_test_passthrough(&self, handle: WindowHandle<'_>, passthrough: bool) -> bool {
         self.with_window(handle, |x11, window, _| {
             set_input_passthrough(x11, window, passthrough)
@@ -865,9 +946,11 @@ impl X11Display {
 }
 
 fn desktop_struts(conn: &RustConnection, root: Window) -> Result<Vec<[u32; 12]>, ReplyError> {
-    let Some(strut) = named_atom(conn, b"_NET_WM_STRUT_PARTIAL")? else {
+    let partial = named_atom(conn, b"_NET_WM_STRUT_PARTIAL")?;
+    let legacy = named_atom(conn, b"_NET_WM_STRUT")?;
+    if partial.is_none() && legacy.is_none() {
         return Ok(Vec::new());
-    };
+    }
     let mut windows: HashSet<Window> = named_property(
         conn,
         root,
@@ -879,20 +962,22 @@ fn desktop_struts(conn: &RustConnection, root: Window) -> Result<Vec<[u32; 12]>,
     .and_then(|prop| Some(prop.value32()?.collect()))
     .unwrap_or_default();
     windows.extend(window_children(conn, root)?);
+    let mut struts = Vec::new();
     let requests: Vec<_> = windows
         .into_iter()
         .map(|window| {
-            (
-                window,
-                conn.get_property(false, window, strut, AtomEnum::CARDINAL, 0, 12),
-            )
+            let partial = partial
+                .map(|atom| conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 12));
+            (window, partial)
         })
         .collect();
-    let mut struts = Vec::new();
-    for (window, request) in requests {
-        if let Some(strut) = optional_reply(request)?
-            .filter(|prop| prop.type_ == u32::from(AtomEnum::CARDINAL))
-            .and_then(|prop| fixed_cardinals(&prop))
+    for (window, partial) in requests {
+        let strut = window_strut(read_strut(partial)?, || {
+            read_strut(
+                legacy.map(|atom| conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 4)),
+            )
+        })?;
+        if let Some(strut) = strut
             && optional_reply(conn.get_window_attributes(window))?
                 .is_some_and(|attrs| attrs.map_state == MapState::VIEWABLE)
         {
@@ -900,6 +985,47 @@ fn desktop_struts(conn: &RustConnection, root: Window) -> Result<Vec<[u32; 12]>,
         }
     }
     Ok(struts)
+}
+
+fn read_strut<const N: usize>(
+    request: Option<Result<Cookie<'_, RustConnection, GetPropertyReply>, ConnectionError>>,
+) -> Result<Option<[u32; N]>, ReplyError> {
+    match request {
+        Some(request) => Ok(optional_reply(request)?.as_ref().and_then(fixed_cardinals)),
+        None => Ok(None),
+    }
+}
+
+fn desktop_work_area(
+    conn: &RustConnection,
+    root: Window,
+) -> Result<Option<PhysicalRect>, ReplyError> {
+    let current = named_property(
+        conn,
+        root,
+        b"_NET_CURRENT_DESKTOP",
+        AtomEnum::CARDINAL,
+        0,
+        1,
+    )?;
+    let desktop = match current {
+        Some(prop) => {
+            let Some([desktop]) = fixed_cardinals(&prop) else {
+                return Ok(None);
+            };
+            desktop
+        }
+        None => 0,
+    };
+    let Some(offset) = work_area_offset(desktop) else {
+        return Ok(None);
+    };
+    let prop = named_property(conn, root, b"_NET_WORKAREA", AtomEnum::CARDINAL, offset, 4)?;
+    // The entries for later desktops remain in bytes_after when reading this desktop's tuple.
+    Ok(prop
+        .as_ref()
+        .and_then(property_cardinals)
+        .and_then(parse_work_area))
 }
 
 fn desktop_scale(resources: &str, gdk_scale: Option<&str>, qt_scale: Option<&str>) -> ScaleFactor {
@@ -958,6 +1084,7 @@ fn randr_monitors(
     root: Window,
     root_size: PhysicalSize,
     struts: &[[u32; 12]],
+    wm_work_area: Option<PhysicalRect>,
     scale: ScaleFactor,
 ) -> Result<Option<Vec<NativeMonitor>>, ReplyError> {
     // 1.3 added the current resources and output-primary requests.
@@ -1001,7 +1128,7 @@ fn randr_monitors(
         monitors.push(NativeMonitor {
             id: u64::from(output),
             work_area: MonitorWorkArea::physical(
-                output_work_area(bounds, root_size, struts),
+                output_work_area(bounds, root_size, struts, wm_work_area),
                 bounds,
                 scale,
                 primary.output == output,
@@ -1039,6 +1166,7 @@ impl X11Display {
             let root = x11.root();
             let bounds = root_rect(&conn.get_geometry(root)?.reply()?);
             let struts = desktop_struts(conn, root)?;
+            let wm_work_area = desktop_work_area(conn, root)?;
             // RESOURCE_MANAGER stores display-wide X resources on the first screen's root.
             let resources = conn
                 .get_property(
@@ -1055,7 +1183,9 @@ impl X11Display {
                 std::env::var("GDK_SCALE").ok().as_deref(),
                 std::env::var("QT_SCALE_FACTOR").ok().as_deref(),
             );
-            let Some(monitors) = randr_monitors(conn, root, bounds.size(), &struts, scale)? else {
+            let Some(monitors) =
+                randr_monitors(conn, root, bounds.size(), &struts, wm_work_area, scale)?
+            else {
                 return Ok(Vec::new());
             };
             if !monitors.is_empty() {
@@ -1064,7 +1194,7 @@ impl X11Display {
             Ok(vec![NativeMonitor {
                 id: u64::from(root),
                 work_area: MonitorWorkArea::physical(
-                    output_work_area(bounds, bounds.size(), &struts),
+                    output_work_area(bounds, bounds.size(), &struts, wm_work_area),
                     bounds,
                     scale,
                     true,
@@ -1078,6 +1208,61 @@ impl X11Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cardinal_reply(values: &[u32], bytes_after: u32) -> GetPropertyReply {
+        GetPropertyReply {
+            format: 32,
+            sequence: 0,
+            length: values.len() as u32,
+            type_: AtomEnum::CARDINAL.into(),
+            bytes_after,
+            value_len: values.len() as u32,
+            value: values
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn malformed_partial_struts_fall_back_to_the_legacy_property() {
+        let partial = [0, 0, 24, 0, 0, 0, 0, 0, 0, 1279, 0, 0];
+        let legacy = [0, 0, 30, 0];
+        assert_eq!(fixed_cardinals(&cardinal_reply(&partial, 0)), Some(partial));
+        let mut wrong_type = cardinal_reply(&partial, 0);
+        wrong_type.type_ = AtomEnum::INTEGER.into();
+        let mut wrong_format = cardinal_reply(&partial, 0);
+        wrong_format.format = 8;
+
+        for invalid in [
+            cardinal_reply(&partial[..11], 0),
+            cardinal_reply(&partial, 4),
+            wrong_type,
+            wrong_format,
+        ] {
+            let strut = window_strut(fixed_cardinals(&invalid), || {
+                Ok::<_, ()>(fixed_cardinals(&cardinal_reply(&legacy, 0)))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(strut[..4], legacy);
+            assert_eq!(strut[9], u32::MAX);
+        }
+    }
+
+    #[test]
+    fn work_area_reads_one_desktop_with_later_entries_still_present() {
+        let work_area = cardinal_reply(&[0, 30, 1280, 770], 16);
+        assert_eq!(fixed_cardinals::<4>(&work_area), None);
+        assert_eq!(
+            property_cardinals(&work_area).and_then(parse_work_area),
+            PhysicalRect::new(0.0, 30.0, 1280.0, 770.0).ok()
+        );
+        assert_eq!(
+            property_cardinals::<4>(&cardinal_reply(&[0, 30, 1280], 0)),
+            None
+        );
+    }
 
     #[test]
     fn randr_rejects_crtc_mismatches_and_changes_during_enumeration() {

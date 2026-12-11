@@ -44,6 +44,9 @@ mod macos;
 #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
 mod x11;
 
+#[cfg(any(all(unix, not(target_os = "macos"), feature = "x11"), test))]
+mod x11_input;
+
 #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
 pub use x11::X11Display;
 
@@ -342,6 +345,7 @@ pub fn move_window(
 ///
 /// On Win32, call on the window's event-loop thread after releasing framework window borrows.
 /// Disabling restores the window's passthrough-related extended style bits from before enabling.
+/// On X11, disabling restores the window's previous input shape.
 pub fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
