@@ -794,7 +794,7 @@ fn named_property(
     };
     Ok(
         optional_reply(conn.get_property(false, window, atom, property_type, offset, length))?
-            .filter(|prop| prop.type_ == property_type.into()),
+            .filter(|prop| prop.type_ == Atom::from(property_type)),
     )
 }
 
