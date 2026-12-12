@@ -539,6 +539,15 @@ impl Dockspace {
         let mut staged = self.committed_tree_clone();
         let (payload, title) = Self::detach_drag_source_from(&mut staged, source)?;
         let wrap_pane = !matches!(source, DragSource::Pane(_));
+        // Moving a layout tab transfers its existing entry to the target tab bar.
+        let merge_tabs = merge_tabs
+            || matches!(
+                source,
+                DragSource::Tab {
+                    key: crate::TabKey::Layout(_),
+                    ..
+                }
+            );
         staged.dock_node_into_target(payload, title, node, zone, index, merge_tabs, wrap_pane)?;
         Ok(staged)
     }
@@ -688,6 +697,14 @@ impl Dockspace {
                 }
                 tree.detach_node_from_parent(node)?;
                 Ok((node, None))
+            }
+            DragSource::Tab {
+                key: key @ crate::TabKey::Layout(_),
+                ..
+            } => {
+                let (sub, title) = tree.detach_tab_key(key)?;
+                let wrapper = tree.wrap_tab(crate::TabKey::Layout(sub), title.clone())?;
+                Ok((wrapper, title))
             }
             DragSource::Tab { key, .. } => tree.detach_tab_key(key),
             DragSource::Root(root_id) => {

@@ -932,7 +932,7 @@ pub(crate) fn can_split_root(tree: &WorkspaceTree, policy: &DockPolicy, root: Ro
         && tree.roots.get(&root).is_some_and(|root| {
             !matches!(
                 tree.nodes.get(&root.node).map(|node| &node.kind),
-                Some(NodeKind::Tabs { .. })
+                Some(NodeKind::Tabs { .. } | NodeKind::Pane { .. })
             ) || can_split_node(tree, policy, root.node)
         })
 }

@@ -1,5 +1,7 @@
 //! Arena edits for installing roots, activating tabs, and moving or removing nodes.
 
+use std::collections::HashSet;
+
 use super::normalize::restore_selected_after_removal;
 use super::{ContainedFloating, Node, NodeKind, Root, SplitChild, TabEntry, WorkspaceTree};
 use crate::error::DockError;
@@ -431,33 +433,46 @@ impl WorkspaceTree {
         }
     }
 
-    /// Unlinks one item. The caller normalizes the tree after all removals.
-    pub(crate) fn remove_item(&mut self, item: ItemId) -> Result<(), DockError> {
-        let Some(loc) = self.item_location(item) else {
-            return Err(DockError::UnknownItem(item));
-        };
-        if let Some(Node {
-            kind:
+    /// Unlinks items in a single pass. The caller normalizes the tree after all removals.
+    pub(crate) fn remove_items(&mut self, items: &[ItemId]) -> Result<(), DockError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // The generation index includes every item in a committed tree, including hidden tabs.
+        for &item in items {
+            if !self.item_generations.contains_key(&item) {
+                return Err(DockError::UnknownItem(item));
+            }
+        }
+        let removed: HashSet<_> = items.iter().copied().collect();
+        let keep_tab = |key: TabKey| key.item().is_none_or(|item| !removed.contains(&item));
+        self.nodes.retain(|_, node| {
+            match &mut node.kind {
+                // Keep vacated parent slots until normalization compacts the entire close batch.
+                NodeKind::Pane { item } => return !removed.contains(item),
                 NodeKind::Tabs {
                     children,
                     selected,
                     mru,
                     ..
-                },
-            ..
-        }) = self.nodes.get_mut(&loc.node)
-        {
-            let prev_selected = children.get(*selected).map(|e| e.key);
-            children.retain(|e| e.key != TabKey::Item(item));
-            mru.retain(|k| *k != TabKey::Item(item));
-            restore_selected_after_removal(children, selected, mru, prev_selected);
-        } else {
-            // Keep vacated slots until normalization can compact the entire close batch together.
-            self.nodes.remove(&loc.node);
+                } => {
+                    let prev_selected = children.get(*selected).map(|e| e.key);
+                    let previous_len = children.len();
+                    children.retain(|entry| keep_tab(entry.key));
+                    if children.len() != previous_len {
+                        mru.retain(|&key| keep_tab(key));
+                        restore_selected_after_removal(children, selected, mru, prev_selected);
+                    }
+                }
+                NodeKind::Split { .. } | NodeKind::Grid { .. } => {}
+            }
+            true
+        });
+        for item in removed {
+            self.hidden_items.remove(&item);
+            self.placeholder_hidden_items.remove(&item);
+            self.item_generations.remove(&item);
         }
-        self.hidden_items.remove(&item);
-        self.placeholder_hidden_items.remove(&item);
-        self.item_generations.remove(&item);
         Ok(())
     }
 
@@ -735,6 +750,19 @@ impl WorkspaceTree {
             }
             _ => return Ok(node_id),
         };
+        let tabs_id = self.wrap_tab(key, title)?;
+        if matches!(key, TabKey::Item(_)) {
+            self.nodes.remove(&node_id);
+        }
+        Ok(tabs_id)
+    }
+
+    /// Creates a one-tab container around a detached item or layout tab.
+    pub(crate) fn wrap_tab(
+        &mut self,
+        key: TabKey,
+        title: Option<String>,
+    ) -> Result<NodeId, DockError> {
         let tabs_id = self.alloc_node_id()?;
         self.nodes.insert(
             tabs_id,
@@ -751,9 +779,6 @@ impl WorkspaceTree {
                 },
             },
         );
-        if matches!(key, TabKey::Item(_)) {
-            self.nodes.remove(&node_id);
-        }
         Ok(tabs_id)
     }
 

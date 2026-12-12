@@ -7,15 +7,15 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{DockError, PersistenceError};
-use crate::geometry::scaled_sum;
 use crate::geometry::{Axis, DockSide, LogicalRect, PhysicalRect};
+use crate::geometry::{scaled_sum, weight_share};
 use crate::ids::{FloatingId, ItemId, RootId, SurfaceId};
 use crate::model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
     GridShape, RootAllocation, TabDecl, ViewportCoordinateSpace, ViewportPlacement,
     ViewportWindowState,
 };
-use crate::tree::WorkspaceTree;
+use crate::tree::{CompactedGrid, WorkspaceTree, compact_grid};
 
 /// Current persistence document schema version emitted by `dockspace` (flat node arena v4).
 pub const DOCK_DOCUMENT_SCHEMA_VERSION: u32 = 4;
@@ -571,12 +571,13 @@ impl DockDocument {
         let mut built_nodes: Vec<Option<DockNode>> = vec![None; doc.nodes.len()];
         let mut surfaces = Vec::with_capacity(doc.surfaces.len());
 
-        for surf in doc.surfaces {
+        for (index, surf) in doc.surfaces.into_iter().enumerate() {
             let main = surf
                 .main
                 .map(|r| {
                     load_root(
                         r,
+                        index == 0,
                         &doc.nodes,
                         &mut visit_state,
                         &mut built_nodes,
@@ -619,6 +620,7 @@ impl DockDocument {
 
                 if let Some(root) = load_root(
                     dock.root,
+                    false,
                     &doc.nodes,
                     &mut visit_state,
                     &mut built_nodes,
@@ -646,6 +648,7 @@ impl DockDocument {
             for fl in surf.floating {
                 if let Some(root) = load_root(
                     fl.root,
+                    false,
                     &doc.nodes,
                     &mut visit_state,
                     &mut built_nodes,
@@ -952,6 +955,7 @@ fn save_node(
 #[allow(clippy::too_many_arguments)]
 fn load_root(
     root: SavedRoot,
+    allow_empty_central: bool,
     nodes: &[SavedNode],
     visit_state: &mut [u8],
     built_nodes: &mut [Option<DockNode>],
@@ -963,6 +967,7 @@ fn load_root(
 ) -> Result<Option<DockRoot>, DockError> {
     let Some(node) = load_node_iterative(
         root.root,
+        allow_empty_central,
         nodes,
         visit_state,
         built_nodes,
@@ -985,13 +990,14 @@ fn load_root(
 
 #[derive(Clone, Copy)]
 enum LoadFrame {
-    Enter(usize),
-    Exit(usize),
+    Enter(usize, bool),
+    Exit(usize, bool),
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn load_node_iterative(
     root_idx: usize,
+    allow_empty_central: bool,
     nodes: &[SavedNode],
     visit_state: &mut [u8],
     built_nodes: &mut [Option<DockNode>],
@@ -1001,11 +1007,11 @@ fn load_node_iterative(
     report: &mut RestoreReport,
     placeholder_hidden_items: &mut BTreeSet<ItemId>,
 ) -> Result<Option<DockNode>, DockError> {
-    let mut stack = vec![LoadFrame::Enter(root_idx)];
+    let mut stack = vec![LoadFrame::Enter(root_idx, false)];
 
     while let Some(frame) = stack.pop() {
         match frame {
-            LoadFrame::Enter(idx) => {
+            LoadFrame::Enter(idx, in_fixed_grid) => {
                 if idx >= nodes.len() {
                     return Err(PersistenceError::InvalidNodeRef {
                         index: idx,
@@ -1024,13 +1030,21 @@ fn load_node_iterative(
                         return Err(PersistenceError::AliasedNodeRef { index: idx }.into());
                     }
                 }
-                stack.push(LoadFrame::Exit(idx));
+                let in_fixed_grid = in_fixed_grid
+                    || matches!(
+                        &nodes[idx],
+                        SavedNode::Grid {
+                            shape: GridShape::Fixed { .. },
+                            ..
+                        }
+                    );
+                stack.push(LoadFrame::Exit(idx, in_fixed_grid));
                 match &nodes[idx] {
                     SavedNode::Pane { .. } => {}
                     SavedNode::Tabs { tabs, .. } => {
                         for tab in tabs.iter().rev() {
                             if let SavedTab::Layout { node, .. } = tab {
-                                stack.push(LoadFrame::Enter(*node));
+                                stack.push(LoadFrame::Enter(*node, in_fixed_grid));
                             }
                         }
                     }
@@ -1045,7 +1059,7 @@ fn load_node_iterative(
                         }
                         validate_positive_weights(weights)?;
                         for &child in children.iter().rev() {
-                            stack.push(LoadFrame::Enter(child));
+                            stack.push(LoadFrame::Enter(child, in_fixed_grid));
                         }
                     }
                     SavedNode::Grid {
@@ -1057,12 +1071,12 @@ fn load_node_iterative(
                         validate_positive_weights(row_weights)?;
                         validate_positive_weights(col_weights)?;
                         for &child in children.iter().rev() {
-                            stack.push(LoadFrame::Enter(child));
+                            stack.push(LoadFrame::Enter(child, in_fixed_grid));
                         }
                     }
                 }
             }
-            LoadFrame::Exit(idx) => {
+            LoadFrame::Exit(idx, in_fixed_grid) => {
                 visit_state[idx] = 2;
                 let built = match &nodes[idx] {
                     SavedNode::Pane { item } => resolve_key(
@@ -1106,7 +1120,11 @@ fn load_node_iterative(
                                 loaded.push(decl);
                             }
                         }
-                        if loaded.is_empty() && !*central {
+                        // Empty central tabs occupy grid slots only in the primary main root.
+                        let prune_empty_anchor = in_fixed_grid
+                            && !allow_empty_central
+                            && unknown_policy == UnknownKeyPolicy::Prune;
+                        if loaded.is_empty() && (!*central || prune_empty_anchor) {
                             None
                         } else {
                             Some(DockNode::Tabs {
@@ -1143,24 +1161,16 @@ fn load_node_iterative(
                         children,
                         row_weights,
                         col_weights,
-                    } => {
-                        let mut loaded = Vec::with_capacity(children.len());
-                        for &child_idx in children {
-                            if let Some(child_node) = built_nodes[child_idx].take() {
-                                loaded.push(child_node);
-                            }
-                        }
-                        if loaded.is_empty() {
-                            None
-                        } else {
-                            Some(DockNode::grid_with_weights(
-                                *shape,
-                                row_weights.clone(),
-                                col_weights.clone(),
-                                loaded,
-                            )?)
-                        }
-                    }
+                    } => load_grid(
+                        *shape,
+                        row_weights,
+                        col_weights,
+                        children
+                            .iter()
+                            .map(|&idx| built_nodes[idx].take())
+                            .collect(),
+                        unknown_policy,
+                    )?,
                 };
                 built_nodes[idx] = built;
             }
@@ -1168,6 +1178,75 @@ fn load_node_iterative(
     }
 
     Ok(built_nodes[root_idx].take())
+}
+
+fn load_grid(
+    shape: GridShape,
+    row_weights: &[f64],
+    col_weights: &[f64],
+    slots: Vec<Option<DockNode>>,
+    unknown_policy: UnknownKeyPolicy,
+) -> Result<Option<DockNode>, DockError> {
+    if unknown_policy == UnknownKeyPolicy::Prune
+        && let GridShape::Fixed { rows, columns } = shape
+    {
+        if slots.len() > rows.get().saturating_mul(columns.get()) {
+            return Err(DockError::InvalidLayout(
+                "grid children exceed fixed grid capacity",
+            ));
+        }
+        let compacted = compact_grid(
+            shape,
+            row_weights.to_vec(),
+            col_weights.to_vec(),
+            slots,
+            |row| compacted_split(Axis::Horizontal, row),
+        )?;
+        return match compacted {
+            None => Ok(None),
+            Some(CompactedGrid::Cell(node)) => Ok(Some(node)),
+            Some(CompactedGrid::Grid {
+                shape,
+                row_weights,
+                col_weights,
+                children,
+            }) => DockNode::grid_with_weights(shape, row_weights, col_weights, children).map(Some),
+            Some(CompactedGrid::Split { axis, children }) => {
+                compacted_split(axis, children).map(Some)
+            }
+        };
+    }
+
+    let children: Vec<_> = slots.into_iter().flatten().collect();
+    if children.is_empty() {
+        return Ok(None);
+    }
+    DockNode::grid_with_weights(shape, row_weights.to_vec(), col_weights.to_vec(), children)
+        .map(Some)
+}
+
+fn compacted_split(axis: Axis, mut children: Vec<(DockNode, f64)>) -> Result<DockNode, DockError> {
+    let mut flattened = Vec::with_capacity(children.len());
+    children.reverse();
+    while let Some((child, weight)) = children.pop() {
+        match child {
+            DockNode::Split {
+                axis: nested_axis,
+                children: nested,
+            } if axis == nested_axis || nested.len() == 1 => {
+                let sum = scaled_sum(nested.iter().map(|(_, weight)| *weight));
+                let count = nested.len();
+                children.extend(nested.into_iter().rev().map(|(node, nested_weight)| {
+                    (
+                        node,
+                        (weight * weight_share(nested_weight, sum, count)).max(f64::from_bits(1)),
+                    )
+                }));
+            }
+            _ => flattened.push((child, weight)),
+        }
+    }
+    DockNode::split(axis, flattened)
 }
 
 fn resolve_key(

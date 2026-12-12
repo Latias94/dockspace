@@ -92,8 +92,16 @@ impl Dockspace {
     }
 
     /// Mutably borrows [`DockPolicy`] to adjust permissions dynamically.
+    /// Use [`Self::set_policy`] to replace the policy and discard invalidated close plans immediately.
     pub fn policy_mut(&mut self) -> &mut DockPolicy {
+        self.close.discard_stale(&self.tree, &self.policy);
         &mut self.policy
+    }
+
+    /// Replaces the docking policy and discards pending close plans invalidated by it.
+    pub fn set_policy(&mut self, policy: DockPolicy) {
+        self.policy = policy;
+        self.close.discard_stale(&self.tree, &self.policy);
     }
 
     /// Borrows the current [`LayoutConfig`].
@@ -470,6 +478,7 @@ impl Dockspace {
         staged
             .surfaces
             .retain(|_, surface| surface.kind != SurfaceKind::Provisional);
+        self.close.discard_stale(&staged, &self.policy);
         self.tree = staged;
     }
 

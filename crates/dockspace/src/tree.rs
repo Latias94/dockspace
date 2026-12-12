@@ -10,10 +10,13 @@ use crate::model::{
     RootAllocation, SurfaceKind, TabDecl, ViewportPlacement, ZoomTarget,
 };
 
+mod grid;
 mod mutations;
 mod normalize;
 mod queries;
 
+#[cfg(feature = "serde")]
+pub(crate) use grid::{CompactedGrid, compact_grid};
 pub(crate) use normalize::normalize_split_weights;
 
 /// One direct tab entry stored inside a [`NodeKind::Tabs`] container.

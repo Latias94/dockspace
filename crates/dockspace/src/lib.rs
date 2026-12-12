@@ -78,6 +78,7 @@ mod tree;
 
 pub use close::{
     CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope,
+    SurfaceCloseBatch, SurfaceCloseStart,
 };
 pub use dockspace::Dockspace;
 pub use error::{DockError, PersistenceError};

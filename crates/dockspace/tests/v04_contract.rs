@@ -219,6 +219,285 @@ fn split_layout_tab_preserves_tab_wrapper_title_and_focuses_its_first_active_ite
     );
 }
 
+fn named_tabs() -> TabDecl {
+    DockNode::tabs([B, C]).with_selected(1).named_tab("Group")
+}
+
+fn named_tabs_workspace() -> (Dockspace, NodeId, TabKey) {
+    let layout = DockLayout::single(DockNode::central_composed_tabs([A.into(), named_tabs()]));
+    let ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    let key = ds.tabs_members(tabs).unwrap()[1].key;
+    (ds, tabs, key)
+}
+
+fn assert_named_tabs_selected(ds: &Dockspace, key: TabKey, surface: SurfaceId) {
+    let first = ds.item_location(B).unwrap();
+    let selected = ds.item_location(C).unwrap();
+    assert_eq!(first.node, selected.node);
+    assert_eq!(key.layout_node(), Some(selected.node));
+    assert_eq!(selected.surface, surface);
+    assert!(selected.active);
+    assert!(!first.active);
+}
+
+#[test]
+fn named_tabs_survive_split() {
+    let (mut ds, tabs, key) = named_tabs_workspace();
+    assert!(ds.split_tab(tabs, key, DropZone::Right).unwrap());
+    let DockNode::Split { children, .. } = ds.to_layout().surfaces.remove(0).main.unwrap().node
+    else {
+        panic!("expected a split");
+    };
+    assert_eq!(children[1].0, DockNode::composed_tabs([named_tabs()]));
+    assert_named_tabs_selected(&ds, key, MAIN_SURFACE);
+}
+
+#[test]
+fn named_tabs_survive_pop_out_and_dock_back() {
+    let (mut ds, tabs, key) = named_tabs_workspace();
+    let pop_out = ds
+        .pop_out(
+            DragSource::Tab { tabs, key },
+            None,
+            Some("Window title".into()),
+        )
+        .unwrap();
+    let layout = ds.to_layout();
+    assert_eq!(
+        layout.surfaces[1].main.as_ref().unwrap().node,
+        DockNode::composed_tabs([named_tabs()])
+    );
+    assert_named_tabs_selected(&ds, key, pop_out);
+
+    ds.dock_back_to_primary(pop_out).unwrap();
+    assert_eq!(
+        ds.to_layout().surfaces.remove(0).main.unwrap().node,
+        DockNode::central_composed_tabs([A.into(), named_tabs()]).with_selected(1)
+    );
+    assert_named_tabs_selected(&ds, key, MAIN_SURFACE);
+}
+
+#[test]
+fn named_tabs_survive_float_and_dock_back() {
+    let (mut ds, tabs, key) = named_tabs_workspace();
+    let floating = ds
+        .float_source(
+            DragSource::Tab { tabs, key },
+            MAIN_SURFACE,
+            rect(30.0, 40.0, 400.0, 280.0),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        ds.to_layout().surfaces[0].floating[0].root.node,
+        DockNode::composed_tabs([named_tabs()])
+    );
+    assert_named_tabs_selected(&ds, key, MAIN_SURFACE);
+
+    ds.dock_floating_back(MAIN_SURFACE, floating, None).unwrap();
+    assert_eq!(
+        ds.to_layout().surfaces.remove(0).main.unwrap().node,
+        DockNode::central_composed_tabs([A.into(), named_tabs()]).with_selected(1)
+    );
+    assert_named_tabs_selected(&ds, key, MAIN_SURFACE);
+}
+
+#[test]
+fn named_split_does_not_double_wrap() {
+    let split = DockNode::split(
+        Axis::Horizontal,
+        [(DockNode::pane(B), 0.5), (DockNode::pane(C), 0.5)],
+    )
+    .unwrap();
+    let grid = DockNode::grid(GridShape::Auto, [DockNode::pane(B), DockNode::pane(C)]).unwrap();
+    for group in [split, grid] {
+        let named = group.named_tab("Group");
+        let layout = DockLayout::single(DockNode::composed_tabs([A.into(), named.clone()]));
+        for root_edge in [false, true] {
+            let mut ds = Dockspace::from_layout(layout.clone(), DockPolicy::new()).unwrap();
+            let tabs = ds.item_location(A).unwrap().node;
+            let key = ds.tabs_members(tabs).unwrap()[1].key;
+            if root_edge {
+                ds.dock_source_at_root_edge(
+                    DragSource::Tab { tabs, key },
+                    MAIN_ROOT,
+                    DockSide::Right,
+                )
+                .unwrap();
+            } else {
+                ds.split_tab(tabs, key, DropZone::Right).unwrap();
+            }
+            let DockNode::Split { children, .. } =
+                ds.to_layout().surfaces.remove(0).main.unwrap().node
+            else {
+                panic!("expected a split");
+            };
+            assert_eq!(children[1].0, DockNode::composed_tabs([named.clone()]));
+        }
+    }
+}
+
+#[test]
+fn alt_drag_preserves_both_named_tabs_and_ordinary_tab_groups() {
+    for named in [false, true] {
+        let source = if named {
+            DockNode::composed_tabs([named_tabs()])
+        } else {
+            DockNode::tabs([B, C]).with_selected(1)
+        };
+        let layout = DockLayout::single(
+            DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([A]), source]).unwrap(),
+        );
+        let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+        let bounds = rect(0.0, 0.0, 900.0, 600.0);
+        let inner = ds.item_location(C).unwrap().node;
+        let source = if named {
+            let outer = ds.focusable_tabs_nodes(MAIN_SURFACE)[1];
+            DragSource::Tab {
+                tabs: outer,
+                key: TabKey::Layout(inner),
+            }
+        } else {
+            DragSource::Tabs(inner)
+        };
+        let target = ds.item_location(A).unwrap().node;
+        ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
+        let update = DragUpdate {
+            surface: Some(MAIN_SURFACE),
+            local_pos: Some(point(30.0, 15.0)),
+            surface_bounds: Some(bounds),
+            direction: LayoutDirection::Ltr,
+            tab_slot: Some(TabDropSlot {
+                surface: MAIN_SURFACE,
+                tabs_node: target,
+                index: 1,
+                hovered_tab: None,
+            }),
+            modifiers: DragModifiers {
+                preserve_group_as_layout_tab: true,
+                ..DragModifiers::default()
+            },
+            now: Duration::ZERO,
+            #[cfg(feature = "multiview")]
+            desktop: None,
+        };
+        assert_eq!(
+            ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+            Some(DragTarget::TabGap {
+                surface: MAIN_SURFACE,
+                tabs_node: target,
+                index: 1,
+            })
+        );
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+        let members = ds.tabs_members(target).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members[1].layout_title.as_deref(),
+            Some(if named { "Group" } else { "Tabs" })
+        );
+        assert_named_tabs_selected(&ds, members[1].key, MAIN_SURFACE);
+    }
+}
+
+#[test]
+fn bare_root_split_respects_the_same_policy_as_dock_back() {
+    let layout = DockLayout::new([
+        DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, DockNode::pane(A))),
+        DockSurface::new(POP_OUT, DockRoot::new(POP_ROOT, DockNode::tabs([B]))),
+    ])
+    .unwrap();
+    let policy =
+        DockPolicy::new().with_item_rule(A, ItemPolicyRule::default().with_allow_split(false));
+    let mut ds = Dockspace::from_layout(layout.clone(), policy).unwrap();
+    let source = DragSource::Root(POP_ROOT);
+    let rejected = DockError::PolicyRejected("policy forbids split drop");
+    assert_eq!(
+        ds.dock_source_at_root_edge(source, MAIN_ROOT, DockSide::Right),
+        Err(rejected.clone())
+    );
+    assert_eq!(ds.dock_back_to_primary(POP_OUT), Err(rejected));
+    assert_eq!(ds.to_layout(), layout);
+
+    ds.set_policy(DockPolicy::new());
+    ds.clone().dock_back_to_primary(POP_OUT).unwrap();
+    ds.dock_source_at_root_edge(source, MAIN_ROOT, DockSide::Right)
+        .unwrap();
+    assert_eq!(ds.item_location(B).unwrap().surface, MAIN_SURFACE);
+}
+
+fn resizing_drawer() -> (Dockspace, LogicalPoint) {
+    let dock = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(POP_ROOT, DockNode::pane(B)),
+        200.0,
+    )
+    .with_limits(140.0, Some(320.0));
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(A)),
+    )
+    .with_edge_dock(dock)])
+    .unwrap();
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::new()).unwrap();
+    let bounds = rect(0.0, 0.0, 900.0, 600.0);
+    let frame = ds
+        .solve(MAIN_SURFACE, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let origin = frame.edge_docks[0].resize_handle.unwrap().center();
+    ds.begin_edge_dock_resize(
+        MAIN_SURFACE,
+        DockSide::Left,
+        origin,
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    ds.update_resize(point(origin.x() + 25.0, origin.y()), &DefaultMetrics)
+        .unwrap();
+    (ds, origin)
+}
+
+#[test]
+fn explicit_drawer_width_survives_cancel() {
+    let (mut ds, _) = resizing_drawer();
+    assert!(
+        ds.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, f64::NAN)
+            .is_err()
+    );
+    assert!(ds.is_resizing());
+    ds.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 360.0)
+        .unwrap();
+    assert!(!ds.cancel_resize());
+    assert_eq!(ds.edge_dock_size(MAIN_SURFACE, DockSide::Left), Some(320.0));
+}
+
+#[test]
+fn explicit_drawer_toggle_survives_cancel() {
+    let (mut ds, _) = resizing_drawer();
+    assert!(!ds.toggle_edge_dock(MAIN_SURFACE, DockSide::Left).unwrap());
+    assert!(!ds.cancel_resize());
+    assert!(!ds.is_edge_dock_open(MAIN_SURFACE, DockSide::Left));
+    assert_eq!(ds.edge_dock_size(MAIN_SURFACE, DockSide::Left), Some(200.0));
+}
+
+#[test]
+fn explicit_drawer_state_can_commit_the_previewed_open_state() {
+    let (mut ds, origin) = resizing_drawer();
+    ds.update_resize(point(origin.x() - 300.0, origin.y()), &DefaultMetrics)
+        .unwrap();
+    assert!(!ds.is_edge_dock_open(MAIN_SURFACE, DockSide::Left));
+    assert!(ds.to_layout().surfaces[0].edge_docks[0].open);
+    assert!(
+        ds.set_edge_dock_open(MAIN_SURFACE, DockSide::Left, false)
+            .unwrap()
+    );
+    assert!(!ds.cancel_resize());
+    assert!(!ds.to_layout().surfaces[0].edge_docks[0].open);
+}
+
 #[test]
 fn invalid_tab_splits_leave_layout_gesture_and_queued_outputs_untouched() {
     let layout = DockLayout::single(DockNode::tabs([A, B, C])).with_hidden_items([C]);

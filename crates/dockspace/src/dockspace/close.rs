@@ -3,11 +3,11 @@
 use super::Dockspace;
 use crate::close::{
     CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope, EvaluatedClose,
-    ResolvedAction,
+    ResolvedAction, SurfaceCloseBatch, SurfaceCloseStart, collect_scope_items,
 };
 use crate::error::DockError;
 use crate::events::DockEvent;
-use crate::ids::{CloseToken, ItemId};
+use crate::ids::{CloseRequestId, CloseToken, ItemId, SurfaceId};
 
 impl Dockspace {
     /// Returns whether any asynchronous close approval plan is still pending.
@@ -55,10 +55,80 @@ impl Dockspace {
 
     /// Resolves one [`CloseToken`] from a pending [`crate::ClosePlan`].
     pub fn resolve_close(&mut self, token: CloseToken, decision: CloseDecision) -> CloseResolution {
-        match self
+        let action = self
             .close
-            .resolve(&self.tree, &self.policy, token, decision)
-        {
+            .resolve_batch(&self.tree, &self.policy, &[(token, decision)]);
+        self.apply_close_action(action)
+    }
+
+    /// Resolves all outstanding approvals for a live plan with a single decision.
+    /// A veto cancels the plan. Approval atomically closes the surviving items in its scope.
+    pub fn resolve_close_plan(
+        &mut self,
+        request_id: CloseRequestId,
+        decision: CloseDecision,
+    ) -> CloseResolution {
+        let action = self
+            .close
+            .resolve_plan(&self.tree, &self.policy, request_id, decision);
+        self.apply_close_action(action)
+    }
+
+    /// Resolves distinct outstanding tokens belonging to one live plan.
+    ///
+    /// The decisions are validated together. A veto cancels the entire plan. Approvals
+    /// leave any remaining tokens pending, or atomically close the scope when all are approved.
+    /// An empty batch or a batch with unknown, duplicate, or mixed-plan tokens returns
+    /// [`CloseResolution::Stale`] and preserves any valid plans.
+    pub fn resolve_close_batch(
+        &mut self,
+        decisions: impl IntoIterator<Item = (CloseToken, CloseDecision)>,
+    ) -> CloseResolution {
+        let decisions: Vec<_> = decisions.into_iter().collect();
+        let action = self
+            .close
+            .resolve_batch(&self.tree, &self.policy, &decisions);
+        self.apply_close_action(action)
+    }
+
+    /// Starts an atomic close across one or more persistent surfaces.
+    /// See [`SurfaceCloseBatch::begin`] for plan adoption and approval semantics.
+    pub fn begin_surface_close_batch(
+        &mut self,
+        surfaces: impl IntoIterator<Item = SurfaceId>,
+    ) -> Result<SurfaceCloseStart, DockError> {
+        SurfaceCloseBatch::begin(self, surfaces)
+    }
+
+    pub(crate) fn close_scope_items(&self, scope: CloseScope) -> Result<Vec<ItemId>, DockError> {
+        collect_scope_items(&self.tree, scope)
+    }
+
+    pub(crate) fn surface_close_members(
+        &self,
+        surface: SurfaceId,
+    ) -> Result<Vec<(ItemId, u64)>, DockError> {
+        self.tree.persistent_surface(surface)?;
+        let mut items = self.close_scope_items(CloseScope::Surface(surface))?;
+        items.sort_unstable();
+        items
+            .into_iter()
+            .map(|item| {
+                let generation = self
+                    .tree
+                    .item_generation(item)
+                    .ok_or(DockError::UnknownItem(item))?;
+                Ok((item, generation))
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_close_plan_valid(&self, plan: &ClosePlan) -> bool {
+        self.close.is_plan_valid(&self.tree, &self.policy, plan)
+    }
+
+    fn apply_close_action(&mut self, action: ResolvedAction) -> CloseResolution {
+        match action {
             ResolvedAction::Stale => CloseResolution::Stale,
             ResolvedAction::Waiting {
                 request_id,
@@ -99,9 +169,7 @@ impl Dockspace {
             return Ok(Vec::new());
         }
         let mut staged = self.committed_tree_clone();
-        for &item in items {
-            staged.remove_item(item)?;
-        }
+        staged.remove_items(items)?;
         self.commit_structural_edit(staged)?;
         let items = items.to_vec();
         self.events.push(DockEvent::ItemsClosed {

@@ -11,6 +11,7 @@ use crate::interaction::{DragSource, can_split_root, collect_source_items};
 use crate::model::{DockNode, EdgeDockSpec, ZoomTarget};
 #[cfg(doc)]
 use crate::policy::DockPolicy;
+use crate::resize::{ActiveResize, ActiveResizeTarget};
 use crate::tree::{EdgeDock, NodeKind, Root, WorkspaceTree};
 
 impl Dockspace {
@@ -395,6 +396,7 @@ impl Dockspace {
             self.tree.hidden_items.insert(item);
         }
         let report = self.tree.normalize()?;
+        self.close.discard_stale(&self.tree, &self.policy);
         self.emit_normalize_report(report);
         self.discard_drop_target(loc.surface);
         if !visible
@@ -487,7 +489,8 @@ impl Dockspace {
         Ok(())
     }
 
-    /// Toggles a collapsible edge dock open or closed, returning its new open state.
+    /// Toggles a collapsible edge dock and supersedes a resize of that dock.
+    /// Returns its new open state.
     pub fn toggle_edge_dock(
         &mut self,
         surface: SurfaceId,
@@ -496,18 +499,36 @@ impl Dockspace {
         if !self.policy.allow_edge_dock_toggle {
             return Err(DockError::PolicyRejected("edge dock toggle is disabled"));
         }
-        self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        let Some(dock) = surf.edge_docks.get_mut(&side) else {
-            return Err(DockError::InvalidLayout("edge dock not present"));
-        };
+        let dock = self
+            .tree
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         if dock.open && !dock.collapsible {
             return Ok(true);
         }
-        dock.open = !dock.open;
-        let open = dock.open;
+        let open = !dock.open;
+        self.commit_edge_dock_open(surface, side, open)?;
+        Ok(open)
+    }
+
+    fn commit_edge_dock_open(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        open: bool,
+    ) -> Result<(), DockError> {
+        if self.active_resize_target() == Some(ActiveResizeTarget::EdgeDock { surface, side }) {
+            self.cancel_resize();
+        }
+        let dock = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .and_then(|s| s.edge_docks.get_mut(&side))
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
+        dock.open = open;
         self.discard_drop_target(surface);
         self.events.push(DockEvent::EdgeDockToggled {
             surface,
@@ -515,7 +536,7 @@ impl Dockspace {
             open,
         });
         self.bump_layout_version();
-        Ok(open)
+        Ok(())
     }
 
     /// Sets an edge dock's open state explicitly, returning `true` if the state changed.
@@ -532,13 +553,24 @@ impl Dockspace {
             .ok_or(DockError::InvalidLayout("edge dock not present"))?
             .open;
         if current == open {
-            return Ok(false);
+            // The explicit state can match the resize preview while changing the committed state.
+            if !matches!(self.active_resize, Some(ActiveResize::EdgeDock {
+                surface: resizing_surface, side: resizing_side, started_open, ..
+            }) if (resizing_surface, resizing_side) == (surface, side) && started_open != open)
+            {
+                return Ok(false);
+            }
+            if !self.policy.allow_edge_dock_toggle {
+                return Err(DockError::PolicyRejected("edge dock toggle is disabled"));
+            }
+            self.commit_edge_dock_open(surface, side, open)?;
+            return Ok(true);
         }
         let next = self.toggle_edge_dock(surface, side)?;
         Ok(next != current)
     }
 
-    /// Sets an edge dock's open logical extent.
+    /// Sets an edge dock's open logical extent, superseding a resize of that dock.
     pub fn set_edge_dock_size(
         &mut self,
         surface: SurfaceId,
@@ -550,16 +582,24 @@ impl Dockspace {
                 "edge dock size must be finite and non-negative",
             ));
         }
-        self.tree.persistent_surface(surface)?;
-        let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
-            return Err(DockError::UnknownSurface(surface));
-        };
-        let Some(dock) = surf.edge_docks.get_mut(&side) else {
-            return Err(DockError::InvalidLayout("edge dock not present"));
-        };
+        let dock = self
+            .tree
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         let clamped = dock.max_size.map_or(extent.max(dock.min_size), |m| {
             extent.clamp(dock.min_size, m)
         });
+        if self.active_resize_target() == Some(ActiveResizeTarget::EdgeDock { surface, side }) {
+            self.cancel_resize();
+        }
+        let dock = self
+            .tree
+            .surfaces
+            .get_mut(&surface)
+            .and_then(|s| s.edge_docks.get_mut(&side))
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         dock.size = clamped;
         self.discard_drop_target(surface);
         self.bump_layout_version();

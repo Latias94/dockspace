@@ -53,6 +53,162 @@ fn empty_workspace() -> Dockspace {
     .unwrap()
 }
 
+fn fixed_grid(rows: usize, columns: usize) -> GridShape {
+    GridShape::Fixed {
+        rows: NonZeroUsize::new(rows).unwrap(),
+        columns: NonZeroUsize::new(columns).unwrap(),
+    }
+}
+
+fn pane(id: u64) -> DockNode {
+    DockNode::pane(ItemId::try_from(id).unwrap())
+}
+
+fn assert_pruned_grid(source: &DockLayout, expected: &DockLayout, missing: &[u64]) {
+    let original = Dockspace::from_layout(source.clone(), DockPolicy::new()).unwrap();
+    let items = original.all_items();
+    let mut saved = ItemKeyMap::new();
+    for &item in &items {
+        saved.bind(item, item.to_string()).unwrap();
+    }
+    let document = DockDocument::from_layout(source, &saved, None).unwrap();
+    let mut keys = ItemKeyMap::new();
+    let missing: Vec<_> = missing
+        .iter()
+        .map(|id| ExternalKey::new(id.to_string()))
+        .collect();
+    let (pruned, report) = document
+        .into_layout_with_policy(&mut keys, UnknownKeyPolicy::Prune, |key| {
+            !missing.contains(key)
+        })
+        .unwrap();
+    assert_eq!(report.pruned_keys, missing);
+    assert_eq!(report.unknown_keys, [] as [(ItemId, ExternalKey); 0]);
+    assert!(missing.iter().all(|key| keys.id_of(key).is_none()));
+    let surviving = items.len() - missing.len();
+    assert_eq!(keys.iter().count(), surviving);
+    assert_eq!(keys.ensure_item("next").get(), surviving as u64 + 1);
+    assert_eq!(
+        DockDocument::from_layout(&pruned, &keys, None).unwrap(),
+        DockDocument::from_layout(expected, &saved, None).unwrap()
+    );
+}
+
+#[test]
+fn prune_fixed_grid_matches_closing_missing_item() {
+    let grid = DockNode::grid_with_weights(
+        fixed_grid(2, 2),
+        [0.25, 0.75],
+        [0.75, 0.25],
+        (1..=4).map(pane),
+    )
+    .unwrap();
+    let source = DockLayout::single(grid);
+    let mut closed = Dockspace::from_layout(source.clone(), DockPolicy::new()).unwrap();
+    assert!(closed.remove_item(ItemId::const_new::<4>()).unwrap());
+    assert_pruned_grid(&source, &closed.to_layout(), &[4]);
+}
+
+#[test]
+fn prune_fixed_grid_keeps_shared_tracks_after_a_full_row_or_column_is_removed() {
+    let row_weights = [0.125, 0.5, 0.375];
+    let col_weights = [0.375, 0.5, 0.125];
+    let grid = DockNode::grid_with_weights(
+        fixed_grid(3, 3),
+        row_weights,
+        col_weights,
+        (1..=9).map(pane),
+    )
+    .unwrap();
+    let source = DockLayout::single(grid);
+    let without_row = DockNode::grid_with_weights(
+        fixed_grid(2, 3),
+        [0.25, 0.75],
+        col_weights,
+        [1, 2, 3, 7, 8, 9].map(pane),
+    )
+    .unwrap();
+    assert_pruned_grid(&source, &DockLayout::single(without_row), &[4, 5, 6]);
+    let without_col = DockNode::grid_with_weights(
+        fixed_grid(3, 2),
+        row_weights,
+        [0.75, 0.25],
+        [1, 3, 4, 6, 7, 9].map(pane),
+    )
+    .unwrap();
+    assert_pruned_grid(&source, &DockLayout::single(without_col), &[2, 5, 8]);
+}
+
+#[test]
+fn prune_fixed_grid_diagonal_unwraps_rows_without_reordering_cells() {
+    let grid = DockNode::grid_with_weights(
+        fixed_grid(2, 2),
+        [0.25, 0.75],
+        [0.75, 0.25],
+        (1..=4).map(pane),
+    )
+    .unwrap();
+    let diagonal = DockNode::split(Axis::Vertical, [(pane(2), 0.25), (pane(3), 0.75)]).unwrap();
+    assert_pruned_grid(
+        &DockLayout::single(grid),
+        &DockLayout::single(diagonal),
+        &[1, 4],
+    );
+}
+
+#[test]
+fn prune_fixed_grid_flattens_same_axis_splits() {
+    let pair = |axis| DockNode::equal_split(axis, [pane(1), pane(2)]).unwrap();
+    let horizontal = DockNode::grid(
+        fixed_grid(2, 2),
+        [pair(Axis::Horizontal), pane(3), pane(4), pane(5)],
+    )
+    .unwrap();
+    let row = DockNode::split(
+        Axis::Horizontal,
+        [(pane(1), 0.25), (pane(2), 0.25), (pane(3), 0.5)],
+    )
+    .unwrap();
+    assert_pruned_grid(
+        &DockLayout::single(horizontal),
+        &DockLayout::single(row),
+        &[4, 5],
+    );
+
+    let vertical = DockNode::grid(
+        fixed_grid(2, 2),
+        [pair(Axis::Vertical), pane(3), pane(4), pane(5)],
+    )
+    .unwrap();
+    let bottom = DockNode::equal_split(Axis::Horizontal, [pane(4), pane(5)]).unwrap();
+    let rows = DockNode::split(
+        Axis::Vertical,
+        [(pane(1), 0.25), (pane(2), 0.25), (bottom, 0.5)],
+    )
+    .unwrap();
+    assert_pruned_grid(
+        &DockLayout::single(vertical),
+        &DockLayout::single(rows),
+        &[3],
+    );
+}
+
+#[test]
+fn prune_fixed_grid_unwraps_one_cell_and_retires_an_empty_grid() {
+    let source = DockLayout::single(DockNode::grid(fixed_grid(2, 2), (1..=4).map(pane)).unwrap());
+    assert_pruned_grid(&source, &DockLayout::single(pane(3)), &[1, 2, 4]);
+    let mut empty = source.clone();
+    empty.surfaces[0].main = None;
+    assert_pruned_grid(&source, &empty, &[1, 2, 3, 4]);
+}
+
+#[test]
+fn prune_auto_grid_keeps_single_child_in_the_declaration() {
+    let source = DockLayout::single(DockNode::grid(GridShape::Auto, [pane(1), pane(2)]).unwrap());
+    let expected = DockLayout::single(DockNode::grid(GridShape::Auto, [pane(2)]).unwrap());
+    assert_pruned_grid(&source, &expected, &[1]);
+}
+
 fn editor_only(key: &ExternalKey) -> bool {
     key.as_str() == "editor"
 }
