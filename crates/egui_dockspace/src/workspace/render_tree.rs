@@ -308,12 +308,11 @@ impl EguiDockWorkspace {
             );
             let interactive = !occluded && !self.gesture.blocks_widgets();
             let hovered = interactive && response.hovered();
-            let hidden = self.dockspace.to_layout().hidden_items;
             let titles: Vec<_> = self
                 .dockspace
                 .items_in_root(dock.root)
                 .into_iter()
-                .filter(|item| !hidden.contains(item))
+                .filter(|&item| self.dockspace.is_item_open(item))
                 .filter_map(|item| {
                     let label = viewer
                         .title(item)
