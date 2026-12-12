@@ -1,8 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use dockspace::{
-    CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseRequestId, CloseResolution,
-    CloseScope, CloseToken, Dockspace, ItemId, SurfaceId,
+    CloseDecision, ClosePlan, CloseRequestId, CloseResolution, CloseScope, CloseToken,
+    SurfaceCloseBatch, SurfaceCloseStart,
 };
 use gpui::{AnyWindowHandle, App, Context, Entity, Window};
 
@@ -11,105 +9,7 @@ use super::{DockWorkspace, SurfaceInstance};
 pub(super) struct PrimaryClose {
     instance: SurfaceInstance,
     window: AnyWindowHandle,
-    items: BTreeMap<SurfaceId, Vec<ItemId>>,
-    plans: BTreeMap<SurfaceId, ClosePlan>,
-    approved: BTreeSet<CloseToken>,
-}
-
-fn surface_items(core: &Dockspace) -> BTreeMap<SurfaceId, Vec<ItemId>> {
-    let mut surfaces: BTreeMap<_, Vec<_>> = core
-        .surfaces()
-        .into_iter()
-        .map(|surface| (surface, Vec::new()))
-        .collect();
-    for item in core.all_items() {
-        if let Some(items) = core
-            .item_location(item)
-            .and_then(|location| surfaces.get_mut(&location.surface))
-        {
-            items.push(item);
-        }
-    }
-    for items in surfaces.values_mut() {
-        items.sort_unstable();
-    }
-    surfaces
-}
-
-impl PrimaryClose {
-    fn prepare(&mut self, staged: &mut Dockspace) -> Option<Vec<ClosePlan>> {
-        for plan in staged.pending_close_plans() {
-            if let CloseScope::Surface(surface) = plan.scope
-                && self.items.contains_key(&surface)
-            {
-                self.plans.insert(surface, plan);
-            } else if let Some(approval) = plan.pending_items.first() {
-                // Replace overlapping item and container prompts with one plan per surface.
-                staged.resolve_close(approval.token, CloseDecision::Veto);
-            }
-        }
-        let mut new_plans = Vec::new();
-        for (&surface, items) in &self.items {
-            if self.plans.contains_key(&surface)
-                || items
-                    .iter()
-                    .all(|&item| staged.policy().effective_close(item) == ClosePolicy::Immediate)
-            {
-                continue;
-            }
-            let CloseOutcome::Pending(plan) =
-                staged.request_close(CloseScope::Surface(surface)).ok()?
-            else {
-                return None;
-            };
-            new_plans.push(plan.clone());
-            self.plans.insert(surface, plan);
-        }
-        Some(new_plans)
-    }
-
-    fn is_current(&self, core: &Dockspace) -> bool {
-        !core.policy().locked
-            && self.items == surface_items(core)
-            && self.items.iter().all(|(surface, items)| {
-                if let Some(plan) = self.plans.get(surface) {
-                    plan.pending_items
-                        .iter()
-                        .all(|approval| core.is_close_token_valid(approval.token))
-                } else {
-                    items
-                        .iter()
-                        .all(|&item| core.policy().effective_close(item) == ClosePolicy::Immediate)
-                }
-            })
-    }
-
-    fn commit(&self, staged: &mut Dockspace) -> Option<Vec<ItemId>> {
-        let mut closed = Vec::new();
-        for &surface in self.items.keys() {
-            if let Some(plan) = self.plans.get(&surface) {
-                // Retain the actual core tokens until every surface is ready so core can
-                // validate the original item generations and policy in this transaction.
-                for approval in &plan.pending_items {
-                    match staged.resolve_close(approval.token, CloseDecision::Approve) {
-                        CloseResolution::Waiting { .. } => {}
-                        CloseResolution::Completed { closed_items, .. } => {
-                            closed.extend(closed_items);
-                        }
-                        CloseResolution::Cancelled { .. } | CloseResolution::Stale => return None,
-                    }
-                }
-            } else {
-                let CloseOutcome::Closed { items } =
-                    staged.request_close(CloseScope::Surface(surface)).ok()?
-                else {
-                    return None;
-                };
-                closed.extend(items);
-            }
-        }
-        Some(closed)
-    }
+    batch: SurfaceCloseBatch,
 }
 
 impl DockWorkspace {
@@ -150,50 +50,42 @@ impl DockWorkspace {
             return false;
         }
 
-        let mut close = PrimaryClose {
-            instance,
-            window: window.window_handle(),
-            items: surface_items(&self.dockspace),
-            plans: BTreeMap::new(),
-            approved: BTreeSet::new(),
-        };
-        if !self.can_close_primary_surfaces(&close, cx) {
+        let surfaces = self.dockspace.surfaces();
+        if !surfaces
+            .iter()
+            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx))
+        {
             return false;
         }
-        let mut staged = self.dockspace.clone();
-        let Some(new_plans) = close.prepare(&mut staged) else {
-            return false;
-        };
-        if close.plans.is_empty() {
-            if close.commit(&mut staged).is_none() {
-                return false;
+        match self.dockspace.begin_surface_close_batch(surfaces) {
+            Ok(SurfaceCloseStart::Immediate { .. }) => {
+                self.cancel_gestures();
+                self.sync_and_notify(cx);
+                true
             }
-            self.dockspace = staged;
-            self.cancel_gestures();
-            self.sync_and_notify(cx);
-            return true;
+            Ok(SurfaceCloseStart::Pending { batch, new_plans }) => {
+                self.primary_close = Some(PrimaryClose {
+                    instance,
+                    window: window.window_handle(),
+                    batch,
+                });
+                self.sync_and_notify(cx);
+                for plan in new_plans {
+                    Self::dispatch_close_plan(plan, window, cx);
+                }
+                false
+            }
+            Err(_) => false,
         }
-
-        self.dockspace = staged;
-        self.primary_close = Some(close);
-        self.sync_and_notify(cx);
-        for plan in new_plans {
-            Self::dispatch_close_plan(plan, window, cx);
-        }
-        false
     }
 
     /// Returns confirmations that still need a decision, including during primary-window close.
     pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
-        let mut plans = self.dockspace.pending_close_plans();
         if let Some(close) = &self.primary_close {
-            for plan in &mut plans {
-                plan.pending_items
-                    .retain(|approval| !close.approved.contains(&approval.token));
-            }
-            plans.retain(|plan| !plan.pending_items.is_empty());
+            close.batch.pending_plans(&self.dockspace)
+        } else {
+            self.dockspace.pending_close_plans()
         }
-        plans
     }
 
     pub(super) fn dispatch_close_plan(plan: ClosePlan, window: &Window, cx: &mut Context<Self>) {
@@ -208,7 +100,7 @@ impl DockWorkspace {
                     || ws
                         .primary_close
                         .as_ref()
-                        .is_some_and(|close| close.approved.contains(&approval.token))
+                        .is_some_and(|close| close.batch.is_approved(approval.token))
                 {
                     continue;
                 }
@@ -243,34 +135,19 @@ impl DockWorkspace {
         }
     }
 
-    fn can_close_primary_surfaces(&self, close: &PrimaryClose, cx: &App) -> bool {
-        close
-            .items
-            .keys()
-            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx))
-    }
-
     pub(super) fn cancel_stale_primary_close(&mut self) -> bool {
-        self.primary_close
-            .as_ref()
-            .is_some_and(|close| !close.is_current(&self.dockspace))
-            && self.cancel_primary_close()
+        self.primary_close.as_ref().is_some_and(|close| {
+            !close
+                .batch
+                .is_current(&self.dockspace, &self.dockspace.surfaces())
+        }) && self.cancel_primary_close()
     }
 
     pub(super) fn cancel_primary_close(&mut self) -> bool {
         let Some(close) = self.primary_close.take() else {
             return false;
         };
-        for plan in close.plans.into_values() {
-            for approval in plan.pending_items {
-                if let CloseResolution::Cancelled { .. } = self
-                    .dockspace
-                    .resolve_close(approval.token, CloseDecision::Veto)
-                {
-                    break;
-                }
-            }
-        }
+        close.batch.cancel(&mut self.dockspace);
         true
     }
 
@@ -281,78 +158,60 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<CloseResolution> {
         let close = self.primary_close.as_ref()?;
-        let (&surface, plan) = close.plans.iter().find(|(_, plan)| {
-            plan.pending_items
-                .iter()
-                .any(|approval| approval.token == token)
-        })?;
-        let request_id = plan.request_id;
-        if close.approved.contains(&token) {
+        if !close.batch.owns_token(token) {
+            return None;
+        }
+        if close.batch.is_approved(token) {
             return Some(CloseResolution::Stale);
-        }
-        if self.cancel_stale_primary_close() {
-            self.sync_and_notify(cx);
-            return Some(CloseResolution::Stale);
-        }
-        let close = self.primary_close.as_ref()?;
-        if decision == CloseDecision::Veto || !self.can_close_primary_surfaces(close, cx) {
-            self.cancel_primary_close();
-            self.sync_and_notify(cx);
-            return Some(CloseResolution::Cancelled { request_id });
-        }
-        let close = self.primary_close.as_mut()?;
-        close.approved.insert(token);
-        let remaining = close
-            .plans
-            .values()
-            .map(|plan| plan.pending_items.len())
-            .sum::<usize>()
-            - close.approved.len();
-        if remaining > 0 {
-            cx.notify();
-            return Some(CloseResolution::Waiting {
-                request_id,
-                remaining,
-            });
         }
 
-        let mut staged = self.dockspace.clone();
-        let Some(closed_items) = close.commit(&mut staged) else {
-            self.cancel_primary_close();
-            self.sync_and_notify(cx);
-            return Some(CloseResolution::Stale);
-        };
-        let (instance, handle) = (close.instance, close.window);
-        self.primary_close = None;
-        self.dockspace = staged;
-        self.cancel_gestures();
-        self.sync_and_notify(cx);
-        // Panel hooks may approve synchronously while the platform close callback is still
-        // on the stack. Resume on the next foreground turn, outside both window borrows.
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            cx.update(move |cx| {
-                cx.defer(move |cx| {
-                    if weak.upgrade().is_some_and(|workspace| {
-                        let ws = workspace.read(cx);
-                        ws.current_surface_instance(instance.surface) == Some(instance)
-                            && ws
-                                .window_record(instance.surface)
-                                .map(|record| record.handle)
-                                == Some(handle)
-                            && ws.dockspace.surfaces() == [instance.surface]
-                            && ws.dockspace.all_items().is_empty()
-                    }) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                });
-            });
-        })
-        .detach();
-        Some(CloseResolution::Completed {
-            request_id,
-            closed_items,
-            closed_surface: (surface != instance.surface).then_some(surface),
-        })
+        let expected = self.dockspace.surfaces();
+        let can_close_all = expected
+            .iter()
+            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx));
+        let close = self.primary_close.as_mut()?;
+        let res = close.batch.resolve(
+            &mut self.dockspace,
+            &expected,
+            token,
+            decision,
+            can_close_all,
+        )?;
+        match res {
+            CloseResolution::Waiting { .. } => cx.notify(),
+            CloseResolution::Completed { .. } => {
+                let (instance, handle) = (close.instance, close.window);
+                self.primary_close = None;
+                self.cancel_gestures();
+                self.sync_and_notify(cx);
+                // Panel hooks may approve synchronously while the platform close callback is still
+                // on the stack. Resume on the next foreground turn, outside both window borrows.
+                let weak = cx.weak_entity();
+                cx.spawn(async move |_, cx| {
+                    cx.update(move |cx| {
+                        cx.defer(move |cx| {
+                            if weak.upgrade().is_some_and(|workspace| {
+                                let ws = workspace.read(cx);
+                                ws.current_surface_instance(instance.surface) == Some(instance)
+                                    && ws
+                                        .window_record(instance.surface)
+                                        .map(|record| record.handle)
+                                        == Some(handle)
+                                    && ws.dockspace.surfaces() == [instance.surface]
+                                    && ws.dockspace.all_items().is_empty()
+                            }) {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+            CloseResolution::Cancelled { .. } | CloseResolution::Stale => {
+                self.primary_close = None;
+                self.sync_and_notify(cx);
+            }
+        }
+        Some(res)
     }
 }

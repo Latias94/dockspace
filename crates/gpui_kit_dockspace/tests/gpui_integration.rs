@@ -595,6 +595,71 @@ fn primary_close_waits_for_every_surface_and_veto_leaves_all_windows_intact(
 }
 
 #[gpui_kit::test]
+fn primary_close_rejects_replaced_same_id_item_on_immediate_surface(cx: &mut TestAppContext) {
+    let replaced = ItemId::const_new::<1>();
+    let anchor = ItemId::const_new::<2>();
+    let draft = ItemId::const_new::<3>();
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::single(DockNode::central_tabs([replaced, anchor, draft]));
+        let policy = DockPolicy::default().with_item_rule(
+            draft,
+            ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+        );
+        DockWorkspace::new(layout, policy, cx).unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let close = workspace.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                .unwrap_or(true)
+        });
+        DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let pop_out = ui.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let tabs = ws.dockspace().item_location(draft).unwrap().node;
+            ws.pop_out_tab(tabs, draft.into(), window, cx).unwrap()
+        })
+    });
+    ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+
+    assert!(!ui.simulate_close());
+    ui.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            let plans = ws.pending_close_plans();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].scope, CloseScope::Surface(pop_out));
+            let token = plans[0].pending_items[0].token;
+
+            // Restore the same layout before the workspace can observe any membership change.
+            let dockspace = ws.dockspace_mut();
+            let before = dockspace.to_layout();
+            assert!(dockspace.remove_item(replaced).unwrap());
+            let tabs = dockspace.item_location(anchor).unwrap().node;
+            dockspace
+                .add_item(replaced, tabs, DropZone::Center, Some(0))
+                .unwrap();
+            assert_eq!(dockspace.to_layout(), before);
+            assert!(dockspace.is_close_token_valid(token));
+
+            assert_eq!(
+                ws.resolve_close(token, CloseDecision::Approve, cx),
+                CloseResolution::Stale
+            );
+            assert_eq!(ws.pending_close_plans(), [] as [dockspace::ClosePlan; 0]);
+            assert_eq!(ws.dockspace().to_layout(), before);
+        });
+    });
+    ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+}
+
+#[gpui_kit::test]
 fn clipped_floating_titlebars_keep_controls_and_the_grip_in_view_in_both_directions(
     cx: &mut TestAppContext,
 ) {
