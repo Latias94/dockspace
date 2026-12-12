@@ -6,7 +6,7 @@
 
 Thin OS desktop probing and window-control bridge over lifetime-bound `raw_window_handle::WindowHandle<'_>` for multiview docking in [`dockspace`](../dockspace) (Rust `1.88+`, Edition 2024).
 
-![Live OS tab tear-off and cross-window docking powered by dockspace_os](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
+![Multi-window OS pop-out, synchronized native titlebar appearance, and dock-back powered by dockspace_os](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
 
 ```toml
 [dependencies]
@@ -16,7 +16,7 @@ dockspace_os = "0.4"
 ## Safety & Design
 
 - **Sound lifetime boundary**: all window queries and mutations take a borrowed `WindowHandle<'_>` obtained on demand from a live `HasWindowHandle` owner rather than cached raw pointers; `AppKit` entry points verify `MainThreadMarker`.
-- **Isolated FFI leaf**: keeps `dockspace`, `dockspace_chrome`, `egui_dockspace`, and `gpui_kit_dockspace` 100% `#![forbid(unsafe_code)]` while justifying every `unsafe` block internally with `// SAFETY:` comments.
+- **Isolated FFI leaf**: keeps `dockspace`, `dockspace_chrome`, `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace` 100% `#![forbid(unsafe_code)]` while justifying every `unsafe` block internally with `// SAFETY:` comments.
 
 ## Supported Platforms
 

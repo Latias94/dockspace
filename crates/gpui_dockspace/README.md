@@ -6,7 +6,7 @@
 
 Official pure [`gpui 0.3`](https://crates.io/crates/gpui) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.95+`, Edition 2024) — no `gpui-kit` or `gpui-component` dependency required.
 
-![gpui_dockspace Relay Workbench running on official GPUI 0.3](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/gpui-workbench.png)
+![gpui_dockspace Relay Workbench running on official GPUI 0.3](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/gpui-workbench.gif)
 
 ## Quickstart
 

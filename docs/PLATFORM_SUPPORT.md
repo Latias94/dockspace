@@ -1,8 +1,8 @@
-# Platform Support (`v0.3.0`)
+# Platform Support (`v0.4.0`)
 
 `dockspace` core (`crates/dockspace`) and `dockspace_chrome` (`crates/dockspace_chrome`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
 
-For desktop multi-window live tear-off without forking UI frameworks, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs.
+For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs.
 
 ## OS capability matrix (`dockspace_os`)
 
@@ -17,7 +17,7 @@ For desktop multi-window live tear-off without forking UI frameworks, `dockspace
 
 ### Graceful degradation on Wayland & unsupported platforms
 
-When `dockspace_os::capabilities().supports_live_tear_off()` returns `false` (including Wayland / Xwayland sessions where `WAYLAND_DISPLAY` is set, or builds without `native-multiview`), `gpui_kit_dockspace` automatically keeps:
+When `dockspace_os::capabilities().supports_live_tear_off()` returns `false` (including Wayland / Xwayland sessions where `WAYLAND_DISPLAY` is set, or builds without `native-multiview`), `gpui_dockspace` and `gpui_kit_dockspace` automatically keep:
 
 - Full local docking (5-way local & 4-way outer `DropGuides`, splits, grids, junctions, nested layout tabs, collapsible edge docks, zoom).
 - Full contained floating windows (move, 8-way resize, Z-order, `Alt`-drag to redock).
@@ -29,8 +29,14 @@ Only live cross-desktop OS tear-off ghosting degrades cleanly to contained float
 
 All `dockspace_os` desktop coordinates use a **global top-left origin** (negative `x`/`y` on monitors positioned left of or above the primary display):
 
-- **Windows (`Win32`) & Linux (`X11`)**: `desktop_coordinates_are_logical == false`. Desktop rects and cursor points are physical pixels, and each `MonitorWorkArea` carries `desktop_unit_scale == scale_factor` (`MonitorWorkArea::physical`). When opening GPUI pop-out or provisional windows, `gpui_kit_dockspace` selects the matching `DisplayId` and divides target origin and size by the target monitor's `desktop_unit_scale`.
+- **Windows (`Win32`) & Linux (`X11`)**: `desktop_coordinates_are_logical == false`. Desktop rects and cursor points are physical pixels, and each `MonitorWorkArea` carries `desktop_unit_scale == scale_factor` (`MonitorWorkArea::physical`). When opening GPUI pop-out or provisional windows, `gpui_dockspace` and `gpui_kit_dockspace` select the matching `DisplayId` and divide target origin and size by the target monitor's `desktop_unit_scale`.
 - **macOS (`AppKit`)**: `desktop_coordinates_are_logical == true`. `dockspace_os` converts AppKit's bottom-left point coordinates to global top-left logical points (`1:1` with GPUI `Pixels`), and each `MonitorWorkArea` records its Retina `scale_factor` alongside `desktop_unit_scale == 1.0` (`MonitorWorkArea::logical_desktop`). All AppKit entry points verify `objc2::MainThreadMarker` and fail closed (`None` / `false`) if called off the main thread.
+
+## Feature selection for `gpui_dockspace`
+
+- Targets official crates.io `gpui 0.3` (`rust-version = "1.95"`, `#![forbid(unsafe_code)]`), with `default = ["motion"]`.
+- Enable `serde` for Schema v4 flat-arena JSON persistence (`save_document` / `load_document`).
+- Enable `native-multiview` to turn on live desktop tear-off and DPI-aware desktop placement via `dockspace_os` (automatically forwards `x11` to `dockspace_os` and `gpui` on Linux).
 
 ## Feature selection for `gpui_kit_dockspace`
 
@@ -49,8 +55,7 @@ gpui_kit_dockspace = { version = "0.4", default-features = false, features = ["g
 
 `egui_dockspace` targets crates.io `egui 0.38` / `eframe 0.38` (`rust-version = "1.95"`, `#![forbid(unsafe_code)]`):
 
-- **Default desktop mode (`default = ["motion", "serde", "eframe"]`)**: Works out of the box on Windows, macOS, and Linux with single-window docking, contained floating frames, and programmatic multi-window OS Pop-Outs via `egui::Context::show_viewport_immediate`.
-- **`wasm32-unknown-unknown`**: Use `default-features = false, features = ["motion", "serde"]` (embedded single-canvas docking + contained floats, zero native OS dependencies).
+- **Default mode (`default = ["motion", "serde"]`)**: Works out of the box on desktop (`Windows`, `macOS`, `Linux`) and `wasm32-unknown-unknown` with zero native OS dependencies — single-window docking, contained floating frames, and programmatic multi-window OS Pop-Outs via `egui::Context::show_viewport_immediate`. Enable `eframe` when pairing `EframeRootHandles` with `native-multiview`.
 - **Live OS drag tear-off (`features = ["native-multiview"]`)**: Implement `egui_dockspace::NativeViewportHandles` to connect `dockspace_os` across all open viewports:
   - **Direct `winit` path**: Host `winit` + `egui-winit` directly and return each viewport's `WindowHandle<'_>`.
-  - **Minimal `eframe 0.38` patch path**: Apply [`patches/eframe-0.38-viewport-handles.patch`](../patches/eframe-0.38-viewport-handles.patch) (~85 lines adding `eframe::Frame::viewport_window(ViewportId)`) via `scripts/apply_eframe_patch.py`; see `integration/eframe-multiview-demo`.
+  - **Minimal `eframe 0.38` patch path**: Apply [`patches/eframe-0.38-viewport-handles.patch`](../patches/eframe-0.38-viewport-handles.patch) (~85 lines adding scoped `eframe::Frame::with_viewport_window(ViewportId, callback)`) via `scripts/apply_eframe_patch.py`; see `integration/eframe-multiview-demo`.

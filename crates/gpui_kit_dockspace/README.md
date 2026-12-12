@@ -10,9 +10,9 @@ Flagship GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapte
 
 ![gpui_kit_dockspace flagship workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
 
-### Live OS Tab Tear-Off & Cross-Window Docking (real-time panel preview in passthrough ghost window)
+### Native OS Multi-Window Pop-Out & Dock-Back
 
-![gpui_kit_dockspace live tab-drag tear-off with live panel preview and cross-window compass redock demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
+![Dockspace multi-window OS pop-out, synchronized Dark/Light native titlebars, and Dock Back demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
 
 ## Highlights
 

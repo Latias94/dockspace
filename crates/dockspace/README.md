@@ -7,11 +7,13 @@
 
 Renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024).
 
-![Dockspace flagship gpui-kit workbench: floating frame move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif)
+![Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, floating palette, and Dark/Light theme](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/gpui-workbench.gif)
 
-| Native OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| `gpui-kit 0.13` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
-| ![Dockspace live tab-drag tear-off with live panel preview and cross-window 5-way compass redock](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif) | ![Dockspace egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
+| ![Dockspace gpui-kit workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif) | ![Dockspace egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
+
+![Dockspace Native OS Multiview: pop out a live editor into a native OS window, work side by side with synchronized Dark/Light native titlebars, and dock back into the main window](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/multiview.gif)
 
 ## Which crate should I depend on?
 

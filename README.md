@@ -12,16 +12,16 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 `Rust 1.88+ Core / 1.91+ gpui-kit / 1.95+ gpui & egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui 0.3` · `gpui-kit 0.13` · `egui / eframe 0.38`
 
 <p align="center">
-  <img src="screenshots/gpui-workbench.png" alt="Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 2x2 shared-track telemetry grid, collapsible EdgeDocks, contained floating palette, and Dark/Light themes" width="100%">
+  <img src="screenshots/gpui-workbench.gif" alt="Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 5-way compass split, 2x2 shared-track telemetry grid 4-way junction resize, collapsible EdgeDocks, contained floating palette, and Dark/Light themes" width="100%">
 </p>
+
+| `gpui-kit 0.13` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| :---: | :---: |
+| ![Dockspace gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch](screenshots/workbench.gif) | ![Dockspace egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
 
 <p align="center">
-  <img src="screenshots/workbench.gif" alt="Dockspace gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch" width="100%">
+  <img src="screenshots/multiview.gif" alt="Dockspace Native OS Multiview: pop out a live editor into a native OS window, work side by side with synchronized Dark/Light native titlebars, and dock back into the main window" width="100%">
 </p>
-
-| Native OS Multiview (`gpui_kit_dockspace` + `dockspace_os`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
-| :---: | :---: |
-| ![Dockspace live tab-drag tear-off: drag tab out with live panel preview, materialize native OS window, and drag back onto the main window 5-way compass](screenshots/multiview.gif) | ![Dockspace egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
 
 ---
 

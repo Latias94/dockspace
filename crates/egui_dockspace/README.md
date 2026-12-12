@@ -62,6 +62,7 @@ impl PaneViewer for MyViewer {
 - **Tabs and focus.** Only one workspace per viewport owns the keyboard and shows the focused accent. A pointer press or programmatic item activation can transfer ownership. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the focused container. `Ctrl+W` (or `⌘W` on macOS) closes the active tab when egui does not need keyboard input.
 - **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Use `↑` and `↓` to navigate, `Enter` to apply an action, and `Esc` to return focus. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
 - **Tab metadata.** Implement `PaneViewer::is_dirty` for an unsaved-changes dot and `PaneViewer::tab_tooltip` for additional hover details.
+- **Full style customization (`EguiDockStyle`).** All colors, tab/header/splitter dimensions, corner radii (`container_corner_radius` defaults to `CornerRadius::ZERO` for flat IDE splits while `floating_corner_radius` defaults to `CornerRadius::same(8)`), and focus chrome (`show_docked_focus_border`, default `false`) are public fields on `EguiDockStyle` alongside `EguiDockStyle::dark()` / `light()` presets and `set_style`.
 
 ## Feature flags
 
