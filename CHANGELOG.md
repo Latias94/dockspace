@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
+Backwards-compatible hardening, ergonomics, and performance release for `0.4.x`, unifying multi-window close cascades into core (`SurfaceCloseBatch`), adding `O(N)` batch close approval APIs (`resolve_close_plan` / `resolve_close_batch`), and resolving seven edge cases across close confirmation lifecycles, named layout tabs, bare-pane split policy, fixed-grid `Prune` restoration, edge-dock resize cancellation, and hidden plugin placeholders.
+
+### Added
+
+- **Core batch close approval APIs (`dockspace`)**: Added `Dockspace::resolve_close_plan(request_id, decision)` and `Dockspace::resolve_close_batch(decisions)` alongside single-pass `O(N)` bulk item removal (`execute_close`), reducing 512-tab batch close approval from `O(N^2)` to sub-millisecond linear execution while preserving atomic member, generation, and policy validation.
+- **Core multi-surface close coordinator (`dockspace`)**: Added `SurfaceCloseBatch`, `SurfaceCloseStart`, and `Dockspace::begin_surface_close_batch` capturing per-surface `(ItemId, generation)` membership snapshots, plan adoption/superseding, staged multi-surface approval tracking, and single-transaction commit/cancel, unifying primary-window close cascades across `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`.
+
+### Changed
+
+- **Unified primary-window close cascade across all three desktop adapters (`gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`)**: Migrated all three adapters onto `dockspace::SurfaceCloseBatch`, removing ~300 lines of duplicated cascade state machines while guaranteeing identical `(SurfaceId, ItemId, generation)` snapshot validation across GPUI, GPUI Kit, and egui.
+
+### Fixed
+
+- **`dockspace` (Core)**:
+  - **Stale close token revival**: Discarded invalidated `ClosePlan`s immediately on structural commits (`commit_tree`), policy updates (`set_policy`), and visibility changes (`set_item_visibility`) so an expired `CloseToken` can never reactivate if a `Confirm` item leaves its close scope and later returns.
+  - **Named `TabKey::Layout` tabs containing nested `Tabs`**: Preserved the single-entry `Tabs([TabEntry::Layout(sub, title)])` wrapper when detaching named layout tabs across split, root-edge dock, float, pop-out, and dock-back — keeping both the outer group title and the inner tab selection intact without double-wrapping `Split`/`Grid` layout tabs.
+  - **Bare `Pane` root-edge split policy**: Delegated `NodeKind::Pane` roots alongside `NodeKind::Tabs` roots in `can_split_root` so `dock_source_at_root_edge` honors item-level `allow_split = false` consistently with `can_dock_back`.
+  - **Fixed-grid `UnknownKeyPolicy::Prune` parity**: Extracted shared slot-preserving fixed-grid row compaction (`tree::grid`) used by both runtime `remove_item` normalization and `UnknownKeyPolicy::Prune` document loading, keeping surviving row/column relationships identical without consuming temporary `ItemKeyMap` IDs.
+  - **Explicit edge-dock edits during live resize**: Cancelled any active `ActiveResizeTarget::EdgeDock` targeting the same `(surface, side)` in `set_edge_dock_size` and `toggle_edge_dock` / `set_edge_dock_open`, preventing a subsequent `cancel_resize()` from reverting explicitly committed drawer widths or open states.
+- **`egui_dockspace`**:
+  - **Primary close scope isolation**: Snapshot-checked per-surface `(ItemId, generation)` membership via `SurfaceCloseBatch`, preventing late `Immediate` items added (or same-ID items recreated) during pending confirmation from being swept into an earlier primary-window close cascade.
+  - **Placeholder-hidden plugins in collapsed drawers & pop-out checks**: Filtered collapsed `EdgeDock` rail titles and `can_pop_out_from` using `Dockspace::is_item_open` (excluding both `hidden_items` and `placeholder_hidden_items`) and eliminated redundant per-frame `to_layout()` cloning in collapsed drawer rendering.
+- **`gpui_dockspace`**:
+  - **Pop-out window titles with hidden siblings**: Filtered `pop_out_title` candidates with `Dockspace::is_item_open` so a pop-out holding one visible panel alongside a hidden or `HidePlaceholder` sibling displays the visible panel's title instead of falling back to the generic window label.
+
 ## [0.4.0] - 2026-12-12
 
 Major quality, safety, and ecosystem milestone introducing the official pure **`gpui 0.3`** adapter crate (**`gpui_dockspace`**), panic-free `NonZeroU64` identifier constructors, atomic multi-step core transactions and read-only policy prechecks, hardened multi-window/OS lifecycles across `dockspace_os`, `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`, and deep fixes from a full three-track codebase audit.
@@ -211,7 +238,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Latias94/dockspace/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Latias94/dockspace/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Latias94/dockspace/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Latias94/dockspace/compare/v0.2.1...v0.3.0
