@@ -4,7 +4,6 @@ use super::EguiDockWorkspace;
 use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use super::paint::{ACTION_BUTTON_WIDTH, ActionIcon, action_button, top_corners};
-use super::surface::surface_roots;
 use crate::multiview::{
     InitialPopOutPlacement, fallback_monitor_bounds, placement_to_egui_rect,
     pop_out_viewport_builder, provisional_viewport_builder, viewport_placement_from_egui,
@@ -691,8 +690,7 @@ impl EguiDockWorkspace {
         if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
             return true;
         }
-        let layout = self.dockspace.to_layout();
-        let visible = |item: &ItemId| !layout.hidden_items.contains(item);
+        let visible = |item: &ItemId| self.dockspace.is_item_open(*item);
         let moved = match source {
             DragSource::Tab {
                 key: TabKey::Item(item),
@@ -725,14 +723,14 @@ impl EguiDockWorkspace {
                 .filter(|item| visible(item))
                 .count(),
         };
-        layout
-            .surfaces
-            .iter()
-            .find(|candidate| candidate.id == surface)
+        self.dockspace
+            .all_items()
             .into_iter()
-            .flat_map(surface_roots)
-            .flat_map(|root| self.dockspace.items_in_root(root))
-            .filter(visible)
+            .filter(|&item| {
+                self.dockspace
+                    .item_location(item)
+                    .is_some_and(|location| location.surface == surface && location.visible)
+            })
             .take(moved + 1)
             .count()
             > moved

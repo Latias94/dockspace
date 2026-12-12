@@ -6,42 +6,24 @@ use crate::multiview::PopOutCloseBehavior;
 use crate::pane::PaneViewer;
 use dockspace::{
     CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution, CloseScope, CloseToken,
-    DockError, ItemId, SurfaceId, TabKey,
+    DockError, ItemId, SurfaceCloseBatch, SurfaceCloseStart, SurfaceId, TabKey,
 };
 use egui::{Context, ViewportCommand, ViewportId};
-use std::collections::BTreeSet;
 
 pub(super) struct PrimaryClose {
     ctx: Context,
     viewport: ViewportId,
-    surfaces: Vec<SurfaceId>,
-    plans: Vec<ClosePlan>,
-    approved: BTreeSet<CloseToken>,
-}
-
-impl PrimaryClose {
-    fn remaining(&self) -> usize {
-        self.plans
-            .iter()
-            .flat_map(|plan| &plan.pending_items)
-            .filter(|item| !self.approved.contains(&item.token))
-            .count()
-    }
+    batch: SurfaceCloseBatch,
 }
 
 impl EguiDockWorkspace {
     /// Returns pending deferred close approval plans awaiting user confirmation.
     #[must_use]
     pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
-        let mut plans = self.dockspace.pending_close_plans();
-        if let Some(close) = &self.primary_close {
-            for plan in &mut plans {
-                plan.pending_items
-                    .retain(|item| !close.approved.contains(&item.token));
-            }
-            plans.retain(|plan| !plan.pending_items.is_empty());
+        match &self.primary_close {
+            Some(close) => close.batch.pending_plans(&self.dockspace),
+            None => self.dockspace.pending_close_plans(),
         }
-        plans
     }
 
     /// Requests a close using both core policy and the viewer's live close permissions.
@@ -54,7 +36,7 @@ impl EguiDockWorkspace {
         if self
             .primary_close
             .as_ref()
-            .is_some_and(|close| self.scope_in_surfaces(scope, &close.surfaces))
+            .is_some_and(|close| close.batch.contains_scope(&self.dockspace, scope))
             || !self.can_close_scope(scope, viewer)
         {
             return Ok(CloseOutcome::Vetoed);
@@ -152,17 +134,6 @@ impl EguiDockWorkspace {
         }
     }
 
-    fn scope_in_surfaces(&self, scope: CloseScope, surfaces: &[SurfaceId]) -> bool {
-        if let CloseScope::Surface(surface) = scope {
-            return surfaces.contains(&surface);
-        }
-        self.scope_items(scope).into_iter().any(|item| {
-            self.dockspace
-                .item_location(item)
-                .is_some_and(|location| surfaces.contains(&location.surface))
-        })
-    }
-
     /// Handles a close request from the primary viewport, including pane close confirmations.
     ///
     /// Call this from the primary viewport on every update. With `eframe`, use `App::logic` so
@@ -180,16 +151,11 @@ impl EguiDockWorkspace {
             if self.primary_close_is_valid(&close, viewer) {
                 self.primary_close = Some(close);
             } else {
-                self.cancel_primary_close(&close);
+                close.batch.cancel(&mut self.dockspace);
+                self.drain_core_outputs();
             }
-        } else if requested && let Some(close) = self.begin_primary_close(ctx, viewer) {
-            if close.remaining() != 0 {
-                self.primary_close = Some(close);
-            } else if self.complete_primary_close(&close, viewer).is_ok() {
-                return true;
-            } else {
-                self.cancel_primary_close(&close);
-            }
+        } else if requested && self.begin_primary_close(ctx, viewer) {
+            return true;
         }
         if requested {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -206,94 +172,58 @@ impl EguiDockWorkspace {
         surfaces
     }
 
-    fn begin_primary_close(
-        &mut self,
-        ctx: &Context,
-        viewer: &mut impl PaneViewer,
-    ) -> Option<PrimaryClose> {
+    fn begin_primary_close(&mut self, ctx: &Context, viewer: &mut impl PaneViewer) -> bool {
         let surfaces = self.primary_close_surfaces();
-        let mut needs_confirmation = Vec::new();
-        let existing = self.dockspace.pending_close_plans();
-        for &surface in &surfaces {
-            let scope = CloseScope::Surface(surface);
-            if !self.can_close_scope(scope, viewer) {
-                return None;
-            }
-            let plan = existing.iter().find(|plan| plan.scope == scope);
-            if plan.is_some()
-                || self.scope_items(scope).into_iter().any(|item| {
-                    self.dockspace.policy().effective_close(item) == ClosePolicy::Confirm
-                })
-            {
-                needs_confirmation.push((scope, plan.cloned()));
-            }
-        }
-        // A root shutdown takes ownership of all affected panes. Existing whole-surface
-        // plans can join it directly. Replace overlapping tab/group plans so a pane cannot
-        // be closed independently by an older confirmation while the cascade is pending.
-        let superseded = existing
+        if !surfaces
             .iter()
-            .filter(|plan| {
-                !matches!(plan.scope, CloseScope::Surface(_))
-                    && self.scope_in_surfaces(plan.scope, &surfaces)
-            })
-            .filter_map(|plan| plan.pending_items.first().map(|item| item.token))
-            .collect::<Vec<_>>();
-
-        let (plans, new_approvals) = self
-            .dockspace
-            .try_transaction(|dockspace| {
-                for token in superseded {
-                    dockspace.resolve_close(token, CloseDecision::Veto);
-                }
-                let mut plans = Vec::new();
-                let mut new_approvals = Vec::new();
-                for (scope, existing) in needs_confirmation {
-                    if let Some(plan) = existing {
-                        plans.push(plan);
-                    } else if let Ok(CloseOutcome::Pending(plan)) = dockspace.request_close(scope) {
-                        new_approvals.extend(plan.pending_items.iter().copied());
-                        plans.push(plan);
-                    } else {
-                        return Err(DockError::InvalidLayout("expected a pending close plan"));
-                    }
-                }
-                Ok((plans, new_approvals))
-            })
-            .ok()?;
-        let mut close = PrimaryClose {
-            ctx: ctx.clone(),
-            viewport: ctx.viewport_id(),
-            surfaces,
-            plans,
-            approved: BTreeSet::new(),
+            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), viewer))
+        {
+            return false;
+        }
+        let viewports = self.close_with_main_viewports();
+        let (mut batch, new_plans) = match self.dockspace.begin_surface_close_batch(surfaces) {
+            Ok(SurfaceCloseStart::Immediate { .. }) => {
+                self.finish_primary_close(ctx, viewports);
+                return true;
+            }
+            Ok(SurfaceCloseStart::Pending { batch, new_plans }) => (batch, new_plans),
+            Err(_) => return false,
         };
-        for approval in new_approvals {
+        for approval in new_plans.iter().flat_map(|plan| &plan.pending_items) {
             match viewer.on_close_request(approval.item, approval.token) {
                 Some(CloseDecision::Approve) => {
-                    close.approved.insert(approval.token);
+                    batch.approve_token(approval.token);
                 }
                 Some(CloseDecision::Veto) => {
-                    self.cancel_primary_close(&close);
-                    return None;
+                    batch.cancel(&mut self.dockspace);
+                    self.drain_core_outputs();
+                    return false;
                 }
                 None => {}
             }
         }
+        if batch.remaining() == 0 {
+            if self.complete_primary_close(&batch, ctx, viewer).is_ok() {
+                return true;
+            }
+            batch.cancel(&mut self.dockspace);
+        } else {
+            self.primary_close = Some(PrimaryClose {
+                ctx: ctx.clone(),
+                viewport: ctx.viewport_id(),
+                batch,
+            });
+        }
         self.drain_core_outputs();
-        Some(close)
+        false
     }
 
     fn primary_close_is_valid(&self, close: &PrimaryClose, viewer: &impl PaneViewer) -> bool {
-        close.surfaces == self.primary_close_surfaces()
-            && close
-                .surfaces
+        let expected = self.primary_close_surfaces();
+        close.batch.is_current(&self.dockspace, &expected)
+            && expected
                 .iter()
                 .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), viewer))
-            && {
-                let live = self.dockspace.pending_close_plans();
-                close.plans.iter().all(|plan| live.contains(plan))
-            }
     }
 
     fn resolve_primary_close(
@@ -302,123 +232,80 @@ impl EguiDockWorkspace {
         decision: CloseDecision,
         viewer: &impl PaneViewer,
     ) -> Option<CloseResolution> {
-        let plan = self
+        let mut close = self
             .primary_close
-            .as_ref()?
-            .plans
-            .iter()
-            .find(|plan| plan.pending_items.iter().any(|item| item.token == token))?;
-        let (request_id, scope) = (plan.request_id, plan.scope);
-        let mut close = self.primary_close.take()?;
-        if close.approved.contains(&token) {
+            .take_if(|close| close.batch.owns_token(token))?;
+        if close.batch.is_approved(token) {
             self.primary_close = Some(close);
             return Some(CloseResolution::Stale);
         }
-        if decision == CloseDecision::Approve && self.primary_close_is_valid(&close, viewer) {
-            close.approved.insert(token);
-            let remaining = close.remaining();
-            if remaining != 0 {
+        let expected = self.primary_close_surfaces();
+        let can_close_all = expected
+            .iter()
+            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), viewer));
+        let viewports = self.close_with_main_viewports();
+        let res = close.batch.resolve(
+            &mut self.dockspace,
+            &expected,
+            token,
+            decision,
+            can_close_all,
+        )?;
+        match res {
+            CloseResolution::Waiting { .. } => {
                 self.primary_close = Some(close);
-                return Some(CloseResolution::Waiting {
-                    request_id,
-                    remaining,
-                });
             }
-            if let Ok(closed_items) = self.complete_primary_close(&close, viewer) {
-                close
-                    .ctx
-                    .send_viewport_cmd_to(close.viewport, ViewportCommand::Close);
-                // egui-winit delivers the close event on the next pass.
-                close.ctx.request_repaint_of(close.viewport);
-                let closed_surface = match scope {
-                    CloseScope::Surface(surface)
-                        if self.dockspace.surface_kind(surface).is_none() =>
-                    {
-                        Some(surface)
-                    }
-                    _ => None,
-                };
-                return Some(CloseResolution::Completed {
-                    request_id,
-                    closed_items,
-                    closed_surface,
-                });
+            CloseResolution::Completed { .. } => {
+                self.finish_primary_close(
+                    &close.ctx,
+                    viewports.into_iter().chain([close.viewport]),
+                );
             }
+            CloseResolution::Cancelled { .. } | CloseResolution::Stale => self.drain_core_outputs(),
         }
-        let result = self.dockspace.resolve_close(token, CloseDecision::Veto);
-        self.cancel_primary_close(&close);
-        Some(result)
+        Some(res)
     }
 
     fn complete_primary_close(
         &mut self,
-        close: &PrimaryClose,
+        batch: &SurfaceCloseBatch,
+        ctx: &Context,
         viewer: &impl PaneViewer,
-    ) -> Result<Vec<ItemId>, DockError> {
-        let invalidated = || DockError::PolicyRejected("primary close is no longer valid");
-        if !self.primary_close_is_valid(close, viewer) {
-            return Err(invalidated());
+    ) -> Result<(), DockError> {
+        let expected = self.primary_close_surfaces();
+        if !expected
+            .iter()
+            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), viewer))
+        {
+            return Err(DockError::PolicyRejected(
+                "primary close is no longer valid",
+            ));
         }
-        let viewports = if self.pop_out_close_behavior == PopOutCloseBehavior::CloseWithMain {
+        let viewports = self.close_with_main_viewports();
+        batch.commit(&mut self.dockspace, &expected)?;
+        self.finish_primary_close(ctx, viewports);
+        Ok(())
+    }
+
+    fn close_with_main_viewports(&self) -> Vec<ViewportId> {
+        if self.pop_out_close_behavior == PopOutCloseBehavior::CloseWithMain {
             self.pop_out_viewports()
         } else {
             Vec::new()
-        };
-        // Core close plans commit per surface. Hold their approvals until they can all commit
-        // together, including surfaces that would otherwise close synchronously.
-        let closed = self.dockspace.try_transaction(|dockspace| {
-            let mut closed = Vec::new();
-            for &surface in &close.surfaces {
-                let scope = CloseScope::Surface(surface);
-                if let Some(plan) = close.plans.iter().find(|plan| plan.scope == scope) {
-                    let (last, earlier) =
-                        plan.pending_items.split_last().ok_or_else(invalidated)?;
-                    for item in earlier {
-                        if !matches!(
-                            dockspace.resolve_close(item.token, CloseDecision::Approve),
-                            CloseResolution::Waiting { .. }
-                        ) {
-                            return Err(invalidated());
-                        }
-                    }
-                    let CloseResolution::Completed { closed_items, .. } =
-                        dockspace.resolve_close(last.token, CloseDecision::Approve)
-                    else {
-                        return Err(invalidated());
-                    };
-                    closed.extend(closed_items);
-                } else if let Ok(CloseOutcome::Closed { items }) = dockspace.request_close(scope) {
-                    closed.extend(items);
-                } else {
-                    return Err(invalidated());
-                }
-            }
-            Ok(closed)
-        })?;
+        }
+    }
+
+    fn finish_primary_close(
+        &mut self,
+        ctx: &Context,
+        viewports: impl IntoIterator<Item = ViewportId>,
+    ) {
         self.cancel_active_gestures();
         self.drain_core_outputs();
         for viewport in viewports {
-            close
-                .ctx
-                .send_viewport_cmd_to(viewport, ViewportCommand::Close);
-            close.ctx.request_repaint_of(viewport);
+            ctx.send_viewport_cmd_to(viewport, ViewportCommand::Close);
+            ctx.request_repaint_of(viewport);
         }
-        Ok(closed)
-    }
-
-    fn cancel_primary_close(&mut self, close: &PrimaryClose) {
-        for plan in &close.plans {
-            for item in &plan.pending_items {
-                if self
-                    .dockspace
-                    .resolve_close(item.token, CloseDecision::Veto)
-                    != CloseResolution::Stale
-                {
-                    break;
-                }
-            }
-        }
-        self.drain_core_outputs();
     }
 
     /// Cascades close commands for an already accepted shutdown.

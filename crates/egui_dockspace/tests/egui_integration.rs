@@ -2914,6 +2914,89 @@ fn regression_primary_close_includes_primary_and_all_sync_approvals_in_the_batch
     }
 }
 
+fn pending_primary_close_with_immediate_main(
+    main: ItemId,
+    child: ItemId,
+) -> (EguiDockWorkspace, TestViewer, CloseToken) {
+    let pop = SurfaceId::const_new::<2>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main])),
+        ),
+        DockSurface::new(
+            pop,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([child])),
+        ),
+    ])
+    .unwrap();
+    let policy = DockPolicy::default().with_item_rule(
+        child,
+        dockspace::ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, policy).unwrap();
+    let mut viewer = TestViewer::new(&[(main, "Main"), (child, "Unsaved Child")]);
+    viewer.dirty.insert(child);
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    let (accepted, out) = primary_close_logic(&mut h, &mut ws, &mut viewer, true);
+    assert!(!accepted);
+    assert_primary_close_cancelled(&out, &[ws.viewport_id(pop)]);
+    let &[(item, token)] = viewer.pending_tokens.as_slice() else {
+        panic!("expected one pending confirmation for the child");
+    };
+    assert_eq!(item, child);
+    (ws, viewer, token)
+}
+
+#[test]
+fn late_item_on_immediate_surface_is_not_in_old_shutdown() {
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
+    let (mut ws, viewer, token) = pending_primary_close_with_immediate_main(a, b);
+    let main_tabs = ws.dockspace().item_location(a).unwrap().node;
+    ws.dockspace_mut()
+        .add_item(c, main_tabs, DropZone::Center, None)
+        .unwrap();
+
+    assert_eq!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert_eq!(ws.pending_close_plans(), []);
+    assert!(
+        [a, b, c]
+            .into_iter()
+            .all(|item| ws.dockspace().is_item_open(item))
+    );
+}
+
+#[test]
+fn replaced_same_id_item_on_immediate_surface_invalidates_primary_close() {
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let (mut ws, viewer, token) = pending_primary_close_with_immediate_main(a, b);
+    let main_tabs = ws.dockspace().item_location(a).unwrap().node;
+    let original = ws.dockspace().to_layout();
+    assert!(ws.dockspace_mut().remove_item(a).unwrap());
+    ws.dockspace_mut()
+        .add_item(a, main_tabs, DropZone::Center, None)
+        .unwrap();
+    assert_eq!(ws.dockspace().to_layout(), original);
+    assert!(ws.dockspace().is_close_token_valid(token));
+
+    assert_eq!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert_eq!(ws.pending_close_plans(), []);
+    assert!(
+        [a, b]
+            .into_iter()
+            .all(|item| ws.dockspace().is_item_open(item))
+    );
+}
+
 #[test]
 fn deferred_close_confirm_approve_and_veto() {
     let a = ItemId::const_new::<1>();
@@ -6106,6 +6189,130 @@ fn hidden_unknown_plugin_never_requests_a_title() {
             .iter()
             .any(|member| !member.visible)
     );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn collapsed_drawer_does_not_show_missing_plugin_titles() {
+    let editor = ItemId::const_new::<1>();
+    let console = ItemId::const_new::<2>();
+    let plugin = ItemId::const_new::<3>();
+    let drawer = EdgeDockSpec::new(
+        DockSide::Bottom,
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([console, plugin])),
+        160.0,
+    )
+    .with_open(false)
+    .with_collapsed_strip(24.0);
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([editor])),
+    )
+    .with_edge_dock(drawer)])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let plugin_key = ExternalKey::new("missing.plugin");
+    let mut keys = ItemKeyMap::new();
+    keys.bind(editor, ExternalKey::new("editor")).unwrap();
+    keys.bind(console, ExternalKey::new("console")).unwrap();
+    keys.bind(plugin, plugin_key.clone()).unwrap();
+    let document = ws.save_document(&keys, None).unwrap();
+    ws.load_document_with_policy(
+        document,
+        &mut keys,
+        dockspace::UnknownKeyPolicy::HidePlaceholder,
+        |key| key != &plugin_key,
+    )
+    .unwrap();
+    assert!(!ws.dockspace().is_item_open(plugin));
+
+    let mut viewer = TestViewer::new(&[(editor, "Editor"), (console, "Console")]);
+    viewer.strict_titles = true;
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    let out = h.step_idle(&mut ws, &mut viewer);
+    let strip = ws.last_layout(MAIN_SURFACE).unwrap().edge_docks[0]
+        .collapsed_strip_bounds
+        .expect("collapsed bottom drawer");
+    let title = text_center(&out, "Console").expect("known drawer title");
+    assert!(
+        strip.contains(
+            dockspace::LogicalPoint::new(f64::from(title.x), f64::from(title.y)).unwrap()
+        )
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn can_pop_out_excludes_placeholder_hidden_items() {
+    let editor = ItemId::const_new::<1>();
+    let preview = ItemId::const_new::<2>();
+    let plugin = ItemId::const_new::<3>();
+    let pop = SurfaceId::const_new::<2>();
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([editor])),
+        ),
+        DockSurface::new(
+            pop,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([preview, plugin])),
+        ),
+    ])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let plugin_key = ExternalKey::new("missing.plugin");
+    let mut keys = ItemKeyMap::new();
+    keys.bind(editor, ExternalKey::new("editor")).unwrap();
+    keys.bind(preview, ExternalKey::new("preview")).unwrap();
+    keys.bind(plugin, plugin_key.clone()).unwrap();
+    let document = ws.save_document(&keys, None).unwrap();
+    ws.load_document_with_policy(
+        document,
+        &mut keys,
+        dockspace::UnknownKeyPolicy::HidePlaceholder,
+        |key| key != &plugin_key,
+    )
+    .unwrap();
+    assert!(
+        ws.dockspace()
+            .to_layout()
+            .placeholder_hidden_items
+            .contains(&plugin)
+    );
+
+    let mut viewer = TestViewer::new(&[(preview, "Preview"), (plugin, "Plugin")]);
+    let mut h = HeadlessHarness::new(560.0, 420.0);
+    let mut step = |ws: &mut EguiDockWorkspace, events| {
+        h.step_surface(pop, ws, &mut viewer, events, Modifiers::NONE, 0.016)
+    };
+    step(&mut ws, vec![]);
+    let tabs = ws.dockspace().item_location(preview).unwrap().node;
+    let pos = tab_body_center(&ws, pop, tabs, TabKey::Item(preview));
+    step(&mut ws, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        step(
+            &mut ws,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    let out = step(&mut ws, vec![]);
+    let pop_out = "Pop Out to OS Window";
+    assert!(text_center(&out, "Dock Back").is_some());
+    assert!(text_center(&out, pop_out).is_none());
+
+    ws.dockspace_mut()
+        .set_item_visibility(plugin, true)
+        .unwrap();
+    assert!(text_center(&step(&mut ws, vec![]), pop_out).is_some());
+    ws.dockspace_mut()
+        .set_item_visibility(plugin, false)
+        .unwrap();
+    assert!(text_center(&step(&mut ws, vec![]), pop_out).is_none());
 }
 
 #[test]
