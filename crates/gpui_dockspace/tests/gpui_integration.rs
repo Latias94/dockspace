@@ -2229,6 +2229,37 @@ fn resize_only_pop_out_preserves_the_requested_origin_until_it_can_be_applied(
 }
 
 #[gpui::test]
+fn pop_out_title_ignores_placeholder_hidden_items(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    work.panel(B, "Diagnostics");
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C])),
+        )
+        .with_viewport_placement(placement(20.0, 440.0)),
+    ])
+    .unwrap();
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.reset_layout(layout).unwrap();
+            assert!(core.set_item_visibility(C, false).unwrap());
+        });
+    });
+    work.ui.run_until_parked();
+    work.read(|ws| {
+        let core = ws.dockspace();
+        let root = core.main_root(POP_OUT).unwrap();
+        assert_eq!(core.items_in_root(root), [B, C]);
+        assert!(core.is_item_open(B));
+        assert!(!core.is_item_open(C));
+    });
+    let mut pop = VisualTestContext::from_window(get_handle(&mut work, POP_OUT), cx);
+    assert_eq!(pop.window_title().as_deref(), Some("Diagnostics"));
+}
+
+#[gpui::test]
 fn primary_window_close_blocks_disabled_pop_outs_and_batches_confirmations(
     cx: &mut TestAppContext,
 ) {
@@ -2317,6 +2348,44 @@ fn primary_window_close_blocks_disabled_pop_outs_and_batches_confirmations(
     }
     assert_eq!(cx.windows(), [] as [AnyWindowHandle; 0]);
     assert!(cx.read(|cx| work.ws.read(cx).dockspace().all_items().is_empty()));
+}
+
+#[gpui::test]
+fn primary_close_rejects_replaced_same_id_item_on_immediate_surface(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(B));
+    let (_, pop_panel) = work.panel(B, "Pop-out draft");
+    let surface = work.pop_out(B);
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+    work.ui.run_until_parked();
+    let plans = work.read(DockWorkspace::pending_close_plans);
+    let [plan] = plans.as_slice() else {
+        panic!("expected one pending surface close plan");
+    };
+    assert_eq!(plan.scope, CloseScope::Surface(surface));
+    let token = plan.pending_items[0].token;
+    assert_eq!(pop_panel.close_requests.take(), [token]);
+
+    let main_tabs = work.tabs(A);
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            let before = core.to_layout();
+            assert!(core.remove_item(A).unwrap());
+            core.add_item(A, main_tabs, dockspace::DropZone::Center, None)
+                .unwrap();
+            assert_eq!(core.to_layout(), before);
+            assert!(core.is_close_token_valid(token));
+        });
+        assert_eq!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Stale
+        );
+        assert_eq!(ws.pending_close_plans(), []);
+        assert_eq!(ws.dockspace().surfaces(), [MAIN_SURFACE, surface]);
+        assert!(ws.dockspace().is_item_open(A));
+        assert!(ws.dockspace().is_item_open(B));
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
 }
 
 #[gpui::test]

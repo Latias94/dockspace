@@ -455,11 +455,14 @@ impl DockWorkspace {
         if let Some(title) = title {
             return title.into();
         }
-        if let Some(root) = self.core.main_root(surface)
-            && let [item] = self.core.items_in_root(root).as_slice()
-            && let Some(panel) = self.panel(*item)
-        {
-            return panel.title(cx);
+        if let Some(root) = self.core.main_root(surface) {
+            let mut visible = self.core.items_in_root(root);
+            visible.retain(|item| self.core.is_item_open(*item));
+            if let [item] = visible.as_slice()
+                && let Some(panel) = self.panel(*item)
+            {
+                return panel.title(cx);
+            }
         }
         self.labels.window.clone()
     }
