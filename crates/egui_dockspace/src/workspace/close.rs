@@ -1,7 +1,6 @@
 //! Pane close permissions, approvals, and primary viewport close cascades.
 
 use super::EguiDockWorkspace;
-use super::surface::surface_roots;
 use crate::multiview::PopOutCloseBehavior;
 use crate::pane::PaneViewer;
 use dockspace::{
@@ -28,6 +27,8 @@ impl EguiDockWorkspace {
 
     /// Requests a close using both core policy and the viewer's live close permissions.
     /// Returns `Vetoed` for scopes already participating in a pending primary close cascade.
+    /// Synchronous decisions are collected in callback order, with a second scope-wide
+    /// permission check before applying approvals. An explicit veto stops the callbacks.
     pub fn request_close(
         &mut self,
         scope: CloseScope,
@@ -50,22 +51,43 @@ impl EguiDockWorkspace {
         if let CloseOutcome::Pending(plan) = &outcome
             && existing.is_none_or(|existing| existing.request_id != plan.request_id)
         {
+            let mut approved = Vec::new();
             for approval in &plan.pending_items {
-                if let Some(decision) = viewer.on_close_request(approval.item, approval.token) {
-                    match self.resolve_close(approval.token, decision, viewer) {
-                        CloseResolution::Completed { closed_items, .. } => {
-                            return Ok(CloseOutcome::Closed {
-                                items: closed_items,
-                            });
-                        }
-                        CloseResolution::Cancelled { .. } | CloseResolution::Stale => {
-                            return Ok(CloseOutcome::Vetoed);
-                        }
-                        CloseResolution::Waiting { .. } => {}
+                match viewer.on_close_request(approval.item, approval.token) {
+                    Some(CloseDecision::Approve) => {
+                        approved.push((approval.token, CloseDecision::Approve));
                     }
+                    Some(CloseDecision::Veto) => {
+                        self.dockspace
+                            .resolve_close_plan(plan.request_id, CloseDecision::Veto);
+                        self.drain_core_outputs();
+                        return Ok(CloseOutcome::Vetoed);
+                    }
+                    None => {}
                 }
             }
-            self.drain_core_outputs();
+            if approved.is_empty() {
+                self.drain_core_outputs();
+            } else {
+                let resolution = if self.can_close_scope(scope, viewer) {
+                    self.dockspace.resolve_close_batch(approved)
+                } else {
+                    self.dockspace
+                        .resolve_close_plan(plan.request_id, CloseDecision::Veto)
+                };
+                self.drain_core_outputs();
+                match resolution {
+                    CloseResolution::Completed { closed_items, .. } => {
+                        return Ok(CloseOutcome::Closed {
+                            items: closed_items,
+                        });
+                    }
+                    CloseResolution::Cancelled { .. } | CloseResolution::Stale => {
+                        return Ok(CloseOutcome::Vetoed);
+                    }
+                    CloseResolution::Waiting { .. } => {}
+                }
+            }
             return Ok(self
                 .pending_close_plans()
                 .into_iter()
@@ -121,16 +143,7 @@ impl EguiDockWorkspace {
                 .map_or_else(Vec::new, |_| vec![item]),
             CloseScope::Node(node) => self.dockspace.items_in_node(node),
             CloseScope::Root(root) => self.dockspace.items_in_root(root),
-            CloseScope::Surface(surface) => self
-                .dockspace
-                .to_layout()
-                .surfaces
-                .iter()
-                .find(|candidate| candidate.id == surface)
-                .into_iter()
-                .flat_map(surface_roots)
-                .flat_map(|root| self.dockspace.items_in_root(root))
-                .collect(),
+            CloseScope::Surface(surface) => self.dockspace.items_in_surface(surface),
         }
     }
 

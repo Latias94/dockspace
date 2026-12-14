@@ -85,6 +85,7 @@ pub(crate) struct WindowSlot {
     pub(crate) title: SharedString,
     closed_observer: Option<Subscription>,
     applied_title: Option<SharedString>,
+    derived_title: bool,
     open_task: Option<Task<()>>,
     ready: bool,
     apply_queued: bool,
@@ -105,6 +106,7 @@ impl WindowSlot {
             closing: false,
             closed_observer: None,
             applied_title: None,
+            derived_title: false,
             open_task: None,
             ready: false,
             apply_queued: false,
@@ -338,8 +340,12 @@ impl DockWorkspace {
                 title,
             } => {
                 if self.is_pop_out(surface) {
+                    let derive = title.is_none();
                     let title = self.pop_out_title(surface, title, cx);
                     self.reserve_window(surface, title, placement, None, cx);
+                    if let Some(slot) = self.windows.slots.get_mut(&surface) {
+                        slot.derived_title = derive;
+                    }
                 }
             }
             DockEffect::CloseSurface { surface } => self.retire_window(surface, cx),
@@ -407,8 +413,12 @@ impl DockWorkspace {
                 });
             }
             DockEffect::UpdateSurfaceTitle { surface, title } => {
+                let derive = title.is_none();
                 let title = self.pop_out_title(surface, title, cx);
-                self.change_window(surface, cx, |slot| slot.title = title);
+                self.change_window(surface, cx, |slot| {
+                    slot.title = title;
+                    slot.derived_title = derive;
+                });
             }
             DockEffect::ActivateSurface { surface } => {
                 self.activate_surface_window(surface, cx);
@@ -448,6 +458,22 @@ impl DockWorkspace {
                     });
                 }
             }
+        }
+    }
+
+    pub(crate) fn refresh_derived_titles(&mut self, cx: &mut Context<Self>) {
+        let changes: Vec<_> = self
+            .windows
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.derived_title && !slot.closing)
+            .filter_map(|(&surface, slot)| {
+                let title = self.pop_out_title(surface, None, cx);
+                (title != slot.title).then_some((surface, title))
+            })
+            .collect();
+        for (surface, title) in changes {
+            self.change_window(surface, cx, |slot| slot.title = title);
         }
     }
 

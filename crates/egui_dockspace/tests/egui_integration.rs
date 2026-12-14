@@ -6684,3 +6684,155 @@ fn splitting_bare_pane_layout_tab_keeps_tab_bar_and_focuses_wrapper_on_pane_clic
     assert!(ws.dockspace().item_location(rev23).is_none());
     assert!(ws.dockspace().item_location(rev24).is_none());
 }
+
+#[test]
+fn regression_sync_close_checks_permissions_linearly_across_direct_and_primary_paths() {
+    use std::cell::Cell;
+
+    struct CountingViewer {
+        checks: Cell<usize>,
+        prompts: Vec<ItemId>,
+    }
+
+    impl PaneViewer for CountingViewer {
+        fn title(&mut self, item: ItemId) -> egui::WidgetText {
+            format!("Tab {}", item.get()).into()
+        }
+
+        fn ui(&mut self, _: &mut egui::Ui, _: ItemId) {}
+
+        fn closable(&self, _: ItemId) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            true
+        }
+
+        fn on_close_request(&mut self, item: ItemId, _: CloseToken) -> Option<CloseDecision> {
+            self.prompts.push(item);
+            Some(CloseDecision::Approve)
+        }
+    }
+
+    let make_ws = |n: u64| {
+        let items: Vec<_> = (1..=n).map(|i| ItemId::try_new(i).unwrap()).collect();
+        EguiDockWorkspace::new(
+            DockLayout::single(DockNode::tabs(items)),
+            DockPolicy::new().with_close(ClosePolicy::Confirm),
+        )
+        .unwrap()
+    };
+
+    for n in [16_u64, 64, 128, 256] {
+        let mut ws = make_ws(n);
+        let mut viewer = CountingViewer {
+            checks: Cell::new(0),
+            prompts: Vec::new(),
+        };
+        let outcome = ws
+            .request_close(CloseScope::Surface(MAIN_SURFACE), &mut viewer)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            dockspace::CloseOutcome::Closed { ref items } if items.len() == n as usize
+        ));
+        assert_eq!(viewer.prompts.len(), n as usize);
+        assert_eq!(viewer.checks.get(), 2 * n as usize);
+
+        let mut ws = make_ws(n);
+        let mut viewer = CountingViewer {
+            checks: Cell::new(0),
+            prompts: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(ViewportId::ROOT).or_default().events =
+            vec![egui::ViewportEvent::Close];
+        let mut accepted = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            accepted = ws.handle_primary_viewport_close_request(ui.ctx(), &mut viewer);
+        });
+        out.textures_delta.clear();
+        assert!(accepted);
+        assert_eq!(viewer.prompts.len(), n as usize);
+        assert_eq!(viewer.checks.get(), 2 * n as usize);
+    }
+}
+
+#[test]
+fn regression_sync_close_leaves_only_deferred_tokens_and_honors_veto_and_revocation() {
+    #[derive(Default)]
+    struct MixedViewer {
+        seen: usize,
+        veto_second: bool,
+        revoke: bool,
+    }
+
+    impl PaneViewer for MixedViewer {
+        fn title(&mut self, _: ItemId) -> egui::WidgetText {
+            "Mixed".into()
+        }
+
+        fn ui(&mut self, _: &mut egui::Ui, _: ItemId) {}
+
+        fn closable(&self, _: ItemId) -> bool {
+            !self.revoke || self.seen < 2
+        }
+
+        fn on_close_request(&mut self, _: ItemId, _: CloseToken) -> Option<CloseDecision> {
+            self.seen += 1;
+            if self.seen == 2 {
+                if self.veto_second {
+                    return Some(CloseDecision::Veto);
+                }
+                return None;
+            }
+            Some(CloseDecision::Approve)
+        }
+    }
+
+    let make_ws = || {
+        let items = [
+            ItemId::const_new::<1>(),
+            ItemId::const_new::<2>(),
+            ItemId::const_new::<3>(),
+        ];
+        EguiDockWorkspace::new(
+            DockLayout::single(DockNode::tabs(items)),
+            DockPolicy::new().with_close(ClosePolicy::Confirm),
+        )
+        .unwrap()
+    };
+
+    let mut ws = make_ws();
+    let mut viewer = MixedViewer::default();
+    let dockspace::CloseOutcome::Pending(plan) = ws
+        .request_close(CloseScope::Surface(MAIN_SURFACE), &mut viewer)
+        .unwrap()
+    else {
+        panic!("expected remaining deferred token");
+    };
+    assert_eq!(plan.pending_items.len(), 1);
+    assert_eq!(plan.pending_items[0].item, ItemId::const_new::<2>());
+    assert_eq!(ws.dockspace().all_items().len(), 3);
+    assert!(matches!(
+        ws.resolve_close(plan.pending_items[0].token, CloseDecision::Approve, &viewer),
+        CloseResolution::Completed { .. }
+    ));
+
+    for veto in [true, false] {
+        let mut ws = make_ws();
+        let mut viewer = MixedViewer {
+            seen: 0,
+            veto_second: veto,
+            revoke: !veto,
+        };
+        let outcome = ws
+            .request_close(CloseScope::Surface(MAIN_SURFACE), &mut viewer)
+            .unwrap();
+        assert_eq!(outcome, dockspace::CloseOutcome::Vetoed);
+        assert_eq!(ws.dockspace().all_items().len(), 3);
+        assert!(!ws.dockspace().has_pending_closes());
+        if veto {
+            assert_eq!(viewer.seen, 2);
+        }
+    }
+}

@@ -5820,3 +5820,183 @@ fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool) 
         Some(main.window_id())
     );
 }
+
+#[gpui_kit::test]
+fn regression_rebinding_panel_requires_fresh_close_confirmation(cx: &mut TestAppContext) {
+    let item = ItemId::const_new::<1>();
+    let workspace = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let policy = DockPolicy::default().with_item_rule(
+            item,
+            ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+        );
+        DockWorkspace::new(layout, policy, cx).unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let close = workspace.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                .unwrap_or(true)
+        });
+        DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    let make_panel = |ui: &mut VisualTestContext, title: &'static str| {
+        ui.update(|_, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = DemoPanel::new(title, "body", cx);
+                panel.defer_close = true;
+                panel.dirty = true;
+                panel
+            });
+            workspace.update(cx, |ws, cx| ws.register_panel(item, panel.clone(), cx));
+            panel
+        })
+    };
+
+    // 1. Unregister then bind a new draft panel.
+    let old = make_panel(&mut ui, "Old draft");
+    redraw(&mut ui);
+    assert!(!ui.simulate_close());
+    ui.run_until_parked();
+    let token = ui.update(|_, cx| old.read(cx).last_token.get().unwrap());
+    ui.update(|_, cx| {
+        workspace.update(cx, |ws, _| {
+            ws.unregister_panel(item).unwrap();
+        });
+    });
+    let new = make_panel(&mut ui, "Different draft");
+    ui.update(|_, cx| {
+        let result = workspace.update(cx, |ws, cx| {
+            ws.resolve_close(token, CloseDecision::Approve, cx)
+        });
+        assert_eq!(
+            result,
+            CloseResolution::Stale,
+            "new draft prompts: {}",
+            new.read(cx).close_requests
+        );
+    });
+
+    // 2. Direct in-place replacement also invalidates pending close approvals.
+    redraw(&mut ui);
+    assert!(!ui.simulate_close());
+    ui.run_until_parked();
+    let second_token = ui.update(|_, cx| new.read(cx).last_token.get().unwrap());
+    let third = make_panel(&mut ui, "Third draft");
+    ui.update(|_, cx| {
+        let result = workspace.update(cx, |ws, cx| {
+            ws.resolve_close(second_token, CloseDecision::Approve, cx)
+        });
+        assert_eq!(
+            result,
+            CloseResolution::Stale,
+            "third draft prompts: {}",
+            third.read(cx).close_requests
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn regression_sync_close_batches_permission_checks_linearly(cx: &mut TestAppContext) {
+    struct SyncCountingPanel {
+        checks: Rc<Cell<usize>>,
+        prompts: Rc<Cell<usize>>,
+        focus_handle: FocusHandle,
+    }
+
+    impl gpui::Focusable for SyncCountingPanel {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for SyncCountingPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl DockPanel for SyncCountingPanel {
+        fn title(&self, _: &Window, _: &App) -> AnyElement {
+            "Counting".into_any_element()
+        }
+
+        fn title_text(&self, _: &App) -> SharedString {
+            "Counting".into()
+        }
+
+        fn closable(&self, _: &App) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            true
+        }
+
+        fn on_close_request(
+            &mut self,
+            _: CloseToken,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<CloseDecision> {
+            self.prompts.set(self.prompts.get() + 1);
+            Some(CloseDecision::Approve)
+        }
+    }
+
+    let n = 64_u64;
+    let items: Vec<_> = (1..=n).map(|i| ItemId::try_new(i).unwrap()).collect();
+
+    for use_primary in [false, true] {
+        let checks = Rc::new(Cell::new(0));
+        let prompts = Rc::new(Cell::new(0));
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let layout = DockLayout::single(DockNode::tabs(items.clone()));
+            let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+            DockWorkspace::new(layout, policy, cx).unwrap()
+        });
+        let host = cx.add_window(|window, cx| {
+            let close = workspace.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                close
+                    .update(cx, |ws, cx| ws.request_primary_window_close(window, cx))
+                    .unwrap_or(true)
+            });
+            DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.update(|_, cx| {
+            for &item in &items {
+                let checks = checks.clone();
+                let prompts = prompts.clone();
+                let panel = cx.new(|cx| SyncCountingPanel {
+                    checks,
+                    prompts,
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.update(cx, |ws, cx| ws.register_panel(item, panel, cx));
+            }
+        });
+        ui.run_until_parked();
+        checks.set(0);
+        if use_primary {
+            assert!(!ui.simulate_close());
+        } else {
+            ui.update(|window, cx| {
+                workspace
+                    .update(cx, |ws, cx| {
+                        ws.request_close(CloseScope::Surface(MAIN_SURFACE), window, cx)
+                    })
+                    .unwrap();
+            });
+        }
+        ui.run_until_parked();
+        assert_eq!(prompts.get(), n as usize);
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).dockspace().all_items().len()),
+            0
+        );
+        assert_eq!(checks.get(), 3 * n as usize);
+    }
+}

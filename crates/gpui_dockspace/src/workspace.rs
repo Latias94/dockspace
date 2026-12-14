@@ -188,14 +188,19 @@ impl DockWorkspace {
         for effect in self.core.drain_effects() {
             self.apply_effect(effect, cx);
         }
+        let mut refresh_titles = false;
         for event in self.core.drain_events() {
             if matches!(event, DockEvent::LayoutChanged { .. }) {
+                refresh_titles = true;
                 self.scroll
                     .retain(|node, _| self.core.tabs_members(*node).is_some());
                 self.focused_nodes
                     .retain(|surface, _| self.core.surface_kind(*surface).is_some());
             }
             cx.emit(event);
+        }
+        if refresh_titles {
+            self.refresh_derived_titles(cx);
         }
         self.schedule_timer(cx);
         self.schedule_drag_scroll(cx);
@@ -213,6 +218,8 @@ impl DockWorkspace {
     }
 
     /// Registers an erased panel. Registering an entity again moves its registration to `item`.
+    /// Replacing or relocating an existing entity renews the affected slot's close instance so
+    /// pending approvals from the previous panel cannot close the new occupant.
     pub fn register_panel_handle(
         &mut self,
         item: ItemId,
@@ -220,16 +227,33 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         let entity = panel.view().entity_id();
-        self.panels
-            .retain(|_, existing| existing.view().entity_id() != entity);
+        let mut renewed = false;
+        if let Some(moved_from) = self.panels.iter().find_map(|(&id, current)| {
+            (id != item && current.view().entity_id() == entity).then_some(id)
+        }) {
+            self.panels.remove(&moved_from);
+            renewed |= self.core.renew_item_instance(moved_from);
+        }
+        if self
+            .panels
+            .get(&item)
+            .is_some_and(|existing| existing.view().entity_id() != entity)
+        {
+            renewed |= self.core.renew_item_instance(item);
+        }
         self.panel_observations
             .retain(|item, _| self.panels.contains_key(item));
         self.panel_observations.insert(item, panel.observe(cx));
         self.panels.insert(item, panel);
-        cx.notify();
+        if renewed && self.cancel_stale_primary_close() {
+            self.flush_effects(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Removes a view registration, leaving its layout slot intact.
+    /// Removes a view registration, leaving its layout slot intact and revoking any pending close
+    /// approvals tied to the previous panel instance.
     pub fn unregister_panel(
         &mut self,
         item: ItemId,
@@ -237,6 +261,13 @@ impl DockWorkspace {
     ) -> Option<AnyDockPanel> {
         let panel = self.panels.remove(&item);
         self.panel_observations.remove(&item);
+        if panel.is_some() {
+            self.core.renew_item_instance(item);
+            if self.cancel_stale_primary_close() {
+                self.flush_effects(cx);
+                return panel;
+            }
+        }
         cx.notify();
         panel
     }
@@ -683,16 +714,7 @@ impl DockWorkspace {
                 .collect(),
             CloseScope::Node(node) => self.core.items_in_node(node),
             CloseScope::Root(root) => self.core.items_in_root(root),
-            CloseScope::Surface(surface) => self
-                .core
-                .all_items()
-                .into_iter()
-                .filter(|&item| {
-                    self.core
-                        .item_location(item)
-                        .is_some_and(|location| location.surface == surface)
-                })
-                .collect(),
+            CloseScope::Surface(surface) => self.core.items_in_surface(surface),
         }
     }
 

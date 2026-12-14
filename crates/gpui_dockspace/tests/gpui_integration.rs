@@ -3200,3 +3200,190 @@ fn splitting_layout_tab_and_activating_bare_pane_focus_enclosing_tabs_container(
         "focus must resolve to the enclosing Tabs container, not the wrapped bare Pane"
     );
 }
+
+#[gpui::test]
+fn regression_rebinding_panel_requires_fresh_close_confirmation(cx: &mut TestAppContext) {
+    // 1. Unregistering and rebinding a slot with a new panel invalidates the old close token.
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(B));
+    let (_old_view, old) = work.panel(B, "Old draft");
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+    work.ui.run_until_parked();
+    let token = old.close_requests.borrow()[0];
+
+    work.update(|ws, _, cx| {
+        ws.unregister_panel(B, cx).unwrap();
+    });
+    let (_new_view, new) = work.panel(B, "Different draft");
+    new.dirty.set(true);
+
+    let result = work.update(|ws, _, cx| ws.resolve_close(token, CloseDecision::Approve, cx));
+    assert_eq!(
+        result,
+        CloseResolution::Stale,
+        "new draft prompts: {:?}",
+        new.close_requests.borrow()
+    );
+    assert!(work.read(|ws| ws.dockspace().is_item_open(B)));
+
+    // 2. Direct in-place replacement with a new entity also revokes the pending approval.
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(B));
+    let (_old_view, old) = work.panel(B, "Original");
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+    work.ui.run_until_parked();
+    let token = old.close_requests.borrow()[0];
+
+    let (_replacement_view, replacement) = work.panel(B, "Replacement");
+    replacement.dirty.set(true);
+    let result = work.update(|ws, _, cx| ws.resolve_close(token, CloseDecision::Approve, cx));
+    assert_eq!(result, CloseResolution::Stale);
+    assert!(work.read(|ws| ws.dockspace().is_item_open(B)));
+}
+
+#[gpui::test]
+fn regression_derived_pop_out_window_title_follows_visible_panel_and_preserves_explicit_title(
+    cx: &mut TestAppContext,
+) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    work.panel(B, "Diagnostics");
+    work.panel(C, "Profiler");
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C])),
+        )
+        .with_viewport_placement(placement(20.0, 440.0)),
+    ])
+    .unwrap()
+    .with_hidden_items([C]);
+    work.update(|ws, _, cx| ws.reset_layout(layout, cx).unwrap());
+    work.ui.run_until_parked();
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    assert_eq!(pop.window_title().as_deref(), Some("Diagnostics"));
+
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.set_item_visibility(C, true).unwrap();
+            core.set_item_visibility(B, false).unwrap();
+        });
+    });
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    assert_eq!(get_handle(&mut work, POP_OUT), handle);
+    assert_eq!(pop.window_title().as_deref(), Some("Profiler"));
+
+    // An explicit surface title must not be overwritten by later visibility toggles.
+    let explicit_layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C]))
+                .with_title("Pinned Window"),
+        )
+        .with_viewport_placement(placement(20.0, 440.0)),
+    ])
+    .unwrap()
+    .with_hidden_items([C]);
+    work.update(|ws, _, cx| ws.reset_layout(explicit_layout, cx).unwrap());
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Pinned Window"));
+
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.set_item_visibility(C, true).unwrap();
+            core.set_item_visibility(B, false).unwrap();
+        });
+    });
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Pinned Window"));
+}
+
+#[gpui::test]
+fn regression_sync_close_batches_permission_checks_linearly(cx: &mut TestAppContext) {
+    struct SyncCountingPanel {
+        checks: Rc<Cell<usize>>,
+        prompts: Rc<Cell<usize>>,
+    }
+
+    impl gpui::Render for SyncCountingPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::div()
+        }
+    }
+
+    impl DockPanel for SyncCountingPanel {
+        fn title(&self, _: &App) -> SharedString {
+            "Counting".into()
+        }
+
+        fn closable(&self, _: &App) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            true
+        }
+
+        fn on_close_request(
+            &mut self,
+            _: CloseToken,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<CloseDecision> {
+            self.prompts.set(self.prompts.get() + 1);
+            Some(CloseDecision::Approve)
+        }
+    }
+
+    let n = 64_u64;
+    let items: Vec<_> = (1..=n).map(|i| ItemId::try_new(i).unwrap()).collect();
+    let layout = DockLayout::single(DockNode::tabs(items.clone()));
+    let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+
+    // Direct surface request_close.
+    let checks = Rc::new(Cell::new(0));
+    let prompts = Rc::new(Cell::new(0));
+    let mut work = Fixture::new(cx, layout.clone(), policy.clone());
+    work.update(|ws, _, cx| {
+        for &item in &items {
+            let checks = checks.clone();
+            let prompts = prompts.clone();
+            let panel = cx.new(|_| SyncCountingPanel { checks, prompts });
+            ws.register_panel(item, panel, cx);
+        }
+    });
+    work.ui.run_until_parked();
+    checks.set(0);
+    work.update(|ws, window, cx| {
+        ws.request_close(CloseScope::Surface(MAIN_SURFACE), window, cx)
+            .unwrap()
+    });
+    work.ui.run_until_parked();
+    assert_eq!(prompts.get(), n as usize);
+    assert_eq!(work.read(|ws| ws.dockspace().all_items().len()), 0);
+    assert_eq!(checks.get(), 3 * n as usize);
+
+    // Primary window close cascade.
+    let checks = Rc::new(Cell::new(0));
+    let prompts = Rc::new(Cell::new(0));
+    let mut work = Fixture::new(cx, layout, policy);
+    work.update(|ws, _, cx| {
+        for &item in &items {
+            let checks = checks.clone();
+            let prompts = prompts.clone();
+            let panel = cx.new(|_| SyncCountingPanel { checks, prompts });
+            ws.register_panel(item, panel, cx);
+        }
+    });
+    work.ui.run_until_parked();
+    checks.set(0);
+    let workspace = work.ws.clone();
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+    work.ui.run_until_parked();
+    assert_eq!(prompts.get(), n as usize);
+    assert_eq!(
+        cx.read_entity(&workspace, |ws, _| ws.dockspace().all_items().len()),
+        0
+    );
+    assert_eq!(checks.get(), 3 * n as usize);
+}

@@ -61,16 +61,7 @@ impl DockWorkspace {
                 .map_or_else(Vec::new, |_| vec![item]),
             CloseScope::Node(node) => self.dockspace.items_in_node(node),
             CloseScope::Root(root) => self.dockspace.items_in_root(root),
-            CloseScope::Surface(surface) => self
-                .dockspace
-                .all_items()
-                .into_iter()
-                .filter(|&item| {
-                    self.dockspace
-                        .item_location(item)
-                        .is_some_and(|loc| loc.surface == surface)
-                })
-                .collect(),
+            CloseScope::Surface(surface) => self.dockspace.items_in_surface(surface),
         }
     }
 

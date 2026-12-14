@@ -21,24 +21,37 @@ impl DockWorkspace {
         panel: Entity<P>,
         cx: &mut Context<Self>,
     ) {
-        self.panels.insert(item, DockPanelHandle::new(panel));
-        cx.notify();
+        self.register_panel_handle(item, DockPanelHandle::new(panel), cx);
     }
 
     /// Registers a type-erased [`DockPanelHandle`] under `item`.
+    /// Replacing an existing entity renews the slot's close instance so pending approvals from
+    /// the previous panel cannot close the new occupant.
     pub fn register_panel_handle(
         &mut self,
         item: ItemId,
         handle: DockPanelHandle,
         cx: &mut Context<Self>,
     ) {
+        let renewed = self
+            .panels
+            .get(&item)
+            .is_some_and(|old| old.view().entity_id() != handle.view().entity_id())
+            && self.dockspace.renew_item_instance(item);
         self.panels.insert(item, handle);
-        cx.notify();
+        if renewed && self.cancel_stale_primary_close() {
+            self.sync_and_notify(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Removes a panel registration.
+    /// Removes a panel registration, revoking pending close approvals tied to the previous panel.
     pub fn unregister_panel(&mut self, item: ItemId) -> Option<DockPanelHandle> {
-        self.panels.remove(&item)
+        let panel = self.panels.remove(&item)?;
+        self.dockspace.renew_item_instance(item);
+        self.cancel_stale_primary_close();
+        Some(panel)
     }
 
     /// Looks up a registered panel handle by [`ItemId`].

@@ -12,7 +12,7 @@ use crate::style::EguiDockStyle;
 #[cfg(feature = "motion")]
 use dockspace::MotionFrame;
 use dockspace::{
-    ActiveResizeTarget, ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSurface,
+    ActiveResizeTarget, ChromeInsets, ContainerChromeKind, ContainerChromeQuery,
     FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
     LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId, SurfaceLayout,
 };
@@ -733,13 +733,4 @@ impl EguiDockWorkspace {
             );
         });
     }
-}
-
-pub(super) fn surface_roots(surface: &DockSurface) -> impl Iterator<Item = dockspace::RootId> + '_ {
-    surface
-        .main
-        .iter()
-        .chain(surface.edge_docks.iter().map(|dock| &dock.root))
-        .chain(surface.floating.iter().map(|frame| &frame.root))
-        .map(|root| root.id)
 }
