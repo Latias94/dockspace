@@ -6,13 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Core slot renewal, bulk programmatic removal, and surface item queries (`dockspace`)**:
+  - Added `Dockspace::renew_item_instance(item)` to advance an existing slot's instance generation and revoke pending close approvals without disturbing layout topology, focus, or tab ordering.
+  - Added `Dockspace::remove_items(items)` for single-pass programmatic bulk removal (skipping absent items and duplicates in input order), preserving fixed-grid shared row/column tracks identically to `UnknownKeyPolicy::Prune`.
+  - Added `Dockspace::items_in_surface(surface)` to enumerate all items on a surface directly without scanning the full workspace.
+
+### Changed
+
+- **Cached close validation across unchanged layout/policy epochs (`dockspace`)**: Tracked monotonic layout/policy and close-plan epochs in `CloseManager` and `SurfaceCloseBatch`, cutting 512-tab sequential single-token `resolve_close` (`20.47 ms → 0.20 ms`) and `SurfaceCloseBatch::resolve` (`26.10 ms → 0.29 ms`, 1,024 tabs `116.21 ms → 0.55 ms`) to sub-millisecond execution when no intervening topology or policy mutation occurs.
+- **Batched synchronous close permission checks (`egui_dockspace`, `gpui_dockspace`, `gpui_kit_dockspace`)**: Aligned direct `request_close` and deferred GPUI/Kit `dispatch_close_plan` with pre-check → ordered callback collection → single pre-commit recheck + `resolve_close_batch` / `SurfaceCloseBatch::commit`, reducing 512-tab synchronous `closable` checks from quadratic (`262,656` in egui, `524,288` in GPUI/Kit) to linear (`1,024` in egui, `1,536` in GPUI/Kit). Explicit vetoes still stop callbacks immediately, and cross-frame asynchronous approvals still recheck live permissions.
+- **Faster `Dockspace::is_item_open` and `SurfaceCloseBatch` footprint (`dockspace`)**: Switched `is_item_open` from full-tree traversal to `item_generation` + hidden-set lookups, and boxed `SurfaceCloseBatch`'s private state to keep `SurfaceCloseStart` compact without breaking SemVer.
+
+### Fixed
+
+- **`dockspace` (Core)**:
+  - **Partially approved tab re-entry**: Pruned `approved_items` against surviving scope members inside `discard_stale` / `validate_plan` so a `Confirm` tab that leaves its scope after partial approval and later returns always requires fresh confirmation while keeping the remaining tab completable if the departed tab stays away.
+  - **Cross-workspace `SurfaceCloseBatch` isolation**: Attached a private `Arc<()>` identity handle to each `PendingPlan` (`Arc::ptr_eq`) so a stale `SurfaceCloseBatch` from a replaced or separate `Dockspace` instance cannot commit, cancel, or mask prompts on an unrelated workspace (while still surviving `try_transaction` commits on the same workspace).
+- **`gpui_dockspace` & `gpui_kit_dockspace`**:
+  - **Rebound panel close isolation**: Automatically called `renew_item_instance` (and cancelled any stale primary close cascade) when `unregister_panel` removes a binding or `register_panel` / `register_panel_handle` replaces or relocates an entity in an existing slot, preventing stale deferred approvals from closing a newly bound document without confirmation.
+- **`gpui_dockspace`**:
+  - **Auto-derived pop-out window title refresh**: Tracked whether each pop-out slot uses a derived title (`title: None`) and refreshed it on `DockEvent::LayoutChanged` when visible panel membership changes, while leaving explicit surface titles untouched.
+
 ## [0.4.1] - 2026-12-13
 
-Backwards-compatible hardening, ergonomics, and performance release for `0.4.x`, unifying multi-window close cascades into core (`SurfaceCloseBatch`), adding `O(N)` batch close approval APIs (`resolve_close_plan` / `resolve_close_batch`), and resolving seven edge cases across close confirmation lifecycles, named layout tabs, bare-pane split policy, fixed-grid `Prune` restoration, edge-dock resize cancellation, and hidden plugin placeholders.
+Backwards-compatible hardening, ergonomics, and performance release for `0.4.x`, unifying multi-window close cascades into core (`SurfaceCloseBatch`), adding single-validation batch close approval APIs (`resolve_close_plan` / `resolve_close_batch`), and resolving seven edge cases across close confirmation lifecycles, named layout tabs, bare-pane split policy, fixed-grid `Prune` restoration, edge-dock resize cancellation, and hidden plugin placeholders.
 
 ### Added
 
-- **Core batch close approval APIs (`dockspace`)**: Added `Dockspace::resolve_close_plan(request_id, decision)` and `Dockspace::resolve_close_batch(decisions)` alongside single-pass `O(N)` bulk item removal (`execute_close`), reducing 512-tab batch close approval from `O(N^2)` to sub-millisecond linear execution while preserving atomic member, generation, and policy validation.
+- **Core batch close approval APIs (`dockspace`)**: Added `Dockspace::resolve_close_plan(request_id, decision)` and `Dockspace::resolve_close_batch(decisions)` alongside single-pass bulk item removal (`execute_close`), reducing 512-tab batch close approval to a single validation and single bulk removal (sub-millisecond) while preserving atomic member, generation, and policy validation.
 - **Core multi-surface close coordinator (`dockspace`)**: Added `SurfaceCloseBatch`, `SurfaceCloseStart`, and `Dockspace::begin_surface_close_batch` capturing per-surface `(ItemId, generation)` membership snapshots, plan adoption/superseding, staged multi-surface approval tracking, and single-transaction commit/cancel, unifying primary-window close cascades across `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`.
 
 ### Changed
