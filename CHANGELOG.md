@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-14
+
+Backwards-compatible close-lifecycle hardening, programmatic bulk removal, surface item queries, and sub-millisecond close-validation caching across `0.4.x`.
+
 ### Added
 
 - **Core slot renewal, bulk programmatic removal, and surface item queries (`dockspace`)**:
@@ -261,7 +265,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/Latias94/dockspace/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Latias94/dockspace/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Latias94/dockspace/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Latias94/dockspace/compare/v0.3.0...v0.3.1
