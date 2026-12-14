@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use crate::error::DockError;
 use crate::ids::{CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId};
@@ -98,6 +99,8 @@ pub enum CloseResolution {
 
 #[derive(Clone, Debug)]
 struct PendingPlan {
+    // A staged transaction clones this handle; an independent plan gets a fresh allocation.
+    instance: Arc<()>,
     id: CloseRequestId,
     scope: CloseScope,
     all_items: Vec<ItemId>,
@@ -105,6 +108,7 @@ struct PendingPlan {
     item_generations: HashMap<ItemId, u64>,
     pending_tokens: BTreeMap<CloseToken, ItemId>,
     approved_items: HashSet<ItemId>,
+    validated_epoch: Option<u64>,
 }
 
 impl PendingPlan {
@@ -128,10 +132,14 @@ impl PendingPlan {
         policy: &DockPolicy,
         items: &[ItemId],
     ) -> Option<HashSet<ItemId>> {
-        let live: HashSet<_> = items.iter().copied().collect();
-        let pending: HashSet<_> = self.pending_tokens.values().copied().collect();
-        if !pending.is_subset(&live) {
-            return None;
+        let mut live = HashSet::with_capacity(items.len());
+        live.extend(items.iter().copied());
+        let mut pending = HashSet::with_capacity(self.pending_tokens.len());
+        for &item in self.pending_tokens.values() {
+            if !live.contains(&item) {
+                return None;
+            }
+            pending.insert(item);
         }
         for &item in &live {
             if self.item_generations.get(&item).copied()? != tree.item_generation(item)? {
@@ -159,6 +167,10 @@ impl PendingPlan {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CloseManager {
     next_seq: u64,
+    /// Bumped whenever workspace topology, visibility, item generations, or policy may change.
+    state_epoch: u64,
+    /// Bumped on every `state_epoch` change or any pending close plan mutation.
+    batch_epoch: u64,
     plans: BTreeMap<CloseRequestId, PendingPlan>,
     token_to_plan: HashMap<CloseToken, CloseRequestId>,
 }
@@ -170,17 +182,44 @@ impl CloseManager {
         id
     }
 
+    fn bump_state_epoch(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        self.bump_batch_epoch();
+    }
+
+    fn bump_batch_epoch(&mut self) {
+        self.batch_epoch = self.batch_epoch.wrapping_add(1);
+    }
+
+    pub(crate) const fn batch_epoch(&self) -> u64 {
+        self.batch_epoch
+    }
+
+    pub(crate) fn invalidate_validation_cache(&mut self) {
+        self.bump_state_epoch();
+    }
+
+    pub(crate) fn instance(&self, id: CloseRequestId) -> Option<&Arc<()>> {
+        self.plans.get(&id).map(|plan| &plan.instance)
+    }
+
     fn remove_plan(&mut self, plan_id: CloseRequestId) -> Option<PendingPlan> {
         let removed = self.plans.remove(&plan_id)?;
         for sibling_token in removed.pending_tokens.keys() {
             self.token_to_plan.remove(sibling_token);
         }
+        self.bump_batch_epoch();
         Some(removed)
     }
 
     pub(crate) fn discard_stale(&mut self, tree: &WorkspaceTree, policy: &DockPolicy) {
+        self.bump_state_epoch();
+        let epoch = self.state_epoch;
         self.plans.retain(|_, plan| {
-            if plan.live_items(tree, policy).is_some() {
+            if let Some(live) = plan.live_items(tree, policy) {
+                // Surviving members keep their approvals; a returning member must be rechecked.
+                plan.approved_items.retain(|item| live.contains(item));
+                plan.validated_epoch = Some(epoch);
                 return true;
             }
             for token in plan.pending_tokens.keys() {
@@ -198,11 +237,20 @@ impl CloseManager {
         scope: CloseScope,
     ) -> Result<EvaluatedClose, DockError> {
         let items = collect_scope_items(tree, scope)?;
-        if let Some(existing) = self.plans.values().find(|plan| plan.scope == scope) {
-            if existing.validated_items(tree, policy, &items).is_some() {
+        if let Some(existing_id) = self
+            .plans
+            .values()
+            .find(|plan| plan.scope == scope)
+            .map(|plan| plan.id)
+        {
+            if let Some(existing) = self.plans.get_mut(&existing_id)
+                && let Some(live) = existing.validated_items(tree, policy, &items)
+            {
+                existing.approved_items.retain(|item| live.contains(item));
+                existing.validated_epoch = Some(self.state_epoch);
                 return Ok(EvaluatedClose::Existing(existing.snapshot()));
             }
-            self.remove_plan(existing.id);
+            self.remove_plan(existing_id);
         }
         let mut confirm_items = Vec::new();
         for &item in &items {
@@ -231,15 +279,18 @@ impl CloseManager {
             self.token_to_plan.insert(token, request_id);
         }
         let plan = PendingPlan {
+            instance: Arc::new(()),
             id: request_id,
             scope,
             all_items: items,
             item_generations,
             pending_tokens,
             approved_items: HashSet::new(),
+            validated_epoch: Some(self.state_epoch),
         };
         let snapshot = plan.snapshot();
         self.plans.insert(request_id, plan);
+        self.bump_batch_epoch();
         Ok(EvaluatedClose::Pending(snapshot))
     }
 
@@ -250,10 +301,16 @@ impl CloseManager {
         request_id: CloseRequestId,
         decision: CloseDecision,
     ) -> ResolvedAction {
+        if decision == CloseDecision::Veto {
+            if !self.ensure_plan_valid(tree, policy, request_id) {
+                return ResolvedAction::Stale;
+            }
+            return self.cancel_plan(request_id);
+        }
         let Some(live_items) = self.validate_plan(tree, policy, request_id) else {
             return ResolvedAction::Stale;
         };
-        self.finish_plan(request_id, decision, &live_items)
+        self.finish_plan(request_id, CloseDecision::Approve, &live_items)
     }
 
     pub(crate) fn resolve_batch(
@@ -265,31 +322,43 @@ impl CloseManager {
         let Some(request_id) = self.batch_request_id(tree, policy, decisions) else {
             return ResolvedAction::Stale;
         };
-        let Some(live_items) = self.validate_plan(tree, policy, request_id) else {
-            return ResolvedAction::Stale;
-        };
         if decisions
             .iter()
             .any(|&(_, decision)| decision == CloseDecision::Veto)
         {
-            return self.finish_plan(request_id, CloseDecision::Veto, &live_items);
+            if !self.ensure_plan_valid(tree, policy, request_id) {
+                return ResolvedAction::Stale;
+            }
+            return self.cancel_plan(request_id);
         }
-        let Some(plan) = self.plans.get_mut(&request_id) else {
+        if !self.ensure_plan_valid(tree, policy, request_id) {
+            return ResolvedAction::Stale;
+        }
+        let Some(pending_len) = self.plans.get(&request_id).map(|p| p.pending_tokens.len()) else {
             return ResolvedAction::Stale;
         };
-        for &(token, _) in decisions {
-            if let Some(item) = plan.pending_tokens.remove(&token) {
-                self.token_to_plan.remove(&token);
-                plan.approved_items.insert(item);
+        if pending_len > decisions.len() {
+            let Some(plan) = self.plans.get_mut(&request_id) else {
+                return ResolvedAction::Stale;
+            };
+            for &(token, _) in decisions {
+                if let Some(item) = plan.pending_tokens.remove(&token) {
+                    self.token_to_plan.remove(&token);
+                    plan.approved_items.insert(item);
+                }
+            }
+            let remaining = plan.pending_tokens.len();
+            self.bump_batch_epoch();
+            if remaining > 0 {
+                return ResolvedAction::Waiting {
+                    request_id,
+                    remaining,
+                };
             }
         }
-        let remaining = plan.pending_tokens.len();
-        if remaining > 0 {
-            return ResolvedAction::Waiting {
-                request_id,
-                remaining,
-            };
-        }
+        let Some(live_items) = self.validate_plan(tree, policy, request_id) else {
+            return ResolvedAction::Stale;
+        };
         self.finish_plan(request_id, CloseDecision::Approve, &live_items)
     }
 
@@ -321,6 +390,22 @@ impl CloseManager {
         None
     }
 
+    fn ensure_plan_valid(
+        &mut self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        request_id: CloseRequestId,
+    ) -> bool {
+        if self
+            .plans
+            .get(&request_id)
+            .is_some_and(|plan| plan.validated_epoch == Some(self.state_epoch))
+        {
+            return true;
+        }
+        self.validate_plan(tree, policy, request_id).is_some()
+    }
+
     fn validate_plan(
         &mut self,
         tree: &WorkspaceTree,
@@ -328,10 +413,24 @@ impl CloseManager {
         request_id: CloseRequestId,
     ) -> Option<HashSet<ItemId>> {
         let live_items = self.plans.get(&request_id)?.live_items(tree, policy);
-        if live_items.is_none() {
+        if let Some(live) = live_items {
+            if let Some(plan) = self.plans.get_mut(&request_id) {
+                plan.approved_items.retain(|item| live.contains(item));
+                plan.validated_epoch = Some(self.state_epoch);
+            }
+            Some(live)
+        } else {
             self.remove_plan(request_id);
+            None
         }
-        live_items
+    }
+
+    fn cancel_plan(&mut self, request_id: CloseRequestId) -> ResolvedAction {
+        if self.remove_plan(request_id).is_some() {
+            ResolvedAction::Cancelled { request_id }
+        } else {
+            ResolvedAction::Stale
+        }
     }
 
     fn finish_plan(
@@ -366,7 +465,10 @@ impl CloseManager {
         self.token_to_plan
             .get(&token)
             .and_then(|id| self.plans.get(id))
-            .is_some_and(|plan| plan.live_items(tree, policy).is_some())
+            .is_some_and(|plan| {
+                plan.validated_epoch == Some(self.state_epoch)
+                    || plan.live_items(tree, policy).is_some()
+            })
     }
 
     pub(crate) fn is_plan_valid(
@@ -380,7 +482,8 @@ impl CloseManager {
                 && plan
                     .approval_items()
                     .eq(snapshot.pending_items.iter().copied())
-                && plan.live_items(tree, policy).is_some()
+                && (plan.validated_epoch == Some(self.state_epoch)
+                    || plan.live_items(tree, policy).is_some())
         })
     }
 
@@ -389,15 +492,20 @@ impl CloseManager {
         tree: &'a WorkspaceTree,
         policy: &'a DockPolicy,
     ) -> impl Iterator<Item = ClosePlan> + 'a {
+        let epoch = self.state_epoch;
         self.plans
             .values()
-            .filter_map(|plan| plan.live_items(tree, policy).map(|_| plan.snapshot()))
+            .filter(move |plan| {
+                plan.validated_epoch == Some(epoch) || plan.live_items(tree, policy).is_some()
+            })
+            .map(PendingPlan::snapshot)
     }
 
     /// Cancels all pending close plans (used on workspace layout reset).
     pub(crate) fn clear(&mut self) {
         self.plans.clear();
         self.token_to_plan.clear();
+        self.bump_state_epoch();
     }
 }
 

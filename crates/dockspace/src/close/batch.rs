@@ -1,6 +1,7 @@
 //! Atomic close coordination for hosts managing multiple surfaces.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope};
 use crate::ids::{CloseRequestId, CloseToken, ItemId, SurfaceId};
@@ -23,6 +24,17 @@ pub enum SurfaceCloseStart {
     },
 }
 
+#[derive(Clone, Debug)]
+struct SurfaceCloseBatchInner {
+    surfaces: Vec<SurfaceId>,
+    members: BTreeMap<SurfaceId, Vec<(ItemId, u64)>>,
+    plans: Vec<ClosePlan>,
+    instances: BTreeMap<CloseRequestId, Arc<()>>,
+    tokens: HashMap<CloseToken, (CloseRequestId, SurfaceId)>,
+    approved: HashSet<CloseToken>,
+    validated_epoch: Option<u64>,
+}
+
 /// Coordinates one atomic close across persistent surfaces of a [`Dockspace`].
 ///
 /// The host can use [`Self::contains_scope`] to gate overlapping close requests while the
@@ -30,11 +42,7 @@ pub enum SurfaceCloseStart {
 /// its live close permissions to [`Self::resolve`] and handles any OS window commands.
 #[derive(Clone, Debug)]
 pub struct SurfaceCloseBatch {
-    surfaces: Vec<SurfaceId>,
-    members: BTreeMap<SurfaceId, Vec<(ItemId, u64)>>,
-    plans: Vec<ClosePlan>,
-    tokens: HashMap<CloseToken, (CloseRequestId, SurfaceId)>,
-    approved: HashSet<CloseToken>,
+    inner: Box<SurfaceCloseBatchInner>,
 }
 
 impl SurfaceCloseBatch {
@@ -75,18 +83,22 @@ impl SurfaceCloseBatch {
         }
 
         let mut batch = Self {
-            surfaces,
-            members,
-            plans: Vec::new(),
-            tokens: HashMap::new(),
-            approved: HashSet::new(),
+            inner: Box::new(SurfaceCloseBatchInner {
+                surfaces,
+                members,
+                plans: Vec::new(),
+                instances: BTreeMap::new(),
+                tokens: HashMap::new(),
+                approved: HashSet::new(),
+                validated_epoch: None,
+            }),
         };
         dockspace.try_transaction(|staged| {
             let mut adopted = BTreeMap::new();
             for plan in staged.pending_close_plans() {
                 match plan.scope {
                     CloseScope::Surface(surface) => {
-                        if batch.members.contains_key(&surface) {
+                        if batch.inner.members.contains_key(&surface) {
                             adopted.insert(surface, plan);
                         }
                     }
@@ -98,10 +110,11 @@ impl SurfaceCloseBatch {
             }
 
             let mut new_plans = Vec::new();
-            for &surface in &batch.surfaces {
+            let surfaces = batch.inner.surfaces.clone();
+            for surface in surfaces {
                 let plan = if let Some(plan) = adopted.remove(&surface) {
                     plan
-                } else if batch.members[&surface]
+                } else if batch.inner.members[&surface]
                     .iter()
                     .any(|&(item, _)| staged.policy().effective_close(item) == ClosePolicy::Confirm)
                 {
@@ -117,18 +130,26 @@ impl SurfaceCloseBatch {
                 } else {
                     continue;
                 };
-                batch.tokens.extend(
+                let instance = staged
+                    .close_plan_instance(plan.request_id)
+                    .ok_or(DockError::InvalidLayout("missing surface close plan"))?;
+                batch
+                    .inner
+                    .instances
+                    .insert(plan.request_id, Arc::clone(instance));
+                batch.inner.tokens.extend(
                     plan.pending_items
                         .iter()
                         .map(|approval| (approval.token, (plan.request_id, surface))),
                 );
-                batch.plans.push(plan);
+                batch.inner.plans.push(plan);
             }
 
-            if batch.plans.is_empty() {
+            if batch.inner.plans.is_empty() {
                 let closed_items = batch.close_surfaces(staged)?;
                 Ok(SurfaceCloseStart::Immediate { closed_items })
             } else {
+                batch.inner.validated_epoch = Some(staged.close_batch_epoch());
                 Ok(SurfaceCloseStart::Pending { batch, new_plans })
             }
         })
@@ -137,43 +158,54 @@ impl SurfaceCloseBatch {
     /// Returns the participating surfaces in their original deduplicated order.
     #[must_use]
     pub fn surfaces(&self) -> &[SurfaceId] {
-        &self.surfaces
+        &self.inner.surfaces
     }
 
     /// Returns the adopted and newly created plans, in surface order.
     #[must_use]
     pub fn plans(&self) -> &[ClosePlan] {
-        &self.plans
+        &self.inner.plans
     }
 
     /// Returns the number of approvals still needed before the batch can commit.
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.tokens.len() - self.approved.len()
+        self.inner.tokens.len() - self.inner.approved.len()
     }
 
     /// Returns whether the batch has recorded approval for `token`.
     #[must_use]
     pub fn is_approved(&self, token: CloseToken) -> bool {
-        self.approved.contains(&token)
+        self.inner.approved.contains(&token)
     }
 
     /// Returns whether `token` belongs to a plan captured by this batch.
     #[must_use]
     pub fn owns_token(&self, token: CloseToken) -> bool {
-        self.tokens.contains_key(&token)
+        self.inner.tokens.contains_key(&token)
     }
 
     /// Returns the request ID associated with a token owned by this batch.
     #[must_use]
     pub fn request_id_for_token(&self, token: CloseToken) -> Option<CloseRequestId> {
-        self.tokens.get(&token).map(|&(request_id, _)| request_id)
+        self.inner
+            .tokens
+            .get(&token)
+            .map(|&(request_id, _)| request_id)
     }
 
     /// Returns the surface associated with a token owned by this batch.
     #[must_use]
     pub fn surface_for_token(&self, token: CloseToken) -> Option<SurfaceId> {
-        self.tokens.get(&token).map(|&(_, surface)| surface)
+        self.inner.tokens.get(&token).map(|&(_, surface)| surface)
+    }
+
+    fn same_plan(&self, dockspace: &Dockspace, id: CloseRequestId) -> bool {
+        self.inner
+            .instances
+            .get(&id)
+            .zip(dockspace.close_plan_instance(id))
+            .is_some_and(|(captured, actual)| Arc::ptr_eq(captured, actual))
     }
 
     /// Returns the workspace's live plans with staged approvals omitted from their pending items.
@@ -182,6 +214,9 @@ impl SurfaceCloseBatch {
     pub fn pending_plans(&self, dockspace: &Dockspace) -> Vec<ClosePlan> {
         let mut plans = dockspace.pending_close_plans();
         for plan in &mut plans {
+            if !self.same_plan(dockspace, plan.request_id) {
+                continue;
+            }
             plan.pending_items
                 .retain(|approval| !self.is_approved(approval.token));
         }
@@ -193,7 +228,7 @@ impl SurfaceCloseBatch {
     #[must_use]
     pub fn contains_scope(&self, dockspace: &Dockspace, scope: CloseScope) -> bool {
         let item = match scope {
-            CloseScope::Surface(surface) => return self.members.contains_key(&surface),
+            CloseScope::Surface(surface) => return self.inner.members.contains_key(&surface),
             CloseScope::Item(item) => Some(item),
             // Items in a node or root all share one owning surface.
             CloseScope::Node(_) | CloseScope::Root(_) => dockspace
@@ -202,34 +237,46 @@ impl SurfaceCloseBatch {
                 .and_then(|items| items.first().copied()),
         };
         item.and_then(|item| dockspace.item_location(item))
-            .is_some_and(|location| self.members.contains_key(&location.surface))
+            .is_some_and(|location| self.inner.members.contains_key(&location.surface))
     }
 
     /// Checks the ordered surface list, exact item instances, live plans, and close policy.
     /// Reordering tabs within a surface preserves the captured membership.
     #[must_use]
     pub fn is_current(&self, dockspace: &Dockspace, expected_surfaces: &[SurfaceId]) -> bool {
-        !dockspace.policy().locked
-            && self.surfaces == expected_surfaces
-            && self.surface_plans().all(|(surface, plan)| {
-                let members = &self.members[&surface];
-                dockspace
-                    .surface_close_members(surface)
-                    .is_ok_and(|live| live == *members)
-                    && if let Some(plan) = plan {
-                        dockspace.is_close_plan_valid(plan)
-                    } else {
-                        members.iter().all(|&(item, _)| {
-                            dockspace.policy().effective_close(item) == ClosePolicy::Immediate
-                        })
-                    }
-            })
+        if dockspace.policy().locked || self.inner.surfaces != expected_surfaces {
+            return false;
+        }
+        if !self.inner.plans.is_empty()
+            && self.inner.validated_epoch == Some(dockspace.close_batch_epoch())
+            && self
+                .inner
+                .plans
+                .iter()
+                .all(|plan| self.same_plan(dockspace, plan.request_id))
+        {
+            return true;
+        }
+        self.surface_plans().all(|(surface, plan)| {
+            let members = &self.inner.members[&surface];
+            dockspace
+                .surface_close_members(surface)
+                .is_ok_and(|live| live == *members)
+                && if let Some(plan) = plan {
+                    self.same_plan(dockspace, plan.request_id)
+                        && dockspace.is_close_plan_valid(plan)
+                } else {
+                    members.iter().all(|&(item, _)| {
+                        dockspace.policy().effective_close(item) == ClosePolicy::Immediate
+                    })
+                }
+        })
     }
 
     /// Records a staged approval for an owned token once, without changing the workspace.
     /// Hosts with synchronous confirmation callbacks can use this before [`Self::commit`].
     pub fn approve_token(&mut self, token: CloseToken) -> bool {
-        self.owns_token(token) && self.approved.insert(token)
+        self.owns_token(token) && self.inner.approved.insert(token)
     }
 
     /// Atomically closes items on the participating surfaces and returns them in surface order.
@@ -254,8 +301,10 @@ impl SurfaceCloseBatch {
 
     /// Vetoes all captured plans that are still live.
     pub fn cancel(&self, dockspace: &mut Dockspace) {
-        for plan in &self.plans {
-            dockspace.resolve_close_plan(plan.request_id, CloseDecision::Veto);
+        for plan in &self.inner.plans {
+            if self.same_plan(dockspace, plan.request_id) {
+                dockspace.resolve_close_plan(plan.request_id, CloseDecision::Veto);
+            }
         }
     }
 
@@ -271,7 +320,7 @@ impl SurfaceCloseBatch {
         decision: CloseDecision,
         can_close_all: bool,
     ) -> Option<CloseResolution> {
-        let &(request_id, surface) = self.tokens.get(&token)?;
+        let &(request_id, surface) = self.inner.tokens.get(&token)?;
         if self.is_approved(token) {
             return Some(CloseResolution::Stale);
         }
@@ -279,11 +328,12 @@ impl SurfaceCloseBatch {
             self.cancel(dockspace);
             return Some(CloseResolution::Stale);
         }
+        self.inner.validated_epoch = Some(dockspace.close_batch_epoch());
         if decision == CloseDecision::Veto || !can_close_all {
             self.cancel(dockspace);
             return Some(CloseResolution::Cancelled { request_id });
         }
-        self.approved.insert(token);
+        self.inner.approved.insert(token);
         let remaining = self.remaining();
         if remaining != 0 {
             return Some(CloseResolution::Waiting {
@@ -306,8 +356,8 @@ impl SurfaceCloseBatch {
     }
 
     fn surface_plans(&self) -> impl Iterator<Item = (SurfaceId, Option<&ClosePlan>)> + '_ {
-        let mut plans = self.plans.iter().peekable();
-        self.surfaces.iter().map(move |&surface| {
+        let mut plans = self.inner.plans.iter().peekable();
+        self.inner.surfaces.iter().map(move |&surface| {
             (
                 surface,
                 plans.next_if(|plan| plan.scope == CloseScope::Surface(surface)),

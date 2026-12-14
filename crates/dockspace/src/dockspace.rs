@@ -95,6 +95,7 @@ impl Dockspace {
     /// Use [`Self::set_policy`] to replace the policy and discard invalidated close plans immediately.
     pub fn policy_mut(&mut self) -> &mut DockPolicy {
         self.close.discard_stale(&self.tree, &self.policy);
+        self.close.invalidate_validation_cache();
         &mut self.policy
     }
 
@@ -221,11 +222,27 @@ impl Dockspace {
     }
 
     /// Returns all items in `root`, including inactive and hidden items (empty if unknown).
+    #[must_use]
     pub fn items_in_root(&self, root: RootId) -> Vec<ItemId> {
         self.tree
             .roots
             .get(&root)
             .map_or_else(Vec::new, |root| self.items_in_node(root.node))
+    }
+
+    /// Returns all items on `surface` across its main tree, edge docks, and contained floats,
+    /// including inactive and hidden items (empty if `surface` is unknown).
+    #[must_use]
+    pub fn items_in_surface(&self, surface: SurfaceId) -> Vec<ItemId> {
+        let mut items = Vec::new();
+        if let Some(surface) = self.tree.surfaces.get(&surface) {
+            for root_id in WorkspaceTree::surface_roots(surface) {
+                if let Some(root) = self.tree.roots.get(&root_id) {
+                    self.tree.collect_node_items(root.node, &mut items);
+                }
+            }
+        }
+        items
     }
 
     /// Returns the exact location and visibility/active state of `item`.
@@ -237,7 +254,20 @@ impl Dockspace {
     /// Returns whether `item` is present in the workspace and currently visible (not hidden).
     #[must_use]
     pub fn is_item_open(&self, item: ItemId) -> bool {
-        self.tree.item_location(item).is_some_and(|loc| loc.visible)
+        self.tree.item_generation(item).is_some() && !self.tree.is_item_hidden(item)
+    }
+
+    /// Revokes close approvals when the logical owner of an existing slot changes.
+    ///
+    /// Layout topology, item ID, focus, and ordering remain intact. Returns `false` if `item`
+    /// is not currently in the workspace.
+    pub fn renew_item_instance(&mut self, item: ItemId) -> bool {
+        if self.tree.item_generation(item).is_none() {
+            return false;
+        }
+        self.tree.register_item_generation(item);
+        self.close.discard_stale(&self.tree, &self.policy);
+        true
     }
 
     /// Returns the main root ID on `surface`, or `None` if `surface` is unknown or currently empty.

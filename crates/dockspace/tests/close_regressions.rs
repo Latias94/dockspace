@@ -584,3 +584,326 @@ fn surface_batch_rejects_invalid_inputs_before_superseding_plans() {
     assert_eq!(ds.pending_close_plans(), [existing]);
     assert_eq!(ds.all_items(), [A, B, C, D]);
 }
+
+fn confirm_tabs_model(items: &[ItemId]) -> Dockspace {
+    Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs(items.iter().copied())),
+        DockPolicy::new().with_close(ClosePolicy::Confirm),
+    )
+    .unwrap()
+}
+
+fn begin_main_batch(ds: &mut Dockspace) -> SurfaceCloseBatch {
+    let SurfaceCloseStart::Pending { batch, .. } =
+        ds.begin_surface_close_batch([MAIN_SURFACE]).unwrap()
+    else {
+        panic!("expected pending surface close batch");
+    };
+    batch
+}
+
+fn partially_approved_popout(ds: &mut Dockspace) -> (NodeId, ClosePlan, SurfaceId) {
+    let tabs = ds.item_location(A).unwrap().node;
+    let plan = pending(ds, CloseScope::Node(tabs));
+    assert_eq!(plan.pending_items[0].item, A);
+    assert!(matches!(
+        ds.resolve_close(plan.pending_items[0].token, CloseDecision::Approve),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    let pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs,
+                key: A.into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    (tabs, plan, pop)
+}
+
+#[test]
+fn approved_tab_that_reenters_scope_needs_fresh_confirmation() {
+    let mut ds = confirm_tabs_model(&[A, B]);
+    let (tabs, plan, pop) = partially_approved_popout(&mut ds);
+    ds.dock_back(pop, tabs, DropZone::Center).unwrap();
+
+    assert_eq!(
+        ds.resolve_close(plan.pending_items[1].token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.is_item_open(A));
+    assert!(ds.is_item_open(B));
+    assert!(!ds.has_pending_closes());
+}
+
+#[test]
+fn approved_tab_staying_outside_scope_allows_remaining_tab_to_complete() {
+    let mut ds = confirm_tabs_model(&[A, B]);
+    let (_, plan, pop) = partially_approved_popout(&mut ds);
+
+    let result = ds.resolve_close_plan(plan.request_id, CloseDecision::Approve);
+    assert!(matches!(
+        result,
+        CloseResolution::Completed {
+            ref closed_items,
+            ..
+        } if closed_items == &[B]
+    ));
+    assert_eq!(ds.item_location(A).unwrap().surface, pop);
+}
+
+#[test]
+fn surface_batch_from_replaced_workspace_cannot_commit_cancel_or_mask_new_workspace() {
+    let mut old = confirm_tabs_model(&[A, B]);
+    let mut stale = begin_main_batch(&mut old);
+    for approval in stale.plans()[0].pending_items.clone() {
+        assert!(stale.approve_token(approval.token));
+    }
+
+    let mut replacement = confirm_tabs_model(&[A, B]);
+    let live = begin_main_batch(&mut replacement);
+    assert!(!stale.is_current(&replacement, &[MAIN_SURFACE]));
+    assert!(stale.commit(&mut replacement, &[MAIN_SURFACE]).is_err());
+    assert!(live.is_current(&replacement, &[MAIN_SURFACE]));
+    assert_eq!(stale.pending_plans(&replacement), live.plans());
+
+    stale.cancel(&mut replacement);
+    assert!(live.is_current(&replacement, &[MAIN_SURFACE]));
+    assert_eq!(replacement.pending_close_plans(), live.plans());
+
+    let mut other = confirm_tabs_model(&[B, C]);
+    let other_live = begin_main_batch(&mut other);
+    assert!(!stale.is_current(&other, &[MAIN_SURFACE]));
+    stale.cancel(&mut other);
+    assert!(other_live.is_current(&other, &[MAIN_SURFACE]));
+    assert_eq!(stale.pending_plans(&other), other_live.plans());
+}
+
+#[test]
+fn surface_batch_reset_invalidates_and_committed_transaction_preserves_identity() {
+    let mut ds = confirm_tabs_model(&[A, B]);
+    let old = begin_main_batch(&mut ds);
+    ds.reset_layout(ds.to_layout()).unwrap();
+    let new = begin_main_batch(&mut ds);
+    assert!(!old.is_current(&ds, &[MAIN_SURFACE]));
+    old.cancel(&mut ds);
+    assert!(new.is_current(&ds, &[MAIN_SURFACE]));
+
+    let mut tx_ds = confirm_tabs_model(&[A]);
+    let mut batch = tx_ds
+        .try_transaction(|ws| Ok(begin_main_batch(ws)))
+        .unwrap();
+    let token = batch.plans()[0].pending_items[0].token;
+    assert!(batch.approve_token(token));
+    assert_eq!(batch.commit(&mut tx_ds, &[MAIN_SURFACE]).unwrap(), [A]);
+}
+
+#[test]
+fn policy_mut_invalidates_cached_single_token_and_batch_validations() {
+    // 1. policy_mut disabling an item mid-loop invalidates both Approve and Veto on single plan.
+    for decision in [CloseDecision::Approve, CloseDecision::Veto] {
+        let mut ds = confirm_tabs_model(&[A, B, C]);
+        let plan = pending(&mut ds, CloseScope::Surface(MAIN_SURFACE));
+        assert!(matches!(
+            ds.resolve_close(plan.pending_items[0].token, CloseDecision::Approve),
+            CloseResolution::Waiting { remaining: 2, .. }
+        ));
+        ds.policy_mut().item_rules.insert(
+            C,
+            ItemPolicyRule::default().with_close(ClosePolicy::Disabled),
+        );
+        assert!(!ds.is_close_token_valid(plan.pending_items[1].token));
+        assert_eq!(
+            ds.resolve_close(plan.pending_items[1].token, decision),
+            CloseResolution::Stale
+        );
+        assert!(!ds.has_pending_closes());
+        assert_eq!(ds.all_items(), [A, B, C]);
+    }
+
+    // 2. policy_mut changing an Immediate-only surface item to Confirm invalidates SurfaceCloseBatch.
+    let mut ds = Dockspace::from_layout(surface_layout(), confirmed(A)).unwrap();
+    let (mut batch, plans) = pending_surfaces(&mut ds);
+    assert!(batch.is_current(&ds, &SURFACES));
+    ds.policy_mut().item_rules.insert(
+        C,
+        ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+    );
+    assert!(!batch.is_current(&ds, &SURFACES));
+    assert_eq!(
+        batch.resolve(
+            &mut ds,
+            &SURFACES,
+            plans[0].pending_items[0].token,
+            CloseDecision::Approve,
+            true,
+        ),
+        Some(CloseResolution::Stale)
+    );
+
+    // 3. External single-token resolution invalidates SurfaceCloseBatch immediately.
+    let mut ds = confirm_tabs_model(&[A, B]);
+    let batch = begin_main_batch(&mut ds);
+    assert!(batch.is_current(&ds, &[MAIN_SURFACE]));
+    let tok = batch.plans()[0].pending_items[0].token;
+    assert!(matches!(
+        ds.resolve_close(tok, CloseDecision::Approve),
+        CloseResolution::Waiting { remaining: 1, .. }
+    ));
+    assert!(!batch.is_current(&ds, &[MAIN_SURFACE]));
+}
+
+#[test]
+fn surface_batch_survives_tab_reorder_and_refreshes_cached_epoch() {
+    let mut ds = confirm_tabs_model(&[A, B, C]);
+    let tabs = ds.item_location(A).unwrap().node;
+    let mut batch = begin_main_batch(&mut ds);
+    let tokens: Vec<_> = batch.plans()[0]
+        .pending_items
+        .iter()
+        .map(|item| item.token)
+        .collect();
+    assert!(matches!(
+        batch.resolve(
+            &mut ds,
+            &[MAIN_SURFACE],
+            tokens[0],
+            CloseDecision::Approve,
+            true
+        ),
+        Some(CloseResolution::Waiting { remaining: 2, .. })
+    ));
+
+    ds.reorder_tab(tabs, TabKey::Item(A), 2).unwrap();
+    assert!(batch.is_current(&ds, &[MAIN_SURFACE]));
+    assert!(matches!(
+        batch.resolve(
+            &mut ds,
+            &[MAIN_SURFACE],
+            tokens[1],
+            CloseDecision::Approve,
+            true
+        ),
+        Some(CloseResolution::Waiting { remaining: 1, .. })
+    ));
+    assert!(matches!(
+        batch.resolve(&mut ds, &[MAIN_SURFACE], tokens[2], CloseDecision::Approve, true),
+        Some(CloseResolution::Completed {
+            ref closed_items,
+            ..
+        }) if closed_items.len() == 3
+    ));
+}
+
+#[test]
+fn renew_item_instance_invalidates_plans_and_batches_without_disturbing_layout() {
+    let mut ds = confirm_tabs_model(&[A, B]);
+    let layout_before = ds.to_layout();
+    let tabs = ds.item_location(A).unwrap().node;
+    let plan = pending(&mut ds, CloseScope::Node(tabs));
+
+    assert!(!ds.renew_item_instance(D));
+    assert!(ds.renew_item_instance(B));
+    assert_eq!(ds.to_layout(), layout_before);
+    assert!(!ds.has_pending_closes());
+    assert_eq!(
+        ds.resolve_close(plan.pending_items[0].token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+
+    let mut batch = begin_main_batch(&mut ds);
+    let token = batch.plans()[0].pending_items[0].token;
+    assert!(ds.renew_item_instance(A));
+    assert!(!batch.is_current(&ds, &[MAIN_SURFACE]));
+    assert_eq!(
+        batch.resolve(
+            &mut ds,
+            &[MAIN_SURFACE],
+            token,
+            CloseDecision::Approve,
+            true
+        ),
+        Some(CloseResolution::Stale)
+    );
+}
+
+#[test]
+fn remove_items_compacts_fixed_grid_row_and_skips_duplicates_and_absent() {
+    use std::num::NonZeroUsize;
+
+    let items: Vec<_> = (1..=9).map(|i| ItemId::try_new(i).unwrap()).collect();
+    let three = NonZeroUsize::new(3).unwrap();
+    let grid = DockNode::grid(
+        GridShape::Fixed {
+            rows: three,
+            columns: three,
+        },
+        items.iter().copied().map(DockNode::pane),
+    )
+    .unwrap();
+    let mut ds = Dockspace::from_layout(DockLayout::single(grid), DockPolicy::new()).unwrap();
+
+    #[cfg(feature = "serde")]
+    let mut restart = {
+        let mut keys = ItemKeyMap::new();
+        for item in &items {
+            keys.bind(*item, item.to_string()).unwrap();
+        }
+        let doc = ds.save_document(&keys, None).unwrap();
+        let mut copy = ds.clone();
+        copy.load_document_with_policy(doc, &mut keys, UnknownKeyPolicy::Prune, |key| {
+            !matches!(key.as_str(), "4" | "5" | "6")
+        })
+        .unwrap();
+        copy
+    };
+
+    assert_eq!(
+        ds.remove_items(
+            items[3..6]
+                .iter()
+                .copied()
+                .chain([items[3], ItemId::const_new::<99>()])
+        )
+        .unwrap(),
+        items[3..6]
+    );
+    let version = ds.version();
+    assert_eq!(
+        ds.remove_items(items[3..6].iter().copied()).unwrap(),
+        [] as [ItemId; 0]
+    );
+    assert_eq!(ds.version(), version);
+
+    #[cfg(feature = "serde")]
+    {
+        assert_eq!(ds.all_items(), restart.all_items());
+        assert_eq!(ds.to_layout(), restart.to_layout());
+        let _ = &mut restart;
+    }
+
+    let DockNode::Grid {
+        shape: GridShape::Fixed { rows, columns },
+        ..
+    } = ds.to_layout().surfaces[0].main.as_ref().unwrap().node
+    else {
+        panic!("expected compacted 2x3 fixed grid");
+    };
+    assert_eq!((rows.get(), columns.get()), (2, 3));
+}
+
+#[test]
+fn items_in_surface_and_is_item_open_reflect_surface_roots_and_visibility() {
+    let mut ds = Dockspace::from_layout(surface_layout(), DockPolicy::new()).unwrap();
+    assert_eq!(ds.items_in_surface(MAIN_SURFACE), [A, B]);
+    assert_eq!(ds.items_in_surface(POP_OUT), [C, D]);
+    assert_eq!(ds.items_in_surface(OTHER), [] as [ItemId; 0]);
+
+    ds.set_item_visibility(B, false).unwrap();
+    assert!(ds.is_item_open(A));
+    assert!(!ds.is_item_open(B));
+    assert!(!ds.is_item_open(ItemId::const_new::<99>()));
+    assert_eq!(ds.items_in_surface(MAIN_SURFACE), [A, B]);
+}

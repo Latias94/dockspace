@@ -266,6 +266,24 @@ impl Dockspace {
         Ok(true)
     }
 
+    /// Programmatically removes a set of application-owned items in one structural edit.
+    ///
+    /// Like [`Self::remove_item`], this intentionally bypasses interactive close confirmation.
+    /// Absent items and duplicates are skipped while preserving first-seen input order.
+    /// Removing all items of a fixed-grid row or column compacts the remaining grid tracks once,
+    /// matching `UnknownKeyPolicy::Prune` restoration.
+    pub fn remove_items(
+        &mut self,
+        items: impl IntoIterator<Item = ItemId>,
+    ) -> Result<Vec<ItemId>, DockError> {
+        let mut seen = std::collections::HashSet::new();
+        let present: Vec<_> = items
+            .into_iter()
+            .filter(|&id| self.tree.item_generation(id).is_some() && seen.insert(id))
+            .collect();
+        self.execute_close(&present)
+    }
+
     /// Atomically swaps the positions of two non-overlapping nodes `a` and `b` in place,
     /// preserving weights, containers, and panel identities (ideal for Pair side-swap).
     pub fn swap_nodes(&mut self, a: NodeId, b: NodeId) -> Result<(), DockError> {

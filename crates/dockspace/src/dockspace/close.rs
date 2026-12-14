@@ -123,6 +123,14 @@ impl Dockspace {
             .collect()
     }
 
+    pub(crate) fn close_plan_instance(&self, id: CloseRequestId) -> Option<&std::sync::Arc<()>> {
+        self.close.instance(id)
+    }
+
+    pub(crate) const fn close_batch_epoch(&self) -> u64 {
+        self.close.batch_epoch()
+    }
+
     pub(crate) fn is_close_plan_valid(&self, plan: &ClosePlan) -> bool {
         self.close.is_plan_valid(&self.tree, &self.policy, plan)
     }
