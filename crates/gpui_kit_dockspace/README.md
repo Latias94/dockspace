@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/gpui_kit_dockspace/badge.svg)](https://docs.rs/gpui_kit_dockspace)
 [![License](https://img.shields.io/crates/l/gpui_kit_dockspace.svg)](#license)
 
-Flagship GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.91+`, Edition 2024).
+Flagship GPUI + [`gpui-kit 1.0`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.95+`, Edition 2024).
 
 ### Flagship Workbench (floating move & Dock Back, 5-way compass, 2×2 Grid 4-way junction, EdgeDock, Dark/Light theme)
 
@@ -16,7 +16,7 @@ Flagship GPUI + [`gpui-kit 0.13`](https://github.com/longbridge/gpui-kit) adapte
 
 ## Highlights
 
-- **Dual GPUI backend (`gpui-kit 0.13`)**: supports both `gpui-pre 0.3.16` (default) and `gpui-fast 0.1.22` transparently via `gpui-kit`.
+- **Dual GPUI backend (`gpui-kit 1.0`)**: supports both official `gpui 0.3.0` (`gpui-pre` default feature) and `gpui-fast 0.1.23` transparently via `gpui-kit`.
 - **Zero-frame resize lag**: solves `dockspace::SurfaceLayout` directly inside `gpui::Element::prepaint` using exact current frame `Bounds<Pixels>`.
 - **Native `gpui-component` chrome & custom skins**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin` with localizable `DockSkinLabels`, optional zoom/actions toggles, `cx.theme().shadow` respect, per-container `tab_bar_height_for`, `render_empty_central` / `render_empty_surface` muted hints, `render_missing_panel`, and `render_edge_dock_handle`).
 - **Real measured tab slots & modal safety**: measures exact prepainted tab & suffix rects via `TabSlotRecorder`, clips panes and floating frames with `Window::with_content_mask`, blocks `ScrollEvent`/`PinchEvent` during drag/resize, cancels gestures on `Escape`/blur/right-click/lost-button, and exposes `surface_origin` + `occlusion_bounds` for host canvas overlays.
@@ -50,17 +50,17 @@ With `native-multiview`, restored placement includes the last normal bounds and 
 ## Cargo Features
 
 ```toml
-# Default (gpui-pre + motion)
-gpui_kit_dockspace = { version = "0.4", features = ["motion", "serde", "native-multiview"] }
+# Default (gpui-pre -> official gpui 0.3.0 + motion)
+gpui_kit_dockspace = { version = "0.5", features = ["motion", "serde", "native-multiview"] }
 
 # gpui-fast consumer (IMPORTANT: disable default features so gpui-pre is NOT pulled in!)
-gpui_kit_dockspace = { version = "0.4", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+gpui_kit_dockspace = { version = "0.5", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `gpui-pre` | Yes | Upstream GPUI backend (`gpui-pre 0.3.16`) via `gpui-kit/gpui-pre` |
-| `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.22`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
+| `gpui-pre` | Yes | Official standalone GPUI backend (`gpui 0.3.0` + `gpui_platform 0.3.0`) via `gpui-kit/gpui-pre` |
+| `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.23`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
 | `motion` | Yes | Smooth analytic spring/bezier transitions synced with `cx.reduce_motion()` |
 | `serde` | No | Schema v4 flat-arena `DockWorkspace::save_document`, `load_document`, and `load_document_with_policy` |
 | `x11` | No | Forwards X11 support to `dockspace_os` and `gpui-kit` on Linux |
@@ -70,11 +70,11 @@ gpui_kit_dockspace = { version = "0.4", default-features = false, features = ["g
 ## Run the Showcase
 
 ```sh
-# gpui-pre backend
-cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,serde,native-multiview
+# gpui-pre backend (official gpui 0.3.0)
+cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --features gpui-pre,motion,serde,native-multiview
 
 # gpui-fast backend
-cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
+cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 ```
 
 Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed` after `--` to

@@ -1,4 +1,4 @@
-# Dockspace Examples (`v0.4.0`)
+# Dockspace Examples (`v0.5.0`)
 
 ## 1. Official `gpui 0.3` Relay Workbench (`gpui_dockspace`)
 
@@ -8,17 +8,17 @@ Standalone `gpui 0.3` desktop workbench with vector iconography, 2x2 shared-trac
 cargo run --manifest-path integration/gpui-demo/Cargo.toml
 ```
 
-## 2. `gpui-kit` Desktop Workbench (`gpui_kit_dockspace`)
+## 2. `gpui-kit 1.0` Desktop Workbench (`gpui_kit_dockspace`)
 
-Demonstrates every core `dockspace v0.4.0` capability in a live native desktop application:
+Demonstrates every core `dockspace v0.5.0` capability in a live native desktop application:
 collapsible Left & Bottom `EdgeDock`s, `Central` anchor (`PreferCentral`), named nested `Layout` tab (`Compare Split`), 2x2 shared-track `Grid` with atomic 4-way center `Junction`, contained floating `Quick Palette` (move, 8-way resize, `Alt`-drag to redock, Pop-Out to OS window), 5-way `DropGuides`, `Shift`-to-float, Dark/Light `gpui-component` theme toggle, and LTR/RTL mirroring.
 
 ```sh
-# Default gpui-pre backend
-cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,serde,native-multiview
+# Default gpui-pre backend (official gpui 0.3.0)
+cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --features gpui-pre,motion,serde,native-multiview
 
 # gpui-fast backend
-cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
+cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 ```
 
 ## 3. `egui` / `eframe` Desktop Workbench (`egui_dockspace`)
@@ -43,7 +43,7 @@ cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml \
 
 ## 4. Terminal `ratatui` Workbench (`dockspace` + `dockspace_chrome`)
 
-Demonstrates integrating `dockspace v0.4.0` into a non-GPU character-cell UI framework using `dockspace_chrome::SolvedTabStrip` with `#![forbid(unsafe_code)]`:
+Demonstrates integrating `dockspace v0.5.0` into a non-GPU character-cell UI framework using `dockspace_chrome::SolvedTabStrip` with `#![forbid(unsafe_code)]`:
 
 ```sh
 # Interactive TUI

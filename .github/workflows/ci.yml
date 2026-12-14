@@ -41,6 +41,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo fmt --all --check
+          cargo fmt --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all --check
           cargo fmt --manifest-path integration/gpui-demo/Cargo.toml --all --check
           cargo fmt --manifest-path integration/ratatui-demo/Cargo.toml --all --check
           cargo fmt --manifest-path integration/eframe-multiview-demo/Cargo.toml --all --check
@@ -133,30 +134,56 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/gpui_kit_dockspace -> target
+      - name: Verify gpui-pre dependency boundary (official gpui 0.3)
+        if: matrix.backend == 'gpui-pre'
+        shell: bash
+        run: |
+          tree_out="$(cargo tree --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview -e normal --locked)"
+          if ! printf '%s\n' "$tree_out" | grep -qE '(^| )gpui-kit v1\.'; then
+            echo "ERROR: Expected gpui-kit v1.x in gpui-pre dependency graph!"
+            exit 1
+          fi
+          if ! printf '%s\n' "$tree_out" | grep -qE '(^| )gpui v0\.3\.'; then
+            echo "ERROR: Expected official gpui v0.3.x in gpui-pre dependency graph!"
+            exit 1
+          fi
+          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-pre|gpui-fast|egui|winit|open-gpui) v'; then
+            echo "ERROR: Forbidden crate leaked into gpui-pre normal dependency graph!"
+            exit 1
+          fi
       - name: Clippy gpui_kit_dockspace (native-multiview)
         run: >-
-          cargo clippy -p gpui_kit_dockspace --no-default-features
+          cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features
           --features ${{ matrix.backend }},motion,serde,native-multiview,test-support
           --all-targets --locked -- -D warnings
       - name: Run headless GPUI integration tests (native-multiview)
         run: >-
-          cargo nextest run -p gpui_kit_dockspace --no-default-features
+          cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features
           --features ${{ matrix.backend }},motion,serde,native-multiview,test-support
           --locked
+      - name: Build strict gpui_kit_dockspace docs
+        if: matrix.backend == 'gpui-pre' && matrix.os == 'macos-15'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: >-
+          cargo doc --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features
+          --features gpui-pre,motion,serde,native-multiview --no-deps --locked
       - name: Verify gpui-fast dependency boundary (no native-multiview)
         if: matrix.backend == 'gpui-fast'
         shell: bash
         run: |
-          tree_out="$(cargo tree -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support -e normal --locked)"
-          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-pre|x11rb|egui|winit|open-gpui) v'; then
+          tree_out="$(cargo tree --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support -e normal --locked)"
+          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui|gpui_platform|gpui-pre|x11rb|egui|winit|open-gpui) v'; then
             echo "ERROR: Forbidden crate leaked into gpui-fast normal dependency graph!"
             exit 1
           fi
       - name: Clippy & test gpui_kit_dockspace (without native-multiview)
         if: matrix.backend == 'gpui-fast'
         run: |
-          cargo clippy -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support --all-targets --locked -- -D warnings
-          cargo nextest run -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support --locked
+          cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --all-targets --locked -- -D warnings
+          cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --locked
 
   ratatui-demo:
     name: Ratatui Third-Party Adapter

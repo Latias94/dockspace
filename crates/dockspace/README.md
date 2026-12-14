@@ -9,7 +9,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ![Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, floating palette, and Dark/Light theme](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/gpui-workbench.gif)
 
-| `gpui-kit 0.13` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| `gpui-kit 1.0` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
 | ![Dockspace gpui-kit workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/workbench.gif) | ![Dockspace egui/eframe workbench demo](https://raw.githubusercontent.com/Latias94/dockspace/main/screenshots/egui-workbench.gif) |
 
@@ -20,7 +20,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 | If you are building with… | Add this crate |
 | --- | --- |
 | **Official standalone `gpui 0.3`** | [`gpui_dockspace`](https://crates.io/crates/gpui_dockspace) |
-| **GPUI + `gpui-kit 0.13`** (`gpui-pre` or `gpui-fast`) | [`gpui_kit_dockspace`](https://crates.io/crates/gpui_kit_dockspace) |
+| **GPUI + `gpui-kit 1.0`** (`gpui-pre` or `gpui-fast`) | [`gpui_kit_dockspace`](https://crates.io/crates/gpui_kit_dockspace) |
 | **`egui` / `eframe`** | [`egui_dockspace`](https://crates.io/crates/egui_dockspace) |
 | **Custom renderer, WGPU, or terminal (`ratatui`)** | `dockspace` (+ optional [`dockspace_chrome`](https://crates.io/crates/dockspace_chrome) & [`dockspace_os`](https://crates.io/crates/dockspace_os)) |
 
@@ -48,7 +48,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ```toml
 [dependencies]
-dockspace = { version = "0.4", features = ["motion", "multiview", "serde"] }
+dockspace = { version = "0.5", features = ["motion", "multiview", "serde"] }
 ```
 
 ```rust
@@ -75,7 +75,7 @@ assert_eq!(solved.main.expect("main tree").panes.len(), 2);
 ## Official adapters & companions
 
 - [`gpui_dockspace`](../gpui_dockspace): official pure `gpui 0.3` adapter with built-in dark/light skin and native multiview.
-- [`gpui_kit_dockspace`](../gpui_kit_dockspace): GPUI + `gpui-kit 0.13` adapter (`gpui-pre` & `gpui-fast`).
+- [`gpui_kit_dockspace`](../gpui_kit_dockspace): GPUI + `gpui-kit 1.0` adapter (`gpui-pre` over official `gpui 0.3` & `gpui-fast`).
 - [`egui_dockspace`](../egui_dockspace): official `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + optional live OS tear-off).
 - [`dockspace_chrome`](../dockspace_chrome): opt-in pure-math horizontal tab-strip and overflow popup solver.
 - [`dockspace_os`](../dockspace_os): thin lifetime-bound `raw-window-handle` OS bridge for live desktop tear-off.

@@ -1,8 +1,8 @@
-//! Flagship desktop workbench showcasing `dockspace` v0.4.0 + `gpui_kit_dockspace`.
+//! Flagship desktop workbench showcasing `dockspace` v0.5.0 + `gpui_kit_dockspace` (`gpui-kit 1.0`).
 //!
 //! Run with:
-//!   `cargo run -p gpui_kit_dockspace --example workbench --features gpui-pre,motion,serde,native-multiview`
-//!   `cargo run -p gpui_kit_dockspace --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview`
+//!   `cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --features gpui-pre,motion,serde,native-multiview`
+//!   `cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview`
 //!
 //! Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed`
 //! after `--` to open a visual verification scenario.
@@ -743,7 +743,7 @@ impl Render for WorkbenchShell {
                                     .text_sm()
                                     .font_bold()
                                     .text_color(theme.foreground)
-                                    .child("Dockspace v0.4.0 · gpui-kit Workbench"),
+                                    .child("Dockspace v0.5.0 · gpui-kit 1.0 Workbench"),
                             )
                             .child(
                                 Button::new("toggle-left")
@@ -927,7 +927,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Dockspace v0.4.0 · gpui-kit Workbench".into()),
+                    title: Some("Dockspace v0.5.0 · gpui-kit 1.0 Workbench".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

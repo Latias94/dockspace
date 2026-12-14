@@ -1,4 +1,4 @@
-//! Flagship GPUI + `gpui-kit 0.13` adapter for `dockspace`.
+//! Flagship GPUI + `gpui-kit 1.0` adapter for `dockspace`.
 //!
 //! # Highlights
 //!
@@ -12,7 +12,7 @@
 //! - **Modal occlusion & clipping**: wraps every pane and contained floating window in
 //!   `Window::with_content_mask` and checks `Hitbox::is_hovered_at` so `gpui_base::Root`
 //!   dialogs and popovers never leak pointer or scroll events.
-//! - **Race-safe async multi-window & live OS tear-off**: coordinates `gpui-kit 0.13`'s
+//! - **Race-safe async multi-window & live OS tear-off**: coordinates `gpui-kit 1.0`'s
 //!   asynchronous `open_window` with instance-guarded cancellation and versioned placement,
 //!   provides one-click **Dock Back to Main Window** (`DockWorkspace::dock_surface_back_to_primary`),
 //!   separates `DockWorkspace::close_all_pop_out_windows` from workspace shutdown, plus

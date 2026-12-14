@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+Lockstep workspace release upgrading **`gpui_kit_dockspace`** to **`gpui-kit 1.0.0`** (moving its default `gpui-pre` backend from `gpui-pre 0.3.16` snapshots to the official standalone Zed **`gpui 0.3.0`** crate and bumping the optional `gpui-fast` backend to **`0.1.23`**). All six workspace crates remain lockstep-versioned at `0.5.0` with zero breaking API changes in `dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, or `gpui_dockspace`.
+
+### Breaking Changes & Migration from `0.4.x`
+
+- **`gpui-kit 1.0.0` public dependency upgrade (`gpui_kit_dockspace`)**: Upgraded `gpui-kit` from `0.13.0` to `1.0.0` (`gpui-base 1.0`, `gpui-component 1.0`, `gpui-kit-assets 1.0`). The default `gpui-pre` Cargo feature keeps its name for compatibility and now resolves directly to official standalone **`gpui = "=0.3.0"`** + **`gpui_platform = "=0.3.0"`** (sharing one runtime with `gpui_dockspace` and plain GPUI apps), while `--no-default-features --features gpui-fast` targets **`gpui-fast 0.1.23`**. Downstream apps using `gpui_kit_dockspace` should upgrade their `gpui-kit` dependency to `1.0` and replace any direct `gpui-pre` runtime dependency with official `gpui = "0.3.0"` or `gpui_kit::*`.
+- **MSRV alignment (`gpui_kit_dockspace`)**: Bumped `rust-version` from `"1.91"` to `"1.95"` to match official `gpui 0.3.0` and `gpui_dockspace`. `dockspace`, `dockspace_chrome`, and `dockspace_os` remain on Rust `1.88+`.
+
+### Changed
+
+- **Standalone workspace lockfile for `gpui_kit_dockspace`**: Moved `crates/gpui_kit_dockspace` to its own `[workspace]` and `Cargo.lock` (`exclude` in root `Cargo.toml`) because `gpui-kit 1.0.0`'s `gpui_platform_web = "=0.3.0"` pins `unicode-properties = "=0.1.3"`, which cannot share a lockfile with `egui_dockspace`'s `egui 0.38` / `epaint 0.38` (`unicode-properties = "^0.1.5"`). This removes legacy `gpui-pre-*` / `gpui-kit` transitive crates from the root `Cargo.lock` while keeping all six crates lockstep-versioned and verified in CI and release workflows.
+- **Hardened CI & Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Added explicit `gpui-pre` dependency boundary verification (`gpui-kit v1.x` + official `gpui v0.3.x`, zero legacy `gpui-pre` snapshots), extended the `gpui-fast` boundary guard to reject `gpui` / `gpui_platform`, added strict `cargo doc` for `gpui_kit_dockspace`, added cross-manifest lockstep version verification, and wired two-stage crates.io OIDC publishing with sparse-index readiness wait before publishing `gpui_kit_dockspace`.
+
 ## [0.4.2] - 2026-12-14
 
 Backwards-compatible close-lifecycle hardening, programmatic bulk removal, surface item queries, and sub-millisecond close-validation caching across `0.4.x`.
@@ -265,7 +279,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Latias94/dockspace/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/Latias94/dockspace/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Latias94/dockspace/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Latias94/dockspace/compare/v0.3.1...v0.4.0

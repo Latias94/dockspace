@@ -1,6 +1,6 @@
-# UI Adapter Integration and Testing (`v0.4.0`)
+# UI Adapter Integration and Testing (`v0.5.0`)
 
-`dockspace` v0.4.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
+`dockspace` v0.5.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
 
 Four reference adapters live in this repository:
 
@@ -77,13 +77,13 @@ cargo nextest run --locked -p dockspace --no-default-features
 cargo nextest run --locked -p gpui_dockspace
 cargo nextest run --locked -p gpui_dockspace --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit adapter on default gpui-pre backend
-cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview
-cargo nextest run --locked -p gpui_kit_dockspace --features gpui-pre,motion,serde,native-multiview --test ui_monkey --test multiview_stress --test motion_interrupt
+# Flagship gpui-kit 1.0 adapter on default gpui-pre backend (official gpui 0.3.0)
+cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview
+cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit adapter on gpui-fast backend (with and without native-multiview)
-cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,native-multiview
-cargo nextest run --locked -p gpui_kit_dockspace --no-default-features --features gpui-fast,motion,serde,test-support
+# Flagship gpui-kit 1.0 adapter on gpui-fast backend (with and without native-multiview)
+cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview
+cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support
 
 # Official egui 0.38 adapter (full features, no-default-features, UI Monkey + multiview + motion interrupt)
 cargo nextest run --locked -p egui_dockspace --all-features
