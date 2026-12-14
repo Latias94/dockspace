@@ -101,7 +101,7 @@ jobs:
         shell: bash
         run: |
           tree_out="$(cargo tree -p gpui_dockspace --all-features -e normal --locked)"
-          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-kit|gpui-component|gpui-pre|gpui-fast|egui|winit) v'; then
+          if grep -E '(^| )(gpui-kit|gpui-component|gpui-pre|gpui-fast|egui|winit) v' <<< "$tree_out"; then
             echo "ERROR: Forbidden crate leaked into gpui_dockspace normal dependency graph!"
             exit 1
           fi
@@ -141,15 +141,15 @@ jobs:
         shell: bash
         run: |
           tree_out="$(cargo tree --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview -e normal --locked)"
-          if ! printf '%s\n' "$tree_out" | grep -qE '(^| )gpui-kit v1\.'; then
+          if ! grep -qE '(^| )gpui-kit v1\.' <<< "$tree_out"; then
             echo "ERROR: Expected gpui-kit v1.x in gpui-pre dependency graph!"
             exit 1
           fi
-          if ! printf '%s\n' "$tree_out" | grep -qE '(^| )gpui v0\.3\.'; then
+          if ! grep -qE '(^| )gpui v0\.3\.' <<< "$tree_out"; then
             echo "ERROR: Expected official gpui v0.3.x in gpui-pre dependency graph!"
             exit 1
           fi
-          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui-pre|gpui-fast|egui|winit|open-gpui) v'; then
+          if grep -E '(^| )(gpui-pre|gpui-fast|egui|winit|open-gpui) v' <<< "$tree_out"; then
             echo "ERROR: Forbidden crate leaked into gpui-pre normal dependency graph!"
             exit 1
           fi
@@ -175,7 +175,7 @@ jobs:
         shell: bash
         run: |
           tree_out="$(cargo tree --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support -e normal --locked)"
-          if printf '%s\n' "$tree_out" | grep -E '(^| )(gpui|gpui_platform|gpui-pre|x11rb|egui|winit|open-gpui) v'; then
+          if grep -E '(^| )(gpui|gpui_platform|gpui-pre|x11rb|egui|winit|open-gpui) v' <<< "$tree_out"; then
             echo "ERROR: Forbidden crate leaked into gpui-fast normal dependency graph!"
             exit 1
           fi
