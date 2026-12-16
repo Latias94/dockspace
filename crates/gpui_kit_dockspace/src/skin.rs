@@ -5,9 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dockspace::{
-    ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragModifiers, DragSource,
-    FloatingChromeQuery, ItemId, LayoutConfig, SolvedEdgeDock, SolvedFloating, SolvedJunction,
-    SolvedOverlay, SolvedSplitter, SolvedTabs, SurfaceId, TabDwellIndicator, TabKey,
+    ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragHoverState,
+    DragModifiers, DragSource, EdgeDockMode, FloatingChromeQuery, ItemId, LayoutConfig,
+    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs,
+    SurfaceId, TabDwellIndicator, TabKey,
 };
 use gpui::{
     AnyElement, App, Bounds, Entity, Hsla, Pixels, Point, ScrollHandle, SharedString, Window, px,
@@ -96,6 +97,8 @@ pub struct TabBarRenderContext<'a> {
     pub active_drag_source: Option<DragSource>,
     /// `(logical_side, physical_side)` when this container sits inside an open collapsible edge dock.
     pub collapsible_edge_dock: Option<(DockSide, DockSide)>,
+    /// Logical side and current mode of a drawer that permits mode changes.
+    pub edge_mode: Option<(DockSide, EdgeDockMode)>,
     /// Persistent horizontal scroll handle for this tab strip (drives programmatic reveal & drag auto-scroll).
     pub scroll_handle: ScrollHandle,
     /// Zero-overhead recorder capturing prepainted tab and suffix bounds for accurate drag slots.
@@ -156,6 +159,8 @@ pub struct OverlayRenderContext<'a> {
     pub surface_bounds: Bounds<Pixels>,
     /// Source of an internal docking drag, if present.
     pub drag_source: Option<DragSource>,
+    /// Core's classification for an internal drag. External drops use `overlay.drop_allowed`.
+    pub hover_state: Option<DragHoverState>,
     /// Display title of the internal drag payload, if present.
     pub drag_title: SharedString,
     /// Most recent internal or external drag pointer in surface-local logical pixels.
@@ -304,6 +309,17 @@ pub trait DockChromeSkin: 'static {
         GpuiKitDockSkin::default().render_junction(junction, hovered, active, cx)
     }
 
+    /// Renders a mode switch when the drawer does not expose a tab header.
+    fn render_edge_mode_pill(
+        &self,
+        workspace: Entity<DockWorkspace>,
+        surface: SurfaceId,
+        dock: &SolvedEdgeDock,
+        cx: &App,
+    ) -> AnyElement {
+        edge_dock::mode_pill(&DockSkinLabels::default(), workspace, surface, dock, cx)
+    }
+
     /// Renders the collapsed edge dock toggle strip.
     fn render_edge_dock_strip(&self, ctx: EdgeDockStripContext<'_>, cx: &App) -> AnyElement {
         GpuiKitDockSkin::default().render_edge_dock_strip(ctx, cx)
@@ -395,6 +411,10 @@ pub struct DockSkinLabels {
     pub dock_back_to_main: SharedString,
     /// Tooltip to collapse an open collapsible edge dock (`Collapse Dock`).
     pub collapse_dock: SharedString,
+    /// Switch to an elevated drawer.
+    pub show_as_island: SharedString,
+    /// Switch to a space-reserving drawer.
+    pub dock_to_edge: SharedString,
     /// Tooltip to close a contained floating window (`Close Floating Window`).
     pub close_floating_window: SharedString,
     /// Label for a collapsed left edge dock (`Left`).
@@ -442,6 +462,8 @@ impl Default for DockSkinLabels {
             dock_back: "Dock into Layout (or Alt+Drag)".into(),
             dock_back_to_main: "Dock Back to Main Window".into(),
             collapse_dock: "Collapse Dock".into(),
+            show_as_island: "Show as Island".into(),
+            dock_to_edge: "Dock to Edge".into(),
             close_floating_window: "Close Floating Window".into(),
             side_left: "Left".into(),
             side_right: "Right".into(),
@@ -647,6 +669,16 @@ impl DockChromeSkin for GpuiKitDockSkin {
         cx: &App,
     ) -> AnyElement {
         edge_dock::render_junction(self, junction, hovered, active, cx)
+    }
+
+    fn render_edge_mode_pill(
+        &self,
+        workspace: Entity<DockWorkspace>,
+        surface: SurfaceId,
+        dock: &SolvedEdgeDock,
+        cx: &App,
+    ) -> AnyElement {
+        edge_dock::mode_pill(&self.labels, workspace, surface, dock, cx)
     }
 
     fn render_edge_dock_strip(&self, ctx: EdgeDockStripContext<'_>, cx: &App) -> AnyElement {

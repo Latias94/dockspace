@@ -34,10 +34,11 @@ Implement `DockPanel::is_dirty` to display an unsaved-changes dot that gives way
 on hover.
 
 For custom chrome, use `DockChromeSkin::render_drop_preview` to style the target rectangle. The
-adapter places it above its target and below any higher floating frames. The default implementation
-forwards a preview-only context to `render_overlay`. The foreground call to `render_overlay`
-contains the guides, insertion caret, floating preview, and drag badge and has an empty
-`overlay.drop_preview`.
+adapter paints the rectangle, guides, and insertion caret in the target layer, clipped to its
+bounds. Docked drawers and the main area sit behind Island drawers. Contained floating frames
+sit above both. The default implementation forwards a preview-only context to `render_overlay`.
+The foreground pass carries the floating preview and drag badge. Use `ctx.hover_state` to
+distinguish a rejected drop from a pointer over host chrome or outside the workspace.
 
 ## Managing Pop-Out Windows
 
@@ -77,8 +78,10 @@ cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workben
 cargo run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --example workbench --no-default-features --features gpui-fast,motion,serde,native-multiview
 ```
 
-Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, or `--demo-collapsed` after `--` to
-open the Workbench in a specific state for visual verification.
+Pass `--demo-drag`, `--demo-float-preview`, `--demo-context-menu`, `--demo-island`, or `--demo-collapsed` after `--` to
+open the Workbench in a specific state for visual verification. `--demo-island` shows the bottom
+panel above the main grid with wide gutters. Use **Show as Island** or **Dock to Edge** in the
+header or tab context menu to change modes. Drawers without a header provide a separate button.
 
 ## License
 

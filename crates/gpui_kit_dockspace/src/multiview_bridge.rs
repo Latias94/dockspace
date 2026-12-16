@@ -85,7 +85,7 @@ impl SurfaceWindowRegistry {
                 native_key: native_window_key(window),
                 element_bounds: Bounds::default(),
                 #[cfg(feature = "native-multiview")]
-                scale_factor: f64::from(window.scale_factor()).max(0.25),
+                scale_factor: f64::from(window.scale_factor()),
                 drop_hitboxes: Vec::new(),
                 focus_scope: None,
                 #[cfg(feature = "native-multiview")]
@@ -96,7 +96,7 @@ impl SurfaceWindowRegistry {
         }
         #[cfg(feature = "native-multiview")]
         {
-            entry.scale_factor = f64::from(window.scale_factor()).max(0.25);
+            entry.scale_factor = f64::from(window.scale_factor());
             entry.is_focused = window.is_window_active();
         }
         Some(entry)
@@ -335,46 +335,36 @@ pub(crate) fn sample_desktop_drag(
         let elem_h = f64::from(rec.element_bounds.size.height).max(1.0);
         let elem_x = f64::from(rec.element_bounds.origin.x);
         let elem_y = f64::from(rec.element_bounds.origin.y);
-        let scale = ScaleFactor::new(rec.scale_factor)
-            .unwrap_or_else(|_| ScaleFactor::new(1.0).expect("1.0"));
-        let unit_scale = if caps.desktop_coordinates_are_logical {
-            1.0
+        let scale = ScaleFactor::new(rec.scale_factor).ok()?;
+        let desktop_unit_scale = if caps.desktop_coordinates_are_logical {
+            ScaleFactor::new(1.0).expect("unit scale")
         } else {
-            scale.get()
+            scale
         };
-
-        let client_desktop_origin = PhysicalPoint::new(
-            client_origin.x() + elem_x * unit_scale,
-            client_origin.y() + elem_y * unit_scale,
+        let units = desktop_unit_scale.get();
+        let element_origin = PhysicalPoint::new(
+            client_origin.x() + elem_x * units,
+            client_origin.y() + elem_y * units,
         )
-        .unwrap_or(client_origin);
-        let client_desktop_size = PhysicalSize::new(elem_w * unit_scale, elem_h * unit_scale)
-            .unwrap_or_else(|_| outer_bounds.size());
-        let client_bounds = PhysicalRect::from_min_size(client_desktop_origin, client_desktop_size)
-            .unwrap_or(outer_bounds);
-        let logical_bounds = LogicalRect::new(0.0, 0.0, elem_w, elem_h)
-            .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 800.0, 600.0).expect("valid"));
-
-        viewports.push(ViewportSnapshot {
-            surface: rec.surface,
+        .ok()?;
+        let element_size = PhysicalSize::new(elem_w * units, elem_h * units).ok()?;
+        let viewport = ViewportSnapshot::from_element_bounds(
+            rec.surface,
             outer_bounds,
-            client_bounds,
-            logical_bounds,
-            scale_factor: scale,
-            is_focused: rec.is_focused,
-        });
-
+            PhysicalRect::from_min_size(element_origin, element_size).ok()?,
+            LogicalRect::new(0.0, 0.0, elem_w, elem_h).ok()?,
+            desktop_unit_scale,
+            scale,
+            rec.is_focused,
+        );
         if top_key.is_some() && rec.native_key == top_key {
             matched_own_window = true;
-            // Only report a hovered docking surface when the cursor is actually inside the
-            // dockable element's client rectangle (never on the app toolbar, status bar, or titlebar!).
-            if client_bounds.contains(cursor) {
+            if viewport.contains_desktop_point(cursor) {
                 hovered_surface = Some(rec.surface);
-                let lx = (cursor.x() - client_desktop_origin.x()) / unit_scale;
-                let ly = (cursor.y() - client_desktop_origin.y()) / unit_scale;
-                hovered_local_pos = LogicalPoint::new(lx, ly).ok();
+                hovered_local_pos = viewport.desktop_to_local(cursor).ok();
             }
         }
+        viewports.push(viewport);
     }
 
     if top_key.is_some() && !matched_own_window {

@@ -178,6 +178,7 @@ enum DemoMode {
     FloatPreview,
     ContextMenu,
     Collapsed,
+    Island,
 }
 
 struct WorkbenchShell {
@@ -257,6 +258,9 @@ impl WorkbenchShell {
             196.0,
         );
         bottom_dock.open = demo_mode != DemoMode::Collapsed;
+        if demo_mode == DemoMode::Island {
+            bottom_dock.mode = dockspace::EdgeDockMode::Island;
+        }
         let floating = FloatingSpec::new(
             FloatingId::const_new::<1>(),
             DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([quick_palette]))
@@ -278,6 +282,14 @@ impl WorkbenchShell {
         );
 
         let workspace = DockWorkspace::new(layout, policy, cx).expect("workspace");
+        if demo_mode == DemoMode::Island {
+            workspace.update(cx, |ws, _| {
+                let config = ws.dockspace_mut().config_mut();
+                config.pane_gap = 14.0;
+                config.edge_dock_gap = 10.0;
+                config.island_inset = dockspace::EdgeInsets::uniform(14.0);
+            });
+        }
         if matches!(demo_mode, DemoMode::CompassDrag | DemoMode::FloatPreview) {
             workspace.update(cx, |ws, _| ws.set_desktop_drag_enabled(false));
         }
@@ -900,6 +912,7 @@ fn parse_cli_args() -> CliArgs {
             "--demo-drag" => demo_mode = DemoMode::CompassDrag,
             "--demo-float-preview" => demo_mode = DemoMode::FloatPreview,
             "--demo-context-menu" => demo_mode = DemoMode::ContextMenu,
+            "--demo-island" => demo_mode = DemoMode::Island,
             "--demo-collapsed" => demo_mode = DemoMode::Collapsed,
             _ => {}
         }

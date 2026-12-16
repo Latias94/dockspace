@@ -262,17 +262,11 @@ impl Desktop {
         let hovered = viewports
             .iter()
             .rev()
-            .find(|vp| vp.client_bounds.contains(cursor));
+            .find(|vp| vp.contains_desktop_point(cursor));
         let monitor = PhysicalRect::new(0., 0., 4200., 1800.).unwrap();
         let scale = ScaleFactor::new(1.).unwrap();
         let hovered_surface = hovered.map(|vp| vp.surface);
-        let hovered_local_pos = hovered.map(|vp| {
-            LogicalPoint::new(
-                cursor.x() - vp.client_bounds.x(),
-                cursor.y() - vp.client_bounds.y(),
-            )
-            .unwrap()
-        });
+        let hovered_local_pos = hovered.map(|vp| vp.desktop_to_local(cursor).unwrap());
         let over_own_chrome =
             hovered.is_none() && viewports.iter().any(|vp| vp.outer_bounds.contains(cursor));
         *self.sample.borrow_mut() = Some(DesktopDragInput {
@@ -529,49 +523,40 @@ impl<'a> Ui<'a> {
                     let client_bounds =
                         PhysicalRect::new(x, y, logical_bounds.width(), logical_bounds.height())
                             .unwrap();
-                    ViewportSnapshot {
+                    ViewportSnapshot::from_element_bounds(
                         surface,
-                        logical_bounds,
-                        client_bounds,
-                        outer_bounds: PhysicalRect::new(
+                        PhysicalRect::new(
                             x,
                             y - 28.,
                             logical_bounds.width(),
                             logical_bounds.height() + 28.,
                         )
                         .unwrap(),
-                        scale_factor: ScaleFactor::new(1.).unwrap(),
-                        is_focused: surface == source,
-                    }
+                        client_bounds,
+                        logical_bounds,
+                        ScaleFactor::new(1.).unwrap(),
+                        ScaleFactor::new(if i == 0 { 1. } else { 2. }).unwrap(),
+                        surface == source,
+                    )
                 })
                 .collect::<Vec<_>>()
         });
-        let client = |surface| {
-            viewports
-                .iter()
-                .find(|vp| vp.surface == surface)
-                .unwrap()
-                .client_bounds
-        };
+        let client = |surface| viewports.iter().find(|vp| vp.surface == surface).unwrap();
         let cursor = if let Some((surface, pos)) = target {
             let vp = client(surface);
             let origin = self.read(|ws, _| ws.surface_origin(surface).unwrap());
-            PhysicalPoint::new(
-                vp.x() + f64::from(pos.x - origin.x),
-                vp.y() + f64::from(pos.y - origin.y),
+            vp.local_to_desktop(
+                LogicalPoint::new(f64::from(pos.x - origin.x), f64::from(pos.y - origin.y))
+                    .unwrap(),
             )
             .unwrap()
         } else {
             PhysicalPoint::new(3850., 420.).unwrap()
         };
-        let source_vp = client(source);
+        let local = client(source).desktop_to_local(cursor).unwrap();
         let source_origin = self.read(|ws, _| ws.surface_origin(source).unwrap());
         self.desktop.aim(viewports, cursor);
-        source_origin
-            + point(
-                px((cursor.x() - source_vp.x()) as f32),
-                px((cursor.y() - source_vp.y()) as f32),
-            )
+        source_origin + point(px(local.x() as f32), px(local.y() as f32))
     }
 
     fn move_drag(

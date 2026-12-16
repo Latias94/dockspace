@@ -1,7 +1,7 @@
 //! Tab strip geometry, drop slots, and scrolling for live surfaces.
 
 use dockspace::{
-    FloatingId, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedTabs, SurfaceId,
+    LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedTabs, SurfaceHitOwner, SurfaceId,
     TabDropSlot, TabKey,
 };
 use gpui::{App, Bounds, Context, Hitbox, Pixels, ScrollHandle, Window, point, px};
@@ -23,7 +23,7 @@ pub(crate) struct MeasuredLocalTab {
 pub(crate) struct MeasuredTabBar {
     pub(crate) node: NodeId,
     pub(crate) selected: Option<TabKey>,
-    pub(crate) floating_owner: Option<FloatingId>,
+    pub(crate) owner: SurfaceHitOwner,
     pub(crate) header_local: LogicalRect,
     pub(crate) suffix_local: Option<LogicalRect>,
     pub(crate) tabs: Vec<MeasuredLocalTab>,
@@ -160,11 +160,11 @@ impl MeasuredTabBar {
 fn resolve_tab_slot_in_bars(
     surface: SurfaceId,
     local_pos: LogicalPoint,
-    floating_owner: Option<FloatingId>,
+    owner: SurfaceHitOwner,
     bars: &[MeasuredTabBar],
 ) -> Option<TabDropSlot> {
     bars.iter()
-        .filter(|tb| tb.floating_owner == floating_owner)
+        .filter(|tb| tb.owner == owner)
         .find_map(|tb| tb.resolve_slot(surface, local_pos))
 }
 
@@ -353,19 +353,7 @@ impl DockWorkspace {
         surface: SurfaceId,
         local: LogicalPoint,
     ) -> Option<TabDropSlot> {
-        let floating = self
-            .last_layouts
-            .get(&surface)?
-            .contained
-            .iter()
-            .rev()
-            .find(|frame| !self.is_dragged_floating(frame.id) && frame.clip_bounds.contains(local))
-            .map(|frame| frame.id);
-        resolve_tab_slot_in_bars(
-            surface,
-            local,
-            floating,
-            self.measured_tab_bars.get(&surface)?,
-        )
+        let owner = self.last_layouts.get(&surface)?.topmost_hit_owner(local)?;
+        resolve_tab_slot_in_bars(surface, local, owner, self.measured_tab_bars.get(&surface)?)
     }
 }

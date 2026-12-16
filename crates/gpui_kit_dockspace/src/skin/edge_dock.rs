@@ -1,7 +1,8 @@
 //! Edge docks, layout dividers, and empty surface chrome.
 
 use dockspace::{
-    Axis, DockSide, ItemId, SolvedEdgeDock, SolvedJunction, SolvedSplitter, SolvedTabs,
+    Axis, DockSide, EdgeDockMode, ItemId, SolvedEdgeDock, SolvedJunction, SolvedSplitter,
+    SolvedTabs, SurfaceId,
 };
 use gpui::{
     AnyElement, App, CursorStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -18,6 +19,69 @@ use gpui_kit::component::{
 };
 
 use super::{EdgeDockStripContext, GpuiKitDockSkin, dock_accent_color};
+
+pub(super) fn mode_action(
+    labels: &super::DockSkinLabels,
+    mode: EdgeDockMode,
+) -> (SharedString, Icon) {
+    match mode {
+        EdgeDockMode::Docked => (
+            labels.show_as_island.clone(),
+            Icon::default().data(super::FLOAT_WINDOW_SVG),
+        ),
+        EdgeDockMode::Island => (
+            labels.dock_to_edge.clone(),
+            Icon::default().data(super::DOCK_BACK_SVG),
+        ),
+    }
+}
+
+pub(super) fn mode_button(
+    labels: &super::DockSkinLabels,
+    workspace: gpui::Entity<crate::DockWorkspace>,
+    surface: SurfaceId,
+    (side, mode): (DockSide, EdgeDockMode),
+    id: u64,
+) -> Button {
+    let (label, icon) = mode_action(labels, mode);
+    Button::new(("dockspace-edge-mode", id))
+        .ghost()
+        .xsmall()
+        .compact()
+        .icon(icon)
+        .tooltip(label)
+        .on_click(move |_, _, cx| {
+            workspace.update(cx, |ws, cx| {
+                let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+            });
+        })
+}
+
+pub(super) fn mode_pill(
+    labels: &super::DockSkinLabels,
+    workspace: gpui::Entity<crate::DockWorkspace>,
+    surface: SurfaceId,
+    dock: &SolvedEdgeDock,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().popover)
+        .shadow_sm()
+        .child(mode_button(
+            labels,
+            workspace,
+            surface,
+            (dock.side, dock.mode),
+            dock.root.get(),
+        ))
+        .into_any_element()
+}
 
 pub(super) fn render_strip(
     skin: &GpuiKitDockSkin,
@@ -231,15 +295,20 @@ pub(super) fn render_splitter(
         .items_center()
         .justify_center()
         .test_support()
-        .child(
-            div()
-                .bg(theme.border)
-                .when(splitter.axis == Axis::Horizontal, |d| {
-                    d.w(px(splitter.draw_bounds.width() as f32)).h_full()
-                })
-                .when(splitter.axis == Axis::Vertical, |d| {
-                    d.h(px(splitter.draw_bounds.height() as f32)).w_full()
-                }),
+        .when(
+            splitter.draw_bounds.width() > 0.0 && splitter.draw_bounds.height() > 0.0,
+            |d| {
+                let draw = splitter.draw_bounds;
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px((draw.x() - splitter.hit_bounds.x()) as f32))
+                        .top(px((draw.y() - splitter.hit_bounds.y()) as f32))
+                        .w(px(draw.width() as f32))
+                        .h(px(draw.height() as f32))
+                        .bg(theme.border),
+                )
+            },
         )
         .when(splitter.operable && (hovered || active), |d| {
             let accent = dock_accent_color(theme, skin.accent_color);
