@@ -27,7 +27,7 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 ## Architecture
 
-Dockspace `0.5` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking and multi-viewport capabilities across Rust UI toolkits:
+Dockspace `0.6` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
@@ -42,9 +42,9 @@ Dockspace `0.5` is a clean, sharply layered 6-crate architecture providing Dear 
 
 - **Composable editor layouts**: Bare `Pane`s (no forced tab bars), `Tabs` supporting both direct items and named nested `Layout` tabs, N-ary `Split`, Fixed & Auto shared-track `Grid`s with atomic multi-arm `SplitterJunction`s, and `Central` anchor + `RootAllocation::PreferCentral`.
 - **Constraint-aware sizing & resizing**: Per-pane `PaneSizing` (`min` / `max` / `preferred` / `fixed`), `Adjacent` & `Outward` resize propagation, `Clip` & `Compress` overflow modes, touching-frontier nested divider preservation, double-click equalize, and `Escape` cancel restore.
-- **Collapsible `EdgeDock` drawers & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers with drag-below-minimum snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
-- **Contained floating windows & native OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock), programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
-- **Intent-driven docking & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
+- **Collapsible `EdgeDock` drawers, Native Island ↔ Docked & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers switchable between `EdgeDockMode::Docked` (carving reserved space) and `EdgeDockMode::Island` (elevated overlay above `main` with strict Z-order occlusion and continuous overlap-free motion), spaced workspace presets (`LayoutConfig::island()` / `docked()`), snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
+- **Contained floating windows, normalized rebasing & native OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock, safe `DockReturnAnchor`, `FloatingRebaseMode::{PreserveOriginOffset, Proportional}` coordinate rebasing across work-area changes), non-zero work-area `ViewportSnapshot` transforms, programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
+- **Intent-driven docking, `DragHoverState` & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, explicit `DragHoverState` (`Target`, `OwnChrome`, `ForeignWindow`, `PolicyRejected`, `OutsideWorkspace`), `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
 - **Application-owned content & Schema v4 flat-arena persistence**: Panels stay native to your UI toolkit (`Entity<P: DockPanel>` in GPUI, `PaneViewer` in `egui`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; flat-arena Schema v4 `DockDocument` JSON persistence serializes iteratively (zero recursion limits, compact flat node table), maps session `ItemId`s via durable `ExternalKey`s, preserves unloaded plugin placeholders, and restores DPI-aware `ViewportPlacement`s safely across monitor changes.
 
 ---
@@ -82,7 +82,7 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.5", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.6", features = ["motion", "serde", "native-multiview"] }
 ```
 
 ```rust
@@ -125,10 +125,10 @@ fn build_workspace(cx: &mut App) -> gpui::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.5", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.6", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.5", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.6", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -170,7 +170,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.5" # egui 0.38 + eframe 0.38 (Rust 1.95+)
+egui_dockspace = "0.6" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust

@@ -2,7 +2,7 @@
 
 ## Start here
 
-- [Project overview](../README.md): what Dockspace `v0.5.0` does, the 6-crate architecture, and quickstart snippets (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`).
+- [Project overview](../README.md): what Dockspace `v0.6.0` does, the 6-crate architecture, and quickstart snippets (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`).
 - [Examples](EXAMPLES.md): runnable `gpui-demo` (Relay Workbench), `gpui_kit_dockspace` desktop workbench (`gpui-pre` & `gpui-fast`), `eframe_workbench`, optional patched `eframe-multiview-demo`, and `ratatui` terminal workbench commands.
 - [Core crate (`dockspace`)](../crates/dockspace/README.md): renderer-neutral layout solver, gesture engine, policies, deferred close plans, analytic motion, and Schema v4 flat-arena persistence.
 - [GPUI adapter (`gpui_dockspace`)](../crates/gpui_dockspace/README.md): standalone `gpui 0.3` adapter with built-in vector icons, dark/light `DefaultGpuiDockSkin`, pluggable `DockChromeSkin`, and native multi-window pop-outs.

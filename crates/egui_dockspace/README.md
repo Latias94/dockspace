@@ -21,7 +21,7 @@ Official [`egui`](https://crates.io/crates/egui) / `eframe` adapter for [`docksp
 
 ```toml
 [dependencies]
-egui_dockspace = "0.5"
+egui_dockspace = "0.6"
 ```
 
 ```sh

@@ -6,6 +6,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+Major lockstep feature and architecture release adding **Native Island ↔ Docked overlay drawers & spaced Island workspace geometry**, **non-zero work-area `ViewportSnapshot` & mixed-DPI desktop transforms**, **normalized floating-window coordinate rebasing & safe `DockReturnAnchor`**, **`dockspace_chrome` header action slots & non-zero anti-occlusion popup clamping**, and **explicit `DragHoverState` feedback** across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`).
+
+### Breaking Changes & Migration from `0.5.x`
+
+- **Non-zero work-area `ViewportSnapshot` & explicit coordinate spaces (`dockspace`)**:
+  - `ViewportSnapshot` now carries `window_client_bounds: Option<PhysicalRect>` and `desktop_unit_scale: ScaleFactor`, keeping `client_bounds` as the dockable work-area rectangle in desktop units. Construct via `ViewportSnapshot::from_element_bounds(...)` or `ViewportSnapshot::with_chrome_insets(...)` (and query `desktop_to_local`, `local_to_desktop`, `contains_desktop_point`).
+  - `MonitorWorkArea` adds explicit `coordinate_space: DesktopCoordinateSpace` (`PhysicalPixels` / `LogicalPoints`) alongside `MonitorWorkArea::physical(...)` and `MonitorWorkArea::logical_desktop(...)`.
+- **Explicit `DragHoverState` & `over_own_chrome` (`dockspace`)**:
+  - `DragStatus` adds `pub hover_state: DragHoverState` (`Target`, `OwnChrome`, `ForeignWindow`, `PolicyRejected`, `OutsideWorkspace`).
+  - `DragUpdate` adds `pub over_own_chrome: bool` (prefer `DragUpdate::local(...)` / `DragUpdate::desktop(...)` or `..Default::default()`).
+- **Native Island ↔ Docked EdgeDocks & Layer A spacing (`dockspace`)**:
+  - `LayoutConfig` adds `surface_padding: EdgeInsets`, `pane_gap: f64`, `edge_dock_gap: f64`, and `island_inset: EdgeInsets` (use `LayoutConfig::docked()` / `LayoutConfig::island()` or `..LayoutConfig::default()`).
+  - `EdgeDockSpec` adds `pub mode: EdgeDockMode` (default `Docked`, builder `.with_mode(...)`); `EdgeDockPolicy` adds `pub forced_mode: Option<EdgeDockMode>` and `pub allow_mode_change: bool`; `SolvedEdgeDock` adds `pub mode: EdgeDockMode` and `pub allow_mode_change: bool`; `DockEvent` adds `DockEvent::EdgeDockModeChanged { surface, side, mode }`.
+  - `SolvedOverlay` adds `pub target_owner: Option<SurfaceHitOwner>` (synchronized with `target_floating`), and `SurfaceLayout::all_panes()` / `all_tabs()` / `all_splitters()` / `all_junctions()` now iterate in canonical paint order (`Docked` edge docks → `Main` → `Island` edge docks → `Contained` floats).
+- **Per-float committed `work_rect` persistence (`dockspace`)**:
+  - `FloatingSpec` adds `pub work_rect: Option<LogicalRect>` (builder `.with_work_rect(...)`), and Schema v4 `SavedSurface` / `SavedFloating` add optional `work_rect` fields (backward-compatible JSON defaults when absent).
+- **Header action slots & drop-hit blocking (`dockspace_chrome`)**:
+  - `TabStripConfig` adds `pub action_spacing: f64`; `SolvedTabStrip` adds `leading_actions`, `trailing_actions`, and `hidden_actions`; `TabStripHit` adds `TabStripHit::Action(HeaderActionId)`.
+  - `SolvedTabStrip::solve_with_actions(...)` drops lowest-priority actions deterministically with stable input-order tie-breaking (`leading` before `trailing`) and mirrors both actions and overflow controls per-ID in RTL.
+- **Synchronous modal-safe external drag (`gpui_kit_dockspace`)**:
+  - `DockWorkspace::update_external_drag` now accepts `window: &Window` (matching `finish_external_drag` and `gpui_dockspace::DockWorkspace::update_external_drag`), enabling synchronous hitbox verification against covering modals inside window callbacks without optimistic pierce-through.
+
+### Added
+
+- **Native Island ↔ Docked Architecture (Layer A + Layer B across core & all 3 desktop adapters)**:
+  - **Layer A spaced workspace geometry**: `EdgeInsets`, `LogicalRect::inset`, `LayoutConfig::{surface_padding, pane_gap, edge_dock_gap, island_inset}`, `LayoutConfig::docked()` / `LayoutConfig::island()` presets, and unified separator math across tracks, measurement, split/grid resizing, junctions, and motion (`splitter_thickness` decoupled from gutter and centered).
+  - **Layer B overlay Island drawers**: `EdgeDockMode::{Docked, Island}`, dual independent partitions (`Docked` carves `padded_bounds` → `main_bounds`; `Island` carves `main_bounds.inset(island_inset)` without shrinking `main_bounds` or participating in Docked auto-collapse), `Dockspace::{edge_dock_mode, can_change_edge_dock_mode, set_edge_dock_mode, toggle_edge_dock_mode}`, `SurfaceHitOwner` strict two-step Z-order hit ownership (`SurfaceLayout::topmost_hit_owner`, `is_rect_fully_occluded_by_upper_layers`), reachable mode toggles (including headerless/bare-pane drawers and auto-collapsed strips), and `--demo-island` / `--islands` showcase modes across `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`.
+- **Non-zero origin work-area `ViewportSnapshot` (`dockspace::multiview`)**:
+  - Full bidirectional `desktop_to_local` / `local_to_desktop` transforms and `PhysicalRect::distance_to_point` for mixed-DPI multi-monitor tear-off thresholds, plus zero-origin normalization for custom desktop drag samplers in all three desktop adapters.
+- **Floating window rebasing, normalized persistence & safe `DockReturnAnchor` (`dockspace`)**:
+  - `FloatingRebaseMode::{PreserveOriginOffset, Proportional}` with per-axis slack projection preserving legal partial off-edge floats and original frame sizes.
+  - Per-float committed `work_rect` tracking (hoisted to `SavedSurface.work_rect` when uniform), atomic `Dockspace::rebase_floating_bounds`, `DockLayout::rebase_floating_bounds`, `DockDocument::rebase_floating_bounds`, and `Dockspace::load_document_rebased`.
+  - Safe `DockReturnAnchor` capturing the originating `Tabs` container before float detach and revalidating membership, policy, class affinity, and collapsed-drawer reopen rules on `dock_floating_back(..., None)`.
+- **`dockspace_chrome` header action slots & non-zero `popup_plane` anti-occlusion**:
+  - `HeaderActionId`, `HeaderActionSlot`, `SolvedHeaderAction`, `TabStripDropHit::{Gap, Blocked, Outside}`, `SolvedTabStrip::solve_with_actions`, `drop_hit_at`, `action_bounds`, and shared-boundary disjoint `HeaderBand` geometry with true per-ID RTL mirroring and compact close-inset clamping.
+  - `SolvedPopupMenu::solve_in_direction` guarantees strict clamping inside non-zero-origin `popup_plane` rects and selects the larger above/below side with scroll rather than covering the anchor when both sides are tight.
+- **Explicit `DragHoverState` feedback (`dockspace` & all 3 desktop adapters)**:
+  - `Dockspace::active_drag_hover_state()` plus unified `OwnChrome`, `ForeignWindow`, `PolicyRejected`, `OutsideWorkspace`, and `Target` classification across internal and external drags, powering accurate cursors, rejection pills, and modal/non-dock-window occlusion handling.
+
+### Changed & Fixed
+
+- **Continuous overlap-free mixed drawer motion & origin-shift preservation (`dockspace`)**:
+  - `RectMotion::translate` preserves active tween/spring velocities across pure work-area origin shifts without false reflow animations.
+  - Replaced discontinuous mode-flip animation with a globally continuous `clear_distance` pairwise overlap resolver across all visible `Docked`, `Island`, and mode-transitioning drawers, tracking actual static `allocated_gap` so compressed tight layouts never replay unallocated gaps.
+  - Settled target-surface layout motion during active internal/external drags so visible hit layers match drop targeting 1:1 while preserving smooth `drop_preview` animations.
+- **Floating move/resize & Auto Grid resize stability (`dockspace`)**:
+  - Clicking a floating titlebar, moving out and returning to origin, or moving tangentially along a single-edge `FloatingResize` (`Left`/`Right`/`Top`/`Bottom`) restores committed `initial_bounds` and preserves `work_rect`, layout version, and zero `FloatingUpdated` events.
+  - Preserved frozen Auto Grid shapes across `solve_edge_dock_budget` during splitter/junction drags so crossing a grid column threshold never shrinks unrelated Docked drawers mid-drag.
+- **Drag target, policy, occlusion, and extreme-input hardening (`dockspace`)**:
+  - Complete 23-field `DragConfigFingerprint` invalidating stale targets/dwells on geometry config edits while preserving armed dwell timing across `hover_tab_dwell` / `resize_propagation` updates.
+  - Excluded the actively dragged floating/root source from tab-header occlusion checks (`has_visible_tab_header_excluding`), unified live `RootChrome::show_tab_bar` revalidation across `commit_drag`, `clear_external_drag`, dwell, and overlays, aligned core outer-guide filtering with adapter partial-occlusion hiding, ensured idempotent `hide_provisional` on all `update_drag` error paths, and guarded `propose_tear_off_bounds` against extreme `ScaleFactor` overflow.
+- **Desktop & terminal adapter hardening (`egui_dockspace`, `gpui_dockspace`, `gpui_kit_dockspace`, `ratatui-demo`)**:
+  - Removed destructive prepaint offscreen-float writeback from `gpui_dockspace`, fixed `Alt`-drag grab offset on shrunk-window projected floats, ordered narrow collapsed-strip mode buttons above drawer resize handles, and showed split-only compass guides when `best_target` is `None`.
+  - Clipped `gpui_kit_dockspace` drawer subtrees, floating frame visuals, floating previews, resize edges, and host `occlusion_bounds` strictly to owning root clip rects / `padded_bounds`; blocked content/stale-slot fallbacks over header action controls; and added modal-safe synchronous `update_external_drag`.
+  - Blocked fully occluded panes/tabs from both keyboard shortcuts (`Ctrl+W`, `Ctrl+Tab`) and programmatic focus dispatch across all three desktop adapters, read committed `edge_dock_mode` for action labels during transitions, wired `PatchedEframeHandles::is_own_window` + desktop `OwnChrome` external drag & same-frame `PointerGone` preservation in `egui_dockspace`, and isolated Island clicks in `ratatui-demo`.
+
 ## [0.5.0] - 2026-12-14
 
 Lockstep workspace release upgrading **`gpui_kit_dockspace`** to **`gpui-kit 1.0.0`** (moving its default `gpui-pre` backend from `gpui-pre 0.3.16` snapshots to the official standalone Zed **`gpui 0.3.0`** crate and bumping the optional `gpui-fast` backend to **`0.1.23`**). All six workspace crates remain lockstep-versioned at `0.5.0` with zero breaking API changes in `dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, or `gpui_dockspace`.
