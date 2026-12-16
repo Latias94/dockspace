@@ -243,6 +243,69 @@ impl ChromeInsets {
     }
 }
 
+/// Physical edge offsets in logical points, independent of reading direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(default))]
+pub struct EdgeInsets {
+    /// Left offset.
+    pub left: f64,
+    /// Top offset.
+    pub top: f64,
+    /// Right offset.
+    pub right: f64,
+    /// Bottom offset.
+    pub bottom: f64,
+}
+
+impl EdgeInsets {
+    /// No padding.
+    pub const ZERO: Self = Self::uniform(0.0);
+
+    /// Sets each edge independently.
+    pub const fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Sets all offsets to the same value.
+    pub const fn uniform(value: f64) -> Self {
+        Self::symmetric(value, value)
+    }
+
+    /// Sets the horizontal and vertical edge pairs.
+    pub const fn symmetric(horizontal: f64, vertical: f64) -> Self {
+        Self::new(horizontal, vertical, horizontal, vertical)
+    }
+
+    /// Total horizontal padding.
+    pub fn horizontal(self) -> f64 {
+        (self.left + self.right).min(f64::MAX)
+    }
+
+    /// Total vertical padding.
+    pub fn vertical(self) -> f64 {
+        (self.top + self.bottom).min(f64::MAX)
+    }
+
+    /// Whether all offsets vanish.
+    pub fn is_zero(self) -> bool {
+        self == Self::ZERO
+    }
+
+    /// Checks that each offset is finite and non-negative.
+    pub fn validate(self) -> Result<(), GeometryError> {
+        non_negative("left", self.left)?;
+        non_negative("top", self.top)?;
+        non_negative("right", self.right)?;
+        non_negative("bottom", self.bottom)?;
+        Ok(())
+    }
+}
+
 /// A failure to construct or convert validated geometry.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum GeometryError {
@@ -440,6 +503,31 @@ pub struct LogicalRect {
 }
 
 impl LogicalRect {
+    /// Insets physical edges, collapsing an over-constrained axis at its weighted midpoint.
+    pub fn inset(self, insets: EdgeInsets) -> Result<Self, GeometryError> {
+        fn axis(min: f64, max: f64, start: f64, end: f64) -> (f64, f64) {
+            let span = max - min;
+            if start <= span && end <= span - start {
+                let low = (min + start).min(max);
+                return (low, (max - end).max(low));
+            }
+            let scale = start.max(end);
+            let fraction = (start / scale) / (start / scale + end / scale);
+            let center = (min + span * fraction).clamp(min, max);
+            (center, center)
+        }
+        insets.validate()?;
+        if insets.is_zero() {
+            return Ok(self);
+        }
+        let (left, right) = axis(self.min.x, self.max.x, insets.left, insets.right);
+        let (top, bottom) = axis(self.min.y, self.max.y, insets.top, insets.bottom);
+        Self::from_min_max(
+            LogicalPoint::new(left, top)?,
+            LogicalPoint::new(right, bottom)?,
+        )
+    }
+
     /// Constructs a rectangle from finite, ordered corners and a finite size.
     ///
     /// # Errors
@@ -781,6 +869,12 @@ pub struct PhysicalRect {
 }
 
 impl PhysicalRect {
+    /// Shortest Euclidean distance to this rectangle in desktop units.
+    pub fn distance_to_point(self, point: PhysicalPoint) -> f64 {
+        (point.x - point.x.clamp(self.min.x, self.max.x))
+            .hypot(point.y - point.y.clamp(self.min.y, self.max.y))
+    }
+
     /// Constructs a physical rectangle from finite, ordered corners and a finite size.
     ///
     /// # Errors

@@ -364,6 +364,7 @@ fn alt_drag_preserves_both_named_tabs_and_ordinary_tab_groups() {
         let target = ds.item_location(A).unwrap().node;
         ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
         let update = DragUpdate {
+            over_own_chrome: false,
             surface: Some(MAIN_SURFACE),
             local_pos: Some(point(30.0, 15.0)),
             surface_bounds: Some(bounds),
@@ -1079,6 +1080,7 @@ fn floating_drag_preview_and_commit_use_the_same_surface_sample() {
     let status = ds
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: Some(MAIN_SURFACE),
                 local_pos: Some(point(400.0, 520.0)),
                 surface_bounds: Some(rect(0.0, 0.0, 800.0, 600.0)),

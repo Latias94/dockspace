@@ -680,6 +680,7 @@ fn five_way_drag_shift_float_dwell_and_external_drag() {
     let status = ds
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: Some(MAIN_SURFACE),
                 local_pos: Some(pt(500.0, 300.0)),
                 surface_bounds: Some(bounds),
@@ -889,6 +890,7 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
     let status = ds
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: None,
                 local_pos: None,
                 surface_bounds: None,
@@ -903,6 +905,8 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
                     over_own_chrome: false,
                     monitors: vec![left_monitor],
                     viewports: vec![ViewportSnapshot {
+                        window_client_bounds: None,
+                        desktop_unit_scale: ScaleFactor::new(1.0).expect("1.0"),
                         surface: MAIN_SURFACE,
                         outer_bounds: PhysicalRect::new(100.0, 100.0, 1000.0, 600.0).expect("ob"),
                         client_bounds: PhysicalRect::new(100.0, 100.0, 1000.0, 600.0).expect("cb"),

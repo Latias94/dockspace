@@ -11,10 +11,11 @@ use crate::events::DockEvent;
 use crate::geometry::{DropZone, LayoutDirection, LogicalPoint, LogicalRect};
 use crate::ids::{NodeId, RootId, SurfaceId};
 use crate::interaction::{
-    ActiveDrag, DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
-    DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState, TabDropSlot, can_drag_source,
-    can_drop_into_tab_gap, collect_source_items, drag_local_sample, resolve_surface_drop,
-    step_active_drag, tab_header_enabled, to_external_target, update_dwell_timer,
+    ActiveDrag, DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus,
+    DragTarget, DragUpdate, DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState,
+    TabDropSlot, can_drag_source, can_drop_into_tab_gap, collect_source_items, drag_local_sample,
+    resolve_surface_drop, step_active_drag, tab_header_enabled, to_external_target,
+    update_dwell_timer,
 };
 use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
 #[cfg(feature = "multiview")]
@@ -34,6 +35,23 @@ impl Dockspace {
     #[must_use]
     pub fn active_drag_source(&self) -> Option<DragSource> {
         self.active_drag.as_ref().map(|d| d.source)
+    }
+
+    /// Returns the current cursor feedback while an internal drag is active.
+    pub fn active_drag_hover_state(&self) -> Option<DragHoverState> {
+        let drag = self.active_drag.as_ref()?;
+        Some(
+            if drag.hover_state == DragHoverState::Target
+                && (drag.target.is_none()
+                    || drag
+                        .viewport
+                        .is_some_and(|viewport| !viewport.current(&self.config, self.version)))
+            {
+                DragHoverState::PolicyRejected
+            } else {
+                drag.hover_state
+            },
+        )
     }
 
     /// Checks whether `source` can begin an interactive docking drag.
@@ -61,6 +79,7 @@ impl Dockspace {
         #[cfg(feature = "motion")]
         self.settle_surface_motion(source_surface);
         self.active_drag = Some(ActiveDrag {
+            hover_state: DragHoverState::OutsideWorkspace,
             source,
             grab_offset,
             floating_size: size,
@@ -102,6 +121,8 @@ impl Dockspace {
         let Some(mut drag) = self.active_drag.take() else {
             return Err(DockError::GestureConflict("no active drag session"));
         };
+        #[cfg(feature = "motion")]
+        let previous_surface = drag.viewport.map(|viewport| viewport.surface);
         let result = step_active_drag(
             &mut self.tree,
             &self.policy,
@@ -109,11 +130,17 @@ impl Dockspace {
             &mut drag,
             update,
             metrics,
+            self.version,
         );
         if let Ok(status) = &result {
             drag.modifiers = update.modifiers;
-            if let Some((surface, _, bounds)) = drag_local_sample(update) {
-                self.last_surface_bounds.insert(surface, bounds);
+            if let Some(viewport) = drag.viewport {
+                self.last_surface_bounds
+                    .insert(viewport.surface, viewport.bounds);
+                #[cfg(feature = "motion")]
+                if previous_surface != Some(viewport.surface) {
+                    self.settle_surface_motion(viewport.surface);
+                }
             }
             self.effects.extend(status.effects.iter().cloned());
         } else {
@@ -182,7 +209,8 @@ impl Dockspace {
         let drag = self.active_drag.as_ref()?;
         let timer = drag.dwell?;
         let surface = drag.viewport?.surface;
-        (!drag.modifiers.suppress_docking
+        (drag.viewport?.current(&self.config, self.version)
+            && !drag.modifiers.suppress_docking
             && drag.overlay.drop_allowed
             && can_drag_source(&self.tree, &self.policy, drag.source)
             && self.dwell_target_is_valid(surface, timer, Some(drag.source)))
@@ -193,8 +221,10 @@ impl Dockspace {
         let drag = self.external_drag.as_ref()?;
         let timer = drag.dwell?;
         let surface = drag.viewport.surface;
-        (drag.overlay.drop_allowed && self.dwell_target_is_valid(surface, timer, None))
-            .then_some((surface, timer))
+        (drag.viewport.current(&self.config, self.version)
+            && drag.overlay.drop_allowed
+            && self.dwell_target_is_valid(surface, timer, None))
+        .then_some((surface, timer))
     }
 
     fn dwell_target_is_valid(
@@ -233,12 +263,19 @@ impl Dockspace {
         let Some(drag) = &self.active_drag else {
             return Ok(DragCommitOutcome::NoOp);
         };
-        let Some(target) = drag.target else {
+        let Some(target) = drag.target.filter(|_| {
+            drag.viewport
+                .is_none_or(|viewport| viewport.current(&self.config, self.version))
+        }) else {
             self.cancel_all_gestures();
             return Ok(DragCommitOutcome::NoOp);
         };
         let source = drag.source;
-        self.can_drag(source)?;
+        if matches!(target, DragTarget::ContainedFloat { .. }) {
+            self.can_float(source)?;
+        } else {
+            self.can_drag(source)?;
+        }
         let merge_tabs = !drag.modifiers.preserve_group_as_layout_tab;
 
         match target {
@@ -317,7 +354,6 @@ impl Dockspace {
                 if let DragSource::Floating(floating) = source
                     && let Some(index) = target.contained.iter().position(|f| f.id == floating)
                 {
-                    self.can_float(source)?;
                     let bounds = self.clamped_floating_bounds(surface, bounds)?;
                     let mut staged = self.committed_tree_clone();
                     let surf = staged
@@ -326,6 +362,7 @@ impl Dockspace {
                         .ok_or(DockError::UnknownSurface(surface))?;
                     let mut frame = surf.contained.remove(index);
                     frame.bounds = bounds;
+                    frame.work_rect = self.last_surface_bounds.get(&surface).copied();
                     surf.contained.push(frame);
                     self.commit_tree(staged);
                     self.events.push(DockEvent::FloatingUpdated {
@@ -376,8 +413,38 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
         now: Duration,
     ) -> Result<ExternalDragPreview, DockError> {
+        let mut update = DragUpdate::local(surface, local_pos, surface_bounds, direction, now);
+        update.tab_slot = tab_slot;
+        self.update_external_drag_sample(&update, metrics)
+    }
+
+    /// Samples an external drag with the same host chrome and viewport checks as internal drags.
+    pub fn update_external_drag_sample(
+        &mut self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<ExternalDragPreview, DockError> {
         let previous = self.external_drag.take();
+        let Ok((surface, local_pos, surface_bounds)) = drag_local_sample(update) else {
+            return Ok(ExternalDragPreview {
+                target: None,
+                next_timer: None,
+                overlay: SolvedOverlay {
+                    is_external_drag: true,
+                    drop_allowed: false,
+                    ..SolvedOverlay::default()
+                },
+            });
+        };
+        let (direction, tab_slot, now) = (update.direction, update.tab_slot, update.now);
         self.tree.persistent_surface(surface)?;
+        #[cfg(feature = "motion")]
+        if previous
+            .as_ref()
+            .is_none_or(|drag| drag.viewport.surface != surface)
+        {
+            self.settle_surface_motion(surface);
+        }
         let empty_frozen = BTreeMap::new();
         let layout = solve_surface(
             &self.tree,
@@ -389,7 +456,7 @@ impl Dockspace {
             metrics,
             &empty_frozen,
         )?;
-        let viewport = DragViewport::from(&layout);
+        let viewport = DragViewport::new(&layout, &self.config, self.version);
         let mut dwell = previous
             .filter(|drag| drag.viewport == viewport)
             .and_then(|drag| drag.dwell);
@@ -402,7 +469,7 @@ impl Dockspace {
             tab_slot,
             None,
             None,
-            true,
+            !update.modifiers.suppress_docking,
         );
         let next_timer =
             update_dwell_timer(&self.tree, &self.config, &mut dwell, target, tab_slot, now);
@@ -424,11 +491,14 @@ impl Dockspace {
 
     /// Clears any active external data drag overlay and returns the last resolved target.
     pub fn clear_external_drag(&mut self) -> Option<crate::interaction::ExternalDropTarget> {
-        self.external_drag.take().and_then(|e| e.target)
+        self.external_drag
+            .take()
+            .filter(|drag| drag.viewport.current(&self.config, self.version))
+            .and_then(|drag| drag.target)
     }
 
     pub(super) fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
-        let viewport = DragViewport::from(layout);
+        let viewport = DragViewport::new(layout, &self.config, self.version);
         let (mut overlay, dwell) = if let Some(drag) = &self.active_drag
             && drag.viewport == Some(viewport)
         {
@@ -634,6 +704,13 @@ impl Dockspace {
 
     pub(super) fn validate_drag_source(&self, source: DragSource) -> Result<SurfaceId, DockError> {
         self.validate_docking()?;
+        self.validate_movable_source(source)
+    }
+
+    pub(super) fn validate_movable_source(
+        &self,
+        source: DragSource,
+    ) -> Result<SurfaceId, DockError> {
         let surface = match source {
             DragSource::Pane(node) => {
                 if !matches!(
@@ -680,7 +757,7 @@ impl Dockspace {
                 .ok_or(DockError::UnknownFloating(floating))?,
         };
         self.tree.persistent_surface(surface)?;
-        if !can_drag_source(&self.tree, &self.policy, source) {
+        if !crate::interaction::can_move_source(&self.tree, &self.policy, source) {
             return Err(DockError::PolicyRejected("item is not draggable"));
         }
         Ok(surface)

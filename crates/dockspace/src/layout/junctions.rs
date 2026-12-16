@@ -12,7 +12,8 @@ pub(super) fn detect_junctions(tree: &mut SolvedTree, config: &LayoutConfig) {
         return;
     }
     let radius = config.junction_hit_extent.max(config.splitter_hit_extent);
-    let tol = config.splitter_thickness.max(1.0) + 2.0;
+    let tol = 2.0_f64;
+    let reach = config.nominal_separator() * 0.5 + tol;
 
     // Partition horizontal splitters (vertical bars) and vertical splitters (horizontal bars).
     let mut h_bars: Vec<(usize, RootId, f64, f64, f64)> = Vec::new();
@@ -54,13 +55,13 @@ pub(super) fn detect_junctions(tree: &mut SolvedTree, config: &LayoutConfig) {
         fast_map_with_capacity(h_bars.len().min(v_bars.len()));
 
     for &(vi, vroot, vy, vx0, vx1) in &v_bars {
-        let start = h_bars.partition_point(|h| h.2 < vx0 - tol);
+        let start = h_bars.partition_point(|h| h.2 < vx0 - reach);
         let vs = &tree.splitters[vi];
         for &(hi, hroot, hx, hy0, hy1) in &h_bars[start..] {
-            if hx > vx1 + tol {
+            if hx > vx1 + reach {
                 break;
             }
-            if hroot != vroot || vy < hy0 - tol || vy > hy1 + tol {
+            if hroot != vroot || vy < hy0 - reach || vy > hy1 + reach {
                 continue;
             }
             let Ok(pt) = LogicalPoint::new(hx, vy) else {
@@ -76,6 +77,9 @@ pub(super) fn detect_junctions(tree: &mut SolvedTree, config: &LayoutConfig) {
                     };
                     for &pi in bucket {
                         let (p, arms) = &points[pi];
+                        if tree.splitters[arms[0]].root != hroot {
+                            continue;
+                        }
                         if (p.x() - pt.x()).abs() > tol || (p.y() - pt.y()).abs() > tol {
                             continue;
                         }

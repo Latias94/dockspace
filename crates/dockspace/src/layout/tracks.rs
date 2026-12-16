@@ -16,6 +16,7 @@ pub(super) struct TrackLayout {
     compress: bool,
     pub(super) gaps_clipped: bool,
     hit_extent: f64,
+    draw_thickness: f64,
 }
 
 impl TrackLayout {
@@ -28,7 +29,7 @@ impl TrackLayout {
         let span = bounds.axis_extent(axis);
         let gaps = count.saturating_sub(1) as f64;
         let compress = config.overflow_policy == PaneOverflowPolicy::Compress;
-        let preferred = config.splitter_thickness.clamp(0.0, f64::MAX).max(0.0);
+        let preferred = config.nominal_separator();
         let separator = if compress && gaps > 0.0 {
             preferred.min(span / gaps)
         } else {
@@ -42,6 +43,7 @@ impl TrackLayout {
             compress,
             gaps_clipped: separator < preferred,
             hit_extent: config.splitter_hit_extent.max(separator).min(f64::MAX),
+            draw_thickness: config.visual_splitter_thickness(separator),
         }
     }
 
@@ -67,7 +69,10 @@ impl TrackLayout {
     pub(super) fn divider(self, position: f64) -> Result<(LogicalRect, LogicalRect), DockError> {
         let pad = (self.hit_extent - self.separator) * 0.5;
         Ok((
-            self.rect(position, self.separator)?,
+            self.rect(
+                position + (self.separator - self.draw_thickness) * 0.5,
+                self.draw_thickness,
+            )?,
             self.rect((position - pad).max(-f64::MAX), self.hit_extent)?,
         ))
     }

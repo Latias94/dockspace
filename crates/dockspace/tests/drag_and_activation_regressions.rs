@@ -93,6 +93,7 @@ impl DragKind {
                 let status = ds
                     .update_drag(
                         &DragUpdate {
+                            over_own_chrome: false,
                             surface: Some(MAIN_SURFACE),
                             local_pos: Some(point),
                             surface_bounds: Some(bounds()),

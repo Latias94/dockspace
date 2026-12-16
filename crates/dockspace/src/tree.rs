@@ -76,6 +76,8 @@ pub(crate) struct Root {
 /// One collapsible edge drawer bound to a surface side.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EdgeDock {
+    pub(crate) mode: crate::EdgeDockMode,
+    pub(crate) allow_mode_change: bool,
     pub(crate) side: DockSide,
     pub(crate) root: RootId,
     pub(crate) open: bool,
@@ -87,9 +89,20 @@ pub(crate) struct EdgeDock {
     pub(crate) auto_collapse_below_main_min: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DockReturnAnchor {
+    pub(crate) surface: SurfaceId,
+    pub(crate) root: RootId,
+    pub(crate) tabs: NodeId,
+    pub(crate) edge_side: Option<DockSide>,
+    pub(crate) insertion_index: usize,
+}
+
 /// One contained floating presentation inside a logical surface.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ContainedFloating {
+    pub(crate) work_rect: Option<LogicalRect>,
+    pub(crate) dock_return: Option<DockReturnAnchor>,
     pub(crate) id: FloatingId,
     pub(crate) root: RootId,
     pub(crate) bounds: LogicalRect,
@@ -190,6 +203,8 @@ impl WorkspaceTree {
                 edge_docks.insert(
                     dock_decl.side,
                     EdgeDock {
+                        mode: dock_decl.mode,
+                        allow_mode_change: dock_decl.allow_mode_change,
                         side: dock_decl.side,
                         root: root_id,
                         open: dock_decl.open,
@@ -213,6 +228,8 @@ impl WorkspaceTree {
                 }
                 let root_id = tree.insert_root_decl(float_decl.root, &mut seen_items)?;
                 contained.push(ContainedFloating {
+                    work_rect: float_decl.work_rect,
+                    dock_return: None,
                     id: float_decl.id,
                     root: root_id,
                     bounds: float_decl.bounds,
@@ -286,6 +303,8 @@ impl WorkspaceTree {
                 .values()
                 .filter_map(|dock| {
                     Some(EdgeDockSpec {
+                        mode: dock.mode,
+                        allow_mode_change: dock.allow_mode_change,
                         side: dock.side,
                         root: self.export_root(dock.root)?,
                         open: dock.open,
@@ -303,6 +322,7 @@ impl WorkspaceTree {
                 .iter()
                 .filter_map(|fl| {
                     Some(FloatingSpec {
+                        work_rect: fl.work_rect,
                         id: fl.id,
                         root: self.export_root(fl.root)?,
                         bounds: fl.bounds,

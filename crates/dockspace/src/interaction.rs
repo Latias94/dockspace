@@ -12,7 +12,7 @@ use crate::geometry::{Axis, DockSide, DropZone, LayoutDirection, LogicalPoint, L
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
     DropGuideCluster, GuideClusterScope, LayoutMetrics, LocalDropZones, SolvedOverlay,
-    SurfaceLayout, TabDwellIndicator, TabGapIndicator, build_local_drop_guides,
+    SurfaceHitOwner, SurfaceLayout, TabDwellIndicator, TabGapIndicator, build_local_drop_guides,
     build_outer_root_guides, should_show_tab_bar, solve_surface,
 };
 use crate::model::ZoomTarget;
@@ -90,8 +90,16 @@ pub(crate) fn can_drag_source(
     policy: &DockPolicy,
     source: DragSource,
 ) -> bool {
+    policy.allow_docking && can_move_source(tree, policy, source)
+}
+
+pub(crate) fn can_move_source(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    source: DragSource,
+) -> bool {
     let items = collect_source_items(tree, source);
-    !items.is_empty() && items.iter().all(|&item| policy.can_drag_item(item))
+    !items.is_empty() && items.iter().all(|&item| policy.can_move_item(item))
 }
 
 /// Modifier flags relevant to live docking gestures.
@@ -119,6 +127,8 @@ pub struct TabDropSlot {
 /// Per-event drag update supplied by the host.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragUpdate {
+    /// Host chrome or a modal consumes this sample even if the surface is known.
+    pub over_own_chrome: bool,
     /// Logical surface currently under the pointer (for single-window/local drags).
     pub surface: Option<SurfaceId>,
     /// Pointer coordinates in `surface`'s logical coordinate space.
@@ -136,6 +146,61 @@ pub struct DragUpdate {
     /// Optional desktop-wide multiview observation (`feature = "multiview"`).
     #[cfg(feature = "multiview")]
     pub desktop: Option<DesktopDragInput>,
+}
+
+impl DragUpdate {
+    /// Constructs a local observation with no slot or modifiers.
+    pub fn local(
+        surface: SurfaceId,
+        point: LogicalPoint,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        now: Duration,
+    ) -> Self {
+        Self {
+            surface: Some(surface),
+            local_pos: Some(point),
+            surface_bounds: Some(bounds),
+            direction,
+            tab_slot: None,
+            modifiers: DragModifiers::default(),
+            now,
+            over_own_chrome: false,
+            #[cfg(feature = "multiview")]
+            desktop: None,
+        }
+    }
+
+    /// Constructs a desktop observation with no slot or modifiers.
+    #[cfg(feature = "multiview")]
+    pub fn desktop(desktop: DesktopDragInput, direction: LayoutDirection, now: Duration) -> Self {
+        Self {
+            surface: None,
+            local_pos: None,
+            surface_bounds: None,
+            direction,
+            tab_slot: None,
+            modifiers: DragModifiers::default(),
+            now,
+            over_own_chrome: false,
+            desktop: Some(desktop),
+        }
+    }
+}
+
+/// Feedback for the latest drag sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragHoverState {
+    /// A valid drop, float or tear-off.
+    Target,
+    /// Host chrome or incomplete host geometry.
+    OwnChrome,
+    /// A different application's window.
+    ForeignWindow,
+    /// The current operation is unavailable here.
+    PolicyRejected,
+    /// No workspace under the pointer.
+    OutsideWorkspace,
 }
 
 /// Resolved drop target for an active internal drag.
@@ -193,6 +258,8 @@ pub enum DragTarget {
 /// Summary returned by [`crate::Dockspace::update_drag`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragStatus {
+    /// Classification used for cursor feedback.
+    pub hover_state: DragHoverState,
     /// Current resolved drop target, if any.
     pub target: Option<DragTarget>,
     /// Next monotonic timer deadline (for dwell-to-activate-tab), if armed.
@@ -287,6 +354,7 @@ impl DwellTimer {
 /// Internal state of an active internal drag session.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveDrag {
+    pub(crate) hover_state: DragHoverState,
     pub(crate) source: DragSource,
     pub(crate) grab_offset: LogicalPoint,
     pub(crate) floating_size: (f64, f64),
@@ -351,14 +419,34 @@ impl ExternalDragState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DragViewport {
+    pub(crate) version: u64,
+    padded_bounds: LogicalRect,
+    geometry: (crate::EdgeInsets, crate::EdgeInsets, f64, f64, f64),
     pub(crate) surface: SurfaceId,
     pub(crate) bounds: LogicalRect,
     pub(crate) direction: LayoutDirection,
 }
 
-impl From<&SurfaceLayout> for DragViewport {
-    fn from(layout: &SurfaceLayout) -> Self {
+impl DragViewport {
+    fn geometry(config: &LayoutConfig) -> (crate::EdgeInsets, crate::EdgeInsets, f64, f64, f64) {
+        (
+            config.surface_padding,
+            config.island_inset,
+            config.edge_dock_gap,
+            config.pane_gap,
+            config.splitter_thickness,
+        )
+    }
+
+    pub(crate) fn current(&self, config: &LayoutConfig, version: u64) -> bool {
+        self.geometry == Self::geometry(config) && self.version == version
+    }
+
+    pub(crate) fn new(layout: &SurfaceLayout, config: &LayoutConfig, version: u64) -> Self {
         Self {
+            version,
+            padded_bounds: layout.padded_bounds,
+            geometry: Self::geometry(config),
             surface: layout.surface,
             bounds: layout.bounds,
             direction: layout.direction,
@@ -379,7 +467,8 @@ pub(crate) fn resolve_surface_drop(
     excluded_source: Option<DragSource>,
     allow_docking: bool,
 ) -> (Option<DragTarget>, SolvedOverlay) {
-    if !allow_docking || policy.locked || !policy.allow_docking {
+    let owner = layout.hit_owner_at(point, excluded_source);
+    if !allow_docking || policy.locked || !policy.allow_docking || owner.is_none() {
         return (
             None,
             SolvedOverlay {
@@ -389,21 +478,14 @@ pub(crate) fn resolve_surface_drop(
         );
     }
 
-    // Only the frontmost floating frame under the pointer can receive a drop or occlude lower roots.
-    let hovered_floating = layout.contained.iter().rev().find(|fl| {
-        fl.clip_bounds.contains(point) && !is_self_drop_root(tree, excluded_source, fl.root)
-    });
+    let owner = owner.expect("checked hit owner");
+    let solved = layout.owner_tree(owner);
 
     // A native TabBar slot takes precedence within the hit-tested paint layer.
     if let Some(slot) = tab_slot
         && slot.surface == layout.surface
-        && let Some(tabs) = layout.all_tabs().find(|t| t.node == slot.tabs_node)
-        && layout
-            .contained
-            .iter()
-            .find(|fl| fl.root == tabs.root)
-            .map(|fl| fl.id)
-            == hovered_floating.map(|fl| fl.id)
+        && let Some(tabs) =
+            solved.and_then(|tree| tree.tabs.iter().find(|tabs| tabs.node == slot.tabs_node))
         && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
         && layout.has_visible_tab_header(tabs.node)
         && let Some(header_bounds) = tabs.header_bounds
@@ -420,33 +502,31 @@ pub(crate) fn resolve_surface_drop(
                     index: slot.index,
                     header_bounds,
                 }),
-                target_floating: hovered_floating.map(|frame| frame.id),
+                target_owner: Some(owner),
+                target_floating: owner.floating(),
                 ..SolvedOverlay::default()
             },
         );
     }
 
-    let hovered_container = if let Some(fl) = hovered_floating {
-        find_leaf_in_tree(tree, policy, &fl.tree, point, excluded_source)
-    } else {
-        find_underlying_drop_container(tree, policy, layout, point, excluded_source)
-    }
-    .map(|(root, node, bounds, allow_center)| {
-        let affinity = can_dock_source_onto_node(tree, policy, excluded_source, node);
-        let allow_split = affinity && can_split_node(tree, policy, node);
-        let zones = LocalDropZones {
-            center: affinity && allow_center,
-            left: allow_split
-                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Left),
-            right: allow_split
-                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Right),
-            top: allow_split
-                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Top),
-            bottom: allow_split
-                && !is_redundant_local_split(tree, excluded_source, node, DropZone::Bottom),
-        };
-        (root, node, bounds, zones)
-    });
+    let hovered_container = solved
+        .and_then(|solved| find_leaf_in_tree(tree, policy, solved, point, excluded_source))
+        .map(|(root, node, bounds, allow_center)| {
+            let affinity = can_dock_source_onto_node(tree, policy, excluded_source, node);
+            let allow_split = affinity && can_split_node(tree, policy, node);
+            let zones = LocalDropZones {
+                center: affinity && allow_center,
+                left: allow_split
+                    && !is_redundant_local_split(tree, excluded_source, node, DropZone::Left),
+                right: allow_split
+                    && !is_redundant_local_split(tree, excluded_source, node, DropZone::Right),
+                top: allow_split
+                    && !is_redundant_local_split(tree, excluded_source, node, DropZone::Top),
+                bottom: allow_split
+                    && !is_redundant_local_split(tree, excluded_source, node, DropZone::Bottom),
+            };
+            (root, node, bounds, zones)
+        });
     let over_dockable_grid_cell = hovered_container.is_some_and(|(_, node, _, zones)| {
         zones.center
             && matches!(
@@ -466,7 +546,7 @@ pub(crate) fn resolve_surface_drop(
             .map(|tabs| tabs.root)
             .or_else(|| main.panes.first().map(|pane| pane.root))?;
         (root == solved_root
-            && hovered_floating.is_none()
+            && owner == SurfaceHitOwner::Main
             && layout.main_bounds.contains(point)
             && !is_self_drop_node(tree, excluded_source, tree.roots.get(&root)?.node)
             && can_split_root(tree, policy, root)
@@ -506,7 +586,7 @@ pub(crate) fn resolve_surface_drop(
                 node_id,
                 root_id,
                 node_bounds,
-                layout.bounds,
+                layout.padded_bounds,
                 outer.as_ref().map(|(_, clearance)| *clearance),
                 config,
                 layout.direction,
@@ -652,7 +732,7 @@ pub(crate) fn resolve_surface_drop(
                 }
             }
         }
-    } else if hovered_floating.is_none()
+    } else if owner == SurfaceHitOwner::Main
         && layout.main.is_none()
         && layout.main_bounds.contains(point)
     {
@@ -686,35 +766,12 @@ pub(crate) fn resolve_surface_drop(
         SolvedOverlay {
             guide_clusters: clusters,
             drop_preview: best_preview,
-            target_floating: best_preview.and(hovered_floating.map(|frame| frame.id)),
+            target_owner: best_target.map(|_| owner),
+            target_floating: best_target.and(owner.floating()),
             drop_allowed: best_target.is_some(),
             ..SolvedOverlay::default()
         },
     )
-}
-
-fn find_underlying_drop_container(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    layout: &SurfaceLayout,
-    point: LogicalPoint,
-    excluded: Option<DragSource>,
-) -> Option<(RootId, NodeId, LogicalRect, bool)> {
-    if let Some(main) = &layout.main
-        && let Some(found) = find_leaf_in_tree(tree, policy, main, point, excluded)
-    {
-        return Some(found);
-    }
-    for dock in &layout.edge_docks {
-        if dock.open
-            && dock.bounds.contains(point)
-            && let Some(dt) = &dock.tree
-            && let Some(found) = find_leaf_in_tree(tree, policy, dt, point, excluded)
-        {
-            return Some(found);
-        }
-    }
-    None
 }
 
 fn find_leaf_in_tree(
@@ -1048,19 +1105,6 @@ fn hit_local_compass_polar(cluster: &DropGuideCluster, point: LogicalPoint) -> P
     PolarCompassHit::Outside
 }
 
-fn is_self_drop_root(tree: &WorkspaceTree, excluded: Option<DragSource>, root_id: RootId) -> bool {
-    match excluded {
-        Some(DragSource::Root(r)) => r == root_id,
-        Some(DragSource::Floating(fid)) => tree
-            .surfaces
-            .values()
-            .flat_map(|s| s.contained.iter())
-            .find(|f| f.id == fid)
-            .is_some_and(|f| f.root == root_id),
-        _ => false,
-    }
-}
-
 fn is_self_drop_node(tree: &WorkspaceTree, excluded: Option<DragSource>, target: NodeId) -> bool {
     match excluded {
         None => false,
@@ -1289,31 +1333,22 @@ pub(crate) fn step_active_drag(
     drag: &mut ActiveDrag,
     update: &DragUpdate,
     metrics: &dyn LayoutMetrics,
+    version: u64,
 ) -> Result<DragStatus, DockError> {
     let local = drag_local_sample(update);
     #[cfg(feature = "multiview")]
     if let Some(desktop) = &update.desktop
-        && local.is_none()
+        && matches!(
+            local,
+            Err(DragHoverState::ForeignWindow | DragHoverState::OutsideWorkspace)
+        )
     {
-        if desktop.over_own_chrome
-            || (desktop.hovered_surface.is_some() && !desktop.over_foreign_window)
-        {
-            // A host window without a usable local sample is still occupied desktop space.
-            let mut effects = Vec::new();
-            drag.clear_target();
-            drag.hide_provisional(&mut effects);
-            return Ok(DragStatus {
-                target: None,
-                next_timer: None,
-                effects,
-            });
-        }
-        return step_desktop_tear_off(tree, policy, drag, desktop);
+        return step_desktop_tear_off(tree, policy, config, drag, desktop);
     }
 
     #[cfg_attr(not(feature = "multiview"), allow(unused_mut))]
     let mut effects = Vec::new();
-    let next_timer = if let Some((surface, point, bounds)) = local {
+    let next_timer = if let Ok((surface, point, bounds)) = local {
         tree.persistent_surface(surface)?;
         let layout = solve_surface(
             tree,
@@ -1325,11 +1360,11 @@ pub(crate) fn step_active_drag(
             metrics,
             &BTreeMap::new(),
         )?;
-        let viewport = DragViewport::from(&layout);
+        let viewport = DragViewport::new(&layout, config, version);
         if drag.viewport != Some(viewport) {
             drag.clear_target();
         }
-        let can_drag = can_drag_source(tree, policy, drag.source);
+        let can_drag = can_move_source(tree, policy, drag.source);
         let (mut target, mut overlay) = resolve_surface_drop(
             tree,
             policy,
@@ -1350,7 +1385,7 @@ pub(crate) fn step_active_drag(
                 point,
                 drag.grab_offset,
                 drag.floating_size,
-                bounds,
+                layout.padded_bounds,
                 config,
             );
             target = Some(DragTarget::ContainedFloat { surface, bounds });
@@ -1358,6 +1393,11 @@ pub(crate) fn step_active_drag(
             overlay.drop_allowed = true;
         }
         drag.viewport = Some(viewport);
+        drag.hover_state = if target.is_some() {
+            DragHoverState::Target
+        } else {
+            DragHoverState::PolicyRejected
+        };
         drag.target = target;
         drag.overlay = overlay;
         update_dwell_timer(
@@ -1369,6 +1409,7 @@ pub(crate) fn step_active_drag(
             update.now,
         )
     } else {
+        drag.hover_state = local.expect_err("rejected observation");
         drag.clear_target();
         None
     };
@@ -1376,6 +1417,7 @@ pub(crate) fn step_active_drag(
     #[cfg(feature = "multiview")]
     drag.hide_provisional(&mut effects);
     Ok(DragStatus {
+        hover_state: drag.hover_state,
         target: drag.target,
         next_timer,
         effects,
@@ -1384,50 +1426,69 @@ pub(crate) fn step_active_drag(
 
 pub(crate) fn drag_local_sample(
     update: &DragUpdate,
-) -> Option<(SurfaceId, LogicalPoint, LogicalRect)> {
+) -> Result<(SurfaceId, LogicalPoint, LogicalRect), DragHoverState> {
+    if update.over_own_chrome {
+        return Err(DragHoverState::OwnChrome);
+    }
     #[cfg(feature = "multiview")]
     if let Some(desktop) = &update.desktop {
-        return desktop
+        if desktop.over_own_chrome {
+            return Err(DragHoverState::OwnChrome);
+        }
+        if desktop.over_foreign_window {
+            return Err(DragHoverState::ForeignWindow);
+        }
+        let surface = desktop
             .hovered_surface
-            .zip(desktop.hovered_local_pos)
-            .filter(|_| !desktop.over_foreign_window)
-            .and_then(|(surface, point)| {
-                Some((surface, point, desktop.viewport(surface)?.logical_bounds))
-            });
+            .ok_or(DragHoverState::OutsideWorkspace)?;
+        let viewport = desktop.viewport(surface).ok_or(DragHoverState::OwnChrome)?;
+        let point = desktop
+            .hovered_local_pos
+            .filter(|point| viewport.logical_bounds.contains(*point))
+            .ok_or(DragHoverState::OwnChrome)?;
+        return Ok((surface, point, viewport.logical_bounds));
     }
-    Some((update.surface?, update.local_pos?, update.surface_bounds?))
+    let outside = DragHoverState::OutsideWorkspace;
+    let bounds = update.surface_bounds.ok_or(outside)?;
+    let point = update
+        .local_pos
+        .filter(|point| bounds.contains(*point))
+        .ok_or(outside)?;
+    Ok((update.surface.ok_or(outside)?, point, bounds))
 }
 
 #[cfg(feature = "multiview")]
 fn step_desktop_tear_off(
     tree: &mut WorkspaceTree,
     policy: &DockPolicy,
+    config: &LayoutConfig,
     drag: &mut ActiveDrag,
     desktop: &DesktopDragInput,
 ) -> Result<DragStatus, DockError> {
     let mut effects = Vec::new();
+    let within_threshold = config.tear_off_threshold > 0.0
+        && !drag.provisional.is_some_and(|preview| preview.visible)
+        && desktop.viewports.iter().any(|viewport| {
+            drag.provisional
+                .is_none_or(|preview| preview.surface != viewport.surface)
+                && viewport.outer_bounds.distance_to_point(desktop.cursor)
+                    / viewport.desktop_unit_scale.get()
+                    < config.tear_off_threshold
+        });
     if policy.allow_multiview
         && can_drag_source(tree, policy, drag.source)
         && can_float_source(tree, policy, drag.source)
+        && !within_threshold
     {
         let monitor = desktop.target_monitor();
         let bounds = propose_tear_off_bounds(desktop.cursor, drag.floating_size, monitor);
         let placement = monitor.map_or_else(
             || crate::model::ViewportPlacement::physical(bounds),
-            |m| {
-                let is_logical = (m.desktop_unit_scale.get() - 1.0).abs() < 1e-6
-                    && (m.scale_factor.get() - 1.0).abs() > 1e-6;
-                let space = if is_logical {
-                    crate::model::ViewportCoordinateSpace::Logical
-                } else {
-                    crate::model::ViewportCoordinateSpace::Physical
-                };
-                crate::model::ViewportPlacement {
-                    bounds,
-                    coordinate_space: space,
-                    scale_factor: m.scale_factor.get(),
-                    state: crate::model::ViewportWindowState::Normal,
-                }
+            |m| crate::model::ViewportPlacement {
+                bounds,
+                coordinate_space: m.coordinate_space,
+                scale_factor: m.scale_factor.get(),
+                state: crate::model::ViewportWindowState::Normal,
             },
         );
         let surface = if let Some(preview) = &mut drag.provisional {
@@ -1479,15 +1540,22 @@ fn step_desktop_tear_off(
             surface
         };
         drag.clear_target();
+        drag.hover_state = DragHoverState::Target;
         drag.target = Some(DragTarget::NativeTearOff {
             surface,
             outer_bounds: bounds,
         });
     } else {
+        drag.hover_state = if desktop.over_foreign_window {
+            DragHoverState::ForeignWindow
+        } else {
+            DragHoverState::OutsideWorkspace
+        };
         drag.clear_target();
         drag.hide_provisional(&mut effects);
     }
     Ok(DragStatus {
+        hover_state: drag.hover_state,
         target: drag.target,
         next_timer: None,
         effects,

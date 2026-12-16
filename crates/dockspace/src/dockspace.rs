@@ -199,9 +199,16 @@ impl Dockspace {
         let roots = surface
             .edge_docks
             .values()
-            .filter(|dock| dock.open)
+            .filter(|dock| dock.open && dock.mode == crate::EdgeDockMode::Docked)
             .map(|dock| dock.root)
             .chain(surface.main_root)
+            .chain(
+                surface
+                    .edge_docks
+                    .values()
+                    .filter(|dock| dock.open && dock.mode == crate::EdgeDockMode::Island)
+                    .map(|dock| dock.root),
+            )
             .chain(surface.contained.iter().map(|frame| frame.root));
         for root in roots {
             if let Some(root) = self.tree.roots.get(&root) {
@@ -441,7 +448,7 @@ impl Dockspace {
     fn record_frame(&mut self, layout: &SurfaceLayout) {
         self.last_surface_bounds
             .insert(layout.surface, layout.bounds);
-        let viewport = DragViewport::from(layout);
+        let viewport = DragViewport::new(layout, &self.config, self.version);
         if let Some(drag) = &mut self.active_drag
             && drag
                 .viewport
@@ -555,6 +562,21 @@ impl Dockspace {
         self.settle_surface_motion(surface);
         self.events.push(DockEvent::SurfaceClosed { surface });
         self.effects.push(DockEffect::CloseSurface { surface });
+    }
+
+    fn bump_revalidated_layout_version(&mut self) {
+        let previous = self.version;
+        self.bump_layout_version();
+        let internal = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.viewport.as_mut());
+        let external = self.external_drag.as_mut().map(|drag| &mut drag.viewport);
+        for viewport in internal.into_iter().chain(external) {
+            if viewport.version == previous {
+                viewport.version = self.version;
+            }
+        }
     }
 
     fn bump_layout_version(&mut self) {

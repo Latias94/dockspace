@@ -352,7 +352,11 @@ impl DockPolicy {
     /// Returns whether `item` is allowed to be dragged / rearranged.
     #[must_use]
     pub fn can_drag_item(&self, item: ItemId) -> bool {
-        if self.locked || !self.allow_docking {
+        self.allow_docking && self.can_move_item(item)
+    }
+
+    pub(crate) fn can_move_item(&self, item: ItemId) -> bool {
+        if self.locked {
             return false;
         }
         if let Some(rule) = self.item_rules.get(&item) {
@@ -535,10 +539,23 @@ impl DockPolicy {
     }
 }
 
+use crate::geometry::EdgeInsets;
+
 /// Geometry, divider, drop-guide, and gesture tuning parameters for layout solving.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct LayoutConfig {
+    /// Padding inside the offered work area.
+    pub surface_padding: EdgeInsets,
+    /// Minimum preferred space between tracks.
+    pub pane_gap: f64,
+    /// Spacing between adjacent drawers and around docked reservations.
+    pub edge_dock_gap: f64,
+    /// Offset of the island stage from the main area.
+    pub island_inset: EdgeInsets,
+    /// Logical distance outside all windows needed to start a tear-off.
+    pub tear_off_threshold: f64,
     /// Default chrome insets for `Tabs` containers when their tab bar is visible.
     pub tabs_chrome: ChromeInsets,
     /// Visual thickness of split/grid dividers in logical points.
@@ -581,9 +598,45 @@ pub struct LayoutConfig {
     pub edge_dock_collapse_threshold: f64,
 }
 
+impl LayoutConfig {
+    /// Standard contiguous layout.
+    pub fn docked() -> Self {
+        Self::default()
+    }
+
+    /// Spaced layout with an eight-point margin and gutters.
+    pub fn island() -> Self {
+        Self {
+            surface_padding: EdgeInsets::uniform(8.0),
+            pane_gap: 8.0,
+            edge_dock_gap: 8.0,
+            ..Self::default()
+        }
+    }
+
+    /// Preferred space reserved for a divider.
+    pub fn nominal_separator(&self) -> f64 {
+        self.pane_gap
+            .max(self.splitter_thickness)
+            .clamp(0.0, f64::MAX)
+    }
+
+    /// Width of the centered stroke within a solved separator.
+    pub fn visual_splitter_thickness(&self, actual_separator: f64) -> f64 {
+        self.splitter_thickness
+            .max(0.0)
+            .min(actual_separator.max(0.0))
+    }
+}
+
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
+            surface_padding: EdgeInsets::ZERO,
+            pane_gap: 0.0,
+            edge_dock_gap: 0.0,
+            island_inset: EdgeInsets::uniform(12.0),
+            tear_off_threshold: 0.0,
             tabs_chrome: ChromeInsets::header(32.0),
             splitter_thickness: 1.0,
             splitter_hit_extent: 8.0,

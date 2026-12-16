@@ -194,6 +194,7 @@ fn closing_a_drop_target_cancels_drag_and_rejects_later_dock_back() {
     let _ = ds
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: Some(MAIN_SURFACE),
                 local_pos: Some(pt(750.0, 300.0)),
                 surface_bounds: Some(bounds),
@@ -1091,6 +1092,7 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
     let _ = ds
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: Some(MAIN_SURFACE),
                 local_pos: Some(pt(120.0, 15.0)),
                 surface_bounds: Some(bounds),
@@ -1186,6 +1188,7 @@ fn p1_p2_policies_zoom_selection_occlusion_tab_gap_and_reset_effects() {
     let st_occ = ds_occ
         .update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: Some(MAIN_SURFACE),
                 local_pos: Some(pt(150.0, 110.0)),
                 surface_bounds: Some(bounds),
@@ -1485,6 +1488,7 @@ fn select_tab_emits_focus_item_while_hover_dwell_does_not_steal_focus() {
     .expect("begin drag");
     let bounds = rect(0.0, 0.0, 1000.0, 600.0);
     let update = DragUpdate {
+        over_own_chrome: false,
         surface: Some(MAIN_SURFACE),
         local_pos: Some(LogicalPoint::new(100.0, 12.0).expect("pt")),
         surface_bounds: Some(bounds),
@@ -1848,6 +1852,7 @@ fn local_drag_update(
     bounds: LogicalRect,
 ) -> DragUpdate {
     DragUpdate {
+        over_own_chrome: false,
         surface: Some(surface),
         local_pos: Some(position),
         surface_bounds: Some(bounds),
@@ -2286,6 +2291,8 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
         hovered_surface: Some(preview),
         hovered_local_pos: Some(bounds.center()),
         viewports: vec![ViewportSnapshot {
+            window_client_bounds: None,
+            desktop_unit_scale: ScaleFactor::new(1.5).unwrap(),
             surface: preview,
             outer_bounds: phys,
             client_bounds: phys,
@@ -4588,6 +4595,8 @@ fn persistence_v4_typed_errors_edge_policy_and_cross_platform_viewport_placement
             MAIN_SURFACE,
             DockSide::Left,
             EdgeDockPolicy {
+                forced_mode: None,
+                allow_mode_change: true,
                 collapsible: false,
                 min_size: 280.0,
                 max_size: Some(400.0),

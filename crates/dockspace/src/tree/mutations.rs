@@ -49,6 +49,8 @@ impl WorkspaceTree {
         node: NodeId,
         bounds: LogicalRect,
         title: Option<String>,
+        work_rect: Option<LogicalRect>,
+        dock_return: Option<super::DockReturnAnchor>,
     ) -> Result<FloatingId, DockError> {
         let root = self.insert_weighted_root(node, title)?;
         let id = self.alloc_floating_id()?;
@@ -56,9 +58,13 @@ impl WorkspaceTree {
             .surfaces
             .get_mut(&surface)
             .ok_or(DockError::UnknownSurface(surface))?;
-        target
-            .contained
-            .push(ContainedFloating { id, root, bounds });
+        target.contained.push(ContainedFloating {
+            work_rect,
+            dock_return,
+            id,
+            root,
+            bounds,
+        });
         Ok(id)
     }
 

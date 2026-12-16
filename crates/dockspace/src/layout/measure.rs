@@ -493,7 +493,7 @@ pub(super) fn premeasure_node(
             let bounds = if visible_children == 0 {
                 zero_bounds
             } else {
-                let sep = config.splitter_thickness.max(0.0);
+                let sep = config.nominal_separator();
                 let total_sep = sep * (visible_children.saturating_sub(1) as f64);
                 sum_main_min = (sum_main_min + total_sep).min(f64::MAX);
                 if let Some(mx) = &mut sum_main_max {
@@ -580,7 +580,7 @@ pub(super) fn premeasure_node(
                 }
             }
 
-            let sep = config.splitter_thickness.max(0.0);
+            let sep = config.nominal_separator();
             let col_sep = sep * (resolved.columns.saturating_sub(1) as f64);
             let row_sep = sep * (resolved.rows.saturating_sub(1) as f64);
             let min_w = (col_mins.iter().sum::<f64>() + col_sep).min(f64::MAX);

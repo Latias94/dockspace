@@ -165,38 +165,36 @@ pub(super) fn build_solved_edge_dock(
 ) -> Result<SolvedEdgeDock, DockError> {
     let hit = config.edge_dock_resize_hit_extent.max(2.0);
     let half = hit * 0.5;
-    let resize_handle =
-        if !policy.allow_resizing || (!is_open && dock.collapsed_strip_extent <= 0.0) {
-            None
-        } else {
-            let handle = match physical_side {
-                DockSide::Left => LogicalRect::new(
-                    (dock_rect.max().x() - half).max(surface_bounds.x()),
-                    dock_rect.y(),
-                    hit,
-                    dock_rect.height(),
-                )?,
-                DockSide::Right => LogicalRect::new(
-                    (dock_rect.x() - half).max(surface_bounds.x()),
-                    dock_rect.y(),
-                    hit,
-                    dock_rect.height(),
-                )?,
-                DockSide::Top => LogicalRect::new(
-                    dock_rect.x(),
-                    (dock_rect.max().y() - half).max(surface_bounds.y()),
-                    dock_rect.width(),
-                    hit,
-                )?,
-                DockSide::Bottom => LogicalRect::new(
-                    dock_rect.x(),
-                    (dock_rect.y() - half).max(surface_bounds.y()),
-                    dock_rect.width(),
-                    hit,
-                )?,
-            };
-            handle.intersect(surface_bounds)
+    let resize_handle = if !policy.allow_resizing
+        || auto_collapsed
+        || dock_rect.width() <= 0.0
+        || dock_rect.height() <= 0.0
+        || (!is_open && dock.collapsed_strip_extent <= 0.0)
+    {
+        None
+    } else {
+        let handle = match physical_side {
+            DockSide::Left => LogicalRect::new(
+                dock_rect.max().x() - half,
+                dock_rect.y(),
+                hit,
+                dock_rect.height(),
+            )?,
+            DockSide::Right => {
+                LogicalRect::new(dock_rect.x() - half, dock_rect.y(), hit, dock_rect.height())?
+            }
+            DockSide::Top => LogicalRect::new(
+                dock_rect.x(),
+                dock_rect.max().y() - half,
+                dock_rect.width(),
+                hit,
+            )?,
+            DockSide::Bottom => {
+                LogicalRect::new(dock_rect.x(), dock_rect.y() - half, dock_rect.width(), hit)?
+            }
         };
+        handle.intersect(surface_bounds)
+    };
 
     let collapsed_strip_bounds =
         (!is_open && dock.collapsed_strip_extent > 0.0).then_some(dock_rect);
@@ -220,6 +218,7 @@ pub(super) fn build_solved_edge_dock(
     };
 
     Ok(SolvedEdgeDock {
+        mode: dock.mode,
         side: dock.side,
         physical_side,
         root: dock.root,

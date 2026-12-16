@@ -1,11 +1,17 @@
 //! Lightweight Dear ImGui-style desktop multiviewport types for cross-window docking and live tear-off.
 
-use crate::geometry::{LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, ScaleFactor};
+use crate::geometry::{
+    EdgeInsets, GeometryError, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect,
+    ScaleFactor,
+};
 use crate::ids::SurfaceId;
+use crate::model::ViewportCoordinateSpace;
 
 /// Desktop work area and DPI scale of one OS display monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorWorkArea {
+    /// Coordinate convention even when the backing scale is one.
+    pub coordinate_space: ViewportCoordinateSpace,
     /// Usable desktop bounds excluding taskbars/menubars in OS desktop coordinates.
     pub work_area: PhysicalRect,
     /// Full display bounds in OS desktop coordinates.
@@ -35,6 +41,7 @@ impl MonitorWorkArea {
             work_area,
             bounds,
             scale_factor,
+            coordinate_space: ViewportCoordinateSpace::Physical,
             desktop_unit_scale: scale_factor,
             is_primary,
         }
@@ -52,6 +59,7 @@ impl MonitorWorkArea {
         Self {
             work_area,
             bounds,
+            coordinate_space: ViewportCoordinateSpace::Logical,
             scale_factor: backing_scale_factor,
             desktop_unit_scale: ScaleFactor::new(1.0).expect("1.0 is a valid scale factor"),
             is_primary,
@@ -64,16 +72,108 @@ impl MonitorWorkArea {
 pub struct ViewportSnapshot {
     /// Logical surface hosted by this OS window.
     pub surface: SurfaceId,
-    /// Outer OS window frame bounds in desktop physical pixels.
+    /// Outer OS window frame bounds in desktop units.
     pub outer_bounds: PhysicalRect,
-    /// Inner drawable client area bounds in desktop physical pixels.
+    /// Dockable work area in desktop units.
     pub client_bounds: PhysicalRect,
-    /// Current logical surface rectangle (`0, 0, w, h`) inside the client area.
+    /// Full OS client area, including host chrome, when available.
+    pub window_client_bounds: Option<PhysicalRect>,
+    /// Logical work area, possibly offset by host chrome.
     pub logical_bounds: LogicalRect,
+    /// Desktop units per local logical point.
+    pub desktop_unit_scale: ScaleFactor,
     /// Window DPI scale factor.
     pub scale_factor: ScaleFactor,
     /// Whether this OS window currently holds OS activation/focus.
     pub is_focused: bool,
+}
+
+impl ViewportSnapshot {
+    /// Pairs an element's desktop and local work rectangles.
+    pub const fn from_element_bounds(
+        surface: SurfaceId,
+        outer_bounds: PhysicalRect,
+        work_area_desktop_bounds: PhysicalRect,
+        logical_bounds: LogicalRect,
+        desktop_unit_scale: ScaleFactor,
+        scale_factor: ScaleFactor,
+        is_focused: bool,
+    ) -> Self {
+        Self {
+            surface,
+            outer_bounds,
+            client_bounds: work_area_desktop_bounds,
+            window_client_bounds: None,
+            logical_bounds,
+            desktop_unit_scale,
+            scale_factor,
+            is_focused,
+        }
+    }
+
+    /// Derives the work area from the full client rectangle and logical chrome offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_chrome_insets(
+        surface: SurfaceId,
+        outer_bounds: PhysicalRect,
+        window_client_bounds: PhysicalRect,
+        window_logical_size: LogicalSize,
+        chrome_insets: EdgeInsets,
+        desktop_unit_scale: ScaleFactor,
+        scale_factor: ScaleFactor,
+        is_focused: bool,
+    ) -> Result<Self, GeometryError> {
+        let logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, window_logical_size)?
+            .inset(chrome_insets)?;
+        let units = desktop_unit_scale.get();
+        let client_bounds = PhysicalRect::new(
+            window_client_bounds.x() + logical_bounds.x() * units,
+            window_client_bounds.y() + logical_bounds.y() * units,
+            logical_bounds.width() * units,
+            logical_bounds.height() * units,
+        )?;
+        Ok(Self {
+            surface,
+            outer_bounds,
+            client_bounds,
+            window_client_bounds: Some(window_client_bounds),
+            logical_bounds,
+            desktop_unit_scale,
+            scale_factor,
+            is_focused,
+        })
+    }
+
+    /// Desktop rectangle corresponding to the logical work area.
+    pub const fn work_area_desktop_bounds(&self) -> PhysicalRect {
+        self.client_bounds
+    }
+
+    /// Maps a desktop position into the element's logical coordinate system.
+    pub fn desktop_to_local(&self, cursor: PhysicalPoint) -> Result<LogicalPoint, GeometryError> {
+        let scale = self.desktop_unit_scale.get();
+        LogicalPoint::new(
+            self.logical_bounds.x() + (cursor.x() - self.client_bounds.x()) / scale,
+            self.logical_bounds.y() + (cursor.y() - self.client_bounds.y()) / scale,
+        )
+    }
+
+    /// Maps a logical position into desktop units.
+    pub fn local_to_desktop(&self, point: LogicalPoint) -> Result<PhysicalPoint, GeometryError> {
+        let scale = self.desktop_unit_scale.get();
+        PhysicalPoint::new(
+            self.client_bounds.x() + (point.x() - self.logical_bounds.x()) * scale,
+            self.client_bounds.y() + (point.y() - self.logical_bounds.y()) * scale,
+        )
+    }
+
+    /// Checks both half-open work rectangles.
+    pub fn contains_desktop_point(&self, cursor: PhysicalPoint) -> bool {
+        self.client_bounds.contains(cursor)
+            && self
+                .desktop_to_local(cursor)
+                .is_ok_and(|point| self.logical_bounds.contains(point))
+    }
 }
 
 /// Desktop-level pointer observation supplied during a live multiview drag (`feature = "multiview"`).
@@ -90,7 +190,7 @@ pub struct DesktopDragInput {
     /// True when `cursor` is over one of this application's own OS windows outside any dockable
     /// surface rectangle (for example, the app titlebar, toolbar, or status bar).
     ///
-    /// When `true` and `hovered_surface` is `None`, core suppresses both drop targeting and OS
+    /// When `true`, even with a reported surface, core suppresses both drop targeting and OS
     /// window tear-off so releasing over host chrome never accidentally spawns a pop-out window.
     pub over_own_chrome: bool,
     /// Active monitor work areas for clamping/placing a provisional tear-off window.

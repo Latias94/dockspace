@@ -3,10 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::DockError;
-use crate::geometry::{
-    Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge, scaled_sum,
-    weight_share,
-};
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
 use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId, TabKey};
 use crate::layout::{
     LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout, compute_grid_track_bounds,
@@ -122,7 +119,6 @@ pub(crate) enum ActiveResize {
 }
 
 impl ActiveResize {
-    #[cfg(feature = "motion")]
     pub(crate) const fn surface(&self) -> SurfaceId {
         match *self {
             Self::Splitter { surface, .. }
@@ -339,6 +335,25 @@ fn find_layout_grid_shape(layout: &SurfaceLayout, node: NodeId) -> Option<Resolv
         })
 }
 
+fn solved_grid_extents(layout: &SurfaceLayout, grid: NodeId, axis: Axis, count: usize) -> Vec<f64> {
+    let mut extents = vec![0.0; count];
+    let reversed = axis == Axis::Horizontal && layout.direction == LayoutDirection::Rtl;
+    for divider in layout.all_splitters() {
+        if let SplitterId::GridTrack {
+            node,
+            axis: track_axis,
+            index,
+        } = divider.id
+            && node == grid
+            && track_axis == axis
+        {
+            extents[index + usize::from(reversed)] = divider.before_bounds.axis_extent(axis);
+            extents[index + usize::from(!reversed)] = divider.after_bounds.axis_extent(axis);
+        }
+    }
+    extents
+}
+
 /// Computes the feasible `[min_delta, max_delta]` logical displacement interval for `splitter` on `layout`.
 #[allow(clippy::too_many_arguments)]
 fn compute_splitter_feasible_delta_range(
@@ -426,42 +441,17 @@ fn compute_splitter_feasible_delta_range(
             if index + 1 >= track_count {
                 return Err(DockError::UnknownSplitter(splitter));
             }
-            let sep = config.splitter_thickness.max(0.0);
-            let avail =
-                (container_rect.axis_extent(axis) - sep * ((track_count - 1) as f64)).max(0.0);
-            let (children, cur_weights) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Grid {
-                    row_weights,
-                    col_weights,
-                    children,
-                    ..
-                }) => {
-                    let w = match axis {
-                        Axis::Horizontal => {
-                            if col_weights.len() == track_count {
-                                col_weights.clone()
-                            } else {
-                                vec![1.0; track_count]
-                            }
-                        }
-                        Axis::Vertical => {
-                            if row_weights.len() == track_count {
-                                row_weights.clone()
-                            } else {
-                                vec![1.0; track_count]
-                            }
-                        }
-                    };
-                    (children.clone(), w)
-                }
-                _ => return Err(DockError::UnknownSplitter(splitter)),
+            let Some(NodeKind::Grid { children, .. }) =
+                tree.nodes.get(&node).map(|node| &node.kind)
+            else {
+                return Err(DockError::UnknownSplitter(splitter));
             };
             let (col_mins, col_maxs, row_mins, row_maxs) = compute_grid_track_bounds(
                 tree,
                 policy,
                 config,
                 chrome,
-                &children,
+                children,
                 resolved,
                 metrics,
                 shapes,
@@ -471,17 +461,7 @@ fn compute_splitter_feasible_delta_range(
                 Axis::Horizontal => (col_mins, col_maxs),
                 Axis::Vertical => (row_mins, row_maxs),
             };
-            let (extents, infeasible) = crate::layout::solve_track_extents(
-                avail,
-                &cur_weights,
-                &mins,
-                &maxs,
-                None,
-                config.overflow_policy,
-            );
-            if infeasible {
-                return Ok((0.0, 0.0));
-            }
+            let extents = solved_grid_extents(layout, node, axis, track_count);
             Ok(track_feasible_delta_range(
                 &extents,
                 &mins,
@@ -794,35 +774,8 @@ fn apply_splitter_delta_on_layout(
             if index + 1 >= track_count {
                 return Err(DockError::UnknownSplitter(splitter));
             }
-            let sep = config.splitter_thickness.max(0.0);
-            let avail =
-                (container_rect.axis_extent(axis) - sep * ((track_count - 1) as f64)).max(0.0);
-
-            let (children, cur_weights) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Grid {
-                    row_weights,
-                    col_weights,
-                    children,
-                    ..
-                }) => {
-                    let w = match axis {
-                        Axis::Horizontal => {
-                            if col_weights.len() == track_count {
-                                col_weights.clone()
-                            } else {
-                                vec![1.0; track_count]
-                            }
-                        }
-                        Axis::Vertical => {
-                            if row_weights.len() == track_count {
-                                row_weights.clone()
-                            } else {
-                                vec![1.0; track_count]
-                            }
-                        }
-                    };
-                    (children.clone(), w)
-                }
+            let children = match tree.nodes.get(&node).map(|n| &n.kind) {
+                Some(NodeKind::Grid { children, .. }) => children.clone(),
                 _ => return Err(DockError::UnknownSplitter(splitter)),
             };
 
@@ -841,17 +794,7 @@ fn apply_splitter_delta_on_layout(
                 Axis::Horizontal => (col_mins, col_maxs),
                 Axis::Vertical => (row_mins, row_maxs),
             };
-            let (mut extents, infeasible) = crate::layout::solve_track_extents(
-                avail,
-                &cur_weights,
-                &mins,
-                &maxs,
-                None,
-                config.overflow_policy,
-            );
-            if infeasible {
-                return Ok(false);
-            }
+            let mut extents = solved_grid_extents(layout, node, axis, track_count);
             let old_extents = extents.clone();
             let applied = redistribute_tracks(
                 &mut extents,
@@ -1098,7 +1041,7 @@ fn adjust_touching_descendant(
                 }
                 return;
             }
-            let sep = config.splitter_thickness.max(0.0);
+            let sep = config.nominal_separator();
             let total_sep = sep * ((visible_indices.len() - 1) as f64);
             let old_avail = (old_extent - total_sep).max(1.0);
             let mut vis_extents: Vec<f64> = visible_indices
@@ -1171,12 +1114,7 @@ fn adjust_touching_descendant(
                 }
             }
         }
-        NodeKind::Grid {
-            row_weights,
-            col_weights,
-            children,
-            ..
-        } => {
+        NodeKind::Grid { children, .. } => {
             let Some(resolved) = find_layout_grid_shape(layout, node_id) else {
                 return;
             };
@@ -1202,44 +1140,7 @@ fn adjust_touching_descendant(
                 }
                 return;
             }
-            let sep = config.splitter_thickness.max(0.0);
-            let old_avail = (old_extent - sep * ((track_count - 1) as f64)).max(1.0);
-            let weights = match axis {
-                Axis::Horizontal => {
-                    if col_weights.len() == track_count {
-                        col_weights
-                    } else {
-                        vec![1.0; track_count]
-                    }
-                }
-                Axis::Vertical => {
-                    if row_weights.len() == track_count {
-                        row_weights
-                    } else {
-                        vec![1.0; track_count]
-                    }
-                }
-            };
-            let weight_sum = scaled_sum(weights.iter().copied());
-            let mut track_extents: Vec<f64> = weights
-                .iter()
-                .map(|&w| old_avail * weight_share(w, weight_sum, track_count))
-                .collect();
-            // Refine track extents from solved cell bounds where present.
-            for (ci, cid) in children.iter().enumerate() {
-                let r = ci / resolved.columns;
-                let c = ci % resolved.columns;
-                if r >= resolved.rows {
-                    break;
-                }
-                if let Some(cell_rect) = layout.node_bounds(*cid) {
-                    let t = match axis {
-                        Axis::Horizontal => c,
-                        Axis::Vertical => r,
-                    };
-                    track_extents[t] = cell_rect.axis_extent(axis);
-                }
-            }
+            let mut track_extents = solved_grid_extents(layout, node_id, axis, track_count);
             let edge_t = if from_end { track_count - 1 } else { 0 };
             let delta = new_extent - old_extent;
             if track_extents[edge_t] + delta > 1.0 {
@@ -1727,28 +1628,27 @@ pub(crate) fn apply_edge_dock_resize(
         DockSide::Top => pointer.y() - origin.y(),
         DockSide::Bottom => origin.y() - pointer.y(),
     };
-    let base_extent = if started_open {
-        initial_displayed_extent
-    } else {
-        dock.collapsed_strip_extent
-    };
-    let raw_extent = base_extent + signed_delta;
+    let raw_extent = initial_displayed_extent + signed_delta;
     let can_toggle = dock.collapsible && policy.allow_edge_dock_toggle;
-    let open = if can_toggle {
+    let open = if signed_delta == 0.0 {
+        started_open
+    } else if can_toggle {
         let collapse_midpoint = f64::midpoint(dock.min_size, dock.collapsed_strip_extent);
         let snap_threshold = collapse_midpoint.max(config.edge_dock_collapse_threshold);
         raw_extent >= snap_threshold
     } else {
         dock.open
     };
-    let extent = if open {
+    let extent = if signed_delta == 0.0 {
+        initial_stored_size
+    } else if open {
         let requested = raw_extent.clamp(dock.min_size, dock.max_size.unwrap_or(f64::MAX));
         let budget = solve_edge_dock_budget(
             tree,
             policy,
             config,
             surface,
-            surface_bounds,
+            surface_bounds.inset(config.surface_padding)?,
             direction,
             metrics,
             &BTreeMap::new(),

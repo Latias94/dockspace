@@ -1018,6 +1018,7 @@ proptest! {
                                 None
                             };
                             let update = DragUpdate {
+                                over_own_chrome: false,
                                 surface: Some(MAIN_SURFACE),
                                 local_pos: LogicalPoint::new(tx, ty).ok(),
                                 surface_bounds: Some(bounds),
@@ -1261,6 +1262,7 @@ proptest! {
                                     .is_ok()
                                 {
                                     let update = DragUpdate {
+                                        over_own_chrome: false,
                                         surface: Some(MAIN_SURFACE),
                                         local_pos: LogicalPoint::new(tx, ty).ok(),
                                         surface_bounds: Some(bounds),
