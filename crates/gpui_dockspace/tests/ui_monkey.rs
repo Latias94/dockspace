@@ -2017,11 +2017,14 @@ fn discover(work: &Workbench<'_>) -> Actions {
             }
         }
         for edge in floating.resize_edges.iter().filter(|edge| edge.operable) {
+            let Some(visible) = edge.hit_bounds.intersect(floating.clip_bounds) else {
+                continue;
+            };
             let precedence = floating
                 .resize_edges
                 .iter()
                 .take_while(|candidate| candidate.edge != edge.edge);
-            if let Some(at) = frame.point_at(floating.root, edge.hit_bounds, |at| {
+            if let Some(at) = frame.point_at(floating.root, visible, |at| {
                 !precedence
                     .clone()
                     .any(|candidate| candidate.operable && candidate.hit_bounds.contains(at))

@@ -591,7 +591,11 @@ impl<'a> Frame<'a> {
                     && !occluding.clone().any(|f| {
                         self.bounds(f.clip_bounds).contains(pos)
                             || f.resize_edges.iter().any(|edge| {
-                                edge.operable && self.bounds(edge.hit_bounds).contains(pos)
+                                edge.operable
+                                    && edge
+                                        .hit_bounds
+                                        .intersect(f.clip_bounds)
+                                        .is_some_and(|visible| self.bounds(visible).contains(pos))
                             })
                     })
             })
@@ -708,10 +712,13 @@ impl<'a> Frame<'a> {
     fn title(&self, frame: &SolvedFloating) -> Option<Point<Pixels>> {
         let handle = self.title_grip(frame)?;
         self.exposed(handle, SurfaceHitOwner::Floating(frame.id), |pos| {
-            !frame
-                .resize_edges
-                .iter()
-                .any(|edge| edge.operable && self.bounds(edge.hit_bounds).contains(&pos))
+            !frame.resize_edges.iter().any(|edge| {
+                edge.operable
+                    && edge
+                        .hit_bounds
+                        .intersect(frame.clip_bounds)
+                        .is_some_and(|visible| self.bounds(visible).contains(&pos))
+            })
         })
     }
 
@@ -1680,31 +1687,51 @@ mod monkey {
     }
 
     impl Frame<'_> {
-        fn layout_trees(&self) -> impl Iterator<Item = (SurfaceHitOwner, &SolvedTree)> {
+        fn layout_trees(
+            &self,
+        ) -> impl Iterator<Item = (SurfaceHitOwner, LogicalRect, &SolvedTree)> {
             self.layout
                 .main
                 .iter()
-                .map(|tree| (SurfaceHitOwner::Main, tree))
-                .chain(
-                    self.layout
-                        .edge_docks
-                        .iter()
-                        .filter_map(|dock| Some((self.owner(dock.root), dock.tree.as_ref()?))),
-                )
+                .map(|tree| (SurfaceHitOwner::Main, self.layout.main_bounds, tree))
+                .chain(self.layout.edge_docks.iter().filter_map(|dock| {
+                    Some((self.owner(dock.root), dock.bounds, dock.tree.as_ref()?))
+                }))
                 .chain(
                     self.layout
                         .contained
                         .iter()
-                        .map(|f| (SurfaceHitOwner::Floating(f.id), &f.tree)),
+                        .map(|f| (SurfaceHitOwner::Floating(f.id), f.clip_bounds, &f.tree)),
                 )
+        }
+
+        fn on_float_edge(&self, owner: SurfaceHitOwner, pos: Point<Pixels>) -> bool {
+            let SurfaceHitOwner::Floating(id) = owner else {
+                return false;
+            };
+            self.layout
+                .contained
+                .iter()
+                .find(|frame| frame.id == id)
+                .is_some_and(|frame| {
+                    frame.resize_edges.iter().any(|slot| {
+                        slot.operable
+                            && slot
+                                .hit_bounds
+                                .intersect(frame.clip_bounds)
+                                .is_some_and(|visible| self.bounds(visible).contains(&pos))
+                    })
+                })
         }
 
         fn resize_hits(&self) -> Vec<ResizeHit> {
             let mut hits = Vec::new();
-            for (owner, tree) in self.layout_trees() {
+            for (owner, clip, tree) in self.layout_trees() {
                 for junction in tree.junctions.iter().filter(|j| j.operable) {
-                    if let Some(pos) =
-                        self.exposed(self.bounds(junction.hit_bounds), owner, |_| true)
+                    if let Some(visible) = junction.hit_bounds.intersect(clip)
+                        && let Some(pos) = self.exposed(self.bounds(visible), owner, |pos| {
+                            !self.on_float_edge(owner, pos)
+                        })
                     {
                         hits.push(ResizeHit {
                             target: ActiveResizeTarget::Junction(junction.id.clone()),
@@ -1715,12 +1742,15 @@ mod monkey {
                     }
                 }
                 for splitter in tree.splitters.iter().filter(|s| s.operable) {
-                    if let Some(pos) =
-                        self.exposed(self.bounds(splitter.hit_bounds), owner, |pos| {
-                            !tree
-                                .junctions
-                                .iter()
-                                .any(|j| j.operable && self.bounds(j.hit_bounds).contains(&pos))
+                    if let Some(visible) = splitter.hit_bounds.intersect(clip)
+                        && let Some(pos) = self.exposed(self.bounds(visible), owner, |pos| {
+                            !self.on_float_edge(owner, pos)
+                                && !tree.junctions.iter().any(|j| {
+                                    j.operable
+                                        && j.hit_bounds
+                                            .intersect(clip)
+                                            .is_some_and(|j_vis| self.bounds(j_vis).contains(&pos))
+                                })
                         })
                     {
                         let delta = match splitter.axis {
@@ -1750,11 +1780,13 @@ mod monkey {
                     });
                 }
                 for slot in frame.resize_edges.iter().filter(|slot| slot.operable) {
-                    if let Some(pos) = self.exposed(
-                        self.bounds(slot.hit_bounds),
-                        SurfaceHitOwner::Floating(frame.id),
-                        |_| true,
-                    ) {
+                    if let Some(visible) = slot.hit_bounds.intersect(frame.clip_bounds)
+                        && let Some(pos) = self.exposed(
+                            self.bounds(visible),
+                            SurfaceHitOwner::Floating(frame.id),
+                            |_| true,
+                        )
+                    {
                         hits.push(ResizeHit {
                             target: target.clone(),
                             pos,
