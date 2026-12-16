@@ -1,9 +1,12 @@
 use dockspace::{
-    DragSource, DropGuideCluster, FloatingId, GuideClusterScope, LayoutDirection, LogicalPoint,
-    LogicalRect, NodeId, SolvedOverlay, SurfaceLayout, TabGapIndicator, TabKey,
+    DragHoverState, DragSource, DropGuideCluster, GuideClusterScope, LayoutDirection, LogicalPoint,
+    LogicalRect, NodeId, SolvedOverlay, SurfaceHitOwner, SurfaceLayout, TabGapIndicator, TabKey,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
+use gpui::{
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    TextRun, div, px,
+};
 
 use super::{GuideHit, Painter, one_line};
 use crate::DockIcon;
@@ -12,13 +15,13 @@ impl Painter<'_> {
     pub(super) fn layer_overlays(
         &mut self,
         layout: &SurfaceLayout,
-        floating: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         clip: LogicalRect,
     ) {
         let Some(overlay) = layout
             .overlay
             .as_ref()
-            .filter(|overlay| overlay.target_floating == floating)
+            .filter(|overlay| overlay.target_owner == Some(owner))
         else {
             return;
         };
@@ -28,11 +31,20 @@ impl Painter<'_> {
         for cluster in &overlay.guide_clusters {
             if let GuideClusterScope::LocalNode(node) = cluster.scope {
                 let blockers = self.nested_guide_blockers(layout, node);
-                self.guide_cluster(cluster, clip, floating, &blockers);
+                self.guide_cluster(cluster, clip, owner, &blockers);
+            } else {
+                // Never offer a partially obscured outer pill. The dragged root is
+                // omitted from composition, just as it is from core hit testing.
+                let dragging = self.workspace.read(self.cx).core.active_drag_source();
+                let islands =
+                    super::visible_drawers(layout, dragging, true).map(|dock| dock.bounds);
+                let frames = super::visible_floats(layout, dragging).map(|frame| frame.clip_bounds);
+                let blockers: Vec<_> = islands.chain(frames).collect();
+                self.guide_cluster(cluster, clip, owner, &blockers);
             }
         }
         if let Some(gap) = overlay.tab_gap {
-            self.tab_caret(gap, floating, clip);
+            self.tab_caret(gap, owner, clip);
         }
     }
 
@@ -40,11 +52,12 @@ impl Painter<'_> {
         let Some(overlay) = &layout.overlay else {
             return;
         };
-        let plane = layout.bounds;
+        let plane = layout.padded_bounds;
         let theme = self.theme;
         let ws = self.workspace.read(self.cx);
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
+        let state = ws.core.active_drag_hover_state();
         let pointer = ws.drag_pointer(self.stamp);
         let docking_with_shift = ws.docking_with_shift();
         if let Some(bounds) = overlay.floating_preview {
@@ -57,29 +70,21 @@ impl Painter<'_> {
             );
             self.draw(frame, bounds, plane);
         }
-        // A floating drop plane takes precedence over the main root at the same point.
-        let outer_blockers: Vec<_> = layout
-            .contained
-            .iter()
-            .filter(|frame| {
-                self.frame
-                    .planes
-                    .iter()
-                    .any(|plane| plane.floating == Some(frame.id))
-            })
-            .map(|frame| frame.clip_bounds)
-            .collect();
-        for cluster in &overlay.guide_clusters {
-            if !matches!(cluster.scope, GuideClusterScope::LocalNode(_)) {
-                self.guide_cluster(cluster, plane, None, &outer_blockers);
-            }
-        }
         if let Some((at, modifiers)) = pointer.filter(|_| shows_drag_pill(overlay)) {
             let dragging_group = matches!(
                 source,
                 Some(DragSource::Tabs(_) | DragSource::Root(_) | DragSource::Floating(_))
             );
-            let invalid = !overlay.drop_allowed;
+            let invalid = match state {
+                Some(DragHoverState::PolicyRejected) => true,
+                Some(DragHoverState::Target) => false,
+                Some(
+                    DragHoverState::OwnChrome
+                    | DragHoverState::ForeignWindow
+                    | DragHoverState::OutsideWorkspace,
+                ) => return,
+                None => !overlay.drop_allowed,
+            };
             let label = if invalid {
                 Some(self.labels.drop_not_allowed.clone())
             } else if dragging_group {
@@ -112,7 +117,7 @@ impl Painter<'_> {
         &mut self,
         cluster: &DropGuideCluster,
         clip: LogicalRect,
-        floating: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         blockers: &[LogicalRect],
     ) {
         let theme = self.theme;
@@ -143,7 +148,7 @@ impl Painter<'_> {
             if button.enabled
                 && let Some(bounds) = button.bounds.intersect(clip)
             {
-                self.frame.guides.push(GuideHit { bounds, floating });
+                self.frame.guides.push(GuideHit { bounds, owner });
             }
             self.draw(
                 self.skin.render_drop_guide(button, cluster.scope, theme),
@@ -204,12 +209,12 @@ impl Painter<'_> {
             .collect()
     }
 
-    fn tab_caret(&mut self, gap: TabGapIndicator, floating: Option<FloatingId>, clip: LogicalRect) {
+    fn tab_caret(&mut self, gap: TabGapIndicator, owner: SurfaceHitOwner, clip: LogicalRect) {
         let Some(bar) = self
             .frame
             .tabs
             .iter()
-            .find(|bar| bar.node == gap.tabs_node && bar.floating == floating)
+            .find(|bar| bar.node == gap.tabs_node && bar.owner == owner)
         else {
             return;
         };
@@ -361,7 +366,10 @@ impl Painter<'_> {
             .bg(theme.chrome.opacity(0.98))
             .text_color(color)
             .text_size(font_size)
-            .when(invalid, |el| el.child(DockIcon::Ban.render(color)))
+            .when(invalid, |el| {
+                el.debug_selector(|| "dock-drop-rejected".into())
+                    .child(DockIcon::Ban.render(color))
+            })
             .child(div().min_w_0().truncate().child(label))
             .when_some(hint, |el, hint| {
                 el.child(

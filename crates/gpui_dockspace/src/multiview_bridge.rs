@@ -1289,7 +1289,7 @@ pub(crate) fn sample_desktop(
     current: &Window,
     cx: &mut App,
 ) -> Option<DesktopDragInput> {
-    use dockspace::{LogicalPoint, LogicalRect, ScaleFactor, ViewportSnapshot};
+    use dockspace::{LogicalRect, ScaleFactor, ViewportSnapshot};
     use dockspace_os::{
         NativeWindowKey, desktop_cursor_position, window_at_desktop_point, window_client_origin,
         window_outer_bounds,
@@ -1353,7 +1353,12 @@ pub(crate) fn sample_desktop(
         let Ok(scale_factor) = ScaleFactor::new(f64::from(scale)) else {
             continue;
         };
-        let unit = if logical { 1.0 } else { scale_factor.get() };
+        let desktop_unit_scale = if logical {
+            ScaleFactor::new(1.0).ok()?
+        } else {
+            scale_factor
+        };
+        let unit = desktop_unit_scale.get();
         let size = frame.bounds.size;
         let offset = frame.bounds.origin;
         let (w, h) = (f64::from(size.width), f64::from(size.height));
@@ -1368,30 +1373,25 @@ pub(crate) fn sample_desktop(
         ) {
             snapshots.push((
                 key,
-                unit,
-                ViewportSnapshot {
-                    surface: stamp.surface,
-                    outer_bounds: outer,
+                ViewportSnapshot::from_element_bounds(
+                    stamp.surface,
+                    outer,
                     client_bounds,
                     logical_bounds,
+                    desktop_unit_scale,
                     scale_factor,
-                    is_focused: active,
-                },
+                    active,
+                ),
             ));
         }
     }
     let top = window_at_desktop_point(cursor, &excluded);
     let hovered = snapshots
         .iter()
-        .find(|(key, _, viewport)| Some(*key) == top && viewport.client_bounds.contains(cursor));
-    let hovered_surface = hovered.map(|(_, _, viewport)| viewport.surface);
-    let hovered_local_pos = hovered.and_then(|(_, unit, viewport)| {
-        LogicalPoint::new(
-            (cursor.x() - viewport.client_bounds.x()) / unit,
-            (cursor.y() - viewport.client_bounds.y()) / unit,
-        )
-        .ok()
-    });
+        .find(|(key, viewport)| Some(*key) == top && viewport.contains_desktop_point(cursor));
+    let hovered_surface = hovered.map(|(_, viewport)| viewport.surface);
+    let hovered_local_pos =
+        hovered.and_then(|(_, viewport)| viewport.desktop_to_local(cursor).ok());
     let own_window = top.is_some_and(|key| own.contains(&key));
     Some(DesktopDragInput {
         cursor,
@@ -1402,7 +1402,7 @@ pub(crate) fn sample_desktop(
         monitors,
         viewports: snapshots
             .into_iter()
-            .map(|(_, _, viewport)| viewport)
+            .map(|(_, viewport)| viewport)
             .collect(),
     })
 }

@@ -113,6 +113,10 @@ pub struct DockSkinLabels {
     pub open_drawer: SharedString,
     /// Collapse an open drawer.
     pub collapse_drawer: SharedString,
+    /// Switch a reserved drawer to an elevated overlay.
+    pub island_drawer: SharedString,
+    /// Reserve space for an overlay drawer.
+    pub dock_drawer: SharedString,
     /// Hint shown in an empty central tabs area.
     pub empty_central: SharedString,
     /// Hint shown on an empty docking surface.
@@ -160,6 +164,8 @@ impl Default for DockSkinLabels {
             tab_list: "All Tabs".into(),
             open_drawer: "Open Drawer".into(),
             collapse_drawer: "Collapse Drawer".into(),
+            island_drawer: "Show as Island".into(),
+            dock_drawer: "Dock Drawer".into(),
             empty_central: "Drop a tab here".into(),
             empty_surface: "Drop a panel here".into(),
             missing_panel: "Panel unavailable".into(),

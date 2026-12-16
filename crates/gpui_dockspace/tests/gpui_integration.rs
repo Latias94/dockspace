@@ -29,6 +29,9 @@ use gpui_dockspace::{
     TabStripConfig,
 };
 
+#[path = "gpui_integration/islands.rs"]
+mod islands;
+
 const A: ItemId = ItemId::const_new::<1>();
 const B: ItemId = ItemId::const_new::<2>();
 const C: ItemId = ItemId::const_new::<3>();
@@ -2675,6 +2678,10 @@ fn internal_occlusion_blocks_drop_preview_release_and_tab_dwell(cx: &mut TestApp
     let from = work.tab(A).center();
     work.press(from);
     work.drag_to(at, Modifiers::none());
+    assert_eq!(
+        work.read(|ws| ws.dockspace().active_drag_hover_state()),
+        Some(dockspace::DragHoverState::OwnChrome)
+    );
     assert!(
         work.layout()
             .overlay

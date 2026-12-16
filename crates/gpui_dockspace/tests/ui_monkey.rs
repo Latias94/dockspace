@@ -13,7 +13,7 @@ use dockspace::{
     DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope, ItemId,
     ItemKeyMap, ItemPolicyRule, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
     MAIN_SURFACE, NodeId, PaneSizing, RootId, SolvedFloating, SolvedTabs, SolvedTree,
-    SurfaceLayout, TabDecl, TabKey,
+    SurfaceHitOwner, SurfaceLayout, TabDecl, TabKey,
 };
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
@@ -827,6 +827,20 @@ fn hit_point(bounds: LogicalRect, accepts: impl Fn(LogicalPoint) -> bool) -> Opt
         .map(pointer)
 }
 
+fn root_owner(layout: &SurfaceLayout, root: RootId) -> SurfaceHitOwner {
+    if let Some(frame) = layout.contained.iter().find(|frame| frame.root == root) {
+        SurfaceHitOwner::Floating(frame.id)
+    } else if let Some(dock) = layout.edge_docks.iter().find(|dock| dock.root == root) {
+        if dock.is_island() {
+            SurfaceHitOwner::IslandEdge(root)
+        } else {
+            SurfaceHitOwner::DockedEdge(root)
+        }
+    } else {
+        SurfaceHitOwner::Main
+    }
+}
+
 impl Frame<'_> {
     fn point_at(
         &self,
@@ -834,19 +848,10 @@ impl Frame<'_> {
         bounds: LogicalRect,
         accepts: impl Fn(LogicalPoint) -> bool,
     ) -> Option<Point<Pixels>> {
-        let owner = self
-            .layout
-            .contained
-            .iter()
-            .find(|frame| frame.root == root);
-        let clip = owner.map_or(self.layout.bounds, |frame| frame.clip_bounds);
-        let visible = bounds.intersect(clip)?;
+        let owner = root_owner(&self.layout, root);
+        let visible = bounds.intersect(self.layout.padded_bounds)?;
         hit_point(visible, |at| {
-            accepts(at)
-                && !self.layout.contained.iter().any(|frame| {
-                    owner.is_none_or(|owner| frame.z_order > owner.z_order)
-                        && frame.clip_bounds.contains(at)
-                })
+            accepts(at) && self.layout.topmost_hit_owner(at) == Some(owner)
         })
     }
 
@@ -954,21 +959,33 @@ impl Frame<'_> {
             };
             let visible = paint.visible()?;
             let at = pointer(button.bounds.center());
-            let target_layer = self.layout.overlay.as_ref()?.target_floating;
-            let covered = matches!(scope, GuideClusterScope::LocalNode(_))
-                && self.layout.contained.iter().any(|float| {
-                    float.clip_bounds.contains(local(at))
+            let target = self.layout.overlay.as_ref()?.target_owner?;
+            // A dragged contained frame is omitted from the painted stack.
+            let front = self
+                .layout
+                .contained
+                .iter()
+                .rev()
+                .find(|frame| {
+                    frame.clip_bounds.contains(local(at))
                         && self
                             .painted
                             .iter()
-                            .any(|paint| title_grip(*paint, float).is_some())
-                        && target_layer.is_none_or(|id| {
-                            self.layout
-                                .contained
-                                .iter()
-                                .any(|target| target.id == id && target.z_order < float.z_order)
+                            .any(|paint| title_grip(*paint, frame).is_some())
+                })
+                .map(|frame| SurfaceHitOwner::Floating(frame.id))
+                .or_else(|| {
+                    self.layout
+                        .edge_docks
+                        .iter()
+                        .find(|dock| {
+                            (dock.open || dock.collapsed_strip_bounds.is_some())
+                                && dock.bounds.contains(local(at))
                         })
-                });
+                        .map(|dock| root_owner(&self.layout, dock.root))
+                })
+                .unwrap_or(SurfaceHitOwner::Main);
+            let covered = front != target;
             (button.enabled && visible.contains(local(at)) && !covered).then_some(GuideHit {
                 scope,
                 button,
@@ -1085,7 +1102,7 @@ fn assert_frame_geometry(layout: &SurfaceLayout, painted: &[Painted], drag: Opti
                     .flat_map(|button| [button.bounds, button.preview_bounds]),
             )
     });
-    for bounds in [layout.bounds, layout.main_bounds]
+    for bounds in [layout.bounds, layout.padded_bounds, layout.main_bounds]
         .into_iter()
         .chain(trees.flat_map(tree_rectangles))
         .chain(drawers)
@@ -1104,7 +1121,7 @@ fn assert_frame_geometry(layout: &SurfaceLayout, painted: &[Painted], drag: Opti
         );
     }
     for floating in &layout.contained {
-        let on_surface = floating.title_bounds.intersect(layout.bounds);
+        let on_surface = floating.title_bounds.intersect(layout.padded_bounds);
         assert!(
             on_surface.is_some(),
             "floating titlebar is off-screen: {floating:?}"
@@ -1251,11 +1268,12 @@ fn assert_ui_invariants(work: &Workbench<'_>, trace: &Trace, drag: Option<DragSo
                     .iter()
                     .find(|floating| floating.root == root)
                     .map_or(solved.bounds, |floating| floating.clip_bounds);
-                bounds.intersect(clip).is_some()
-                    && !solved
-                        .edge_docks
-                        .iter()
-                        .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+                bounds.intersect(clip).is_some_and(|rect| {
+                    !solved.is_rect_fully_occluded_by_upper_layers(rect, root_owner(solved, root))
+                }) && !solved
+                    .edge_docks
+                    .iter()
+                    .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
             };
             let tab = solved
                 .all_tabs()
@@ -1531,6 +1549,42 @@ fn empty_central_anchor_and_protected_items_real_event_journey(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn explorer_island_covers_only_the_overlapping_part_of_the_main_tree(cx: &mut TestAppContext) {
+    Trace::replay(0x15_1A_0D, LayoutDirection::Ltr, |trace| {
+        let mut work = Workbench::new(cx, trace);
+        let original = work.layout().main_bounds;
+        for (icon, island) in [(DockIcon::Float, true), (DockIcon::DockBack, false)] {
+            work.step("Toggle the Explorer overlay from its own header", |work| {
+                let frame = work.frame();
+                let dock = frame
+                    .layout
+                    .edge_docks
+                    .iter()
+                    .find(|dock| dock.side == DockSide::Left)
+                    .unwrap();
+                let at = frame.control(icon, dock.root, dock.bounds).unwrap();
+                work.click(at, MouseButton::Left);
+            });
+            let frame = work.frame();
+            let dock = frame
+                .layout
+                .edge_docks
+                .iter()
+                .find(|dock| dock.side == DockSide::Left)
+                .unwrap();
+            assert_eq!(dock.is_island(), island);
+            if island {
+                assert!(frame.layout.main_bounds.width() > original.width());
+                assert!(frame.point_at(MAIN_ROOT, dock.bounds, |_| true).is_none());
+                assert!(frame.drop_body(frame.central().node).is_some());
+            } else {
+                assert_eq!(frame.layout.main_bounds, original);
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn viewport_resize_shock_overflow_and_menu_keyboard_journey(cx: &mut TestAppContext) {
     Trace::replay(0x0510_C480, LayoutDirection::Ltr, |trace| {
         let mut work = Workbench::new(cx, trace);
@@ -1555,6 +1609,18 @@ fn viewport_resize_shock_overflow_and_menu_keyboard_journey(cx: &mut TestAppCont
         let small = work.layout();
         assert_eq!(small.bounds, rect(0.0, 0.0, 480.0, 320.0));
         assert!(small.auto_collapsed_edge_docks.contains(&DockSide::Left));
+        let rail = small
+            .edge_docks
+            .iter()
+            .find(|dock| dock.side == DockSide::Left)
+            .unwrap();
+        assert!(rail.resize_handle.is_none());
+        work.step("An auto-collapsed rail cannot start a resize", |work| {
+            let at = pointer(rail.collapsed_strip_bounds.unwrap().center());
+            work.down(at, MouseButton::Left, PLAIN);
+            assert!(!work.read(DockWorkspace::has_active_gesture));
+            work.up(at, MouseButton::Left, PLAIN);
+        });
         assert!(work.read(|ws| {
             ws.dockspace()
                 .is_edge_dock_open(MAIN_SURFACE, DockSide::Left)

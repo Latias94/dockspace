@@ -5,10 +5,12 @@ use std::time::Duration;
 use dockspace::{
     ActiveResizeTarget, CloseScope, DockSide, DragSource, DropZone, FloatingId, ItemId,
     LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedEdgeDock, SolvedFloating,
-    SolvedOverlay, SolvedTabs, SolvedTree, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
-    TabMemberInfo,
+    SolvedOverlay, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceId, SurfaceLayout, TabDropSlot,
+    TabKey, TabMemberInfo,
 };
-use dockspace_chrome::{SolvedTabItem, SolvedTabStrip, TabStripHit};
+use dockspace_chrome::{
+    SolvedTabItem, SolvedTabStrip, TabStripDropHit, TabStripHit, effective_close_inset,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, AvailableSpace, Bounds,
@@ -49,17 +51,17 @@ pub(crate) fn local_point(at: Point<Pixels>, origin: Point<Pixels>) -> Option<Lo
 #[derive(Clone)]
 struct DropPlane {
     hitbox: Hitbox,
-    floating: Option<FloatingId>,
+    owner: SurfaceHitOwner,
 }
 
 struct GuideHit {
     bounds: LogicalRect,
-    floating: Option<FloatingId>,
+    owner: SurfaceHitOwner,
 }
 
 pub(crate) struct TabBar {
     pub(crate) node: NodeId,
-    floating: Option<FloatingId>,
+    owner: SurfaceHitOwner,
     pub(crate) clip: LogicalRect,
     hitbox: Hitbox,
     pub(crate) strip: SolvedTabStrip,
@@ -104,37 +106,34 @@ impl FrameGeometry {
         if self
             .guides
             .iter()
-            .any(|guide| guide.floating == plane.floating && guide.bounds.contains(local))
+            .any(|guide| guide.owner == plane.owner && guide.bounds.contains(local))
         {
             return Some(DropHit { tab: None });
         }
         let bar = self.tabs.iter().rev().find(|bar| {
-            bar.floating == plane.floating
+            bar.owner == plane.owner
                 && bar.clip.contains(local)
                 && bar.hitbox.is_hovered_at(at, window)
         });
-        Some(DropHit {
-            tab: bar.map(|bar| {
-                let hovered_tab = match bar.strip.hit_test(local) {
-                    Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key))
-                        if bar
-                            .strip
-                            .tabs
-                            .iter()
-                            .any(|tab| tab.key == key && !tab.selected) =>
-                    {
-                        Some(key)
-                    }
-                    _ => None,
-                };
-                TabDropSlot {
-                    surface: self.surface,
-                    tabs_node: bar.node,
-                    index: bar.strip.drop_index_at(local),
-                    hovered_tab,
-                }
-            }),
-        })
+        let tab = if let Some(bar) = bar {
+            let TabStripDropHit::Gap { index, hovered } = bar.strip.drop_hit_at(local) else {
+                return None;
+            };
+            Some(TabDropSlot {
+                surface: self.surface,
+                tabs_node: bar.node,
+                index,
+                hovered_tab: hovered.filter(|key| {
+                    bar.strip
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.key == *key && !tab.selected)
+                }),
+            })
+        } else {
+            None
+        };
+        Some(DropHit { tab })
     }
 
     fn hovered_tab(
@@ -224,6 +223,7 @@ enum Action {
     ToggleZoom(NodeId),
     Unzoom,
     Drawer(DockSide),
+    DrawerMode(DockSide),
     Menu(MenuKind, LogicalRect),
 }
 
@@ -280,6 +280,9 @@ impl Action {
                 let _ = ws.edit(cx, |core| core.unzoom(stamp.surface));
             }
             Self::Drawer(side) => ws.move_over_drawer(stamp.surface, side, cx),
+            Self::DrawerMode(side) => {
+                let _ = ws.edit(cx, |core| core.toggle_edge_dock_mode(stamp.surface, side));
+            }
             Self::Menu(kind, anchor) => {
                 let was_open = ws
                     .menu
@@ -376,13 +379,13 @@ impl Painter<'_> {
     fn drop_plane(
         &mut self,
         rect: LogicalRect,
-        floating: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         behavior: HitboxBehavior,
     ) -> Hitbox {
         let hitbox = self.hitbox(rect, behavior);
         self.frame.planes.push(DropPlane {
             hitbox: hitbox.clone(),
-            floating,
+            owner,
         });
         hitbox
     }
@@ -405,14 +408,24 @@ impl Painter<'_> {
     fn compose(&mut self, layout: &SurfaceLayout) {
         let plane = layout.bounds;
         // Each layer's drop hitbox goes behind its own panes as well as layers drawn above it.
-        self.drop_plane(plane, None, HitboxBehavior::Normal);
+        let dragging = self.workspace.read(self.cx).core.active_drag_source();
         self.draw(
             div().size_full().bg(self.theme.surface).into_any_element(),
             plane,
             plane,
         );
+        self.drop_plane(plane, SurfaceHitOwner::Main, HitboxBehavior::Normal);
+        for dock in visible_drawers(layout, dragging, false) {
+            self.drawer(dock, layout);
+        }
         if let Some(tree) = &layout.main {
-            self.tree(tree, plane, None, None, layout.overlay.as_ref());
+            self.tree(
+                tree,
+                layout.main_bounds,
+                SurfaceHitOwner::Main,
+                None,
+                layout.overlay.as_ref(),
+            );
         } else {
             self.draw(
                 self.skin
@@ -421,21 +434,17 @@ impl Painter<'_> {
                 plane,
             );
         }
-        for dock in &layout.edge_docks {
-            self.drawer(dock, layout.overlay.as_ref());
+        self.layer_overlays(layout, SurfaceHitOwner::Main, layout.main_bounds);
+        for dock in visible_drawers(layout, dragging, true) {
+            self.drawer(dock, layout);
         }
-        self.layer_overlays(layout, None, plane);
-        let dragging = self.workspace.read(self.cx).core.active_drag_source();
-        for floating in &layout.contained {
-            let own_root = match dragging {
-                Some(DragSource::Floating(id)) => id == floating.id,
-                Some(DragSource::Root(root)) => root == floating.root,
-                _ => false,
-            };
-            if !own_root {
-                self.floating(floating, plane, layout.overlay.as_ref());
-                self.layer_overlays(layout, Some(floating.id), floating.clip_bounds);
-            }
+        for floating in visible_floats(layout, dragging) {
+            self.floating(floating, layout.padded_bounds, layout.overlay.as_ref());
+            self.layer_overlays(
+                layout,
+                SurfaceHitOwner::Floating(floating.id),
+                floating.clip_bounds,
+            );
         }
         if self.frame.tabs.is_empty() {
             let mut buttons = Vec::new();
@@ -476,11 +485,18 @@ impl Painter<'_> {
         &mut self,
         tree: &SolvedTree,
         clip: LogicalRect,
-        floating: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         drawer: Option<&SolvedEdgeDock>,
         overlay: Option<&SolvedOverlay>,
     ) {
+        let config = self.workspace.read(self.cx).core.config();
+        let cards = config.pane_gap > config.splitter_thickness;
         for tabs in &tree.tabs {
+            let clip = if cards {
+                self.card(tabs.bounds, clip, false)
+            } else {
+                clip
+            };
             if tabs.is_central && tabs.selected.is_none() {
                 self.draw(
                     self.skin
@@ -489,9 +505,22 @@ impl Painter<'_> {
                     clip,
                 );
             }
-            self.tabs(tabs, clip, floating, drawer, overlay);
+            self.tabs(tabs, clip, owner, drawer, overlay);
         }
         for pane in &tree.panes {
+            let clip = if cards {
+                if let Some(tabs) = tree
+                    .tabs
+                    .iter()
+                    .find(|tabs| Some(tabs.node) == pane.tabs_node)
+                {
+                    card_clip(tabs.bounds, clip)
+                } else {
+                    self.card(pane.layout_bounds, clip, false)
+                }
+            } else {
+                clip
+            };
             let Some(clip) = pane.clip_bounds.intersect(clip) else {
                 continue;
             };
@@ -547,29 +576,18 @@ impl Painter<'_> {
                 ws.core.active_resize_target() == Some(ActiveResizeTarget::Splitter(splitter.id));
             let hovered = splitter.operable
                 && ws.resize_hovered(self.stamp, &ResizeHover::Splitter(splitter.id));
-            let hit = splitter.hit_bounds;
             let line = splitter.draw_bounds;
-            let visual = match splitter.axis {
-                dockspace::Axis::Horizontal => LogicalRect::new(
-                    line.center().x() - hit.width() * 0.5,
-                    line.y(),
-                    hit.width(),
-                    line.height(),
-                ),
-                dockspace::Axis::Vertical => LogicalRect::new(
-                    line.x(),
-                    line.center().y() - hit.height() * 0.5,
-                    line.width(),
-                    hit.height(),
-                ),
+            if line.width() > 0.0
+                && line.height() > 0.0
+                && let Some(visible) = line.intersect(clip)
+            {
+                self.draw(
+                    self.skin
+                        .render_splitter(splitter.axis, hovered, active, self.theme),
+                    line,
+                    visible,
+                );
             }
-            .unwrap_or(hit);
-            self.draw(
-                self.skin
-                    .render_splitter(splitter.axis, hovered, active, self.theme),
-                visual,
-                clip,
-            );
         }
         for junction in &tree.junctions {
             if junction.operable
@@ -598,10 +616,16 @@ impl Painter<'_> {
         }
     }
 
-    fn drawer(&mut self, dock: &SolvedEdgeDock, overlay: Option<&SolvedOverlay>) {
-        self.drop_plane(dock.bounds, None, HitboxBehavior::BlockMouse);
+    fn drawer(&mut self, dock: &SolvedEdgeDock, layout: &SurfaceLayout) {
+        let owner = drawer_owner(dock);
+        self.drop_plane(dock.bounds, owner, HitboxBehavior::BlockMouse);
+        let clip = if dock.is_island() {
+            self.card(dock.bounds, layout.padded_bounds, true)
+        } else {
+            dock.bounds
+        };
         if let Some(tree) = &dock.tree {
-            self.tree(tree, dock.bounds, None, Some(dock), overlay);
+            self.tree(tree, clip, owner, Some(dock), layout.overlay.as_ref());
         }
         if let Some(strip) = dock.collapsed_strip_bounds {
             let ws = self.workspace.read(self.cx);
@@ -638,9 +662,21 @@ impl Painter<'_> {
                 dock.collapsible && !dock.auto_collapsed,
                 Action::Drawer(dock.side),
             );
-            self.draw(strip_button, strip, strip);
+            self.draw(strip_button, strip, clip);
         }
-        if let Some(handle) = dock.resize_handle {
+        if dock.open
+            && !dock.tree.as_ref().is_some_and(|tree| {
+                tree.tabs.iter().any(|tabs| {
+                    tabs.header_bounds
+                        .is_some_and(|header| header.intersect(clip).is_some())
+                })
+            })
+        {
+            self.drawer_mode_pill(dock, clip);
+        }
+        if !dock.auto_collapsed
+            && let Some(handle) = dock.resize_handle
+        {
             self.resize_hit(ResizeControl::Drawer(dock.side), handle);
             if dock.open {
                 let ws = self.workspace.read(self.cx);
@@ -658,6 +694,58 @@ impl Painter<'_> {
                 );
             }
         }
+        self.layer_overlays(layout, owner, dock.bounds);
+    }
+
+    fn drawer_mode_pill(&mut self, dock: &SolvedEdgeDock, clip: LogicalRect) {
+        let size = CONTROL_WIDTH.min(clip.width()).min(clip.height());
+        let pad = 6.0_f64
+            .min((clip.width() - size) * 0.5)
+            .min((clip.height() - size) * 0.5);
+        let x = if self.direction == LayoutDirection::Rtl {
+            clip.x() + pad
+        } else {
+            clip.max().x() - size - pad
+        };
+        let Ok(rect) = LogicalRect::new(x, clip.y() + pad, size, size) else {
+            return;
+        };
+        let (icon, label, enabled, action) =
+            drawer_mode_control(self.workspace.read(self.cx), dock);
+        self.hitbox(rect, HitboxBehavior::BlockMouse);
+        let button = self.button(
+            format!("drawer-mode-{:?}", dock.side).into(),
+            Some(label),
+            div()
+                .size_full()
+                .rounded_full()
+                .bg(self.theme.chrome)
+                .border_1()
+                .border_color(self.theme.border)
+                .child(self.skin.render_control(icon, enabled, self.theme))
+                .into_any_element(),
+            enabled,
+            action,
+        );
+        self.draw(button, rect, clip);
+    }
+
+    // GPUI's content masks are rectangular. Keep panel backgrounds inside the
+    // rounded rim without changing the panel's layout or splitter hit geometry.
+    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect, elevated: bool) -> LogicalRect {
+        self.draw(
+            div()
+                .size_full()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(self.theme.border)
+                .bg(self.theme.surface)
+                .when(elevated, gpui::Styled::shadow_lg)
+                .into_any_element(),
+            bounds,
+            clip,
+        );
+        card_clip(bounds, clip)
     }
 
     fn floating(
@@ -667,7 +755,11 @@ impl Painter<'_> {
         overlay: Option<&SolvedOverlay>,
     ) {
         let clip = floating.clip_bounds;
-        self.drop_plane(clip, Some(floating.id), HitboxBehavior::BlockMouse);
+        self.drop_plane(
+            clip,
+            SurfaceHitOwner::Floating(floating.id),
+            HitboxBehavior::BlockMouse,
+        );
         self.draw(
             self.skin.render_floating_frame(floating, self.theme),
             floating.outer_bounds,
@@ -754,7 +846,13 @@ impl Painter<'_> {
             (clip.max().y().min(bottom) - clip.y()).max(0.0),
         )
         .unwrap_or(clip);
-        self.tree(&floating.tree, body_clip, Some(floating.id), None, overlay);
+        self.tree(
+            &floating.tree,
+            body_clip,
+            SurfaceHitOwner::Floating(floating.id),
+            None,
+            overlay,
+        );
         let border_width = px(self
             .workspace
             .read(self.cx)
@@ -782,6 +880,58 @@ impl Painter<'_> {
         let hit = self.hitbox(clip, HitboxBehavior::Normal);
         self.painting.floats.push((floating.id, hit));
     }
+}
+
+fn card_clip(bounds: LogicalRect, clip: LogicalRect) -> LogicalRect {
+    bounds
+        .inset(dockspace::EdgeInsets::uniform(2.0))
+        .ok()
+        .and_then(|inner| inner.intersect(clip))
+        .unwrap_or(clip)
+}
+
+fn visible_drawers(
+    layout: &SurfaceLayout,
+    dragging: Option<DragSource>,
+    island: bool,
+) -> impl Iterator<Item = &SolvedEdgeDock> {
+    layout.edge_docks.iter().filter(move |dock| {
+        dock.is_island() == island
+            && (dock.open || dock.collapsed_strip_bounds.is_some())
+            && dragging != Some(DragSource::Root(dock.root))
+    })
+}
+
+fn visible_floats(
+    layout: &SurfaceLayout,
+    dragging: Option<DragSource>,
+) -> impl Iterator<Item = &SolvedFloating> {
+    layout.contained.iter().filter(move |frame| {
+        dragging != Some(DragSource::Floating(frame.id))
+            && dragging != Some(DragSource::Root(frame.root))
+    })
+}
+
+pub(crate) fn drawer_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
+    if dock.is_island() {
+        SurfaceHitOwner::IslandEdge(dock.root)
+    } else {
+        SurfaceHitOwner::DockedEdge(dock.root)
+    }
+}
+
+fn drawer_mode_control(ws: &DockWorkspace, dock: &SolvedEdgeDock) -> Control {
+    let (icon, label) = if dock.is_island() {
+        (DockIcon::DockBack, ws.labels.dock_drawer.clone())
+    } else {
+        (DockIcon::Float, ws.labels.island_drawer.clone())
+    };
+    (
+        icon,
+        label,
+        !ws.core.policy().locked,
+        Action::DrawerMode(dock.side),
+    )
 }
 
 fn floating_panel(floating: &SolvedFloating) -> Option<(NodeId, TabKey)> {
@@ -879,6 +1029,7 @@ struct TabAppearance {
     hovered: bool,
     dragging: bool,
     close_extent: f64,
+    close_inset: f64,
 }
 
 fn tab_title(
@@ -911,7 +1062,7 @@ impl Painter<'_> {
         &mut self,
         tabs: &SolvedTabs,
         clip: LogicalRect,
-        floating: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         drawer: Option<&SolvedEdgeDock>,
         overlay: Option<&SolvedOverlay>,
     ) {
@@ -938,6 +1089,9 @@ impl Painter<'_> {
                 true,
                 Action::Drawer(dock.side),
             ));
+        }
+        if let Some(dock) = drawer {
+            buttons.push(drawer_mode_control(ws, dock));
         }
         if ws.is_pop_out(self.stamp.surface) {
             buttons.push((
@@ -1134,6 +1288,7 @@ impl Painter<'_> {
                     hovered: is_hovered,
                     dragging,
                     close_extent,
+                    close_inset: effective_close_inset(config.tab_horizontal_padding),
                 },
             );
             if previous_inactive && !tab.selected {
@@ -1195,7 +1350,7 @@ impl Painter<'_> {
         let hitbox = self.hitbox(strip_clip, HitboxBehavior::Normal);
         self.frame.tabs.push(TabBar {
             node: tabs.node,
-            floating,
+            owner,
             clip: strip_clip,
             hitbox,
             strip,
@@ -1215,6 +1370,7 @@ impl Painter<'_> {
             hovered,
             dragging,
             close_extent,
+            close_inset: inset,
         } = appearance;
         let stamp = self.stamp;
         let key = tab.key;
@@ -1291,15 +1447,15 @@ impl Painter<'_> {
         };
         let full = tab.full_bounds;
         let x = if self.direction == LayoutDirection::Rtl {
-            full.x() + 4.0
+            full.x() + inset
         } else {
-            full.max().x() - close_extent - 4.0
+            full.max().x() - close_extent - inset
         };
         let Some((bounds, clip)) = LogicalRect::new(
             x,
-            full.y() + 4.0,
+            full.y() + inset,
             close_extent,
-            (full.height() - 8.0).max(0.0),
+            (full.height() - 2.0 * inset).max(0.0),
         )
         .ok()
         .and_then(|bounds| bounds.intersect(slot).map(|clip| (bounds, clip))) else {

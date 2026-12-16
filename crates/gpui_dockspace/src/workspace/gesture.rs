@@ -1,7 +1,8 @@
 use dockspace::{
-    Axis, DockError, DockSide, DragModifiers, DragSource, DragUpdate, ExternalDragPreview,
-    ExternalDropTarget, FloatingId, JunctionId, LogicalPoint, LogicalRect, NodeId, ResizeEdge,
-    SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId, TabDropSlot, TabKey,
+    Axis, DockError, DockSide, DragHoverState, DragModifiers, DragSource, DragUpdate,
+    ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId, LogicalPoint, LogicalRect,
+    NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId, TabDropSlot,
+    TabKey,
 };
 use gpui::{
     App, Context, CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -729,13 +730,14 @@ impl DockWorkspace {
         cx: &mut App,
     ) {
         let sampler = self.desktop_sampler.clone();
-        let mut desktop = if let Some(sampler) = sampler {
+        let desktop = if let Some(sampler) = sampler {
             sampler(window, cx)
         } else {
             sample_desktop(&self.windows, window, cx)
         };
         let desktop_hit = desktop
             .as_ref()
+            .filter(|d| !d.over_foreign_window && !d.over_own_chrome)
             .and_then(|d| d.hovered_surface.zip(d.hovered_local_pos));
         let sample = if let Some((surface, local)) = desktop_hit {
             self.windows.slots.get(&surface).and_then(|slot| {
@@ -755,15 +757,15 @@ impl DockWorkspace {
             None
         };
         let accepted = sample.and_then(|(stamp, at)| self.drag_hover(stamp, at, false, window, cx));
-        if desktop_hit.is_some() && accepted.is_none() {
-            // Internal GPUI overlays are application chrome for desktop targeting purposes.
-            if let Some(desktop) = desktop.as_mut() {
-                desktop.hovered_surface = None;
-                desktop.hovered_local_pos = None;
-                desktop.over_own_chrome = true;
-            }
-        }
-        let update = self.drag_update(accepted, desktop, modifiers, cx);
+        // An occluding GPUI hitbox belongs to this application. A pointer beyond
+        // the local element, without a desktop observation, has left the workspace.
+        let blocked = accepted.is_none()
+            && (desktop_hit.is_some()
+                || (desktop.is_none()
+                    && self
+                        .frame(stamp)
+                        .is_some_and(|frame| frame.bounds.contains(&at))));
+        let update = self.drag_update(accepted, desktop, blocked, modifiers, cx);
         let floatable = self
             .core
             .active_drag_source()
@@ -779,15 +781,21 @@ impl DockWorkspace {
             panels: &self.panels,
             cx,
         };
-        let _ = self.core.update_drag(&update, &metrics);
+        let status = self.core.update_drag(&update, &metrics);
         if !floatable {
             self.core.policy_mut().allow_contained_floating = floating_policy;
             self.core.policy_mut().allow_multiview = multiview_policy;
         }
-        self.hover = accepted.map(|mut hover| {
-            hover.tab = update.tab_slot;
+        self.hover = accepted.and_then(|mut hover| {
+            hover.tab = match status.ok()?.hover_state {
+                DragHoverState::Target => update.tab_slot,
+                DragHoverState::PolicyRejected => None,
+                DragHoverState::OwnChrome
+                | DragHoverState::ForeignWindow
+                | DragHoverState::OutsideWorkspace => return None,
+            };
             hover.modifiers = modifiers;
-            hover
+            Some(hover)
         });
     }
 
@@ -795,6 +803,7 @@ impl DockWorkspace {
         &self,
         hover: Option<DragHover>,
         desktop: Option<dockspace::DesktopDragInput>,
+        blocked: bool,
         modifiers: Modifiers,
         cx: &App,
     ) -> DragUpdate {
@@ -814,6 +823,7 @@ impl DockWorkspace {
                 preserve_group_as_layout_tab: modifiers.alt,
             },
             now: self.now(cx),
+            over_own_chrome: blocked || desktop.as_ref().is_some_and(|d| d.over_own_chrome),
             desktop,
         }
     }
@@ -1085,7 +1095,7 @@ impl DockWorkspace {
             if hover.external {
                 self.core.clear_external_drag();
             } else if self.core.is_dragging() {
-                let update = self.drag_update(None, None, hover.modifiers, cx);
+                let update = self.drag_update(None, None, true, hover.modifiers, cx);
                 let metrics = Metrics {
                     skin: self.skin.as_ref(),
                     panels: &self.panels,
@@ -1098,13 +1108,26 @@ impl DockWorkspace {
     }
 
     pub(crate) fn gesture_cursor(&self, stamp: Stamp) -> Option<CursorStyle> {
-        if self.hover.is_some_and(|hover| hover.stamp == stamp)
+        let hovering = self.hover.filter(|hover| hover.stamp == stamp);
+        if hovering.is_some_and(|hover| hover.external)
             && self
                 .last_layout(stamp.surface)
                 .and_then(|layout| layout.overlay.as_ref())
                 .is_some_and(|overlay| !overlay.drop_allowed)
         {
             return Some(CursorStyle::OperationNotAllowed);
+        }
+        if (hovering.is_some()
+            || matches!(self.gesture, Some(Gesture::Drag(origin)) if origin == stamp))
+            && let Some(state) = self.core.active_drag_hover_state()
+        {
+            return Some(match state {
+                DragHoverState::PolicyRejected | DragHoverState::ForeignWindow => {
+                    CursorStyle::OperationNotAllowed
+                }
+                DragHoverState::OutsideWorkspace => CursorStyle::Arrow,
+                DragHoverState::OwnChrome | DragHoverState::Target => CursorStyle::ClosedHand,
+            });
         }
         match self.gesture.filter(|gesture| gesture.stamp() == stamp)? {
             Gesture::Drag(_) => Some(CursorStyle::ClosedHand),
