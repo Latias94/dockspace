@@ -13,8 +13,8 @@ use dockspace::{
     ActiveResizeTarget, ChromeInsets, ClosePlan, ContainerChromeQuery, DockError, DockEvent,
     DockLayout, DockPolicy, Dockspace, DragModifiers, DragSource, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceId, SurfaceKind, SurfaceLayout,
-    TabDropSlot, TabKey,
+    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, RootId, SolvedEdgeDock, SurfaceHitOwner,
+    SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -119,6 +119,25 @@ pub type SurfaceOpenErrorHandler = Rc<dyn Fn(SurfaceId, String, &mut App)>;
 #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
 type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
 
+pub(crate) fn edge_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
+    if dock.is_island() {
+        SurfaceHitOwner::IslandEdge(dock.root)
+    } else {
+        SurfaceHitOwner::DockedEdge(dock.root)
+    }
+}
+
+pub(crate) fn root_owner(layout: &SurfaceLayout, root: Option<RootId>) -> SurfaceHitOwner {
+    if let Some(frame) = layout.contained.iter().find(|f| Some(f.root) == root) {
+        return SurfaceHitOwner::Floating(frame.id);
+    }
+    layout
+        .edge_docks
+        .iter()
+        .find(|dock| Some(dock.root) == root)
+        .map_or(SurfaceHitOwner::Main, edge_owner)
+}
+
 /// Shared GPUI entity owning a `dockspace` workspace, registered [`DockPanel`](crate::DockPanel) views,
 /// chrome skin, active gestures, and all open OS windows (main + pop-outs).
 pub struct DockWorkspace {
@@ -141,6 +160,7 @@ pub struct DockWorkspace {
     next_surface_instance: u64,
     shutting_down: bool,
     live_preview_mount: Option<LivePreviewMount>,
+    fixed_drawers: Option<(u64, Vec<RootId>)>,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
@@ -158,7 +178,6 @@ pub struct DockWorkspace {
     active_drag_title: SharedString,
     active_drag_modifiers: DragModifiers,
     drag_pointer: Option<(SurfaceId, Point<Pixels>)>,
-    drag_drop_allowed: bool,
     last_pointer_state: Option<(SurfaceInstance, Point<Pixels>)>,
     resize_hover: Option<ResizeHover>,
     close_plan_handler: Option<ClosePlanHandler>,
@@ -263,6 +282,7 @@ impl DockWorkspace {
                 next_surface_instance: 1,
                 shutting_down: false,
                 live_preview_mount: None,
+                fixed_drawers: None,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
                 measured_tab_bars: BTreeMap::new(),
@@ -280,7 +300,6 @@ impl DockWorkspace {
                 active_drag_title: SharedString::default(),
                 active_drag_modifiers: DragModifiers::default(),
                 drag_pointer: None,
-                drag_drop_allowed: true,
                 last_pointer_state: None,
                 resize_hover: None,
                 close_plan_handler: None,
@@ -564,17 +583,8 @@ impl DockWorkspace {
         .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 1.0, 1.0).expect("valid"));
 
         let mut solved = self.solve_surface_frame(surface, logical_bounds, cx)?;
-        if !self.has_active_gesture() && self.recover_floating_titlebars(&solved)? {
-            // The first solve records the new viewport for the core's floating clamp. Paint
-            // the corrected positions in this frame so the titlebars are immediately usable.
-            #[cfg(feature = "motion")]
-            self.dockspace.settle_surface_motion(surface);
-            solved = self.solve_surface_frame(surface, logical_bounds, cx)?;
-            let workspace = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = workspace.update(cx, Self::sync_and_notify);
-            });
-        }
+        // Core already projects titlebars into padded_bounds. Committing that temporary
+        // projection here would overwrite the float's work rect during a window shrink.
         solved
             .contained
             .retain(|frame| !self.is_dragged_floating(frame.id));
@@ -583,6 +593,25 @@ impl DockWorkspace {
             solved.overlay = Some(overlay);
         }
 
+        // SolvedEdgeDock does not expose allow_mode_change. Cache the policy snapshot
+        // once per layout revision, never once per tab or animation frame.
+        let version = self.dockspace.version();
+        if !solved.edge_docks.is_empty()
+            && self
+                .fixed_drawers
+                .as_ref()
+                .is_none_or(|(v, _)| *v != version)
+        {
+            let fixed = self
+                .dockspace
+                .to_layout()
+                .surfaces
+                .into_iter()
+                .flat_map(|surface| surface.edge_docks)
+                .filter_map(|dock| (!dock.allow_mode_change).then_some(dock.root.id))
+                .collect();
+            self.fixed_drawers = Some((version, fixed));
+        }
         self.last_layouts.insert(surface, solved.clone());
         self.prune_focus_for_layout(surface, &solved);
         // Keep scroll handle map pruned to live tab containers across surfaces.
@@ -600,6 +629,24 @@ impl DockWorkspace {
             handler(surface, &solved, element_bounds);
         }
         Ok(solved)
+    }
+
+    pub(crate) fn can_change_edge_mode(&self, root: RootId) -> bool {
+        !self.dockspace.policy().locked
+            && self
+                .fixed_drawers
+                .as_ref()
+                .is_none_or(|(_, fixed)| !fixed.contains(&root))
+    }
+
+    pub(crate) fn hit_owner_at(
+        &self,
+        surface: SurfaceId,
+        position: Point<Pixels>,
+    ) -> Option<SurfaceHitOwner> {
+        let local =
+            crate::multiview_bridge::point_to_logical(position, self.surface_origin(surface)?);
+        self.last_layout(surface)?.topmost_hit_owner(local)
     }
 
     fn solve_surface_frame(
@@ -654,43 +701,6 @@ impl DockWorkspace {
             }
         }
         Ok(solved)
-    }
-
-    fn recover_floating_titlebars(&mut self, frame: &SurfaceLayout) -> Result<bool, DockError> {
-        let viewport = frame.bounds;
-        if !has_focus_area(viewport) {
-            return Ok(false);
-        }
-        let mut changed = false;
-        for floating in &frame.contained {
-            let outer = floating.outer_bounds;
-            let title = floating.title_bounds;
-            if title.width() <= 0.0 || title.height() <= 0.0 {
-                continue;
-            }
-            let grab_width = 32.0_f64.min(title.width()).min(viewport.width() * 0.5);
-            let title_offset = title.max().y() - outer.y();
-            let bottom = (viewport.max().y() - title_offset).max(viewport.y());
-            if (viewport.y()..=bottom).contains(&outer.y())
-                && title
-                    .intersect(viewport)
-                    .is_some_and(|r| r.width() >= grab_width)
-            {
-                continue;
-            }
-            self.dockspace.set_floating_bounds(
-                frame.surface,
-                floating.id,
-                LogicalRect::new(
-                    outer.x(),
-                    outer.y().clamp(viewport.y(), bottom),
-                    outer.width(),
-                    outer.height(),
-                )?,
-            )?;
-            changed |= self.dockspace.floating_bounds(frame.surface, floating.id) != Some(outer);
-        }
-        Ok(changed)
     }
 
     fn surface_logical_bounds(&self, surface: SurfaceId) -> (LogicalRect, Point<Pixels>) {

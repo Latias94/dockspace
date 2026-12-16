@@ -1,6 +1,6 @@
 //! Docking guides, drop previews, and pointer feedback.
 
-use dockspace::{DockSide, GuideClusterScope};
+use dockspace::{DockSide, DragHoverState, GuideClusterScope};
 use gpui::{
     AnyElement, App, AvailableSpace, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, Styled as _, canvas, div, point,
@@ -257,9 +257,14 @@ pub(super) fn render(
 
     // 4. Compact cursor-anchored drag pill showing payload title + live mode hint.
     if let Some(pos) = ctx.pointer_pos
+        && ctx.hover_state != Some(DragHoverState::OwnChrome)
         && (!overlay.drop_allowed || !ctx.drag_title.is_empty())
     {
-        let mode_hint = if !overlay.drop_allowed {
+        let mode_hint = if ctx.hover_state == Some(DragHoverState::ForeignWindow) {
+            "Another window"
+        } else if ctx.hover_state == Some(DragHoverState::OutsideWorkspace) {
+            "Outside workspace"
+        } else if ctx.hover_state == Some(DragHoverState::PolicyRejected) || !overlay.drop_allowed {
             skin.labels.drop_not_allowed.as_ref()
         } else if ctx.drag_modifiers.suppress_docking || overlay.floating_preview.is_some() {
             if !ctx.drag_modifiers.suppress_docking {

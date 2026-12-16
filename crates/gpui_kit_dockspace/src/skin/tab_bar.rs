@@ -97,6 +97,7 @@ pub(super) fn render(
         surface,
         node: node_id,
         dock_back: ctx.can_dock_surface_back,
+        edge_mode: ctx.edge_mode,
         labels: skin.labels.clone(),
     };
     // Keep Kit's keyboard and touch entry points. Mouse menus follow the dock tab
@@ -391,6 +392,15 @@ pub(super) fn render(
         );
     }
 
+    if let Some(edge_mode) = ctx.edge_mode {
+        suffix = suffix.child(super::edge_dock::mode_button(
+            &skin.labels,
+            ctx.workspace.clone(),
+            surface,
+            edge_mode,
+            node_id.get(),
+        ));
+    }
     if let Some((logical_side, physical_side)) = ctx.collapsible_edge_dock {
         let ws_collapse = ctx.workspace.clone();
         let collapse_icon = match physical_side {

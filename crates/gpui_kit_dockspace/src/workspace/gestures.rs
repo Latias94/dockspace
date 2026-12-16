@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use dockspace::{
-    ActiveResizeTarget, Axis, DockSide, DragCommitOutcome, DragModifiers, DragSource, FloatingId,
-    JunctionId, LogicalPoint, NodeId, ResizeEdge, SplitterAdjustment, SplitterId, SurfaceId,
-    TabKey,
+    ActiveResizeTarget, Axis, DockSide, DragCommitOutcome, DragHoverState, DragModifiers,
+    DragSource, FloatingId, JunctionId, LogicalPoint, NodeId, ResizeEdge, SplitterAdjustment,
+    SplitterId, SurfaceId, TabKey,
 };
 use gpui::{Context, CursorStyle, Modifiers, Pixels, Point, SharedString, Window};
 
@@ -331,7 +331,6 @@ impl DockWorkspace {
         self.active_floating_move = None;
         self.active_resize_cursor = None;
         self.drag_pointer = None;
-        self.drag_drop_allowed = true;
         self.last_pointer_state = None;
         self.active_drag_modifiers = DragModifiers::default();
         self.active_drag_title = SharedString::default();
@@ -353,11 +352,13 @@ impl DockWorkspace {
                     .drag_pointer
                     .is_some_and(|(surface, _)| surface == instance.surface))
         {
-            Some(if self.drag_drop_allowed {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::OperationNotAllowed
-            })
+            match self.dockspace.active_drag_hover_state()? {
+                DragHoverState::OwnChrome => None,
+                DragHoverState::Target => Some(CursorStyle::ClosedHand),
+                DragHoverState::PolicyRejected => Some(CursorStyle::OperationNotAllowed),
+                DragHoverState::OutsideWorkspace => Some(CursorStyle::OpenHand),
+                DragHoverState::ForeignWindow => Some(CursorStyle::Arrow),
+            }
         } else if owns_gesture && self.dockspace.is_resizing() {
             self.active_resize_cursor
         } else if self

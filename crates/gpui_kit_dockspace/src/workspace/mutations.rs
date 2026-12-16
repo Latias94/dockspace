@@ -3,8 +3,9 @@
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
 use dockspace::{
-    DockError, DockLayout, DockSide, Dockspace, DragSource, DropZone, EdgeDockSpec, FloatingId,
-    ItemId, LogicalRect, NodeId, PaneSizing, RootId, SolvedTabs, SurfaceId, TabKey, ZoomTarget,
+    DockError, DockLayout, DockSide, Dockspace, DragSource, DropZone, EdgeDockMode, EdgeDockSpec,
+    FloatingId, ItemId, LogicalRect, NodeId, PaneSizing, RootId, SolvedTabs, SurfaceId, TabKey,
+    ZoomTarget,
 };
 use gpui::{App, Context, Entity, SharedString, Window};
 
@@ -391,6 +392,30 @@ impl DockWorkspace {
         self.dockspace.set_edge_dock_size(surface, side, extent)?;
         self.sync_and_notify(cx);
         Ok(())
+    }
+
+    /// Switches between a reserved edge dock and an elevated island on `surface`.
+    pub fn toggle_edge_dock_mode(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        cx: &mut Context<Self>,
+    ) -> Result<EdgeDockMode, DockError> {
+        let resizing = self.dockspace.is_resizing();
+        let mode = self.dockspace.toggle_edge_dock_mode(surface, side)?;
+        if resizing && !self.dockspace.is_resizing() {
+            self.clear_gesture_state();
+        }
+        self.resize_hover = None;
+        self.hovered_tab = None;
+        self.measured_tab_bars.remove(&surface);
+        if let Some(instance) = self.current_surface_instance(surface)
+            && let Some(record) = self.windows.windows.get_mut(&instance)
+        {
+            record.drop_hitboxes.clear();
+        }
+        self.sync_and_notify(cx);
+        Ok(mode)
     }
 
     /// Toggles an edge dock open/closed on `surface`.

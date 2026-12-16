@@ -1,6 +1,9 @@
 //! Tab actions shared by the overflow button and context menu.
 
-use dockspace::{DragSource, DropZone, LayoutDirection, NodeId, SurfaceId, TabKey, ZoomTarget};
+use dockspace::{
+    DockSide, DragSource, DropZone, EdgeDockMode, LayoutDirection, NodeId, SurfaceId, TabKey,
+    ZoomTarget,
+};
 use gpui::{App, Entity, IntoElement, Pixels, Point, Window};
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
@@ -53,6 +56,7 @@ pub(super) struct TabActions {
     pub(super) surface: SurfaceId,
     pub(super) node: NodeId,
     pub(super) dock_back: bool,
+    pub(super) edge_mode: Option<(DockSide, EdgeDockMode)>,
     pub(super) labels: DockSkinLabels,
 }
 
@@ -95,6 +99,7 @@ impl TabActions {
             surface,
             node,
             dock_back,
+            edge_mode,
             labels,
         } = self;
         let (surface, node) = (*surface, *node);
@@ -124,6 +129,19 @@ impl TabActions {
         let dock_back =
             *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
 
+        if let Some((side, mode)) = *edge_mode {
+            let workspace = workspace.clone();
+            let (label, icon) = super::super::edge_dock::mode_action(labels, mode);
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .on_click(move |_, _, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+                        });
+                    }),
+            );
+        }
         if can_split {
             menu = split_tab_actions(menu, workspace, node, key, labels);
         }

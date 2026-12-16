@@ -8,10 +8,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dockspace::{
-    ActiveResizeTarget, CloseScope, DockSide, DragSource, FloatingId, ItemId, JunctionId,
-    LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedFloating, SolvedOverlay, SolvedTree,
-    SplitterId, SurfaceId, SurfaceKind, SurfaceLayout, TabDwellIndicator, TabKey,
+    ActiveResizeTarget, CloseScope, DockSide, DragHoverState, DragSource, FloatingId, ItemId,
+    LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedEdgeDock, SolvedFloating,
+    SolvedOverlay, SolvedTree, SurfaceHitOwner, SurfaceId, SurfaceKind, SurfaceLayout,
+    TabDwellIndicator, TabKey,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
     ElementId, Entity, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
@@ -28,7 +30,8 @@ use crate::skin::{
     TabBarRenderContext, TabSlotRecorder,
 };
 use crate::workspace::{
-    DockWorkspace, FocusOwner, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, tab_close_scope,
+    DockWorkspace, FocusOwner, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, edge_owner,
+    root_owner, tab_close_scope,
 };
 
 /// Zero-frame-lag GPUI element that solves and paints one [`SurfaceId`] of a [`DockWorkspace`].
@@ -132,16 +135,9 @@ struct FloatingHitboxes {
 }
 
 #[derive(Clone)]
-struct OwnedSplitterHitbox {
-    id: SplitterId,
-    floating_owner: Option<FloatingId>,
-    hitbox: Hitbox,
-}
-
-#[derive(Clone)]
-struct OwnedJunctionHitbox {
-    id: JunctionId,
-    floating_owner: Option<FloatingId>,
+struct ResizeHitbox {
+    target: ActiveResizeTarget,
+    owner: SurfaceHitOwner,
     hitbox: Hitbox,
 }
 
@@ -149,7 +145,7 @@ struct OwnedJunctionHitbox {
 struct PaneHitbox {
     node: NodeId,
     focus_scope: FocusHandle,
-    floating_owner: Option<FloatingId>,
+    owner: SurfaceHitOwner,
     hitbox: Hitbox,
 }
 
@@ -169,12 +165,12 @@ struct SurfaceChrome {
     resize_hover: Option<ActiveResizeTarget>,
     active_resize: Option<ActiveResizeTarget>,
     floating_border_width: Pixels,
+    wide_gutters: bool,
 }
 
 #[derive(Default)]
 struct TreeGeometry {
-    splitters: Vec<OwnedSplitterHitbox>,
-    junctions: Vec<OwnedJunctionHitbox>,
+    resize: Vec<ResizeHitbox>,
     panes: Vec<PaneHitbox>,
     tab_bars: Vec<MeasuredTabBar>,
 }
@@ -202,21 +198,19 @@ impl Layers {
         &mut self,
         context: &OverlayRenderContext<'_>,
         layout: &SurfaceLayout,
-        floating: Option<&SolvedFloating>,
+        (owner, rect): (SurfaceHitOwner, LogicalRect),
         skin: &dyn DockChromeSkin,
         window: &mut Window,
         cx: &mut App,
     ) {
         let bounds = context.surface_bounds;
-        let owner = floating.map(|frame| frame.id);
-        let clip = floating.map_or(bounds, |frame| {
-            logical_to_bounds(frame.clip_bounds, bounds.origin)
-        });
+        let clip = logical_to_bounds(rect, bounds.origin);
         let overlay = context.overlay;
-        if overlay.target_floating == owner && overlay.drop_preview.is_some() {
+        if overlay.target_owner == Some(owner) && overlay.drop_preview.is_some() {
             let preview = SolvedOverlay {
                 drop_preview: overlay.drop_preview,
-                target_floating: owner,
+                target_owner: Some(owner),
+                target_floating: overlay.target_floating,
                 is_external_drag: overlay.is_external_drag,
                 drop_allowed: overlay.drop_allowed,
                 ..SolvedOverlay::default()
@@ -235,17 +229,12 @@ impl Layers {
         let guide_clusters: Vec<_> = overlay
             .guide_clusters
             .iter()
-            .filter(|cluster| {
-                owner
-                    == layout
-                        .contained
-                        .iter()
-                        .find(|frame| cluster.root == Some(frame.root))
-                        .map(|frame| frame.id)
-            })
+            .filter(|cluster| root_owner(layout, cluster.root) == owner)
             .cloned()
             .collect();
-        let tab_gap = overlay.tab_gap.filter(|_| overlay.target_floating == owner);
+        let tab_gap = overlay
+            .tab_gap
+            .filter(|_| overlay.target_owner == Some(owner));
         if guide_clusters.is_empty() && tab_gap.is_none() {
             return;
         }
@@ -253,13 +242,14 @@ impl Layers {
             self.geometry
                 .tab_bars
                 .iter()
-                .find(|bar| bar.node == gap.tabs_node)
+                .find(|bar| bar.owner == owner && bar.node == gap.tabs_node)
                 .and_then(|bar| bar.measured_gap_x(gap.index))
         });
         let feedback = SolvedOverlay {
             guide_clusters,
             tab_gap,
-            target_floating: owner,
+            target_owner: overlay.target_owner,
+            target_floating: overlay.target_floating,
             is_external_drag: overlay.is_external_drag,
             drop_allowed: overlay.drop_allowed,
             ..SolvedOverlay::default()
@@ -290,9 +280,7 @@ pub struct DockspacePrepaintState {
     instance: Option<SurfaceInstance>,
     drop_hitboxes: Vec<Hitbox>,
     children: Vec<MountedChild>,
-    splitter_hitboxes: Vec<OwnedSplitterHitbox>,
-    junction_hitboxes: Vec<OwnedJunctionHitbox>,
-    edge_handle_hitboxes: Vec<(DockSide, Hitbox)>,
+    resize_hitboxes: Vec<ResizeHitbox>,
     floating_hitboxes: Vec<FloatingHitboxes>,
     pane_hitboxes: Vec<PaneHitbox>,
     needs_animation_frame: bool,
@@ -342,39 +330,31 @@ fn cursor_for_resize_edge(edge: ResizeEdge) -> CursorStyle {
 }
 
 fn resize_target_under_pointer(
-    surface: SurfaceId,
-    junctions: &[OwnedJunctionHitbox],
-    splitters: &[OwnedSplitterHitbox],
-    edges: &[(DockSide, Hitbox)],
+    owner: Option<SurfaceHitOwner>,
+    handles: &[ResizeHitbox],
     hovered: impl Fn(&Hitbox) -> bool,
 ) -> Option<ActiveResizeTarget> {
-    junctions
+    // A drawer grip straddles the root boundary. It wins on either side of that
+    // boundary, unless a higher layer has blocked its GPUI hitbox.
+    handles
         .iter()
-        .rev()
-        .find(|junction| hovered(&junction.hitbox))
-        .map(|junction| ActiveResizeTarget::Junction(junction.id.clone()))
-        .or_else(|| {
-            splitters
-                .iter()
-                .rev()
-                .find(|splitter| hovered(&splitter.hitbox))
-                .map(|splitter| ActiveResizeTarget::Splitter(splitter.id))
+        .filter(|handle| {
+            Some(handle.owner) == owner
+                || matches!(handle.target, ActiveResizeTarget::EdgeDock { .. })
         })
-        .or_else(|| {
-            edges
-                .iter()
-                .find(|(_, hitbox)| hovered(hitbox))
-                .map(|(side, _)| ActiveResizeTarget::EdgeDock {
-                    surface,
-                    side: *side,
-                })
+        .filter(|handle| hovered(&handle.hitbox))
+        .max_by_key(|handle| match handle.target {
+            ActiveResizeTarget::EdgeDock { .. } => 2,
+            ActiveResizeTarget::Junction(_) => 1,
+            _ => 0,
         })
+        .map(|handle| handle.target.clone())
 }
 
 fn build_tree_layers(
     chrome: &SurfaceChrome,
-    floating_owner: Option<FloatingId>,
-    collapsible_edge_dock: Option<(DockSide, DockSide)>,
+    owner: SurfaceHitOwner,
+    dock: Option<&SolvedEdgeDock>,
     tree: &SolvedTree,
     layers: &mut Layers,
     window: &mut Window,
@@ -382,12 +362,14 @@ fn build_tree_layers(
 ) {
     let origin = chrome.bounds.origin;
     let skin = &chrome.skin;
+    let rounded = chrome.wide_gutters || matches!(owner, SurfaceHitOwner::IslandEdge(_));
 
     // 1. Tabs containers (background + native TabBar headers with real prepaint tab measurement).
     for tabs in &tree.tabs {
         let outer = logical_to_bounds(tabs.bounds, origin);
         let bg = div()
             .size_full()
+            .when(rounded, |el| el.rounded(cx.theme().radius_lg))
             .bg(cx.theme().background)
             .into_any_element();
         layers.mount(bg, outer, outer, window, cx);
@@ -413,9 +395,12 @@ fn build_tree_layers(
             let policy = dockspace.policy();
             let can_dock_surface_back = dockspace.surface_kind(chrome.surface)
                 == Some(SurfaceKind::PopOut)
-                && floating_owner.is_none()
+                && !matches!(owner, SurfaceHitOwner::Floating(_))
                 && !policy.locked
                 && policy.allow_docking;
+            let edge_mode = dock
+                .filter(|d| ws.can_change_edge_mode(d.root))
+                .map(|d| (d.side, d.mode));
             let can_unzoom = dockspace.can_unzoom(chrome.surface);
             let can_zoom_container =
                 can_unzoom || ws.can_zoom_tabs_in_chrome(chrome.surface, tabs.node, cx);
@@ -473,7 +458,10 @@ fn build_tree_layers(
                         .hovered_tab_dwell
                         .filter(|dwell| dwell.tabs_node == tabs.node),
                     active_drag_source: chrome.active_drag_source,
-                    collapsible_edge_dock,
+                    collapsible_edge_dock: dock
+                        .filter(|d| d.collapsible)
+                        .map(|d| (d.side, d.physical_side)),
+                    edge_mode,
                     scroll_handle,
                     tab_slot_recorder: recorder.clone(),
                 },
@@ -511,7 +499,7 @@ fn build_tree_layers(
             layers.geometry.tab_bars.push(MeasuredTabBar {
                 node: tabs.node,
                 selected: tabs.selected,
-                floating_owner,
+                owner,
                 header_local: header_rect,
                 suffix_local,
                 tabs: local_tabs,
@@ -543,6 +531,7 @@ fn build_tree_layers(
                 div()
                     .size_full()
                     .bg(cx.theme().background)
+                    .when(rounded, |el| el.rounded(cx.theme().radius_lg))
                     .child(view)
                     .into_any_element()
             }
@@ -566,9 +555,22 @@ fn build_tree_layers(
         layers.geometry.panes.push(PaneHitbox {
             node,
             focus_scope,
-            floating_owner,
+            owner,
             hitbox: window.insert_hitbox(clip_bounds, HitboxBehavior::Normal),
         });
+    }
+
+    if chrome.wide_gutters {
+        for bounds in tree.tabs.iter().map(|tabs| tabs.bounds).chain(
+            tree.panes
+                .iter()
+                .filter(|pane| pane.tabs_node.is_none())
+                .map(|pane| pane.layout_bounds),
+        ) {
+            if dock.is_none_or(|dock| !dock.is_island() || dock.bounds != bounds) {
+                mount_card_border(layers, logical_to_bounds(bounds, origin), window, cx);
+            }
+        }
     }
 
     // 3. Split / Grid dividers.
@@ -581,9 +583,9 @@ fn build_tree_layers(
         layers.mount(el, hit_bounds, hit_bounds, window, cx);
         if sp.operable {
             let hitbox = window.insert_hitbox(hit_bounds, HitboxBehavior::Normal);
-            layers.geometry.splitters.push(OwnedSplitterHitbox {
-                id: sp.id,
-                floating_owner,
+            layers.geometry.resize.push(ResizeHitbox {
+                target,
+                owner,
                 hitbox,
             });
         }
@@ -600,13 +602,145 @@ fn build_tree_layers(
         layers.mount(el, hit_bounds, hit_bounds, window, cx);
         if j.operable {
             let hitbox = window.insert_hitbox(hit_bounds, HitboxBehavior::Normal);
-            layers.geometry.junctions.push(OwnedJunctionHitbox {
-                id: j.id.clone(),
-                floating_owner,
+            layers.geometry.resize.push(ResizeHitbox {
+                target: ActiveResizeTarget::Junction(j.id.clone()),
+                owner,
                 hitbox,
             });
         }
     }
+}
+
+enum SurfaceLayer<'a> {
+    Drawer(&'a SolvedEdgeDock),
+    Main,
+    Floating(&'a SolvedFloating),
+}
+
+fn paint_order(layout: &SurfaceLayout) -> impl Iterator<Item = SurfaceLayer<'_>> {
+    let drawers = |island| {
+        layout
+            .edge_docks
+            .iter()
+            .filter(move |dock| {
+                dock.is_island() == island && (dock.open || dock.collapsed_strip_bounds.is_some())
+            })
+            .map(SurfaceLayer::Drawer)
+    };
+    drawers(false)
+        .chain([SurfaceLayer::Main])
+        .chain(drawers(true))
+        .chain(layout.contained.iter().map(SurfaceLayer::Floating))
+}
+
+fn build_edge_layer(
+    chrome: &SurfaceChrome,
+    dock: &SolvedEdgeDock,
+    layers: &mut Layers,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let origin = chrome.bounds.origin;
+    let bounds = logical_to_bounds(dock.bounds, origin);
+    let owner = edge_owner(dock);
+    if dock.is_island() {
+        let theme = cx.theme();
+        let card = div()
+            .size_full()
+            .rounded(theme.radius_lg)
+            .bg(theme.background)
+            .when(theme.shadow, gpui::Styled::shadow_lg);
+        layers.mount(card.into_any_element(), bounds, chrome.bounds, window, cx);
+    }
+    if let Some(tree) = &dock.tree {
+        build_tree_layers(chrome, owner, Some(dock), tree, layers, window, cx);
+    } else if let Some(strip_rect) = dock.collapsed_strip_bounds {
+        let strip_bounds = logical_to_bounds(strip_rect, origin);
+        let dockspace = chrome.workspace.read(cx).dockspace();
+        let items: Vec<_> = dockspace
+            .items_in_root(dock.root)
+            .into_iter()
+            .filter(|&item| dockspace.is_item_open(item))
+            .collect();
+        let strip = chrome.skin.render_edge_dock_strip(
+            EdgeDockStripContext {
+                workspace: chrome.workspace.clone(),
+                surface: chrome.surface,
+                dock,
+                items: &items,
+                lookup_panel: &|item| chrome.panel_for_chrome(item),
+            },
+            cx,
+        );
+        layers.mount(strip, strip_bounds, strip_bounds, window, cx);
+    }
+    if dock.is_island() {
+        mount_card_border(layers, bounds, window, cx);
+    }
+    if !dock.auto_collapsed
+        && let Some(handle_rect) = dock.resize_handle
+    {
+        let hb_bounds = logical_to_bounds(handle_rect, origin);
+        let target = ActiveResizeTarget::EdgeDock {
+            surface: chrome.surface,
+            side: dock.side,
+        };
+        let hovered = chrome.resize_hover.as_ref() == Some(&target);
+        let active = chrome.active_resize.as_ref() == Some(&target);
+        let handle = chrome
+            .skin
+            .render_edge_dock_handle(dock, hovered, active, cx);
+        layers.mount(handle, hb_bounds, hb_bounds, window, cx);
+        layers.geometry.resize.push(ResizeHitbox {
+            target,
+            owner,
+            hitbox: window.insert_hitbox(hb_bounds, HitboxBehavior::Normal),
+        });
+    }
+    let has_header = dock
+        .tree
+        .as_ref()
+        .is_some_and(|tree| tree.tabs.iter().any(|t| t.header_bounds.is_some()));
+    if !has_header && chrome.workspace.read(cx).can_change_edge_mode(dock.root) {
+        // Keep the switch away from the collapsed strip's expand button and resize grip.
+        let extent = px(24.).min(bounds.size.width).min(bounds.size.height);
+        let margin = if dock.open { px(6.) } else { px(0.) };
+        let x = if dock.physical_side == DockSide::Left && !dock.open {
+            bounds.left()
+        } else {
+            (bounds.right() - margin - extent).max(bounds.left())
+        };
+        let y = if !dock.open && matches!(dock.physical_side, DockSide::Left | DockSide::Right) {
+            bounds.bottom() - extent
+        } else {
+            (bounds.top() + margin).min(bounds.bottom() - extent)
+        };
+        let pill =
+            chrome
+                .skin
+                .render_edge_mode_pill(chrome.workspace.clone(), chrome.surface, dock, cx);
+        layers.mount(
+            pill,
+            Bounds::new(gpui::point(x, y), size(extent, extent)),
+            bounds,
+            window,
+            cx,
+        );
+    }
+}
+
+fn mount_card_border(
+    layers: &mut Layers,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let border = div()
+        .size_full()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(cx.theme().border);
+    layers.mount(border.into_any_element(), bounds, bounds, window, cx);
 }
 
 fn build_floating_layer(
@@ -663,7 +797,7 @@ fn build_floating_layer(
                 }
                 build_tree_layers(
                     &inner_chrome,
-                    Some(floating_id),
+                    SurfaceHitOwner::Floating(floating_id),
                     None,
                     &tree,
                     &mut layers,
@@ -681,8 +815,7 @@ fn build_floating_layer(
     let frame = chrome.skin.render_floating_frame(context, body, cx);
     layers.mount(frame, outer, chrome.bounds, window, cx);
     let geometry = std::mem::take(&mut *geometry.borrow_mut());
-    layers.geometry.splitters.extend(geometry.splitters);
-    layers.geometry.junctions.extend(geometry.junctions);
+    layers.geometry.resize.extend(geometry.resize);
     layers.geometry.panes.extend(geometry.panes);
     layers.geometry.tab_bars.extend(geometry.tab_bars);
 
@@ -785,6 +918,8 @@ impl Element for DockspaceElement {
                     .and_then(|instance| ws.resize_hover(instance))
                     .cloned(),
                 active_resize: ws.dockspace().active_resize_target(),
+                wide_gutters: ws.dockspace().config().pane_gap
+                    > ws.dockspace().config().splitter_thickness,
                 floating_border_width: px(
                     ws.dockspace().config().floating_border_width.max(0.0) as f32
                 ),
@@ -794,7 +929,6 @@ impl Element for DockspaceElement {
 
         let mut drop_hitboxes = Vec::new();
         let mut layers = Layers::default();
-        let mut edge_handle_hitboxes = Vec::new();
         let mut floating_hitboxes = Vec::new();
         let needs_animation_frame = solved.as_ref().is_some_and(|layout| layout.motion_active);
         let origin = bounds.origin;
@@ -806,76 +940,85 @@ impl Element for DockspaceElement {
             drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
             let canvas_bg = div()
                 .size_full()
-                .bg(cx.theme().background)
+                .bg(if chrome.wide_gutters {
+                    cx.theme().background.blend(cx.theme().border.opacity(0.4))
+                } else {
+                    cx.theme().background
+                })
                 .into_any_element();
             layers.mount(canvas_bg, bounds, bounds, window, cx);
 
-            if let Some(main) = &layout.main {
-                build_tree_layers(&chrome, None, None, main, &mut layers, window, cx);
-            } else {
-                let empty_bounds = logical_to_bounds(layout.main_bounds, origin);
-                let empty = skin.render_empty_surface(self.surface, window, cx);
-                layers.mount(empty, empty_bounds, empty_bounds, window, cx);
-            }
+            // Core clears its viewport on non-local samples. Keep only the pointer hint
+            // for outside/foreign drags, never the previous surface's guides or preview.
+            let outside = SolvedOverlay {
+                drop_allowed: false,
+                ..SolvedOverlay::default()
+            };
+            let ws = self.workspace.read(cx);
+            let context = layout
+                .overlay
+                .as_ref()
+                .or_else(|| {
+                    matches!(
+                        ws.dockspace().active_drag_hover_state(),
+                        Some(DragHoverState::ForeignWindow | DragHoverState::OutsideWorkspace)
+                    )
+                    .then_some(&outside)
+                })
+                .map(|overlay| ws.overlay_context(self.surface, bounds, overlay, cx));
 
-            for dock in &layout.edge_docks {
-                if let Some(tree) = &dock.tree {
-                    let collapsible = dock.collapsible.then_some((dock.side, dock.physical_side));
-                    build_tree_layers(&chrome, None, collapsible, tree, &mut layers, window, cx);
-                } else if let Some(strip_rect) = dock.collapsed_strip_bounds {
-                    let strip_bounds = logical_to_bounds(strip_rect, origin);
-                    let dockspace = self.workspace.read(cx).dockspace();
-                    let items: Vec<_> = dockspace
-                        .items_in_root(dock.root)
-                        .into_iter()
-                        .filter(|&item| dockspace.is_item_open(item))
-                        .collect();
-                    let strip = skin.render_edge_dock_strip(
-                        EdgeDockStripContext {
-                            workspace: self.workspace.clone(),
-                            surface: self.surface,
-                            dock,
-                            items: &items,
-                            lookup_panel: &|item| chrome.panel_for_chrome(item),
-                        },
-                        cx,
-                    );
-                    layers.mount(strip, strip_bounds, strip_bounds, window, cx);
-                }
-
-                if let Some(handle_rect) = dock.resize_handle {
-                    let hb_bounds = logical_to_bounds(handle_rect, origin);
-                    let target = ActiveResizeTarget::EdgeDock {
-                        surface: self.surface,
-                        side: dock.side,
-                    };
-                    let hovered = chrome.resize_hover.as_ref() == Some(&target);
-                    let active = chrome.active_resize.as_ref() == Some(&target);
-                    let handle = skin.render_edge_dock_handle(dock, hovered, active, cx);
-                    layers.mount(handle, hb_bounds, hb_bounds, window, cx);
-                    let hitbox = window.insert_hitbox(hb_bounds, HitboxBehavior::Normal);
-                    edge_handle_hitboxes.push((dock.side, hitbox));
-                }
-            }
-
-            let context = layout.overlay.as_ref().map(|overlay| {
-                self.workspace
-                    .read(cx)
-                    .overlay_context(self.surface, bounds, overlay, cx)
-            });
-            if let Some(context) = &context {
-                layers.mount_target_feedback(context, &layout, None, skin.as_ref(), window, cx);
-            }
-
-            for floating in &layout.contained {
-                let hitboxes = build_floating_layer(&chrome, floating, &mut layers, window, cx);
-                drop_hitboxes.push(hitboxes.drop_hitbox.clone());
-                floating_hitboxes.push(hitboxes);
+            for layer in paint_order(&layout) {
+                let target = match layer {
+                    SurfaceLayer::Main => {
+                        if let Some(main) = &layout.main {
+                            build_tree_layers(
+                                &chrome,
+                                SurfaceHitOwner::Main,
+                                None,
+                                main,
+                                &mut layers,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            let empty_bounds = logical_to_bounds(layout.main_bounds, origin);
+                            let empty = skin.render_empty_surface(self.surface, window, cx);
+                            layers.mount(empty, empty_bounds, empty_bounds, window, cx);
+                        }
+                        (SurfaceHitOwner::Main, layout.main_bounds)
+                    }
+                    SurfaceLayer::Drawer(dock) => {
+                        if dock.is_island() {
+                            // The grip also shields the sliver of the main tree outside the card.
+                            if !dock.auto_collapsed
+                                && let Some(handle) = dock.resize_handle
+                            {
+                                window.insert_hitbox(
+                                    logical_to_bounds(handle, origin),
+                                    HitboxBehavior::BlockMouse,
+                                );
+                            }
+                            // Probe above the blocker, below any occluding children or modal.
+                            let clip = logical_to_bounds(dock.bounds, origin);
+                            window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
+                            drop_hitboxes.push(window.insert_hitbox(clip, HitboxBehavior::Normal));
+                        }
+                        build_edge_layer(&chrome, dock, &mut layers, window, cx);
+                        (edge_owner(dock), dock.bounds)
+                    }
+                    SurfaceLayer::Floating(floating) => {
+                        let hitboxes =
+                            build_floating_layer(&chrome, floating, &mut layers, window, cx);
+                        drop_hitboxes.push(hitboxes.drop_hitbox.clone());
+                        floating_hitboxes.push(hitboxes);
+                        (SurfaceHitOwner::Floating(floating.id), floating.clip_bounds)
+                    }
+                };
                 if let Some(context) = &context {
                     layers.mount_target_feedback(
                         context,
                         &layout,
-                        Some(floating),
+                        target,
                         skin.as_ref(),
                         window,
                         cx,
@@ -913,19 +1056,12 @@ impl Element for DockspaceElement {
                 layers.mount(menu, bounds, bounds, window, cx);
             }
         }
-        let TreeGeometry {
-            splitters,
-            junctions,
-            panes,
-            ..
-        } = layers.geometry;
+        let TreeGeometry { resize, panes, .. } = layers.geometry;
         DockspacePrepaintState {
             instance,
             drop_hitboxes,
             children: layers.children,
-            splitter_hitboxes: splitters,
-            junction_hitboxes: junctions,
-            edge_handle_hitboxes,
+            resize_hitboxes: resize,
             floating_hitboxes,
             pane_hitboxes: panes,
             needs_animation_frame,
@@ -1040,10 +1176,10 @@ impl Element for DockspaceElement {
             .is_some_and(|target| {
                 Some(target)
                     != resize_target_under_pointer(
-                        surface,
-                        &prepaint.junction_hitboxes,
-                        &prepaint.splitter_hitboxes,
-                        &prepaint.edge_handle_hitboxes,
+                        self.workspace
+                            .read(cx)
+                            .hit_owner_at(surface, window.mouse_position()),
+                        &prepaint.resize_hitboxes,
                         |hitbox| hitbox.is_hovered(window),
                     )
                     .as_ref()
@@ -1095,9 +1231,7 @@ impl Element for DockspaceElement {
         }
 
         let ws_down = self.workspace.clone();
-        let junctions_down = prepaint.junction_hitboxes.clone();
-        let splitters_down = prepaint.splitter_hitboxes.clone();
-        let edges_down = prepaint.edge_handle_hitboxes.clone();
+        let resize_down = prepaint.resize_hitboxes.clone();
         let floats_down = prepaint.floating_hitboxes.clone();
         let panes_down = prepaint.pane_hitboxes.clone();
         let focus_scope = self.focus_handle.clone();
@@ -1106,6 +1240,7 @@ impl Element for DockspaceElement {
             if !ws_down.read(cx).matches_window(instance, window) {
                 return;
             }
+            let owner = ws_down.read(cx).hit_owner_at(surface, ev.position);
             if phase == DispatchPhase::Capture {
                 if matches!(ev.button, MouseButton::Left | MouseButton::Right) {
                     let front_float = floats_down
@@ -1119,8 +1254,7 @@ impl Element for DockspaceElement {
                         });
                     }
                     if let Some(pane) = panes_down.iter().rev().find(|pane| {
-                        pane.floating_owner == front_float
-                            && pane.hitbox.is_hovered_at(ev.position, window)
+                        Some(pane.owner) == owner && pane.hitbox.is_hovered_at(ev.position, window)
                     }) {
                         ws_down.update(cx, |ws, cx| ws.focus_pane(surface, pane.node, cx));
                         let previous_focus = window.focused(cx);
@@ -1161,88 +1295,29 @@ impl Element for DockspaceElement {
                     }
                 }
                 if fl.frame_hitbox.is_hovered_at(pos, window) {
-                    for j in junctions_down
-                        .iter()
-                        .filter(|j| j.floating_owner == Some(fl.id))
-                    {
-                        if j.hitbox.is_hovered_at(pos, window) {
-                            let jid = j.id.clone();
-                            ws_down.update(cx, |ws, cx| {
-                                if ev.click_count >= 2 {
-                                    ws.equalize_splitters(surface, jid.arms, cx);
-                                } else {
-                                    ws.begin_junction_drag(surface, jid, pos, cx);
-                                }
-                            });
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    for s in splitters_down
-                        .iter()
-                        .filter(|s| s.floating_owner == Some(fl.id))
-                    {
-                        if s.hitbox.is_hovered_at(pos, window) {
-                            let sid = s.id;
-                            ws_down.update(cx, |ws, cx| {
-                                if ev.click_count >= 2 {
-                                    ws.equalize_splitters(surface, [sid], cx);
-                                } else {
-                                    ws.begin_splitter_drag(surface, sid, pos, cx);
-                                }
-                            });
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    // Do NOT call `stop_propagation` so floating titlebar drag/buttons and inner
-                    // widgets handle clicks normally; return so occluded background splitters are skipped!
-                    return;
+                    break;
                 }
             }
-
-            // Background (non-floating) multi-arm junctions win over individual splitters.
-            for j in junctions_down.iter().filter(|j| j.floating_owner.is_none()) {
-                if j.hitbox.is_hovered_at(pos, window) {
-                    let jid = j.id.clone();
-                    ws_down.update(cx, |ws, cx| {
-                        if ev.click_count >= 2 {
-                            ws.equalize_splitters(surface, jid.arms, cx);
-                        } else {
-                            ws.begin_junction_drag(surface, jid, pos, cx);
-                        }
-                    });
-                    cx.stop_propagation();
-                    return;
+            let Some(target) = resize_target_under_pointer(owner, &resize_down, |hitbox| {
+                hitbox.is_hovered_at(pos, window)
+            }) else {
+                return;
+            };
+            ws_down.update(cx, |ws, cx| match target {
+                ActiveResizeTarget::Junction(id) if ev.click_count >= 2 => {
+                    ws.equalize_splitters(surface, id.arms, cx);
                 }
-            }
-
-            // Background split / grid dividers (double-click equalizes neighbors!).
-            for s in splitters_down.iter().filter(|s| s.floating_owner.is_none()) {
-                if s.hitbox.is_hovered_at(pos, window) {
-                    let sid = s.id;
-                    ws_down.update(cx, |ws, cx| {
-                        if ev.click_count >= 2 {
-                            ws.equalize_splitters(surface, [sid], cx);
-                        } else {
-                            ws.begin_splitter_drag(surface, sid, pos, cx);
-                        }
-                    });
-                    cx.stop_propagation();
-                    return;
+                ActiveResizeTarget::Junction(id) => ws.begin_junction_drag(surface, id, pos, cx),
+                ActiveResizeTarget::Splitter(id) if ev.click_count >= 2 => {
+                    ws.equalize_splitters(surface, [id], cx);
                 }
-            }
-
-            // Edge dock resize handles.
-            for (side, hb) in &edges_down {
-                if hb.is_hovered_at(pos, window) {
-                    ws_down.update(cx, |ws, cx| {
-                        ws.begin_edge_dock_drag(surface, *side, pos, cx);
-                    });
-                    cx.stop_propagation();
-                    return;
+                ActiveResizeTarget::Splitter(id) => ws.begin_splitter_drag(surface, id, pos, cx),
+                ActiveResizeTarget::EdgeDock { side, .. } => {
+                    ws.begin_edge_dock_drag(surface, side, pos, cx);
                 }
-            }
+                ActiveResizeTarget::Floating { .. } => unreachable!("handled by frame"),
+            });
+            cx.stop_propagation();
         });
 
         // Capture-phase Scroll & Pinch guards during active drag/resize (prevents underlying canvas scroll/zoom!).
@@ -1273,9 +1348,7 @@ impl Element for DockspaceElement {
         });
 
         let ws_move = self.workspace.clone();
-        let junctions_move = prepaint.junction_hitboxes.clone();
-        let splitters_move = prepaint.splitter_hitboxes.clone();
-        let edges_move = prepaint.edge_handle_hitboxes.clone();
+        let resize_move = prepaint.resize_hitboxes.clone();
         let hitbox_move = prepaint.drop_hitboxes.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture {
@@ -1302,10 +1375,8 @@ impl Element for DockspaceElement {
                 .iter()
                 .any(|hitbox| hitbox.is_hovered_at(pos, window));
             let resize_hover = resize_target_under_pointer(
-                surface,
-                &junctions_move,
-                &splitters_move,
-                &edges_move,
+                ws.hit_owner_at(surface, pos),
+                &resize_move,
                 |hitbox| hitbox.bounds.contains(&pos) && hitbox.is_hovered_at(pos, window),
             );
             ws_move.update(cx, |ws, cx| {

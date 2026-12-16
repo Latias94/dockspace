@@ -5,9 +5,9 @@ use std::time::Duration;
 #[cfg(feature = "native-multiview")]
 use dockspace::SurfaceKind;
 use dockspace::{
-    DesktopDragInput, DockError, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
-    ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope, LogicalPoint,
-    SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
+    DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope,
+    LogicalPoint, SolvedOverlay, SurfaceHitOwner, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
 };
 use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
 
@@ -16,7 +16,7 @@ use crate::multiview_bridge::point_to_logical;
 use crate::multiview_bridge::sample_desktop_drag;
 use crate::skin::OverlayRenderContext;
 
-use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics};
+use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics, root_owner};
 
 impl DockWorkspace {
     /// Updates an external data drag (e.g., dragging a file from a sidebar tree) over `surface`.
@@ -83,7 +83,20 @@ impl DockWorkspace {
         let surface = pointer.instance.surface;
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
-        let slot = self.tab_slot_at(surface, local).or(pointer.tab_slot);
+        // A host-supplied gap must belong to the same visible layer as the pointer.
+        let slot = self
+            .tab_slot_at(surface, local)
+            .or(pointer.tab_slot)
+            .filter(|slot| {
+                let Some(layout) = self.last_layouts.get(&surface) else {
+                    return false;
+                };
+                let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
+                    return false;
+                };
+                slot.surface == surface
+                    && layout.topmost_hit_owner(local) == Some(root_owner(layout, Some(tabs.root)))
+            });
         let metrics = WorkspaceMetrics {
             panels: &self.panels,
             skin: &self.skin,
@@ -161,6 +174,7 @@ impl DockWorkspace {
             return OverlayRenderContext {
                 surface,
                 surface_bounds,
+                hover_state: None,
                 drag_source: None,
                 drag_title: SharedString::default(),
                 pointer_pos: self
@@ -199,6 +213,7 @@ impl DockWorkspace {
         OverlayRenderContext {
             surface,
             surface_bounds,
+            hover_state: self.dockspace.active_drag_hover_state(),
             drag_source: source,
             drag_title: title,
             pointer_pos: pointer,
@@ -224,21 +239,23 @@ impl DockWorkspace {
         let local = point_to_logical(window_pos, origin);
         let mut desktop = self.sample_desktop(window, cx);
         let desktop_target = desktop.as_ref().and_then(|d| {
-            (!d.over_foreign_window)
+            (!d.over_foreign_window && !d.over_own_chrome)
                 .then_some(d.hovered_surface.zip(d.hovered_local_pos))
                 .flatten()
         });
         let desktop_occluded = desktop_target
             .is_some_and(|(target, pos)| !self.surface_is_unoccluded(target, pos, window, cx));
-        let local_target = (!desktop_occluded && surface_unoccluded && desktop.is_none())
-            .then_some((surface, local));
-        let target = if desktop_occluded {
-            // A modal covers this host window. Clear the target and hide any preview.
-            desktop = None;
-            None
-        } else {
-            desktop_target.or(local_target)
-        };
+        if desktop_occluded && let Some(sample) = &mut desktop {
+            sample.hovered_surface = None;
+            sample.hovered_local_pos = None;
+            sample.over_own_chrome = true;
+        }
+        // A captured pointer outside the element is not evidence of modal occlusion.
+        let local_occluded = desktop.is_none() && bounds.contains(local) && !surface_unoccluded;
+        let local_target = (desktop.is_none() && surface_unoccluded).then_some((surface, local));
+        let target = desktop_target
+            .filter(|_| !desktop_occluded)
+            .or(local_target);
         let drag_modifiers = DragModifiers {
             suppress_docking: if self.docking_with_shift {
                 !modifiers.shift
@@ -259,6 +276,7 @@ impl DockWorkspace {
             tab_slot,
             modifiers: drag_modifiers,
             now: self.now(cx),
+            over_own_chrome: local_occluded || desktop_occluded,
             desktop,
         };
         let metrics = WorkspaceMetrics {
@@ -276,11 +294,14 @@ impl DockWorkspace {
         {
             self.auto_scroll_tab_bar_at(surface, tabs_node, pos);
         }
-        self.drag_pointer =
-            target.map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32))));
-        // Wave A reports a target whenever the surface overlay allows the drop. Keeping this
-        // independently of the pill position also covers releasing over occluding host chrome.
-        self.drag_drop_allowed = result.as_ref().is_ok_and(|status| status.target.is_some());
+        self.drag_pointer = match result.as_ref().map(|status| status.hover_state) {
+            Err(_) | Ok(DragHoverState::OwnChrome) => None,
+            Ok(DragHoverState::OutsideWorkspace | DragHoverState::ForeignWindow) => {
+                Some((surface, window_pos - origin))
+            }
+            Ok(_) => target
+                .map(|(surface, pos)| (surface, point(px(pos.x() as f32), px(pos.y() as f32)))),
+        };
         result
     }
 
@@ -429,6 +450,7 @@ impl DockWorkspace {
 
 pub(super) fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &SurfaceLayout) {
     overlay.guide_clusters.retain_mut(|cluster| {
+        let owner = root_owner(layout, cluster.root);
         let covering_frames = layout
             .contained
             .iter()
@@ -444,6 +466,16 @@ pub(super) fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &Surf
         // Moving into the child layout or a higher float changes the drop target's owner.
         cluster.buttons.retain(|button| {
             layout_tab_content.is_none_or(|content| button.bounds.intersect(content).is_none())
+                && (!matches!(
+                    owner,
+                    SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_)
+                ) || layout
+                    .edge_docks
+                    .iter()
+                    .filter(|dock| {
+                        dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some())
+                    })
+                    .all(|dock| button.bounds.intersect(dock.bounds).is_none()))
                 && covering_frames
                     .clone()
                     .all(|frame| button.bounds.intersect(frame.clip_bounds).is_none())

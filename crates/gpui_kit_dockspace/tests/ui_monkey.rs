@@ -12,7 +12,7 @@ use dockspace::{
     DockSide, DockSurface, DragSource, DropZone, EdgeDockSpec, FloatingId, FloatingSpec, GridShape,
     GuideClusterScope, ItemId, ItemPolicyRule, LayoutDirection, LogicalRect, MAIN_ROOT,
     MAIN_SURFACE, NodeId, PaneSizing, RootAllocation, RootId, SolvedFloating, SolvedTabs,
-    SolvedTree, SurfaceLayout, TabDecl, TabKey,
+    SolvedTree, SurfaceHitOwner, SurfaceLayout, TabDecl, TabKey,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ItemKeyMap, SolvedEdgeDock};
@@ -561,7 +561,7 @@ impl<'a> Frame<'a> {
     fn exposed(
         &self,
         bounds: Bounds<Pixels>,
-        owner: Option<FloatingId>,
+        owner: SurfaceHitOwner,
         accepts: impl Fn(Point<Pixels>) -> bool,
     ) -> Option<Point<Pixels>> {
         let clip = bounds.intersect(&self.bounds(self.layout.bounds));
@@ -573,7 +573,7 @@ impl<'a> Frame<'a> {
             .contained
             .iter()
             .rev()
-            .take_while(|f| Some(f.id) != owner);
+            .take_while(|f| SurfaceHitOwner::Floating(f.id) != owner);
         [0.5, 0.2, 0.8]
             .into_iter()
             .flat_map(|y| {
@@ -581,7 +581,13 @@ impl<'a> Frame<'a> {
                     .map(|x| clip.origin + point(clip.size.width * x, clip.size.height * y))
             })
             .find(|pos| {
-                accepts(*pos)
+                let point = dockspace::LogicalPoint::new(
+                    f64::from(pos.x - self.origin.x),
+                    f64::from(pos.y - self.origin.y),
+                )
+                .unwrap();
+                self.layout.topmost_hit_owner(point) == Some(owner)
+                    && accepts(*pos)
                     && !occluding.clone().any(|f| {
                         self.bounds(f.clip_bounds).contains(pos)
                             || f.resize_edges.iter().any(|edge| {
@@ -591,7 +597,20 @@ impl<'a> Frame<'a> {
             })
     }
 
-    fn owner(&self, root: RootId) -> Option<FloatingId> {
+    fn owner(&self, root: RootId) -> SurfaceHitOwner {
+        if let Some(dock) = self.layout.edge_docks.iter().find(|dock| dock.root == root) {
+            if dock.is_island() {
+                SurfaceHitOwner::IslandEdge(root)
+            } else {
+                SurfaceHitOwner::DockedEdge(root)
+            }
+        } else {
+            self.floating_owner(root)
+                .map_or(SurfaceHitOwner::Main, SurfaceHitOwner::Floating)
+        }
+    }
+
+    fn floating_owner(&self, root: RootId) -> Option<FloatingId> {
         self.layout
             .contained
             .iter()
@@ -616,7 +635,7 @@ impl<'a> Frame<'a> {
                     && let Some(label) = self.observed(&("dockspace-tab-drag", uid).into())
                     && let Some(pos) = self.exposed(label.intersect(&measured), owner, |pos| {
                         // An RTL scroll can leave just a sliver of a tab inside the edge grip.
-                        owner.is_some()
+                        matches!(owner, SurfaceHitOwner::Floating(_))
                             || handles
                                 .clone()
                                 .all(|handle| !self.bounds(handle).contains(&pos))
@@ -688,7 +707,7 @@ impl<'a> Frame<'a> {
 
     fn title(&self, frame: &SolvedFloating) -> Option<Point<Pixels>> {
         let handle = self.title_grip(frame)?;
-        self.exposed(handle, Some(frame.id), |pos| {
+        self.exposed(handle, SurfaceHitOwner::Floating(frame.id), |pos| {
             !frame
                 .resize_edges
                 .iter()
@@ -731,11 +750,13 @@ impl<'a> Frame<'a> {
                     let candidate = bounds.center();
                     (candidate.x - center.x).abs() < px(0.75)
                         && (candidate.y - center.y).abs() < px(0.75)
-                }) && let Some(pos) =
-                    self.exposed(bounds.intersect(&clip), floating.map(|f| f.id), |pos| {
-                        solved.contains(&pos)
-                    })
-                {
+                }) && let Some(pos) = self.exposed(
+                    bounds.intersect(&clip),
+                    cluster
+                        .root
+                        .map_or(SurfaceHitOwner::Main, |root| self.owner(root)),
+                    |pos| solved.contains(&pos),
+                ) {
                     hits.push(GuideHit {
                         scope: cluster.scope,
                         zone: button.zone,
@@ -1029,6 +1050,40 @@ fn assert_ui_invariants(ws: &DockWorkspace, window: &Window, cx: &App, approved:
 }
 
 #[gpui_kit::test]
+fn island_mode_excludes_covered_main_tabs_from_live_actions(cx: &mut TestAppContext) {
+    run_workbench(cx, 31, LayoutDirection::Ltr, |ui| {
+        // Cover the entire first tab, including the normally exposed top inset.
+        ui.cx.update(|_, cx| {
+            ui.workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut().config_mut().island_inset = dockspace::EdgeInsets::ZERO;
+                cx.notify();
+            });
+        });
+        let id = ui.frame(|f| f.ws.dockspace().item_location(EXPLORER).unwrap().node.get());
+        for island in [true, false] {
+            ui.step("switch Explorer mode", |ui| {
+                ui.click_control(("dockspace-edge-mode", id));
+            });
+            ui.frame(|f| {
+                let dock = f
+                    .layout
+                    .edge_docks
+                    .iter()
+                    .find(|d| d.side == DockSide::Left)
+                    .unwrap();
+                assert_eq!(dock.is_island(), island);
+                let hits = f.tab_hits();
+                assert!(hits.iter().any(|hit| hit.key == TabKey::Item(EXPLORER)));
+                assert_eq!(
+                    hits.iter().any(|hit| hit.key == TabKey::Item(MAIN_RS)),
+                    !island
+                );
+            });
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn compare_split_real_mouse_drag_split_float_alt_redock_and_merge(cx: &mut TestAppContext) {
     run_workbench(cx, 1, LayoutDirection::Ltr, |ui| {
         let (central, compare, aim) = ui.frame(|f| {
@@ -1118,7 +1173,7 @@ fn compare_split_real_mouse_drag_split_float_alt_redock_and_merge(cx: &mut TestA
                             .is_none(),
                         "the inner strip should not be painted"
                     );
-                    let float = f.floating(f.owner(tabs.root).unwrap());
+                    let float = f.floating(f.floating_owner(tabs.root).unwrap());
                     assert!(f.title(float).is_some());
                 });
             },
@@ -1127,7 +1182,7 @@ fn compare_split_real_mouse_drag_split_float_alt_redock_and_merge(cx: &mut TestA
             "Alt-drag floating titlebar and merge Compare Split into Central",
             |ui| {
                 let (floating, start, aim) = ui.frame(|f| {
-                    let float = f.floating(f.owner(f.compare().0.root).unwrap());
+                    let float = f.floating(f.floating_owner(f.compare().0.root).unwrap());
                     (
                         float.id,
                         f.title(float).expect("floating drag handle"),
@@ -1386,6 +1441,7 @@ fn viewport_resize_shock_collapsed_rail_and_persistence_journey(cx: &mut TestApp
             ui.frame(|f| {
                 for side in [DockSide::Left, DockSide::Bottom] {
                     assert!(f.dock(side).auto_collapsed);
+                    assert!(f.dock(side).resize_handle.is_none());
                     assert!(f.ws.dockspace().is_edge_dock_open(MAIN_SURFACE, side));
                 }
                 assert_ne!(f.floating(PALETTE_FLOAT).outer_bounds, initial_float);
@@ -1624,18 +1680,23 @@ mod monkey {
     }
 
     impl Frame<'_> {
-        fn layout_trees(&self) -> impl Iterator<Item = (Option<FloatingId>, &SolvedTree)> {
+        fn layout_trees(&self) -> impl Iterator<Item = (SurfaceHitOwner, &SolvedTree)> {
             self.layout
                 .main
                 .iter()
+                .map(|tree| (SurfaceHitOwner::Main, tree))
                 .chain(
                     self.layout
                         .edge_docks
                         .iter()
-                        .filter_map(|dock| dock.tree.as_ref()),
+                        .filter_map(|dock| Some((self.owner(dock.root), dock.tree.as_ref()?))),
                 )
-                .map(|tree| (None, tree))
-                .chain(self.layout.contained.iter().map(|f| (Some(f.id), &f.tree)))
+                .chain(
+                    self.layout
+                        .contained
+                        .iter()
+                        .map(|f| (SurfaceHitOwner::Floating(f.id), &f.tree)),
+                )
         }
 
         fn resize_hits(&self) -> Vec<ResizeHit> {
@@ -1689,9 +1750,11 @@ mod monkey {
                     });
                 }
                 for slot in frame.resize_edges.iter().filter(|slot| slot.operable) {
-                    if let Some(pos) =
-                        self.exposed(self.bounds(slot.hit_bounds), Some(frame.id), |_| true)
-                    {
+                    if let Some(pos) = self.exposed(
+                        self.bounds(slot.hit_bounds),
+                        SurfaceHitOwner::Floating(frame.id),
+                        |_| true,
+                    ) {
                         hits.push(ResizeHit {
                             target: target.clone(),
                             pos,
@@ -1828,7 +1891,7 @@ mod monkey {
                     })
                 };
                 if let Some(bounds) = bounds
-                    && let Some(pos) = self.exposed(bounds, None, |pos| {
+                    && let Some(pos) = self.exposed(bounds, self.owner(dock.root), |pos| {
                         handles
                             .clone()
                             .all(|handle| !self.bounds(handle).contains(&pos))
