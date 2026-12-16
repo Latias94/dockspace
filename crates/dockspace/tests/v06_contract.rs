@@ -1,0 +1,431 @@
+//! Work-area, overlay, gesture and persistence contracts.
+
+use std::time::Duration;
+
+use dockspace::*;
+
+#[path = "v06/floating.rs"]
+mod floating;
+#[path = "v06/layout.rs"]
+mod layout;
+#[cfg(feature = "motion")]
+#[path = "v06/motion.rs"]
+mod motion;
+
+const LTR: LayoutDirection = LayoutDirection::Ltr;
+
+fn item(id: u64) -> ItemId {
+    ItemId::try_from(id).unwrap()
+}
+
+fn root(id: u64) -> RootId {
+    RootId::try_from(id).unwrap()
+}
+
+fn point(left: f64, top: f64) -> LogicalPoint {
+    LogicalPoint::new(left, top).unwrap()
+}
+
+fn rect(left: f64, top: f64, width: f64, height: f64) -> LogicalRect {
+    LogicalRect::new(left, top, width, height).unwrap()
+}
+
+fn work() -> LogicalRect {
+    rect(48.0, 64.0, 960.0, 640.0)
+}
+
+fn close(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
+}
+
+fn pane(id: u64) -> DockNode {
+    DockNode::pane(item(id))
+}
+
+fn surface() -> DockSurface {
+    DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_tabs([item(1), item(2), item(3)]),
+        ),
+    )
+}
+
+fn drawer(side: DockSide, id: u64, extent: f64) -> EdgeDockSpec {
+    EdgeDockSpec::new(
+        side,
+        DockRoot::new(root(id), DockNode::tabs([item(id)])),
+        extent,
+    )
+    .with_limits(40.0, None)
+    .with_collapsed_strip(0.0)
+}
+
+fn island(side: DockSide, id: u64, extent: f64) -> EdgeDockSpec {
+    drawer(side, id, extent).with_mode(EdgeDockMode::Island)
+}
+
+fn workspace(surface: DockSurface) -> Dockspace {
+    Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap()
+}
+
+fn solve(ds: &Dockspace) -> SurfaceLayout {
+    ds.solve(MAIN_SURFACE, work(), LTR, &DefaultMetrics)
+        .unwrap()
+}
+
+fn tab(ds: &Dockspace, id: u64) -> DragSource {
+    DragSource::Tab {
+        tabs: ds.item_location(item(id)).unwrap().node,
+        key: item(id).into(),
+    }
+}
+
+fn begin(ds: &mut Dockspace) {
+    ds.begin_drag(tab(ds, 3), LogicalPoint::ZERO, None).unwrap();
+}
+
+fn slot(ds: &Dockspace) -> TabDropSlot {
+    TabDropSlot {
+        surface: MAIN_SURFACE,
+        tabs_node: ds.item_location(item(1)).unwrap().node,
+        index: 1,
+        hovered_tab: Some(item(2).into()),
+    }
+}
+
+fn local(ds: &Dockspace) -> DragUpdate {
+    let mut update = DragUpdate::local(
+        MAIN_SURFACE,
+        point(100.0, 80.0),
+        work(),
+        LTR,
+        Duration::ZERO,
+    );
+    update.tab_slot = Some(slot(ds));
+    update
+}
+
+#[test]
+fn weighted_insets_saturate_without_overflow() {
+    let bounds = work();
+    assert_eq!(bounds.inset(EdgeInsets::ZERO).unwrap(), bounds);
+    let extreme = bounds.inset(EdgeInsets::uniform(f64::MAX)).unwrap();
+    assert_eq!(extreme.min(), bounds.center());
+    assert_eq!(extreme.min(), extreme.max());
+    for (left, right, offset) in [
+        (f64::MAX, f64::MAX / 2.0, 640.0),
+        (f64::MAX / 2.0, f64::MAX, 320.0),
+        (0.0, f64::MAX, 0.0),
+    ] {
+        let collapsed = bounds
+            .inset(EdgeInsets::new(left, 5.0, right, 6.0))
+            .unwrap();
+        assert_eq!(collapsed, rect(48.0 + offset, 69.0, 0.0, 629.0));
+        assert_eq!(collapsed.clamp_to(bounds), collapsed);
+    }
+    for invalid in [-1.0, f64::INFINITY, f64::NAN] {
+        assert!(bounds.inset(EdgeInsets::uniform(invalid)).is_err());
+    }
+}
+
+#[test]
+fn chrome_and_outside_samples_clear_slots_timers_and_float_previews() {
+    for suppressed in [false, true] {
+        for chrome in [false, true] {
+            let mut ds = workspace(surface());
+            let mut update = local(&ds);
+            begin(&mut ds);
+            let accepted = ds.update_drag(&update, &DefaultMetrics).unwrap();
+            assert_eq!(accepted.hover_state, DragHoverState::Target);
+            assert!(accepted.next_timer.is_some());
+            update.modifiers.suppress_docking = suppressed;
+            update.over_own_chrome = chrome;
+            if !chrome {
+                update.local_pos = Some(work().max());
+            }
+            let rejected = ds.update_drag(&update, &DefaultMetrics).unwrap();
+            let reason = if chrome {
+                DragHoverState::OwnChrome
+            } else {
+                DragHoverState::OutsideWorkspace
+            };
+            assert_eq!(rejected.hover_state, reason);
+            assert_eq!(ds.active_drag_hover_state(), Some(reason));
+            assert_eq!((rejected.target, rejected.next_timer), (None, None));
+            assert!(
+                solve(&ds)
+                    .overlay
+                    .is_none_or(|overlay| overlay.floating_preview.is_none())
+            );
+            assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+            assert_eq!(ds.active_drag_hover_state(), None);
+            assert!(
+                ds.update_external_drag_sample(&local(&ds), &DefaultMetrics)
+                    .unwrap()
+                    .next_timer
+                    .is_some()
+            );
+            let external = ds
+                .update_external_drag_sample(&update, &DefaultMetrics)
+                .unwrap();
+            assert_eq!((external.target, external.next_timer), (None, None));
+            assert!(!external.overlay.drop_allowed);
+            assert_eq!(ds.clear_external_drag(), None);
+        }
+    }
+}
+
+#[test]
+fn suppressed_local_sample_obeys_float_policy_and_padding() {
+    let mut ds = workspace(surface());
+    ds.config_mut().surface_padding = EdgeInsets::uniform(24.0);
+    begin(&mut ds);
+    let mut update = local(&ds);
+    update.modifiers.suppress_docking = true;
+    let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+    let Some(DragTarget::ContainedFloat { bounds, .. }) = status.target else {
+        panic!("missing float")
+    };
+    close(bounds.y(), 88.0);
+    assert_eq!(status.hover_state, DragHoverState::Target);
+    ds.policy_mut().allow_contained_floating = false;
+    let rejected = ds.update_drag(&update, &DefaultMetrics).unwrap();
+    assert_eq!(rejected.hover_state, DragHoverState::PolicyRejected);
+    assert_eq!(rejected.target, None);
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+}
+
+#[test]
+fn live_docking_revocation_keeps_only_permitted_local_floats() {
+    for suppressed in [false, true] {
+        let mut ds = workspace(surface());
+        let mut update = local(&ds);
+        update.modifiers.suppress_docking = suppressed;
+        begin(&mut ds);
+        ds.policy_mut().allow_docking = false;
+        let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+        assert!(matches!(
+            status.target,
+            Some(DragTarget::ContainedFloat { .. })
+        ));
+        assert_eq!(status.next_timer, None);
+        let mut locked = ds.clone();
+        locked.policy_mut().locked = true;
+        assert_eq!(
+            locked
+                .update_drag(&update, &DefaultMetrics)
+                .unwrap()
+                .hover_state,
+            DragHoverState::PolicyRejected
+        );
+        assert_eq!(locked.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+        assert!(matches!(
+            ds.commit_drag().unwrap(),
+            DragCommitOutcome::Floated(_)
+        ));
+        assert_eq!(
+            ds.to_layout().surfaces[0].floating[0].work_rect,
+            Some(work())
+        );
+    }
+}
+
+#[test]
+fn geometry_changes_invalidate_dwell_and_release_before_another_frame() {
+    for change in 0..4 {
+        let mut ds = workspace(surface().with_edge_dock(drawer(DockSide::Right, 10, 120.0)));
+        begin(&mut ds);
+        let update = local(&ds);
+        assert!(
+            ds.update_drag(&update, &DefaultMetrics)
+                .unwrap()
+                .next_timer
+                .is_some()
+        );
+        match change {
+            0 => ds.config_mut().surface_padding = EdgeInsets::uniform(20.0),
+            1 => ds.config_mut().island_inset = EdgeInsets::ZERO,
+            2 => ds.config_mut().edge_dock_gap = 10.0,
+            _ => {
+                ds.toggle_edge_dock_mode(MAIN_SURFACE, DockSide::Right)
+                    .unwrap();
+            }
+        }
+        assert_eq!(ds.next_timer_deadline(), None);
+        assert!(!ds.poll_timers(Duration::from_secs(5)));
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    }
+}
+
+#[cfg(feature = "multiview")]
+mod desktop {
+    use super::*;
+
+    fn scale(value: f64) -> ScaleFactor {
+        ScaleFactor::new(value).unwrap()
+    }
+
+    fn physical(left: f64, top: f64, width: f64, height: f64) -> PhysicalRect {
+        PhysicalRect::new(left, top, width, height).unwrap()
+    }
+
+    #[test]
+    fn work_area_transforms_use_desktop_units_and_half_open_edges() {
+        for units in [1.0, 1.25, 2.0] {
+            let window = physical(-1600.0, -400.0, 1040.0 * units, 720.0 * units);
+            let viewport = ViewportSnapshot::with_chrome_insets(
+                MAIN_SURFACE,
+                window,
+                window,
+                LogicalSize::new(1040.0, 720.0).unwrap(),
+                EdgeInsets::new(48.0, 64.0, 32.0, 16.0),
+                scale(units),
+                scale(2.0),
+                true,
+            )
+            .unwrap();
+            assert_eq!(viewport.logical_bounds, work());
+            assert_eq!(viewport.window_client_bounds, Some(window));
+            let desktop = viewport.work_area_desktop_bounds();
+            assert_eq!(
+                desktop,
+                physical(
+                    -1600.0 + 48.0 * units,
+                    -400.0 + 64.0 * units,
+                    960.0 * units,
+                    640.0 * units
+                )
+            );
+            assert!(viewport.contains_desktop_point(desktop.min()));
+            assert!(!viewport.contains_desktop_point(desktop.max()));
+            assert!(!viewport.contains_desktop_point(window.min()));
+            for local in [work().min(), work().center(), work().max()] {
+                let mapped = viewport.local_to_desktop(local).unwrap();
+                assert_eq!(viewport.desktop_to_local(mapped).unwrap(), local);
+            }
+        }
+    }
+
+    fn sample() -> DesktopDragInput {
+        let first = physical(-1000.0, 0.0, 960.0, 640.0);
+        let second = physical(100.0, 0.0, 1920.0, 1280.0);
+        let screen = physical(-1200.0, -100.0, 3500.0, 1500.0);
+        DesktopDragInput {
+            cursor: PhysicalPoint::new(70.0, 100.0).unwrap(),
+            hovered_surface: None,
+            hovered_local_pos: None,
+            over_foreign_window: false,
+            over_own_chrome: false,
+            monitors: vec![MonitorWorkArea::logical_desktop(
+                screen,
+                screen,
+                scale(1.0),
+                true,
+            )],
+            viewports: vec![
+                ViewportSnapshot::from_element_bounds(
+                    MAIN_SURFACE,
+                    first,
+                    first,
+                    work(),
+                    scale(1.0),
+                    scale(2.0),
+                    true,
+                ),
+                ViewportSnapshot::from_element_bounds(
+                    SurfaceId::const_new::<42>(),
+                    second,
+                    second,
+                    work(),
+                    scale(2.0),
+                    scale(2.0),
+                    false,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn each_window_has_its_own_threshold_and_visible_preview_rechecks_policy() {
+        let mut ds = workspace(surface());
+        ds.config_mut().tear_off_threshold = 20.0;
+        begin(&mut ds);
+        let mut desktop = sample();
+        let step = |ds: &mut Dockspace, sample: &DesktopDragInput| {
+            ds.update_drag(
+                &DragUpdate::desktop(sample.clone(), LTR, Duration::ZERO),
+                &DefaultMetrics,
+            )
+            .unwrap()
+        };
+        let near = step(&mut ds, &desktop);
+        assert_eq!(near.hover_state, DragHoverState::OutsideWorkspace);
+        assert_eq!(near.effects, [] as [DockEffect; 0]);
+        desktop.cursor = PhysicalPoint::new(60.0, 100.0).unwrap();
+        assert!(matches!(
+            step(&mut ds, &desktop).target,
+            Some(DragTarget::NativeTearOff { .. })
+        ));
+        desktop.cursor = PhysicalPoint::new(99.0, 100.0).unwrap();
+        assert_eq!(step(&mut ds, &desktop).hover_state, DragHoverState::Target);
+        desktop.over_foreign_window = true;
+        ds.policy_mut().allow_multiview = false;
+        let hidden = step(&mut ds, &desktop);
+        assert_eq!(hidden.hover_state, DragHoverState::ForeignWindow);
+        assert!(matches!(
+            hidden.effects.as_slice(),
+            [DockEffect::SetSurfaceVisible { visible: false, .. }]
+        ));
+        assert_eq!(step(&mut ds, &desktop).effects, [] as [DockEffect; 0]);
+        ds.policy_mut().allow_multiview = true;
+        desktop.over_foreign_window = false;
+        assert_eq!(step(&mut ds, &desktop).target, None);
+        desktop.cursor = PhysicalPoint::new(20.0, 100.0).unwrap();
+        step(&mut ds, &desktop);
+        let DragCommitOutcome::PoppedOut(popout) = ds.commit_drag().unwrap() else {
+            panic!("missing popout")
+        };
+        assert_eq!(
+            ds.surface_viewport_placement(popout)
+                .unwrap()
+                .coordinate_space,
+            ViewportCoordinateSpace::Logical
+        );
+    }
+
+    #[test]
+    fn incomplete_or_chrome_covered_desktop_samples_cannot_tear_off() {
+        for suppressed in [false, true] {
+            for variant in 0..4 {
+                let mut ds = workspace(surface());
+                let mut desktop = sample();
+                desktop.hovered_surface = Some(MAIN_SURFACE);
+                desktop.hovered_local_pos = Some(point(100.0, 80.0));
+                match variant {
+                    0 => desktop.over_own_chrome = true,
+                    1 => desktop.hovered_local_pos = Some(point(10.0, 10.0)),
+                    2 => desktop.viewports.clear(),
+                    _ => desktop.hovered_local_pos = None,
+                }
+                let mut update = DragUpdate::desktop(desktop, LTR, Duration::ZERO);
+                update.modifiers.suppress_docking = suppressed;
+                update.tab_slot = Some(slot(&ds));
+                begin(&mut ds);
+                let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+                assert_eq!(status.hover_state, DragHoverState::OwnChrome);
+                assert!(
+                    status.effects.is_empty()
+                        && status.target.is_none()
+                        && status.next_timer.is_none()
+                );
+                assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+                let external = ds
+                    .update_external_drag_sample(&update, &DefaultMetrics)
+                    .unwrap();
+                assert!(external.target.is_none() && external.next_timer.is_none());
+            }
+        }
+    }
+}

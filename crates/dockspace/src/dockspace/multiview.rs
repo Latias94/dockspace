@@ -13,7 +13,7 @@ use crate::interaction::{
 };
 use crate::model::{DockNode, SurfaceKind, ViewportPlacement};
 use crate::resize::{ActiveResize, ActiveResizeTarget};
-use crate::tree::{NodeKind, Surface, WorkspaceTree};
+use crate::tree::{DockReturnAnchor, NodeKind, Surface, WorkspaceTree};
 
 impl Dockspace {
     /// Returns all contained floating frame IDs on `surface` in Z-order (bottom to frontmost).
@@ -84,6 +84,7 @@ impl Dockspace {
 
     /// Checks whether `source` can move into a managed pop-out window.
     pub fn can_pop_out(&self, source: DragSource) -> Result<(), DockError> {
+        self.validate_docking()?;
         if !self.policy.allow_multiview {
             return Err(DockError::PolicyRejected("multiview pop-out is disabled"));
         }
@@ -101,7 +102,14 @@ impl Dockspace {
         let (mut staged, tabs_id) = self.stage_item_insertion(item, DockNode::tabs([item]))?;
         staged.persistent_surface(surface)?;
         let bounds = self.clamped_floating_bounds(surface, bounds)?;
-        let floating = staged.install_floating(surface, tabs_id, bounds, title)?;
+        let floating = staged.install_floating(
+            surface,
+            tabs_id,
+            bounds,
+            title,
+            self.last_surface_bounds.get(&surface).copied(),
+            None,
+        )?;
         self.commit_structural_edit(staged)?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
@@ -124,14 +132,21 @@ impl Dockspace {
         self.tree.persistent_surface(surface)?;
         let bounds = self.clamped_floating_bounds(surface, bounds)?;
         let mut staged = self.committed_tree_clone();
+        let anchor = return_anchor(&staged, source);
         let (payload_node, extracted_title) = Self::detach_drag_source_from(&mut staged, source)?;
         let placed = if matches!(source, DragSource::Pane(_)) {
             payload_node
         } else {
             staged.ensure_dockable_split_child(payload_node, extracted_title.clone())?
         };
-        let floating =
-            staged.install_floating(surface, placed, bounds, title.or(extracted_title))?;
+        let floating = staged.install_floating(
+            surface,
+            placed,
+            bounds,
+            title.or(extracted_title),
+            self.last_surface_bounds.get(&surface).copied(),
+            anchor,
+        )?;
         self.commit_dock_edit_revealing_payload(staged, surface, &[])?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
@@ -190,6 +205,7 @@ impl Dockspace {
             self.cancel_resize();
         }
         self.write_floating_bounds(surface, floating, bounds);
+        self.commit_floating_reference(surface, floating);
         self.discard_drop_target(surface);
         self.events.push(DockEvent::FloatingUpdated {
             surface,
@@ -198,6 +214,63 @@ impl Dockspace {
         });
         self.bump_layout_version();
         Ok(())
+    }
+
+    pub(super) fn commit_floating_reference(&mut self, surface: SurfaceId, floating: FloatingId) {
+        if let Some(frame) = self.tree.surfaces.get_mut(&surface).and_then(|target| {
+            target
+                .contained
+                .iter_mut()
+                .find(|frame| frame.id == floating)
+        }) {
+            frame.work_rect = self.last_surface_bounds.get(&surface).copied();
+        }
+    }
+
+    /// Rebases committed frames atomically, using `old_work_rect` only for unreferenced frames.
+    /// Returns the number whose bounds or coordinate reference changed.
+    pub fn rebase_floating_bounds(
+        &mut self,
+        surface: SurfaceId,
+        old_work_rect: LogicalRect,
+        new_work_rect: LogicalRect,
+        mode: crate::FloatingRebaseMode,
+    ) -> Result<usize, DockError> {
+        let mut changes = Vec::new();
+        let committed = self.committed_tree();
+        for frame in &committed.persistent_surface(surface)?.contained {
+            let bounds = mode.project(
+                frame.bounds,
+                frame.work_rect.unwrap_or(old_work_rect),
+                new_work_rect,
+                &self.config,
+            )?;
+            if frame.bounds != bounds || frame.work_rect != Some(new_work_rect) {
+                changes.push((frame.id, bounds));
+            }
+        }
+        drop(committed);
+        if matches!(self.active_resize_target(), Some(ActiveResizeTarget::Floating { surface: active, .. }) if active == surface)
+        {
+            self.cancel_resize();
+        }
+        self.last_surface_bounds.insert(surface, new_work_rect);
+        for &(floating, bounds) in &changes {
+            self.write_floating_bounds(surface, floating, bounds);
+            self.commit_floating_reference(surface, floating);
+        }
+        self.discard_drop_target(surface);
+        for &(floating, bounds) in &changes {
+            self.events.push(DockEvent::FloatingUpdated {
+                surface,
+                floating,
+                bounds,
+            });
+        }
+        if !changes.is_empty() {
+            self.bump_revalidated_layout_version();
+        }
+        Ok(changes.len())
     }
 
     /// Moves `source` into a brand-new managed pop-out OS surface and emits [`DockEffect::OpenSurface`].
@@ -303,8 +376,7 @@ impl Dockspace {
 
     /// Docks a contained floating frame back into `surface`'s main layout (or into `target` if supplied).
     ///
-    /// When `target` is `None`, prefers merging into the surface's central tab anchor (or main root)
-    /// when allowed by policy, falling back to splitting on the right edge or filling a vacant main area.
+    /// With no explicit target, tries the original tab slot before the preferred main area.
     pub fn dock_floating_back(
         &mut self,
         surface: SurfaceId,
@@ -322,6 +394,38 @@ impl Dockspace {
             .get(&float_root)
             .ok_or(DockError::UnknownRoot(float_root))?
             .node;
+        if target.is_none()
+            && let Some(anchor) = self.valid_return_anchor(surface, floating, float_root)
+        {
+            let mut staged = self.stage_source_move_into_node(
+                source,
+                anchor.tabs,
+                DropZone::Center,
+                Some(anchor.insertion_index),
+                true,
+            )?;
+            let reopened = anchor.edge_side.filter(|side| {
+                let dock = staged
+                    .surfaces
+                    .get_mut(&anchor.surface)
+                    .expect("validated surface")
+                    .edge_docks
+                    .get_mut(side)
+                    .expect("validated drawer");
+                !std::mem::replace(&mut dock.open, true)
+            });
+            let items = crate::interaction::collect_source_items(&self.tree, source);
+            self.commit_dock_edit_revealing_payload(staged, anchor.surface, &items)?;
+            if let Some(side) = reopened {
+                self.events.push(DockEvent::EdgeDockToggled {
+                    surface: anchor.surface,
+                    side,
+                    open: true,
+                });
+            }
+            self.bump_layout_version();
+            return Ok(());
+        }
         let (destination, target) = if let Some((node, zone)) = target {
             let (destination, root) = self
                 .tree
@@ -339,6 +443,46 @@ impl Dockspace {
             (surface, self.preferred_main_dock_target(source, surface)?)
         };
         self.dock_payload_back(payload_node, destination, target)
+    }
+
+    fn valid_return_anchor(
+        &self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        root: RootId,
+    ) -> Option<DockReturnAnchor> {
+        let anchor = self
+            .tree
+            .surfaces
+            .get(&surface)?
+            .contained
+            .iter()
+            .find(|frame| frame.id == floating)?
+            .dock_return?;
+        let destination = self.tree.persistent_surface(anchor.surface).ok()?;
+        if root == anchor.root
+            || self.tree.find_surface_and_root_of_node(anchor.tabs)?
+                != (anchor.surface, anchor.root)
+            || !matches!(
+                self.tree.nodes.get(&anchor.tabs)?.kind,
+                NodeKind::Tabs { .. }
+            )
+        {
+            return None;
+        }
+        if let Some(side) = anchor.edge_side {
+            let dock = destination.edge_docks.get(&side)?;
+            if dock.root != anchor.root || (!dock.open && !self.policy.allow_edge_dock_toggle) {
+                return None;
+            }
+        }
+        self.validate_dock_target(
+            DragSource::Floating(floating),
+            anchor.tabs,
+            DropZone::Center,
+        )
+        .ok()?;
+        Some(anchor)
     }
 
     /// Recovers all roots from a failed pop-out to the primary surface and retires the pop-out.
@@ -376,7 +520,10 @@ impl Dockspace {
             }
         }
         for (side, dock) in failed.edge_docks {
-            if let Some(existing) = destination.edge_docks.get(&side) {
+            if let Some(existing) = destination.edge_docks.get_mut(&side) {
+                if existing.collapsed_strip_extent == 0.0 {
+                    existing.open = true;
+                }
                 let node = staged
                     .roots
                     .get(&dock.root)
@@ -393,6 +540,18 @@ impl Dockspace {
         }
         destination.contained.extend(failed.contained);
         staged.surfaces.insert(primary, destination);
+        for frame in staged
+            .surfaces
+            .values_mut()
+            .flat_map(|surface| &mut surface.contained)
+        {
+            if frame
+                .dock_return
+                .is_some_and(|anchor| anchor.surface == failed_surface)
+            {
+                frame.dock_return = None;
+            }
+        }
         let mut report = staged.normalize()?;
         report.retired_surfaces.push(failed_surface);
         self.commit_tree(staged);
@@ -576,16 +735,23 @@ impl Dockspace {
         Ok(())
     }
 
+    pub(super) fn padded_surface_bounds(
+        &self,
+        surface: SurfaceId,
+    ) -> Result<Option<LogicalRect>, DockError> {
+        Ok(self
+            .last_surface_bounds
+            .get(&surface)
+            .map(|bounds| bounds.inset(self.config.surface_padding))
+            .transpose()?)
+    }
+
     pub(super) fn displayed_floating_bounds(
         &self,
         surface: SurfaceId,
         bounds: LogicalRect,
     ) -> Result<LogicalRect, DockError> {
-        constrain_floating_position(
-            bounds,
-            self.last_surface_bounds.get(&surface).copied(),
-            &self.config,
-        )
+        constrain_floating_position(bounds, self.padded_surface_bounds(surface)?, &self.config)
     }
 
     pub(super) fn clamped_floating_bounds(
@@ -593,11 +759,7 @@ impl Dockspace {
         surface: SurfaceId,
         bounds: LogicalRect,
     ) -> Result<LogicalRect, DockError> {
-        clamp_floating_bounds(
-            bounds,
-            self.last_surface_bounds.get(&surface).copied(),
-            &self.config,
-        )
+        clamp_floating_bounds(bounds, self.padded_surface_bounds(surface)?, &self.config)
     }
 
     pub(super) fn write_floating_bounds(
@@ -619,7 +781,7 @@ impl Dockspace {
     }
 
     fn validate_float_source(&self, source: DragSource) -> Result<(), DockError> {
-        self.can_drag(source)?;
+        self.validate_movable_source(source)?;
         if !can_float_source(&self.tree, &self.policy, source) {
             return Err(DockError::PolicyRejected(
                 "item policy forbids floating or popping out this source",
@@ -643,6 +805,36 @@ impl Dockspace {
         #[cfg(not(feature = "multiview"))]
         let _ = drag;
     }
+}
+
+fn return_anchor(tree: &WorkspaceTree, source: DragSource) -> Option<DockReturnAnchor> {
+    let DragSource::Tab { tabs, key } = source else {
+        return None;
+    };
+    let NodeKind::Tabs {
+        children, central, ..
+    } = &tree.nodes.get(&tabs)?.kind
+    else {
+        return None;
+    };
+    if !central && children.len() < 2 {
+        return None;
+    }
+    let (surface, root) = tree.find_surface_and_root_of_node(tabs)?;
+    let edge_side = tree
+        .surfaces
+        .get(&surface)?
+        .edge_docks
+        .values()
+        .find(|dock| dock.root == root)
+        .map(|dock| dock.side);
+    Some(DockReturnAnchor {
+        surface,
+        root,
+        tabs,
+        edge_side,
+        insertion_index: children.iter().position(|entry| entry.key == key)?,
+    })
 }
 
 pub(super) fn surface_title<'a>(tree: &'a WorkspaceTree, surface: &Surface) -> Option<&'a str> {

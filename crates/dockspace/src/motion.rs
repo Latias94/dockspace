@@ -301,6 +301,30 @@ impl MotionState {
 }
 
 impl RectMotion {
+    /// Shifts the entire trajectory without restarting its clock or changing velocity.
+    /// Invalid or overflowing translations leave the trajectory unchanged.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        let (Ok(target), Ok(trajectory)) = (
+            self.target.translate(dx, dy),
+            self.trajectory_target.translate(dx, dy),
+        ) else {
+            return;
+        };
+        if let MotionState::Tween { start, .. } | MotionState::Spring { start, .. } =
+            &mut self.state
+        {
+            let left = start[0] + dx;
+            let top = start[1] + dy;
+            if !left.is_finite() || !top.is_finite() {
+                return;
+            }
+            start[0] = left;
+            start[1] = top;
+        }
+        self.target = target;
+        self.trajectory_target = trajectory;
+    }
+
     /// Establishes a stationary pose, usually from admitted visible geometry.
     #[must_use]
     pub const fn new(rect: LogicalRect) -> Self {

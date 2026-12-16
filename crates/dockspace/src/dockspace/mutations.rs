@@ -8,7 +8,7 @@ use crate::events::{DockEffect, DockEvent};
 use crate::geometry::{DockSide, DropZone};
 use crate::ids::{ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::interaction::{DragSource, can_split_root, collect_source_items};
-use crate::model::{DockNode, EdgeDockSpec, ZoomTarget};
+use crate::model::{DockNode, EdgeDockMode, EdgeDockSpec, ZoomTarget};
 #[cfg(doc)]
 use crate::policy::DockPolicy;
 use crate::resize::{ActiveResize, ActiveResizeTarget};
@@ -91,7 +91,7 @@ impl Dockspace {
                 node: tabs_node,
                 tab: key,
             });
-            self.bump_layout_version();
+            self.bump_revalidated_layout_version();
         }
         Ok(changed)
     }
@@ -430,7 +430,7 @@ impl Dockspace {
             self.events
                 .push(DockEvent::ItemVisibilityChanged { item, visible });
         }
-        self.bump_layout_version();
+        self.bump_revalidated_layout_version();
         Ok(true)
     }
 
@@ -490,6 +490,8 @@ impl Dockspace {
             surf.edge_docks.insert(
                 spec.side,
                 EdgeDock {
+                    mode: spec.mode,
+                    allow_mode_change: spec.allow_mode_change,
                     side: spec.side,
                     root: root_id,
                     open: spec.open,
@@ -505,6 +507,85 @@ impl Dockspace {
         self.commit_structural_edit(staged)?;
         self.bump_layout_version();
         Ok(())
+    }
+
+    /// Returns the current presentation for an existing drawer.
+    pub fn edge_dock_mode(&self, surface: SurfaceId, side: DockSide) -> Option<EdgeDockMode> {
+        Some(
+            self.tree
+                .surfaces
+                .get(&surface)?
+                .edge_docks
+                .get(&side)?
+                .mode,
+        )
+    }
+
+    /// Changes a drawer's presentation and invalidates gestures tied to the old geometry.
+    pub fn set_edge_dock_mode(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+        mode: EdgeDockMode,
+    ) -> Result<bool, DockError> {
+        let dock = self
+            .tree
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
+        if dock.mode == mode {
+            return Ok(false);
+        }
+        if self.policy.locked || !dock.allow_mode_change {
+            return Err(DockError::PolicyRejected(
+                "edge dock mode change is disabled",
+            ));
+        }
+        if self
+            .active_resize
+            .as_ref()
+            .is_some_and(|resize| resize.surface() == surface)
+        {
+            self.cancel_resize();
+        }
+        self.tree
+            .surfaces
+            .get_mut(&surface)
+            .expect("validated surface")
+            .edge_docks
+            .get_mut(&side)
+            .expect("validated drawer")
+            .mode = mode;
+        self.discard_drop_target(surface);
+        self.events.push(DockEvent::EdgeDockModeChanged {
+            surface,
+            side,
+            mode,
+        });
+        self.bump_revalidated_layout_version();
+        Ok(true)
+    }
+
+    /// Switches between a reserved drawer and an island.
+    pub fn toggle_edge_dock_mode(
+        &mut self,
+        surface: SurfaceId,
+        side: DockSide,
+    ) -> Result<EdgeDockMode, DockError> {
+        let mode = match self
+            .tree
+            .persistent_surface(surface)?
+            .edge_docks
+            .get(&side)
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?
+            .mode
+        {
+            EdgeDockMode::Docked => EdgeDockMode::Island,
+            EdgeDockMode::Island => EdgeDockMode::Docked,
+        };
+        self.set_edge_dock_mode(surface, side, mode)?;
+        Ok(mode)
     }
 
     /// Toggles a collapsible edge dock and supersedes a resize of that dock.
@@ -553,7 +634,7 @@ impl Dockspace {
             side,
             open,
         });
-        self.bump_layout_version();
+        self.bump_revalidated_layout_version();
         Ok(())
     }
 
@@ -620,7 +701,7 @@ impl Dockspace {
             .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         dock.size = clamped;
         self.discard_drop_target(surface);
-        self.bump_layout_version();
+        self.bump_revalidated_layout_version();
         Ok(())
     }
 
@@ -673,7 +754,7 @@ impl Dockspace {
                 surface,
                 target: Some(target),
             });
-            self.bump_layout_version();
+            self.bump_revalidated_layout_version();
         }
         Ok(())
     }
@@ -683,7 +764,7 @@ impl Dockspace {
         self.tree.persistent_surface(surface)?;
         let changed = self.clear_zoom(surface);
         if changed {
-            self.bump_layout_version();
+            self.bump_revalidated_layout_version();
         }
         Ok(changed)
     }

@@ -193,6 +193,8 @@ impl Desktop {
                 let w = logical_bounds.width() * scale;
                 let h = logical_bounds.height() * scale;
                 ViewportSnapshot {
+                    window_client_bounds: None,
+                    desktop_unit_scale: ScaleFactor::new(scale).unwrap(),
                     surface,
                     outer_bounds: physical(x - 8.0, y - 28.0, w + 16.0, h + 36.0),
                     client_bounds: physical(x, y, w, h),
@@ -254,6 +256,7 @@ impl Desktop {
         self.now += Duration::from_millis(16);
         ds.update_drag(
             &DragUpdate {
+                over_own_chrome: false,
                 surface: None,
                 local_pos: None,
                 surface_bounds: None,

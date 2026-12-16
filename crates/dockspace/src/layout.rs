@@ -12,6 +12,7 @@ use crate::ids::{FloatingId, ItemId, JunctionId, NodeId, RootId, SplitterId, Sur
 use crate::model::{GridShape, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::tree::{NodeKind, WorkspaceTree};
+use crate::{DragSource, LogicalPoint};
 
 #[cfg(feature = "motion")]
 mod animation;
@@ -31,7 +32,6 @@ pub(crate) use guides::{
 pub(crate) use measure::{
     RootChrome, compute_grid_track_bounds, measure_node_bounds, should_show_tab_bar,
 };
-pub(crate) use tracks::solve_track_extents;
 
 use junctions::detect_junctions;
 use measure::{apply_content_insets, clamp_leaf_bounds, precompute_grid_shapes, premeasure_node};
@@ -273,6 +273,8 @@ pub struct SolvedTree {
 /// Solved layout for one collapsible edge drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolvedEdgeDock {
+    /// Reservation or overlay mode.
+    pub mode: crate::EdgeDockMode,
     /// Logical edge side.
     pub side: DockSide,
     /// Physical edge side under the current [`LayoutDirection`].
@@ -389,9 +391,49 @@ pub struct TabGapIndicator {
     pub header_bounds: LogicalRect,
 }
 
+impl SolvedEdgeDock {
+    /// Whether this drawer overlays the main tree.
+    pub fn is_island(&self) -> bool {
+        self.mode == crate::EdgeDockMode::Island
+    }
+
+    fn owner(&self) -> SurfaceHitOwner {
+        if self.is_island() {
+            SurfaceHitOwner::IslandEdge(self.root)
+        } else {
+            SurfaceHitOwner::DockedEdge(self.root)
+        }
+    }
+}
+
+/// Paint layer owning a pointer sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceHitOwner {
+    /// Main work area, including an empty main tree.
+    Main,
+    /// Drawer reserving space outside the main area.
+    DockedEdge(RootId),
+    /// Drawer above the main area.
+    IslandEdge(RootId),
+    /// Contained floating frame.
+    Floating(FloatingId),
+}
+
+impl SurfaceHitOwner {
+    pub(crate) fn floating(self) -> Option<FloatingId> {
+        if let Self::Floating(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+}
+
 /// Active drag / external-drag feedback overlay solved for a surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolvedOverlay {
+    /// Layer owning the active drop preview or tab gap.
+    pub target_owner: Option<SurfaceHitOwner>,
     /// Visible drop-guide clusters on this surface.
     pub guide_clusters: Vec<DropGuideCluster>,
     /// Translucent target drop preview rectangle (animated when `motion` is enabled).
@@ -419,6 +461,7 @@ impl Default for SolvedOverlay {
             tab_gap: None,
             is_external_drag: false,
             target_floating: None,
+            target_owner: None,
             drop_allowed: true,
             hovered_tab_dwell: None,
         }
@@ -439,6 +482,8 @@ pub struct TabDwellIndicator {
 /// Complete solved geometry for one logical surface in a single frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLayout {
+    /// Work rectangle after surface padding and before drawer reservations.
+    pub padded_bounds: LogicalRect,
     /// Solved surface identifier.
     pub surface: SurfaceId,
     /// Offered surface bounds in logical coordinates.
@@ -468,31 +513,150 @@ pub struct SurfaceLayout {
 }
 
 impl SurfaceLayout {
+    fn trees(&self) -> impl Iterator<Item = &SolvedTree> {
+        let drawers = |island| {
+            self.edge_docks
+                .iter()
+                .filter(move |dock| dock.is_island() == island)
+                .filter_map(|dock| dock.tree.as_ref())
+        };
+        drawers(false)
+            .chain(self.main.iter())
+            .chain(drawers(true))
+            .chain(self.contained.iter().map(|frame| &frame.tree))
+    }
+
+    /// Returns the frontmost layer at a surface-local point, including opaque collapsed strips.
+    pub fn topmost_hit_owner(&self, point: LogicalPoint) -> Option<SurfaceHitOwner> {
+        self.hit_owner_at(point, None)
+    }
+
+    pub(crate) fn hit_owner_at(
+        &self,
+        point: LogicalPoint,
+        excluded: Option<DragSource>,
+    ) -> Option<SurfaceHitOwner> {
+        for frame in self.contained.iter().rev() {
+            if frame.clip_bounds.contains(point)
+                && excluded != Some(DragSource::Floating(frame.id))
+                && excluded != Some(DragSource::Root(frame.root))
+            {
+                return Some(SurfaceHitOwner::Floating(frame.id));
+            }
+        }
+        for island in [true, false] {
+            if let Some(dock) = self.edge_docks.iter().rev().find(|dock| {
+                dock.is_island() == island
+                    && (dock.open || dock.collapsed_strip_bounds.is_some())
+                    && dock.bounds.contains(point)
+                    && excluded != Some(DragSource::Root(dock.root))
+            }) {
+                return Some(dock.owner());
+            }
+        }
+        self.main_bounds
+            .contains(point)
+            .then_some(SurfaceHitOwner::Main)
+    }
+
+    pub(crate) fn owner_tree(&self, owner: SurfaceHitOwner) -> Option<&SolvedTree> {
+        match owner {
+            SurfaceHitOwner::Main => self.main.as_ref(),
+            SurfaceHitOwner::Floating(id) => self
+                .contained
+                .iter()
+                .find(|frame| frame.id == id)
+                .map(|frame| &frame.tree),
+            SurfaceHitOwner::IslandEdge(root) | SurfaceHitOwner::DockedEdge(root) => self
+                .edge_docks
+                .iter()
+                .find(|dock| dock.root == root && dock.open)?
+                .tree
+                .as_ref(),
+        }
+    }
+
+    /// Tests coverage by the union of opaque layers painted above `owner`.
+    pub fn is_rect_fully_occluded_by_upper_layers(
+        &self,
+        rect: LogicalRect,
+        owner: SurfaceHitOwner,
+    ) -> bool {
+        let islands = self
+            .edge_docks
+            .iter()
+            .filter(|dock| dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()))
+            .map(|dock| (dock.owner(), dock.bounds));
+        let frames = self
+            .contained
+            .iter()
+            .map(|frame| (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds));
+        let mut above = matches!(
+            owner,
+            SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_)
+        );
+        let mut visible = Vec::new();
+        for (layer, cover) in islands.chain(frames) {
+            if !above {
+                above = layer == owner;
+                continue;
+            }
+            if rect.intersect(cover).is_none() {
+                continue;
+            }
+            if visible.is_empty() {
+                visible.push(rect);
+            }
+            for index in (0..visible.len()).rev() {
+                let piece = visible[index];
+                let Some(hit) = piece.intersect(cover) else {
+                    continue;
+                };
+                visible.swap_remove(index);
+                let mut keep = |left, top, right, bottom| {
+                    if left < right && top < bottom {
+                        visible.push(
+                            LogicalRect::from_min_max(
+                                LogicalPoint::new(left, top).expect("validated corner"),
+                                LogicalPoint::new(right, bottom).expect("validated corner"),
+                            )
+                            .expect("ordered corners"),
+                        );
+                    }
+                };
+                keep(piece.x(), piece.y(), hit.x(), piece.max().y());
+                keep(hit.max().x(), piece.y(), piece.max().x(), piece.max().y());
+                keep(hit.x(), piece.y(), hit.max().x(), hit.y());
+                keep(hit.x(), hit.max().y(), hit.max().x(), piece.max().y());
+            }
+            if visible.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Iterates every active [`SolvedPane`] across edge docks, main tree, and contained floats in paint order.
     pub fn all_panes(&self) -> impl Iterator<Item = &SolvedPane> {
-        self.edge_docks
-            .iter()
-            .filter_map(|d| d.tree.as_ref())
-            .flat_map(|t| t.panes.iter())
-            .chain(self.main.iter().flat_map(|t| t.panes.iter()))
-            .chain(self.contained.iter().flat_map(|f| f.tree.panes.iter()))
+        self.trees().flat_map(|tree| &tree.panes)
     }
 
     /// Iterates every visible [`SolvedTabs`] container across edge docks, main tree, and contained floats in paint order.
     pub fn all_tabs(&self) -> impl Iterator<Item = &SolvedTabs> {
-        self.edge_docks
-            .iter()
-            .filter_map(|d| d.tree.as_ref())
-            .flat_map(|t| t.tabs.iter())
-            .chain(self.main.iter().flat_map(|t| t.tabs.iter()))
-            .chain(self.contained.iter().flat_map(|f| f.tree.tabs.iter()))
+        self.trees().flat_map(|tree| &tree.tabs)
     }
 
-    fn root_clip_bounds(&self, root: RootId) -> LogicalRect {
-        self.contained
-            .iter()
-            .find(|frame| frame.root == root)
-            .map_or(self.bounds, |frame| frame.clip_bounds)
+    fn visible_in_root(&self, root: RootId, rect: LogicalRect) -> bool {
+        let (owner, clip) =
+            if let Some(frame) = self.contained.iter().find(|frame| frame.root == root) {
+                (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds)
+            } else if let Some(dock) = self.edge_docks.iter().find(|dock| dock.root == root) {
+                (dock.owner(), dock.bounds)
+            } else {
+                (SurfaceHitOwner::Main, self.main_bounds)
+            };
+        rect.intersect(clip)
+            .is_some_and(|visible| !self.is_rect_fully_occluded_by_upper_layers(visible, owner))
     }
 
     /// Returns the tab groups with a visible member and on-screen bounds in solved paint order.
@@ -503,10 +667,7 @@ impl SurfaceLayout {
         self.all_tabs()
             .filter(|tabs| {
                 tabs.selected.is_some()
-                    && tabs
-                        .bounds
-                        .intersect(self.root_clip_bounds(tabs.root))
-                        .is_some()
+                    && self.visible_in_root(tabs.root, tabs.bounds)
                     && !self
                         .edge_docks
                         .iter()
@@ -527,29 +688,18 @@ impl SurfaceLayout {
         {
             return false;
         }
-        let clip = self.root_clip_bounds(tabs.root);
         tabs.header_bounds
-            .is_some_and(|header| header.intersect(clip).is_some())
+            .is_some_and(|header| self.visible_in_root(tabs.root, header))
     }
 
     /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.
     pub fn all_splitters(&self) -> impl Iterator<Item = &SolvedSplitter> {
-        self.edge_docks
-            .iter()
-            .filter_map(|d| d.tree.as_ref())
-            .flat_map(|t| t.splitters.iter())
-            .chain(self.main.iter().flat_map(|t| t.splitters.iter()))
-            .chain(self.contained.iter().flat_map(|f| f.tree.splitters.iter()))
+        self.trees().flat_map(|tree| &tree.splitters)
     }
 
     /// Iterates every [`SolvedJunction`] across edge docks, main tree, and contained floats.
     pub fn all_junctions(&self) -> impl Iterator<Item = &SolvedJunction> {
-        self.edge_docks
-            .iter()
-            .filter_map(|d| d.tree.as_ref())
-            .flat_map(|t| t.junctions.iter())
-            .chain(self.main.iter().flat_map(|t| t.junctions.iter()))
-            .chain(self.contained.iter().flat_map(|f| f.tree.junctions.iter()))
+        self.trees().flat_map(|tree| &tree.junctions)
     }
 
     /// Finds the solved bounds of `node` anywhere on this surface.
@@ -593,7 +743,8 @@ pub(crate) fn solve_surface(
         .get(&surface_id)
         .ok_or(DockError::UnknownSurface(surface_id))?;
 
-    // 0. If zoomed, render the zoomed target filling the entire surface `bounds` (hiding edge docks & floats).
+    let offered = bounds;
+    let bounds = offered.inset(config.surface_padding)?;
     if let Some(zoom) = surface.zoomed {
         let mut solved_main = SolvedTree {
             bounds: Some(bounds),
@@ -721,11 +872,15 @@ pub(crate) fn solve_surface(
         }
         overflowed |= bounds.width() + 1e-6 < req_w || bounds.height() + 1e-6 < req_h;
         detect_junctions(&mut solved_main, config);
-        let min_required_size = LogicalSize::new(req_w.max(0.0), req_h.max(0.0))
-            .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
+        let min_required_size = LogicalSize::new(
+            (req_w.max(0.0) + config.surface_padding.horizontal()).min(f64::MAX),
+            (req_h.max(0.0) + config.surface_padding.vertical()).min(f64::MAX),
+        )
+        .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
         return Ok(SurfaceLayout {
             surface: surface_id,
-            bounds,
+            bounds: offered,
+            padded_bounds: bounds,
             direction,
             main_bounds: bounds,
             zoomed: Some(zoom),
@@ -766,7 +921,11 @@ pub(crate) fn solve_surface(
             budget.auto_collapsed.contains(&side),
             side.physical(direction),
             placement.bounds,
-            bounds,
+            if placement.dock.mode == crate::EdgeDockMode::Island {
+                main_bounds.inset(config.island_inset)?
+            } else {
+                bounds
+            },
             direction,
             metrics,
             frozen_grids,
@@ -829,7 +988,8 @@ pub(crate) fn solve_surface(
 
     Ok(SurfaceLayout {
         surface: surface_id,
-        bounds,
+        bounds: offered,
+        padded_bounds: bounds,
         direction,
         main_bounds,
         zoomed: None,

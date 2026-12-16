@@ -293,9 +293,28 @@ impl DockRoot {
     }
 }
 
+/// How a drawer shares space with the main tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum EdgeDockMode {
+    /// Reserve space beside the main tree.
+    #[default]
+    Docked,
+    /// Overlay the main tree inside the island stage.
+    Island,
+}
+
 /// Declarative specification for one collapsible side drawer docked around a surface's main area.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgeDockSpec {
+    /// Reservation or overlay mode.
+    pub mode: EdgeDockMode,
+    /// Whether the application permits changing mode.
+    pub allow_mode_change: bool,
     /// Which edge of the surface this drawer occupies.
     pub side: DockSide,
     /// Root layout inside the drawer.
@@ -322,6 +341,8 @@ impl EdgeDockSpec {
     #[must_use]
     pub fn new(side: DockSide, root: DockRoot, extent: f64) -> Self {
         Self {
+            mode: EdgeDockMode::Docked,
+            allow_mode_change: true,
             side,
             root,
             open: true,
@@ -336,6 +357,13 @@ impl EdgeDockSpec {
             },
             auto_collapse_below_main_min: false,
         }
+    }
+
+    /// Sets the drawer presentation.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: EdgeDockMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// Sets initial open state.
@@ -400,6 +428,10 @@ impl EdgeDockSpec {
 /// the user's open state or resized width/height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeDockPolicy {
+    /// Overrides the saved presentation when specified.
+    pub forced_mode: Option<EdgeDockMode>,
+    /// Whether interactive mode changes are permitted.
+    pub allow_mode_change: bool,
     /// Whether the user may collapse this drawer.
     pub collapsible: bool,
     /// Minimum open extent in logical points.
@@ -417,6 +449,8 @@ impl EdgeDockPolicy {
     #[must_use]
     pub const fn default_for(side: DockSide) -> Self {
         Self {
+            forced_mode: None,
+            allow_mode_change: true,
             collapsible: true,
             min_size: 140.0,
             max_size: None,
@@ -546,9 +580,55 @@ impl ViewportPlacement {
     }
 }
 
+/// How a floating frame follows a change in the offered work rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FloatingRebaseMode {
+    /// Keep the offset from the padded origin.
+    #[default]
+    PreserveOriginOffset,
+    /// Preserve the fraction of available travel along each axis.
+    Proportional,
+}
+
+impl FloatingRebaseMode {
+    pub(crate) fn project(
+        self,
+        frame: LogicalRect,
+        old: LogicalRect,
+        new: LogicalRect,
+        config: &crate::LayoutConfig,
+    ) -> Result<LogicalRect, DockError> {
+        let old = old.inset(config.surface_padding)?;
+        let new = new.inset(config.surface_padding)?;
+        let position = |axis: Axis, value: f64, start: f64, end: f64| {
+            let old_slack = old.axis_extent(axis) - frame.axis_extent(axis);
+            let new_slack = new.axis_extent(axis) - frame.axis_extent(axis);
+            if start.to_bits() == end.to_bits()
+                && (self == Self::PreserveOriginOffset
+                    || old_slack.to_bits() == new_slack.to_bits())
+            {
+                value
+            } else if self == Self::Proportional && old_slack > 1e-6 && new_slack > 1e-6 {
+                end + ((value - start) / old_slack) * new_slack
+            } else {
+                end + (value - start)
+            }
+        };
+        let projected = LogicalRect::new(
+            position(Axis::Horizontal, frame.x(), old.x(), new.x()),
+            position(Axis::Vertical, frame.y(), old.y(), new.y()),
+            frame.width(),
+            frame.height(),
+        )?;
+        crate::interaction::constrain_floating_position(projected, Some(new), config)
+    }
+}
+
 /// Declarative specification for one contained floating root inside a surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FloatingSpec {
+    /// Offered work rectangle at the last committed geometry change.
+    pub work_rect: Option<LogicalRect>,
     /// Stable floating presentation identifier.
     pub id: FloatingId,
     /// Root layout hosted inside this floating frame.
@@ -561,7 +641,19 @@ impl FloatingSpec {
     /// Creates a new contained floating specification.
     #[must_use]
     pub const fn new(id: FloatingId, root: DockRoot, bounds: LogicalRect) -> Self {
-        Self { id, root, bounds }
+        Self {
+            id,
+            root,
+            bounds,
+            work_rect: None,
+        }
+    }
+
+    /// Records the coordinate reference for the saved frame.
+    #[must_use]
+    pub const fn with_work_rect(mut self, rect: LogicalRect) -> Self {
+        self.work_rect = Some(rect);
+        self
     }
 }
 
@@ -640,6 +732,42 @@ pub struct DockLayout {
 }
 
 impl DockLayout {
+    /// Atomically rebases one surface, using `old_work_rect` for frames lacking a reference.
+    pub fn rebase_floating_bounds(
+        &mut self,
+        surface: SurfaceId,
+        old_work_rect: LogicalRect,
+        new_work_rect: LogicalRect,
+        mode: FloatingRebaseMode,
+        config: &crate::LayoutConfig,
+    ) -> Result<usize, DockError> {
+        let target = self
+            .surfaces
+            .iter_mut()
+            .find(|candidate| candidate.id == surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        let projected = target
+            .floating
+            .iter()
+            .map(|frame| {
+                mode.project(
+                    frame.bounds,
+                    frame.work_rect.unwrap_or(old_work_rect),
+                    new_work_rect,
+                    config,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut changed = 0;
+        for (frame, bounds) in target.floating.iter_mut().zip(projected) {
+            changed +=
+                usize::from(frame.bounds != bounds || frame.work_rect != Some(new_work_rect));
+            frame.bounds = bounds;
+            frame.work_rect = Some(new_work_rect);
+        }
+        Ok(changed)
+    }
+
     /// Creates a single-surface layout using [`MAIN_SURFACE`] and [`MAIN_ROOT`].
     #[must_use]
     pub fn single(node: DockNode) -> Self {
@@ -696,6 +824,10 @@ impl DockLayout {
         let Some(dock) = surf.edge_docks.iter_mut().find(|d| d.side == side) else {
             return Ok(false);
         };
+        if let Some(mode) = policy.forced_mode {
+            dock.mode = mode;
+        }
+        dock.allow_mode_change = policy.allow_mode_change;
         dock.collapsible = policy.collapsible;
         dock.min_size = policy.min_size;
         dock.max_size = policy.max_size;

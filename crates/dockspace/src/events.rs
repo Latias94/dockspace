@@ -48,6 +48,15 @@ pub enum DockEvent {
         /// Identifier of the cancelled close plan.
         request: CloseRequestId,
     },
+    /// Drawer presentation changed.
+    EdgeDockModeChanged {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Logical drawer side.
+        side: DockSide,
+        /// New presentation.
+        mode: crate::EdgeDockMode,
+    },
     /// Collapsible edge dock opened or collapsed.
     EdgeDockToggled {
         /// Owning surface.

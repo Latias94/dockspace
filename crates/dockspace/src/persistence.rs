@@ -203,6 +203,33 @@ mod compact_logical_rect {
     }
 }
 
+mod opt_compact_logical_rect {
+    use super::{Deserialize, Deserializer, LogicalRect, Serialize, Serializer};
+
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S: Serializer>(
+        rect: &Option<LogicalRect>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rect.map(|rect| [rect.x(), rect.y(), rect.width(), rect.height()])
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<LogicalRect>, D::Error> {
+        Option::<[f64; 4]>::deserialize(deserializer)?
+            .map(|[left, top, width, height]| LogicalRect::new(left, top, width, height))
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_edge_dock_mode(mode: &crate::EdgeDockMode) -> bool {
+    *mode == crate::EdgeDockMode::Docked
+}
+
 mod compact_physical_rect {
     use super::{Deserializer, PhysicalRect, Serialize, Serializer};
     use serde::Deserialize as _;
@@ -320,6 +347,9 @@ pub struct SavedRoot {
 /// enforce updated application constraints while retaining the user's `open` and `size`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedEdgeDock {
+    /// Persisted user presentation.
+    #[serde(default, skip_serializing_if = "is_default_edge_dock_mode")]
+    pub mode: crate::EdgeDockMode,
     /// Logical side.
     pub side: DockSide,
     /// Drawer root layout reference.
@@ -349,6 +379,13 @@ pub struct SavedEdgeDock {
 /// Serialized contained floating root.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedFloating {
+    /// Frame-specific coordinate reference when references differ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_compact_logical_rect"
+    )]
+    pub work_rect: Option<LogicalRect>,
     /// Floating presentation ID.
     pub id: FloatingId,
     /// Root layout inside the floating frame.
@@ -408,6 +445,13 @@ impl TryFrom<SavedViewport> for ViewportPlacement {
 /// Serialized logical surface.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSurface {
+    /// Shared coordinate reference inherited by frames without an override.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_compact_logical_rect"
+    )]
+    pub work_rect: Option<LogicalRect>,
     /// Stable surface ID.
     pub id: SurfaceId,
     /// Optional main root.
@@ -461,11 +505,72 @@ pub struct RestoreReport {
 }
 
 impl DockDocument {
+    /// Captures a layout with explicit fallback references for unreferenced frames.
+    pub fn from_layout_with_work_rects(
+        layout: &DockLayout,
+        keys: &ItemKeyMap,
+        app_version: Option<u32>,
+        work_rects: &BTreeMap<SurfaceId, LogicalRect>,
+    ) -> Result<Self, DockError> {
+        Self::capture(layout, keys, app_version, work_rects)
+    }
+
+    /// Rebases a saved surface atomically without resolving external keys.
+    pub fn rebase_floating_bounds(
+        &mut self,
+        surface: SurfaceId,
+        old_work_rect: LogicalRect,
+        new_work_rect: LogicalRect,
+        mode: crate::FloatingRebaseMode,
+        config: &crate::LayoutConfig,
+    ) -> Result<usize, DockError> {
+        let target = self
+            .surfaces
+            .iter_mut()
+            .find(|candidate| candidate.id == surface)
+            .ok_or(DockError::UnknownSurface(surface))?;
+        let projected = target
+            .floating
+            .iter()
+            .map(|frame| {
+                mode.project(
+                    frame.bounds,
+                    frame
+                        .work_rect
+                        .or(target.work_rect)
+                        .unwrap_or(old_work_rect),
+                    new_work_rect,
+                    config,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut changed = 0;
+        for (frame, bounds) in target.floating.iter_mut().zip(projected) {
+            changed += usize::from(
+                frame.bounds != bounds
+                    || frame.work_rect.or(target.work_rect) != Some(new_work_rect),
+            );
+            frame.bounds = bounds;
+            frame.work_rect = None;
+        }
+        target.work_rect = (!target.floating.is_empty()).then_some(new_work_rect);
+        Ok(changed)
+    }
+
     /// Captures a [`DockDocument`] from `layout` using `keys`.
     pub fn from_layout(
         layout: &DockLayout,
         keys: &ItemKeyMap,
         app_version: Option<u32>,
+    ) -> Result<Self, DockError> {
+        Self::capture(layout, keys, app_version, &BTreeMap::new())
+    }
+
+    fn capture(
+        layout: &DockLayout,
+        keys: &ItemKeyMap,
+        app_version: Option<u32>,
+        work_rects: &BTreeMap<SurfaceId, LogicalRect>,
     ) -> Result<Self, DockError> {
         let mut nodes = Vec::new();
         let mut surfaces = Vec::with_capacity(layout.surfaces.len());
@@ -479,6 +584,7 @@ impl DockDocument {
             for dock in &surf.edge_docks {
                 let defaults = EdgeDockPolicy::default_for(dock.side);
                 edge_docks.push(SavedEdgeDock {
+                    mode: dock.mode,
                     side: dock.side,
                     root: save_root(&dock.root, keys, &mut nodes)?,
                     open: dock.open,
@@ -497,14 +603,26 @@ impl DockDocument {
                 });
             }
             let mut floating = Vec::with_capacity(surf.floating.len());
+            let reference = |frame: &FloatingSpec| {
+                frame
+                    .work_rect
+                    .or_else(|| work_rects.get(&surf.id).copied())
+            };
+            let work_rect = surf.floating.first().and_then(reference).filter(|rect| {
+                surf.floating
+                    .iter()
+                    .all(|frame| reference(frame) == Some(*rect))
+            });
             for fl in &surf.floating {
                 floating.push(SavedFloating {
+                    work_rect: reference(fl).filter(|_| work_rect.is_none()),
                     id: fl.id,
                     root: save_root(&fl.root, keys, &mut nodes)?,
                     bounds: fl.bounds,
                 });
             }
             surfaces.push(SavedSurface {
+                work_rect,
                 id: surf.id,
                 main,
                 edge_docks,
@@ -606,6 +724,8 @@ impl DockDocument {
 
                 // Validate drawer numeric limits even if its root ends up pruned.
                 let probe_spec = EdgeDockSpec {
+                    mode: dock.mode,
+                    allow_mode_change: defaults.allow_mode_change,
                     side: dock.side,
                     root: DockRoot::new(dock.root.id, DockNode::Pane(ItemId::const_new::<1>())),
                     open: dock.open,
@@ -631,6 +751,8 @@ impl DockDocument {
                     &mut placeholder_hidden_items,
                 )? {
                     edge_docks.push(EdgeDockSpec {
+                        mode: dock.mode,
+                        allow_mode_change: defaults.allow_mode_change,
                         side: dock.side,
                         root,
                         open: dock.open,
@@ -659,6 +781,7 @@ impl DockDocument {
                     &mut placeholder_hidden_items,
                 )? {
                     floating.push(FloatingSpec {
+                        work_rect: fl.work_rect.or(surf.work_rect),
                         id: fl.id,
                         root,
                         bounds: fl.bounds,

@@ -84,7 +84,7 @@ pub use dockspace::Dockspace;
 pub use error::{DockError, PersistenceError};
 pub use events::{DockEffect, DockEvent};
 pub use geometry::{
-    Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, GeometryError,
+    Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, EdgeInsets, GeometryError,
     LayoutDirection, LogicalPoint, LogicalRect, LogicalSize, PaneSizing, PaneSizingBuilder,
     PaneSizingError, PhysicalPoint, PhysicalRect, PhysicalSize, ResizeEdge, ScaleFactor,
 };
@@ -93,19 +93,21 @@ pub use ids::{
     RootId, SplitterId, SurfaceId, TabKey, ZeroIdError,
 };
 pub use interaction::{
-    DragCommitOutcome, DragModifiers, DragSource, DragStatus, DragTarget, DragUpdate,
-    ExternalDragPreview, ExternalDropTarget, TabDropSlot,
+    DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
+    DragUpdate, ExternalDragPreview, ExternalDropTarget, TabDropSlot,
 };
 pub use layout::{
     ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
     FloatingChromeQuery, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape,
     SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter,
-    SolvedTabs, SolvedTree, SurfaceLayout, TabDwellIndicator, TabGapIndicator, resolve_grid_shape,
+    SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabDwellIndicator, TabGapIndicator,
+    resolve_grid_shape,
 };
 pub use model::{
-    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
-    GridShape, ItemLocation, RootAllocation, SurfaceKind, TabDecl, TabMemberInfo,
-    ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState, ZoomTarget,
+    DockLayout, DockNode, DockRoot, DockSurface, EdgeDockMode, EdgeDockPolicy, EdgeDockSpec,
+    FloatingRebaseMode, FloatingSpec, GridShape, ItemLocation, RootAllocation, SurfaceKind,
+    TabDecl, TabMemberInfo, ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
+    ZoomTarget,
 };
 #[cfg(feature = "motion")]
 pub use motion::{

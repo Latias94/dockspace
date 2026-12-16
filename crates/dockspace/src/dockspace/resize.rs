@@ -199,6 +199,11 @@ impl Dockspace {
         let started_open = dock.open;
         let layout =
             self.solve_committed_resize(&committed, surface, surface_bounds, direction, metrics)?;
+        if layout.auto_collapsed_edge_docks.contains(&side) {
+            return Err(DockError::PolicyRejected(
+                "automatically collapsed edge dock",
+            ));
+        }
         let initial_displayed_extent = layout
             .edge_docks
             .iter()
@@ -399,15 +404,18 @@ impl Dockspace {
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
-                compute_floating_resized_bounds(
-                    *initial_displayed_bounds,
-                    *edge,
-                    dx,
-                    dy,
-                    self.last_surface_bounds.get(surface).copied(),
-                    &self.config,
-                )
-                .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
+                self.padded_surface_bounds(*surface)
+                    .and_then(|padded| {
+                        compute_floating_resized_bounds(
+                            *initial_displayed_bounds,
+                            *edge,
+                            dx,
+                            dy,
+                            padded,
+                            &self.config,
+                        )
+                    })
+                    .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
         };
         self.active_resize = Some(active);
@@ -426,9 +434,15 @@ impl Dockspace {
                 surface,
                 side,
                 started_open,
+                initial_stored_size,
                 ..
             } => {
                 let now_open = self.is_edge_dock_open(surface, side);
+                if now_open == started_open
+                    && self.edge_dock_size(surface, side) == Some(initial_stored_size)
+                {
+                    return Ok(true);
+                }
                 if now_open != started_open {
                     self.events.push(DockEvent::EdgeDockToggled {
                         surface,
@@ -444,6 +458,7 @@ impl Dockspace {
             | ActiveResize::FloatingResize {
                 surface, floating, ..
             } => {
+                self.commit_floating_reference(surface, floating);
                 if let Some(bounds) = self
                     .tree
                     .surfaces

@@ -25,17 +25,19 @@ pub(crate) struct MotionTracker {
 #[derive(Clone, Debug, Default)]
 struct SurfaceMotion {
     last_viewport: Option<(LogicalRect, LayoutDirection)>,
+    config: Option<LayoutConfig>,
     nodes: BTreeMap<NodeId, RectMotion>,
     grid_splitters: BTreeMap<SplitterId, GridSplitterMotion>,
     edge_docks: BTreeMap<(DockSide, RootId), EdgeMotion>,
     floating: BTreeMap<FloatingId, RectMotion>,
     drop_preview: Option<RectMotion>,
-    drop_preview_anchor: Option<(Option<GuideClusterScope>, Option<FloatingId>)>,
+    drop_preview_anchor: Option<(Option<GuideClusterScope>, Option<crate::SurfaceHitOwner>)>,
 }
 
 #[derive(Clone, Debug)]
 struct EdgeMotion {
-    extent: RectMotion,
+    reservation: RectMotion,
+    display: RectMotion,
     open: bool,
     grid_shapes: BTreeMap<NodeId, ResolvedGridShape>,
 }
@@ -76,9 +78,32 @@ impl MotionTracker {
             .ok_or(DockError::UnknownSurface(layout.surface))?;
         let motion = self.surfaces.entry(layout.surface).or_default();
         let viewport = (layout.bounds, layout.direction);
-        if motion.last_viewport != Some(viewport) {
+        if let Some((previous, direction)) = motion.last_viewport
+            && direction == layout.direction
+            && previous.size() == layout.bounds.size()
+            && motion.config.as_ref() == Some(config)
+        {
+            if previous.min() != layout.bounds.min() {
+                let dx = layout.bounds.x() - previous.x();
+                let dy = layout.bounds.y() - previous.y();
+                for tracker in motion
+                    .nodes
+                    .values_mut()
+                    .chain(motion.floating.values_mut())
+                    .chain(motion.drop_preview.iter_mut())
+                {
+                    tracker.translate(dx, dy);
+                }
+                for tracker in motion.grid_splitters.values_mut() {
+                    tracker.before.translate(dx, dy);
+                    tracker.after.translate(dx, dy);
+                }
+                motion.last_viewport = Some(viewport);
+            }
+        } else {
             *motion = SurfaceMotion {
                 last_viewport: Some(viewport),
+                config: Some(config.clone()),
                 ..SurfaceMotion::default()
             };
         }
@@ -153,7 +178,7 @@ impl MotionTracker {
                     .find(|cluster| cluster.buttons.iter().any(|button| button.active))
                     .map(|cluster| cluster.scope)
             });
-            let anchor = (scope, overlay.target_floating);
+            let anchor = (scope, overlay.target_owner);
             if motion.drop_preview_anchor != Some(anchor) {
                 // Interpolate within a target and snap when its container or paint layer changes.
                 motion.drop_preview = None;
@@ -199,34 +224,108 @@ impl Animator<'_> {
     fn animate_regions(&mut self, layout: &mut SurfaceLayout) -> Result<bool, DockError> {
         // Solve each moving drawer and the main root against one shared partition, so panes and
         // their clips follow the same boundary even when several drawers animate together.
-        let mut main_bounds = layout.bounds;
+        let mut main_bounds = layout.padded_bounds;
         let mut edge_active = false;
         let mut edge_tree_active = false;
         let empty_grids = BTreeMap::new();
-        for dock in &mut layout.edge_docks {
-            let spec = &self.surface.edge_docks[&dock.side];
+        let mut samples = BTreeMap::new();
+        let last_island = layout
+            .edge_docks
+            .iter()
+            .rev()
+            .find(|dock| dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()))
+            .map(|dock| dock.side);
+        for dock in &layout.edge_docks {
+            let gap = if (dock.open || dock.collapsed_strip_bounds.is_some())
+                && last_island != Some(dock.side)
+            {
+                self.config.edge_dock_gap.clamp(0.0, f64::MAX)
+            } else {
+                0.0
+            };
             let extent =
-                LogicalRect::new(0.0, 0.0, dock.bounds.axis_extent(dock.side.axis()), 0.0)?;
+                LogicalRect::new(0.0, 0.0, dock.bounds.axis_extent(dock.side.axis()), gap)?;
+            let zero = LogicalRect::new(0.0, 0.0, 0.0, 0.0)?;
+            let reservation = if dock.is_island() { zero } else { extent };
+            let display = if dock.is_island() { extent } else { zero };
             let tracker = self
                 .motion
                 .edge_docks
                 .entry((dock.side, dock.root))
                 .or_insert_with(|| EdgeMotion {
-                    extent: RectMotion::new(extent),
+                    reservation: RectMotion::new(reservation),
+                    display: RectMotion::new(display),
                     open: dock.open,
                     grid_shapes: BTreeMap::new(),
                 });
             if let Some(solved) = &dock.tree {
                 tracker.grid_shapes.clone_from(&solved.grid_shapes);
             }
-            let sample = sample_rect(&mut tracker.extent, extent, self.transition, self.now);
-            tracker.open = dock.open || (sample.is_active() && tracker.open);
-            let changing = sample.is_active() || sample.rect() != extent;
+            let reserved = sample_rect(
+                &mut tracker.reservation,
+                reservation,
+                self.transition,
+                self.now,
+            );
+            let displayed = sample_rect(&mut tracker.display, display, self.transition, self.now);
+            let changing = reserved.is_active() || displayed.is_active();
+            tracker.open = dock.open || (changing && tracker.open);
             edge_active |= changing;
-            let bounds = carve_edge(&mut main_bounds, dock.physical_side, sample.rect().width())?;
+            samples.insert(dock.side, (reserved.rect(), displayed.rect(), changing));
+        }
+        let mut reservations = BTreeMap::new();
+        for side in [
+            DockSide::Left,
+            DockSide::Right,
+            DockSide::Top,
+            DockSide::Bottom,
+        ] {
+            if let Some(&(reservation, _, _)) = samples.get(&side) {
+                let side_physical = side.physical(layout.direction);
+                reservations.insert(
+                    side,
+                    carve_edge(&mut main_bounds, side_physical, reservation.width())?,
+                );
+                carve_edge(&mut main_bounds, side_physical, reservation.height())?;
+            }
+        }
+        if !edge_active {
+            main_bounds = layout.main_bounds;
+        }
+        if edge_active {
+            for dock in &mut layout.edge_docks {
+                let (reserved, displayed, changing) = samples[&dock.side];
+                if changing {
+                    dock.mode = if reserved.width() > displayed.width() {
+                        crate::EdgeDockMode::Docked
+                    } else if displayed.width() > reserved.width() {
+                        crate::EdgeDockMode::Island
+                    } else {
+                        dock.mode
+                    };
+                }
+            }
+            layout
+                .edge_docks
+                .sort_by_key(|dock| (dock.is_island(), dock.side));
+        }
+        let stage = main_bounds.inset(self.config.island_inset)?;
+        let mut remaining = stage;
+        for dock in &mut layout.edge_docks {
+            let spec = &self.surface.edge_docks[&dock.side];
+            let tracker = &self.motion.edge_docks[&(dock.side, dock.root)];
+            let (_, display, changing) = samples[&dock.side];
+            let (bounds, clip) = if dock.is_island() {
+                let bounds = carve_edge(&mut remaining, dock.physical_side, display.width())?;
+                carve_edge(&mut remaining, dock.physical_side, display.height())?;
+                (bounds, stage)
+            } else {
+                (reservations[&dock.side], layout.padded_bounds)
+            };
             let reflow = changing || (edge_active && dock.bounds != bounds);
             if reflow {
                 let mut overflow = false;
+                let mode = dock.mode;
                 *dock = build_solved_edge_dock(
                     self.tree,
                     self.policy,
@@ -237,19 +336,20 @@ impl Animator<'_> {
                     dock.auto_collapsed,
                     dock.physical_side,
                     bounds,
-                    layout.bounds,
+                    clip,
                     layout.direction,
                     self.metrics,
                     &tracker.grid_shapes,
                     &mut overflow,
                 )?;
+                dock.mode = mode;
                 dock.resize_handle = None;
             }
             if let Some(solved) = &mut dock.tree {
                 edge_tree_active |= self.animate_tree(
                     solved,
                     RootChrome::new(self.surface, &self.tree.roots[&dock.root]),
-                    dock.bounds.clamp_to(layout.bounds),
+                    dock.bounds.clamp_to(clip),
                     reflow,
                 )?;
             }
@@ -271,7 +371,7 @@ impl Animator<'_> {
                     RootChrome::new(self.surface, root),
                     root,
                     main_bounds,
-                    main_bounds.clamp_to(layout.bounds),
+                    main_bounds,
                     layout.direction,
                     self.metrics,
                     layout
@@ -324,7 +424,7 @@ impl Animator<'_> {
                     floating.z_order,
                     floating.is_frontmost,
                     sample.rect(),
-                    layout.bounds,
+                    layout.padded_bounds,
                     layout.direction,
                     self.metrics,
                     &floating.tree.grid_shapes,
@@ -385,12 +485,7 @@ impl Animator<'_> {
         if moving {
             // Keep visual hairlines aligned with interpolated sibling bounds (non-operable during motion)
             // instead of blacking out every 1px divider for 200ms.
-            project_animated_splitters(
-                self.tree,
-                tree,
-                self.config.splitter_thickness.max(1.0),
-                clip,
-            );
+            project_animated_splitters(self.tree, tree, self.config, clip);
             tree.junctions.clear();
         }
         if moved.is_empty() {
@@ -519,11 +614,23 @@ impl Animator<'_> {
             splitter.draw_bounds = match axis {
                 Axis::Horizontal => {
                     let x = before.max().x();
-                    LogicalRect::new(x, parent.y(), (after.x() - x).max(0.0), parent.height())?
+                    let thickness = self.config.visual_splitter_thickness(after.x() - x);
+                    LogicalRect::new(
+                        f64::midpoint(x, after.x()) - thickness * 0.5,
+                        parent.y(),
+                        thickness,
+                        parent.height(),
+                    )?
                 }
                 Axis::Vertical => {
                     let y = before.max().y();
-                    LogicalRect::new(parent.x(), y, parent.width(), (after.y() - y).max(0.0))?
+                    let thickness = self.config.visual_splitter_thickness(after.y() - y);
+                    LogicalRect::new(
+                        parent.x(),
+                        f64::midpoint(y, after.y()) - thickness * 0.5,
+                        parent.width(),
+                        thickness,
+                    )?
                 }
             };
             splitter.before_bounds = before;
@@ -581,7 +688,7 @@ impl Animator<'_> {
 fn project_animated_splitters(
     workspace: &WorkspaceTree,
     solved: &mut SolvedTree,
-    thickness: f64,
+    config: &LayoutConfig,
     clip: LogicalRect,
 ) {
     let mut kept = Vec::with_capacity(solved.splitters.len());
@@ -608,6 +715,8 @@ fn project_animated_splitters(
                                     let (left, right) =
                                         if a.x() <= b.x() { (a, b) } else { (b, a) };
                                     let mid_x = f64::midpoint(left.max().x(), right.x());
+                                    let thickness = config
+                                        .visual_splitter_thickness(right.x() - left.max().x());
                                     LogicalRect::new(
                                         mid_x - thickness * 0.5,
                                         parent.y(),
@@ -620,6 +729,8 @@ fn project_animated_splitters(
                                     let (top, bottom) =
                                         if a.y() <= b.y() { (a, b) } else { (b, a) };
                                     let mid_y = f64::midpoint(top.max().y(), bottom.y());
+                                    let thickness = config
+                                        .visual_splitter_thickness(bottom.y() - top.max().y());
                                     LogicalRect::new(
                                         parent.x(),
                                         mid_y - thickness * 0.5,

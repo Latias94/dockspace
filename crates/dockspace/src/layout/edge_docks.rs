@@ -14,11 +14,20 @@ use crate::tree::{EdgeDock, NodeKind, Root, Surface, WorkspaceTree};
 #[derive(Clone, Copy)]
 struct Drawer<'a> {
     dock: &'a EdgeDock,
+    gap: f64,
     open: bool,
     preferred: f64,
 }
 
 impl Drawer<'_> {
+    fn visible(self) -> bool {
+        self.open || self.dock.collapsed_strip_extent > 0.0
+    }
+
+    fn spacing(self) -> f64 {
+        if self.visible() { self.gap } else { 0.0 }
+    }
+
     fn minimum(self) -> f64 {
         if self.open {
             self.dock.min_size
@@ -158,7 +167,9 @@ fn partition<'a>(
         let side = drawer.dock.side;
         let axis = side.axis();
         let later_min = reserved_extent(&drawers[index + 1..], axis);
-        let available = (main_bounds.axis_extent(axis) - main_min.axis(axis) - later_min).max(0.0);
+        let room = (main_bounds.axis_extent(axis) - main_min.axis(axis) - later_min).max(0.0);
+        let gap = drawer.spacing().min(room);
+        let available = room - gap;
         let wanted = if drawer.open && !minimum_only {
             drawer.preferred
         } else {
@@ -169,6 +180,7 @@ fn partition<'a>(
             side.physical(direction),
             wanted.min(available),
         )?;
+        carve_edge(&mut main_bounds, side.physical(direction), gap)?;
         placements.push(EdgeDockPlacement {
             dock: drawer.dock,
             open: drawer.open,
@@ -186,7 +198,7 @@ fn reserved_extent(drawers: &[Drawer<'_>], axis: Axis) -> f64 {
         .iter()
         .copied()
         .filter(|drawer| drawer.dock.side.axis() == axis)
-        .map(Drawer::minimum)
+        .map(|drawer| drawer.minimum() + drawer.spacing())
         .sum::<f64>()
         .min(f64::MAX)
 }
@@ -464,7 +476,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
     resize: Option<(DockSide, f64)>,
 ) -> Result<EdgeDockBudget<'a>, DockError> {
-    let mut drawers: Vec<_> = [
+    let (mut drawers, mut islands): (Vec<_>, Vec<_>) = [
         DockSide::Left,
         DockSide::Right,
         DockSide::Top,
@@ -479,12 +491,17 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         }
         let proposed = resize.filter(|(resized, _)| *resized == side);
         Some(Drawer {
+            gap: config.edge_dock_gap.clamp(0.0, f64::MAX),
             dock,
             open: dock.open || proposed.is_some(),
             preferred: proposed.map_or(dock.size, |(_, size)| size),
         })
     })
-    .collect();
+    .partition(|drawer| drawer.dock.mode == crate::EdgeDockMode::Docked);
+    if let Some(last) = islands.iter_mut().rev().find(|drawer| drawer.visible()) {
+        last.gap = 0.0;
+    }
+    let dynamic_grids = BTreeMap::new();
     let main_root = surface.main_root.and_then(|id| tree.roots.get(&id));
     let mut measure = MainMeasure {
         tree,
@@ -493,7 +510,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         surface,
         root: main_root,
         metrics,
-        frozen_grids,
+        frozen_grids: &dynamic_grids,
         has_grid: tree
             .nodes
             .values()
@@ -505,13 +522,16 @@ pub(crate) fn solve_edge_dock_budget<'a>(
                     shape: GridShape::Auto,
                     ..
                 }
-            ) && !frozen_grids.contains_key(&n.id)
+            )
         }),
         main: None,
     };
 
     let mut fit = fit_open_drawers(&drawers, bounds, direction, &mut measure)?;
-    let min_required_size = LogicalSize::new(fit.required.width, fit.required.height)?;
+    let min_required_size = LogicalSize::new(
+        (fit.required.width + config.surface_padding.horizontal()).min(f64::MAX),
+        (fit.required.height + config.surface_padding.vertical()).min(f64::MAX),
+    )?;
     let mut auto_collapsed = Vec::new();
     if fit.overflowed
         && measure.has_auto_grid
@@ -544,7 +564,11 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         fit = fit_open_drawers(&drawers, bounds, direction, &mut measure)?;
     }
     // Use the grid shapes and memo for the partition actually handed to placement.
+    measure.frozen_grids = frozen_grids;
     measure.demand(fit.partition.main_bounds);
+    let stage = fit.partition.main_bounds.inset(config.island_inset)?;
+    let overlay = partition(&islands, stage, direction, Extents::default(), false)?;
+    fit.partition.placements.extend(overlay.placements);
     Ok(EdgeDockBudget {
         placements: fit.partition.placements,
         main_bounds: fit.partition.main_bounds,

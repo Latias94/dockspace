@@ -42,6 +42,7 @@ impl Dockspace {
         )?;
         // Gesture cancellation exclusively closes any active provisional ghost surface once.
         self.cancel_all_gestures();
+        self.last_surface_bounds.clear();
         self.close.clear();
         #[cfg(feature = "motion")]
         {
@@ -52,7 +53,6 @@ impl Dockspace {
 
         for sid in pop_out_surfaces(&old_tree).map(|(sid, _, _)| sid) {
             if !self.tree.surfaces.contains_key(&sid) {
-                self.last_surface_bounds.remove(&sid);
                 self.effects.push(DockEffect::CloseSurface { surface: sid });
             }
         }
@@ -102,6 +102,28 @@ impl Dockspace {
         is_known: impl FnMut(&crate::persistence::ExternalKey) -> bool,
     ) -> Result<RestoreReport, DockError> {
         self.load_document_with_policy(document, keys, UnknownKeyPolicy::KeepVisible, is_known)
+    }
+
+    /// Restores and rebases the listed surfaces before committing the layout and key bindings.
+    /// Unlisted surfaces retain their saved geometry.
+    #[cfg(feature = "serde")]
+    pub fn load_document_rebased(
+        &mut self,
+        document: DockDocument,
+        keys: &mut ItemKeyMap,
+        work_rects: &std::collections::BTreeMap<crate::SurfaceId, crate::LogicalRect>,
+        mode: crate::FloatingRebaseMode,
+        is_known: impl FnMut(&crate::persistence::ExternalKey) -> bool,
+    ) -> Result<RestoreReport, DockError> {
+        let mut staged_keys = keys.clone();
+        let (mut layout, report) = document.into_layout(&mut staged_keys, is_known)?;
+        for (&surface, &bounds) in work_rects {
+            layout.rebase_floating_bounds(surface, bounds, bounds, mode, &self.config)?;
+        }
+        self.reset_layout(layout)?;
+        self.last_surface_bounds.clone_from(work_rects);
+        *keys = staged_keys;
+        Ok(report)
     }
 
     /// Restores a [`DockDocument`] with an explicit [`UnknownKeyPolicy`], leaving `keys` untouched if restoration fails.

@@ -300,6 +300,7 @@ fn relay_telemetry_compacts_after_fleet_health_leaves_and_can_split_it_back_in()
             .unwrap()
     };
     let drag_update = |local_pos, suppress_docking| DragUpdate {
+        over_own_chrome: false,
         surface: Some(MAIN_SURFACE),
         local_pos: Some(local_pos),
         surface_bounds: Some(bounds()),
@@ -648,6 +649,7 @@ fn real_workbench_chaos_monkey_preserves_interactive_operability() {
                                     let alt = rng.pick(6) == 0;
                                     let _ = ds.update_drag(
                                         &DragUpdate {
+                                            over_own_chrome: false,
                                             surface: Some(MAIN_SURFACE),
                                             local_pos: LogicalPoint::new(x, y).ok(),
                                             surface_bounds: Some(bounds()),
