@@ -47,6 +47,10 @@
 
 use dockspace::{LayoutDirection, LogicalPoint, LogicalRect, TabKey, TabMemberInfo};
 
+mod header;
+pub use header::{HeaderActionId, HeaderActionSlot, SolvedHeaderAction};
+use header::{HeaderBand, horizontal_slice};
+
 /// Sizing parameters for solving a horizontal tab strip inside a container's `header_bounds`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabStripConfig {
@@ -67,6 +71,8 @@ pub struct TabStripConfig {
     pub overflow_button_extent: f64,
     /// Horizontal spacing between adjacent tabs and overflow controls.
     pub spacing: f64,
+    /// Space on the inward side of each visible header action, in logical points.
+    pub action_spacing: f64,
 }
 
 impl Default for TabStripConfig {
@@ -79,16 +85,24 @@ impl Default for TabStripConfig {
             reserve_close_slot: true,
             overflow_button_extent: 24.0,
             spacing: 2.0,
+            action_spacing: 0.0,
         }
     }
 }
 
-fn nonnegative_finite(value: f64) -> f64 {
+const fn nonnegative_finite(value: f64) -> f64 {
     if value.is_finite() {
         value.max(0.0)
     } else {
         0.0
     }
+}
+
+/// Returns the trailing inset for a close or status slot in logical points.
+/// Non-finite padding follows the same zero-padding fallback as the strip solver.
+#[must_use]
+pub const fn effective_close_inset(tab_horizontal_padding: f64) -> f64 {
+    (nonnegative_finite(tab_horizontal_padding) * 0.25).clamp(2.0, 4.0)
 }
 
 /// One visible or partially clipped tab inside [`SolvedTabStrip`].
@@ -117,6 +131,8 @@ pub struct SolvedTabItem {
 /// Hit-test outcome inside a [`SolvedTabStrip`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabStripHit {
+    /// Clicked or hovered a host-provided header button.
+    Action(HeaderActionId),
     /// Clicked or hovered a tab's body.
     TabBody(TabKey),
     /// Clicked or hovered a tab's close button.
@@ -129,6 +145,22 @@ pub enum TabStripHit {
     OverflowMenu,
     /// Clicked empty trailing space in the strip (whole-group drag region).
     EmptySpace,
+}
+
+/// Drop targeting result for a pointer over a tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabStripDropHit {
+    /// A valid insertion gap in the tab viewport.
+    Gap {
+        /// Insertion index in the original member slice, including hidden members.
+        index: usize,
+        /// Visible tab under the pointer, including its close slot, if any.
+        hovered: Option<TabKey>,
+    },
+    /// Header chrome or spacing outside the viewport blocks insertion.
+    Blocked,
+    /// The pointer is outside the header.
+    Outside,
 }
 
 // Unscrolled horizontal geometry in logical flow order, including offscreen tabs.
@@ -146,6 +178,12 @@ struct TabSpan {
 pub struct SolvedTabStrip {
     /// Complete header rectangle.
     pub header_bounds: LogicalRect,
+    /// Visible leading actions in input order, from the edge toward the tabs.
+    pub leading_actions: Vec<SolvedHeaderAction>,
+    /// Visible trailing actions in input order, from the tabs toward the edge.
+    pub trailing_actions: Vec<SolvedHeaderAction>,
+    /// Valid actions removed for lack of space, in removal order.
+    pub hidden_actions: Vec<HeaderActionId>,
     /// Clipped tab scrolling viewport inside `header_bounds`.
     pub viewport: LogicalRect,
     /// Clamped horizontal scroll offset (`0.0..=max_scroll_offset`).
@@ -187,6 +225,40 @@ impl SolvedTabStrip {
         direction: LayoutDirection,
         config: TabStripConfig,
         closable: impl Fn(&TabMemberInfo) -> bool,
+        measure_label_width: F,
+    ) -> Self
+    where
+        F: FnMut(&TabMemberInfo) -> f64,
+    {
+        Self::solve_with_actions(
+            header_bounds,
+            members,
+            scroll_offset,
+            direction,
+            config,
+            &[],
+            &[],
+            closable,
+            measure_label_width,
+        )
+    }
+
+    /// Solves a strip with actions in logical order on either side of the tabs and controls.
+    ///
+    /// The first valid occurrence of each ID wins, scanning leading actions first.
+    /// Narrow headers retain higher priorities, then actions closer to the outer
+    /// edges, then earlier inputs. Overflow menus take precedence over actions.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_with_actions<F>(
+        header_bounds: LogicalRect,
+        members: &[TabMemberInfo],
+        scroll_offset: f64,
+        direction: LayoutDirection,
+        config: TabStripConfig,
+        leading_actions: &[HeaderActionSlot],
+        trailing_actions: &[HeaderActionSlot],
+        closable: impl Fn(&TabMemberInfo) -> bool,
         mut measure_label_width: F,
     ) -> Self
     where
@@ -196,6 +268,8 @@ impl SolvedTabStrip {
         let max_width = nonnegative_finite(config.max_tab_width).max(min_width);
         let spacing = nonnegative_finite(config.spacing);
         let horizontal_padding = nonnegative_finite(config.tab_horizontal_padding);
+        let close_inset = effective_close_inset(horizontal_padding);
+        let pad = (horizontal_padding * 0.5).max(2.0);
         let close_extent = nonnegative_finite(config.close_button_extent);
         let close_slot_width = |closable| {
             if closable || config.reserve_close_slot {
@@ -204,19 +278,15 @@ impl SolvedTabStrip {
                 0.0
             }
         };
-        let avail_w = header_bounds.width();
         let visible_members = members.iter().enumerate().filter(|(_, m)| m.visible);
-        let lone_tab = visible_members.clone().take(2).count() == 1;
         let mut next_start = 0.0;
-        let tab_spans: Vec<TabSpan> = visible_members
+        let mut tab_spans: Vec<TabSpan> = visible_members
             .clone()
             .map(|(ordinal, m)| {
                 let text_w = nonnegative_finite(measure_label_width(m));
                 let closable = closable(m);
                 let close_w = close_slot_width(closable);
                 let width = (text_w + horizontal_padding + close_w).clamp(min_width, max_width);
-                // A lone tab has no overflow controls. Keep its trailing close button reachable.
-                let width = if lone_tab { width.min(avail_w) } else { width };
                 let span = TabSpan {
                     key: m.key,
                     ordinal,
@@ -229,59 +299,41 @@ impl SolvedTabStrip {
             })
             .collect();
 
-        let content_width = tab_spans
+        let mut content_width = tab_spans
             .last()
             .map_or(0.0, |span| (span.start + span.width).min(f64::MAX));
-        let overflows = content_width > header_bounds.width() + 0.5 && tab_spans.len() > 1;
-
         let btn_w = nonnegative_finite(config.overflow_button_extent);
-        let full_controls_w = btn_w * 3.0 + spacing * 3.0;
-        // Only enable dual scroll buttons when a meaningful slice of tab strip remains visible.
         let min_tab_slice = min_width.clamp(16.0, 32.0);
-        let (scroll_backward, scroll_forward, overflow_menu, controls_total) =
-            if overflows && btn_w > 0.0 && avail_w > 0.0 {
-                let h = header_bounds.height();
-                let y = header_bounds.y();
-                if avail_w >= full_controls_w + min_tab_slice {
-                    let origin_x = match direction {
-                        LayoutDirection::Ltr => header_bounds.max().x() - full_controls_w + spacing,
-                        LayoutDirection::Rtl => header_bounds.x(),
-                    };
-                    let b0 = LogicalRect::new(origin_x, y, btn_w, h).ok();
-                    let b1 = LogicalRect::new(origin_x + btn_w + spacing, y, btn_w, h).ok();
-                    let b2 = LogicalRect::new(origin_x + (btn_w + spacing) * 2.0, y, btn_w, h).ok();
-                    (b0, b1, b2, full_controls_w)
+        let menu_reserve = if tab_spans.len() > 1 { btn_w } else { 0.0 };
+        let mut band = HeaderBand::new(header_bounds, direction);
+        let (leading_actions, trailing_actions, hidden_actions) = band.place_actions(
+            leading_actions,
+            trailing_actions,
+            nonnegative_finite(config.action_spacing),
+            content_width.min(min_tab_slice + menu_reserve),
+        );
+        let middle_width = band.width();
+        if let [only] = tab_spans.as_mut_slice() {
+            only.width = only.width.min(band.remaining().width());
+            content_width = only.width;
+        }
+        let overflows = content_width > middle_width + 0.5 && tab_spans.len() > 1;
+        let (scroll_backward, scroll_forward, overflow_menu) =
+            if overflows && btn_w > 0.0 && middle_width > 0.0 {
+                if middle_width >= (btn_w + spacing) * 3.0 + min_tab_slice {
+                    let menu = band.take_trailing(btn_w, spacing);
+                    let forward = band.take_trailing(btn_w, spacing);
+                    let backward = band.take_trailing(btn_w, spacing);
+                    (Some(backward), Some(forward), Some(menu))
                 } else {
-                    // Narrow header: prioritize an in-bounds overflow menu button before scroll buttons.
-                    let menu_w = btn_w.min(avail_w);
-                    let menu_x = match direction {
-                        LayoutDirection::Ltr => header_bounds.max().x() - menu_w,
-                        LayoutDirection::Rtl => header_bounds.x(),
-                    };
-                    let menu_rect = LogicalRect::new(menu_x, y, menu_w, h).ok();
-                    (None, None, menu_rect, menu_w)
+                    (None, None, Some(band.take_trailing(btn_w, 0.0)))
                 }
             } else {
-                (None, None, None, 0.0)
+                (None, None, None)
             };
 
-        let viewport_w = (avail_w - controls_total).max(0.0);
-        let viewport = match direction {
-            LayoutDirection::Ltr => LogicalRect::new(
-                header_bounds.x(),
-                header_bounds.y(),
-                viewport_w,
-                header_bounds.height(),
-            )
-            .unwrap_or(header_bounds),
-            LayoutDirection::Rtl => LogicalRect::new(
-                header_bounds.x() + controls_total,
-                header_bounds.y(),
-                viewport_w,
-                header_bounds.height(),
-            )
-            .unwrap_or(header_bounds),
-        };
+        let viewport = band.remaining();
+        let viewport_w = viewport.width();
 
         let max_scroll_offset = (content_width - viewport_w).max(0.0);
         let scroll_offset = if scroll_offset.is_finite() {
@@ -310,8 +362,8 @@ impl SolvedTabStrip {
             let close_w = close_slot_width(span.closable);
             let trailing_slot_bounds = if close_w > 0.0 {
                 let cx = match direction {
-                    LayoutDirection::Ltr => full_bounds.max().x() - close_w - 4.0,
-                    LayoutDirection::Rtl => full_bounds.x() + 4.0,
+                    LayoutDirection::Ltr => full_bounds.max().x() - close_w - close_inset,
+                    LayoutDirection::Rtl => full_bounds.x() + close_inset,
                 };
                 LogicalRect::new(cx, full_bounds.y(), close_w, full_bounds.height())
                     .ok()
@@ -319,22 +371,18 @@ impl SolvedTabStrip {
             } else {
                 None
             };
-            let pad = (horizontal_padding * 0.5).max(2.0);
-            let tab_w = full_bounds.width();
-            let text_start = pad.min(tab_w);
-            let text_end = (tab_w - pad - close_w).max(text_start);
-            let text_x = match direction {
-                LayoutDirection::Ltr => full_bounds.x() + text_start,
-                LayoutDirection::Rtl => full_bounds.max().x() - text_end,
+            let left = full_bounds.x();
+            let right = full_bounds.max().x();
+            let text_layout_bounds = match direction {
+                LayoutDirection::Ltr => {
+                    let start = (left + pad).min(right);
+                    horizontal_slice(full_bounds, start, (right - close_w - pad).max(start))
+                }
+                LayoutDirection::Rtl => {
+                    let start = (right - pad).max(left);
+                    horizontal_slice(full_bounds, (left + pad + close_w).min(start), start)
+                }
             };
-            let text_layout_bounds = LogicalRect::new(
-                text_x.clamp(full_bounds.x(), full_bounds.max().x()),
-                full_bounds.y(),
-                text_end - text_start,
-                full_bounds.height(),
-            )
-            .unwrap_or(full_bounds)
-            .clamp_to(full_bounds);
             let text_bounds = text_layout_bounds.clamp_to(visible_bounds);
 
             tabs.push(SolvedTabItem {
@@ -351,18 +399,27 @@ impl SolvedTabStrip {
         }
 
         let trailing_space = if !overflows && content_width < viewport_w {
-            let rem = viewport_w - content_width;
-            let tx = match direction {
-                LayoutDirection::Ltr => viewport.x() + content_width,
-                LayoutDirection::Rtl => viewport.x(),
-            };
-            LogicalRect::new(tx, viewport.y(), rem, viewport.height()).ok()
+            Some(match direction {
+                LayoutDirection::Ltr => horizontal_slice(
+                    viewport,
+                    (viewport.x() + content_width).min(viewport.max().x()),
+                    viewport.max().x(),
+                ),
+                LayoutDirection::Rtl => horizontal_slice(
+                    viewport,
+                    viewport.x(),
+                    (viewport.max().x() - content_width).max(viewport.x()),
+                ),
+            })
         } else {
             None
         };
 
         Self {
             header_bounds,
+            leading_actions,
+            trailing_actions,
+            hidden_actions,
             viewport,
             scroll_offset,
             max_scroll_offset,
@@ -410,11 +467,29 @@ impl SolvedTabStrip {
             .clamp(0.0, self.max_scroll_offset)
     }
 
-    /// Hit-tests `point` against tabs, close buttons, overflow controls, and trailing space.
+    /// Returns the bounds of a visible header action, or `None` for absent or hidden IDs.
+    #[must_use]
+    pub fn action_bounds(&self, id: HeaderActionId) -> Option<LogicalRect> {
+        self.leading_actions
+            .iter()
+            .chain(&self.trailing_actions)
+            .find(|action| action.id == id)
+            .map(|action| action.bounds)
+    }
+
+    /// Hit-tests `point` against header actions, tabs, close buttons, controls, and empty space.
     #[must_use]
     pub fn hit_test(&self, point: LogicalPoint) -> Option<TabStripHit> {
         if !self.header_bounds.contains(point) {
             return None;
+        }
+        if let Some(action) = self
+            .leading_actions
+            .iter()
+            .chain(&self.trailing_actions)
+            .find(|action| action.bounds.contains(point))
+        {
+            return Some(TabStripHit::Action(action.id));
         }
         if self.scroll_backward.is_some_and(|r| r.contains(point)) {
             return Some(TabStripHit::ScrollBackward);
@@ -434,6 +509,27 @@ impl SolvedTabStrip {
             }
         }
         Some(TabStripHit::EmptySpace)
+    }
+
+    /// Resolves a drop only inside the viewport, excluding actions and overflow controls.
+    /// Use [`Self::drop_index_at`] when only the projected gap index is needed.
+    #[must_use]
+    pub fn drop_hit_at(&self, point: LogicalPoint) -> TabStripDropHit {
+        if !self.header_bounds.contains(point) {
+            return TabStripDropHit::Outside;
+        }
+        if !self.viewport.contains(point) {
+            return TabStripDropHit::Blocked;
+        }
+        let hovered = self
+            .tabs
+            .iter()
+            .find(|tab| tab.visible_bounds.contains(point))
+            .map(|tab| tab.key);
+        TabStripDropHit::Gap {
+            index: self.drop_index_at(point),
+            hovered,
+        }
     }
 
     /// Returns a gap index in the original `members` slice (`0..=members.len()`).
@@ -516,6 +612,9 @@ impl SolvedPopupMenu {
 
     /// Solves a popup below (or above) `anchor`, aligning their trailing edges
     /// in the given direction and clamping the final placement to `popup_plane`.
+    /// If neither side fits the full menu, the larger side gets a scrolling
+    /// viewport (below wins ties). Only a plane with less than one row of space
+    /// on both sides permits overlap with the anchor.
     /// Non-finite dimensions are treated as zero before applying the minimum row height.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -535,7 +634,7 @@ impl SolvedPopupMenu {
         let visible_members: Vec<&TabMemberInfo> = members.iter().filter(|m| m.visible).collect();
         let content_h = (row_h * (visible_members.len() as f64)).min(f64::MAX);
         let popup_w = nonnegative_finite(width).min(popup_plane.width());
-        let popup_h = (content_h + pad * 2.0)
+        let desired_h = (content_h + pad * 2.0)
             .min(nonnegative_finite(max_height).max(row_h))
             .min(popup_plane.height());
 
@@ -547,19 +646,34 @@ impl SolvedPopupMenu {
             popup_plane.x(),
             (popup_plane.max().x() - popup_w).max(popup_plane.x()),
         );
-        let below_y = anchor.max().y();
-        let y = if below_y + popup_h <= popup_plane.max().y() {
-            below_y
+        let top = popup_plane.y();
+        let bottom = popup_plane.max().y();
+        let below_y = anchor.max().y().clamp(top, bottom);
+        let above_y = anchor.y().clamp(top, bottom);
+        let space_below = bottom - below_y;
+        let space_above = above_y - top;
+        let below = |height: f64| (below_y, (below_y + height).min(bottom));
+        let above = |height: f64| ((above_y - height).max(top), above_y);
+        let (min_y, max_y) = if desired_h <= space_below + 1e-6 {
+            below(desired_h)
+        } else if desired_h <= space_above + 1e-6 {
+            above(desired_h)
+        } else if space_below.max(space_above) >= row_h {
+            if space_below >= space_above {
+                below(desired_h.min(space_below))
+            } else {
+                above(desired_h.min(space_above))
+            }
         } else {
-            anchor.y() - popup_h
-        }
-        .clamp(
-            popup_plane.y(),
-            (popup_plane.max().y() - popup_h).max(popup_plane.y()),
-        );
-        let bounds = LogicalRect::new(x, y, popup_w, popup_h)
-            .unwrap_or(popup_plane)
-            .clamp_to(popup_plane);
+            let min_y = (above_y - desired_h).clamp(top, (bottom - desired_h).max(top));
+            (min_y, (min_y + desired_h).min(bottom))
+        };
+        let bounds = LogicalRect::from_min_max(
+            LogicalPoint::new(x, min_y).expect("clamped popup origin"),
+            LogicalPoint::new((x + popup_w).min(popup_plane.max().x()), max_y)
+                .expect("clamped popup end"),
+        )
+        .expect("ordered popup edges inside the plane");
         // Reduce each inset independently to leave room for a row on tight planes.
         let pad_x = pad.min((bounds.width() - 1.0).max(0.0) * 0.5);
         let pad_y = pad.min((bounds.height() - row_h).max(0.0) * 0.5);
@@ -614,6 +728,117 @@ mod tests {
             layout_title: None,
             visible: true,
             selected,
+        }
+    }
+
+    #[test]
+    fn actions_retain_priority_then_outer_edges_and_preserve_menu_access() {
+        use HeaderActionId::{Float, PaneMenu, Pin, Zoom};
+        let members = [member(1, true), member(2, false)];
+        let config = TabStripConfig {
+            action_spacing: 2.0,
+            ..TabStripConfig::default()
+        };
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            let solve = |width, pin_priority| {
+                SolvedTabStrip::solve_with_actions(
+                    LogicalRect::new(5.1, 6.0, width, 24.0).unwrap(),
+                    &members,
+                    0.0,
+                    direction,
+                    config,
+                    &[
+                        HeaderActionSlot::new(Zoom, 20.0, 2),
+                        HeaderActionSlot::new(Pin, 20.0, pin_priority),
+                    ],
+                    &[
+                        HeaderActionSlot::new(Float, 20.0, 2),
+                        HeaderActionSlot::new(PaneMenu, 20.0, 2),
+                    ],
+                    |_| true,
+                    |_| 10.0,
+                )
+            };
+            let tied = solve(100.0, 2);
+            assert_eq!(tied.hidden_actions, [Float, Pin]);
+            assert_eq!(tied.leading_actions[0].id, Zoom);
+            assert_eq!(tied.trailing_actions[0].id, PaneMenu);
+            assert!((tied.viewport.width() - 32.0).abs() < 1e-12);
+            assert_eq!(tied.action_bounds(Pin), None);
+            let priority = solve(100.0, 3);
+            assert_eq!(priority.hidden_actions, [Float, PaneMenu]);
+            assert_eq!(priority.leading_actions[1].id, Pin);
+            assert_eq!(priority.trailing_actions, []);
+            let reduced = solve(160.0, 2);
+            assert_eq!(reduced.hidden_actions, []);
+            assert!(reduced.overflow_menu.is_some());
+            assert!(reduced.scroll_backward.is_none());
+            for width in [0.25, 12.0, 24.0, 55.0, 64.1] {
+                let strip = solve(width, 3);
+                assert_eq!(strip.hidden_actions.len(), 4);
+                let menu = strip.overflow_menu.unwrap();
+                assert!((menu.width() - width.min(24.0)).abs() < 1e-12);
+                assert_eq!(strip.drop_hit_at(menu.center()), TabStripDropHit::Blocked);
+            }
+        }
+    }
+
+    #[test]
+    fn first_valid_action_wins_and_lone_tab_uses_the_remaining_width() {
+        use HeaderActionId::{Float, PaneMenu, Pin, Zoom};
+        let members = [
+            member(1, true),
+            TabMemberInfo {
+                visible: false,
+                ..member(2, false)
+            },
+        ];
+        let header = LogicalRect::new(10.0, 20.0, 100.0, 24.0).unwrap();
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            let mut measured = Vec::new();
+            let strip = SolvedTabStrip::solve_with_actions(
+                header,
+                &members,
+                999.0,
+                direction,
+                TabStripConfig {
+                    action_spacing: f64::NAN,
+                    ..TabStripConfig::default()
+                },
+                &[
+                    HeaderActionSlot::new(Float, 0.0, 1),
+                    HeaderActionSlot::new(Pin, -1.0, 1),
+                    HeaderActionSlot::new(PaneMenu, f64::INFINITY, 1),
+                    HeaderActionSlot::new(Zoom, 20.0, 1),
+                ],
+                &[
+                    HeaderActionSlot::new(Zoom, 80.0, 255),
+                    HeaderActionSlot::new(Pin, f64::NAN, 1),
+                    HeaderActionSlot::new(PaneMenu, 24.0, 1),
+                ],
+                |_| true,
+                |member| {
+                    measured.push(member.key);
+                    300.0
+                },
+            );
+            assert_eq!(measured, [members[0].key]);
+            assert_eq!(strip.hidden_actions, []);
+            assert_eq!(strip.leading_actions.len(), 1);
+            assert_eq!(strip.trailing_actions.len(), 1);
+            assert!((strip.action_bounds(Zoom).unwrap().width() - 20.0).abs() < f64::EPSILON);
+            assert!((strip.viewport.width() - 56.0).abs() < f64::EPSILON);
+            assert_eq!(strip.tabs[0].full_bounds, strip.viewport);
+            assert!(strip.overflow_menu.is_none());
+            assert_eq!(strip.drop_hit_at(header.max()), TabStripDropHit::Outside);
+            let close = strip.tabs[0].close_bounds.unwrap().center();
+            assert_eq!(
+                strip.drop_hit_at(close),
+                TabStripDropHit::Gap {
+                    index: 2,
+                    hovered: Some(members[0].key),
+                }
+            );
         }
     }
 
@@ -835,6 +1060,13 @@ mod tests {
             |_| 0.0,
         );
         assert_eq!(strip.drop_index_at(header.center()), members.len());
+        assert_eq!(
+            strip.drop_hit_at(header.center()),
+            TabStripDropHit::Gap {
+                index: members.len(),
+                hovered: None,
+            }
+        );
     }
 
     #[test]
@@ -852,6 +1084,7 @@ mod tests {
                     min_tab_width: value,
                     max_tab_width: value,
                     spacing: value,
+                    action_spacing: value,
                     tab_horizontal_padding: value,
                     close_button_extent: value,
                     overflow_button_extent: value,

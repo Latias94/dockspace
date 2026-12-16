@@ -1,7 +1,10 @@
 //! Property-based geometry & hit-testing invariants for `dockspace_chrome`.
 
 use dockspace::{ItemId, LayoutDirection, LogicalPoint, LogicalRect, TabKey, TabMemberInfo};
-use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripHit};
+use dockspace_chrome::{
+    HeaderActionId, HeaderActionSlot, SolvedPopupMenu, SolvedTabStrip, TabStripConfig,
+    TabStripDropHit, TabStripHit, effective_close_inset,
+};
 use proptest::prelude::*;
 
 fn member(id: u64) -> TabMemberInfo {
@@ -69,6 +72,7 @@ proptest! {
         scroll_offset in -200.0f64..5000.0,
         rtl in any::<bool>(),
         reserve_close_slot in any::<bool>(),
+        padding in prop_oneof![Just(20.0), Just(4.0), 0.0f64..32.0],
     ) {
         let header = LogicalRect::new(10.0, 20.0, header_w, header_h).expect("header");
         let dir = if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr };
@@ -95,7 +99,9 @@ proptest! {
         let widths: Vec<f64> = member_specs.iter().map(|&(w, _, _)| w).collect();
         let closable: Vec<bool> = member_specs.iter().map(|&(_, _, c)| c).collect();
 
-        let config = TabStripConfig { reserve_close_slot, ..TabStripConfig::default() };
+        let config = TabStripConfig {
+            reserve_close_slot, tab_horizontal_padding: padding, ..TabStripConfig::default()
+        };
         let strip = SolvedTabStrip::solve(
             header,
             &members,
@@ -134,14 +140,20 @@ proptest! {
             assert!(tab.visible_bounds.x() >= strip.viewport.x() - eps);
             assert!(tab.visible_bounds.max().x() <= strip.viewport.max().x() + eps);
 
-            let expected_close = closable[tab.ordinal].then(|| {
+            let inset = effective_close_inset(config.tab_horizontal_padding);
+            let expected_slot = (closable[tab.ordinal] || reserve_close_slot).then(|| {
                 let x = if rtl {
-                    tab.full_bounds.x() + 4.0
+                    tab.full_bounds.x() + inset
                 } else {
-                    tab.full_bounds.max().x() - config.close_button_extent - 4.0
+                    tab.full_bounds.max().x() - config.close_button_extent - inset
                 };
                 LogicalRect::new(x, header.y(), config.close_button_extent, header.height()).unwrap()
             }).and_then(|close| close.intersect(tab.visible_bounds));
+            prop_assert_eq!(tab.trailing_slot_bounds, expected_slot);
+            if let Some(slot) = expected_slot {
+                prop_assert_eq!(slot.intersect(tab.text_layout_bounds), None);
+            }
+            let expected_close = expected_slot.filter(|_| closable[tab.ordinal]);
             prop_assert_eq!(tab.close_bounds, expected_close);
 
             // Probe the half-open close interval and its adjacent body cells, including clipping.
@@ -161,6 +173,9 @@ proptest! {
                         TabStripHit::TabBody(tab.key)
                     };
                     prop_assert_eq!(strip.hit_test(point), Some(expected));
+                    prop_assert_eq!(strip.drop_hit_at(point), TabStripDropHit::Gap {
+                        index: strip.drop_index_at(point), hovered: Some(tab.key),
+                    });
                 }
             }
         }
@@ -197,6 +212,58 @@ proptest! {
     }
 
     #[test]
+    fn action_budget_keeps_controls_disjoint_and_mirrored(
+        origin in -400.0f64..400.0,
+        width in 0.1f64..600.0,
+        spacing in prop_oneof![Just(0.0), 0.0f64..6.0],
+        specs in prop::collection::vec((0.1f64..64.0, 0u8..5), 0..16),
+        split in 0usize..16,
+    ) {
+        let header = LogicalRect::new(origin, 2.1, width, 24.1).unwrap();
+        let members = [member(1), member(2), member(3)];
+        let slots: Vec<_> = specs.iter().enumerate().map(|(index, &(width, priority))| {
+            HeaderActionSlot::new(HeaderActionId::Custom(index as u32), width, priority)
+        }).collect();
+        let (leading, trailing) = slots.split_at(split.min(slots.len()));
+        let config = TabStripConfig { spacing, action_spacing: spacing, ..TabStripConfig::default() };
+        let solve = |direction| SolvedTabStrip::solve_with_actions(
+            header, &members, 19.0, direction, config, leading, trailing, |_| true, |_| 250.0,
+        );
+        let ltr = solve(LayoutDirection::Ltr);
+        let rtl = solve(LayoutDirection::Rtl);
+        prop_assert_eq!(&ltr.hidden_actions, &rtl.hidden_actions);
+        let regions = |strip: &SolvedTabStrip| {
+            [strip.overflow_menu, strip.scroll_forward, strip.scroll_backward]
+                .into_iter().flatten()
+                .chain(slots.iter().filter_map(|slot| strip.action_bounds(slot.id)))
+                .chain([strip.viewport])
+                .collect::<Vec<_>>()
+        };
+        for strip in [&ltr, &rtl] {
+            let count = strip.leading_actions.len() + strip.trailing_actions.len();
+            prop_assert_eq!(count + strip.hidden_actions.len(), slots.len());
+            let menu = strip.overflow_menu.expect("three 220-point tabs always overflow");
+            prop_assert!((menu.width() - header.width().min(config.overflow_button_extent)).abs() < 1e-10);
+            let parts = regions(strip);
+            for (index, bounds) in parts.iter().enumerate() {
+                prop_assert_eq!(*bounds, bounds.clamp_to(header));
+                for other in &parts[..index] {
+                    prop_assert_eq!(bounds.intersect(*other), None);
+                }
+                if index + 1 < parts.len() {
+                    prop_assert_eq!(strip.drop_hit_at(bounds.center()), TabStripDropHit::Blocked);
+                }
+            }
+        }
+        prop_assert_eq!(regions(&ltr).len(), regions(&rtl).len());
+        for (normal, mirrored) in regions(&ltr).into_iter().zip(regions(&rtl)) {
+            let axis = 2.0 * header.center().x();
+            prop_assert!((normal.x() + mirrored.max().x() - axis).abs() < 1e-10);
+            prop_assert!((normal.max().x() + mirrored.x() - axis).abs() < 1e-10);
+        }
+    }
+
+    #[test]
     fn popup_geometry_stays_in_bounds_with_off_plane_anchors(
         plane_x in -800.0f64..-100.0,
         plane_y in 10.0f64..800.0,
@@ -209,6 +276,7 @@ proptest! {
         max_height in 12.0f64..280.0,
         scroll_offset in -100.0f64..1000.0,
         visibility in prop::collection::vec(any::<bool>(), 0..24),
+        rtl in any::<bool>(),
     ) {
         let members: Vec<_> = visibility
             .iter()
@@ -222,18 +290,23 @@ proptest! {
             (plane.max().x() + gap, center.y()),
             (center.x(), plane.y() - gap - anchor_h),
             (center.x(), plane.max().y() + gap),
+            (center.x(), center.y() - anchor_h * 0.5),
         ];
 
         for (x, y) in anchor_origins {
             let anchor = LogicalRect::new(x, y, anchor_w, anchor_h).expect("anchor");
-            let popup = SolvedPopupMenu::solve(
+            let popup = SolvedPopupMenu::solve_in_direction(
                 anchor, plane, &members, 24.0, width, max_height, 6.0, scroll_offset,
+                if rtl { LayoutDirection::Rtl } else { LayoutDirection::Ltr },
             );
             prop_assert_eq!(
                 popup.bounds, popup.bounds.clamp_to(plane),
                 "popup with anchor {:?} must fit plane {:?}", anchor, plane
             );
             prop_assert!(popup.scroll_offset >= 0.0 && popup.scroll_offset <= popup.max_scroll_offset);
+            if anchor.y() - plane.y() >= 24.0 || plane.max().y() - anchor.max().y() >= 24.0 {
+                prop_assert_eq!(popup.bounds.intersect(anchor), None);
+            }
         }
     }
 }
