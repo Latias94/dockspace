@@ -34,6 +34,7 @@ struct DemoPanel {
     body: SharedString,
     focus_handle: FocusHandle,
     closable: bool,
+    min_width: f64,
     fixed_width: Option<f64>,
     zoomable: bool,
     dirty: bool,
@@ -51,6 +52,7 @@ impl DemoPanel {
             body: body.into(),
             focus_handle: cx.focus_handle(),
             closable: true,
+            min_width: 120.,
             fixed_width: None,
             zoomable: true,
             dirty: false,
@@ -87,7 +89,9 @@ impl DockPanel for DemoPanel {
     }
 
     fn sizing(&self, _cx: &App) -> PaneSizing {
-        let sizing = PaneSizing::builder().min_width(120.0).min_height(80.0);
+        let sizing = PaneSizing::builder()
+            .min_width(self.min_width)
+            .min_height(80.0);
         self.fixed_width
             .map_or(sizing, |width| sizing.fixed_width(width))
             .build()
@@ -1331,22 +1335,151 @@ fn zoom_rejects_visible_non_zoomable_layout_tab_descendants(cx: &mut TestAppCont
     });
 }
 
+struct InsetSurface(Entity<DockSurfaceView>);
+
+impl Render for InsetSurface {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .pl(px(45.0))
+            .pt(px(55.0))
+            .pr(px(20.0))
+            .pb(px(30.0))
+            .child(self.0.clone())
+    }
+}
+
+#[cfg(any(feature = "test-support", feature = "native-multiview"))]
+#[gpui_kit::test]
+fn desktop_chrome_offsets_resolve_element_local_gaps_and_edges(cx: &mut TestAppContext) {
+    use dockspace::{
+        DesktopDragInput, DragHoverState, EdgeInsets, LogicalPoint, LogicalSize, PhysicalRect,
+        ScaleFactor, ViewportSnapshot,
+    };
+    cx.update(gpui_kit::init);
+    let source = ItemId::const_new::<1>();
+    let inactive = ItemId::const_new::<3>();
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::tabs([source]),
+                DockNode::tabs([ItemId::const_new::<2>(), inactive]),
+            ],
+        )
+        .unwrap(),
+    );
+    let workspace = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+    let host = cx.add_window(|_, cx| {
+        InsetSurface(cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)))
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let (start, target, header, viewport, local) = ui.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+        assert_eq!(origin, point(px(45.), px(55.)));
+        let tab = |item: ItemId| {
+            let node = ws.dockspace().item_location(item).unwrap().node;
+            ws.measured_tab_bounds(MAIN_SURFACE, node, item.into())
+                .unwrap()
+        };
+        let bounds = ws.last_layout(MAIN_SURFACE).unwrap().bounds;
+        let target = ws.dockspace().item_location(inactive).unwrap().node;
+        let header = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .all_tabs()
+            .find(|t| t.node == target)
+            .unwrap()
+            .header_bounds
+            .unwrap();
+        let size = LogicalSize::new(bounds.width() + 48., bounds.height() + 64.).unwrap();
+        let client =
+            PhysicalRect::new(-2400., 100., size.width() * 1.5, size.height() * 1.5).unwrap();
+        let viewport = ViewportSnapshot::with_chrome_insets(
+            MAIN_SURFACE,
+            client,
+            client,
+            size,
+            EdgeInsets::new(48., 64., 0., 0.),
+            ScaleFactor::new(1.5).unwrap(),
+            ScaleFactor::new(2.).unwrap(),
+            true,
+        )
+        .unwrap();
+        let at = tab(inactive);
+        let local = LogicalPoint::new(
+            f64::from(at.left() - origin.x) + 4.,
+            f64::from(at.center().y - origin.y),
+        )
+        .unwrap();
+        (tab(source).center(), target, header, viewport, local)
+    });
+    let sample = Rc::new(RefCell::new(None));
+    ui.update(|_, cx| {
+        workspace.update(cx, |ws, _| {
+            let sample = sample.clone();
+            ws.set_desktop_drag_enabled(true);
+            ws.set_desktop_drag_sampler(move || sample.borrow().clone());
+        });
+    });
+    let plain = Modifiers::none();
+    ui.simulate_mouse_down(start, MouseButton::Left, plain);
+    for (i, pos) in [
+        local,
+        LogicalPoint::new(viewport.logical_bounds.width() - 1., 100.).unwrap(),
+        LogicalPoint::new(-1., 100.).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reported = LogicalPoint::new(pos.x() + 48., pos.y() + 64.).unwrap();
+        *sample.borrow_mut() = Some(DesktopDragInput {
+            cursor: viewport.local_to_desktop(reported).unwrap(),
+            hovered_surface: Some(MAIN_SURFACE),
+            hovered_local_pos: Some(reported),
+            over_own_chrome: false,
+            over_foreign_window: false,
+            monitors: vec![],
+            viewports: vec![viewport],
+        });
+        ui.simulate_mouse_move(
+            start + point(px(20. + i as f32), px(0.)),
+            MouseButton::Left,
+            plain,
+        );
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let state = ws.dockspace().active_drag_hover_state();
+            if i == 0 {
+                let gap = ws
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .overlay
+                    .as_ref()
+                    .unwrap()
+                    .tab_gap
+                    .unwrap();
+                assert_eq!(
+                    (gap.tabs_node, gap.index, gap.header_bounds),
+                    (target, 1, header)
+                );
+                assert!(ws.dockspace().next_timer_deadline().is_some());
+            } else if i == 1 {
+                assert_eq!(state, Some(DragHoverState::Target));
+            } else {
+                assert_eq!(state, Some(DragHoverState::OwnChrome));
+                assert!(ws.dockspace().next_timer_deadline().is_none());
+            }
+        });
+    }
+    ui.simulate_mouse_up(start, MouseButton::Left, plain);
+}
+
 #[gpui_kit::test]
 fn rejected_external_drag_pill_stays_inside_an_inset_workspace(cx: &mut TestAppContext) {
-    struct InsetSurface(Entity<DockSurfaceView>);
-
-    impl Render for InsetSurface {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .pl(px(45.0))
-                .pt(px(55.0))
-                .pr(px(20.0))
-                .pb(px(30.0))
-                .child(self.0.clone())
-        }
-    }
-
     cx.update(gpui_kit::init);
     let workspace = cx.update(|cx| {
         let layout = DockLayout::single(DockNode::central_tabs([ItemId::const_new::<1>()]));
@@ -1365,7 +1498,7 @@ fn rejected_external_drag_pill_stays_inside_an_inset_workspace(cx: &mut TestAppC
     });
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.run_until_parked();
-    let (origin, position) = vcx.update(|_, cx| {
+    let (origin, position) = vcx.update(|window, cx| {
         let ws = workspace.read(cx);
         let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
         let bounds = ws.last_layout(MAIN_SURFACE).unwrap().bounds;
@@ -1375,7 +1508,7 @@ fn rejected_external_drag_pill_stays_inside_an_inset_workspace(cx: &mut TestAppC
                 px(bounds.height() as f32 - 3.0),
             );
         let preview = workspace.update(cx, |ws, cx| {
-            ws.update_external_drag(MAIN_SURFACE, position, None, cx)
+            ws.update_external_drag(MAIN_SURFACE, position, None, window, cx)
                 .unwrap()
         });
         assert!(!preview.overlay.drop_allowed);
@@ -2282,7 +2415,7 @@ fn reentrant_close_plan_and_external_drop_handlers_never_panic(cx: &mut TestAppC
     let drop_pt = point(origin.x + px(220.0), origin.y + px(180.0));
     let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |ws, cx| {
-            let _ = ws.update_external_drag(MAIN_SURFACE, drop_pt, None, cx);
+            let _ = ws.update_external_drag(MAIN_SURFACE, drop_pt, None, window, cx);
             let _ = ws.finish_external_drag(true, window, cx);
         });
     });
@@ -2397,6 +2530,132 @@ impl DockChromeSkin for OccludingTabBar {
 }
 
 #[gpui_kit::test]
+fn modal_blocks_the_synchronous_external_preview_inside_window_update(cx: &mut TestAppContext) {
+    struct ModalHost(Entity<DockSurfaceView>, Rc<Cell<bool>>);
+    impl Render for ModalHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(self.0.clone())
+                .children(self.1.get().then(|| div().absolute().inset_0().occlude()))
+        }
+    }
+    cx.update(gpui_kit::init);
+    let inactive = ItemId::const_new::<2>();
+    let layout = DockLayout::single(DockNode::central_tabs([ItemId::const_new::<1>(), inactive]));
+    let workspace = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+    let modal = Rc::new(Cell::new(false));
+    let host = cx.add_window(|_, cx| {
+        ModalHost(
+            cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx)),
+            modal.clone(),
+        )
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    for blocked in [false, true] {
+        modal.set(blocked);
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let node = ws.dockspace().item_location(inactive).unwrap().node;
+                let at = ws
+                    .measured_tab_bounds(MAIN_SURFACE, node, inactive.into())
+                    .unwrap()
+                    .center();
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, at, None, window, cx)
+                    .unwrap();
+                assert_eq!(preview.target.is_none(), blocked);
+                assert_eq!(preview.next_timer.is_none(), blocked);
+            });
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn internal_drag_over_actions_cancels_tab_dwell_and_blocks_docking(cx: &mut TestAppContext) {
+    let (workspace, mut ui, inactive) = start_tab_dwell(cx, |_, _| {});
+    let node = ui.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(inactive)
+            .unwrap()
+            .node
+    });
+    let suffix = control_bounds(&mut ui, ("dockspace-more", node.get())).center();
+    ui.simulate_mouse_move(suffix, MouseButton::Left, Modifiers::none());
+    redraw(&mut ui);
+    ui.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.dockspace().active_drag_hover_state(),
+            Some(dockspace::DragHoverState::OwnChrome)
+        );
+        assert!(ws.dockspace().next_timer_deadline().is_none());
+        assert!(ws.last_layout(MAIN_SURFACE).unwrap().overlay.is_none());
+    });
+    ui.simulate_mouse_up(suffix, MouseButton::Left, Modifiers::none());
+    ui.update(|_, cx| {
+        assert!(
+            !workspace
+                .read(cx)
+                .dockspace()
+                .item_location(inactive)
+                .unwrap()
+                .active
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn external_drag_over_actions_rejects_stale_host_gap_and_dwell(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let inactive = ItemId::const_new::<2>();
+    let layout = DockLayout::single(DockNode::central_tabs([ItemId::const_new::<1>(), inactive]));
+    let workspace = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+    let host = cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    redraw(&mut ui);
+    let node = ui.update(|_, cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(inactive)
+            .unwrap()
+            .node
+    });
+    let suffix = control_bounds(&mut ui, ("dockspace-more", node.get())).center();
+    ui.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let at = ws
+                .measured_tab_bounds(MAIN_SURFACE, node, inactive.into())
+                .unwrap()
+                .center();
+            let stale = dockspace::TabDropSlot {
+                surface: MAIN_SURFACE,
+                tabs_node: node,
+                index: 1,
+                hovered_tab: Some(inactive.into()),
+            };
+            for fallback in [None, Some(stale)] {
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, at, None, window, cx)
+                    .unwrap();
+                assert!(preview.next_timer.is_some());
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, suffix, fallback, window, cx)
+                    .unwrap();
+                assert!(preview.target.is_none() && preview.next_timer.is_none());
+                assert!(ws.dockspace().next_timer_deadline().is_none());
+                assert!(ws.finish_external_drag(true, window, cx).is_none());
+            }
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn occluding_chrome_blocks_external_dwell_and_release_without_pointer_motion(
     cx: &mut TestAppContext,
 ) {
@@ -2423,16 +2682,18 @@ fn occluding_chrome_blocks_external_dwell_and_release_without_pointer_motion(
             .unwrap();
         (node, bounds.center())
     });
-    cx.update(|cx| {
-        workspace.update(cx, |ws, cx| {
-            let preview = ws
-                .update_external_drag(MAIN_SURFACE, position, None, cx)
-                .unwrap();
-            assert!(preview.target.is_some());
-            assert!(preview.next_timer.is_some());
-            ws.set_skin(OccludingTabBar, cx);
-        });
-    });
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, position, None, window, cx)
+                    .unwrap();
+                assert!(preview.target.is_some());
+                assert!(preview.next_timer.is_some());
+                ws.set_skin(OccludingTabBar, cx);
+            });
+        })
+        .unwrap();
     cx.run_until_parked();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(2));
@@ -6075,6 +6336,15 @@ mod island {
         drawer: DockNode,
         hidden: bool,
     ) -> (Entity<DockWorkspace>, VisualTestContext) {
+        mount_configured(cx, drawer, hidden, |_, _| {})
+    }
+
+    fn mount_configured(
+        cx: &mut TestAppContext,
+        drawer: DockNode,
+        hidden: bool,
+        configure: impl FnOnce(&mut DockLayout, &mut DockPolicy),
+    ) -> (Entity<DockWorkspace>, VisualTestContext) {
         let main = DockNode::grid(
             GridShape::Fixed {
                 rows: 2.try_into().unwrap(),
@@ -6091,12 +6361,12 @@ mod island {
         let edge = EdgeDockSpec::new(DockSide::Left, DockRoot::new(DRAWER, drawer), 490.)
             .with_mode(EdgeDockMode::Island)
             .with_collapsible(false);
-        let layout =
+        let mut layout =
             DockLayout::new([
                 DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main)).with_edge_dock(edge),
             ])
             .unwrap();
-        let policy = if hidden {
+        let mut policy = if hidden {
             DockPolicy::default().with_item_rule(
                 TOOL,
                 ItemPolicyRule::default().with_tab_bar_visibility(TabBarVisibility::Hidden),
@@ -6104,6 +6374,7 @@ mod island {
         } else {
             DockPolicy::default()
         };
+        configure(&mut layout, &mut policy);
         let workspace = cx.update(|cx| {
             gpui_kit::init(cx);
             let workspace = DockWorkspace::new(layout, policy, cx).unwrap();
@@ -6142,6 +6413,438 @@ mod island {
         ws.measured_tab_bounds(MAIN_SURFACE, node, item.into())
             .unwrap()
             .center()
+    }
+
+    #[gpui_kit::test]
+    fn overflowing_island_clips_tab_measurements_paint_and_input(cx: &mut TestAppContext) {
+        let second = ItemId::const_new::<11>();
+        let drawer = DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([TOOL]), DockNode::tabs([second])],
+        )
+        .unwrap();
+        let (workspace, mut ui) = mount(cx, drawer, false);
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for (item, title) in [(TOOL, "First"), (second, "Second")] {
+                    let panel = cx.new(|cx| DemoPanel {
+                        min_width: 150.,
+                        ..DemoPanel::new(title, title, cx)
+                    });
+                    ws.register_panel(item, panel, cx);
+                }
+                ws.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 180., cx)
+                    .unwrap();
+            });
+        });
+        redraw(&mut ui);
+        let (header, body, overflow) = ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+            let dock = &layout.edge_docks[0];
+            let tabs = &dock.tree.as_ref().unwrap().tabs[1];
+            assert!((dock.bounds.width() - 180.).abs() < 0.01);
+            assert!(tabs.bounds.width() >= 150. && tabs.bounds.max().x() > dock.bounds.max().x());
+            let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+            let right = origin.x + px(dock.bounds.max().x() as f32);
+            if let Some(tab) = ws.measured_tab_bounds(MAIN_SURFACE, tabs.node, second.into()) {
+                assert!(tab.right() <= right);
+            }
+            let bar = test_support::find(
+                window,
+                &[],
+                &("dockspace-tabbar-wrap", tabs.node.get()).into(),
+            )
+            .unwrap();
+            assert!(bar.bounds().right() <= right);
+            let header = logical_center(tabs.header_bounds.unwrap(), origin);
+            let overflow = point(right + px(12.), header.y);
+            let body = point(header.x, px(152.));
+            let sample = body.scale(window.scale_factor());
+            let background = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.bounds.contains(&sample)
+                        && q.background == cx.theme().background.into()
+                        && (f64::from(q.bounds.size.width)
+                            - tabs.bounds.width() * f64::from(window.scale_factor()))
+                        .abs()
+                            < 1.
+                })
+                .unwrap();
+            assert!(!background.content_mask.bounds.contains(&sample));
+            (header, body, overflow)
+        });
+        // A middle click in the unclipped second tab would close it.
+        ui.simulate_mouse_down(overflow, MouseButton::Middle, Modifiers::none());
+        ui.simulate_mouse_up(overflow, MouseButton::Middle, Modifiers::none());
+        ui.update(|_, cx| assert!(workspace.read(cx).dockspace().is_item_open(second)));
+        ui.simulate_click(header, Modifiers::none());
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let main = ws.dockspace().item_location(ACTIVE).unwrap().node;
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, header, None, window, cx)
+                    .unwrap();
+                assert_eq!(preview.overlay.tab_gap.unwrap().tabs_node, main);
+                ws.finish_external_drag(false, window, cx);
+            });
+        });
+        ui.simulate_click(body, Modifiers::none());
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.focused_node(MAIN_SURFACE, window, cx),
+                    Some(ws.dockspace().item_location(ACTIVE).unwrap().node)
+                );
+                // Push the divider itself beyond the drawer, clear of its independent resize grip.
+                ws.dockspace_mut().config_mut().pane_gap = 100.;
+                cx.notify();
+            });
+        });
+        redraw(&mut ui);
+        let divider = ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let dock = &ws.last_layout(MAIN_SURFACE).unwrap().edge_docks[0];
+            let splitter = &dock.tree.as_ref().unwrap().splitters[0];
+            assert!(splitter.draw_bounds.x() > dock.bounds.max().x());
+            let pos = point(
+                logical_center(
+                    splitter.hit_bounds,
+                    ws.surface_origin(MAIN_SURFACE).unwrap(),
+                )
+                .x,
+                body.y,
+            );
+            let sample = pos.scale(window.scale_factor());
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|q| q.background == cx.theme().border.into()
+                        && q.bounds.contains(&sample)
+                        && q.content_mask.bounds.contains(&sample))
+            );
+            pos
+        });
+        ui.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+        ui.update(|_, cx| assert!(!workspace.read(cx).dockspace().is_resizing()));
+        ui.simulate_mouse_up(divider, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui_kit::test]
+    fn padded_float_masks_frame_preview_and_resize_edges(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::pane(TOOL), false);
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut().config_mut().surface_padding =
+                    dockspace::EdgeInsets::uniform(30.);
+                cx.notify();
+            });
+        });
+        redraw(&mut ui);
+        let id = ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let id = ws
+                    .dockspace_mut()
+                    .add_floating_item(
+                        ItemId::const_new::<21>(),
+                        MAIN_SURFACE,
+                        LogicalRect::new(18., 80., 340., 220.).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                ws.flush_effects(cx);
+                id
+            })
+        });
+        redraw(&mut ui);
+        let outside = ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+            let frame = &layout.contained[0];
+            let slot = frame
+                .resize_edges
+                .iter()
+                .find(|s| s.edge == ResizeEdge::Left)
+                .unwrap();
+            assert!(slot.operable && slot.hit_bounds.intersect(layout.padded_bounds).is_none());
+            let sample = logical_center(slot.hit_bounds, ws.surface_origin(MAIN_SURFACE).unwrap());
+            let border = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| q.border_color == cx.theme().primary.opacity(0.65))
+                .unwrap();
+            assert!(border.bounds.contains(&sample.scale(window.scale_factor())));
+            assert!(
+                !border
+                    .content_mask
+                    .bounds
+                    .contains(&sample.scale(window.scale_factor()))
+            );
+            sample
+        });
+        ui.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+        ui.update(|_, cx| assert!(!workspace.read(cx).dockspace().is_resizing()));
+        ui.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        let grip = control_bounds(&mut ui, ("dockspace-float-drag", id.get())).center();
+        let float = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        ui.simulate_mouse_down(grip, MouseButton::Left, float);
+        ui.simulate_mouse_move(point(px(72.), px(230.)), MouseButton::Left, float);
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let layout = workspace.read(cx).last_layout(MAIN_SURFACE).unwrap();
+            let preview = layout.overlay.as_ref().unwrap().floating_preview.unwrap();
+            assert!(preview.x() < layout.padded_bounds.x());
+            let sample =
+                point(px(25.), px(preview.center().y() as f32)).scale(window.scale_factor());
+            let fill = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| q.background == cx.theme().popover.opacity(0.84).into())
+                .unwrap();
+            assert!(fill.bounds.contains(&sample));
+            assert!(!fill.content_mask.bounds.contains(&sample));
+        });
+        ui.simulate_keystrokes("escape");
+    }
+
+    #[gpui_kit::test]
+    fn projected_titlebar_click_preserves_committed_geometry_and_version(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::pane(TOOL), false);
+        let (committed, version) = ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut()
+                    .add_floating_item(
+                        ItemId::const_new::<21>(),
+                        MAIN_SURFACE,
+                        LogicalRect::new(610., 370., 310., 210.).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                ws.flush_effects(cx);
+                (
+                    ws.dockspace().to_layout().surfaces[0].floating[0].clone(),
+                    ws.dockspace().version(),
+                )
+            })
+        });
+        redraw(&mut ui);
+        assert!(committed.work_rect.is_some());
+        let updates = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let updates = updates.clone();
+            cx.subscribe(&workspace, move |_, event, _| {
+                if matches!(event, dockspace::DockEvent::FloatingUpdated { .. }) {
+                    updates.set(updates.get() + 1);
+                }
+            })
+        });
+        ui.simulate_resize(gpui::size(px(430.), px(310.)));
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            assert_ne!(
+                workspace
+                    .read(cx)
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .contained[0]
+                    .outer_bounds,
+                committed.bounds
+            );
+        });
+        let grip = control_bounds(&mut ui, ("dockspace-float-drag", committed.id.get())).center();
+        ui.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        ui.update(|_, cx| assert!(workspace.read(cx).dockspace().is_resizing()));
+        ui.simulate_mouse_up(grip, MouseButton::Left, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            assert!(!ds.is_resizing());
+            let saved = &ds.to_layout().surfaces[0].floating[0];
+            assert_eq!(saved.bounds, committed.bounds);
+            assert_eq!(saved.work_rect, committed.work_rect);
+            assert_eq!(ds.version(), version);
+        });
+        ui.simulate_resize(gpui::size(px(960.), px(600.)));
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            assert_eq!(
+                workspace
+                    .read(cx)
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .contained[0]
+                    .outer_bounds,
+                committed.bounds
+            );
+        });
+        assert_eq!(updates.get(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn occluded_child_keeps_native_focus_but_shortcuts_require_exposure(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount_configured(cx, DockNode::pane(TOOL), false, |layout, _| {
+            let dock = &mut layout.surfaces[0].edge_docks[0];
+            dock.collapsible = true;
+            dock.open = false;
+        });
+        let (handle, node) = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let handle = ws.panel(ACTIVE).unwrap().focus_handle(cx).unwrap();
+                window.focus(&handle, cx);
+                let node = ws.dockspace().item_location(ACTIVE).unwrap().node;
+                assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), Some(node));
+                ws.dockspace_mut().config_mut().island_inset = dockspace::EdgeInsets::ZERO;
+                ws.set_edge_dock_open(MAIN_SURFACE, DockSide::Left, true, cx)
+                    .unwrap();
+                (handle, node)
+            })
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(handle.is_focused(window));
+            assert!(
+                !ws.last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .focusable_tabs_nodes()
+                    .contains(&node)
+            );
+            assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), None);
+        });
+        ui.simulate_keystrokes("ctrl-w ctrl-tab");
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(handle.is_focused(window));
+                assert!(ws.dockspace().item_location(ACTIVE).unwrap().active);
+                assert!(!ws.dockspace().item_location(INACTIVE).unwrap().active);
+                ws.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 300., cx)
+                    .unwrap();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            assert_eq!(
+                workspace.read(cx).focused_node(MAIN_SURFACE, window, cx),
+                Some(node)
+            );
+        });
+        ui.simulate_keystrokes("ctrl-tab");
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .dockspace()
+                    .item_location(INACTIVE)
+                    .unwrap()
+                    .active
+            );
+        });
+        ui.simulate_keystrokes("ctrl-w");
+        redraw(&mut ui);
+        ui.update(|_, cx| assert!(!workspace.read(cx).dockspace().is_item_open(INACTIVE)));
+    }
+
+    #[gpui_kit::test]
+    fn bare_pane_focus_tracks_island_occlusion(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::pane(TOOL), false);
+        let bare = ItemId::const_new::<4>();
+        let (handle, node) = ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let panel = cx.new(|cx| DemoPanel::new("Bare", "Body", cx));
+                let handle = panel.read(cx).focus_handle.clone();
+                ws.register_panel(bare, panel, cx);
+                (handle, ws.dockspace().item_location(bare).unwrap().node)
+            })
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            window.focus(&handle, cx);
+            workspace.update(cx, |ws, cx| {
+                // The six-pixel inset leaves a visible strip of the bare pane.
+                assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), Some(node));
+                ws.dockspace_mut().config_mut().island_inset = dockspace::EdgeInsets::ZERO;
+                cx.notify();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            assert!(handle.is_focused(window));
+            assert_eq!(
+                workspace.read(cx).focused_node(MAIN_SURFACE, window, cx),
+                None
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mode_permissions_hide_header_menu_and_fallback_pill(cx: &mut TestAppContext) {
+        use dockspace::EdgeDockPolicy;
+        for (edge, locked) in [
+            (
+                EdgeDockPolicy {
+                    allow_mode_change: false,
+                    ..EdgeDockPolicy::default_for(DockSide::Left)
+                },
+                false,
+            ),
+            (
+                EdgeDockPolicy {
+                    forced_mode: Some(EdgeDockMode::Island),
+                    ..EdgeDockPolicy::default_for(DockSide::Left)
+                },
+                false,
+            ),
+            (EdgeDockPolicy::default_for(DockSide::Left), true),
+        ] {
+            for header in [true, false] {
+                let drawer = if header {
+                    DockNode::tabs([TOOL])
+                } else {
+                    DockNode::pane(TOOL)
+                };
+                let (workspace, mut ui) = mount_configured(cx, drawer, false, |layout, policy| {
+                    assert!(
+                        layout
+                            .apply_edge_dock_policy(MAIN_SURFACE, DockSide::Left, edge)
+                            .unwrap()
+                    );
+                    policy.locked = locked;
+                });
+                ui.update(|window, cx| {
+                    let ws = workspace.read(cx);
+                    assert!(
+                        !ws.dockspace()
+                            .can_change_edge_dock_mode(MAIN_SURFACE, DockSide::Left)
+                    );
+                    assert!(!ws.last_layout(MAIN_SURFACE).unwrap().edge_docks[0].allow_mode_change);
+                    let node = ws.dockspace().item_location(TOOL).unwrap().node;
+                    for id in [node.get(), DRAWER.get()] {
+                        assert!(
+                            test_support::find(window, &[], &("dockspace-edge-mode", id).into())
+                                .is_none()
+                        );
+                    }
+                });
+                if header {
+                    let pos = ui.update(|_, cx| tab(workspace.read(cx), TOOL));
+                    right_click(&mut ui, pos);
+                    ui.update(|window, _| {
+                        assert!(test_support::find(window, &[], &"popup-menu".into()).is_some());
+                        assert!(popup_item(window, "Dock to Edge").is_none());
+                        assert!(popup_item(window, "Show as Island").is_none());
+                    });
+                }
+            }
+        }
     }
 
     #[gpui_kit::test]
@@ -6195,12 +6898,12 @@ mod island {
                     hovered_tab: Some(INACTIVE.into()),
                 };
                 let preview = ws
-                    .update_external_drag(MAIN_SURFACE, inactive, Some(fallback), cx)
+                    .update_external_drag(MAIN_SURFACE, inactive, Some(fallback), window, cx)
                     .unwrap();
                 assert!(preview.overlay.tab_gap.is_none());
                 assert!(preview.next_timer.is_none());
                 let preview = ws
-                    .update_external_drag(MAIN_SURFACE, target, None, cx)
+                    .update_external_drag(MAIN_SURFACE, target, None, window, cx)
                     .unwrap();
                 assert_eq!(preview.overlay.target_owner, Some(OWNER));
                 let drop = ws.finish_external_drag(true, window, cx).unwrap();
@@ -6345,13 +7048,14 @@ mod island {
         });
         ui.simulate_mouse_up(junction, MouseButton::Left, Modifiers::none());
         redraw(&mut ui);
-        ui.update(|_, cx| {
+        ui.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let preview = ws
                     .update_external_drag(
                         MAIN_SURFACE,
                         junction + point(px(0.), px(100.)),
                         None,
+                        window,
                         cx,
                     )
                     .unwrap();
@@ -6381,7 +7085,7 @@ mod island {
             workspace.update(cx, |ws, cx| {
                 let pos = tab(ws, TOOL);
                 let preview = ws
-                    .update_external_drag(MAIN_SURFACE, pos, None, cx)
+                    .update_external_drag(MAIN_SURFACE, pos, None, window, cx)
                     .unwrap();
                 assert_eq!(preview.overlay.target_owner, Some(OWNER));
                 assert_eq!(
@@ -6413,11 +7117,11 @@ mod island {
                     ws.surface_origin(MAIN_SURFACE).unwrap(),
                 );
                 let preview = ws
-                    .update_external_drag(MAIN_SURFACE, pos, None, cx)
+                    .update_external_drag(MAIN_SURFACE, pos, None, window, cx)
                     .unwrap();
                 assert!(preview.overlay.tab_gap.is_none());
                 let preview = ws
-                    .update_external_drag(MAIN_SURFACE, sample, None, cx)
+                    .update_external_drag(MAIN_SURFACE, sample, None, window, cx)
                     .unwrap();
                 assert_eq!(
                     preview.overlay.target_owner,
