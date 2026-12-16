@@ -6,8 +6,8 @@ use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
 use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId, TabKey};
 use crate::layout::{
-    LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout, compute_grid_track_bounds,
-    measure_node_bounds, solve_edge_dock_budget, solve_surface,
+    FrozenLayout, LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout,
+    compute_grid_track_bounds, measure_node_bounds, solve_edge_dock_budget, solve_surface,
 };
 use crate::policy::{DockPolicy, LayoutConfig, ResizePropagation};
 use crate::tree::{NodeKind, WorkspaceTree, normalize_split_weights};
@@ -76,8 +76,7 @@ pub(crate) enum ActiveResize {
         surface_bounds: LogicalRect,
         /// Scoped snapshot recording ONLY nodes actually mutated by this gesture.
         initial_weights: BTreeMap<NodeId, SavedNodeWeights>,
-        /// Frozen grid dimensions so Auto Grid never changes shape mid-drag.
-        frozen_grids: BTreeMap<NodeId, ResolvedGridShape>,
+        frozen: FrozenLayout,
     },
     Junction {
         surface: SurfaceId,
@@ -87,7 +86,7 @@ pub(crate) enum ActiveResize {
         surface_bounds: LogicalRect,
         /// Scoped snapshot recording ONLY nodes actually mutated by this gesture.
         initial_weights: BTreeMap<NodeId, SavedNodeWeights>,
-        frozen_grids: BTreeMap<NodeId, ResolvedGridShape>,
+        frozen: FrozenLayout,
     },
     EdgeDock {
         surface: SurfaceId,
@@ -297,25 +296,6 @@ pub(crate) fn restore_weights_snapshot(
     }
 }
 
-pub(crate) fn collect_layout_grid_shapes(
-    layout: &SurfaceLayout,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
-) -> BTreeMap<NodeId, ResolvedGridShape> {
-    let mut shapes = frozen_grids.clone();
-    if let Some(m) = &layout.main {
-        shapes.extend(&m.grid_shapes);
-    }
-    for fl in &layout.contained {
-        shapes.extend(&fl.tree.grid_shapes);
-    }
-    for d in &layout.edge_docks {
-        if let Some(t) = &d.tree {
-            shapes.extend(&t.grid_shapes);
-        }
-    }
-    shapes
-}
-
 fn find_layout_grid_shape(layout: &SurfaceLayout, node: NodeId) -> Option<ResolvedGridShape> {
     layout
         .main
@@ -501,7 +481,7 @@ pub(crate) fn apply_junction_delta(
     surface_bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen: &FrozenLayout,
     snapshot: &mut BTreeMap<NodeId, SavedNodeWeights>,
 ) -> Result<bool, DockError> {
     if !policy.allow_resizing {
@@ -515,9 +495,9 @@ pub(crate) fn apply_junction_delta(
         surface_bounds,
         direction,
         metrics,
-        frozen_grids,
+        frozen,
     )?;
-    let shapes = collect_layout_grid_shapes(&layout, frozen_grids);
+    let shapes = layout.grid_shapes(&frozen.grids);
 
     let mut h_arms = Vec::new();
     let mut v_arms = Vec::new();
@@ -611,7 +591,7 @@ pub(crate) fn apply_splitter_delta(
     surface_bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen: &FrozenLayout,
     snapshot: Option<&mut BTreeMap<NodeId, SavedNodeWeights>>,
 ) -> Result<bool, DockError> {
     if !policy.allow_resizing {
@@ -629,9 +609,9 @@ pub(crate) fn apply_splitter_delta(
         surface_bounds,
         direction,
         metrics,
-        frozen_grids,
+        frozen,
     )?;
-    let shapes = collect_layout_grid_shapes(&layout, frozen_grids);
+    let shapes = layout.grid_shapes(&frozen.grids);
     apply_splitter_delta_on_layout(
         tree, policy, config, &layout, &shapes, splitter, delta_px, metrics, snapshot,
     )
@@ -1214,7 +1194,7 @@ pub(crate) fn apply_splitter_adjustment(
     if !policy.allow_resizing {
         return Err(DockError::PolicyRejected("resizing is disabled"));
     }
-    let empty_frozen = BTreeMap::new();
+    let empty_frozen = FrozenLayout::default();
     let layout = solve_surface(
         tree,
         policy,
@@ -1236,7 +1216,7 @@ pub(crate) fn apply_splitter_adjustment(
     if !solved.operable {
         return Ok(false);
     }
-    let shapes = collect_layout_grid_shapes(&layout, &empty_frozen);
+    let shapes = layout.grid_shapes(&empty_frozen.grids);
 
     match adjustment {
         SplitterAdjustment::Delta(delta) => apply_splitter_delta(
@@ -1508,7 +1488,7 @@ pub(crate) fn query_splitter_range(
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
 ) -> Result<SplitterRange, DockError> {
-    let empty_frozen = BTreeMap::new();
+    let empty_frozen = FrozenLayout::default();
     let layout = solve_surface(
         tree,
         policy,
@@ -1651,7 +1631,7 @@ pub(crate) fn apply_edge_dock_resize(
             surface_bounds.inset(config.surface_padding)?,
             direction,
             metrics,
-            &BTreeMap::new(),
+            &FrozenLayout::default(),
             Some((side, requested)),
         )?;
         budget

@@ -1,6 +1,7 @@
 //! Intent-driven drag sessions, 5-way drop-guide targeting with hysteresis, dwell-to-switch-tab,
 //! and external data drag (`AnyDrag`) queries.
 
+#[cfg(feature = "multiview")]
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -250,7 +251,9 @@ pub enum DragTarget {
     NativeTearOff {
         /// Reserved pop-out surface identity.
         surface: SurfaceId,
-        /// Proposed desktop physical outer rectangle.
+        /// Proposed outer rectangle in desktop units (`AppKit` logical points or
+        /// Win32/X11 physical pixels). `desktop_unit_scale` converts layout points
+        /// to desktop units, while `scale_factor` describes backing pixel density.
         outer_bounds: PhysicalRect,
     },
 }
@@ -417,36 +420,26 @@ impl ExternalDragState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DragViewport {
     pub(crate) version: u64,
     padded_bounds: LogicalRect,
-    geometry: (crate::EdgeInsets, crate::EdgeInsets, f64, f64, f64),
+    config: LayoutConfig,
     pub(crate) surface: SurfaceId,
     pub(crate) bounds: LogicalRect,
     pub(crate) direction: LayoutDirection,
 }
 
 impl DragViewport {
-    fn geometry(config: &LayoutConfig) -> (crate::EdgeInsets, crate::EdgeInsets, f64, f64, f64) {
-        (
-            config.surface_padding,
-            config.island_inset,
-            config.edge_dock_gap,
-            config.pane_gap,
-            config.splitter_thickness,
-        )
-    }
-
     pub(crate) fn current(&self, config: &LayoutConfig, version: u64) -> bool {
-        self.geometry == Self::geometry(config) && self.version == version
+        self.config == *config && self.version == version
     }
 
     pub(crate) fn new(layout: &SurfaceLayout, config: &LayoutConfig, version: u64) -> Self {
         Self {
             version,
             padded_bounds: layout.padded_bounds,
-            geometry: Self::geometry(config),
+            config: config.clone(),
             surface: layout.surface,
             bounds: layout.bounds,
             direction: layout.direction,
@@ -487,7 +480,7 @@ pub(crate) fn resolve_surface_drop(
         && let Some(tabs) =
             solved.and_then(|tree| tree.tabs.iter().find(|tabs| tabs.node == slot.tabs_node))
         && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
-        && layout.has_visible_tab_header(tabs.node)
+        && layout.has_visible_tab_header_excluding(tabs.node, excluded_source)
         && let Some(header_bounds) = tabs.header_bounds
     {
         return (
@@ -1358,10 +1351,10 @@ pub(crate) fn step_active_drag(
             bounds,
             update.direction,
             metrics,
-            &BTreeMap::new(),
+            &crate::layout::FrozenLayout::default(),
         )?;
         let viewport = DragViewport::new(&layout, config, version);
-        if drag.viewport != Some(viewport) {
+        if drag.viewport.as_ref() != Some(&viewport) {
             drag.clear_target();
         }
         let can_drag = can_move_source(tree, policy, drag.source);

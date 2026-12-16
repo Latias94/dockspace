@@ -136,15 +136,7 @@ impl HeaderBand {
                 slots.push((slots.len(), slot));
             }
         }
-        let count = slots.len();
-        slots.sort_by_key(|&(index, slot)| {
-            let depth = if index < leading_count {
-                index
-            } else {
-                count - 1 - index
-            };
-            (Reverse(slot.priority), depth)
-        });
+        slots.sort_by_key(|&(index, slot)| (Reverse(slot.priority), index));
 
         let mut budget = (self.width() - reserved).max(0.0);
         let keep = slots
@@ -154,7 +146,7 @@ impl HeaderBand {
                 budget >= 0.0
             })
             .count();
-        let hidden = slots.drain(keep..).rev().map(|(_, slot)| slot.id).collect();
+        let hidden = slots.drain(keep..).map(|(_, slot)| slot.id).collect();
         slots.sort_unstable_by_key(|&(index, _)| index);
         let split = slots.partition_point(|&(index, _)| index < leading_count);
         let leading_actions = slots[..split]

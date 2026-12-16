@@ -428,7 +428,7 @@ impl EdgeDockSpec {
 /// the user's open state or resized width/height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeDockPolicy {
-    /// Overrides the saved presentation when specified.
+    /// Overrides the saved presentation and disables mode changes when specified.
     pub forced_mode: Option<EdgeDockMode>,
     /// Whether interactive mode changes are permitted.
     pub allow_mode_change: bool,
@@ -827,7 +827,7 @@ impl DockLayout {
         if let Some(mode) = policy.forced_mode {
             dock.mode = mode;
         }
-        dock.allow_mode_change = policy.allow_mode_change;
+        dock.allow_mode_change = policy.allow_mode_change && policy.forced_mode.is_none();
         dock.collapsible = policy.collapsible;
         dock.min_size = policy.min_size;
         dock.max_size = policy.max_size;

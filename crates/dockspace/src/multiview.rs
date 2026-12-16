@@ -179,7 +179,10 @@ impl ViewportSnapshot {
 /// Desktop-level pointer observation supplied during a live multiview drag (`feature = "multiview"`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopDragInput {
-    /// Current pointer position in desktop physical pixels (supports negative multi-monitor coordinates).
+    /// Current pointer position in desktop units, including negative monitor coordinates.
+    /// `AppKit` uses logical points and Win32/X11 use physical pixels. `desktop_unit_scale`
+    /// converts local logical points to desktop units, while `scale_factor` describes
+    /// backing pixel density.
     pub cursor: PhysicalPoint,
     /// Topmost host surface underneath `cursor` (excluding any passthrough provisional preview window), if any.
     pub hovered_surface: Option<SurfaceId>,
@@ -238,19 +241,36 @@ pub(crate) fn propose_tear_off_bounds(
     logical_size: (f64, f64),
     monitor: Option<&MonitorWorkArea>,
 ) -> PhysicalRect {
+    let fallback = || PhysicalRect::new(0.0, 0.0, 420.0, 300.0).expect("valid fallback");
     let scale = monitor.map_or(1.0, |m| m.desktop_unit_scale.get());
     let phys_w = (logical_size.0 * scale).max(200.0 * scale);
     let phys_h = (logical_size.1 * scale).max(140.0 * scale);
     let mut x = cursor.x() - phys_w * 0.5;
     let mut y = cursor.y() - (16.0 * scale);
+    if ![phys_w, phys_h, x, y].into_iter().all(f64::is_finite) {
+        return fallback();
+    }
     if let Some(m) = monitor {
         let wa = m.work_area;
         let max_x = (wa.max().x() - 64.0 * scale).max(wa.x());
         let min_x = wa.x() - phys_w + 64.0 * scale;
-        x = x.clamp(min_x, max_x);
         let max_y = (wa.max().y() - 32.0 * scale).max(wa.y());
+        if ![min_x, max_x, max_y].into_iter().all(f64::is_finite) || min_x > max_x || wa.y() > max_y
+        {
+            return fallback();
+        }
+        x = x.clamp(min_x, max_x);
         y = y.clamp(wa.y(), max_y);
     }
-    PhysicalRect::new(x, y, phys_w, phys_h)
-        .unwrap_or_else(|_| PhysicalRect::new(0.0, 0.0, 420.0, 300.0).expect("valid fallback"))
+    PhysicalRect::new(x, y, phys_w, phys_h).unwrap_or_else(|_| fallback())
+}
+
+#[test]
+fn extreme_desktop_scale_uses_finite_tear_off_fallback() {
+    let screen = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
+    let monitor = MonitorWorkArea::physical(screen, screen, ScaleFactor::new(1e307).unwrap(), true);
+    assert_eq!(
+        propose_tear_off_bounds(screen.min(), (360.0, 260.0), Some(&monitor)),
+        PhysicalRect::new(0.0, 0.0, 420.0, 300.0).unwrap()
+    );
 }

@@ -5,9 +5,10 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use dockspace::{
-    ActiveResizeTarget, ClosePolicy, DockLayout, DockNode, DockRoot, DockSide, DockSurface,
-    EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId, ItemPolicyRule, LogicalPoint,
-    LogicalRect, MAIN_ROOT, MAIN_SURFACE, NodeId, ResizeEdge, RootId, SurfaceId, TabKey,
+    ActiveResizeTarget, Axis, ClosePolicy, DockLayout, DockNode, DockRoot, DockSide, DockSurface,
+    EdgeDockMode, EdgeDockSpec, FloatingId, FloatingSpec, GridShape, ItemId, ItemPolicyRule,
+    LogicalPoint, LogicalRect, MAIN_ROOT, MAIN_SURFACE, NodeId, ResizeEdge, RootId, SurfaceId,
+    TabKey,
 };
 use dockspace_chrome::TabStripHit;
 use dockspace_ratatui_demo::{
@@ -1019,4 +1020,81 @@ fn close_policy_hides_disabled_buttons_and_confirms_veto_or_approval() {
     assert!(app.dockspace().item_location(a).is_none());
     assert!(app.dockspace().item_location(b).unwrap().active);
     assert!(!render(&mut terminal, &mut app).contains('×'));
+}
+
+#[test]
+fn island_drawer_blocks_clicks_over_main_splitter() {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let left = ItemId::const_new::<1>();
+    let right = ItemId::const_new::<2>();
+    let island = ItemId::const_new::<3>();
+    let drawer_root = RootId::const_new::<4>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::split(
+                Axis::Horizontal,
+                [
+                    (DockNode::tabs([left]), 0.25),
+                    (DockNode::tabs([right]), 0.75),
+                ],
+            )
+            .expect("valid split"),
+        ),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(drawer_root, DockNode::tabs([island])),
+            640.0,
+        )
+        .with_mode(EdgeDockMode::Island),
+    );
+    let mut app = RatatuiDockApp::from_layout(
+        DockLayout {
+            surfaces: vec![surface],
+            hidden_items: Default::default(),
+            placeholder_hidden_items: Default::default(),
+        },
+        BTreeMap::new(),
+    )
+    .expect("island layout");
+    let _ = render(&mut terminal, &mut app);
+    let area = Rect::new(0, 0, 80, 24);
+    let solved = app.solve(area).expect("solved layout");
+    let main_splitter = solved
+        .main
+        .as_ref()
+        .expect("main tree")
+        .splitters
+        .first()
+        .expect("main splitter");
+    let island_dock = solved
+        .edge_docks
+        .iter()
+        .find(|d| d.root == drawer_root)
+        .expect("island drawer");
+    // Pick a point on the main splitter that lies inside the island drawer's body (below its tab bar).
+    let click_point = LogicalPoint::new(
+        main_splitter.hit_bounds.center().x(),
+        island_dock
+            .bounds
+            .center()
+            .y()
+            .max(island_dock.bounds.y() + 80.0),
+    )
+    .expect("valid point");
+    assert!(island_dock.bounds.contains(click_point));
+    assert!(main_splitter.hit_bounds.contains(click_point));
+
+    send(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        click_point,
+    );
+    assert!(
+        !app.dockspace().is_resizing(),
+        "empty island content must block clicks from reaching the main splitter underneath"
+    );
 }

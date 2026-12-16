@@ -10,8 +10,8 @@ use dockspace::{
     ContainerChromeQuery, DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide,
     DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, DropZone, EdgeDockSpec, ItemId,
     LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize,
-    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceLayout, TabDropSlot, TabKey,
-    TabMemberInfo,
+    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceHitOwner, SurfaceLayout,
+    TabDropSlot, TabKey, TabMemberInfo,
 };
 use dockspace_chrome::{
     SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripDropHit, TabStripHit,
@@ -609,40 +609,32 @@ impl RatatuiDockApp {
         };
         let surface = layout.surface;
 
+        let owner = layout.topmost_hit_owner(pos);
+
         // Front-to-back contained floating windows occlude lower layers completely.
-        for fl in layout.contained.iter().rev() {
-            if fl.clip_bounds.contains(pos) {
-                let _ = self.dockspace.bring_floating_to_front(surface, fl.id);
-                self.redraw_requested = true;
-                if let Some(slot) = fl
-                    .resize_edges
-                    .iter()
-                    .find(|slot| slot.operable && slot.hit_bounds.contains(pos))
-                {
-                    let _ = self
-                        .dockspace
-                        .begin_floating_resize(surface, fl.id, slot.edge, pos);
-                } else if fl.title_bounds.contains(pos) {
-                    let _ = self.dockspace.begin_floating_move(surface, fl.id, pos);
-                } else if fl.content_bounds.contains(pos) {
-                    self.handle_tree_left_down(&layout, &fl.tree, pos);
-                }
-                return;
+        if let Some(SurfaceHitOwner::Floating(id)) = owner
+            && let Some(fl) = layout.contained.iter().find(|fl| fl.id == id)
+        {
+            let _ = self.dockspace.bring_floating_to_front(surface, fl.id);
+            self.redraw_requested = true;
+            if let Some(slot) = fl
+                .resize_edges
+                .iter()
+                .find(|slot| slot.operable && slot.hit_bounds.contains(pos))
+            {
+                let _ = self
+                    .dockspace
+                    .begin_floating_resize(surface, fl.id, slot.edge, pos);
+            } else if fl.title_bounds.contains(pos) {
+                let _ = self.dockspace.begin_floating_move(surface, fl.id, pos);
+            } else if fl.content_bounds.contains(pos) {
+                self.handle_tree_left_down(&layout, &fl.tree, pos);
             }
+            return;
         }
 
-        // Edge controls sit on top of the boundary shared by the drawer and the main tree.
-        for dock in &layout.edge_docks {
-            if dock
-                .collapsed_strip_bounds
-                .is_some_and(|strip| strip.contains(pos))
-            {
-                if dock.collapsible && !dock.auto_collapsed {
-                    let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
-                    self.redraw_requested = true;
-                }
-                return;
-            }
+        // Island drawer resize handles sit on top of the island boundary above main & docked layers.
+        for dock in layout.edge_docks.iter().rev().filter(|d| d.is_island()) {
             if dock.open
                 && dock
                     .resize_handle
@@ -660,18 +652,71 @@ impl RatatuiDockApp {
                 return;
             }
         }
-        for dock in &layout.edge_docks {
-            if dock.bounds.contains(pos)
-                && let Some(tree) = &dock.tree
-                && self.handle_tree_left_down(&layout, tree, pos)
+
+        // Island drawers own their full footprint and never bleed clicks through to lower layers.
+        if let Some(SurfaceHitOwner::IslandEdge(root)) = owner {
+            if let Some(dock) = layout.edge_docks.iter().find(|d| d.root == root) {
+                if dock
+                    .collapsed_strip_bounds
+                    .is_some_and(|strip| strip.contains(pos))
+                {
+                    if dock.collapsible && !dock.auto_collapsed {
+                        let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
+                        self.redraw_requested = true;
+                    }
+                    return;
+                }
+                if let Some(tree) = &dock.tree {
+                    let _ = self.handle_tree_left_down(&layout, tree, pos);
+                }
+            }
+            return;
+        }
+
+        // Docked drawer resize handles sit on the boundary shared by the drawer and the main tree.
+        for dock in layout.edge_docks.iter().rev().filter(|d| !d.is_island()) {
+            if dock.open
+                && dock
+                    .resize_handle
+                    .is_some_and(|handle| handle.contains(pos))
             {
+                let _ = self.dockspace.begin_edge_dock_resize(
+                    surface,
+                    dock.side,
+                    pos,
+                    layout.bounds,
+                    layout.direction,
+                    &TerminalMetrics,
+                );
+                self.redraw_requested = true;
                 return;
             }
         }
-        if layout.main_bounds.contains(pos)
-            && let Some(main) = &layout.main
-        {
-            self.handle_tree_left_down(&layout, main, pos);
+
+        match owner {
+            Some(SurfaceHitOwner::DockedEdge(root)) => {
+                if let Some(dock) = layout.edge_docks.iter().find(|d| d.root == root) {
+                    if dock
+                        .collapsed_strip_bounds
+                        .is_some_and(|strip| strip.contains(pos))
+                    {
+                        if dock.collapsible && !dock.auto_collapsed {
+                            let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
+                            self.redraw_requested = true;
+                        }
+                        return;
+                    }
+                    if let Some(tree) = &dock.tree {
+                        let _ = self.handle_tree_left_down(&layout, tree, pos);
+                    }
+                }
+            }
+            Some(SurfaceHitOwner::Main) => {
+                if let Some(main) = &layout.main {
+                    self.handle_tree_left_down(&layout, main, pos);
+                }
+            }
+            Some(SurfaceHitOwner::Floating(_) | SurfaceHitOwner::IslandEdge(_)) | None => {}
         }
     }
 

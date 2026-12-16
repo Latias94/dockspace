@@ -259,6 +259,141 @@ fn geometry_changes_invalidate_dwell_and_release_before_another_frame() {
     }
 }
 
+#[test]
+fn layout_config_changes_invalidate_internal_and_external_samples_immediately() {
+    let changes: [fn(&mut LayoutConfig); 5] = [
+        |config| config.tabs_chrome = ChromeInsets::ZERO,
+        |config| config.overflow_policy = PaneOverflowPolicy::Compress,
+        |config| config.minimum_pane_size = LogicalSize::new(125.0, 95.0).unwrap(),
+        |config| config.edge_drop_fraction = 0.33,
+        |config| config.guide_button_extent = 42.0,
+    ];
+    for change in changes {
+        for external in [false, true] {
+            let mut ds = workspace(surface());
+            let update = local(&ds);
+            let deadline = if external {
+                ds.update_external_drag_sample(&update, &DefaultMetrics)
+                    .unwrap()
+                    .next_timer
+            } else {
+                begin(&mut ds);
+                ds.update_drag(&update, &DefaultMetrics).unwrap().next_timer
+            }
+            .unwrap();
+            change(ds.config_mut());
+            assert!(solve(&ds).overlay.is_none());
+            assert_eq!(ds.next_timer_deadline(), None);
+            assert!(!ds.poll_timers(deadline));
+            if external {
+                assert_eq!(ds.clear_external_drag(), None);
+            } else {
+                assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+            }
+        }
+    }
+}
+
+#[test]
+fn external_targets_recheck_live_policy_before_display_dwell_and_release() {
+    for variant in 0..6 {
+        let mut ds = workspace(surface());
+        let mut update = local(&ds);
+        if variant >= 3 {
+            update.tab_slot = None;
+            update.local_pos = Some(if variant == 3 {
+                work().center()
+            } else {
+                point(105.0, 300.0)
+            });
+        }
+        let preview = ds
+            .update_external_drag_sample(&update, &DefaultMetrics)
+            .unwrap();
+        let target = preview.target.unwrap();
+        assert_eq!(target.node, Some(slot(&ds).tabs_node));
+        assert_eq!(target.tab_index.is_some(), variant < 3);
+        assert_eq!(preview.next_timer.is_some(), variant < 3);
+        assert_eq!(target.zone == DropZone::Center, variant < 4);
+        assert_eq!(ds.clone().clear_external_drag(), Some(target));
+        match variant {
+            0 => ds.policy_mut().locked = true,
+            1 => ds.policy_mut().allow_docking = false,
+            2 => ds.policy_mut().allow_tab_merge = false,
+            3 => ds.policy_mut().allow_central_center_drop = false,
+            4 => ds.policy_mut().allow_split = false,
+            _ => {
+                ds.policy_mut()
+                    .item_rules
+                    .insert(item(1), ItemPolicyRule::default().with_allow_split(false));
+            }
+        }
+        let overlay = solve(&ds).overlay.unwrap();
+        assert!(!overlay.drop_allowed && overlay.is_external_drag);
+        assert!(overlay.tab_gap.is_none() && overlay.drop_preview.is_none());
+        assert_eq!(ds.next_timer_deadline(), None);
+        assert!(!ds.poll_timers(Duration::from_secs(2)));
+        assert_eq!(ds.clear_external_drag(), None);
+    }
+}
+
+#[test]
+fn dragged_float_exposes_the_underlying_header_only_for_its_own_drag() {
+    let floating = FloatingId::const_new::<51>();
+    let mut ds = workspace(surface().with_floating(FloatingSpec::new(
+        floating,
+        DockRoot::new(root(50), pane(50)),
+        work(),
+    )));
+    let update = local(&ds);
+    let tabs = slot(&ds).tabs_node;
+    assert!(!solve(&ds).focusable_tabs_nodes().contains(&tabs));
+    let external = ds
+        .update_external_drag_sample(&update, &DefaultMetrics)
+        .unwrap();
+    assert!(external.overlay.tab_gap.is_none());
+    assert_eq!(external.next_timer, None);
+    ds.begin_drag(DragSource::Floating(floating), LogicalPoint::ZERO, None)
+        .unwrap();
+    let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+    assert_eq!(
+        status.target,
+        Some(DragTarget::TabGap {
+            surface: MAIN_SURFACE,
+            tabs_node: tabs,
+            index: 1
+        })
+    );
+    let deadline = status.next_timer.unwrap();
+    let frame = ds
+        .solve_frame(MAIN_SURFACE, work(), LTR, &DefaultMetrics)
+        .unwrap();
+    let overlay = frame.overlay.unwrap();
+    assert_eq!(overlay.tab_gap.unwrap().tabs_node, tabs);
+    assert_eq!(overlay.hovered_tab_dwell.unwrap().tabs_node, tabs);
+    assert!(ds.poll_timers(deadline));
+    assert!(solve(&ds).overlay.unwrap().tab_gap.is_some());
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+    assert_eq!(ds.item_location(item(50)).unwrap().node, tabs);
+}
+
+#[test]
+fn focus_traversal_follows_open_layers_in_paint_order() {
+    let ds = workspace(
+        surface()
+            .with_edge_dock(island(DockSide::Left, 10, 150.0))
+            .with_edge_dock(drawer(DockSide::Right, 11, 150.0))
+            .with_floating(FloatingSpec::new(
+                FloatingId::const_new::<51>(),
+                DockRoot::new(root(50), DockNode::tabs([item(50)])),
+                rect(350.0, 200.0, 240.0, 160.0),
+            )),
+    );
+    let expected = [11, 1, 10, 50].map(|id| ds.item_location(item(id)).unwrap().node);
+    assert_eq!(ds.focusable_tabs_nodes(MAIN_SURFACE), expected);
+    assert_eq!(solve(&ds).focusable_tabs_nodes(), expected);
+}
+
 #[cfg(feature = "multiview")]
 mod desktop {
     use super::*;
@@ -344,6 +479,90 @@ mod desktop {
                     false,
                 ),
             ],
+        }
+    }
+
+    #[test]
+    fn repeated_unknown_desktop_surface_errors_hide_preview_once() {
+        let mut ds = workspace(surface());
+        ds.config_mut().tear_off_threshold = 0.0;
+        begin(&mut ds);
+        let mut desktop = sample();
+        let step = |ds: &mut Dockspace, sample: &DesktopDragInput| {
+            ds.update_drag(
+                &DragUpdate::desktop(sample.clone(), LTR, Duration::ZERO),
+                &DefaultMetrics,
+            )
+        };
+        let Some(DragTarget::NativeTearOff { surface, .. }) =
+            step(&mut ds, &desktop).unwrap().target
+        else {
+            panic!("expected a provisional surface")
+        };
+        ds.drain_effects();
+        desktop.hovered_surface = Some(desktop.viewports[1].surface);
+        desktop.hovered_local_pos = Some(work().center());
+        assert!(matches!(
+            step(&mut ds, &desktop),
+            Err(DockError::UnknownSurface(_))
+        ));
+        assert_eq!(
+            ds.drain_effects(),
+            [DockEffect::SetSurfaceVisible {
+                surface,
+                visible: false
+            }]
+        );
+        assert_eq!(
+            ds.active_drag_hover_state(),
+            Some(DragHoverState::OutsideWorkspace)
+        );
+        assert!(matches!(
+            step(&mut ds, &desktop),
+            Err(DockError::UnknownSurface(_))
+        ));
+        assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn tear_off_effects_and_target_use_monitor_desktop_units() {
+        for logical in [true, false] {
+            let mut ds = workspace(surface());
+            ds.config_mut().tear_off_threshold = 0.0;
+            begin(&mut ds);
+            let mut desktop = sample();
+            let screen = desktop.monitors[0].bounds;
+            desktop.monitors[0] = if logical {
+                MonitorWorkArea::logical_desktop(screen, screen, scale(2.0), true)
+            } else {
+                MonitorWorkArea::physical(screen, screen, scale(2.0), true)
+            };
+            for cursor in [70.0, 80.0] {
+                desktop.cursor = PhysicalPoint::new(cursor, 100.0).unwrap();
+                let status = ds
+                    .update_drag(
+                        &DragUpdate::desktop(desktop.clone(), LTR, Duration::ZERO),
+                        &DefaultMetrics,
+                    )
+                    .unwrap();
+                let Some(DragTarget::NativeTearOff { outer_bounds, .. }) = status.target else {
+                    panic!("expected a tear-off target")
+                };
+                let units = if logical { 1.0 } else { 2.0 };
+                assert_eq!(
+                    outer_bounds,
+                    physical(
+                        cursor - 180.0 * units,
+                        100.0 - 16.0 * units,
+                        360.0 * units,
+                        260.0 * units
+                    )
+                );
+                assert!(status.effects.iter().any(|effect| matches!(effect,
+                    DockEffect::CreateProvisionalSurface { bounds, .. } | DockEffect::MoveSurface { bounds, .. }
+                        if *bounds == outer_bounds)));
+            }
         }
     }
 

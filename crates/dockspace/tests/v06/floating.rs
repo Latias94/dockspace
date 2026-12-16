@@ -8,6 +8,41 @@ fn frame(bounds: LogicalRect) -> FloatingSpec {
 }
 
 #[test]
+fn zero_net_float_gestures_preserve_bounds_reference_and_version() {
+    let small = rect(0.0, 0.0, 200.0, 150.0);
+    let origin = small.center();
+    for bounds in [
+        rect(650.0, 350.0, 270.0, 170.0),
+        rect(20.0, 25.0, 60.0, 50.0),
+    ] {
+        for resize in [false, true] {
+            for samples in [vec![], vec![origin], vec![point(65.0, 50.0), origin]] {
+                let mut ds = workspace(surface().with_floating(frame(bounds)));
+                ds.config_mut().minimum_floating_size = LogicalSize::new(120.0, 90.0).unwrap();
+                ds.solve_frame(MAIN_SURFACE, small, LTR, &DefaultMetrics)
+                    .unwrap();
+                let before = ds.to_layout();
+                let version = ds.version();
+                ds.drain_events();
+                if resize {
+                    ds.begin_floating_resize(MAIN_SURFACE, FRAME, ResizeEdge::Right, origin)
+                        .unwrap();
+                } else {
+                    ds.begin_floating_move(MAIN_SURFACE, FRAME, origin).unwrap();
+                }
+                for pointer in samples {
+                    assert!(ds.update_resize(pointer, &DefaultMetrics).unwrap());
+                }
+                assert!(ds.commit_resize().unwrap());
+                assert_eq!(ds.to_layout(), before);
+                assert_eq!(ds.version(), version);
+                assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+            }
+        }
+    }
+}
+
+#[test]
 fn rebase_uses_padded_slack_preserves_size_and_legal_off_edge_ratios() {
     let original = rect(18.0, 174.0, 160.0, 100.0);
     let mut ds = workspace(surface().with_floating(frame(original)));

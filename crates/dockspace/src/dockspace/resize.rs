@@ -6,13 +6,12 @@ use super::Dockspace;
 use crate::error::DockError;
 use crate::events::DockEvent;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
-use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId};
-use crate::layout::{LayoutMetrics, ResolvedGridShape, SurfaceLayout, solve_surface};
+use crate::ids::{FloatingId, JunctionId, SplitterId, SurfaceId};
+use crate::layout::{FrozenLayout, LayoutMetrics, SurfaceLayout, solve_surface};
 use crate::resize::{
     ActiveResize, ActiveResizeTarget, SplitterAdjustment, SplitterRange, apply_edge_dock_resize,
     apply_junction_delta, apply_splitter_adjustment, apply_splitter_delta,
-    collect_layout_grid_shapes, compute_floating_resized_bounds, query_splitter_range,
-    restore_weights_snapshot,
+    compute_floating_resized_bounds, query_splitter_range, restore_weights_snapshot,
 };
 use crate::tree::WorkspaceTree;
 
@@ -116,7 +115,6 @@ impl Dockspace {
         if !solved.operable {
             return Err(DockError::PolicyRejected("splitter is not operable"));
         }
-        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
         self.cancel_all_gestures();
         self.active_resize = Some(ActiveResize::Splitter {
             surface,
@@ -126,7 +124,7 @@ impl Dockspace {
             direction,
             surface_bounds,
             initial_weights: BTreeMap::new(),
-            frozen_grids,
+            frozen: FrozenLayout::capture(&layout, &self.tree.surfaces[&surface], &self.config),
         });
         Ok(())
     }
@@ -162,7 +160,6 @@ impl Dockspace {
         if !solved.operable {
             return Err(DockError::PolicyRejected("junction is not operable"));
         }
-        let frozen_grids = collect_layout_grid_shapes(&layout, &BTreeMap::new());
         self.cancel_all_gestures();
         self.active_resize = Some(ActiveResize::Junction {
             surface,
@@ -171,7 +168,7 @@ impl Dockspace {
             direction,
             surface_bounds,
             initial_weights: BTreeMap::new(),
-            frozen_grids,
+            frozen: FrozenLayout::capture(&layout, &self.tree.surfaces[&surface], &self.config),
         });
         Ok(())
     }
@@ -297,7 +294,7 @@ impl Dockspace {
                 direction,
                 surface_bounds,
                 initial_weights,
-                frozen_grids,
+                frozen,
             } => {
                 restore_weights_snapshot(&mut self.tree, initial_weights);
                 let raw_delta = match axis {
@@ -319,7 +316,7 @@ impl Dockspace {
                     *surface_bounds,
                     *direction,
                     metrics,
-                    frozen_grids,
+                    frozen,
                     Some(initial_weights),
                 )
             }
@@ -330,7 +327,7 @@ impl Dockspace {
                 direction,
                 surface_bounds,
                 initial_weights,
-                frozen_grids,
+                frozen,
             } => {
                 restore_weights_snapshot(&mut self.tree, initial_weights);
                 let dx_raw = pointer.x() - origin.x();
@@ -351,7 +348,7 @@ impl Dockspace {
                     *surface_bounds,
                     *direction,
                     metrics,
-                    frozen_grids,
+                    frozen,
                     initial_weights,
                 )
             }
@@ -379,6 +376,22 @@ impl Dockspace {
                 pointer,
                 metrics,
             ),
+            ActiveResize::FloatingMove {
+                surface,
+                floating,
+                origin,
+                initial_bounds,
+                ..
+            }
+            | ActiveResize::FloatingResize {
+                surface,
+                floating,
+                origin,
+                initial_bounds,
+                ..
+            } if pointer == *origin => {
+                Ok(self.write_floating_bounds(*surface, *floating, *initial_bounds))
+            }
             ActiveResize::FloatingMove {
                 surface,
                 floating,
@@ -453,25 +466,29 @@ impl Dockspace {
                 self.bump_layout_version();
             }
             ActiveResize::FloatingMove {
-                surface, floating, ..
+                surface,
+                floating,
+                initial_bounds,
+                ..
             }
             | ActiveResize::FloatingResize {
-                surface, floating, ..
+                surface,
+                floating,
+                initial_bounds,
+                ..
             } => {
-                self.commit_floating_reference(surface, floating);
-                if let Some(bounds) = self
-                    .tree
-                    .surfaces
-                    .get(&surface)
-                    .and_then(|s| s.contained.iter().find(|f| f.id == floating))
-                    .map(|f| f.bounds)
-                {
-                    self.events.push(DockEvent::FloatingUpdated {
-                        surface,
-                        floating,
-                        bounds,
-                    });
+                let bounds = self
+                    .floating_bounds(surface, floating)
+                    .ok_or(DockError::UnknownFloating(floating))?;
+                if bounds == initial_bounds {
+                    return Ok(true);
                 }
+                self.commit_floating_reference(surface, floating);
+                self.events.push(DockEvent::FloatingUpdated {
+                    surface,
+                    floating,
+                    bounds,
+                });
                 self.bump_layout_version();
             }
             ActiveResize::Splitter { .. } | ActiveResize::Junction { .. } => {
@@ -492,14 +509,21 @@ impl Dockspace {
         true
     }
 
-    pub(super) fn active_frozen_grids(&self) -> &BTreeMap<NodeId, ResolvedGridShape> {
-        static EMPTY: BTreeMap<NodeId, ResolvedGridShape> = BTreeMap::new();
+    pub(super) fn active_frozen_layout(&self, surface: SurfaceId) -> Option<&FrozenLayout> {
         match &self.active_resize {
             Some(
-                ActiveResize::Splitter { frozen_grids, .. }
-                | ActiveResize::Junction { frozen_grids, .. },
-            ) => frozen_grids,
-            _ => &EMPTY,
+                ActiveResize::Splitter {
+                    surface: owner,
+                    frozen,
+                    ..
+                }
+                | ActiveResize::Junction {
+                    surface: owner,
+                    frozen,
+                    ..
+                },
+            ) if *owner == surface => Some(frozen),
+            _ => None,
         }
     }
 
@@ -519,7 +543,7 @@ impl Dockspace {
             bounds,
             direction,
             metrics,
-            &BTreeMap::new(),
+            &FrozenLayout::default(),
         )
     }
 

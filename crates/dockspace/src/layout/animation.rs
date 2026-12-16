@@ -11,7 +11,7 @@ use super::{
     SurfaceLayout,
 };
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect};
 use crate::ids::{FloatingId, NodeId, RootId, SplitterId, SurfaceId};
 use crate::motion::{MotionFrame, MotionMode, RectMotion, RectMotionSample, Transition};
 use crate::policy::{DockPolicy, LayoutConfig};
@@ -38,6 +38,8 @@ struct SurfaceMotion {
 struct EdgeMotion {
     reservation: RectMotion,
     display: RectMotion,
+    island: bool,
+    switching: bool,
     open: bool,
     grid_shapes: BTreeMap<NodeId, ResolvedGridShape>,
 }
@@ -97,6 +99,9 @@ impl MotionTracker {
                 for tracker in motion.grid_splitters.values_mut() {
                     tracker.before.translate(dx, dy);
                     tracker.after.translate(dx, dy);
+                }
+                for tracker in motion.edge_docks.values_mut() {
+                    tracker.display.translate(dx, dy);
                 }
                 motion.last_viewport = Some(viewport);
             }
@@ -229,32 +234,26 @@ impl Animator<'_> {
         let mut edge_tree_active = false;
         let empty_grids = BTreeMap::new();
         let mut samples = BTreeMap::new();
-        let last_island = layout
-            .edge_docks
-            .iter()
-            .rev()
-            .find(|dock| dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()))
-            .map(|dock| dock.side);
         for dock in &layout.edge_docks {
-            let gap = if (dock.open || dock.collapsed_strip_bounds.is_some())
-                && last_island != Some(dock.side)
-            {
-                self.config.edge_dock_gap.clamp(0.0, f64::MAX)
+            let reservation = if dock.is_island() {
+                LogicalRect::new(0.0, 0.0, 0.0, 0.0)?
             } else {
-                0.0
+                LogicalRect::new(
+                    0.0,
+                    0.0,
+                    dock.bounds.axis_extent(dock.side.axis()),
+                    dock.allocated_gap,
+                )?
             };
-            let extent =
-                LogicalRect::new(0.0, 0.0, dock.bounds.axis_extent(dock.side.axis()), gap)?;
-            let zero = LogicalRect::new(0.0, 0.0, 0.0, 0.0)?;
-            let reservation = if dock.is_island() { zero } else { extent };
-            let display = if dock.is_island() { extent } else { zero };
             let tracker = self
                 .motion
                 .edge_docks
                 .entry((dock.side, dock.root))
                 .or_insert_with(|| EdgeMotion {
                     reservation: RectMotion::new(reservation),
-                    display: RectMotion::new(display),
+                    display: RectMotion::new(dock.bounds),
+                    island: dock.is_island(),
+                    switching: false,
                     open: dock.open,
                     grid_shapes: BTreeMap::new(),
                 });
@@ -267,8 +266,12 @@ impl Animator<'_> {
                 self.transition,
                 self.now,
             );
-            let displayed = sample_rect(&mut tracker.display, display, self.transition, self.now);
+            let displayed =
+                sample_rect(&mut tracker.display, dock.bounds, self.transition, self.now);
             let changing = reserved.is_active() || displayed.is_active();
+            tracker.switching =
+                changing && (tracker.switching || tracker.island != dock.is_island());
+            tracker.island = dock.is_island();
             tracker.open = dock.open || (changing && tracker.open);
             edge_active |= changing;
             samples.insert(dock.side, (reserved.rect(), displayed.rect(), changing));
@@ -294,15 +297,8 @@ impl Animator<'_> {
         }
         if edge_active {
             for dock in &mut layout.edge_docks {
-                let (reserved, displayed, changing) = samples[&dock.side];
-                if changing {
-                    dock.mode = if reserved.width() > displayed.width() {
-                        crate::EdgeDockMode::Docked
-                    } else if displayed.width() > reserved.width() {
-                        crate::EdgeDockMode::Island
-                    } else {
-                        dock.mode
-                    };
+                if self.motion.edge_docks[&(dock.side, dock.root)].switching {
+                    dock.mode = crate::EdgeDockMode::Island;
                 }
             }
             layout
@@ -310,15 +306,35 @@ impl Animator<'_> {
                 .sort_by_key(|dock| (dock.is_island(), dock.side));
         }
         let stage = main_bounds.inset(self.config.island_inset)?;
-        let mut remaining = stage;
+        let mut islands = BTreeMap::<DockSide, (LogicalRect, LogicalRect)>::new();
+        for dock in layout.edge_docks.iter().filter(|dock| dock.is_island()) {
+            let clip = if self.motion.edge_docks[&(dock.side, dock.root)].switching {
+                layout.padded_bounds
+            } else {
+                stage
+            };
+            let mut bounds = samples[&dock.side].1.clamp_to(clip);
+            for (&side, (prior, _)) in &mut islands {
+                let Some(overlap) = bounds.intersect(*prior) else {
+                    continue;
+                };
+                let depth = if dock.physical_side.axis() == side.axis() {
+                    overlap.axis_extent(side.axis())
+                } else {
+                    let depth = overlap.width().min(overlap.height());
+                    trim_island(prior, dock.physical_side, overlap, depth)?;
+                    depth
+                };
+                trim_island(&mut bounds, side, overlap, depth)?;
+            }
+            islands.insert(dock.physical_side, (bounds, clip));
+        }
         for dock in &mut layout.edge_docks {
             let spec = &self.surface.edge_docks[&dock.side];
             let tracker = &self.motion.edge_docks[&(dock.side, dock.root)];
-            let (_, display, changing) = samples[&dock.side];
+            let (_, _, changing) = samples[&dock.side];
             let (bounds, clip) = if dock.is_island() {
-                let bounds = carve_edge(&mut remaining, dock.physical_side, display.width())?;
-                carve_edge(&mut remaining, dock.physical_side, display.height())?;
-                (bounds, stage)
+                islands[&dock.physical_side]
             } else {
                 (reservations[&dock.side], layout.padded_bounds)
             };
@@ -336,6 +352,7 @@ impl Animator<'_> {
                     dock.auto_collapsed,
                     dock.physical_side,
                     bounds,
+                    dock.allocated_gap,
                     clip,
                     layout.direction,
                     self.metrics,
@@ -683,6 +700,35 @@ impl Animator<'_> {
             }
         }
     }
+}
+
+fn trim_island(
+    bounds: &mut LogicalRect,
+    side: DockSide,
+    overlap: LogicalRect,
+    depth: f64,
+) -> Result<(), DockError> {
+    if depth < overlap.axis_extent(side.axis()) {
+        carve_edge(bounds, side, depth)?;
+        return Ok(());
+    }
+    let min = bounds.min();
+    let max = bounds.max();
+    *bounds = match side {
+        DockSide::Left => {
+            LogicalRect::from_min_max(LogicalPoint::new(overlap.max().x(), min.y())?, max)?
+        }
+        DockSide::Right => {
+            LogicalRect::from_min_max(min, LogicalPoint::new(overlap.x(), max.y())?)?
+        }
+        DockSide::Top => {
+            LogicalRect::from_min_max(LogicalPoint::new(min.x(), overlap.max().y())?, max)?
+        }
+        DockSide::Bottom => {
+            LogicalRect::from_min_max(min, LogicalPoint::new(max.x(), overlap.y())?)?
+        }
+    };
+    Ok(())
 }
 
 fn project_animated_splitters(

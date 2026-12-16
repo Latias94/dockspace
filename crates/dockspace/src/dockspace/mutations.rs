@@ -521,6 +521,16 @@ impl Dockspace {
         )
     }
 
+    /// Returns whether the drawer can switch between docked and island modes.
+    #[must_use]
+    pub fn can_change_edge_dock_mode(&self, surface: SurfaceId, side: DockSide) -> bool {
+        self.tree
+            .persistent_surface(surface)
+            .ok()
+            .and_then(|surface| surface.edge_docks.get(&side))
+            .is_some_and(|dock| dock.can_change_mode(&self.policy))
+    }
+
     /// Changes a drawer's presentation and invalidates gestures tied to the old geometry.
     pub fn set_edge_dock_mode(
         &mut self,
@@ -537,7 +547,7 @@ impl Dockspace {
         if dock.mode == mode {
             return Ok(false);
         }
-        if self.policy.locked || !dock.allow_mode_change {
+        if !dock.can_change_mode(&self.policy) {
             return Err(DockError::PolicyRejected(
                 "edge dock mode change is disabled",
             ));

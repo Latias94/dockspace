@@ -21,8 +21,210 @@ fn animated(
 }
 
 #[test]
+fn drag_target_layers_follow_island_changes_immediately() {
+    for external in [false, true] {
+        let mut ds = workspace(surface().with_edge_dock(island(DockSide::Left, 10, 200.0)));
+        let settings = MotionSettings::default();
+        let pointer = point(160.0, 300.0);
+        let update = DragUpdate::local(MAIN_SURFACE, pointer, work(), LTR, Duration::ZERO);
+        if !external {
+            begin(&mut ds);
+        }
+        for (step, open) in [true, false, true].into_iter().enumerate() {
+            ds.set_edge_dock_open(MAIN_SURFACE, DockSide::Left, open)
+                .unwrap();
+            let expected = if open {
+                SurfaceHitOwner::IslandEdge(root(10))
+            } else {
+                SurfaceHitOwner::Main
+            };
+            let now = step as u64 * 50;
+            let before = animated(&mut ds, work(), now, settings);
+            assert_eq!(before.topmost_hit_owner(pointer), Some(expected));
+            if external {
+                ds.update_external_drag_sample(&update, &DefaultMetrics)
+                    .unwrap();
+            } else {
+                ds.update_drag(&update, &DefaultMetrics).unwrap();
+            }
+            let frame = animated(&mut ds, work(), now + 20, settings);
+            assert_eq!(frame.edge_docks, solve(&ds).edge_docks);
+            assert_eq!(frame.topmost_hit_owner(pointer), Some(expected));
+            assert_eq!(frame.overlay.unwrap().target_owner, Some(expected));
+        }
+    }
+}
+
+#[test]
+fn resampling_before_paint_rebases_preview_only_when_layout_changes() {
+    for external in [false, true] {
+        let mut ds = workspace(surface().with_edge_dock(drawer(DockSide::Left, 10, 200.0)));
+        let settings = MotionSettings::default();
+        if !external {
+            begin(&mut ds);
+        }
+        let sample = |ds: &mut Dockspace, pointer| {
+            let update = DragUpdate::local(MAIN_SURFACE, pointer, work(), LTR, Duration::ZERO);
+            if external {
+                ds.update_external_drag_sample(&update, &DefaultMetrics)
+                    .unwrap();
+            } else {
+                ds.update_drag(&update, &DefaultMetrics).unwrap();
+            }
+        };
+        let preview = |layout: SurfaceLayout| layout.overlay.unwrap().drop_preview.unwrap();
+        sample(&mut ds, work().center());
+        let before = preview(animated(&mut ds, work(), 0, settings));
+        ds.toggle_edge_dock(MAIN_SURFACE, DockSide::Left).unwrap();
+        sample(&mut ds, work().center());
+        let after = preview(animated(&mut ds, work(), 10, settings));
+        assert_ne!(before, after);
+        assert_eq!(after, preview(solve(&ds)));
+        sample(&mut ds, point(105.0, 300.0));
+        let target = preview(solve(&ds));
+        assert_ne!(target, after);
+        assert_eq!(preview(animated(&mut ds, work(), 20, settings)), after);
+        let moving = preview(animated(&mut ds, work(), 50, settings));
+        assert_ne!(moving, after);
+        assert_ne!(moving, target);
+        assert_eq!(preview(animated(&mut ds, work(), 200, settings)), target);
+    }
+}
+
+#[test]
+fn mode_changes_interpolate_real_bounds_and_reservation_in_both_directions() {
+    let mut ds = workspace(surface().with_edge_dock(drawer(DockSide::Left, 10, 200.0)));
+    ds.config_mut().edge_dock_gap = 0.0;
+    ds.config_mut().island_inset = EdgeInsets::uniform(12.0);
+    let settings = MotionSettings {
+        layout: Transition::Tween {
+            duration: Duration::from_millis(200),
+            curve: Curve::Linear,
+        },
+        ..MotionSettings::default()
+    };
+    animated(&mut ds, work(), 0, settings);
+    for start in [10, 310] {
+        ds.toggle_edge_dock_mode(MAIN_SURFACE, DockSide::Left)
+            .unwrap();
+        for step in 0..20 {
+            let frame = animated(&mut ds, work(), start + step * 10, settings);
+            let island_fraction = if start == 10 { step } else { 20 - step } as f64 / 20.0;
+            let dock = &frame.edge_docks[0];
+            assert!(dock.is_island());
+            close(dock.bounds.x(), work().x() + 12.0 * island_fraction);
+            close(dock.bounds.width(), 200.0);
+            close(
+                frame.main_bounds.x(),
+                work().x() + 200.0 * (1.0 - island_fraction),
+            );
+            assert_eq!(dock.tree.as_ref().unwrap().bounds, Some(dock.bounds));
+        }
+        let settled = animated(&mut ds, work(), start + 200, settings);
+        let mut reference = ds.clone();
+        assert_eq!(
+            settled,
+            reference
+                .solve_frame(MAIN_SURFACE, work(), LTR, &DefaultMetrics)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn mode_changes_with_two_islands_never_overlap() {
+    for side in [
+        DockSide::Left,
+        DockSide::Right,
+        DockSide::Top,
+        DockSide::Bottom,
+    ] {
+        let mut ds = workspace(
+            surface()
+                .with_edge_dock(drawer(side, 10, 200.0))
+                .with_edge_dock(island(
+                    if side == DockSide::Left {
+                        DockSide::Right
+                    } else {
+                        DockSide::Left
+                    },
+                    11,
+                    160.0,
+                ))
+                .with_edge_dock(island(
+                    if side == DockSide::Top {
+                        DockSide::Bottom
+                    } else {
+                        DockSide::Top
+                    },
+                    12,
+                    140.0,
+                )),
+        );
+        let settings = MotionSettings {
+            layout: Transition::Tween {
+                duration: Duration::from_millis(200),
+                curve: Curve::Linear,
+            },
+            ..MotionSettings::default()
+        };
+        let mut prior = animated(&mut ds, work(), 0, settings);
+        for start in [10, 310] {
+            ds.toggle_edge_dock_mode(MAIN_SURFACE, side).unwrap();
+            for step in 0..=20 {
+                let frame = animated(&mut ds, work(), start + step * 10, settings);
+                for (index, dock) in frame.edge_docks.iter().enumerate() {
+                    let previous = prior
+                        .edge_docks
+                        .iter()
+                        .find(|old| old.side == dock.side)
+                        .unwrap()
+                        .bounds;
+                    if step == 0 {
+                        assert_eq!(dock.bounds, previous);
+                    }
+                    assert!((dock.bounds.width() - previous.width()).abs() <= 22.0);
+                    assert!((dock.bounds.height() - previous.height()).abs() <= 22.0);
+                    assert!(dock.bounds.width() > 0.0 && dock.bounds.height() > 0.0);
+                    for other in &frame.edge_docks[index + 1..] {
+                        assert!(dock.bounds.intersect(other.bounds).is_none());
+                    }
+                }
+                prior = frame;
+            }
+            assert_eq!(animated(&mut ds, work(), start + 210, settings), solve(&ds));
+        }
+    }
+}
+
+#[test]
+fn compressed_gap_does_not_reappear_during_an_unrelated_drawer_resize() {
+    let mut ds = workspace(
+        surface()
+            .with_edge_dock(drawer(DockSide::Left, 10, 100.0))
+            .with_edge_dock(drawer(DockSide::Bottom, 11, 100.0)),
+    );
+    ds.config_mut().edge_dock_gap = 30.0;
+    let bounds = rect(0.0, 0.0, 107.0, 600.0);
+    let settings = MotionSettings::default();
+    let before = animated(&mut ds, bounds, 0, settings);
+    close(before.main_bounds.x(), 11.0);
+    ds.set_edge_dock_size(MAIN_SURFACE, DockSide::Bottom, 180.0)
+        .unwrap();
+    for now in (10..=210).step_by(10) {
+        let frame = animated(&mut ds, bounds, now, settings);
+        assert_eq!(frame.edge_docks[0].bounds, before.edge_docks[0].bounds);
+        close(frame.main_bounds.x(), before.main_bounds.x());
+        close(frame.edge_docks[1].bounds.x(), before.main_bounds.x());
+    }
+}
+
+#[test]
 fn independent_drawer_transitions_share_nonoverlapping_partitions_until_settlement() {
     for settings in [MotionSettings::default(), MotionSettings::snappy_spring()] {
+        let Transition::Tween { duration, .. } = settings.layout else {
+            panic!("expected a layout tween")
+        };
         let mut ds = workspace(
             surface()
                 .with_edge_dock(drawer(DockSide::Left, 10, 180.0))
@@ -68,7 +270,17 @@ fn independent_drawer_transitions_share_nonoverlapping_partitions_until_settleme
             }
             let stage = layout.main_bounds.inset(ds.config().island_inset).unwrap();
             for (index, dock) in layout.edge_docks.iter().enumerate() {
-                if dock.is_island() {
+                let switching = match dock.side {
+                    DockSide::Left => Duration::from_millis(millis - 16) < duration,
+                    DockSide::Right if millis >= 96 => {
+                        Duration::from_millis(millis - 96) < duration
+                    }
+                    _ => false,
+                };
+                if switching {
+                    assert!(dock.is_island());
+                    assert_eq!(dock.bounds.clamp_to(layout.padded_bounds), dock.bounds);
+                } else if dock.is_island() {
                     assert_eq!(dock.bounds.clamp_to(stage), dock.bounds);
                 } else {
                     assert!(dock.bounds.intersect(layout.main_bounds).is_none());

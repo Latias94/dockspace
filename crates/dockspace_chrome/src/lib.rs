@@ -182,7 +182,7 @@ pub struct SolvedTabStrip {
     pub leading_actions: Vec<SolvedHeaderAction>,
     /// Visible trailing actions in input order, from the tabs toward the edge.
     pub trailing_actions: Vec<SolvedHeaderAction>,
-    /// Valid actions removed for lack of space, in removal order.
+    /// Valid actions hidden for lack of space, in retention priority order.
     pub hidden_actions: Vec<HeaderActionId>,
     /// Clipped tab scrolling viewport inside `header_bounds`.
     pub viewport: LogicalRect,
@@ -246,8 +246,8 @@ impl SolvedTabStrip {
     /// Solves a strip with actions in logical order on either side of the tabs and controls.
     ///
     /// The first valid occurrence of each ID wins, scanning leading actions first.
-    /// Narrow headers retain higher priorities, then actions closer to the outer
-    /// edges, then earlier inputs. Overflow menus take precedence over actions.
+    /// Narrow headers retain actions by descending priority, breaking ties in input
+    /// order (leading before trailing). Overflow menus take precedence over actions.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_actions<F>(
@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn actions_retain_priority_then_outer_edges_and_preserve_menu_access() {
+    fn actions_retain_priority_then_input_order_and_preserve_menu_access() {
         use HeaderActionId::{Float, PaneMenu, Pin, Zoom};
         let members = [member(1, true), member(2, false)];
         let config = TabStripConfig {
@@ -760,11 +760,13 @@ mod tests {
                 )
             };
             let tied = solve(100.0, 2);
-            assert_eq!(tied.hidden_actions, [Float, Pin]);
+            assert_eq!(tied.hidden_actions, [Float, PaneMenu]);
             assert_eq!(tied.leading_actions[0].id, Zoom);
-            assert_eq!(tied.trailing_actions[0].id, PaneMenu);
+            assert_eq!(tied.leading_actions[1].id, Pin);
+            assert_eq!(tied.trailing_actions, []);
             assert!((tied.viewport.width() - 32.0).abs() < 1e-12);
-            assert_eq!(tied.action_bounds(Pin), None);
+            assert_eq!(tied.action_bounds(Float), None);
+            assert_eq!(solve(100.0, 1).trailing_actions[0].id, Float);
             let priority = solve(100.0, 3);
             assert_eq!(priority.hidden_actions, [Float, PaneMenu]);
             assert_eq!(priority.leading_actions[1].id, Pin);

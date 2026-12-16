@@ -2307,10 +2307,6 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
         ds.update_drag(&update, &DefaultMetrics),
         Err(invalid.clone())
     );
-    assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
-    update.desktop = None;
-    update.surface = Some(preview);
-    assert_eq!(ds.update_drag(&update, &DefaultMetrics), Err(invalid));
     assert_eq!(
         ds.drain_effects(),
         [DockEffect::SetSurfaceVisible {
@@ -2318,6 +2314,10 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
             visible: false
         }]
     );
+    update.desktop = None;
+    update.surface = Some(preview);
+    assert_eq!(ds.update_drag(&update, &DefaultMetrics), Err(invalid));
+    assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
     update.desktop = Some(desktop);
     let resumed = ds.update_drag(&update, &DefaultMetrics).unwrap();
     assert!(

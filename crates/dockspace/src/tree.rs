@@ -89,6 +89,12 @@ pub(crate) struct EdgeDock {
     pub(crate) auto_collapse_below_main_min: bool,
 }
 
+impl EdgeDock {
+    pub(crate) fn can_change_mode(&self, policy: &crate::DockPolicy) -> bool {
+        self.allow_mode_change && !policy.locked
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DockReturnAnchor {
     pub(crate) surface: SurfaceId,

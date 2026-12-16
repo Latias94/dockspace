@@ -129,7 +129,9 @@ pub enum DockEffect {
     CreateProvisionalSurface {
         /// Transient surface identity for this tear-off preview.
         surface: SurfaceId,
-        /// Initial desktop physical outer bounds.
+        /// Initial outer bounds in desktop units (`AppKit` logical points or Win32/X11
+        /// physical pixels). `desktop_unit_scale` converts from layout points, while
+        /// `scale_factor` describes backing pixel density.
         bounds: PhysicalRect,
         /// Preview title label.
         title: Option<String>,
@@ -138,7 +140,7 @@ pub enum DockEffect {
     MoveSurface {
         /// Target surface identity.
         surface: SurfaceId,
-        /// New desktop outer bounds.
+        /// New outer bounds in the same desktop units as [`Self::CreateProvisionalSurface`].
         bounds: PhysicalRect,
     },
     /// Update an already-open durable pop-out OS window's placement (e.g., after [`crate::Dockspace::reset_layout`]).

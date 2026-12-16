@@ -25,7 +25,7 @@ mod tracks;
 
 #[cfg(feature = "motion")]
 pub(crate) use animation::MotionTracker;
-pub(crate) use edge_docks::solve_edge_dock_budget;
+pub(crate) use edge_docks::{FrozenLayout, solve_edge_dock_budget};
 pub(crate) use guides::{
     LocalDropZones, build_local_drop_guides, build_outer_root_guides, compute_zone_preview,
 };
@@ -275,6 +275,9 @@ pub struct SolvedTree {
 pub struct SolvedEdgeDock {
     /// Reservation or overlay mode.
     pub mode: crate::EdgeDockMode,
+    /// Whether the current policy permits switching to the opposite mode.
+    pub allow_mode_change: bool,
+    pub(crate) allocated_gap: f64,
     /// Logical edge side.
     pub side: DockSide,
     /// Physical edge side under the current [`LayoutDirection`].
@@ -513,6 +516,17 @@ pub struct SurfaceLayout {
 }
 
 impl SurfaceLayout {
+    pub(crate) fn grid_shapes(
+        &self,
+        frozen: &BTreeMap<NodeId, ResolvedGridShape>,
+    ) -> BTreeMap<NodeId, ResolvedGridShape> {
+        let mut shapes = frozen.clone();
+        for tree in self.trees() {
+            shapes.extend(&tree.grid_shapes);
+        }
+        shapes
+    }
+
     fn trees(&self) -> impl Iterator<Item = &SolvedTree> {
         let drawers = |island| {
             self.edge_docks
@@ -582,14 +596,28 @@ impl SurfaceLayout {
         rect: LogicalRect,
         owner: SurfaceHitOwner,
     ) -> bool {
+        self.is_rect_fully_occluded_by_upper_layers_excluding(rect, owner, None)
+    }
+
+    fn is_rect_fully_occluded_by_upper_layers_excluding(
+        &self,
+        rect: LogicalRect,
+        owner: SurfaceHitOwner,
+        excluded_source: Option<DragSource>,
+    ) -> bool {
         let islands = self
             .edge_docks
             .iter()
             .filter(|dock| dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()))
+            .filter(|dock| excluded_source != Some(DragSource::Root(dock.root)))
             .map(|dock| (dock.owner(), dock.bounds));
         let frames = self
             .contained
             .iter()
+            .filter(|frame| {
+                excluded_source != Some(DragSource::Floating(frame.id))
+                    && excluded_source != Some(DragSource::Root(frame.root))
+            })
             .map(|frame| (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds));
         let mut above = matches!(
             owner,
@@ -646,7 +674,12 @@ impl SurfaceLayout {
         self.trees().flat_map(|tree| &tree.tabs)
     }
 
-    fn visible_in_root(&self, root: RootId, rect: LogicalRect) -> bool {
+    fn visible_in_root(
+        &self,
+        root: RootId,
+        rect: LogicalRect,
+        excluded_source: Option<DragSource>,
+    ) -> bool {
         let (owner, clip) =
             if let Some(frame) = self.contained.iter().find(|frame| frame.root == root) {
                 (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds)
@@ -655,8 +688,9 @@ impl SurfaceLayout {
             } else {
                 (SurfaceHitOwner::Main, self.main_bounds)
             };
-        rect.intersect(clip)
-            .is_some_and(|visible| !self.is_rect_fully_occluded_by_upper_layers(visible, owner))
+        rect.intersect(clip).is_some_and(|visible| {
+            !self.is_rect_fully_occluded_by_upper_layers_excluding(visible, owner, excluded_source)
+        })
     }
 
     /// Returns the tab groups with a visible member and on-screen bounds in solved paint order.
@@ -667,7 +701,7 @@ impl SurfaceLayout {
         self.all_tabs()
             .filter(|tabs| {
                 tabs.selected.is_some()
-                    && self.visible_in_root(tabs.root, tabs.bounds)
+                    && self.visible_in_root(tabs.root, tabs.bounds, None)
                     && !self
                         .edge_docks
                         .iter()
@@ -678,6 +712,14 @@ impl SurfaceLayout {
     }
 
     pub(crate) fn has_visible_tab_header(&self, node: NodeId) -> bool {
+        self.has_visible_tab_header_excluding(node, None)
+    }
+
+    pub(crate) fn has_visible_tab_header_excluding(
+        &self,
+        node: NodeId,
+        excluded_source: Option<DragSource>,
+    ) -> bool {
         let Some(tabs) = self.all_tabs().find(|tabs| tabs.node == node) else {
             return false;
         };
@@ -689,7 +731,7 @@ impl SurfaceLayout {
             return false;
         }
         tabs.header_bounds
-            .is_some_and(|header| self.visible_in_root(tabs.root, header))
+            .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded_source))
     }
 
     /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.
@@ -736,8 +778,9 @@ pub(crate) fn solve_surface(
     bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen: &FrozenLayout,
 ) -> Result<SurfaceLayout, DockError> {
+    let frozen_grids = &frozen.grids;
     let surface = tree
         .surfaces
         .get(&surface_id)
@@ -896,15 +939,7 @@ pub(crate) fn solve_surface(
     }
 
     let budget = solve_edge_dock_budget(
-        tree,
-        policy,
-        config,
-        surface,
-        bounds,
-        direction,
-        metrics,
-        frozen_grids,
-        None,
+        tree, policy, config, surface, bounds, direction, metrics, frozen, None,
     )?;
     let main_bounds = budget.main_bounds;
     let mut overflowed = budget.overflowed;
@@ -921,6 +956,7 @@ pub(crate) fn solve_surface(
             budget.auto_collapsed.contains(&side),
             side.physical(direction),
             placement.bounds,
+            placement.gap,
             if placement.dock.mode == crate::EdgeDockMode::Island {
                 main_bounds.inset(config.island_inset)?
             } else {

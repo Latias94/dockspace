@@ -11,7 +11,7 @@ use crate::ids::{ItemId, NodeId, RootId, SurfaceId};
 #[cfg(feature = "motion")]
 use crate::interaction::DragTarget;
 use crate::interaction::{ActiveDrag, DragViewport, ExternalDragState};
-use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
+use crate::layout::{LayoutMetrics, SurfaceLayout, solve_surface};
 use crate::model::{DockLayout, ItemLocation, SurfaceKind, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::resize::ActiveResize;
@@ -176,7 +176,8 @@ impl Dockspace {
 
     /// Returns tab groups with visible members in model layout order for pane cycling.
     ///
-    /// Traverses open edge docks, the main tree, then contained floats back to front.
+    /// Traverses open `Docked` edge docks, the main tree, open `Island` edge docks,
+    /// then contained floating frames from back to front.
     /// Visits only the active branch of a layout tab and respects surface zoom.
     /// Use [`SurfaceLayout::focusable_tabs_nodes`] to account for frame geometry,
     /// such as edge docks temporarily auto-collapsed to make room for the main area.
@@ -355,7 +356,8 @@ impl Dockspace {
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
     ) -> Result<SurfaceLayout, DockError> {
-        let frozen = self.active_frozen_grids();
+        let empty = crate::layout::FrozenLayout::default();
+        let frozen = self.active_frozen_layout(surface).unwrap_or(&empty);
         let mut layout = solve_surface(
             &self.tree,
             &self.policy,
@@ -387,8 +389,8 @@ impl Dockspace {
 
     /// Solves and records a frame for `surface`, advancing optional [`MotionFrame`] trajectories.
     ///
-    /// Passing `None` is equivalent to [`Self::solve_frame`]. Direct resizing settles layout
-    /// geometry immediately.
+    /// Passing `None` is equivalent to [`Self::solve_frame`]. Resizing and drag targeting
+    /// settle layout geometry immediately while drop previews animate independently.
     #[cfg(feature = "motion")]
     pub fn solve_frame_animated(
         &mut self,
@@ -410,7 +412,8 @@ impl Dockspace {
                     let direct = self
                         .active_resize
                         .as_ref()
-                        .is_some_and(|resize| resize.surface() == surface);
+                        .is_some_and(|resize| resize.surface() == surface)
+                        || self.drag_targets_surface(surface);
                     let drop_preview_scope = self.active_drag.as_ref().and_then(|drag| match drag
                         .target
                     {
@@ -452,7 +455,8 @@ impl Dockspace {
         if let Some(drag) = &mut self.active_drag
             && drag
                 .viewport
-                .is_some_and(|old| old.surface == viewport.surface && old != viewport)
+                .as_ref()
+                .is_some_and(|old| old.surface == viewport.surface && *old != viewport)
         {
             drag.clear_target();
         }
@@ -461,20 +465,20 @@ impl Dockspace {
         }) {
             self.external_drag = None;
         }
-        let gap_is_clipped = |overlay: &SolvedOverlay| {
-            overlay
-                .tab_gap
-                .is_some_and(|gap| !layout.has_visible_tab_header(gap.tabs_node))
-        };
         if let Some(drag) = &mut self.active_drag
-            && drag.viewport == Some(viewport)
-            && gap_is_clipped(&drag.overlay)
+            && drag.viewport.as_ref() == Some(&viewport)
+            && drag.overlay.tab_gap.is_some_and(|gap| {
+                !layout.has_visible_tab_header_excluding(gap.tabs_node, Some(drag.source))
+            })
         {
             drag.invalidate_target();
         }
         if let Some(drag) = &mut self.external_drag
             && drag.viewport == viewport
-            && gap_is_clipped(&drag.overlay)
+            && drag
+                .overlay
+                .tab_gap
+                .is_some_and(|gap| !layout.has_visible_tab_header(gap.tabs_node))
         {
             drag.invalidate_target();
         }

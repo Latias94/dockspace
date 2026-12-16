@@ -157,6 +157,7 @@ pub(super) fn build_solved_edge_dock(
     auto_collapsed: bool,
     physical_side: DockSide,
     dock_rect: LogicalRect,
+    allocated_gap: f64,
     surface_bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
@@ -219,6 +220,8 @@ pub(super) fn build_solved_edge_dock(
 
     Ok(SolvedEdgeDock {
         mode: dock.mode,
+        allow_mode_change: dock.can_change_mode(policy),
+        allocated_gap,
         side: dock.side,
         physical_side,
         root: dock.root,

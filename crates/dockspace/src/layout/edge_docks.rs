@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::measure::{NodeMemo, RootChrome, precompute_grid_shapes, premeasure_node};
-use super::{FastMap, LayoutMetrics, ResolvedGridShape, fast_map_with_capacity};
+use super::{FastMap, LayoutMetrics, ResolvedGridShape, SurfaceLayout, fast_map_with_capacity};
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, LogicalSize};
 use crate::ids::NodeId;
@@ -46,6 +46,7 @@ pub(crate) struct EdgeDockPlacement<'a> {
     pub(super) dock: &'a EdgeDock,
     pub(super) open: bool,
     pub(super) bounds: LogicalRect,
+    pub(super) gap: f64,
 }
 
 pub(crate) struct EdgeDockBudget<'a> {
@@ -55,6 +56,61 @@ pub(crate) struct EdgeDockBudget<'a> {
     pub(super) min_required_size: LogicalSize,
     pub(super) auto_collapsed: Vec<DockSide>,
     pub(super) overflowed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FrozenLayout {
+    pub(crate) grids: BTreeMap<NodeId, ResolvedGridShape>,
+    budget: Option<Box<FrozenBudget>>,
+}
+
+#[derive(Clone, Debug)]
+struct FrozenBudget {
+    config: LayoutConfig,
+    bounds: LogicalRect,
+    direction: LayoutDirection,
+    main_bounds: LogicalRect,
+    min_required_size: LogicalSize,
+    auto_collapsed: Vec<DockSide>,
+    drawers: Vec<(EdgeDock, LogicalRect, f64)>,
+}
+
+impl FrozenLayout {
+    pub(crate) fn capture(
+        layout: &SurfaceLayout,
+        surface: &Surface,
+        config: &LayoutConfig,
+    ) -> Self {
+        let grids = layout.grid_shapes(&BTreeMap::new());
+        let budget = (layout
+            .main
+            .as_ref()
+            .is_some_and(|main| !main.grid_shapes.is_empty())
+            && layout.edge_docks.iter().any(|dock| !dock.is_island()))
+        .then(|| {
+            Box::new(FrozenBudget {
+                config: config.clone(),
+                bounds: layout.padded_bounds,
+                direction: layout.direction,
+                main_bounds: layout.main_bounds,
+                min_required_size: layout.min_required_size,
+                auto_collapsed: layout.auto_collapsed_edge_docks.clone(),
+                drawers: layout
+                    .edge_docks
+                    .iter()
+                    .filter(|dock| !dock.is_island())
+                    .map(|dock| {
+                        (
+                            surface.edge_docks[&dock.side].clone(),
+                            dock.bounds,
+                            dock.allocated_gap,
+                        )
+                    })
+                    .collect(),
+            })
+        });
+        Self { grids, budget }
+    }
 }
 
 impl EdgeDockBudget<'_> {
@@ -185,6 +241,7 @@ fn partition<'a>(
             dock: drawer.dock,
             open: drawer.open,
             bounds,
+            gap,
         });
     }
     Ok(Partition {
@@ -473,7 +530,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
     bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen: &FrozenLayout,
     resize: Option<(DockSide, f64)>,
 ) -> Result<EdgeDockBudget<'a>, DockError> {
     let (mut drawers, mut islands): (Vec<_>, Vec<_>) = [
@@ -501,7 +558,6 @@ pub(crate) fn solve_edge_dock_budget<'a>(
     if let Some(last) = islands.iter_mut().rev().find(|drawer| drawer.visible()) {
         last.gap = 0.0;
     }
-    let dynamic_grids = BTreeMap::new();
     let main_root = surface.main_root.and_then(|id| tree.roots.get(&id));
     let mut measure = MainMeasure {
         tree,
@@ -510,7 +566,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         surface,
         root: main_root,
         metrics,
-        frozen_grids: &dynamic_grids,
+        frozen_grids: &frozen.grids,
         has_grid: tree
             .nodes
             .values()
@@ -527,7 +583,62 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         main: None,
     };
 
-    let mut fit = fit_open_drawers(&drawers, bounds, direction, &mut measure)?;
+    let (mut fit, min_required_size, auto_collapsed) = if let Some(saved) = &frozen.budget
+        && saved.bounds == bounds
+        && saved.direction == direction
+        && saved.config == *config
+        && drawers
+            .iter()
+            .map(|drawer| drawer.dock)
+            .eq(saved.drawers.iter().map(|(dock, ..)| dock))
+    {
+        let placements = drawers
+            .iter_mut()
+            .zip(&saved.drawers)
+            .map(|(drawer, &(_, bounds, gap))| {
+                drawer.open &= !saved.auto_collapsed.contains(&drawer.dock.side);
+                EdgeDockPlacement {
+                    dock: drawer.dock,
+                    open: drawer.open,
+                    bounds,
+                    gap,
+                }
+            })
+            .collect();
+        let partition = Partition {
+            placements,
+            main_bounds: saved.main_bounds,
+        };
+        let demand = measure.demand(saved.main_bounds);
+        (
+            Fit::new(partition, demand, &drawers, bounds),
+            saved.min_required_size,
+            saved.auto_collapsed.clone(),
+        )
+    } else {
+        negotiate_drawers(&mut drawers, bounds, direction, &mut measure)?
+    };
+    let stage = fit.partition.main_bounds.inset(config.island_inset)?;
+    let overlay = partition(&islands, stage, direction, Extents::default(), false)?;
+    fit.partition.placements.extend(overlay.placements);
+    Ok(EdgeDockBudget {
+        placements: fit.partition.placements,
+        main_bounds: fit.partition.main_bounds,
+        main: measure.main,
+        min_required_size,
+        auto_collapsed,
+        overflowed: fit.overflowed,
+    })
+}
+
+fn negotiate_drawers<'a>(
+    drawers: &mut [Drawer<'a>],
+    bounds: LogicalRect,
+    direction: LayoutDirection,
+    measure: &mut MainMeasure<'_>,
+) -> Result<(Fit<'a>, LogicalSize, Vec<DockSide>), DockError> {
+    let mut fit = fit_open_drawers(drawers, bounds, direction, measure)?;
+    let config = measure.config;
     let min_required_size = LogicalSize::new(
         (fit.required.width + config.surface_padding.horizontal()).min(f64::MAX),
         (fit.required.height + config.surface_padding.vertical()).min(f64::MAX),
@@ -536,7 +647,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
     if fit.overflowed
         && measure.has_auto_grid
         && let Some((candidate, collapsed)) =
-            fit_auto_collapses(&drawers, bounds, direction, &mut measure)?
+            fit_auto_collapses(drawers, bounds, direction, measure)?
     {
         fit = candidate;
         auto_collapsed = collapsed;
@@ -561,22 +672,10 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         let drawer = &mut drawers[index];
         drawer.open = false;
         auto_collapsed.push(drawer.dock.side);
-        fit = fit_open_drawers(&drawers, bounds, direction, &mut measure)?;
+        fit = fit_open_drawers(drawers, bounds, direction, measure)?;
     }
-    // Use the grid shapes and memo for the partition actually handed to placement.
-    measure.frozen_grids = frozen_grids;
     measure.demand(fit.partition.main_bounds);
-    let stage = fit.partition.main_bounds.inset(config.island_inset)?;
-    let overlay = partition(&islands, stage, direction, Extents::default(), false)?;
-    fit.partition.placements.extend(overlay.placements);
-    Ok(EdgeDockBudget {
-        placements: fit.partition.placements,
-        main_bounds: fit.partition.main_bounds,
-        main: measure.main,
-        min_required_size,
-        auto_collapsed,
-        overflowed: fit.overflowed,
-    })
+    Ok((fit, min_required_size, auto_collapsed))
 }
 
 // Carve in physical directions. Both the static solve and animated frames share this partition.

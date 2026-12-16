@@ -76,7 +76,8 @@ enum FuzzOp {
         use_tab_slot: bool,
         use_desktop: bool,
         over_foreign: bool,
-        samples: Vec<(i16, i16, bool, bool)>,
+        over_own_chrome: bool,
+        samples: Vec<(i16, i16, bool, bool, bool)>,
         commit: bool,
     },
     ExternalDrag {
@@ -200,6 +201,7 @@ fn desktop_input(
     surfaces: &[SurfaceId],
     cursor: PhysicalPoint,
     over_foreign: bool,
+    over_own_chrome: bool,
 ) -> DesktopDragInput {
     let viewports: Vec<_> = surfaces
         .iter()
@@ -257,7 +259,7 @@ fn desktop_input(
         hovered_surface,
         hovered_local_pos,
         over_foreign_window: over_foreign,
-        over_own_chrome: false,
+        over_own_chrome,
         monitors,
         viewports,
     }
@@ -679,24 +681,34 @@ fuzz_target!(|input: FuzzInput| {
                     FloatingRebaseMode::PreserveOriginOffset
                 };
                 let ids = ds.contained_floatings(MAIN_SURFACE);
-                if ds
-                    .rebase_floating_bounds(MAIN_SURFACE, bounds, work, mode)
-                    .is_ok()
-                {
-                    assert_eq!(ds.contained_floatings(MAIN_SURFACE), ids);
-                    assert_eq!(
-                        ds.rebase_floating_bounds(MAIN_SURFACE, work, work, mode),
-                        Ok(0)
-                    );
-                }
+                ds.rebase_floating_bounds(MAIN_SURFACE, bounds, work, mode)
+                    .expect("valid surface and finite work rects must rebase");
+                assert_eq!(ds.contained_floatings(MAIN_SURFACE), ids);
+                assert_eq!(
+                    ds.rebase_floating_bounds(MAIN_SURFACE, work, work, mode),
+                    Ok(0)
+                );
             }
             FuzzOp::ToggleEdgeDockMode(side) => {
                 let side = side_from_u8(side);
                 let previous = ds.edge_dock_mode(MAIN_SURFACE, side);
-                if let Ok(mode) = ds.toggle_edge_dock_mode(MAIN_SURFACE, side) {
-                    assert_ne!(previous, Some(mode));
-                    assert_eq!(ds.edge_dock_mode(MAIN_SURFACE, side), Some(mode));
-                    assert_eq!(ds.set_edge_dock_mode(MAIN_SURFACE, side, mode), Ok(false));
+                let allowed = ds.can_change_edge_dock_mode(MAIN_SURFACE, side);
+                match ds.toggle_edge_dock_mode(MAIN_SURFACE, side) {
+                    Ok(mode) => {
+                        assert!(allowed, "toggle succeeded when mode change was disallowed");
+                        assert_ne!(previous, Some(mode));
+                        assert_eq!(ds.edge_dock_mode(MAIN_SURFACE, side), Some(mode));
+                        assert_eq!(ds.set_edge_dock_mode(MAIN_SURFACE, side, mode), Ok(false));
+                    }
+                    Err(DockError::PolicyRejected(_)) => {
+                        assert!(!allowed && previous.is_some());
+                        assert_eq!(ds.edge_dock_mode(MAIN_SURFACE, side), previous);
+                    }
+                    Err(DockError::InvalidLayout(_)) => {
+                        assert!(!allowed && previous.is_none());
+                        assert_eq!(ds.edge_dock_mode(MAIN_SURFACE, side), None);
+                    }
+                    Err(other) => panic!("unexpected toggle_edge_dock_mode error: {other:?}"),
                 }
             }
             FuzzOp::ToggleEdgeDock(side) => {
@@ -845,6 +857,7 @@ fuzz_target!(|input: FuzzInput| {
                 use_tab_slot,
                 use_desktop,
                 over_foreign,
+                over_own_chrome,
                 samples,
                 commit,
             } if items.len() > 1 => {
@@ -896,27 +909,37 @@ fuzz_target!(|input: FuzzInput| {
                     // on desktop gestures, then let the arbitrary tail explore their interleavings.
                     let mut observations = Vec::new();
                     if use_desktop {
+                        // Cover NativeTearOff -> explicit desktop OwnChrome (hiding visible provisional
+                        // exactly once) -> mixed-DPI traversal -> local fallback drop-out.
                         observations.extend([
-                            (-1800.0, -580.0, false, true),
-                            (-1550.0, -150.0, false, true),
-                            (lx, ly, false, false),
+                            (-1800.0, -580.0, false, false, true),
+                            (-1800.0, -580.0, false, true, true),
+                            (-1800.0, -580.0, false, true, true),
+                            (-1550.0, -150.0, false, false, true),
+                            (lx, ly, false, false, false),
                         ]);
                     }
-                    observations.push((lx, ly, over_foreign, use_desktop));
+                    observations.push((lx, ly, over_foreign, over_own_chrome, use_desktop));
                     observations.extend(samples.into_iter().take(12).map(
-                        |(x, y, foreign, use_desktop)| {
+                        |(x, y, foreign, own_chrome, use_desktop)| {
                             (
                                 f64::from(x) % 3500.0,
                                 f64::from(y) % 1800.0,
                                 foreign,
+                                own_chrome,
                                 use_desktop,
                             )
                         },
                     ));
-                    for (x, y, foreign, use_desktop) in observations {
+                    for (x, y, foreign, own_chrome, use_desktop) in observations {
                         update.now += Duration::from_millis(16);
                         update.desktop = use_desktop.then(|| {
-                            desktop_input(&surfaces, PhysicalPoint::new(x, y).unwrap(), foreign)
+                            desktop_input(
+                                &surfaces,
+                                PhysicalPoint::new(x, y).unwrap(),
+                                foreign,
+                                own_chrome,
+                            )
                         });
                         if let Some(desktop) = &update.desktop {
                             update.surface = desktop.hovered_surface;
@@ -929,7 +952,11 @@ fuzz_target!(|input: FuzzInput| {
                             update.local_pos = LogicalPoint::new(x, y).ok();
                             update.surface_bounds = Some(bounds);
                         }
-                        update.over_own_chrome = !use_desktop && foreign;
+                        update.over_own_chrome = if use_desktop {
+                            own_chrome
+                        } else {
+                            foreign || own_chrome
+                        };
                         let status = ds.update_drag(&update, &m);
                         let effects = ds.drain_effects();
                         if let Ok(status) = status {
@@ -940,16 +967,17 @@ fuzz_target!(|input: FuzzInput| {
                             );
                             if update.over_own_chrome {
                                 assert_eq!(status.hover_state, DragHoverState::OwnChrome);
+                                assert!(status.target.is_none());
                                 assert!(status.next_timer.is_none());
                             }
                             preview.observe(&ds, effects);
                             let native =
                                 matches!(status.target, Some(DragTarget::NativeTearOff { .. }));
                             assert_eq!(preview.visible, native);
-                            if !use_desktop {
+                            if !use_desktop || update.over_own_chrome {
                                 assert!(
                                     !preview.visible,
-                                    "desktop preview leaked into local fallback"
+                                    "desktop preview leaked into local fallback or own chrome"
                                 );
                             }
                         } else {

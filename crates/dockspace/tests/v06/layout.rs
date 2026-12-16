@@ -111,6 +111,135 @@ impl LayoutMetrics for GridMetrics {
 }
 
 #[test]
+fn parent_splitter_crosses_auto_grid_threshold_without_moving_drawer() {
+    struct Metrics;
+    impl LayoutMetrics for Metrics {
+        fn pane_sizing(&self, id: ItemId) -> PaneSizing {
+            let width = if id == item(3) { 150.0 } else { 200.0 };
+            PaneSizing::from_minimum(LogicalSize::new(width, 100.0).unwrap())
+        }
+    }
+    let grid = DockNode::grid(GridShape::Auto, [pane(1), pane(2)]).unwrap();
+    let main = DockNode::equal_split(Axis::Horizontal, [grid, pane(3)]).unwrap();
+    let mut ds = workspace(
+        DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main))
+            .with_edge_dock(drawer(DockSide::Left, 10, 300.0).with_limits(140.0, None)),
+    );
+    ds.config_mut().edge_dock_gap = 0.0;
+    ds.config_mut().pane_gap = 10.0;
+    let bounds = rect(0.0, 0.0, 810.0, 300.0);
+    let frame = |ds: &Dockspace| ds.solve(MAIN_SURFACE, bounds, LTR, &Metrics).unwrap();
+    let before = frame(&ds);
+    let divider = before
+        .all_splitters()
+        .find(|divider| matches!(divider.id, SplitterId::Split { .. }))
+        .unwrap();
+    close(divider.hit_bounds.x(), 550.0);
+    let origin = divider.hit_bounds.center();
+    ds.begin_splitter_resize(MAIN_SURFACE, divider.id, origin, bounds, LTR, &Metrics)
+        .unwrap();
+    ds.update_resize(point(origin.x() + 100.0, origin.y()), &Metrics)
+        .unwrap();
+    let after = frame(&ds);
+    close(after.edge_docks[0].bounds.width(), 300.0);
+    close(
+        after
+            .all_splitters()
+            .find(|split| split.id == divider.id)
+            .unwrap()
+            .hit_bounds
+            .x(),
+        650.0,
+    );
+    assert_eq!(after.main_bounds, before.main_bounds);
+}
+
+#[test]
+fn effective_mode_permission_matches_toggle_and_solved_dock() {
+    let side = DockSide::Left;
+    for (locked, allowed, forced, expected) in [
+        (false, true, None, true),
+        (true, true, None, false),
+        (false, false, None, false),
+        (false, true, Some(EdgeDockMode::Island), false),
+        (false, true, Some(EdgeDockMode::Docked), false),
+    ] {
+        let mut layout =
+            DockLayout::new([surface().with_edge_dock(drawer(side, 10, 200.0))]).unwrap();
+        let mut policy = EdgeDockPolicy::default_for(side);
+        policy.allow_mode_change = allowed;
+        policy.forced_mode = forced;
+        layout
+            .apply_edge_dock_policy(MAIN_SURFACE, side, policy)
+            .unwrap();
+        let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        ds.policy_mut().locked = locked;
+        assert!(!ds.can_change_edge_dock_mode(MAIN_SURFACE, DockSide::Right));
+        assert_eq!(ds.can_change_edge_dock_mode(MAIN_SURFACE, side), expected);
+        assert_eq!(solve(&ds).edge_docks[0].allow_mode_change, expected);
+        assert_eq!(
+            ds.toggle_edge_dock_mode(MAIN_SURFACE, side).is_ok(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn intermediate_auto_grid_fit_survives_splitter_and_junction_pointer_down() {
+    let main = DockNode::grid(GridShape::Auto, (1..=3).map(pane)).unwrap();
+    let mut ds = workspace(
+        DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main)).with_edge_dock(drawer(
+            DockSide::Left,
+            10,
+            300.0,
+        )),
+    );
+    let bounds = rect(0.0, 0.0, 340.0, 140.0);
+    let frame = |ds: &Dockspace| {
+        ds.solve(MAIN_SURFACE, bounds, LTR, &DefaultMetrics)
+            .unwrap()
+    };
+    let before = frame(&ds);
+    close(before.main_bounds.width(), 290.0);
+    let junction = before.all_junctions().next().unwrap();
+    let origin = junction.hit_bounds.center();
+    for use_junction in [false, true] {
+        if use_junction {
+            ds.begin_junction_resize(
+                MAIN_SURFACE,
+                junction.id.clone(),
+                origin,
+                bounds,
+                LTR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        } else {
+            let splitter = before
+                .all_splitters()
+                .find(|split| split.axis == Axis::Horizontal)
+                .unwrap();
+            ds.begin_splitter_resize(
+                MAIN_SURFACE,
+                splitter.id,
+                origin,
+                bounds,
+                LTR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        }
+        assert_eq!(frame(&ds), before);
+        ds.update_resize(point(origin.x() + 8.0, origin.y() + 2.0), &DefaultMetrics)
+            .unwrap();
+        let after = frame(&ds);
+        assert_eq!(after.main_bounds, before.main_bounds);
+        assert_eq!(after.edge_docks, before.edge_docks);
+        ds.cancel_resize();
+    }
+}
+
+#[test]
 fn freezing_auto_grid_does_not_change_negotiated_drawer_budget() {
     let main = DockNode::grid(GridShape::Auto, (1..=4).map(pane)).unwrap();
     let mut ds = workspace(
