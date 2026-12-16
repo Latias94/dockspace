@@ -123,7 +123,12 @@ impl EguiDockWorkspace {
                 &mut *ui
             };
             if let Some(rect) = self.drawer_toggle_rect(surface, dock, avail) {
-                let (icon, label) = ActionIcon::drawer_mode(dock.is_island());
+                let is_island = self
+                    .dockspace
+                    .edge_dock_mode(surface, dock.side)
+                    .unwrap_or(dock.mode)
+                    == dockspace::EdgeDockMode::Island;
+                let (icon, label) = ActionIcon::drawer_mode(is_island);
                 drawer_ui.painter().rect(
                     rect,
                     CornerRadius::same(5),
@@ -218,8 +223,30 @@ impl EguiDockWorkspace {
                 && allows_workspace_interaction(&pane_ui)
                 && self.owns_keyboard(surface, ui.ctx())
             {
+                let occluded = self.last_layouts.get(&surface).is_some_and(|layout| {
+                    let owner =
+                        if let Some(fl) = layout.contained.iter().find(|fl| fl.root == pane.root) {
+                            dockspace::SurfaceHitOwner::Floating(fl.id)
+                        } else if let Some(dock) =
+                            layout.edge_docks.iter().find(|d| d.root == pane.root)
+                        {
+                            if !dock.open || dock.auto_collapsed {
+                                return true;
+                            }
+                            if dock.is_island() {
+                                dockspace::SurfaceHitOwner::IslandEdge(dock.root)
+                            } else {
+                                dockspace::SurfaceHitOwner::DockedEdge(dock.root)
+                            }
+                        } else {
+                            dockspace::SurfaceHitOwner::Main
+                        };
+                    layout.is_rect_fully_occluded_by_upper_layers(pane.clip_bounds, owner)
+                });
                 self.pending_focus_items.remove(&surface);
-                viewer.on_focus(&mut pane_ui, pane.item);
+                if !occluded {
+                    viewer.on_focus(&mut pane_ui, pane.item);
+                }
             }
         }
     }

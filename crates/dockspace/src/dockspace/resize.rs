@@ -382,13 +382,6 @@ impl Dockspace {
                 origin,
                 initial_bounds,
                 ..
-            }
-            | ActiveResize::FloatingResize {
-                surface,
-                floating,
-                origin,
-                initial_bounds,
-                ..
             } if pointer == *origin => {
                 Ok(self.write_floating_bounds(*surface, *floating, *initial_bounds))
             }
@@ -412,13 +405,24 @@ impl Dockspace {
                 floating,
                 edge,
                 origin,
+                initial_bounds,
                 initial_displayed_bounds,
                 ..
             } => {
-                let dx = pointer.x() - origin.x();
-                let dy = pointer.y() - origin.y();
-                self.padded_surface_bounds(*surface)
-                    .and_then(|padded| {
+                let dx = if edge.affects_left() || edge.affects_right() {
+                    pointer.x() - origin.x()
+                } else {
+                    0.0
+                };
+                let dy = if edge.affects_top() || edge.affects_bottom() {
+                    pointer.y() - origin.y()
+                } else {
+                    0.0
+                };
+                if dx == 0.0 && dy == 0.0 {
+                    Ok(*initial_bounds)
+                } else {
+                    self.padded_surface_bounds(*surface).and_then(|padded| {
                         compute_floating_resized_bounds(
                             *initial_displayed_bounds,
                             *edge,
@@ -428,7 +432,8 @@ impl Dockspace {
                             &self.config,
                         )
                     })
-                    .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
+                }
+                .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
         };
         self.active_resize = Some(active);

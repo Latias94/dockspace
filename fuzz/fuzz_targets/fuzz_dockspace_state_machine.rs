@@ -77,7 +77,7 @@ enum FuzzOp {
         use_desktop: bool,
         over_foreign: bool,
         over_own_chrome: bool,
-        samples: Vec<(i16, i16, bool, bool, bool)>,
+        samples: Vec<(i16, i16, u8)>,
         commit: bool,
     },
     ExternalDrag {
@@ -909,36 +909,48 @@ fuzz_target!(|input: FuzzInput| {
                     // on desktop gestures, then let the arbitrary tail explore their interleavings.
                     let mut observations = Vec::new();
                     if use_desktop {
-                        // Cover NativeTearOff -> explicit desktop OwnChrome (hiding visible provisional
-                        // exactly once) -> mixed-DPI traversal -> local fallback drop-out.
+                        // Cover NativeTearOff -> desktop-only OwnChrome (without top-level short-circuit,
+                        // hiding visible provisional once) -> repeated desktop-only OwnChrome
+                        // -> top-level OwnChrome -> mixed-DPI traversal -> local fallback drop-out.
                         observations.extend([
-                            (-1800.0, -580.0, false, false, true),
-                            (-1800.0, -580.0, false, true, true),
-                            (-1800.0, -580.0, false, true, true),
-                            (-1550.0, -150.0, false, false, true),
-                            (lx, ly, false, false, false),
+                            (-1800.0, -580.0, false, false, false, true, false),
+                            (-1800.0, -580.0, false, true, false, true, true),
+                            (-1800.0, -580.0, false, true, false, true, true),
+                            (-1800.0, -580.0, false, false, true, true, true),
+                            (-1550.0, -150.0, false, false, false, true, false),
+                            (lx, ly, false, false, false, false, false),
                         ]);
                     }
-                    observations.push((lx, ly, over_foreign, over_own_chrome, use_desktop));
-                    observations.extend(samples.into_iter().take(12).map(
-                        |(x, y, foreign, own_chrome, use_desktop)| {
-                            (
-                                f64::from(x) % 3500.0,
-                                f64::from(y) % 1800.0,
-                                foreign,
-                                own_chrome,
-                                use_desktop,
-                            )
-                        },
+                    observations.push((
+                        lx,
+                        ly,
+                        over_foreign,
+                        use_desktop && over_own_chrome,
+                        !use_desktop && over_own_chrome,
+                        use_desktop,
+                        false,
                     ));
-                    for (x, y, foreign, own_chrome, use_desktop) in observations {
+                    observations.extend(samples.into_iter().take(12).map(|(x, y, flags)| {
+                        (
+                            f64::from(x) % 3500.0,
+                            f64::from(y) % 1800.0,
+                            (flags & 1) != 0,
+                            (flags & 2) != 0,
+                            (flags & 4) != 0,
+                            (flags & 8) != 0,
+                            false,
+                        )
+                    }));
+                    for (x, y, foreign, desktop_own, top_own, use_desktop, require_ok) in
+                        observations
+                    {
                         update.now += Duration::from_millis(16);
                         update.desktop = use_desktop.then(|| {
                             desktop_input(
                                 &surfaces,
                                 PhysicalPoint::new(x, y).unwrap(),
                                 foreign,
-                                own_chrome,
+                                desktop_own,
                             )
                         });
                         if let Some(desktop) = &update.desktop {
@@ -953,19 +965,30 @@ fuzz_target!(|input: FuzzInput| {
                             update.surface_bounds = Some(bounds);
                         }
                         update.over_own_chrome = if use_desktop {
-                            own_chrome
+                            top_own
                         } else {
-                            foreign || own_chrome
+                            foreign || top_own
                         };
+                        let expect_own_chrome =
+                            update.over_own_chrome || (use_desktop && desktop_own);
                         let status = ds.update_drag(&update, &m);
                         let effects = ds.drain_effects();
-                        if let Ok(status) = status {
+                        if require_ok {
+                            let status =
+                                status.expect("valid desktop OwnChrome sample must succeed");
+                            assert_eq!(status.effects, effects);
+                            assert_eq!(status.hover_state, DragHoverState::OwnChrome);
+                            assert!(status.target.is_none());
+                            assert!(status.next_timer.is_none());
+                            preview.observe(&ds, effects);
+                            assert!(!preview.visible);
+                        } else if let Ok(status) = status {
                             assert_eq!(status.effects, effects);
                             assert_eq!(
                                 status.target.is_some(),
                                 status.hover_state == DragHoverState::Target
                             );
-                            if update.over_own_chrome {
+                            if expect_own_chrome {
                                 assert_eq!(status.hover_state, DragHoverState::OwnChrome);
                                 assert!(status.target.is_none());
                                 assert!(status.next_timer.is_none());
@@ -974,7 +997,7 @@ fuzz_target!(|input: FuzzInput| {
                             let native =
                                 matches!(status.target, Some(DragTarget::NativeTearOff { .. }));
                             assert_eq!(preview.visible, native);
-                            if !use_desktop || update.over_own_chrome {
+                            if !use_desktop || expect_own_chrome {
                                 assert!(
                                     !preview.visible,
                                     "desktop preview leaked into local fallback or own chrome"
@@ -982,6 +1005,7 @@ fuzz_target!(|input: FuzzInput| {
                             }
                         } else {
                             preview.observe(&ds, effects);
+                            assert!(!preview.visible, "error path must hide provisional preview");
                         }
                         assert_eq!(
                             ds.all_items().into_iter().collect::<BTreeSet<_>>(),

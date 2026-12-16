@@ -14,8 +14,8 @@ use crate::interaction::{
     DragTarget, DragUpdate, DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState,
     ExternalDropTarget, TabDropSlot, can_dock_source_onto_node, can_dock_source_onto_root,
     can_drag_source, can_drop_into_tab_gap, can_split_root, collect_source_items,
-    drag_local_sample, resolve_surface_drop, step_active_drag, tab_header_enabled,
-    to_external_target, update_dwell_timer,
+    drag_local_sample, resolve_surface_drop, step_active_drag, to_external_target,
+    update_dwell_timer,
 };
 use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
 #[cfg(feature = "multiview")]
@@ -217,7 +217,7 @@ impl Dockspace {
             && !drag.modifiers.suppress_docking
             && drag.overlay.drop_allowed
             && can_drag_source(&self.tree, &self.policy, drag.source)
-            && self.dwell_target_is_valid(surface, timer, Some(drag.source)))
+            && self.dwell_target_is_valid(viewport, timer, Some(drag.source)))
         .then_some((surface, timer))
     }
 
@@ -227,20 +227,20 @@ impl Dockspace {
         let surface = drag.viewport.surface;
         (self.external_target_is_valid(drag)
             && drag.overlay.drop_allowed
-            && self.dwell_target_is_valid(surface, timer, None))
+            && self.dwell_target_is_valid(&drag.viewport, timer, None))
         .then_some((surface, timer))
     }
 
     fn dwell_target_is_valid(
         &self,
-        surface: SurfaceId,
+        viewport: &DragViewport,
         timer: DwellTimer,
         source: Option<DragSource>,
     ) -> bool {
-        timer.can_activate(&self.tree, &self.policy, self.zoomed(surface))
+        timer.can_activate(&self.tree, &self.policy, viewport)
             && can_drop_into_tab_gap(&self.tree, &self.policy, source, timer.tabs_node)
             && self
-                .focusable_tabs_nodes(surface)
+                .focusable_tabs_nodes(viewport.surface)
                 .contains(&timer.tabs_node)
     }
 
@@ -272,10 +272,17 @@ impl Dockspace {
         let Some(drag) = &self.active_drag else {
             return Ok(DragCommitOutcome::NoOp);
         };
-        let Some(target) = drag.target.filter(|_| {
-            drag.viewport
-                .as_ref()
-                .is_none_or(|viewport| viewport.current(&self.config, self.version))
+        let Some(target) = drag.target.filter(|target| {
+            let Some(viewport) = &drag.viewport else {
+                return !matches!(target, DragTarget::TabGap { .. });
+            };
+            viewport.current(&self.config, self.version)
+                && match target {
+                    DragTarget::TabGap { tabs_node, .. } => {
+                        viewport.tab_header_enabled(&self.tree, &self.policy, *tabs_node)
+                    }
+                    _ => true,
+                }
         }) else {
             self.cancel_all_gestures();
             return Ok(DragCommitOutcome::NoOp);
@@ -515,7 +522,9 @@ impl Dockspace {
                 return false;
             }
             if target.tab_index.is_some() {
-                return tab_header_enabled(&self.tree, &self.policy, node, surface.zoomed)
+                return drag
+                    .viewport
+                    .tab_header_enabled(&self.tree, &self.policy, node)
                     && can_drop_into_tab_gap(&self.tree, &self.policy, None, node);
             }
             return can_dock_source_onto_node(&self.tree, &self.policy, None, node)
@@ -566,7 +575,9 @@ impl Dockspace {
             return None;
         };
         if let Some(gap) = &mut overlay.tab_gap {
-            if !layout.has_visible_tab_header_excluding(gap.tabs_node, source) {
+            if !viewport.tab_header_enabled(&self.tree, &self.policy, gap.tabs_node)
+                || !layout.has_visible_tab_header_excluding(gap.tabs_node, source)
+            {
                 return Some(SolvedOverlay {
                     drop_allowed: false,
                     is_external_drag: overlay.is_external_drag,
@@ -612,20 +623,20 @@ impl Dockspace {
         if self.drag_targets_surface(surface) {
             self.settle_surface_motion(surface);
         }
-        let retained_gap = dwell_tabs.filter(|&node| {
-            tab_header_enabled(&self.tree, &self.policy, node, self.zoomed(surface))
-                && self.focusable_tabs_nodes(surface).contains(&node)
-        });
-        let keep_gap = |overlay: &SolvedOverlay, source| {
+        let retained_gap =
+            dwell_tabs.filter(|node| self.focusable_tabs_nodes(surface).contains(node));
+        let keep_gap = |viewport: &DragViewport, overlay: &SolvedOverlay, source| {
             retained_gap.is_some_and(|node| {
                 overlay.tab_gap.is_some_and(|gap| gap.tabs_node == node)
+                    && viewport.tab_header_enabled(&self.tree, &self.policy, node)
                     && can_drop_into_tab_gap(&self.tree, &self.policy, source, node)
             })
         };
         if let Some(drag) = &mut self.active_drag
-            && drag.viewport.as_ref().is_some_and(|v| v.surface == surface)
+            && let Some(viewport) = &drag.viewport
+            && viewport.surface == surface
         {
-            if keep_gap(&drag.overlay, Some(drag.source)) {
+            if keep_gap(viewport, &drag.overlay, Some(drag.source)) {
                 drag.dwell = None;
             } else {
                 drag.invalidate_target();
@@ -634,7 +645,7 @@ impl Dockspace {
         if let Some(drag) = &mut self.external_drag
             && drag.viewport.surface == surface
         {
-            if keep_gap(&drag.overlay, None) {
+            if keep_gap(&drag.viewport, &drag.overlay, None) {
                 drag.dwell = None;
             } else {
                 drag.invalidate_target();

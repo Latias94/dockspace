@@ -146,6 +146,7 @@ pub(crate) fn build_outer_root_guides(
     tabs: &[SolvedTabs],
     config: &LayoutConfig,
     direction: LayoutDirection,
+    is_occluded: impl Fn(LogicalRect) -> bool,
 ) -> Option<(DropGuideCluster, LogicalRect)> {
     let btn = config.guide_button_extent.max(12.0);
     let thickness = (btn * 0.65).clamp(14.0, 20.0);
@@ -238,6 +239,9 @@ pub(crate) fn build_outer_root_guides(
             DockSide::Bottom => bottom,
         };
         let Some(bounds) = rect else { continue };
+        if is_occluded(bounds) {
+            continue;
+        }
         match physical {
             DockSide::Left => compass_left = (bounds.max().x() + gutter).min(end.x()),
             DockSide::Right => compass_right = (bounds.x() - gutter).max(root_bounds.x()),

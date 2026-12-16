@@ -29,21 +29,34 @@ const DRAG_SCROLL_SPEED_PT: f64 = 1000.0;
 
 // Mounted layouts start at zero. Shift the point and work area together so their
 // desktop mapping stays unchanged, including points just outside the work area.
-fn normalize_desktop_sample(mut sample: DesktopDragInput) -> DesktopDragInput {
+fn normalize_desktop_sample(
+    mut sample: DesktopDragInput,
+    mounted_size: impl Fn(SurfaceId) -> Option<dockspace::LogicalSize>,
+) -> DesktopDragInput {
     for viewport in &mut sample.viewports {
-        let origin = viewport.logical_bounds.min();
-        if origin == LogicalPoint::ZERO {
-            continue;
-        }
+        let bounds = viewport.logical_bounds;
         if sample.hovered_surface == Some(viewport.surface)
             && let Some(point) = sample.hovered_local_pos
         {
-            sample.hovered_local_pos =
-                LogicalPoint::new(point.x() - origin.x(), point.y() - origin.y()).ok();
+            if !bounds.contains(point) {
+                if !sample.over_foreign_window {
+                    sample.over_own_chrome = true;
+                }
+                sample.hovered_surface = None;
+                sample.hovered_local_pos = None;
+            } else if bounds.min() != LogicalPoint::ZERO {
+                sample.hovered_local_pos =
+                    LogicalPoint::new(point.x() - bounds.x(), point.y() - bounds.y()).ok();
+            }
         }
-        viewport.logical_bounds =
-            LogicalRect::from_min_size(LogicalPoint::ZERO, viewport.logical_bounds.size())
-                .expect("a validated rectangle has finite dimensions");
+        let size = mounted_size(viewport.surface)
+            .filter(|mounted| {
+                (mounted.width() - bounds.width()).abs() <= 1e-3
+                    && (mounted.height() - bounds.height()).abs() <= 1e-3
+            })
+            .unwrap_or_else(|| bounds.size());
+        viewport.logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, size)
+            .expect("a validated rectangle has finite dimensions");
     }
     sample
 }
@@ -271,23 +284,52 @@ impl EguiDockWorkspace {
                 viewer: &*viewer,
                 style,
             };
-            let preview = pointer
-                .pos
-                .and_then(|pos| self.dock_point(surface, pos, ctx))
-                .and_then(|local| {
-                    let slot = self.tab_slot_at(surface, local).ok()?;
-                    self.dockspace
-                        .update_external_drag(
-                            surface,
-                            local,
-                            logical_bounds(avail),
-                            self.direction,
-                            slot,
-                            &metrics,
-                            now,
-                        )
-                        .ok()
-                });
+            let mut desktop = self.sample_desktop(
+                #[cfg(feature = "native-multiview")]
+                handles,
+            );
+            let preview = if desktop.is_some() {
+                let desktop_target = desktop
+                    .as_mut()
+                    .and_then(|sample| self.desktop_drop_target(sample, ctx));
+                let hit = desktop_target.map_or(Ok(None), |(s, lp)| self.tab_slot_at(s, lp));
+                let over_own_chrome = hit.is_err()
+                    || desktop
+                        .as_ref()
+                        .is_some_and(|sample| sample.over_own_chrome);
+                let update = DragUpdate {
+                    over_own_chrome,
+                    surface: None,
+                    local_pos: None,
+                    surface_bounds: None,
+                    direction: self.direction,
+                    tab_slot: hit.ok().flatten(),
+                    modifiers: DragModifiers::default(),
+                    now,
+                    desktop,
+                };
+                self.dockspace
+                    .update_external_drag_sample(&update, &metrics)
+                    .ok()
+            } else {
+                pointer
+                    .pos
+                    .and_then(|pos| self.dock_point(surface, pos, ctx))
+                    .and_then(|local| {
+                        let slot = self.tab_slot_at(surface, local).ok()?;
+                        self.dockspace
+                            .update_external_drag(
+                                surface,
+                                local,
+                                logical_bounds(avail),
+                                self.direction,
+                                slot,
+                                &metrics,
+                                now,
+                            )
+                            .ok()
+                    })
+            };
             if let Some(preview) = preview {
                 self.gesture = Gesture::External {
                     surface,
@@ -384,7 +426,8 @@ impl EguiDockWorkspace {
                 handles,
             );
             if pointer.released && pointer.gone {
-                desktop = None;
+                desktop =
+                    desktop.filter(|sample| sample.over_own_chrome || sample.over_foreign_window);
             }
             if pointer.pos.is_none() && desktop.is_none() {
                 self.cancel_active_gestures();
@@ -514,7 +557,17 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) -> Option<DesktopDragInput> {
         if let Some(sampler) = &mut self.desktop_drag_sampler {
-            return sampler().map(normalize_desktop_sample);
+            let sample = sampler();
+            return sample.map(|sample| {
+                normalize_desktop_sample(sample, |sid| {
+                    let mount = self.surface_mounts.get(&sid)?;
+                    dockspace::LogicalSize::new(
+                        f64::from(mount.rect.width()),
+                        f64::from(mount.rect.height()),
+                    )
+                    .ok()
+                })
+            });
         }
         #[cfg(feature = "native-multiview")]
         if self.native_tear_off_available
@@ -830,15 +883,18 @@ mod tests {
         );
         let point = LogicalPoint::new(58.0, 74.0).unwrap();
         let cursor = target.local_to_desktop(point).unwrap();
-        let sample = normalize_desktop_sample(DesktopDragInput {
-            cursor,
-            hovered_surface: Some(target.surface),
-            hovered_local_pos: Some(point),
-            over_foreign_window: false,
-            over_own_chrome: false,
-            monitors: vec![],
-            viewports: vec![source, target],
-        });
+        let sample = normalize_desktop_sample(
+            DesktopDragInput {
+                cursor,
+                hovered_surface: Some(target.surface),
+                hovered_local_pos: Some(point),
+                over_foreign_window: false,
+                over_own_chrome: false,
+                monitors: vec![],
+                viewports: vec![source, target],
+            },
+            |_| None,
+        );
         let local = LogicalPoint::new(10.0, 10.0).unwrap();
         assert_eq!(sample.hovered_local_pos, Some(local));
         assert_eq!(sample.viewports[1].local_to_desktop(local).unwrap(), cursor);

@@ -44,8 +44,12 @@ impl RootChrome {
         }
     }
 
-    pub(super) fn with_floating_title_bar(mut self, title: LogicalRect, clip: LogicalRect) -> Self {
-        self.has_floating_title_bar = title.intersect(clip).is_some();
+    pub(super) fn with_floating_title_bar(self, title: LogicalRect, clip: LogicalRect) -> Self {
+        self.with_visible_floating_title(title.intersect(clip).is_some())
+    }
+
+    pub(crate) fn with_visible_floating_title(mut self, visible: bool) -> Self {
+        self.has_floating_title_bar = visible;
         self
     }
 
@@ -72,7 +76,7 @@ impl RootChrome {
         }
     }
 
-    pub(super) fn show_tab_bar(
+    pub(crate) fn show_tab_bar(
         self,
         policy: &DockPolicy,
         node: NodeId,
@@ -766,7 +770,7 @@ pub(super) fn compute_grid_track_bounds_memo(
     (col_mins, col_maxs, row_mins, row_maxs)
 }
 
-pub(crate) fn should_show_tab_bar(visibility: TabBarVisibility, visible_count: usize) -> bool {
+fn should_show_tab_bar(visibility: TabBarVisibility, visible_count: usize) -> bool {
     match visibility {
         TabBarVisibility::Always => true,
         TabBarVisibility::AutoHideSingle => visible_count > 1,

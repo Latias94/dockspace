@@ -1267,15 +1267,25 @@ impl DockWorkspace {
         window: &Window,
         cx: &App,
     ) -> Option<FocusHandle> {
+        let location = self
+            .core
+            .item_location(item)
+            .filter(|location| location.surface == stamp.surface && location.active)?;
         if self
             .windows
             .get(stamp)
             .is_some_and(|slot| !slot.closing && slot.handle == Some(window.window_handle()))
-            && self
-                .core
-                .item_location(item)
-                .is_some_and(|location| location.surface == stamp.surface && location.active)
             && self.focused_within_surface(stamp, window, cx)
+            && self.last_layout(stamp.surface).is_none_or(|layout| {
+                let visible = FocusTargets::new(layout);
+                if let Some(pane) = layout.all_panes().find(|pane| pane.item == item) {
+                    visible.pane(pane)
+                } else if layout.all_tabs().any(|tabs| tabs.node == location.node) {
+                    visible.tabs.contains(&location.node)
+                } else {
+                    true
+                }
+            })
         {
             self.panels.get(&item)?.focus_handle(cx)
         } else {

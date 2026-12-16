@@ -620,3 +620,132 @@ fn right_and_middle_clicks_on_island_never_touch_the_tab_beneath() {
     assert!(!ws.dockspace().is_item_open(E));
     assert!(ws.dockspace().is_item_open(B));
 }
+
+#[test]
+fn own_chrome_rejection_survives_same_frame_release_and_pointer_gone() {
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([A, B]), DockNode::tabs([C])],
+        )
+        .unwrap(),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(A, "A"), (B, "B"), (C, "C")]);
+    let mut h = HeadlessHarness::new(720.0, 480.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let start = tab_body_center(&ws, MAIN_SURFACE, main_tree(&ws).tabs[0].node, B.into());
+    let target = rect_center(main_tree(&ws).tabs[1].bounds);
+    press(&mut h, &mut ws, &mut viewer, start);
+    let before = ws.dockspace().to_layout();
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(start.x + 20.0, start.y))],
+        Modifiers::NONE,
+        0.02,
+    );
+    assert!(ws.dockspace().is_dragging());
+    let desktop = PhysicalRect::new(0.0, 0.0, 720.0, 480.0).unwrap();
+    let one = ScaleFactor::new(1.0).unwrap();
+    let viewport = ViewportSnapshot::from_element_bounds(
+        MAIN_SURFACE,
+        desktop,
+        desktop,
+        main_tree(&ws).bounds.unwrap(),
+        one,
+        one,
+        true,
+    );
+    ws.set_desktop_drag_sampler(move || {
+        Some(DesktopDragInput {
+            cursor: PhysicalPoint::new(f64::from(target.x), f64::from(target.y)).unwrap(),
+            hovered_surface: Some(MAIN_SURFACE),
+            hovered_local_pos: Some(
+                dockspace::LogicalPoint::new(f64::from(target.x), f64::from(target.y)).unwrap(),
+            ),
+            over_foreign_window: false,
+            over_own_chrome: true,
+            monitors: vec![],
+            viewports: vec![viewport],
+        })
+    });
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(target),
+            primary_button(target, false, Modifiers::NONE),
+            Event::PointerGone,
+        ],
+        Modifiers::NONE,
+        0.02,
+    );
+    assert!(!ws.dockspace().is_dragging());
+    assert_eq!(ws.dockspace().to_layout(), before);
+}
+
+#[test]
+fn external_drag_respects_desktop_own_chrome_sampler() {
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::tabs([A, B])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(A, "A"), (B, "B")]);
+    let mut h = HeadlessHarness::new(720.0, 480.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let desktop = PhysicalRect::new(0.0, 0.0, 720.0, 480.0).unwrap();
+    let one = ScaleFactor::new(1.0).unwrap();
+    let viewport = ViewportSnapshot::from_element_bounds(
+        MAIN_SURFACE,
+        desktop,
+        desktop,
+        main_tree(&ws).bounds.unwrap(),
+        one,
+        one,
+        true,
+    );
+    ws.set_desktop_drag_sampler(move || {
+        Some(DesktopDragInput {
+            cursor: PhysicalPoint::new(200.0, 200.0).unwrap(),
+            hovered_surface: Some(MAIN_SURFACE),
+            hovered_local_pos: Some(dockspace::LogicalPoint::new(200.0, 200.0).unwrap()),
+            over_foreign_window: false,
+            over_own_chrome: true,
+            monitors: vec![],
+            viewports: vec![viewport],
+        })
+    });
+    ws.begin_external_drag(MAIN_SURFACE, "External").unwrap();
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(200.0, 200.0))],
+        Modifiers::NONE,
+        0.02,
+    );
+    assert_eq!(ws.finish_external_drag(), None);
+}
+
+#[test]
+fn programmatic_focus_skips_fully_occluded_pane() {
+    let (mut ws, mut viewer, mut h) = fixture(
+        DockNode::tabs([D]),
+        DockPolicy::default(),
+        EdgeDockMode::Island,
+        true,
+    );
+    ws.dockspace_mut().config_mut().island_inset = dockspace::EdgeInsets::ZERO;
+    ws.dockspace_mut()
+        .set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 720.0)
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    viewer.focused_items.clear();
+    ws.dockspace_mut().activate_item(A).unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        !viewer.focused_items.contains(&A),
+        "fully occluded main pane must not receive viewer.on_focus"
+    );
+}

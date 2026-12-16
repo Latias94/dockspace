@@ -295,6 +295,21 @@ fn pane_is_visible(layout: &SurfaceLayout, pane: &SolvedPane, tabs: &[NodeId]) -
     })
 }
 
+pub(crate) fn item_is_visible_in_layout(
+    layout: &SurfaceLayout,
+    item: ItemId,
+    container: NodeId,
+) -> bool {
+    let tabs = layout.focusable_tabs_nodes();
+    if let Some(pane) = layout.all_panes().find(|pane| pane.item == item) {
+        return pane_is_visible(layout, pane, &tabs);
+    }
+    if layout.all_tabs().any(|group| group.node == container) {
+        return tabs.contains(&container);
+    }
+    true
+}
+
 pub(super) fn collect_occlusion_bounds(
     layout: &SurfaceLayout,
     origin: Point<Pixels>,
@@ -317,15 +332,34 @@ pub(super) fn collect_occlusion_bounds(
     if layout.overlay.is_some() {
         rects.push(logical_to_bounds(layout.bounds, origin));
     }
-    for sp in layout.all_splitters() {
-        if sp.operable {
-            rects.push(logical_to_bounds(sp.hit_bounds, origin));
+    let mut push_tree_handles = |tree: &dockspace::SolvedTree, clip: LogicalRect| {
+        for sp in &tree.splitters {
+            if sp.operable
+                && let Some(visible) = sp.hit_bounds.intersect(clip)
+            {
+                rects.push(logical_to_bounds(visible, origin));
+            }
+        }
+        for j in &tree.junctions {
+            if j.operable
+                && let Some(visible) = j.hit_bounds.intersect(clip)
+            {
+                rects.push(logical_to_bounds(visible, origin));
+            }
+        }
+    };
+    if let Some(main) = &layout.main {
+        push_tree_handles(main, layout.main_bounds);
+    }
+    for dock in &layout.edge_docks {
+        if dock.open
+            && let Some(tree) = &dock.tree
+        {
+            push_tree_handles(tree, dock.bounds);
         }
     }
-    for j in layout.all_junctions() {
-        if j.operable {
-            rects.push(logical_to_bounds(j.hit_bounds, origin));
-        }
+    for fl in &layout.contained {
+        push_tree_handles(&fl.tree, fl.clip_bounds);
     }
 
     rects

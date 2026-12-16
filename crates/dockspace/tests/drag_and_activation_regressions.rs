@@ -345,7 +345,7 @@ fn dwell_can_open_a_layout_tab_and_the_drag_can_continue_into_it() {
 }
 
 #[test]
-fn shortening_dwell_rearms_progress_and_expiry_on_the_next_sample() {
+fn armed_dwell_progress_and_expiry_use_the_same_interval_after_config_changes() {
     for drag in DragKind::ALL {
         let mut ds = fixture();
         let nested = node(&ds, FIRST);
@@ -359,14 +359,11 @@ fn shortening_dwell_rearms_progress_and_expiry_on_the_next_sample() {
 
         ds.config_mut().hover_tab_dwell = DWELL / 4;
         assert!(!ds.poll_timers(halfway));
-        assert_eq!(ds.next_timer_deadline(), None);
-        let deadline = halfway + DWELL / 4;
         assert_eq!(
             drag.observe(&mut ds, nested, Some(SECOND.into()), halfway),
             Some(deadline)
         );
         assert_eq!(ds.next_timer_deadline(), Some(deadline));
-        assert!(!ds.poll_timers(halfway + DWELL / 8));
         assert_eq!(
             solve(&ds).overlay.unwrap().hovered_tab_dwell,
             Some(TabDwellIndicator {
@@ -402,7 +399,7 @@ fn assert_focus(ds: &mut Dockspace, item: ItemId) {
 }
 
 #[test]
-fn extending_dwell_invalidates_the_old_deadline_and_rearms_on_observation() {
+fn extending_dwell_does_not_move_an_already_armed_deadline() {
     for drag in DragKind::ALL {
         let mut ds = fixture();
         let nested = node(&ds, FIRST);
@@ -413,15 +410,7 @@ fn extending_dwell_invalidates_the_old_deadline_and_rearms_on_observation() {
             Some(deadline)
         );
         ds.config_mut().hover_tab_dwell = DWELL * 3;
-        assert!(!ds.poll_timers(deadline));
-        assert!(solve(&ds).overlay.is_none());
-        let restart = deadline;
-        let deadline = restart + DWELL * 3;
-        assert_eq!(
-            drag.observe(&mut ds, nested, Some(SECOND.into()), restart),
-            Some(deadline)
-        );
-        assert!(!ds.poll_timers(restart + DWELL * 3 / 2));
+        assert!(!ds.poll_timers(START + DWELL / 2));
         assert_eq!(
             solve(&ds)
                 .overlay

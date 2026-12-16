@@ -29,9 +29,7 @@ pub(crate) use edge_docks::{FrozenLayout, solve_edge_dock_budget};
 pub(crate) use guides::{
     LocalDropZones, build_local_drop_guides, build_outer_root_guides, compute_zone_preview,
 };
-pub(crate) use measure::{
-    RootChrome, compute_grid_track_bounds, measure_node_bounds, should_show_tab_bar,
-};
+pub(crate) use measure::{RootChrome, compute_grid_track_bounds, measure_node_bounds};
 
 use junctions::detect_junctions;
 use measure::{apply_content_insets, clamp_leaf_bounds, precompute_grid_shapes, premeasure_node};
@@ -599,22 +597,21 @@ impl SurfaceLayout {
         self.is_rect_fully_occluded_by_upper_layers_excluding(rect, owner, None)
     }
 
-    fn is_rect_fully_occluded_by_upper_layers_excluding(
+    pub(crate) fn upper_layer_bounds(
         &self,
-        rect: LogicalRect,
         owner: SurfaceHitOwner,
         excluded_source: Option<DragSource>,
-    ) -> bool {
+    ) -> impl Iterator<Item = LogicalRect> + '_ {
         let islands = self
             .edge_docks
             .iter()
             .filter(|dock| dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()))
-            .filter(|dock| excluded_source != Some(DragSource::Root(dock.root)))
+            .filter(move |dock| excluded_source != Some(DragSource::Root(dock.root)))
             .map(|dock| (dock.owner(), dock.bounds));
         let frames = self
             .contained
             .iter()
-            .filter(|frame| {
+            .filter(move |frame| {
                 excluded_source != Some(DragSource::Floating(frame.id))
                     && excluded_source != Some(DragSource::Root(frame.root))
             })
@@ -623,12 +620,21 @@ impl SurfaceLayout {
             owner,
             SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_)
         );
+        islands.chain(frames).filter_map(move |(layer, cover)| {
+            let visible = above.then_some(cover);
+            above |= layer == owner;
+            visible
+        })
+    }
+
+    fn is_rect_fully_occluded_by_upper_layers_excluding(
+        &self,
+        rect: LogicalRect,
+        owner: SurfaceHitOwner,
+        excluded_source: Option<DragSource>,
+    ) -> bool {
         let mut visible = Vec::new();
-        for (layer, cover) in islands.chain(frames) {
-            if !above {
-                above = layer == owner;
-                continue;
-            }
+        for cover in self.upper_layer_bounds(owner, excluded_source) {
             if rect.intersect(cover).is_none() {
                 continue;
             }

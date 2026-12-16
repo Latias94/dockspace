@@ -2596,16 +2596,13 @@ fn internal_drag_over_actions_cancels_tab_dwell_and_blocks_docking(cx: &mut Test
         assert!(ws.dockspace().next_timer_deadline().is_none());
         assert!(ws.last_layout(MAIN_SURFACE).unwrap().overlay.is_none());
     });
+    let before_release = ui.update(|_, cx| workspace.read(cx).dockspace().to_layout());
     ui.simulate_mouse_up(suffix, MouseButton::Left, Modifiers::none());
     ui.update(|_, cx| {
-        assert!(
-            !workspace
-                .read(cx)
-                .dockspace()
-                .item_location(inactive)
-                .unwrap()
-                .active
-        );
+        let ws = workspace.read(cx);
+        assert!(!ws.has_active_gesture());
+        assert_eq!(ws.dockspace().to_layout(), before_release);
+        assert!(!ws.dockspace().item_location(inactive).unwrap().active);
     });
 }
 
@@ -6447,9 +6444,6 @@ mod island {
             assert!(tabs.bounds.width() >= 150. && tabs.bounds.max().x() > dock.bounds.max().x());
             let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
             let right = origin.x + px(dock.bounds.max().x() as f32);
-            if let Some(tab) = ws.measured_tab_bounds(MAIN_SURFACE, tabs.node, second.into()) {
-                assert!(tab.right() <= right);
-            }
             let bar = test_support::find(
                 window,
                 &[],
@@ -6480,6 +6474,34 @@ mod island {
         ui.simulate_mouse_down(overflow, MouseButton::Middle, Modifiers::none());
         ui.simulate_mouse_up(overflow, MouseButton::Middle, Modifiers::none());
         ui.update(|_, cx| assert!(workspace.read(cx).dockspace().is_item_open(second)));
+        // At 240px (still overflowing 150 + gap + 150 > 240), the second tab is partially
+        // exposed and must produce a measured rect strictly clipped to dock.bounds.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 240., cx)
+                    .unwrap();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let dock = &ws.last_layout(MAIN_SURFACE).unwrap().edge_docks[0];
+            let tabs = &dock.tree.as_ref().unwrap().tabs[1];
+            assert!(tabs.bounds.max().x() > dock.bounds.max().x());
+            let right =
+                ws.surface_origin(MAIN_SURFACE).unwrap().x + px(dock.bounds.max().x() as f32);
+            let tab = ws
+                .measured_tab_bounds(MAIN_SURFACE, tabs.node, second.into())
+                .expect("partially visible second tab should be measured within clip");
+            assert!(tab.right() <= right);
+        });
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 180., cx)
+                    .unwrap();
+            });
+        });
+        redraw(&mut ui);
         ui.simulate_click(header, Modifiers::none());
         ui.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -7222,5 +7244,143 @@ mod island {
                 }
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn external_drag_rejects_stale_host_tab_slot_from_sibling_container(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::tabs([TOOL]), false);
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let layout = ws.last_layout(MAIN_SURFACE).unwrap().clone();
+                let main = layout.main.as_ref().unwrap();
+                let first_tabs = &main.tabs[0];
+                let second_tabs = &main.tabs[1];
+                let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+                let stale = TabDropSlot {
+                    surface: MAIN_SURFACE,
+                    tabs_node: first_tabs.node,
+                    index: 0,
+                    hovered_tab: None,
+                };
+                let second_body = logical_center(second_tabs.content_bounds, origin);
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, second_body, Some(stale), window, cx)
+                    .unwrap();
+                assert!(
+                    preview.overlay.tab_gap.is_none()
+                        && preview
+                            .target
+                            .as_ref()
+                            .is_none_or(|t| t.node != Some(first_tabs.node)),
+                    "stale host tab slot from sibling container must not hijack body drop"
+                );
+                ws.finish_external_drag(false, window, cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn occlusion_bounds_clips_floating_splitters_to_clip_bounds(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::tabs([TOOL]), false);
+        let a = ItemId::const_new::<91>();
+        let b = ItemId::const_new::<92>();
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut().config_mut().surface_padding =
+                    dockspace::EdgeInsets::uniform(24.);
+                let mut layout = ws.dockspace().to_layout();
+                layout.surfaces[0].floating.push(FloatingSpec::new(
+                    FloatingId::const_new::<93>(),
+                    DockRoot::new(
+                        RootId::const_new::<94>(),
+                        DockNode::equal_split(
+                            Axis::Horizontal,
+                            [DockNode::tabs([a]), DockNode::tabs([b])],
+                        )
+                        .unwrap(),
+                    ),
+                    LogicalRect::new(-180., 80., 360., 220.).unwrap(),
+                ));
+                ws.dockspace_mut().reset_layout(layout).unwrap();
+                ws.flush_effects(cx);
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let frame = ws.last_layout(MAIN_SURFACE).unwrap();
+            let fl = &frame.contained[0];
+            let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+            let clip_left = origin.x + px(fl.clip_bounds.x() as f32);
+            let fl_splitter = fl.tree.splitters[0].hit_bounds;
+            let raw_left = origin.x + px(fl_splitter.x() as f32);
+            if raw_left < clip_left {
+                let occ = ws.occlusion_bounds(MAIN_SURFACE);
+                assert!(
+                    occ.iter()
+                        .all(|r| r.left() >= clip_left - px(0.5) || r.right() <= clip_left),
+                    "floating splitter occlusion rect must be clipped to floating.clip_bounds"
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn programmatic_activate_item_does_not_focus_occluded_pane(cx: &mut TestAppContext) {
+        struct FocusPanel(FocusHandle);
+
+        impl Render for FocusPanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().track_focus(&self.0)
+            }
+        }
+
+        impl DockPanel for FocusPanel {
+            fn title_text(&self, _: &App) -> SharedString {
+                "Focus".into()
+            }
+
+            fn focus_handle(&self, _: &App) -> Option<FocusHandle> {
+                Some(self.0.clone())
+            }
+        }
+
+        let (workspace, mut ui) = mount(cx, DockNode::tabs([TOOL]), true);
+        let tool_focus = ui.update(|_, cx| {
+            let focus = cx.focus_handle();
+            workspace.update(cx, |ws, cx| {
+                let f = focus.clone();
+                let view = cx.new(move |_| FocusPanel(f));
+                ws.register_panel(TOOL, view, cx);
+                ws.dockspace_mut().config_mut().island_inset = dockspace::EdgeInsets::ZERO;
+                ws.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 960., cx)
+                    .unwrap();
+            });
+            focus
+        });
+        let main_focus = ui.update(|_, cx| {
+            let focus = cx.focus_handle();
+            workspace.update(cx, |ws, cx| {
+                let f = focus.clone();
+                let view = cx.new(move |_| FocusPanel(f));
+                ws.register_panel(ACTIVE, view, cx);
+            });
+            focus
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| tool_focus.focus(window, cx));
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate_item(ACTIVE, cx).unwrap();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, _| {
+            assert!(
+                !main_focus.is_focused(window),
+                "activating a main pane fully covered by an Island must not focus it"
+            );
+        });
     }
 }

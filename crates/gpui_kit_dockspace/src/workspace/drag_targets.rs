@@ -22,20 +22,34 @@ use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetric
 // GPUI records layout and tab geometry relative to the mounted element, even when
 // the host reports work areas in window-local coordinates.
 #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
-fn normalize_desktop_sample(mut sample: DesktopDragInput) -> DesktopDragInput {
-    if let Some((surface, pos)) = sample.hovered_surface.zip(sample.hovered_local_pos)
-        && let Some(viewport) = sample.viewport(surface)
-    {
-        let origin = viewport.logical_bounds.min();
-        sample.hovered_local_pos =
-            LogicalPoint::new(pos.x() - origin.x(), pos.y() - origin.y()).ok();
-    }
+fn normalize_desktop_sample(
+    mut sample: DesktopDragInput,
+    mounted_size: impl Fn(SurfaceId) -> Option<dockspace::LogicalSize>,
+) -> DesktopDragInput {
     for viewport in &mut sample.viewports {
-        viewport.logical_bounds = dockspace::LogicalRect::from_min_size(
-            LogicalPoint::ZERO,
-            viewport.logical_bounds.size(),
-        )
-        .expect("validated viewport size");
+        let bounds = viewport.logical_bounds;
+        if sample.hovered_surface == Some(viewport.surface)
+            && let Some(pos) = sample.hovered_local_pos
+        {
+            if !bounds.contains(pos) {
+                if !sample.over_foreign_window {
+                    sample.over_own_chrome = true;
+                }
+                sample.hovered_surface = None;
+                sample.hovered_local_pos = None;
+            } else if bounds.min() != LogicalPoint::ZERO {
+                sample.hovered_local_pos =
+                    LogicalPoint::new(pos.x() - bounds.x(), pos.y() - bounds.y()).ok();
+            }
+        }
+        let size = mounted_size(viewport.surface)
+            .filter(|mounted| {
+                (mounted.width() - bounds.width()).abs() <= 1e-3
+                    && (mounted.height() - bounds.height()).abs() <= 1e-3
+            })
+            .unwrap_or_else(|| bounds.size());
+        viewport.logical_bounds = dockspace::LogicalRect::from_min_size(LogicalPoint::ZERO, size)
+            .expect("validated viewport size");
     }
     sample
 }
@@ -96,7 +110,28 @@ impl DockWorkspace {
         };
         let slot = match slot_hit {
             TabSlotHit::Gap(slot) => Some(slot),
-            TabSlotHit::Outside => pointer.tab_slot,
+            TabSlotHit::Outside => pointer.tab_slot.filter(|slot| {
+                let Some(layout) = self.last_layouts.get(&surface) else {
+                    return false;
+                };
+                let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
+                    return false;
+                };
+                let owner = root_owner(layout, Some(tabs.root));
+                // Prefer measured bar geometry when present; otherwise verify pointer sits inside
+                // that container's visible header on the topmost hit layer with a valid gap index.
+                let has_measured_bar = self
+                    .measured_tab_bars
+                    .get(&surface)
+                    .is_some_and(|bars| bars.iter().any(|bar| bar.node == slot.tabs_node));
+                !has_measured_bar
+                    && slot.surface == surface
+                    && slot.index <= tabs.members.len()
+                    && layout.topmost_hit_owner(local) == Some(owner)
+                    && tabs
+                        .header_bounds
+                        .is_some_and(|header| header.contains(local))
+            }),
             TabSlotHit::Blocked => {
                 self.dockspace.clear_external_drag();
                 return Ok(ExternalDragPreview {
@@ -114,17 +149,6 @@ impl DockWorkspace {
                 });
             }
         };
-        // A host-supplied gap must belong to the same visible layer as the pointer.
-        let slot = slot.filter(|slot| {
-            let Some(layout) = self.last_layouts.get(&surface) else {
-                return false;
-            };
-            let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
-                return false;
-            };
-            slot.surface == surface
-                && layout.topmost_hit_owner(local) == Some(root_owner(layout, Some(tabs.root)))
-        });
         let metrics = WorkspaceMetrics {
             panels: &self.panels,
             skin: &self.skin,
@@ -349,7 +373,13 @@ impl DockWorkspace {
         }
         #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
         if let Some(sampler) = &mut self.desktop_drag_sampler {
-            return sampler().map(normalize_desktop_sample);
+            let sample = sampler();
+            return sample.map(|sample| {
+                normalize_desktop_sample(sample, |sid| {
+                    let (bounds, _) = self.surface_logical_bounds(sid);
+                    Some(bounds.size())
+                })
+            });
         }
         #[cfg(feature = "native-multiview")]
         {
@@ -358,7 +388,12 @@ impl DockWorkspace {
                     self.dockspace.surface_kind(instance.surface) == Some(SurfaceKind::Provisional)
                 })
             });
-            sample_desktop_drag(&snapshots, window, cx).map(normalize_desktop_sample)
+            sample_desktop_drag(&snapshots, window, cx).map(|sample| {
+                normalize_desktop_sample(sample, |sid| {
+                    let (bounds, _) = self.surface_logical_bounds(sid);
+                    Some(bounds.size())
+                })
+            })
         }
         #[cfg(not(feature = "native-multiview"))]
         {

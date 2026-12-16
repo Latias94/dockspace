@@ -295,6 +295,199 @@ fn layout_config_changes_invalidate_internal_and_external_samples_immediately() 
 }
 
 #[test]
+fn drag_tuning_changes_preserve_targets_and_armed_dwell() {
+    for external in [false, true] {
+        let mut ds = workspace(surface());
+        let update = local(&ds);
+        if external {
+            ds.update_external_drag_sample(&update, &DefaultMetrics)
+                .unwrap();
+        } else {
+            begin(&mut ds);
+            ds.update_drag(&update, &DefaultMetrics).unwrap();
+        }
+        let deadline = ds.next_timer_deadline().unwrap();
+        let before = solve(&ds).overlay.unwrap();
+        ds.config_mut().resize_propagation = ResizePropagation::Outward;
+        ds.config_mut().hover_tab_dwell = Duration::ZERO;
+        assert_eq!(solve(&ds).overlay, Some(before));
+        assert_eq!(ds.next_timer_deadline(), Some(deadline));
+        assert!(!ds.poll_timers(deadline / 2));
+        assert!(ds.clone().poll_timers(deadline));
+        if external {
+            assert_eq!(ds.clear_external_drag().unwrap().tab_index, Some(1));
+        } else {
+            assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+        }
+    }
+}
+
+#[test]
+fn hidden_header_invalidates_release_and_dwell_without_another_frame() {
+    for external in [false, true] {
+        let mut ds = workspace(surface());
+        let before = ds.to_layout();
+        let update = local(&ds);
+        if external {
+            ds.update_external_drag_sample(&update, &DefaultMetrics)
+                .unwrap();
+        } else {
+            begin(&mut ds);
+            ds.update_drag(&update, &DefaultMetrics).unwrap();
+        }
+        let deadline = ds.next_timer_deadline().unwrap();
+        ds.policy_mut().tab_bar_visibility = TabBarVisibility::Hidden;
+        assert_eq!(ds.next_timer_deadline(), None);
+        assert!(!ds.poll_timers(deadline));
+        let overlay = solve(&ds).overlay.unwrap();
+        assert!(!overlay.drop_allowed && overlay.tab_gap.is_none());
+        if external {
+            assert_eq!(ds.clear_external_drag(), None);
+        } else {
+            assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+            assert!(!ds.is_dragging());
+        }
+        assert_eq!(ds.to_layout(), before);
+    }
+}
+
+#[test]
+fn live_single_tab_auto_hide_depends_on_the_measured_floating_title() {
+    struct Title(f64);
+    impl LayoutMetrics for Title {
+        fn floating_title_height(&self, _: FloatingChromeQuery<'_>, _: &LayoutConfig) -> f64 {
+            self.0
+        }
+    }
+    for external in [false, true] {
+        for height in [30.0, 0.0] {
+            let metrics = Title(height);
+            let mut ds = workspace(surface().with_floating(FloatingSpec::new(
+                FloatingId::const_new::<51>(),
+                DockRoot::new(root(50), DockNode::tabs([item(50)])),
+                rect(200.0, 200.0, 320.0, 220.0),
+            )));
+            ds.policy_mut().auto_hide_single_floating_tab_bar = false;
+            let frame = ds.solve(MAIN_SURFACE, work(), LTR, &metrics).unwrap();
+            let tabs = &frame.contained[0].tree.tabs[0];
+            let mut update = DragUpdate::local(
+                MAIN_SURFACE,
+                tabs.header_bounds.unwrap().center(),
+                work(),
+                LTR,
+                Duration::ZERO,
+            );
+            update.tab_slot = Some(TabDropSlot {
+                tabs_node: tabs.node,
+                hovered_tab: None,
+                ..slot(&ds)
+            });
+            if external {
+                let target = ds
+                    .update_external_drag_sample(&update, &metrics)
+                    .unwrap()
+                    .target
+                    .unwrap();
+                assert_eq!(target.tab_index, Some(1));
+            } else {
+                begin(&mut ds);
+                assert!(matches!(
+                    ds.update_drag(&update, &metrics).unwrap().target,
+                    Some(DragTarget::TabGap { .. })
+                ));
+            }
+            ds.policy_mut().auto_hide_single_floating_tab_bar = true;
+            let visible = height == 0.0;
+            assert!(!ds.poll_timers(Duration::from_secs(1)));
+            let overlay = ds
+                .solve(MAIN_SURFACE, work(), LTR, &metrics)
+                .unwrap()
+                .overlay
+                .unwrap();
+            assert_eq!(overlay.tab_gap.is_some(), visible);
+            if external {
+                assert_eq!(ds.clear_external_drag().is_some(), visible);
+            } else {
+                let expected = if visible {
+                    DragCommitOutcome::Docked
+                } else {
+                    DragCommitOutcome::NoOp
+                };
+                assert_eq!(ds.commit_drag().unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn partially_covered_outer_guides_are_neither_painted_nor_hittable() {
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    let update = DragUpdate::local(MAIN_SURFACE, point(8.0, 300.0), bounds, LTR, Duration::ZERO);
+    let floating = FloatingId::const_new::<51>();
+    for (model, source) in [
+        (
+            surface().with_edge_dock(island(DockSide::Left, 10, 200.0)),
+            DragSource::Root(root(10)),
+        ),
+        (
+            surface().with_floating(FloatingSpec::new(
+                floating,
+                DockRoot::new(root(50), pane(50)),
+                rect(12.0, 160.0, 250.0, 250.0),
+            )),
+            DragSource::Floating(floating),
+        ),
+    ] {
+        let mut ds = workspace(model);
+        ds.config_mut().guide_outer_inset = 16.0;
+        ds.config_mut().guide_button_extent = 28.0;
+        ds.config_mut().island_inset = EdgeInsets::uniform(12.0);
+        let outer_buttons = |overlay: &SolvedOverlay| {
+            overlay
+                .guide_clusters
+                .iter()
+                .find(|cluster| cluster.scope == GuideClusterScope::OuterRoot(MAIN_ROOT))
+                .unwrap()
+                .buttons
+                .iter()
+                .map(|button| button.zone)
+                .collect::<Vec<_>>()
+        };
+        let external = ds
+            .update_external_drag_sample(&update, &DefaultMetrics)
+            .unwrap();
+        assert!(!outer_buttons(&external.overlay).contains(&DropZone::Left));
+        assert!(external.target.is_none_or(|target| target.root.is_none()));
+        begin(&mut ds);
+        let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+        assert!(!matches!(
+            status.target,
+            Some(DragTarget::RootEdge {
+                side: DockSide::Left,
+                ..
+            })
+        ));
+        let buttons = outer_buttons(&solve_at(&ds, bounds).overlay.unwrap());
+        assert!(!buttons.contains(&DropZone::Left));
+        assert!(buttons.contains(&DropZone::Right));
+        ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
+        assert!(matches!(
+            ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+            Some(DragTarget::RootEdge {
+                side: DockSide::Left,
+                ..
+            })
+        ));
+        assert!(outer_buttons(&solve_at(&ds, bounds).overlay.unwrap()).contains(&DropZone::Left));
+    }
+}
+
+fn solve_at(ds: &Dockspace, bounds: LogicalRect) -> SurfaceLayout {
+    ds.solve(MAIN_SURFACE, bounds, LTR, &DefaultMetrics)
+        .unwrap()
+}
+
+#[test]
 fn external_targets_recheck_live_policy_before_display_dwell_and_release() {
     for variant in 0..6 {
         let mut ds = workspace(surface());

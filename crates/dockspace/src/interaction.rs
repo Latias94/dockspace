@@ -9,17 +9,19 @@ use crate::error::DockError;
 use crate::events::DockEffect;
 #[cfg(feature = "multiview")]
 use crate::geometry::PhysicalRect;
-use crate::geometry::{Axis, DockSide, DropZone, LayoutDirection, LogicalPoint, LogicalRect};
+use crate::geometry::{
+    Axis, ChromeInsets, DockSide, DropZone, EdgeInsets, LayoutDirection, LogicalPoint, LogicalRect,
+    LogicalSize,
+};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
-    DropGuideCluster, GuideClusterScope, LayoutMetrics, LocalDropZones, SolvedOverlay,
+    DropGuideCluster, GuideClusterScope, LayoutMetrics, LocalDropZones, RootChrome, SolvedOverlay,
     SurfaceHitOwner, SurfaceLayout, TabDwellIndicator, TabGapIndicator, build_local_drop_guides,
-    build_outer_root_guides, should_show_tab_bar, solve_surface,
+    build_outer_root_guides, solve_surface,
 };
-use crate::model::ZoomTarget;
 #[cfg(feature = "multiview")]
 use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
-use crate::policy::{DockPolicy, LayoutConfig};
+use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy};
 #[cfg(feature = "multiview")]
 use crate::tree::Surface;
 use crate::tree::{NodeKind, WorkspaceTree};
@@ -332,10 +334,10 @@ impl DwellTimer {
         self,
         tree: &WorkspaceTree,
         policy: &DockPolicy,
-        zoom: Option<ZoomTarget>,
+        viewport: &DragViewport,
     ) -> bool {
         is_inactive_visible_tab(tree, self.tabs_node, self.tab)
-            && tab_header_enabled(tree, policy, self.tabs_node, zoom)
+            && viewport.tab_header_enabled(tree, policy, self.tabs_node)
     }
 
     pub(crate) fn indicator(self) -> TabDwellIndicator {
@@ -420,11 +422,71 @@ impl ExternalDragState {
     }
 }
 
+// Dwell duration is captured when a timer arms. Resize propagation only affects resize gestures.
+#[derive(Clone, Debug, PartialEq)]
+struct DragConfigFingerprint {
+    surface_padding: EdgeInsets,
+    pane_gap: f64,
+    edge_dock_gap: f64,
+    island_inset: EdgeInsets,
+    tear_off_threshold: f64,
+    tabs_chrome: ChromeInsets,
+    splitter_thickness: f64,
+    splitter_hit_extent: f64,
+    junction_hit_extent: f64,
+    minimum_pane_size: LogicalSize,
+    minimum_floating_size: LogicalSize,
+    floating_title_height: f64,
+    floating_border_width: f64,
+    floating_resize_extent: f64,
+    guide_button_extent: f64,
+    guide_gap: f64,
+    guide_outer_inset: f64,
+    guide_hysteresis: f64,
+    edge_drop_fraction: f64,
+    overflow_policy: PaneOverflowPolicy,
+    default_collapsed_strip_extent: f64,
+    edge_dock_resize_hit_extent: f64,
+    edge_dock_collapse_threshold: f64,
+}
+
+impl From<&LayoutConfig> for DragConfigFingerprint {
+    fn from(config: &LayoutConfig) -> Self {
+        Self {
+            surface_padding: config.surface_padding,
+            pane_gap: config.pane_gap,
+            edge_dock_gap: config.edge_dock_gap,
+            island_inset: config.island_inset,
+            tear_off_threshold: config.tear_off_threshold,
+            tabs_chrome: config.tabs_chrome,
+            splitter_thickness: config.splitter_thickness,
+            splitter_hit_extent: config.splitter_hit_extent,
+            junction_hit_extent: config.junction_hit_extent,
+            minimum_pane_size: config.minimum_pane_size,
+            minimum_floating_size: config.minimum_floating_size,
+            floating_title_height: config.floating_title_height,
+            floating_border_width: config.floating_border_width,
+            floating_resize_extent: config.floating_resize_extent,
+            guide_button_extent: config.guide_button_extent,
+            guide_gap: config.guide_gap,
+            guide_outer_inset: config.guide_outer_inset,
+            guide_hysteresis: config.guide_hysteresis,
+            edge_drop_fraction: config.edge_drop_fraction,
+            overflow_policy: config.overflow_policy,
+            default_collapsed_strip_extent: config.default_collapsed_strip_extent,
+            edge_dock_resize_hit_extent: config.edge_dock_resize_hit_extent,
+            edge_dock_collapse_threshold: config.edge_dock_collapse_threshold,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DragViewport {
     pub(crate) version: u64,
     padded_bounds: LogicalRect,
-    config: LayoutConfig,
+    config: DragConfigFingerprint,
+    // Release and dwell have no LayoutMetrics. Retain the host's measured title visibility.
+    titled_floats: Vec<RootId>,
     pub(crate) surface: SurfaceId,
     pub(crate) bounds: LogicalRect,
     pub(crate) direction: LayoutDirection,
@@ -432,18 +494,51 @@ pub(crate) struct DragViewport {
 
 impl DragViewport {
     pub(crate) fn current(&self, config: &LayoutConfig, version: u64) -> bool {
-        self.config == *config && self.version == version
+        self.version == version && self.config == DragConfigFingerprint::from(config)
     }
 
     pub(crate) fn new(layout: &SurfaceLayout, config: &LayoutConfig, version: u64) -> Self {
         Self {
             version,
             padded_bounds: layout.padded_bounds,
-            config: config.clone(),
+            config: config.into(),
+            titled_floats: layout
+                .contained
+                .iter()
+                .filter(|frame| frame.title_bounds.intersect(frame.clip_bounds).is_some())
+                .map(|frame| frame.root)
+                .collect(),
             surface: layout.surface,
             bounds: layout.bounds,
             direction: layout.direction,
         }
+    }
+
+    pub(crate) fn tab_header_enabled(
+        &self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        node: NodeId,
+    ) -> bool {
+        let Some(NodeKind::Tabs { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind) else {
+            return false;
+        };
+        let Ok(surface) = tree.persistent_surface(self.surface) else {
+            return false;
+        };
+        let Some(root) = WorkspaceTree::surface_roots(surface)
+            .find(|id| tree.root_contains_node(*id, node))
+            .and_then(|id| tree.roots.get(&id))
+        else {
+            return false;
+        };
+        let visible_count = children
+            .iter()
+            .filter(|tab| tree.is_tab_key_visible(tab.key))
+            .count();
+        RootChrome::new(surface, root)
+            .with_visible_floating_title(self.titled_floats.contains(&root.id))
+            .show_tab_bar(policy, node, active_node_item(tree, node), visible_count)
     }
 }
 
@@ -551,6 +646,11 @@ pub(crate) fn resolve_surface_drop(
                 &main.tabs,
                 config,
                 layout.direction,
+                |bounds| {
+                    layout
+                        .upper_layer_bounds(owner, excluded_source)
+                        .any(|cover| bounds.intersect(cover).is_some())
+                },
             )
         })
         .flatten()
@@ -911,25 +1011,6 @@ fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<ItemId> {
             .and_then(TabKey::item),
         _ => None,
     }
-}
-
-pub(crate) fn tab_header_enabled(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    node: NodeId,
-    zoom: Option<ZoomTarget>,
-) -> bool {
-    let Some(NodeKind::Tabs { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind) else {
-        return false;
-    };
-    zoom == Some(ZoomTarget::Node(node))
-        || should_show_tab_bar(
-            policy.effective_tab_bar_visibility(active_node_item(tree, node)),
-            children
-                .iter()
-                .filter(|tab| tree.is_tab_key_visible(tab.key))
-                .count(),
-        )
 }
 
 pub(crate) fn can_drop_at_center(tree: &WorkspaceTree, policy: &DockPolicy, node: NodeId) -> bool {

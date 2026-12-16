@@ -1260,12 +1260,18 @@ fn focus_target(
     cx: &App,
 ) -> Option<FocusHandle> {
     let ws = workspace.read(cx);
+    let location = ws
+        .dockspace
+        .item_location(item)
+        .filter(|location| location.surface == instance.surface && location.active)?;
     if !ws.matches_window(instance, window)
-        || ws
-            .dockspace
-            .item_location(item)
-            .is_none_or(|location| location.surface != instance.surface || !location.active)
         || ws.detached_panel(item).is_some()
+        || ws
+            .last_layouts
+            .get(&instance.surface)
+            .is_some_and(|layout| {
+                !crate::workspace::focus::item_is_visible_in_layout(layout, item, location.node)
+            })
         || window.has_active_prompt()
     {
         return None;

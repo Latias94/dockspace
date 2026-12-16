@@ -170,7 +170,11 @@ impl EguiDockWorkspace {
             drawer: drawer.map(|dock| DrawerActions {
                 side: dock.side,
                 physical_side: dock.physical_side,
-                island: dock.is_island(),
+                island: self
+                    .dockspace
+                    .edge_dock_mode(surface, dock.side)
+                    .unwrap_or(dock.mode)
+                    == dockspace::EdgeDockMode::Island,
             }),
             zoom,
         }

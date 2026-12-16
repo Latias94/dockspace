@@ -20,6 +20,163 @@ fn animated(
     .unwrap()
 }
 
+fn mixed_frame(ds: &mut Dockspace, direction: LayoutDirection, millis: u64) -> SurfaceLayout {
+    ds.solve_frame_animated(
+        MAIN_SURFACE,
+        rect(0.0, 0.0, 800.0, 600.0),
+        direction,
+        &DefaultMetrics,
+        Some(MotionFrame {
+            now: Duration::from_millis(millis),
+            settings: MotionSettings {
+                layout: Transition::Tween {
+                    duration: Duration::from_millis(200),
+                    curve: Curve::Linear,
+                },
+                ..MotionSettings::default()
+            },
+            preference: MotionPreference::Full,
+        }),
+    )
+    .unwrap()
+}
+
+fn assert_drawer_step(
+    previous: &SurfaceLayout,
+    frame: &SurfaceLayout,
+    switching: DockSide,
+    inset: EdgeInsets,
+    max_step: f64,
+) {
+    let stage = frame.main_bounds.inset(inset).unwrap();
+    for (index, dock) in frame.edge_docks.iter().enumerate() {
+        let prior = previous
+            .edge_docks
+            .iter()
+            .find(|old| old.side == dock.side)
+            .unwrap()
+            .bounds;
+        let current = dock.bounds;
+        assert!(current.width() > 0.0 && current.height() > 0.0);
+        if dock.is_island() && (dock.side != switching || !frame.motion_active) {
+            assert_eq!(current.clamp_to(stage), current);
+        } else {
+            assert_eq!(current.clamp_to(frame.padded_bounds), current);
+        }
+        for other in &frame.edge_docks[index + 1..] {
+            assert!(
+                current.intersect(other.bounds).is_none(),
+                "{current:?} overlaps {:?}",
+                other.bounds
+            );
+        }
+        for (a, b) in [(prior.min(), current.min()), (prior.max(), current.max())] {
+            assert!(
+                (a.x() - b.x()).abs() <= max_step && (a.y() - b.y()).abs() <= max_step,
+                "{:?} jumped from {prior:?} to {current:?}",
+                dock.side
+            );
+        }
+    }
+}
+
+#[test]
+fn switching_left_and_docked_top_share_a_continuous_corner_even_on_retarget() {
+    for direction in [LTR, LayoutDirection::Rtl] {
+        let mut ds = workspace(
+            surface()
+                .with_edge_dock(drawer(DockSide::Left, 10, 200.0))
+                .with_edge_dock(drawer(DockSide::Top, 11, 100.0)),
+        );
+        let inset = EdgeInsets::uniform(12.0);
+        ds.config_mut().island_inset = inset;
+        let mut previous = mixed_frame(&mut ds, direction, 0);
+        for (start, duration) in [(0, 200), (200, 200), (400, 85), (485, 200)] {
+            ds.toggle_edge_dock_mode(MAIN_SURFACE, DockSide::Left)
+                .unwrap();
+            for delta in 0..=duration {
+                let frame = mixed_frame(&mut ds, direction, start + delta);
+                assert_drawer_step(
+                    &previous,
+                    &frame,
+                    DockSide::Left,
+                    inset,
+                    if delta == 0 { 0.0 } else { 2.0 },
+                );
+                if delta == 200 {
+                    assert_eq!(
+                        frame,
+                        ds.solve(MAIN_SURFACE, frame.bounds, direction, &DefaultMetrics)
+                            .unwrap()
+                    );
+                }
+                previous = frame;
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_drawer_edges_clear_the_entire_overlap() {
+    for direction in [LTR, LayoutDirection::Rtl] {
+        let mut ds = workspace(
+            surface()
+                .with_edge_dock(drawer(DockSide::Left, 10, 212.7))
+                .with_edge_dock(drawer(DockSide::Right, 11, 174.2))
+                .with_edge_dock(drawer(DockSide::Top, 12, 106.3))
+                .with_edge_dock(drawer(DockSide::Bottom, 13, 124.9)),
+        );
+        let inset = EdgeInsets::new(100.3, 1.3, 33.8, 40.1);
+        ds.config_mut().island_inset = inset;
+        let mut previous = mixed_frame(&mut ds, direction, 0);
+        ds.toggle_edge_dock_mode(MAIN_SURFACE, DockSide::Left)
+            .unwrap();
+        for millis in (0..=200).step_by(5) {
+            let frame = mixed_frame(&mut ds, direction, millis);
+            assert_drawer_step(&previous, &frame, DockSide::Left, inset, 12.0);
+            previous = frame;
+        }
+    }
+}
+
+#[test]
+fn asymmetric_inset_keeps_top_continuous_across_equal_overlap_extents() {
+    let mut ds = workspace(
+        surface()
+            .with_edge_dock(island(DockSide::Left, 10, 60.0))
+            .with_edge_dock(drawer(DockSide::Top, 11, 240.0)),
+    );
+    let inset = EdgeInsets::new(100.0, 0.0, 0.0, 0.0);
+    ds.config_mut().island_inset = inset;
+    let mut previous = mixed_frame(&mut ds, LTR, 0);
+    ds.toggle_edge_dock_mode(MAIN_SURFACE, DockSide::Top)
+        .unwrap();
+    for millis in 0..=200 {
+        let frame = mixed_frame(&mut ds, LTR, millis);
+        assert_drawer_step(
+            &previous,
+            &frame,
+            DockSide::Top,
+            inset,
+            if millis == 0 { 0.0 } else { 2.01 },
+        );
+        if (49..=51).contains(&millis) {
+            let top = frame
+                .edge_docks
+                .iter()
+                .find(|dock| dock.side == DockSide::Top)
+                .unwrap();
+            close(top.bounds.x(), 2.0 * millis as f64);
+        }
+        previous = frame;
+    }
+    assert_eq!(
+        previous,
+        ds.solve(MAIN_SURFACE, previous.bounds, LTR, &DefaultMetrics)
+            .unwrap()
+    );
+}
+
 #[test]
 fn drag_target_layers_follow_island_changes_immediately() {
     for external in [false, true] {

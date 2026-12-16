@@ -18,19 +18,33 @@ const DRAG_SCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 
 // GPUI records each mounted element in zero-origin logical coordinates.
 // The desktop rectangles already include host chrome and must stay unchanged.
-fn normalize_desktop(mut desktop: DesktopDragInput) -> DesktopDragInput {
+fn normalize_desktop(
+    mut desktop: DesktopDragInput,
+    mounted_size: impl Fn(SurfaceId) -> Option<dockspace::LogicalSize>,
+) -> DesktopDragInput {
     for viewport in &mut desktop.viewports {
         let bounds = viewport.logical_bounds;
-        if bounds.min() == LogicalPoint::ZERO {
-            continue;
-        }
         if desktop.hovered_surface == Some(viewport.surface)
             && let Some(pos) = desktop.hovered_local_pos
         {
-            desktop.hovered_local_pos =
-                LogicalPoint::new(pos.x() - bounds.x(), pos.y() - bounds.y()).ok();
+            if !bounds.contains(pos) {
+                if !desktop.over_foreign_window {
+                    desktop.over_own_chrome = true;
+                }
+                desktop.hovered_surface = None;
+                desktop.hovered_local_pos = None;
+            } else if bounds.min() != LogicalPoint::ZERO {
+                desktop.hovered_local_pos =
+                    LogicalPoint::new(pos.x() - bounds.x(), pos.y() - bounds.y()).ok();
+            }
         }
-        viewport.logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, bounds.size())
+        let size = mounted_size(viewport.surface)
+            .filter(|mounted| {
+                (mounted.width() - bounds.width()).abs() <= 1e-3
+                    && (mounted.height() - bounds.height()).abs() <= 1e-3
+            })
+            .unwrap_or_else(|| bounds.size());
+        viewport.logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, size)
             .expect("valid viewport size at the origin");
     }
     desktop
@@ -522,8 +536,15 @@ impl DockWorkspace {
         at: LogicalPoint,
     ) -> Result<(), DockError> {
         let bounds = self
-            .core
-            .floating_bounds(stamp.surface, id)
+            .last_layout(stamp.surface)
+            .and_then(|layout| {
+                layout
+                    .contained
+                    .iter()
+                    .find(|frame| frame.id == id)
+                    .map(|frame| frame.outer_bounds)
+            })
+            .or_else(|| self.core.floating_bounds(stamp.surface, id))
             .ok_or(DockError::UnknownFloating(id))?;
         self.core.transition_floating_move_to_drag(
             offset_in(bounds, at),
@@ -755,7 +776,16 @@ impl DockWorkspace {
         } else {
             sample_desktop(&self.windows, window, cx)
         }
-        .map(normalize_desktop);
+        .map(|sample| {
+            normalize_desktop(sample, |surface| {
+                let frame = self.windows.slots.get(&surface)?.frame.as_ref()?;
+                dockspace::LogicalSize::new(
+                    f64::from(frame.bounds.size.width),
+                    f64::from(frame.bounds.size.height),
+                )
+                .ok()
+            })
+        });
         let desktop_hit = desktop
             .as_ref()
             .filter(|d| !d.over_foreign_window && !d.over_own_chrome)

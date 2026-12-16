@@ -404,9 +404,14 @@ fn build_tree_layers(
                 && !matches!(owner, SurfaceHitOwner::Floating(_))
                 && !policy.locked
                 && policy.allow_docking;
-            let edge_mode = dock
-                .filter(|d| d.allow_mode_change)
-                .map(|d| (d.side, d.mode));
+            let edge_mode = dock.filter(|d| d.allow_mode_change).map(|d| {
+                (
+                    d.side,
+                    dockspace
+                        .edge_dock_mode(chrome.surface, d.side)
+                        .unwrap_or(d.mode),
+                )
+            });
             let can_unzoom = dockspace.can_unzoom(chrome.surface);
             let can_zoom_container =
                 can_unzoom || ws.can_zoom_tabs_in_chrome(chrome.surface, tabs.node, cx);

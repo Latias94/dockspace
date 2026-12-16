@@ -680,19 +680,6 @@ impl Painter<'_> {
                 Action::Drawer(dock.side),
             );
             self.draw(strip_button, strip, clip);
-            if let Some(visible) = strip.intersect(clip) {
-                self.drawer_mode_pill(dock, visible);
-            }
-        }
-        if dock.open
-            && !dock.tree.as_ref().is_some_and(|tree| {
-                tree.tabs.iter().any(|tabs| {
-                    tabs.header_bounds
-                        .is_some_and(|header| header.intersect(clip).is_some())
-                })
-            })
-        {
-            self.drawer_mode_pill(dock, clip);
         }
         if !dock.auto_collapsed
             && let Some(handle) = dock.resize_handle
@@ -714,12 +701,27 @@ impl Painter<'_> {
                 );
             }
         }
+        if let Some(strip) = dock.collapsed_strip_bounds
+            && let Some(visible) = strip.intersect(clip)
+        {
+            self.drawer_mode_pill(dock, visible);
+        }
+        if dock.open
+            && !dock.tree.as_ref().is_some_and(|tree| {
+                tree.tabs.iter().any(|tabs| {
+                    tabs.header_bounds
+                        .is_some_and(|header| header.intersect(clip).is_some())
+                })
+            })
+        {
+            self.drawer_mode_pill(dock, clip);
+        }
         self.layer_overlays(layout, owner, dock.bounds);
     }
 
     fn drawer_mode_pill(&mut self, dock: &SolvedEdgeDock, clip: LogicalRect) {
         let Some((icon, label, enabled, action)) =
-            drawer_mode_control(self.workspace.read(self.cx), dock)
+            drawer_mode_control(self.workspace.read(self.cx), self.stamp.surface, dock)
         else {
             return;
         };
@@ -973,11 +975,19 @@ pub(crate) fn root_layer(
     }
 }
 
-fn drawer_mode_control(ws: &DockWorkspace, dock: &SolvedEdgeDock) -> Option<Control> {
+fn drawer_mode_control(
+    ws: &DockWorkspace,
+    surface: SurfaceId,
+    dock: &SolvedEdgeDock,
+) -> Option<Control> {
     if !dock.allow_mode_change {
         return None;
     }
-    let (icon, label) = if dock.is_island() {
+    let committed = ws
+        .core
+        .edge_dock_mode(surface, dock.side)
+        .unwrap_or(dock.mode);
+    let (icon, label) = if committed == dockspace::EdgeDockMode::Island {
         (DockIcon::DockBack, ws.labels.dock_drawer.clone())
     } else {
         (DockIcon::Float, ws.labels.island_drawer.clone())
@@ -1142,7 +1152,7 @@ impl Painter<'_> {
             ));
         }
         if let Some(dock) = drawer {
-            buttons.extend(drawer_mode_control(ws, dock));
+            buttons.extend(drawer_mode_control(ws, self.stamp.surface, dock));
         }
         if ws.is_pop_out(self.stamp.surface) {
             buttons.push((

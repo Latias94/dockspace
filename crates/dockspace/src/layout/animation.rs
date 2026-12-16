@@ -11,7 +11,7 @@ use super::{
     SurfaceLayout,
 };
 use crate::error::DockError;
-use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect};
+use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
 use crate::ids::{FloatingId, NodeId, RootId, SplitterId, SurfaceId};
 use crate::motion::{MotionFrame, MotionMode, RectMotion, RectMotionSample, Transition};
 use crate::policy::{DockPolicy, LayoutConfig};
@@ -276,21 +276,12 @@ impl Animator<'_> {
             edge_active |= changing;
             samples.insert(dock.side, (reserved.rect(), displayed.rect(), changing));
         }
-        let mut reservations = BTreeMap::new();
-        for side in [
-            DockSide::Left,
-            DockSide::Right,
-            DockSide::Top,
-            DockSide::Bottom,
-        ] {
-            if let Some(&(reservation, _, _)) = samples.get(&side) {
-                let side_physical = side.physical(layout.direction);
-                reservations.insert(
-                    side,
-                    carve_edge(&mut main_bounds, side_physical, reservation.width())?,
-                );
-                carve_edge(&mut main_bounds, side_physical, reservation.height())?;
-            }
+        let mut regions = BTreeMap::new();
+        for (&side, &(reservation, _, _)) in &samples {
+            let physical = side.physical(layout.direction);
+            let bounds = carve_edge(&mut main_bounds, physical, reservation.width())?;
+            regions.insert(side, (bounds, layout.padded_bounds));
+            carve_edge(&mut main_bounds, physical, reservation.height())?;
         }
         if !edge_active {
             main_bounds = layout.main_bounds;
@@ -306,38 +297,33 @@ impl Animator<'_> {
                 .sort_by_key(|dock| (dock.is_island(), dock.side));
         }
         let stage = main_bounds.inset(self.config.island_inset)?;
-        let mut islands = BTreeMap::<DockSide, (LogicalRect, LogicalRect)>::new();
         for dock in layout.edge_docks.iter().filter(|dock| dock.is_island()) {
             let clip = if self.motion.edge_docks[&(dock.side, dock.root)].switching {
                 layout.padded_bounds
             } else {
                 stage
             };
-            let mut bounds = samples[&dock.side].1.clamp_to(clip);
-            for (&side, (prior, _)) in &mut islands {
-                let Some(overlap) = bounds.intersect(*prior) else {
-                    continue;
-                };
-                let depth = if dock.physical_side.axis() == side.axis() {
-                    overlap.axis_extent(side.axis())
-                } else {
-                    let depth = overlap.width().min(overlap.height());
-                    trim_island(prior, dock.physical_side, overlap, depth)?;
-                    depth
-                };
-                trim_island(&mut bounds, side, overlap, depth)?;
+            regions.insert(dock.side, (samples[&dock.side].1.clamp_to(clip), clip));
+        }
+        // Resolve in logical side order, independent of the paint layer during a mode switch.
+        // Trimming only removes area, so a later pair cannot reopen an earlier intersection.
+        for &side in samples.keys() {
+            let (mut bounds, clip) = regions[&side];
+            for (&prior_side, (prior, _)) in regions.range_mut(..side) {
+                separate_drawers(
+                    prior,
+                    prior_side.physical(layout.direction),
+                    &mut bounds,
+                    side.physical(layout.direction),
+                )?;
             }
-            islands.insert(dock.physical_side, (bounds, clip));
+            regions.insert(side, (bounds, clip));
         }
         for dock in &mut layout.edge_docks {
             let spec = &self.surface.edge_docks[&dock.side];
             let tracker = &self.motion.edge_docks[&(dock.side, dock.root)];
             let (_, _, changing) = samples[&dock.side];
-            let (bounds, clip) = if dock.is_island() {
-                islands[&dock.physical_side]
-            } else {
-                (reservations[&dock.side], layout.padded_bounds)
-            };
+            let (bounds, clip) = regions[&dock.side];
             let reflow = changing || (edge_active && dock.bounds != bounds);
             if reflow {
                 let mut overflow = false;
@@ -702,32 +688,39 @@ impl Animator<'_> {
     }
 }
 
-fn trim_island(
-    bounds: &mut LogicalRect,
-    side: DockSide,
-    overlap: LogicalRect,
-    depth: f64,
-) -> Result<(), DockError> {
-    if depth < overlap.axis_extent(side.axis()) {
-        carve_edge(bounds, side, depth)?;
-        return Ok(());
-    }
-    let min = bounds.min();
-    let max = bounds.max();
-    *bounds = match side {
-        DockSide::Left => {
-            LogicalRect::from_min_max(LogicalPoint::new(overlap.max().x(), min.y())?, max)?
-        }
-        DockSide::Right => {
-            LogicalRect::from_min_max(min, LogicalPoint::new(overlap.x(), max.y())?)?
-        }
-        DockSide::Top => {
-            LogicalRect::from_min_max(LogicalPoint::new(min.x(), overlap.max().y())?, max)?
-        }
-        DockSide::Bottom => {
-            LogicalRect::from_min_max(min, LogicalPoint::new(max.x(), overlap.y())?)?
-        }
+fn clear_distance(bounds: LogicalRect, side: DockSide, overlap: LogicalRect) -> f64 {
+    // Orient the axis inward. Round up only if adding the distance back in carve_edge
+    // would leave a sliver of positive-area overlap at fractional coordinates.
+    let (start, end) = match side {
+        DockSide::Left => (bounds.x(), overlap.max().x()),
+        DockSide::Right => (-bounds.max().x(), -overlap.x()),
+        DockSide::Top => (bounds.y(), overlap.max().y()),
+        DockSide::Bottom => (-bounds.max().y(), -overlap.y()),
     };
+    let distance = (end - start).max(0.0);
+    if start + distance < end {
+        distance.next_up()
+    } else {
+        distance
+    }
+}
+
+fn separate_drawers(
+    a: &mut LogicalRect,
+    side_a: DockSide,
+    b: &mut LogicalRect,
+    side_b: DockSide,
+) -> Result<(), DockError> {
+    let Some(overlap) = a.intersect(*b) else {
+        return Ok(());
+    };
+    // Measure from each drawer's edge so asymmetric insets never change the trim origin.
+    let mut depth = clear_distance(*b, side_a, overlap);
+    if side_a.axis() != side_b.axis() {
+        depth = depth.min(clear_distance(*a, side_b, overlap));
+        carve_edge(a, side_b, depth)?;
+    }
+    carve_edge(b, side_a, depth)?;
     Ok(())
 }
 

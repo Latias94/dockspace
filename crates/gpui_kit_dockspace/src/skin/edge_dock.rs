@@ -64,6 +64,11 @@ pub(super) fn mode_pill(
     dock: &SolvedEdgeDock,
     cx: &App,
 ) -> AnyElement {
+    let committed_mode = workspace
+        .read(cx)
+        .dockspace()
+        .edge_dock_mode(surface, dock.side)
+        .unwrap_or(dock.mode);
     div()
         .size_full()
         .occlude()
@@ -77,7 +82,7 @@ pub(super) fn mode_pill(
             labels,
             workspace,
             surface,
-            (dock.side, dock.mode),
+            (dock.side, committed_mode),
             dock.root.get(),
         ))
         .into_any_element()

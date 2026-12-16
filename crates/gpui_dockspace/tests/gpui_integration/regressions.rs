@@ -441,3 +441,129 @@ fn split_only_compass_paints_and_accepts_drag_without_a_center_target(cx: &mut T
     assert_ne!(work.tabs(B), work.tabs(C));
     assert_eq!(work.layout().main.unwrap().tabs.len(), 3);
 }
+
+#[gpui::test]
+fn projected_float_alt_drag_uses_visible_grab_offset(cx: &mut TestAppContext) {
+    let mut surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, DockNode::tabs([A])));
+    let id = FloatingId::const_new::<77>();
+    surface.floating.push(FloatingSpec::new(
+        id,
+        DockRoot::new(RootId::const_new::<78>(), DockNode::tabs([B])),
+        LogicalRect::new(650.0, 80.0, 220.0, 160.0).unwrap(),
+    ));
+    let mut work = Fixture::new(
+        cx,
+        DockLayout::new([surface]).unwrap(),
+        DockPolicy::default(),
+    );
+    work.ui.simulate_resize(size(px(440.0), px(360.0)));
+    work.frame();
+    let displayed = work.layout().contained[0].outer_bounds;
+    assert!(
+        displayed.x() < 420.0,
+        "float must be projected inside 440px surface"
+    );
+    let visible_title = work.layout().contained[0]
+        .title_bounds
+        .intersect(work.layout().contained[0].clip_bounds)
+        .unwrap();
+    let grab = point(
+        px(visible_title.x() as f32 + 6.0),
+        px(visible_title.center().y() as f32),
+    );
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    let alt_shift = Modifiers {
+        alt: true,
+        shift: true,
+        ..Modifiers::none()
+    };
+    work.ui.simulate_mouse_down(grab, MouseButton::Left, alt);
+    work.frame();
+    assert!(work.read(|ws| ws.dockspace().is_dragging()));
+    let moved = point(grab.x - px(100.0), grab.y);
+    work.drag_to(moved, alt_shift);
+    let preview = work
+        .layout()
+        .overlay
+        .and_then(|o| o.floating_preview)
+        .expect("floating preview");
+    assert!(
+        (preview.x() - (displayed.x() - 100.0)).abs() < 2.0,
+        "Alt-drag preview ({}) should track displayed x ({}) minus 100, not stale committed x=650",
+        preview.x(),
+        displayed.x()
+    );
+    work.release(moved, alt_shift);
+}
+
+#[gpui::test]
+fn narrow_manual_collapsed_strip_mode_button_beats_resize_handle(cx: &mut TestAppContext) {
+    let dock = drawer(DockNode::tabs([C]))
+        .with_open(false)
+        .with_collapsed_strip(8.0);
+    let mut work = Fixture::new(cx, with_drawer(dock), DockPolicy::default());
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.config_mut().edge_dock_resize_hit_extent = 16.0;
+        });
+        ws.set_skin(probe.clone(), cx);
+    });
+    work.frame();
+    let dock = &work.layout().edge_docks[0];
+    assert!(!dock.open && !dock.auto_collapsed && dock.resize_handle.is_some());
+    let at = probe.control(DockIcon::Float);
+    work.click(at);
+    let after = &work.layout().edge_docks[0];
+    assert!(
+        after.is_island(),
+        "clicking mode button on narrow 8px manual strip must toggle Island instead of starting resize"
+    );
+    assert!(!work.read(|ws| ws.dockspace().is_resizing()));
+}
+
+#[gpui::test]
+fn programmatic_activate_item_does_not_focus_occluded_pane(cx: &mut TestAppContext) {
+    let dock = drawer(DockNode::tabs([C]))
+        .with_mode(EdgeDockMode::Island)
+        .with_open(true);
+    let mut surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([A, B])),
+    );
+    surface.edge_docks.push(dock);
+    let mut work = Fixture::new(
+        cx,
+        DockLayout::new([surface]).unwrap(),
+        DockPolicy::default(),
+    );
+    let (a, _) = work.panel(A, "A");
+    let (c, _) = work.panel(C, "C");
+    work.ui.simulate_resize(size(px(280.0), px(280.0)));
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.config_mut().island_inset = EdgeInsets::ZERO;
+            core.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 280.0)
+                .unwrap();
+        });
+    });
+    work.frame();
+    work.ui
+        .update(|window, cx| c.read(cx).focus.clone().focus(window, cx));
+    work.frame();
+    assert!(
+        work.ui
+            .update(|window, cx| c.read(cx).focus.is_focused(window))
+    );
+    work.update(|ws, _, cx| ws.activate_item(A, cx).unwrap());
+    work.frame();
+    assert!(
+        !work
+            .ui
+            .update(|window, cx| a.read(cx).focus.is_focused(window)),
+        "activating a pane completely covered by an Island must not steal native focus"
+    );
+}

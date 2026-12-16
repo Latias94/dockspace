@@ -215,7 +215,7 @@ impl Menu {
                     .is_some_and(|tree| tree.tabs.iter().any(|tabs| tabs.node == node))
             })
         }) && ws.core.can_change_edge_dock_mode(surface, dock.side)
-            && let Some(control) = super::drawer_mode_control(ws, dock)
+            && let Some(control) = super::drawer_mode_control(ws, surface, dock)
         {
             rows.push(Row::from_control(control));
         }
