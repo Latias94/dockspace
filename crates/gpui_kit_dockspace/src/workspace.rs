@@ -160,7 +160,6 @@ pub struct DockWorkspace {
     next_surface_instance: u64,
     shutting_down: bool,
     live_preview_mount: Option<LivePreviewMount>,
-    fixed_drawers: Option<(u64, Vec<RootId>)>,
     last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
@@ -282,7 +281,6 @@ impl DockWorkspace {
                 next_surface_instance: 1,
                 shutting_down: false,
                 live_preview_mount: None,
-                fixed_drawers: None,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
                 measured_tab_bars: BTreeMap::new(),
@@ -593,25 +591,6 @@ impl DockWorkspace {
             solved.overlay = Some(overlay);
         }
 
-        // SolvedEdgeDock does not expose allow_mode_change. Cache the policy snapshot
-        // once per layout revision, never once per tab or animation frame.
-        let version = self.dockspace.version();
-        if !solved.edge_docks.is_empty()
-            && self
-                .fixed_drawers
-                .as_ref()
-                .is_none_or(|(v, _)| *v != version)
-        {
-            let fixed = self
-                .dockspace
-                .to_layout()
-                .surfaces
-                .into_iter()
-                .flat_map(|surface| surface.edge_docks)
-                .filter_map(|dock| (!dock.allow_mode_change).then_some(dock.root.id))
-                .collect();
-            self.fixed_drawers = Some((version, fixed));
-        }
         self.last_layouts.insert(surface, solved.clone());
         self.prune_focus_for_layout(surface, &solved);
         // Keep scroll handle map pruned to live tab containers across surfaces.
@@ -629,14 +608,6 @@ impl DockWorkspace {
             handler(surface, &solved, element_bounds);
         }
         Ok(solved)
-    }
-
-    pub(crate) fn can_change_edge_mode(&self, root: RootId) -> bool {
-        !self.dockspace.policy().locked
-            && self
-                .fixed_drawers
-                .as_ref()
-                .is_none_or(|(_, fixed)| !fixed.contains(&root))
     }
 
     pub(crate) fn hit_owner_at(

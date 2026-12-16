@@ -353,7 +353,7 @@ fn resize_target_under_pointer(
 
 fn build_tree_layers(
     chrome: &SurfaceChrome,
-    owner: SurfaceHitOwner,
+    (owner, clip): (SurfaceHitOwner, LogicalRect),
     dock: Option<&SolvedEdgeDock>,
     tree: &SolvedTree,
     layers: &mut Layers,
@@ -366,27 +366,33 @@ fn build_tree_layers(
 
     // 1. Tabs containers (background + native TabBar headers with real prepaint tab measurement).
     for tabs in &tree.tabs {
+        let Some(visible) = tabs.bounds.intersect(clip) else {
+            continue;
+        };
         let outer = logical_to_bounds(tabs.bounds, origin);
         let bg = div()
             .size_full()
             .when(rounded, |el| el.rounded(cx.theme().radius_lg))
             .bg(cx.theme().background)
             .into_any_element();
-        layers.mount(bg, outer, outer, window, cx);
+        layers.mount(bg, outer, logical_to_bounds(visible, origin), window, cx);
 
         let visible_count = tabs.members.iter().filter(|m| m.visible).count();
-        if tabs.is_central && visible_count == 0 {
+        if tabs.is_central
+            && visible_count == 0
+            && let Some(content_clip) = tabs.content_clip.intersect(clip)
+        {
             let content = skin.render_empty_central(chrome.surface, tabs, window, cx);
             layers.mount(
                 content,
                 logical_to_bounds(tabs.content_bounds, origin),
-                logical_to_bounds(tabs.content_clip, origin),
+                logical_to_bounds(content_clip, origin),
                 window,
                 cx,
             );
         }
 
-        if let Some(header_rect) = tabs.header_bounds {
+        if let Some(header_rect) = tabs.header_bounds.and_then(|rect| rect.intersect(clip)) {
             let header_bounds = logical_to_bounds(header_rect, origin);
             let lookup = |id: ItemId| chrome.panel_for_chrome(id);
             let active_panel = tabs.selected.and_then(TabKey::item).and_then(lookup);
@@ -399,7 +405,7 @@ fn build_tree_layers(
                 && !policy.locked
                 && policy.allow_docking;
             let edge_mode = dock
-                .filter(|d| ws.can_change_edge_mode(d.root))
+                .filter(|d| d.allow_mode_change)
                 .map(|d| (d.side, d.mode));
             let can_unzoom = dockspace.can_unzoom(chrome.surface);
             let can_zoom_container =
@@ -484,7 +490,8 @@ fn build_tree_layers(
                 .into_iter()
                 .filter_map(|slot| {
                     let bounds = bounds_to_local_rect(slot.bounds, origin)?;
-                    let visible_bounds = bounds_to_local_rect(slot.visible_bounds, origin)?;
+                    let visible_bounds = bounds_to_local_rect(slot.visible_bounds, origin)?
+                        .intersect(header_rect)?;
                     Some(MeasuredLocalTab {
                         key: slot.key,
                         ordinal: slot.ordinal,
@@ -494,7 +501,8 @@ fn build_tree_layers(
                     })
                 })
                 .collect();
-            let suffix_local = raw_suffix.and_then(|b| bounds_to_local_rect(b, origin));
+            let suffix_local =
+                raw_suffix.and_then(|b| bounds_to_local_rect(b, origin)?.intersect(header_rect));
 
             layers.geometry.tab_bars.push(MeasuredTabBar {
                 node: tabs.node,
@@ -518,8 +526,11 @@ fn build_tree_layers(
 
     // 2. Active application panes (mounted directly as original GPUI AnyView with content mask!).
     for pane in &tree.panes {
+        let Some(visible) = pane.clip_bounds.intersect(clip) else {
+            continue;
+        };
         let layout_bounds = logical_to_bounds(pane.layout_bounds, origin);
-        let clip_bounds = logical_to_bounds(pane.clip_bounds, origin);
+        let clip_bounds = logical_to_bounds(visible, origin);
         if clip_bounds.size.width <= px(0.5) || clip_bounds.size.height <= px(0.5) {
             continue;
         }
@@ -567,20 +578,37 @@ fn build_tree_layers(
                 .filter(|pane| pane.tabs_node.is_none())
                 .map(|pane| pane.layout_bounds),
         ) {
-            if dock.is_none_or(|dock| !dock.is_island() || dock.bounds != bounds) {
-                mount_card_border(layers, logical_to_bounds(bounds, origin), window, cx);
+            if dock.is_none_or(|dock| !dock.is_island() || dock.bounds != bounds)
+                && let Some(visible) = bounds.intersect(clip)
+            {
+                mount_card_border(
+                    layers,
+                    logical_to_bounds(bounds, origin),
+                    logical_to_bounds(visible, origin),
+                    window,
+                    cx,
+                );
             }
         }
     }
 
     // 3. Split / Grid dividers.
     for sp in &tree.splitters {
-        let hit_bounds = logical_to_bounds(sp.hit_bounds, origin);
+        let Some(visible) = sp.hit_bounds.intersect(clip) else {
+            continue;
+        };
+        let hit_bounds = logical_to_bounds(visible, origin);
         let target = ActiveResizeTarget::Splitter(sp.id);
         let hovered = chrome.resize_hover.as_ref() == Some(&target);
         let active = chrome.active_resize.as_ref() == Some(&target);
         let el = skin.render_splitter(sp, hovered, active, cx);
-        layers.mount(el, hit_bounds, hit_bounds, window, cx);
+        layers.mount(
+            el,
+            logical_to_bounds(sp.hit_bounds, origin),
+            hit_bounds,
+            window,
+            cx,
+        );
         if sp.operable {
             let hitbox = window.insert_hitbox(hit_bounds, HitboxBehavior::Normal);
             layers.geometry.resize.push(ResizeHitbox {
@@ -593,13 +621,22 @@ fn build_tree_layers(
 
     // 4. Multi-arm orthogonal junctions.
     for j in &tree.junctions {
-        let hit_bounds = logical_to_bounds(j.hit_bounds, origin);
+        let Some(visible) = j.hit_bounds.intersect(clip) else {
+            continue;
+        };
+        let hit_bounds = logical_to_bounds(visible, origin);
         let hovered =
             matches!(&chrome.resize_hover, Some(ActiveResizeTarget::Junction(id)) if id == &j.id);
         let active =
             matches!(&chrome.active_resize, Some(ActiveResizeTarget::Junction(id)) if id == &j.id);
         let el = skin.render_junction(j, hovered, active, cx);
-        layers.mount(el, hit_bounds, hit_bounds, window, cx);
+        layers.mount(
+            el,
+            logical_to_bounds(j.hit_bounds, origin),
+            hit_bounds,
+            window,
+            cx,
+        );
         if j.operable {
             let hitbox = window.insert_hitbox(hit_bounds, HitboxBehavior::Normal);
             layers.geometry.resize.push(ResizeHitbox {
@@ -653,7 +690,15 @@ fn build_edge_layer(
         layers.mount(card.into_any_element(), bounds, chrome.bounds, window, cx);
     }
     if let Some(tree) = &dock.tree {
-        build_tree_layers(chrome, owner, Some(dock), tree, layers, window, cx);
+        build_tree_layers(
+            chrome,
+            (owner, dock.bounds),
+            Some(dock),
+            tree,
+            layers,
+            window,
+            cx,
+        );
     } else if let Some(strip_rect) = dock.collapsed_strip_bounds {
         let strip_bounds = logical_to_bounds(strip_rect, origin);
         let dockspace = chrome.workspace.read(cx).dockspace();
@@ -675,7 +720,7 @@ fn build_edge_layer(
         layers.mount(strip, strip_bounds, strip_bounds, window, cx);
     }
     if dock.is_island() {
-        mount_card_border(layers, bounds, window, cx);
+        mount_card_border(layers, bounds, bounds, window, cx);
     }
     if !dock.auto_collapsed
         && let Some(handle_rect) = dock.resize_handle
@@ -697,11 +742,14 @@ fn build_edge_layer(
             hitbox: window.insert_hitbox(hb_bounds, HitboxBehavior::Normal),
         });
     }
-    let has_header = dock
-        .tree
-        .as_ref()
-        .is_some_and(|tree| tree.tabs.iter().any(|t| t.header_bounds.is_some()));
-    if !has_header && chrome.workspace.read(cx).can_change_edge_mode(dock.root) {
+    let has_header = dock.tree.as_ref().is_some_and(|tree| {
+        tree.tabs.iter().any(|t| {
+            t.header_bounds
+                .and_then(|rect| rect.intersect(dock.bounds))
+                .is_some()
+        })
+    });
+    if !has_header && dock.allow_mode_change {
         // Keep the switch away from the collapsed strip's expand button and resize grip.
         let extent = px(24.).min(bounds.size.width).min(bounds.size.height);
         let margin = if dock.open { px(6.) } else { px(0.) };
@@ -732,6 +780,7 @@ fn build_edge_layer(
 fn mount_card_border(
     layers: &mut Layers,
     bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -740,12 +789,13 @@ fn mount_card_border(
         .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border);
-    layers.mount(border.into_any_element(), bounds, bounds, window, cx);
+    layers.mount(border.into_any_element(), bounds, clip, window, cx);
 }
 
 fn build_floating_layer(
     chrome: &SurfaceChrome,
     floating: &SolvedFloating,
+    padded_bounds: Bounds<Pixels>,
     layers: &mut Layers,
     window: &mut Window,
     cx: &mut App,
@@ -787,7 +837,7 @@ fn build_floating_layer(
     let measured = Rc::clone(&geometry);
     let inner_chrome = chrome.clone();
     let tree = floating.tree.clone();
-    let floating_id = floating.id;
+    let root = (SurfaceHitOwner::Floating(floating.id), floating.clip_bounds);
     let body = canvas(
         move |_, window, cx| {
             let mut layers = Layers::default();
@@ -795,15 +845,7 @@ fn build_floating_layer(
                 if let Some((title, title_bounds)) = title {
                     layers.mount(title, title_bounds, title_bounds, window, cx);
                 }
-                build_tree_layers(
-                    &inner_chrome,
-                    SurfaceHitOwner::Floating(floating_id),
-                    None,
-                    &tree,
-                    &mut layers,
-                    window,
-                    cx,
-                );
+                build_tree_layers(&inner_chrome, root, None, &tree, &mut layers, window, cx);
             });
             *measured.borrow_mut() = layers.geometry;
             layers.children
@@ -813,7 +855,7 @@ fn build_floating_layer(
     .size_full()
     .into_any_element();
     let frame = chrome.skin.render_floating_frame(context, body, cx);
-    layers.mount(frame, outer, chrome.bounds, window, cx);
+    layers.mount(frame, outer, padded_bounds, window, cx);
     let geometry = std::mem::take(&mut *geometry.borrow_mut());
     layers.geometry.resize.extend(geometry.resize);
     layers.geometry.panes.extend(geometry.panes);
@@ -824,7 +866,10 @@ fn build_floating_layer(
         if !slot.operable {
             continue;
         }
-        let bounds = logical_to_bounds(slot.hit_bounds, origin);
+        let Some(visible) = slot.hit_bounds.intersect(floating.clip_bounds) else {
+            continue;
+        };
+        let bounds = logical_to_bounds(visible, origin);
         let cursor = div()
             .size_full()
             .cursor(cursor_for_resize_edge(slot.edge))
@@ -967,13 +1012,14 @@ impl Element for DockspaceElement {
                 })
                 .map(|overlay| ws.overlay_context(self.surface, bounds, overlay, cx));
 
+            let padded_bounds = logical_to_bounds(layout.padded_bounds, origin);
             for layer in paint_order(&layout) {
                 let target = match layer {
                     SurfaceLayer::Main => {
                         if let Some(main) = &layout.main {
                             build_tree_layers(
                                 &chrome,
-                                SurfaceHitOwner::Main,
+                                (SurfaceHitOwner::Main, layout.main_bounds),
                                 None,
                                 main,
                                 &mut layers,
@@ -1007,8 +1053,14 @@ impl Element for DockspaceElement {
                         (edge_owner(dock), dock.bounds)
                     }
                     SurfaceLayer::Floating(floating) => {
-                        let hitboxes =
-                            build_floating_layer(&chrome, floating, &mut layers, window, cx);
+                        let hitboxes = build_floating_layer(
+                            &chrome,
+                            floating,
+                            padded_bounds,
+                            &mut layers,
+                            window,
+                            cx,
+                        );
                         drop_hitboxes.push(hitboxes.drop_hitbox.clone());
                         floating_hitboxes.push(hitboxes);
                         (SurfaceHitOwner::Floating(floating.id), floating.clip_bounds)
@@ -1042,7 +1094,12 @@ impl Element for DockspaceElement {
                     window,
                     cx,
                 );
-                layers.mount(element, bounds, bounds, window, cx);
+                let clip = if foreground.floating_preview.is_some() {
+                    padded_bounds
+                } else {
+                    bounds
+                };
+                layers.mount(element, bounds, clip, window, cx);
             }
         }
 

@@ -33,6 +33,12 @@ pub(crate) struct MeasuredTabBar {
     pub(crate) rtl_leading_children: usize,
 }
 
+pub(super) enum TabSlotHit {
+    Gap(TabDropSlot),
+    Blocked,
+    Outside,
+}
+
 impl MeasuredTabBar {
     fn physically_rtl(&self) -> bool {
         if self.tabs.len() >= 2 {
@@ -57,19 +63,15 @@ impl MeasuredTabBar {
         (min_x, max_x.max(min_x))
     }
 
-    pub(crate) fn resolve_slot(
-        &self,
-        surface: SurfaceId,
-        local_pos: LogicalPoint,
-    ) -> Option<TabDropSlot> {
+    fn resolve_slot(&self, surface: SurfaceId, local_pos: LogicalPoint) -> TabSlotHit {
         if !self.header_local.contains(local_pos) {
-            return None;
+            return TabSlotHit::Outside;
         }
         if self
             .suffix_local
             .is_some_and(|suffix| suffix.contains(local_pos))
         {
-            return None;
+            return TabSlotHit::Blocked;
         }
 
         if !self.tabs.is_empty() {
@@ -92,7 +94,7 @@ impl MeasuredTabBar {
                     break;
                 }
             }
-            return Some(TabDropSlot {
+            return TabSlotHit::Gap(TabDropSlot {
                 surface,
                 tabs_node: self.node,
                 index,
@@ -102,7 +104,9 @@ impl MeasuredTabBar {
 
         // The fallback estimates a gap in visible screen order, then translates it back to
         // the model's full member indices. Hidden tabs still occupy their original indices.
-        let last = *self.visible_ordinals.last()?;
+        let Some(&last) = self.visible_ordinals.last() else {
+            return TabSlotHit::Outside;
+        };
         let (min_x, max_x) = self.tab_viewport_x_range();
         let available = max_x - min_x;
         let width = if self.suffix_local.is_none() {
@@ -118,7 +122,7 @@ impl MeasuredTabBar {
         };
         let gap = (distance.max(0.0) / tab_width).round() as usize;
         let index = self.visible_ordinals.get(gap).copied().unwrap_or(last + 1);
-        Some(TabDropSlot {
+        TabSlotHit::Gap(TabDropSlot {
             surface,
             tabs_node: self.node,
             index,
@@ -155,17 +159,6 @@ impl MeasuredTabBar {
         let clamped = x.clamp(min_x, (max_x - 3.0).max(min_x));
         Some(px(clamped as f32))
     }
-}
-
-fn resolve_tab_slot_in_bars(
-    surface: SurfaceId,
-    local_pos: LogicalPoint,
-    owner: SurfaceHitOwner,
-    bars: &[MeasuredTabBar],
-) -> Option<TabDropSlot> {
-    bars.iter()
-        .filter(|tb| tb.owner == owner)
-        .find_map(|tb| tb.resolve_slot(surface, local_pos))
 }
 
 impl DockWorkspace {
@@ -348,12 +341,21 @@ impl DockWorkspace {
         }
     }
 
-    pub(super) fn tab_slot_at(
-        &self,
-        surface: SurfaceId,
-        local: LogicalPoint,
-    ) -> Option<TabDropSlot> {
-        let owner = self.last_layouts.get(&surface)?.topmost_hit_owner(local)?;
-        resolve_tab_slot_in_bars(surface, local, owner, self.measured_tab_bars.get(&surface)?)
+    pub(super) fn tab_slot_at(&self, surface: SurfaceId, local: LogicalPoint) -> TabSlotHit {
+        let Some(owner) = self
+            .last_layouts
+            .get(&surface)
+            .and_then(|layout| layout.topmost_hit_owner(local))
+        else {
+            return TabSlotHit::Outside;
+        };
+        self.measured_tab_bars
+            .get(&surface)
+            .into_iter()
+            .flatten()
+            .filter(|bar| bar.owner == owner)
+            .map(|bar| bar.resolve_slot(surface, local))
+            .find(|hit| !matches!(hit, TabSlotHit::Outside))
+            .unwrap_or(TabSlotHit::Outside)
     }
 }

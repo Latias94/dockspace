@@ -14,6 +14,7 @@ use super::{DockWorkspace, compute_occlusion_bounds, tab_close_scope};
 #[derive(Default)]
 pub(super) struct SurfaceFocus {
     pub(super) node: Option<NodeId>,
+    focusable_tabs: Vec<NodeId>,
     handles: BTreeMap<FocusOwner, FocusHandle>,
 }
 
@@ -73,27 +74,24 @@ impl DockWorkspace {
         if let Some(focused) = window.focused(cx) {
             for (owner, handle) in &focus.handles {
                 if handle.contains(&focused, window) {
-                    match *owner {
-                        FocusOwner::Pane(item) => {
-                            if let Some(pane) = layout
-                                .all_panes()
-                                .find(|pane| pane.item == item && has_focus_area(pane.clip_bounds))
-                            {
-                                return Some(self.pane_focus_node(layout, pane));
-                            }
-                        }
+                    return match *owner {
+                        FocusOwner::Pane(item) => layout
+                            .all_panes()
+                            .find(|pane| {
+                                pane.item == item
+                                    && pane_is_visible(layout, pane, &focus.focusable_tabs)
+                            })
+                            .map(|pane| self.pane_focus_node(layout, pane)),
                         FocusOwner::TabBar(node) => {
-                            if focus_node_is_visible(layout, node) {
-                                return Some(node);
-                            }
+                            focus.focusable_tabs.contains(&node).then_some(node)
                         }
-                    }
+                    };
                 }
             }
         }
         let node = focus
             .node
-            .filter(|&node| focus_node_is_visible(layout, node))?;
+            .filter(|&node| focus_node_is_visible(layout, node, &focus.focusable_tabs))?;
         Some(
             layout
                 .all_panes()
@@ -115,11 +113,12 @@ impl DockWorkspace {
         let node = self.focused_node(surface, window, cx)?;
         let items = self.dockspace.items_in_node(node);
         let layout = self.last_layouts.get(&surface)?;
+        let focus = self.focused_nodes.get(&surface)?;
         // The solver visits an enclosing tab bar before the selected layout's child bars.
         layout
             .all_tabs()
             .filter(|tabs| {
-                focus_node_is_visible(layout, tabs.node)
+                focus.focusable_tabs.contains(&tabs.node)
                     && (tabs.node == node
                         || tabs
                             .selected
@@ -154,21 +153,24 @@ impl DockWorkspace {
     }
 
     pub(super) fn prune_focus_for_layout(&mut self, surface: SurfaceId, solved: &SurfaceLayout) {
-        if let Some(focus) = self.focused_nodes.get_mut(&surface) {
-            if self.dockspace.active_drag_source().is_none() {
-                focus.node = focus
-                    .node
-                    .filter(|&node| focus_node_is_visible(solved, node));
-            }
-            focus.handles.retain(|owner, _| match *owner {
-                FocusOwner::Pane(item) => solved
-                    .all_panes()
-                    .any(|pane| pane.item == item && has_focus_area(pane.clip_bounds)),
-                FocusOwner::TabBar(node) => solved
-                    .all_tabs()
-                    .any(|tabs| tabs.node == node && tabs.header_bounds.is_some()),
-            });
+        let focus = self.focused_nodes.entry(surface).or_default();
+        focus.focusable_tabs = solved.focusable_tabs_nodes();
+        if self.dockspace.active_drag_source().is_none() {
+            focus.node = focus
+                .node
+                .filter(|&node| focus_node_is_visible(solved, node, &focus.focusable_tabs));
         }
+        focus.handles.retain(|owner, _| match *owner {
+            FocusOwner::Pane(item) => solved.all_panes().any(|pane| {
+                pane.item == item && pane_is_visible(solved, pane, &focus.focusable_tabs)
+            }),
+            FocusOwner::TabBar(node) => {
+                focus.focusable_tabs.contains(&node)
+                    && solved
+                        .all_tabs()
+                        .any(|tabs| tabs.node == node && tabs.header_bounds.is_some())
+            }
+        });
     }
 
     pub(super) fn note_tabs_focused(&mut self, tabs_node: NodeId, key: TabKey) {
@@ -262,35 +264,34 @@ pub(super) fn has_focus_area(rect: LogicalRect) -> bool {
     rect.width() > 0.5 && rect.height() > 0.5
 }
 
-fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId) -> bool {
-    let root_clip = |root| {
-        layout
-            .contained
-            .iter()
-            .find(|floating| floating.root == root)
-            .map_or(layout.bounds, |floating| floating.clip_bounds)
+fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId, tabs: &[NodeId]) -> bool {
+    tabs.contains(&node)
+        || layout
+            .all_panes()
+            .any(|pane| pane.node == node && pane_is_visible(layout, pane, tabs))
+}
+
+fn pane_is_visible(layout: &SurfaceLayout, pane: &SolvedPane, tabs: &[NodeId]) -> bool {
+    if let Some(node) = pane.tabs_node {
+        return tabs.contains(&node);
+    }
+    let clip = if let Some(frame) = layout
+        .contained
+        .iter()
+        .find(|frame| frame.root == pane.root)
+    {
+        frame.clip_bounds
+    } else if let Some(dock) = layout.edge_docks.iter().find(|dock| dock.root == pane.root) {
+        if !dock.open || dock.auto_collapsed {
+            return false;
+        }
+        dock.bounds
+    } else {
+        layout.main_bounds
     };
-    let root_open = |root| {
-        !layout
-            .edge_docks
-            .iter()
-            .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
-    };
-    layout.all_tabs().any(|tabs| {
-        tabs.node == node
-            && root_open(tabs.root)
-            && (has_focus_area(tabs.content_clip)
-                || tabs
-                    .header_bounds
-                    .and_then(|header| header.intersect(root_clip(tabs.root)))
-                    .is_some_and(has_focus_area))
-    }) || layout.all_panes().any(|pane| {
-        pane.node == node
-            && root_open(pane.root)
-            && pane
-                .clip_bounds
-                .intersect(root_clip(pane.root))
-                .is_some_and(has_focus_area)
+    let owner = super::root_owner(layout, Some(pane.root));
+    pane.clip_bounds.intersect(clip).is_some_and(|rect| {
+        has_focus_area(rect) && !layout.is_rect_fully_occluded_by_upper_layers(rect, owner)
     })
 }
 

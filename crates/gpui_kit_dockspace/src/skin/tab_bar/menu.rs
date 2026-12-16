@@ -129,7 +129,9 @@ impl TabActions {
         let dock_back =
             *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
 
-        if let Some((side, mode)) = *edge_mode {
+        if let Some((side, mode)) = *edge_mode
+            && dockspace.can_change_edge_dock_mode(surface, side)
+        {
             let workspace = workspace.clone();
             let (label, icon) = super::super::edge_dock::mode_action(labels, mode);
             menu = menu.item(
