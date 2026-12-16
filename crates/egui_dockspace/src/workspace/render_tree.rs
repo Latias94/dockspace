@@ -3,7 +3,10 @@
 use super::EguiDockWorkspace;
 use super::focus::{allows_workspace_interaction, paint_keyboard_accent};
 use super::gestures::{Gesture, resize_drag_points};
-use super::paint::{logical_bounds, paint_divider, paint_edge_strip, to_egui_rect, to_local_point};
+use super::paint::{
+    ActionIcon, action_button, logical_bounds, paint_divider, paint_edge_strip,
+    paint_floating_shadow, to_egui_rect, to_local_point,
+};
 use super::surface::{PresentedPress, ViewerMetrics};
 use super::tab_bar::TabBar;
 use crate::pane::PaneViewer;
@@ -12,6 +15,7 @@ use dockspace::{
     Axis, DockSide, FloatingId, NodeId, SolvedEdgeDock, SolvedJunction, SolvedSplitter, SolvedTree,
     SplitterAdjustment, SurfaceId, SurfaceLayout,
 };
+use dockspace_chrome::HeaderActionId;
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Layout, PointerButton, Rect, Role,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -95,6 +99,7 @@ impl EguiDockWorkspace {
                 solved
                     .edge_docks
                     .iter()
+                    .filter(|dock| !dock.is_island())
                     .filter_map(|dock| dock.tree.as_ref()),
             )
         };
@@ -104,6 +109,42 @@ impl EguiDockWorkspace {
         // Finish the outlines on the docked layer after all headers and pane contents.
         for tree in docked_trees() {
             self.render_tree_borders(surface, avail, tree, false, ui, style);
+        }
+        for dock in &solved.edge_docks {
+            let mut island_ui;
+            let drawer_ui = if dock.is_island() {
+                island_ui = self.island_ui(surface, dock, avail, ui, "contents");
+                if let Some(tree) = &dock.tree {
+                    self.render_tree_contents(surface, avail, tree, &mut island_ui, style, viewer);
+                    self.render_tree_borders(surface, avail, tree, false, &island_ui, style);
+                }
+                &mut island_ui
+            } else {
+                &mut *ui
+            };
+            if let Some(rect) = self.drawer_toggle_rect(surface, dock, avail) {
+                let (icon, label) = ActionIcon::drawer_mode(dock.is_island());
+                drawer_ui.painter().rect(
+                    rect,
+                    CornerRadius::same(5),
+                    style.tab_bar_bg,
+                    style.border_stroke(),
+                    StrokeKind::Inside,
+                );
+                if action_button(
+                    drawer_ui,
+                    rect,
+                    self.widget_id(("drawer_mode", surface, dock.side)),
+                    icon,
+                    label,
+                    !self.gesture.blocks_widgets(),
+                    style,
+                ) {
+                    let _ = self.dockspace.toggle_edge_dock_mode(surface, dock.side);
+                    self.drain_core_outputs();
+                    drawer_ui.ctx().request_repaint();
+                }
+            }
         }
         for (rank, floating) in solved.contained.iter().enumerate() {
             if !self.is_dragged_float(floating.id) {
@@ -231,6 +272,60 @@ impl EguiDockWorkspace {
         }
     }
 
+    fn island_ui(
+        &self,
+        surface: SurfaceId,
+        dock: &SolvedEdgeDock,
+        avail: Rect,
+        ui: &mut Ui,
+        part: &'static str,
+    ) -> Ui {
+        let bounds = to_egui_rect(dock.bounds, avail);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(self.widget_id(("island", part, surface, dock.root)))
+                .layer_id(self.island_layer(surface, dock.side, ui.layer_id()))
+                .max_rect(bounds),
+        );
+        child.set_clip_rect(bounds.intersect(ui.clip_rect()));
+        child
+    }
+
+    // Closed strips and headerless trees have no panel menu. Keep a compact
+    // mode button at the outer end, away from the inner resize boundary.
+    pub(super) fn drawer_toggle_rect(
+        &self,
+        surface: SurfaceId,
+        dock: &SolvedEdgeDock,
+        avail: Rect,
+    ) -> Option<Rect> {
+        if self.dockspace.policy().locked
+            || (!dock.open && dock.collapsed_strip_bounds.is_none())
+            || dock.tree.iter().flat_map(|tree| &tree.tabs).any(|tabs| {
+                self.last_tab_strips
+                    .get(&(surface, tabs.node))
+                    .is_some_and(|strip| {
+                        strip.action_bounds(HeaderActionId::Pin).is_some()
+                            || strip.action_bounds(HeaderActionId::PaneMenu).is_some()
+                    })
+            })
+        {
+            return None;
+        }
+        let bounds = to_egui_rect(dock.bounds, avail);
+        let size = bounds.size().min_elem().min(26.0);
+        if size <= 0.0 {
+            return None;
+        }
+        let inset = Vec2::splat(size * 0.5);
+        let center = match dock.physical_side {
+            DockSide::Left => bounds.left_bottom() + egui::vec2(inset.x, -inset.y),
+            DockSide::Top => bounds.right_top() + egui::vec2(-inset.x, inset.y),
+            _ => bounds.right_bottom() - inset,
+        };
+        Some(Rect::from_center_size(center, Vec2::splat(size.min(20.0))))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_edge_dock(
         &mut self,
@@ -244,6 +339,22 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
         bars: &BTreeMap<NodeId, TabBar>,
     ) {
+        let mut island_ui;
+        let host_clip = ui.clip_rect().intersect(avail);
+        let ui = if dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some()) {
+            island_ui = self.island_ui(surface, dock, avail, ui, "chrome");
+            let outer = to_egui_rect(dock.bounds, avail);
+            // Shadows extend beyond the content clip but stay inside the host.
+            let painter = ui
+                .ctx()
+                .layer_painter(island_ui.layer_id())
+                .with_clip_rect(host_clip);
+            paint_floating_shadow(&painter, outer, true, style);
+            painter.rect_filled(outer, style.container_corner_radius, style.pane_bg);
+            &mut island_ui
+        } else {
+            ui
+        };
         if dock.open {
             if let Some(tree) = &dock.tree {
                 self.render_tree_chrome(
@@ -258,19 +369,49 @@ impl EguiDockWorkspace {
                     bars,
                 );
             }
-            if let Some(handle_logical) = dock.resize_handle {
+            if dock.is_island() {
+                if let Some(tree) = &dock.tree {
+                    self.render_splitters_and_junctions_slice(
+                        surface,
+                        avail,
+                        None,
+                        &tree.splitters,
+                        &tree.junctions,
+                        occluded,
+                        ui,
+                        style,
+                        viewer,
+                    );
+                }
+                ui.set_clip_rect(host_clip);
+            }
+            if !dock.auto_collapsed
+                && let Some(handle_logical) = dock.resize_handle
+            {
                 let r = to_egui_rect(handle_logical, avail);
-                let id = self.widget_id(("edge_resize", surface, dock.side));
+                let id = self.widget_id(("edge_resize", surface, dock.side, dock.mode));
                 let axis = match dock.physical_side {
                     DockSide::Left | DockSide::Right => Axis::Horizontal,
                     DockSide::Top | DockSide::Bottom => Axis::Vertical,
                 };
                 let cursor = splitter_cursor(axis);
-                let response = (!occluded && !self.gesture.blocks_widgets())
-                    .then(|| ui.interact(r, id, Sense::click_and_drag()));
+                let response = (!self.gesture.blocks_widgets() && allows_workspace_interaction(ui))
+                    .then(|| ui.interact(r, id, Sense::click_and_drag()))
+                    .filter(|_| !occluded);
                 let highlight =
                     self.divider_highlight(surface, id, response.as_ref(), cursor, ui.ctx());
-                paint_divider(ui.painter(), r, axis, highlight, style);
+                let thickness = self.dockspace.config().splitter_thickness.max(0.0) as f32;
+                let size = match axis {
+                    Axis::Horizontal => Vec2::new(thickness.min(r.width()), r.height()),
+                    Axis::Vertical => Vec2::new(r.width(), thickness.min(r.height())),
+                };
+                paint_divider(
+                    ui.painter(),
+                    Rect::from_center_size(r.center(), size),
+                    axis,
+                    highlight,
+                    style,
+                );
                 if let Some((start_local, cur_local)) = response
                     .as_ref()
                     .and_then(|resp| resize_drag_points(resp, avail))
@@ -303,7 +444,7 @@ impl EguiDockWorkspace {
             let r = to_egui_rect(strip_logical, avail);
             let response = ui.interact(
                 r,
-                self.widget_id(("edge_strip", surface, dock.side)),
+                self.widget_id(("edge_strip", surface, dock.side, dock.mode)),
                 Sense::click(),
             );
             let interactive = !occluded && !self.gesture.blocks_widgets();
@@ -375,6 +516,7 @@ impl EguiDockWorkspace {
                 solved
                     .edge_docks
                     .iter()
+                    .filter(|d| !d.is_island())
                     .filter_map(|d| d.tree.as_ref())
                     .flat_map(|t| t.splitters.iter().copied()),
             )
@@ -387,6 +529,7 @@ impl EguiDockWorkspace {
                 solved
                     .edge_docks
                     .iter()
+                    .filter(|d| !d.is_island())
                     .filter_map(|d| d.tree.as_ref())
                     .flat_map(|t| t.junctions.iter().cloned()),
             )
@@ -453,7 +596,7 @@ impl EguiDockWorkspace {
             .filter(|splitter| Some(splitter.id) != nearest_id)
             .chain(nearest)
         {
-            let id = self.widget_id(("splitter", surface, floating_owner, splitter.id));
+            let id = self.widget_id(("splitter", ui.layer_id(), floating_owner, splitter.id));
             let response =
                 (allows_interaction && splitter.operable && !self.gesture.blocks_widgets())
                     .then(|| {
@@ -519,7 +662,7 @@ impl EguiDockWorkspace {
                         cursor: splitter_cursor(target.axis),
                         divider: Some(self.widget_id((
                             "splitter",
-                            surface,
+                            ui.layer_id(),
                             floating_owner,
                             target.id,
                         ))),
@@ -535,7 +678,7 @@ impl EguiDockWorkspace {
                 continue;
             }
             let r = to_egui_rect(junction.hit_bounds, avail);
-            let id = self.widget_id(("junction", surface, floating_owner, &junction.id));
+            let id = self.widget_id(("junction", ui.layer_id(), floating_owner, &junction.id));
             let response = (allows_interaction && !self.gesture.blocks_widgets())
                 .then(|| ui.interact(r, id, Sense::click_and_drag()))
                 .filter(|_| !occluded);

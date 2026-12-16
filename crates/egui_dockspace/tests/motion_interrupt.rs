@@ -15,8 +15,8 @@ use dockspace::{
     DockPolicy, DockRoot, DockSide, DockSurface, DragSource, DropZone, EdgeDockSpec, FloatingId,
     FloatingSpec, GuideClusterScope, ItemId, LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT,
     MAIN_SURFACE, MotionMode, MotionPreference, MotionSettings, NodeId, PaneSizing, RootId,
-    SolvedEdgeDock, SolvedFloating, SolvedTabs, SurfaceId, SurfaceKind, SurfaceLayout, TabKey,
-    Transition, ZoomTarget,
+    SolvedEdgeDock, SolvedFloating, SolvedTabs, SurfaceHitOwner, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabKey, Transition, ZoomTarget,
 };
 use dockspace_chrome::{SolvedTabStrip, TabStripHit};
 use egui::{
@@ -468,7 +468,7 @@ impl Harness {
     fn hit_point(
         &self,
         bounds: LogicalRect,
-        owner: Option<FloatingId>,
+        owner: Option<SurfaceHitOwner>,
         accepts: impl Fn(LogicalPoint) -> bool,
     ) -> Option<Pos2> {
         let visible = rect(bounds, self.origin).intersect(self.screen);
@@ -493,17 +493,11 @@ impl Harness {
                     continue;
                 }
                 let logical = self.local(point);
-                let top = self
-                    .layout()
-                    .contained
-                    .iter()
-                    .rev()
-                    .find(|floating| {
-                        self.ws.dockspace().active_drag_source()
-                            != Some(DragSource::Floating(floating.id))
-                            && floating.clip_bounds.contains(logical)
-                    })
-                    .map(|floating| floating.id);
+                let top = support::elevated_at(
+                    self.layout(),
+                    self.ws.dockspace().active_drag_source(),
+                    logical,
+                );
                 if top == owner && accepts(logical) {
                     return Some(point);
                 }
@@ -516,12 +510,7 @@ impl Harness {
         self.layout()
             .all_tabs()
             .flat_map(|tabs| {
-                let owner = self
-                    .layout()
-                    .contained
-                    .iter()
-                    .find(|floating| floating.root == tabs.root)
-                    .map(|floating| floating.id);
+                let owner = support::elevated_owner(self.layout(), tabs.root);
                 self.ws
                     .last_tab_strip(MAIN_SURFACE, tabs.node)
                     .into_iter()
@@ -555,14 +544,18 @@ impl Harness {
             .all_panes()
             .find(|pane| pane.item == item)
             .expect("visible pane");
-        self.hit_point(pane.clip_bounds, None, |_| true)
-            .expect("exposed pane body")
+        self.hit_point(
+            pane.clip_bounds,
+            support::elevated_owner(self.layout(), pane.root),
+            |_| true,
+        )
+        .expect("exposed pane body")
     }
 
     fn title_grab(&self, id: FloatingId) -> Pos2 {
         let grip = support::floating_title_grip(self.floating(id), self.ws.direction())
             .expect("visible floating titlebar");
-        self.hit_point(grip, Some(id), |_| true)
+        self.hit_point(grip, Some(SurfaceHitOwner::Floating(id)), |_| true)
             .expect("exposed floating titlebar label")
     }
 
@@ -570,17 +563,16 @@ impl Harness {
         let edge = self.edge(side);
         let hit = if edge.open {
             let tabs = edge.tree.as_ref()?.tabs.first()?;
-            let header = tabs.header_bounds?;
-            let strip = self.strip(tabs.node);
-            let x = match strip.direction {
-                LayoutDirection::Ltr => strip.header_bounds.max().x(),
-                LayoutDirection::Rtl => strip.header_bounds.x() - 20.0,
-            };
-            bounds(x, header.y(), 20.0, header.height())
+            self.strip(tabs.node)
+                .action_bounds(dockspace_chrome::HeaderActionId::CollapseDrawer)?
         } else {
             edge.collapsed_strip_bounds?
         };
-        self.hit_point(hit, None, |_| true)
+        self.hit_point(
+            hit,
+            support::elevated_owner(self.layout(), edge.root),
+            |_| true,
+        )
     }
 
     fn toggle_drawer(&mut self, side: DockSide) {
@@ -851,7 +843,8 @@ fn assert_strip(strip: &SolvedTabStrip) {
             .chain(strip.overflow_menu)
             .chain(strip.scroll_backward)
             .chain(strip.scroll_forward)
-            .chain(strip.trailing_space),
+            .chain(strip.trailing_space)
+            .chain(strip.trailing_actions.iter().map(|action| action.bounds)),
     );
     for tab in &strip.tabs {
         assert_rects(

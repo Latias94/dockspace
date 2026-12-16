@@ -5,8 +5,8 @@ use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use crate::style::EguiDockStyle;
 use dockspace::{
-    Axis, DockSide, DropGuideButton, GuideClusterScope, LayoutDirection, LogicalPoint, LogicalRect,
-    SolvedOverlay, SurfaceLayout,
+    Axis, DockSide, DragHoverState, DropGuideButton, GuideClusterScope, LayoutDirection,
+    LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner, SurfaceLayout,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
@@ -18,6 +18,8 @@ pub(super) const ACTION_BUTTON_WIDTH: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ActionIcon {
+    Pin,
+    Unpin,
     Float,
     PopOut,
     Zoom,
@@ -44,6 +46,14 @@ pub(super) enum ActionIcon {
 }
 
 impl ActionIcon {
+    pub(super) const fn drawer_mode(island: bool) -> (Self, &'static str) {
+        if island {
+            (Self::Pin, "Dock to Edge")
+        } else {
+            (Self::Unpin, "Float as Island")
+        }
+    }
+
     pub(super) const fn panel(side: DockSide, open: bool) -> Self {
         match (side, open) {
             (DockSide::Left, false) => Self::PanelLeftClose,
@@ -77,9 +87,20 @@ impl EguiDockWorkspace {
             ))
             .with_clip_rect(clip);
 
-        let target_painter = |floating| match floating {
-            None => Some(ui.painter_at(clip)),
-            Some(target) => solved
+        let target_painter = |owner| match owner {
+            None | Some(SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_)) => {
+                Some(ui.painter_at(clip))
+            }
+            Some(SurfaceHitOwner::IslandEdge(root)) => solved
+                .edge_docks
+                .iter()
+                .find(|dock| dock.root == root)
+                .map(|dock| {
+                    ui.ctx()
+                        .layer_painter(self.island_layer(surface, dock.side, ui.layer_id()))
+                        .with_clip_rect(to_egui_rect(dock.bounds, avail).intersect(clip))
+                }),
+            Some(SurfaceHitOwner::Floating(target)) => solved
                 .contained
                 .iter()
                 .enumerate()
@@ -90,7 +111,7 @@ impl EguiDockWorkspace {
                         .with_clip_rect(to_egui_rect(frame.clip_bounds, avail).intersect(clip))
                 }),
         };
-        let preview_painter = target_painter(overlay.target_floating);
+        let preview_painter = target_painter(overlay.target_owner);
         if let Some(preview) = overlay.drop_preview
             && let Some(preview_painter) = preview_painter.as_ref()
         {
@@ -140,18 +161,33 @@ impl EguiDockWorkspace {
                 Gesture::Drag { title, .. } if !title.is_empty() => title.as_str(),
                 _ => "Floating Panel",
             };
-            paint_float_preview(&painter, to_egui_rect(float_bounds, avail), title, style);
+            paint_float_preview(
+                &painter.with_clip_rect(to_egui_rect(solved.padded_bounds, avail)),
+                to_egui_rect(float_bounds, avail),
+                title,
+                style,
+            );
         }
 
         for cluster in &overlay.guide_clusters {
-            let floating = cluster.root.and_then(|root| {
-                solved
-                    .contained
-                    .iter()
-                    .find(|frame| frame.root == root)
-                    .map(|frame| frame.id)
-            });
-            let Some(guide_painter) = target_painter(floating) else {
+            let owner = cluster
+                .root
+                .and_then(|root| {
+                    solved
+                        .contained
+                        .iter()
+                        .find(|frame| frame.root == root)
+                        .map(|frame| SurfaceHitOwner::Floating(frame.id))
+                        .or_else(|| {
+                            solved
+                                .edge_docks
+                                .iter()
+                                .find(|dock| dock.root == root && dock.is_island())
+                                .map(|dock| SurfaceHitOwner::IslandEdge(dock.root))
+                        })
+                })
+                .or(overlay.target_owner);
+            let Some(guide_painter) = target_painter(owner) else {
                 continue;
             };
             if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
@@ -178,11 +214,47 @@ impl EguiDockWorkspace {
                 paint_guide_button(&guide_painter, avail, btn, cluster.scope, style);
             }
         }
-        if let Gesture::Drag { title, .. } = &self.gesture
+    }
+
+    // A rejected sample may have no overlay at all (for example, over another window).
+    pub(super) fn render_drag_feedback(
+        &self,
+        solved: &SurfaceLayout,
+        avail: Rect,
+        ui: &Ui,
+        style: &EguiDockStyle,
+    ) {
+        if let Gesture::Drag {
+            title,
+            surface: source_surface,
+            ..
+        } = &self.gesture
             && let Some(source) = self.dockspace.active_drag_source()
-            && let Some(pointer) = ui.ctx().input(|input| input.pointer.latest_pos())
-            && self.dock_point(surface, pointer, ui.ctx()).is_some()
+            && let Some(state) = self.dockspace.active_drag_hover_state()
+            && (*source_surface == solved.surface || solved.overlay.is_some())
         {
+            let ctx = ui.ctx();
+            let cursor = match state {
+                DragHoverState::OwnChrome => CursorIcon::Default,
+                DragHoverState::PolicyRejected | DragHoverState::ForeignWindow => {
+                    CursorIcon::NoDrop
+                }
+                DragHoverState::OutsideWorkspace | DragHoverState::Target => CursorIcon::Grabbing,
+            };
+            ctx.set_cursor_icon(cursor);
+            let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else {
+                return;
+            };
+            let clip = avail.intersect(ui.clip_rect());
+            if !clip.is_positive() || state == DragHoverState::OwnChrome {
+                return;
+            }
+            let pill = ctx
+                .layer_painter(LayerId::new(
+                    Order::Tooltip,
+                    self.widget_id(("overlay", solved.surface)),
+                ))
+                .with_clip_rect(clip);
             let shift = ui.ctx().input(|input| input.modifiers.shift);
             let float_mode = self.docking_with_shift != shift;
             let can_float = self.dockspace.can_float(source).is_ok();
@@ -191,10 +263,16 @@ impl EguiDockWorkspace {
             } else {
                 "Release Shift to dock"
             };
-            if overlay.drop_allowed {
-                let hint = if float_mode {
+            if state == DragHoverState::Target {
+                let hint = if self.provisional.as_ref().is_some_and(|p| p.visible) {
+                    "Tear off to a new window".to_owned()
+                } else if float_mode {
                     format!("Floating · {dock_hint}")
-                } else if overlay.floating_preview.is_some() {
+                } else if solved
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|o| o.floating_preview.is_some())
+                {
                     "Floating · Move onto a dock target to dock".to_owned()
                 } else if can_float {
                     if self.docking_with_shift {
@@ -207,7 +285,7 @@ impl EguiDockWorkspace {
                     "Docking".to_owned()
                 };
                 paint_drag_pill(
-                    &painter,
+                    &pill,
                     clip,
                     pointer,
                     &format!("{title} · {hint}"),
@@ -215,13 +293,23 @@ impl EguiDockWorkspace {
                     style,
                 );
             } else {
-                ui.ctx().set_cursor_icon(CursorIcon::NoDrop);
-                let hint = if float_mode && !can_float {
-                    format!("Cannot float · {dock_hint}")
-                } else {
-                    "Drop not allowed".to_owned()
+                let hint = match state {
+                    DragHoverState::OutsideWorkspace => "Outside workspace".to_owned(),
+                    DragHoverState::ForeignWindow => "Over another window".to_owned(),
+                    DragHoverState::PolicyRejected if float_mode && !can_float => {
+                        format!("Cannot float · {dock_hint}")
+                    }
+                    DragHoverState::PolicyRejected => "Drop rejected by policy".to_owned(),
+                    _ => return,
                 };
-                paint_drag_pill(&painter, clip, pointer, &hint, true, style);
+                paint_drag_pill(
+                    &pill,
+                    clip,
+                    pointer,
+                    &hint,
+                    cursor == CursorIcon::NoDrop,
+                    style,
+                );
             }
         }
     }
@@ -275,15 +363,14 @@ pub(super) fn paint_divider(
     highlight: Option<f32>,
     style: &EguiDockStyle,
 ) {
-    let (length, size) = match axis {
-        Axis::Horizontal => (rect.height(), Vec2::new(1.0, rect.height())),
-        Axis::Vertical => (rect.width(), Vec2::new(rect.width(), 1.0)),
+    if !rect.is_positive() {
+        return;
+    }
+    let length = match axis {
+        Axis::Horizontal => rect.height(),
+        Axis::Vertical => rect.width(),
     };
-    painter.rect_filled(
-        Rect::from_center_size(rect.center(), size),
-        CornerRadius::ZERO,
-        style.border_color,
-    );
+    painter.rect_filled(rect, CornerRadius::ZERO, style.border_color);
     if let Some(extent) = highlight {
         let extent = extent.min(length);
         let size = match axis {
@@ -311,7 +398,7 @@ pub(super) fn paint_edge_strip(
     } else {
         style.collapsed_strip_bg
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, background);
+    painter.rect_filled(rect, style.container_corner_radius, background);
     let edge = match side {
         DockSide::Left => [rect.right_top(), rect.right_bottom()],
         DockSide::Right => [rect.left_top(), rect.left_bottom()],
@@ -454,7 +541,10 @@ fn paint_drag_pill(
     } else {
         cursor.y - size.y - 8.0
     };
-    let rect = Rect::from_min_size(Pos2::new(x, y.max(clip.min.y)), size);
+    let rect = Rect::from_min_size(
+        Pos2::new(x, y.min(clip.max.y - size.y).max(clip.min.y)),
+        size,
+    );
     let border = if invalid {
         style.dirty_indicator_color
     } else {
@@ -659,6 +749,25 @@ fn paint_panel_icon(painter: &Painter, center: Pos2, side: DockSide, open: bool,
 pub(super) fn paint_action_icon(painter: &Painter, c: Pos2, icon: ActionIcon, color: Color32) {
     let s = Stroke::new(1.3, color);
     match icon {
+        ActionIcon::Pin | ActionIcon::Unpin => {
+            let axis = if icon == ActionIcon::Pin {
+                Vec2::Y
+            } else {
+                Vec2::new(-0.6, 0.8)
+            };
+            let across = axis.rot90();
+            let top = c - axis * 5.0;
+            let base = c + axis;
+            painter.line_segment([top - across * 3.0, top + across * 3.0], s);
+            for side in [-1.0, 1.0] {
+                painter.line_segment(
+                    [top + across * (side * 2.0), base + across * (side * 3.0)],
+                    s,
+                );
+            }
+            painter.line_segment([base - across * 4.0, base + across * 4.0], s);
+            painter.line_segment([base, base + axis * 5.0], s);
+        }
         ActionIcon::Close => {
             let d = 3.5;
             painter.line_segment(

@@ -6,17 +6,17 @@ use super::focus::{allows_workspace_interaction, paint_keyboard_accent};
 use super::gestures::{Gesture, pointer_click, pointer_press};
 use super::menus::TabContextMenuState;
 use super::paint::{
-    ACTION_BUTTON_WIDTH, ActionIcon, action_button, paint_action_icon, press_or_keyboard_button,
-    to_egui_rect, to_local_point, top_corners,
+    ACTION_BUTTON_WIDTH, ActionIcon, paint_action_icon, press_or_keyboard_button, to_egui_rect,
+    to_local_point, top_corners,
 };
 use super::surface::PresentedPress;
 use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 use dockspace::{
-    DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedTabs, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabKey, ZoomTarget,
+    DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedEdgeDock, SolvedTabs,
+    SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
-use dockspace_chrome::{SolvedTabStrip, TabStripHit};
+use dockspace_chrome::{HeaderActionId, HeaderActionSlot, SolvedTabStrip, TabStripHit};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Pos2, Rect,
     Sense, Ui, UiBuilder, Vec2,
@@ -43,53 +43,17 @@ pub(super) struct TabClick {
     time: f64,
 }
 
+struct DrawerActions {
+    side: DockSide,
+    physical_side: DockSide,
+    island: bool,
+}
+
 pub(super) struct TabBar {
     pub(super) strip: SolvedTabStrip,
     labels: BTreeMap<TabKey, String>,
-    actions: TabBarActions,
-}
-
-#[derive(Clone, Copy)]
-struct TabBarActions {
-    collapse: Option<(DockSide, DockSide)>,
-    dock_back: bool,
-    float: bool,
-    pop_out: bool,
+    drawer: Option<DrawerActions>,
     zoom: Option<ActionIcon>,
-    menu: bool,
-}
-
-impl TabBarActions {
-    fn width(self) -> f64 {
-        let count = usize::from(self.collapse.is_some())
-            + usize::from(self.dock_back)
-            + usize::from(self.float)
-            + usize::from(self.pop_out)
-            + usize::from(self.zoom.is_some())
-            + usize::from(self.menu);
-        count as f64 * f64::from(ACTION_BUTTON_WIDTH)
-    }
-
-    fn fit(mut self, header: LogicalRect) -> Self {
-        let room = (header.width() - 40.0).max(f64::from(ACTION_BUTTON_WIDTH));
-        if self.width() > room {
-            self.pop_out = false;
-        }
-        if self.width() > room {
-            self.float = false;
-        }
-        if self.width() > room {
-            self.zoom = None;
-        }
-        if self.width() > room {
-            self.dock_back = false;
-        }
-        if self.width() > room {
-            self.collapse = None;
-        }
-        self.menu &= header.width() >= f64::from(ACTION_BUTTON_WIDTH);
-        self
-    }
 }
 
 impl EguiDockWorkspace {
@@ -99,7 +63,7 @@ impl EguiDockWorkspace {
         surface: SurfaceId,
         tabs: &SolvedTabs,
         header_logical: LogicalRect,
-        collapsible_edge: Option<(DockSide, DockSide)>,
+        edge: Option<&SolvedEdgeDock>,
         ui: &Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
@@ -108,42 +72,43 @@ impl EguiDockWorkspace {
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
         let floating = self.dockspace.floating_id_for_root(surface, tabs.root);
         let source = tabs.selected.map(|key| tab_source(tabs.node, key));
-        let actions = TabBarActions {
-            collapse: collapsible_edge.filter(|_| !policy.locked),
-            dock_back: is_pop_out_surface
-                && floating.is_none()
-                && self.dockspace.can_dock_back(surface).is_ok(),
-            float: style.show_inline_float_buttons
-                && floating.is_none()
-                && source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
-            pop_out: style.show_inline_float_buttons
-                && floating.is_none()
-                && source.is_some_and(|source| self.can_pop_out_from(surface, source)),
-            zoom: self.zoom_action(surface, tabs, tabs.selected, viewer),
-            menu: tabs.selected.is_some(),
-        }
-        .fit(header_logical);
-        let action_w = actions.width();
-        let strip_logical = if action_w > 0.0 {
-            match self.direction {
-                LayoutDirection::Ltr => LogicalRect::new(
-                    header_logical.x(),
-                    header_logical.y(),
-                    header_logical.width() - action_w,
-                    header_logical.height(),
-                )
-                .unwrap_or(header_logical),
-                LayoutDirection::Rtl => LogicalRect::new(
-                    header_logical.x() + action_w,
-                    header_logical.y(),
-                    header_logical.width() - action_w,
-                    header_logical.height(),
-                )
-                .unwrap_or(header_logical),
-            }
-        } else {
-            header_logical
+        let drawer = edge.filter(|_| !policy.locked);
+        let zoom = self.zoom_action(surface, tabs, tabs.selected, viewer);
+        let mut actions = Vec::with_capacity(7);
+        let mut add = |id, priority| {
+            actions.push(HeaderActionSlot::new(
+                id,
+                f64::from(ACTION_BUTTON_WIDTH),
+                priority,
+            ));
         };
+        if drawer.is_some_and(|dock| dock.collapsible) {
+            add(HeaderActionId::CollapseDrawer, 90);
+        }
+        if drawer.is_some() {
+            add(HeaderActionId::Pin, 80);
+        }
+        if is_pop_out_surface && floating.is_none() && self.dockspace.can_dock_back(surface).is_ok()
+        {
+            add(HeaderActionId::DockBack, 70);
+        }
+        if style.show_inline_float_buttons
+            && floating.is_none()
+            && let Some(source) = source
+        {
+            if self.dockspace.can_float(source).is_ok() {
+                add(HeaderActionId::Float, 20);
+            }
+            if self.can_pop_out_from(surface, source) {
+                add(HeaderActionId::PopOut, 10);
+            }
+        }
+        if zoom.is_some() {
+            add(HeaderActionId::Zoom, 50);
+        }
+        if tabs.selected.is_some() {
+            add(HeaderActionId::PaneMenu, u8::MAX);
+        }
 
         let font_id = FontId::proportional(13.0);
         let mut labels: BTreeMap<TabKey, String> = BTreeMap::new();
@@ -164,12 +129,14 @@ impl EguiDockWorkspace {
             .copied()
             .unwrap_or(0.0);
         let solve_strip = |offset| {
-            SolvedTabStrip::solve(
-                strip_logical,
+            SolvedTabStrip::solve_with_actions(
+                header_logical,
                 &tabs.members,
                 offset,
                 self.direction,
                 style.tab_strip,
+                &[],
+                &actions,
                 |m| self.can_close_scope(tab_close_scope(m.key), viewer),
                 |m| {
                     let text = labels.get(&m.key).map_or("", String::as_str);
@@ -189,7 +156,9 @@ impl EguiDockWorkspace {
             )
         };
         let mut strip = solve_strip(scroll_offset);
-        if let Some(&key) = self.pending_tab_reveals.get(&(surface, tabs.node)) {
+        if strip.viewport.width() > 0.0
+            && let Some(&key) = self.pending_tab_reveals.get(&(surface, tabs.node))
+        {
             let offset = strip.ensure_tab_visible(key);
             if (offset - strip.scroll_offset).abs() > 0.01 {
                 strip = solve_strip(offset);
@@ -198,7 +167,12 @@ impl EguiDockWorkspace {
         TabBar {
             strip,
             labels,
-            actions,
+            drawer: drawer.map(|dock| DrawerActions {
+                side: dock.side,
+                physical_side: dock.physical_side,
+                island: dock.is_island(),
+            }),
+            zoom,
         }
     }
 
@@ -216,11 +190,7 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) {
-        let TabBar {
-            strip,
-            labels,
-            actions,
-        } = bar;
+        let TabBar { strip, labels, .. } = bar;
         let header_rect = to_egui_rect(header_logical, avail);
         let painter = ui.painter_at(header_rect.intersect(ui.clip_rect()));
         let radius = if tabs.is_floating {
@@ -456,7 +426,28 @@ impl EguiDockWorkspace {
             LayoutDirection::Ltr => (ActionIcon::ChevronLeft, ActionIcon::ChevronRight),
             LayoutDirection::Rtl => (ActionIcon::ChevronRight, ActionIcon::ChevronLeft),
         };
-        let interactive = allows_workspace_interaction(ui) && !self.gesture.blocks_widgets();
+        let interactive =
+            !occluded && allows_workspace_interaction(ui) && !self.gesture.blocks_widgets();
+        // egui rectangles include their right edge. Use the strip's half-open hit
+        // result so adjacent controls cannot both handle a boundary press.
+        let pressed_hit = presented_press.map_or_else(
+            || {
+                pointer_press(ui.ctx(), PointerButton::Primary).map(|pos| {
+                    (ui.clip_rect().contains(pos)
+                        && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()))
+                    .then(|| strip.hit_test(to_local_point(pos, avail)))
+                    .flatten()
+                })
+            },
+            |press| {
+                Some(
+                    press
+                        .tab_hit
+                        .filter(|(node, _)| *node == tabs.node)
+                        .map(|(_, hit)| hit),
+                )
+            },
+        );
         for (opt_rect, hit_kind, icon, label, enabled) in [
             (
                 strip.scroll_backward,
@@ -482,7 +473,7 @@ impl EguiDockWorkspace {
         ] {
             if let Some(btn_logical) = opt_rect {
                 let r = to_egui_rect(btn_logical, avail);
-                let id = self.widget_id(("strip_control", surface, tabs.node, tabs.is_floating));
+                let id = self.widget_id(("strip_control", ui.layer_id(), tabs.node));
                 if press_or_keyboard_button(
                     ui,
                     r,
@@ -490,7 +481,7 @@ impl EguiDockWorkspace {
                     icon,
                     label,
                     interactive && enabled,
-                    presented_press.map(|press| press.tab_hit == Some((tabs.node, hit_kind))),
+                    pressed_hit.map(|hit| hit == Some(hit_kind)),
                     style,
                 ) {
                     match hit_kind {
@@ -520,7 +511,7 @@ impl EguiDockWorkspace {
             if trailing_rect.width() >= 20.0 {
                 let mut trailing_ui = ui.new_child(
                     UiBuilder::new()
-                        .id_salt(self.widget_id(("tab_trailing", tabs.node)))
+                        .id_salt(self.widget_id(("tab_trailing", ui.layer_id(), tabs.node)))
                         .max_rect(trailing_rect)
                         .layout(match self.direction {
                             LayoutDirection::Ltr => Layout::left_to_right(egui::Align::Center),
@@ -546,92 +537,67 @@ impl EguiDockWorkspace {
             self.used_tab_suffixes.remove(&strip_key);
         }
 
-        let action_w = actions.width() as f32;
-        if action_w > 0.0 {
-            let actions_id = self.widget_id(("tab_actions", surface, tabs.node, tabs.is_floating));
-            let mut cursor_x = match self.direction {
-                LayoutDirection::Ltr => header_rect.max.x - action_w,
-                LayoutDirection::Rtl => header_rect.min.x + action_w,
+        for action in &strip.trailing_actions {
+            let (icon, tooltip) = match action.id {
+                HeaderActionId::CollapseDrawer => (
+                    ActionIcon::panel(bar.drawer.as_ref().unwrap().physical_side, false),
+                    "Collapse drawer",
+                ),
+                HeaderActionId::Pin => ActionIcon::drawer_mode(bar.drawer.as_ref().unwrap().island),
+                HeaderActionId::DockBack => {
+                    (ActionIcon::DockBack, "Dock window back into main workspace")
+                }
+                HeaderActionId::Float => (ActionIcon::Float, "Float active tab in window"),
+                HeaderActionId::PopOut => (ActionIcon::PopOut, "Pop out active tab to OS window"),
+                HeaderActionId::Zoom if bar.zoom == Some(ActionIcon::Unzoom) => {
+                    (ActionIcon::Unzoom, "Restore container")
+                }
+                HeaderActionId::Zoom => (ActionIcon::Zoom, "Zoom container"),
+                HeaderActionId::PaneMenu => (ActionIcon::Ellipsis, "Panel actions"),
+                HeaderActionId::Custom(_) => continue,
             };
-            let mut next_btn = |icon: ActionIcon, tooltip: &str| -> Option<Rect> {
-                let x = match strip.direction {
-                    LayoutDirection::Ltr => {
-                        cursor_x += ACTION_BUTTON_WIDTH;
-                        cursor_x - ACTION_BUTTON_WIDTH
+            let rect = to_egui_rect(action.bounds, avail);
+            let id = self.widget_id(("tab_actions", ui.layer_id(), tabs.node, action.id));
+            let hit = TabStripHit::Action(action.id);
+            let pressed = pressed_hit.map(|pressed| pressed == Some(hit));
+            if !press_or_keyboard_button(ui, rect, id, icon, tooltip, interactive, pressed, style) {
+                continue;
+            }
+            match action.id {
+                HeaderActionId::CollapseDrawer => {
+                    let _ = self
+                        .dockspace
+                        .toggle_edge_dock(surface, bar.drawer.as_ref().unwrap().side);
+                }
+                HeaderActionId::Pin => {
+                    let _ = self
+                        .dockspace
+                        .toggle_edge_dock_mode(surface, bar.drawer.as_ref().unwrap().side);
+                }
+                HeaderActionId::DockBack => {
+                    let _ = self.dock_surface_back(surface);
+                }
+                HeaderActionId::Float | HeaderActionId::PopOut => {
+                    if let Some(key) = tabs.selected {
+                        let title = labels.get(&key).cloned().unwrap_or_default();
+                        let source = tab_source(tabs.node, key);
+                        if action.id == HeaderActionId::Float {
+                            self.float_tab(surface, source, title);
+                        } else {
+                            let _ = self.dockspace.pop_out(source, None, Some(title));
+                        }
                     }
-                    LayoutDirection::Rtl => {
-                        cursor_x -= ACTION_BUTTON_WIDTH;
-                        cursor_x
+                }
+                HeaderActionId::Zoom => self.toggle_zoom(surface, tabs.node, icon),
+                HeaderActionId::PaneMenu => {
+                    if let Some(key) = tabs.selected {
+                        self.toggle_panel_actions(surface, tabs.node, key, None, rect, ui.ctx());
                     }
-                };
-                let rect = Rect::from_min_size(
-                    Pos2::new(x, header_rect.min.y),
-                    Vec2::new(ACTION_BUTTON_WIDTH, header_rect.height()),
-                );
-                let activated = if icon == ActionIcon::Ellipsis {
-                    press_or_keyboard_button(
-                        ui,
-                        rect,
-                        actions_id,
-                        icon,
-                        tooltip,
-                        interactive,
-                        presented_press.map(|press| press.panel_menu == Some(tabs.node)),
-                        style,
-                    )
-                } else {
-                    action_button(ui, rect, actions_id, icon, tooltip, interactive, style)
-                };
-                activated.then_some(rect)
-            };
-
-            if let Some((logical_side, physical_side)) = actions.collapse
-                && next_btn(ActionIcon::panel(physical_side, false), "Collapse drawer").is_some()
-            {
-                let _ = self.dockspace.toggle_edge_dock(surface, logical_side);
-                self.drain_core_outputs();
+                }
+                HeaderActionId::Custom(_) => {}
             }
-            if actions.dock_back
-                && next_btn(ActionIcon::DockBack, "Dock window back into main workspace").is_some()
-            {
-                let _ = self.dock_surface_back(surface);
-            }
-            if actions.float
-                && next_btn(ActionIcon::Float, "Float active tab in window").is_some()
-                && let Some(key) = tabs.selected
-            {
-                let title = labels.get(&key).cloned().unwrap_or_default();
-                self.float_tab(surface, tab_source(tabs.node, key), title);
-            }
-            if actions.pop_out
-                && next_btn(ActionIcon::PopOut, "Pop out active tab to OS window").is_some()
-                && let Some(key) = tabs.selected
-            {
-                let title = labels.get(&key).cloned().unwrap_or_default();
-                let _ = self
-                    .dockspace
-                    .pop_out(tab_source(tabs.node, key), None, Some(title));
-                self.drain_core_outputs();
-            }
-            if let Some(icon) = actions.zoom
-                && next_btn(
-                    icon,
-                    if icon == ActionIcon::Unzoom {
-                        "Restore container"
-                    } else {
-                        "Zoom container"
-                    },
-                )
-                .is_some()
-            {
-                self.toggle_zoom(surface, tabs.node, icon);
-            }
-            if actions.menu
-                && let Some(rect) = next_btn(ActionIcon::Ellipsis, "Panel actions")
-                && let Some(key) = tabs.selected
-            {
-                self.toggle_panel_actions(surface, tabs.node, key, None, rect, ui.ctx());
-            }
+            self.drain_core_outputs();
+            return;
         }
 
         // Tab strip pointer interactions (wheel scroll, click, middle-click close, right-click menu, drag arm).
@@ -664,8 +630,7 @@ impl EguiDockWorkspace {
         // A middle click owns the tab it pressed, even if a spring moves the tab
         // away from the pointer before egui reports the click on release.
         if interactive {
-            if !occluded
-                && let Some(pos) = pointer_press(ui.ctx(), PointerButton::Middle)
+            if let Some(pos) = pointer_press(ui.ctx(), PointerButton::Middle)
                 && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) =
                     hit_on_press(pos)
             {
@@ -693,11 +658,13 @@ impl EguiDockWorkspace {
                 return;
             }
         }
-        if occluded || !interactive {
+        if !interactive {
             return;
         }
 
-        if hover_hit.is_some() && strip.max_scroll_offset > 0.0 {
+        if hover_hit.is_some_and(|hit| !matches!(hit, TabStripHit::Action(_)))
+            && strip.max_scroll_offset > 0.0
+        {
             let wheel_delta = ui.ctx().input(|i| {
                 let d = i.smooth_scroll_delta;
                 if d.x.abs() > d.y.abs() { d.x } else { d.y }
@@ -716,6 +683,7 @@ impl EguiDockWorkspace {
                 TabStripHit::ScrollBackward
                     | TabStripHit::ScrollForward
                     | TabStripHit::OverflowMenu
+                    | TabStripHit::Action(_)
             )
         {
             self.dismiss_context_menu(ui.ctx());
@@ -914,15 +882,14 @@ impl EguiDockWorkspace {
     }
 }
 
-pub(super) fn collapsible_drawer(
-    layout: &SurfaceLayout,
+pub(super) fn drawer_for_tabs<'a>(
+    layout: &'a SurfaceLayout,
     tabs: &SolvedTabs,
-) -> Option<(DockSide, DockSide)> {
+) -> Option<&'a SolvedEdgeDock> {
     layout
         .edge_docks
         .iter()
-        .find(|dock| dock.root == tabs.root && dock.open && dock.collapsible)
-        .map(|dock| (dock.side, dock.physical_side))
+        .find(|dock| dock.root == tabs.root && dock.open)
 }
 
 pub(super) fn tab_source(tabs: NodeId, key: TabKey) -> DragSource {

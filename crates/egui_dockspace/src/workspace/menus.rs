@@ -3,8 +3,8 @@
 use super::EguiDockWorkspace;
 use super::close::tab_close_scope;
 use super::gestures::any_pointer_press;
-use super::paint::{ActionIcon, logical_bounds, paint_action_icon, to_egui_rect};
-use super::tab_bar::{collapsible_drawer, tab_source};
+use super::paint::{ActionIcon, paint_action_icon, to_egui_rect, to_local_point};
+use super::tab_bar::{drawer_for_tabs, tab_source};
 use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 use dockspace::{
@@ -80,6 +80,7 @@ enum PanelAction {
     PopOut,
     DockBack(Option<FloatingId>),
     CollapseDrawer(DockSide, DockSide),
+    ToggleMode(DockSide, bool),
     Close,
     CloseTabs(CloseTabs),
 }
@@ -96,6 +97,10 @@ impl PanelAction {
             Self::DockBack(_) => ("Dock Back", Some(ActionIcon::DockBack)),
             Self::CollapseDrawer(_, physical) => {
                 ("Collapse drawer", Some(ActionIcon::panel(physical, false)))
+            }
+            Self::ToggleMode(_, island) => {
+                let (icon, label) = ActionIcon::drawer_mode(island);
+                (label, Some(icon))
             }
             Self::Close => ("Close", Some(ActionIcon::Close)),
             Self::CloseTabs(CloseTabs::Others) => ("Close Other Tabs", None),
@@ -129,10 +134,20 @@ impl EguiDockWorkspace {
             self.dismiss_overflow_menu(ctx);
             return;
         };
+        let visible = avail.intersect(ui.clip_rect());
+        if !visible.is_positive() {
+            self.dismiss_overflow_menu(ctx);
+            return;
+        }
+        let plane = LogicalRect::from_min_max(
+            to_local_point(visible.min, avail),
+            to_local_point(visible.max, avail),
+        )
+        .expect("visible popup plane");
         let solve_menu = |offset| {
             SolvedPopupMenu::solve_in_direction(
                 state.anchor,
-                logical_bounds(avail),
+                plane,
                 &tabs.members,
                 26.0,
                 220.0,
@@ -231,7 +246,8 @@ impl EguiDockWorkspace {
                     };
                     let rect = to_egui_rect(row.bounds, avail);
                     let visible = to_egui_rect(vis, avail);
-                    let can_close = self.can_close_scope(tab_close_scope(row.key), viewer);
+                    let can_close = visible.width() >= 48.0
+                        && self.can_close_scope(tab_close_scope(row.key), viewer);
                     let close_rect = Rect::from_min_max(
                         Pos2::new((rect.max.x - 24.0).max(rect.min.x), rect.min.y),
                         rect.max,
@@ -265,7 +281,7 @@ impl EguiDockWorkspace {
                             style.tab_bar_bg,
                         );
                     }
-                    if row.selected {
+                    if row.selected && rect.width() >= 48.0 {
                         paint_action_icon(
                             &row_painter,
                             Pos2::new(rect.min.x + 13.0, rect.center().y),
@@ -276,7 +292,10 @@ impl EguiDockWorkspace {
                     row_painter
                         .with_clip_rect(body.shrink2(Vec2::new(4.0, 0.0)))
                         .text(
-                            Pos2::new(rect.min.x + 26.0, rect.center().y),
+                            Pos2::new(
+                                rect.min.x + if rect.width() >= 48.0 { 26.0 } else { 4.0 },
+                                rect.center().y,
+                            ),
                             Align2::LEFT_CENTER,
                             &label,
                             FontId::proportional(13.0),
@@ -407,13 +426,17 @@ impl EguiDockWorkspace {
         } else {
             None
         };
+        let drawer = tabs
+            .and_then(|tabs| drawer_for_tabs(solved, tabs))
+            .filter(|_| !policy.locked);
         let layout_actions = [
             can_split.then_some(PanelAction::SplitRight),
             can_split.then_some(PanelAction::SplitDown),
             zoom.map(PanelAction::Zoom),
-            tabs.and_then(|tabs| collapsible_drawer(solved, tabs))
-                .filter(|_| !policy.locked)
-                .map(|(side, physical)| PanelAction::CollapseDrawer(side, physical)),
+            drawer
+                .filter(|dock| dock.collapsible)
+                .map(|dock| PanelAction::CollapseDrawer(dock.side, dock.physical_side)),
+            drawer.map(|dock| PanelAction::ToggleMode(dock.side, dock.is_island())),
         ];
         let window_actions = [
             (floating.is_none() && self.dockspace.can_float(source).is_ok())
@@ -567,6 +590,9 @@ impl EguiDockWorkspace {
                 }
                 PanelAction::DockBack(None) => {
                     let _ = self.dock_surface_back(surface);
+                }
+                PanelAction::ToggleMode(side, _) => {
+                    let _ = self.dockspace.toggle_edge_dock_mode(surface, side);
                 }
                 PanelAction::CollapseDrawer(side, _) => {
                     let _ = self.dockspace.toggle_edge_dock(surface, side);

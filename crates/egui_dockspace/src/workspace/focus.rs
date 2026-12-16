@@ -5,7 +5,8 @@ use super::close::tab_close_scope;
 use super::surface::PresentedPress;
 use crate::pane::PaneViewer;
 use dockspace::{
-    ItemId, LogicalPoint, NodeId, SolvedTabs, SolvedTree, SurfaceId, SurfaceLayout, TabKey,
+    ItemId, LogicalPoint, NodeId, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceId,
+    SurfaceLayout, TabKey,
 };
 use egui::{Context, Event, Id, Key, LayerId, Painter, Pos2, Rect, Shape, Ui, ViewportId};
 
@@ -20,6 +21,41 @@ struct KeyboardOwner {
 struct KeyboardAccents(Vec<(LayerId, egui::layers::ShapeIdx)>);
 
 impl EguiDockWorkspace {
+    pub(super) fn hit_tree<'a>(
+        &self,
+        solved: &'a SurfaceLayout,
+        point: LogicalPoint,
+    ) -> Option<&'a SolvedTree> {
+        let owner = solved.topmost_hit_owner(point)?;
+        match owner {
+            SurfaceHitOwner::Floating(id) if self.is_dragged_float(id) => {
+                // The source frame is hidden while dragging it, exposing the next layer.
+                if let Some(frame) = self.visible_float_at(solved, point) {
+                    return Some(&frame.tree);
+                }
+                if let Some(dock) = solved.edge_docks.iter().find(|d| d.bounds.contains(point)) {
+                    return dock.tree.as_ref().filter(|_| dock.open);
+                }
+                solved
+                    .main
+                    .as_ref()
+                    .filter(|_| solved.main_bounds.contains(point))
+            }
+            SurfaceHitOwner::Floating(id) => solved
+                .contained
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| &f.tree),
+            SurfaceHitOwner::IslandEdge(root) | SurfaceHitOwner::DockedEdge(root) => solved
+                .edge_docks
+                .iter()
+                .find(|d| d.root == root && d.open)?
+                .tree
+                .as_ref(),
+            SurfaceHitOwner::Main => solved.main.as_ref(),
+        }
+    }
+
     pub(super) fn focus_target_at(
         &self,
         solved: &SurfaceLayout,
@@ -41,16 +77,8 @@ impl EguiDockWorkspace {
                     .or_else(|| frame.tree.panes.first().map(|pane| pane.node))
             })
         } else {
-            solved
-                .main
-                .iter()
-                .chain(
-                    solved
-                        .edge_docks
-                        .iter()
-                        .filter_map(|dock| dock.tree.as_ref()),
-                )
-                .find_map(|tree| focus_at(tree, point))
+            self.hit_tree(solved, point)
+                .and_then(|tree| focus_at(tree, point))
         }
     }
 
@@ -64,6 +92,7 @@ impl EguiDockWorkspace {
         let surface = solved.surface;
         let ctx = ui.ctx();
         let interactive = allows_workspace_interaction(ui);
+        let focusable = solved.focusable_tabs_nodes();
         let canonical_focus = |node: NodeId| -> Option<NodeId> {
             let root_clip = |root| {
                 solved
@@ -80,7 +109,7 @@ impl EguiDockWorkspace {
             };
             if solved.all_tabs().any(|tabs| {
                 tabs.node == node
-                    && tabs.selected.is_some()
+                    && focusable.contains(&tabs.node)
                     && root_open(tabs.root)
                     && tabs.bounds.intersect(root_clip(tabs.root)).is_some()
             }) {
@@ -99,7 +128,7 @@ impl EguiDockWorkspace {
                 })
                 .last()
             {
-                return (enclosing.selected.is_some()
+                return (focusable.contains(&enclosing.node)
                     && root_open(enclosing.root)
                     && enclosing
                         .bounds
@@ -134,9 +163,13 @@ impl EguiDockWorkspace {
         } else {
             let main_tabs = || solved.main.iter().flat_map(|tree| &tree.tabs);
             let default_focus = main_tabs()
-                .find(|tabs| tabs.is_central && tabs.selected.is_some())
-                .or_else(|| main_tabs().find(|tabs| tabs.selected.is_some()))
-                .or_else(|| solved.all_tabs().find(|tabs| tabs.selected.is_some()))
+                .find(|tabs| tabs.is_central && focusable.contains(&tabs.node))
+                .or_else(|| main_tabs().find(|tabs| focusable.contains(&tabs.node)))
+                .or_else(|| {
+                    solved
+                        .all_tabs()
+                        .find(|tabs| focusable.contains(&tabs.node))
+                })
                 .map(|tabs| tabs.node)
                 .or_else(|| {
                     solved

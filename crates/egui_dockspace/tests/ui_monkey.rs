@@ -14,8 +14,8 @@ use dockspace::{
     DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, DragSource, DropZone,
     EdgeDockSpec, FloatingId, FloatingSpec, GridShape, GuideClusterScope, ItemId, ItemPolicyRule,
     LayoutDirection, LogicalPoint, LogicalRect, MAIN_ROOT, MAIN_SURFACE, NodeId, PaneSizing,
-    RootId, SolvedEdgeDock, SolvedFloating, SolvedTabs, SolvedTree, SurfaceId, SurfaceKind,
-    TabDecl, TabKey, ZoomTarget,
+    RootId, SolvedEdgeDock, SolvedFloating, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceId,
+    SurfaceKind, TabDecl, TabKey, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap};
@@ -719,9 +719,8 @@ impl<'a> Workbench<'a> {
                                     .all(|other| other.intersect(button.bounds).is_none()),
                                 "outer-root guide buttons intersect: {outer:?}, {button:?}"
                             );
-                            // Root guides share the docked layer or the owning float's layer.
-                            let owner =
-                                |root| self.ws.dockspace().floating_id_for_root(surface, root);
+                            // Compare only headers painted on the same layer.
+                            let owner = |root| support::elevated_owner(layout, root);
                             let guide_layer = owner(root);
                             assert!(
                                 layout
@@ -852,7 +851,8 @@ fn check_strip(strip: &SolvedTabStrip) {
             .chain(strip.overflow_menu)
             .chain(strip.scroll_backward)
             .chain(strip.scroll_forward)
-            .chain(strip.trailing_space),
+            .chain(strip.trailing_space)
+            .chain(strip.trailing_actions.iter().map(|action| action.bounds)),
     );
     for tab in &strip.tabs {
         check_rects(
@@ -1020,22 +1020,14 @@ impl Workbench<'_> {
         pos2(header.max.x - 30.0, header.center().y)
     }
 
-    fn float_at(&self, point: LogicalPoint) -> Option<FloatingId> {
-        let dragged = self.ws.dockspace().active_drag_source();
-        self.layout()
-            .contained
-            .iter()
-            .rev()
-            .find(|float| {
-                dragged != Some(DragSource::Floating(float.id)) && float.clip_bounds.contains(point)
-            })
-            .map(|float| float.id)
+    fn elevated_owner(&self, root: RootId) -> Option<SurfaceHitOwner> {
+        support::elevated_owner(self.layout(), root)
     }
 
     fn hit_point(
         &self,
         bounds: LogicalRect,
-        owner: Option<FloatingId>,
+        owner: Option<SurfaceHitOwner>,
         accepts: impl Fn(LogicalPoint) -> bool,
     ) -> Option<Pos2> {
         let visible = rect(bounds, self.origin).intersect(self.screen);
@@ -1076,7 +1068,13 @@ impl Workbench<'_> {
                     continue;
                 }
                 let logical = self.local(point);
-                if self.float_at(logical) == owner && accepts(logical) {
+                if support::elevated_at(
+                    self.layout(),
+                    self.ws.dockspace().active_drag_source(),
+                    logical,
+                ) == owner
+                    && accepts(logical)
+                {
                     return Some(point);
                 }
             }
@@ -1088,10 +1086,7 @@ impl Workbench<'_> {
         self.layout()
             .all_tabs()
             .flat_map(|tabs| {
-                let owner = self
-                    .ws
-                    .dockspace()
-                    .floating_id_for_root(MAIN_SURFACE, tabs.root);
+                let owner = self.elevated_owner(tabs.root);
                 let strip = self.ws.last_tab_strip(MAIN_SURFACE, tabs.node);
                 strip.into_iter().flat_map(move |strip| {
                     strip.tabs.iter().filter_map(move |tab| {
@@ -1124,10 +1119,7 @@ impl Workbench<'_> {
 
     fn body(&self, node: NodeId) -> Pos2 {
         let tabs = self.tabs(node);
-        let owner = self
-            .ws
-            .dockspace()
-            .floating_id_for_root(MAIN_SURFACE, tabs.root);
+        let owner = self.elevated_owner(tabs.root);
         self.hit_point(tabs.content_clip, owner, |_| true)
             .expect("exposed tab content")
     }
@@ -1138,42 +1130,33 @@ impl Workbench<'_> {
             .all_panes()
             .find(|pane| pane.item == item)
             .expect("visible pane");
-        let owner = self
-            .ws
-            .dockspace()
-            .floating_id_for_root(MAIN_SURFACE, pane.root);
+        let owner = self.elevated_owner(pane.root);
         self.hit_point(pane.clip_bounds, owner, |_| true)
             .expect("exposed pane content")
     }
 
     fn title_grab(&self, float: &SolvedFloating) -> Option<Pos2> {
         let drag = support::floating_title_grip(float, self.ws.direction())?;
-        self.hit_point(drag, Some(float.id), |_| true)
+        self.hit_point(drag, Some(SurfaceHitOwner::Floating(float.id)), |_| true)
     }
 
     fn rail(&self, dock: &SolvedEdgeDock) -> Option<Pos2> {
-        self.hit_point(dock.collapsed_strip_bounds?, None, |_| true)
+        self.hit_point(
+            dock.collapsed_strip_bounds?,
+            self.elevated_owner(dock.root),
+            |_| true,
+        )
     }
 
     fn collapse_button(&self, dock: &SolvedEdgeDock) -> Option<Pos2> {
         let tabs = dock.tree.as_ref()?.tabs.first()?;
         let strip = self.ws.last_tab_strip(MAIN_SURFACE, tabs.node)?;
-        let header = tabs.header_bounds?;
-        // The drawer action is the first trailing control, beside the strip in either direction.
-        let width = 20.0;
-        let x = match strip.direction {
-            LayoutDirection::Ltr => strip.header_bounds.max().x(),
-            LayoutDirection::Rtl => strip.header_bounds.x() - width,
-        };
-        let bounds = LogicalRect::new(x, header.y(), width, header.height()).unwrap();
-        self.hit_point(bounds, None, |_| true)
+        let bounds = strip.action_bounds(dockspace_chrome::HeaderActionId::CollapseDrawer)?;
+        self.hit_point(bounds, self.elevated_owner(dock.root), |_| true)
     }
 
     fn overflow_button(&self, node: NodeId) -> Option<Pos2> {
-        let owner = self
-            .ws
-            .dockspace()
-            .floating_id_for_root(MAIN_SURFACE, self.tabs(node).root);
+        let owner = self.elevated_owner(self.tabs(node).root);
         self.hit_point(self.strip(node).overflow_menu?, owner, |_| true)
     }
 
@@ -1275,9 +1258,7 @@ impl Workbench<'_> {
             .iter()
             .flat_map(|overlay| &overlay.guide_clusters)
             .flat_map(|cluster| {
-                let owner = cluster
-                    .root
-                    .and_then(|root| self.ws.dockspace().floating_id_for_root(MAIN_SURFACE, root));
+                let owner = cluster.root.and_then(|root| self.elevated_owner(root));
                 cluster
                     .buttons
                     .iter()
@@ -1362,7 +1343,7 @@ impl Workbench<'_> {
 
     fn resize_hits(&self) -> Vec<ResizeHit> {
         let layout = self.layout();
-        let owner = |root| self.ws.dockspace().floating_id_for_root(MAIN_SURFACE, root);
+        let owner = |root| self.elevated_owner(root);
         let junctions = || layout.all_junctions().filter(|junction| junction.operable);
         let mut hits = Vec::new();
         for splitter in layout.all_splitters().filter(|splitter| splitter.operable) {
@@ -1403,7 +1384,13 @@ impl Workbench<'_> {
                 .iter()
                 .filter(|edge| edge.operable)
                 .find(|edge| edge.edge == dockspace::ResizeEdge::BottomRight)
-                .and_then(|edge| self.hit_point(edge.hit_bounds, Some(float.id), |_| true))
+                .and_then(|edge| {
+                    self.hit_point(
+                        edge.hit_bounds,
+                        Some(SurfaceHitOwner::Floating(float.id)),
+                        |_| true,
+                    )
+                })
             {
                 hits.push(ResizeHit {
                     target: ActiveResizeTarget::Floating {

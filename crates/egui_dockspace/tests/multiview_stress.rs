@@ -2128,6 +2128,7 @@ mod native {
         [(0.0, true), (-1600.0, false)]
             .into_iter()
             .map(|(x, is_primary)| MonitorWorkArea {
+                coordinate_space: dockspace::ViewportCoordinateSpace::Physical,
                 bounds: PhysicalRect::new(x, 0.0, 1600.0, 1000.0).unwrap(),
                 work_area: PhysicalRect::new(x, 0.0, 1600.0, 960.0).unwrap(),
                 scale_factor: one,

@@ -10,6 +10,7 @@
 //! - `--exit-after-ms <ms>`
 //! - `--screenshot <path.png>` (captures the rendered viewport to PNG and exits cleanly)
 //! - `--demo-drag`, `--demo-float-preview`, `--demo-context-menu` (script a pointer interaction)
+//! - `--islands` (start with spaced cards and overlay drawers)
 //! - `--demo-collapsed` (start with the left and bottom drawers collapsed)
 
 #![forbid(unsafe_code)]
@@ -60,6 +61,7 @@ struct CliOptions {
     screenshot_path: Option<PathBuf>,
     scene: Option<DemoScene>,
     collapsed: bool,
+    islands: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,7 @@ impl CliOptions {
             screenshot_path: None,
             scene: None,
             collapsed: false,
+            islands: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -108,6 +111,7 @@ impl CliOptions {
                 "--demo-drag" => opts.scene = Some(DemoScene::Drag),
                 "--demo-float-preview" => opts.scene = Some(DemoScene::FloatPreview),
                 "--demo-context-menu" => opts.scene = Some(DemoScene::ContextMenu),
+                "--islands" => opts.islands = true,
                 "--demo-collapsed" => opts.collapsed = true,
                 _ => {}
             }
@@ -203,12 +207,12 @@ impl WorkbenchViewer {
                 "// - Use Panel Actions on a tab to pop out to a native OS viewport\n",
                 "// - Double-click any splitter to equalize weights\n",
                 "fn main() {\n",
-                "    println!(\"dockspace v0.4.0 + egui 0.38.0\");\n",
+                "    println!(\"dockspace + egui 0.38.0\");\n",
                 "}\n",
             )
             .to_owned(),
             notes_text: concat!(
-                "# egui_dockspace v0.4.0\n\n",
+                "# egui_dockspace\n\n",
                 "egui/eframe adapter for dockspace:\n",
                 "- Single-window docking, N-ary splits, 2x2 Grid + 4-way Junction\n",
                 "- Collapsible Left & Bottom EdgeDocks with drag resize\n",
@@ -224,7 +228,7 @@ impl WorkbenchViewer {
             .to_owned(),
             palette_filter: String::new(),
             command_log: vec![
-                "[info] dockspace v0.4.0 initialized (Schema v4 flat arena)".to_owned(),
+                "[info] dockspace initialized (Schema v4 flat arena)".to_owned(),
                 "[info] egui 0.38.0 / eframe 0.38.0 desktop mode".to_owned(),
             ],
             docking_with_shift: false,
@@ -359,7 +363,7 @@ impl PaneViewer for WorkbenchViewer {
                     ui.add_space(6.0);
                     egui::Grid::new("inspector_kv").num_columns(2).show(ui, |ui| {
                         for (k, v) in [
-                            ("Engine", "dockspace v0.4.0"),
+                            ("Engine", "dockspace"),
                             ("Adapter", "egui_dockspace"),
                             ("Toolkit", "egui 0.38 / eframe"),
                             ("Unsafe", "#![forbid(unsafe_code)]"),
@@ -426,6 +430,25 @@ impl PaneViewer for WorkbenchViewer {
         } else {
             Some(CloseDecision::Approve)
         }
+    }
+}
+
+fn set_layout_preset(workspace: &mut EguiDockWorkspace, islands: bool) {
+    let core = workspace.dockspace_mut();
+    let (config, mode) = if islands {
+        (
+            dockspace::LayoutConfig::island(),
+            dockspace::EdgeDockMode::Island,
+        )
+    } else {
+        (
+            dockspace::LayoutConfig::docked(),
+            dockspace::EdgeDockMode::Docked,
+        )
+    };
+    *core.config_mut() = config;
+    for side in [DockSide::Left, DockSide::Bottom] {
+        let _ = core.set_edge_dock_mode(MAIN_SURFACE, side, mode);
     }
 }
 
@@ -578,6 +601,7 @@ impl WorkbenchApp {
             policy,
         )
         .expect("workspace");
+        set_layout_preset(&mut workspace, opts.islands);
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
         #[cfg(feature = "motion")]
         if opts.scene.is_some() || opts.collapsed {
@@ -788,7 +812,7 @@ impl eframe::App for WorkbenchApp {
         let previous_theme = self.light_theme;
         egui::Panel::top("workbench_toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("dockspace v0.4.0").strong());
+                ui.label(RichText::new("dockspace").strong());
                 ui.label(RichText::new("egui 0.38 / eframe").weak().size(11.0));
                 ui.separator();
 
@@ -806,6 +830,10 @@ impl eframe::App for WorkbenchApp {
                     apply_native_titlebar(frame, self.light_theme);
                 }
 
+                let islands = self.workspace.dockspace().config().pane_gap > 0.0;
+                if ui.button(if islands { "Docked layout" } else { "Island layout" }).clicked() {
+                    set_layout_preset(&mut self.workspace, !islands);
+                }
                 let is_rtl = self.workspace.direction() == LayoutDirection::Rtl;
                 if ui
                     .button(if is_rtl { "Dir: RTL" } else { "Dir: LTR" })
@@ -1051,7 +1079,7 @@ fn main() -> eframe::Result {
     let opts = CliOptions::parse();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dockspace v0.4.0 — egui / eframe Workbench")
+            .with_title("dockspace — egui / eframe Workbench")
             .with_inner_size(Vec2::new(1280.0, 780.0))
             .with_min_inner_size(Vec2::new(640.0, 420.0)),
         ..Default::default()

@@ -3,8 +3,8 @@
 use super::EguiDockWorkspace;
 use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, PointerSample, any_pointer_press};
-use super::paint::{ACTION_BUTTON_WIDTH, logical_bounds, to_egui_pos, to_local_point};
-use super::tab_bar::{TabBar, collapsible_drawer};
+use super::paint::{logical_bounds, to_egui_pos, to_local_point};
+use super::tab_bar::{TabBar, drawer_for_tabs};
 #[cfg(feature = "native-multiview")]
 use crate::multiview::NativeViewportHandles;
 use crate::pane::PaneViewer;
@@ -12,14 +12,13 @@ use crate::style::EguiDockStyle;
 #[cfg(feature = "motion")]
 use dockspace::MotionFrame;
 use dockspace::{
-    ActiveResizeTarget, ChromeInsets, ContainerChromeKind, ContainerChromeQuery,
-    FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
-    LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId, SurfaceLayout,
+    ChromeInsets, ContainerChromeKind, ContainerChromeQuery, FloatingChromeQuery, FloatingId,
+    ItemId, LayoutConfig, LayoutMetrics, LogicalPoint, NodeId, PaneSizing, SurfaceHitOwner,
+    SurfaceId, SurfaceLayout,
 };
-use dockspace_chrome::TabStripHit;
+use dockspace_chrome::{HeaderActionId, TabStripHit};
 use egui::{
-    Context, CornerRadius, CursorIcon, LayerId, PointerButton, Pos2, Rect, Sense, Ui, Vec2,
-    ViewportId,
+    Context, CornerRadius, LayerId, PointerButton, Pos2, Rect, Sense, Ui, Vec2, ViewportId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -45,7 +44,7 @@ pub(super) struct PresentedPress {
     pub(super) floating: Option<FloatingId>,
     pub(super) focus: Option<NodeId>,
     pub(super) tab_hit: Option<(NodeId, TabStripHit)>,
-    pub(super) panel_menu: Option<NodeId>,
+    pub(super) owner: Option<SurfaceHitOwner>,
 }
 
 #[derive(Default)]
@@ -99,7 +98,7 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
         let ctx = ui.ctx().clone();
-        let style = self.resolve_style(ui.visuals());
+        let mut style = self.resolve_style(ui.visuals());
         let avail = ui.available_rect_before_wrap();
         let interactive = allows_workspace_interaction(ui);
         let any_press = any_pointer_press(&ctx);
@@ -138,7 +137,8 @@ impl EguiDockWorkspace {
         {
             let valid = self
                 .dock_point(surface, to_egui_pos(drop.point, avail), &ctx)
-                .is_some();
+                .is_some()
+                && self.tab_slot_at(surface, drop.point).is_ok();
             // All immediate children share the enclosing workspace pass. A child can run
             // more than one egui pass while the source is still on its original pass.
             let pass = if self.host_effects.is_none() && surface != self.dockspace.primary_surface()
@@ -173,6 +173,7 @@ impl EguiDockWorkspace {
             }
         }
         if avail.width() < 1.0 || avail.height() < 1.0 {
+            self.clear_elevated_layers(surface, &ctx);
             return;
         }
         ui.allocate_rect(avail, Sense::hover());
@@ -181,8 +182,19 @@ impl EguiDockWorkspace {
 
         let now = Duration::from_secs_f64(ctx.input(|i| i.time.max(0.0)));
         let Some(mut solved) = self.solve_layout(surface, avail, now, &style, viewer) else {
+            self.clear_elevated_layers(surface, &ctx);
             return;
         };
+        let config = self.dockspace.config();
+        if style.container_corner_radius == CornerRadius::ZERO
+            && (config.pane_gap > config.splitter_thickness
+                || solved
+                    .edge_docks
+                    .iter()
+                    .any(dockspace::SolvedEdgeDock::is_island))
+        {
+            style.container_corner_radius = CornerRadius::same(6);
+        }
         let mut tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
 
         let pressed_float = presented_press.map_or_else(
@@ -225,7 +237,7 @@ impl EguiDockWorkspace {
                 return;
             };
             if solved.all_tabs().eq(current.all_tabs()) {
-                self.sync_floating_layers(&current, ui);
+                self.sync_elevated_layers(&current, ui);
                 self.last_layouts.insert(surface, current.clone());
             } else {
                 tab_bars = self.prepare_surface(&current, ui, &style, viewer);
@@ -240,7 +252,7 @@ impl EguiDockWorkspace {
         if self.dockspace.version() != shortcut_version {
             ctx.request_repaint();
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
-                self.clear_floating_layers(surface, &ctx);
+                self.clear_elevated_layers(surface, &ctx);
                 return;
             };
             tab_bars = self.prepare_surface(&current, ui, &style, viewer);
@@ -250,14 +262,16 @@ impl EguiDockWorkspace {
         let interaction_pos = any_press
             .or_else(|| ctx.input(|input| input.pointer.press_origin()))
             .or(pointer_pos);
-        let top_floating_at_pointer = presented_press.map_or_else(
+        let owner = presented_press.map_or_else(
             || {
-                interaction_pos.and_then(|pos| {
-                    let point = to_local_point(pos, avail);
-                    self.visible_float_at(&solved, point).map(|fl| fl.id)
-                })
+                interaction_pos
+                    .and_then(|pos| interaction_owner(&solved, to_local_point(pos, avail)))
             },
-            |press| press.floating,
+            |press| press.owner,
+        );
+        let elevated = matches!(
+            owner,
+            Some(SurfaceHitOwner::IslandEdge(_) | SurfaceHitOwner::Floating(_))
         );
         let occluded = !interactive
             || presented_press.map_or_else(
@@ -290,26 +304,30 @@ impl EguiDockWorkspace {
         let version = self.dockspace.version();
         let was_resizing = self.dockspace.is_resizing();
         let was_dragging = self.dockspace.active_drag_source().is_some();
-        if let Some(main_tree) = &solved.main {
-            self.render_tree_chrome(
-                surface,
-                avail,
-                main_tree,
-                occluded || top_floating_at_pointer.is_some(),
-                presented_press,
-                ui,
-                &style,
-                viewer,
-                &tab_bars,
-            );
-        }
-
-        for dock in &solved.edge_docks {
+        // Bound the repaint to our own chrome, leaving earlier host widgets intact.
+        let base = ui.layer_id();
+        let paint_end =
+            || ctx.graphics(|graphics| graphics.get(base).map_or(0, |list| list.next_idx().0));
+        let start = paint_end();
+        self.render_base_chrome(
+            &solved,
+            avail,
+            occluded || elevated,
+            presented_press,
+            ui,
+            &style,
+            viewer,
+            &tab_bars,
+        );
+        let end = paint_end();
+        for dock in solved.edge_docks.iter().filter(|dock| dock.is_island()) {
+            let blocked =
+                occluded || (elevated && owner != Some(SurfaceHitOwner::IslandEdge(dock.root)));
             self.render_edge_dock(
                 surface,
                 avail,
                 dock,
-                occluded || top_floating_at_pointer.is_some(),
+                blocked,
                 presented_press,
                 ui,
                 &style,
@@ -318,17 +336,9 @@ impl EguiDockWorkspace {
             );
         }
 
-        self.render_surface_splitters_and_junctions(
-            avail,
-            &solved,
-            occluded || top_floating_at_pointer.is_some(),
-            ui,
-            &style,
-            viewer,
-        );
-
         for (rank, fl) in solved.contained.iter().enumerate() {
-            let blocked = occluded || top_floating_at_pointer.is_some_and(|top| top != fl.id);
+            let blocked =
+                occluded || matches!(owner, Some(SurfaceHitOwner::Floating(id)) if id != fl.id);
             if !self.is_dragged_float(fl.id) {
                 self.render_floating(
                     surface,
@@ -361,16 +371,34 @@ impl EguiDockWorkspace {
         {
             ctx.request_repaint();
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
-                for rank in 0..solved.contained.len() {
-                    Self::clear_layer_paint(
-                        &ctx,
-                        self.floating_layer(surface, rank, ui.layer_id()),
-                    );
-                }
-                self.clear_floating_layers(surface, &ctx);
+                self.clear_elevated_layers(surface, &ctx);
                 return;
             };
             let bars = self.prepare_surface(&current, ui, &style, viewer);
+            // A restore or mode switch can move the same focused header to another
+            // layer within this pass. Retire the old paint before drawing its new owner.
+            if solved.zoomed != current.zoomed || solved.main_bounds != current.main_bounds {
+                ctx.graphics_mut(|graphics| {
+                    let list = graphics.entry(base);
+                    for index in start..end {
+                        list.reset_shape(egui::layers::ShapeIdx(index));
+                    }
+                });
+                self.render_base_chrome(&current, avail, true, None, ui, &style, viewer, &bars);
+            }
+            if solved.edge_docks != current.edge_docks {
+                for dock in solved.edge_docks.iter().filter(|d| d.is_island()) {
+                    Self::clear_layer_paint(
+                        &ctx,
+                        self.island_layer(surface, dock.side, ui.layer_id()),
+                    );
+                }
+                for dock in current.edge_docks.iter().filter(|d| d.is_island()) {
+                    self.render_edge_dock(
+                        surface, avail, dock, true, None, ui, &style, viewer, &bars,
+                    );
+                }
+            }
             let floats_changed = solved.contained != current.contained
                 || self.dockspace.active_drag_source().is_some() != was_dragging;
             if floats_changed {
@@ -394,7 +422,7 @@ impl EguiDockWorkspace {
         }
         self.render_surface_contents(&solved, avail, ui, &style, viewer);
         match self.gesture {
-            Gesture::Drag { .. } => ctx.set_cursor_icon(CursorIcon::Grabbing),
+            Gesture::Drag { .. } => self.render_drag_feedback(&solved, avail, ui, &style),
             Gesture::Resize { cursor, .. } => ctx.set_cursor_icon(cursor),
             _ => {}
         }
@@ -412,6 +440,47 @@ impl EguiDockWorkspace {
         {
             self.divider_hovers.remove(&surface);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_base_chrome(
+        &mut self,
+        solved: &SurfaceLayout,
+        avail: Rect,
+        blocked: bool,
+        press: Option<PresentedPress>,
+        ui: &mut Ui,
+        style: &EguiDockStyle,
+        viewer: &mut impl PaneViewer,
+        bars: &BTreeMap<NodeId, TabBar>,
+    ) {
+        for dock in solved.edge_docks.iter().filter(|dock| !dock.is_island()) {
+            self.render_edge_dock(
+                solved.surface,
+                avail,
+                dock,
+                blocked,
+                press,
+                ui,
+                style,
+                viewer,
+                bars,
+            );
+        }
+        if let Some(tree) = &solved.main {
+            self.render_tree_chrome(
+                solved.surface,
+                avail,
+                tree,
+                blocked,
+                press,
+                ui,
+                style,
+                viewer,
+                bars,
+            );
+        }
+        self.render_surface_splitters_and_junctions(avail, solved, blocked, ui, style, viewer);
     }
 
     pub(super) fn remember_surface_mount(
@@ -482,53 +551,9 @@ impl EguiDockWorkspace {
                 .solve_frame(surface, bounds, self.direction, &metrics)
                 .ok()?;
         }
-        if self.keep_floating_titlebars_reachable(&solved) {
-            // Bounds changes from the host must agree with both the painted and hit-tested
-            // float positions in this frame. Settle motion so the grab area is usable now.
-            return self
-                .dockspace
-                .solve_frame(surface, bounds, self.direction, &metrics)
-                .ok();
-        }
+        // The core projects title bars into padded_bounds without changing committed
+        // coordinates. A transient host resize must not overwrite the rebase reference.
         Some(solved)
-    }
-
-    fn keep_floating_titlebars_reachable(&mut self, layout: &SurfaceLayout) -> bool {
-        let surface = layout.bounds;
-        let moving = match self.dockspace.active_resize_target() {
-            Some(ActiveResizeTarget::Floating { surface, floating })
-                if surface == layout.surface =>
-            {
-                Some(floating)
-            }
-            _ => None,
-        };
-        let mut changed = false;
-        for floating in &layout.contained {
-            // The core owns bounds for a float under direct manipulation until release.
-            if moving == Some(floating.id) {
-                continue;
-            }
-            let title = floating.title_bounds;
-            let outer = floating.outer_bounds;
-            let left_inset = title.x() - outer.x();
-            let top_inset = title.y() - outer.y();
-            let grab_width = 44.0_f64.min(title.width()).min(surface.width());
-            let min_x = surface.x() - left_inset - (title.width() - grab_width);
-            let max_x = (surface.max().x() - left_inset - grab_width).max(min_x);
-            let max_y = (surface.max().y() - top_inset - title.height()).max(surface.y());
-            let x = outer.x().clamp(min_x, max_x);
-            let y = outer.y().clamp(surface.y(), max_y);
-            if ((x - outer.x()).abs() > 0.01 || (y - outer.y()).abs() > 0.01)
-                && let Ok(bounds) = LogicalRect::new(x, y, outer.width(), outer.height())
-            {
-                changed |= self
-                    .dockspace
-                    .set_floating_bounds(layout.surface, floating.id, bounds)
-                    .is_ok();
-            }
-        }
-        changed
     }
 
     fn prepare_surface(
@@ -543,7 +568,7 @@ impl EguiDockWorkspace {
             ui.ctx().request_repaint();
         }
         let surface = solved.surface;
-        self.sync_floating_layers(solved, ui);
+        self.sync_elevated_layers(solved, ui);
         let previous = self.last_layouts.insert(surface, solved.clone());
         let previous_selection: BTreeMap<_, _> = previous
             .iter()
@@ -566,16 +591,17 @@ impl EguiDockWorkspace {
                     .entry((surface, tabs.node))
                     .or_insert(selected);
             }
-            let collapsible = collapsible_drawer(solved, tabs);
-            let bar = self.prepare_tab_bar(surface, tabs, header, collapsible, ui, style, viewer);
-            if self
-                .pending_tab_reveals
-                .get(&(surface, tabs.node))
-                .is_some_and(|key| {
-                    tabs.members
-                        .iter()
-                        .any(|member| member.key == *key && member.visible)
-                })
+            let drawer = drawer_for_tabs(solved, tabs);
+            let bar = self.prepare_tab_bar(surface, tabs, header, drawer, ui, style, viewer);
+            if bar.strip.viewport.width() > 0.0
+                && self
+                    .pending_tab_reveals
+                    .get(&(surface, tabs.node))
+                    .is_some_and(|key| {
+                        tabs.members
+                            .iter()
+                            .any(|member| member.key == *key && member.visible)
+                    })
             {
                 self.pending_tab_reveals.remove(&(surface, tabs.node));
             }
@@ -623,7 +649,7 @@ impl EguiDockWorkspace {
                 && ctx.layer_id_at(pos).is_some_and(|layer| {
                     layer != mount.layer
                         && !self
-                            .floating_layers
+                            .elevated_layers
                             .get(&surface)
                             .is_some_and(|layers| layers.contains(&layer))
                 }))
@@ -656,23 +682,17 @@ impl EguiDockWorkspace {
         let floating = self.visible_float_at(layout, point);
         let mut press = PresentedPress {
             accessible: true,
+            owner: interaction_owner(layout, point),
             floating: floating.map(|frame| frame.id),
             focus: self.focus_target_at(layout, point),
             ..Default::default()
         };
-        let tabs = layout
-            .all_tabs()
-            .filter(|tabs| {
-                let owner = layout
-                    .contained
-                    .iter()
-                    .find(|frame| frame.root == tabs.root);
-                owner.map(|frame| frame.id) == press.floating
-                    && tabs
-                        .header_bounds
-                        .is_some_and(|header| header.contains(point))
+        let tabs = self.hit_tree(layout, point).and_then(|tree| {
+            tree.tabs.iter().rev().find(|tabs| {
+                tabs.header_bounds
+                    .is_some_and(|header| header.contains(point))
             })
-            .last();
+        });
         if let Some(tabs) = tabs
             && let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node))
             && !self
@@ -680,22 +700,15 @@ impl EguiDockWorkspace {
                 .get(&(surface, tabs.node))
                 .is_some_and(|bounds| bounds.contains(point))
         {
-            press.tab_hit = strip.hit_test(point).map(|hit| (tabs.node, hit));
-            // The panel menu is the final trailing action whenever the header has room.
-            if let Some(header) = tabs.header_bounds
-                && tabs.selected.is_some()
-                && header.width() >= f64::from(ACTION_BUTTON_WIDTH)
-                && match layout.direction {
-                    LayoutDirection::Ltr => {
-                        point.x() >= header.max().x() - f64::from(ACTION_BUTTON_WIDTH)
-                    }
-                    LayoutDirection::Rtl => {
-                        point.x() <= header.x() + f64::from(ACTION_BUTTON_WIDTH)
-                    }
-                }
+            let hit = if strip
+                .action_bounds(HeaderActionId::PaneMenu)
+                .is_some_and(|bounds| bounds.contains(point))
             {
-                press.panel_menu = Some(tabs.node);
-            }
+                Some(TabStripHit::Action(HeaderActionId::PaneMenu))
+            } else {
+                strip.hit_test(point)
+            };
+            press.tab_hit = hit.map(|hit| (tabs.node, hit));
         }
         Some(press)
     }
@@ -714,7 +727,7 @@ impl EguiDockWorkspace {
         pass.rendered_items.insert(item)
     }
 
-    fn clear_layer_paint(ctx: &Context, layer: LayerId) {
+    pub(super) fn clear_layer_paint(ctx: &Context, layer: LayerId) {
         ctx.graphics_mut(|graphics| {
             if let Some(list) = graphics.get_mut(layer) {
                 *list = egui::layers::PaintList::default();
@@ -733,4 +746,20 @@ impl EguiDockWorkspace {
             );
         });
     }
+}
+
+// The outer half of an island resize grip extends beyond its opaque card.
+fn interaction_owner(layout: &SurfaceLayout, point: LogicalPoint) -> Option<SurfaceHitOwner> {
+    let owner = layout.topmost_hit_owner(point);
+    if matches!(owner, Some(SurfaceHitOwner::Main) | None)
+        && let Some(dock) = layout.edge_docks.iter().find(|d| {
+            d.is_island()
+                && d.open
+                && !d.auto_collapsed
+                && d.resize_handle.is_some_and(|r| r.contains(point))
+        })
+    {
+        return Some(SurfaceHitOwner::IslandEdge(dock.root));
+    }
+    owner
 }

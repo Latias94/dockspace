@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "native-multiview")]
 use dockspace::{
-    DesktopDragInput, LogicalPoint, LogicalRect, MonitorWorkArea, PhysicalPoint, PhysicalSize,
-    ScaleFactor, ViewportSnapshot,
+    DesktopDragInput, LogicalRect, MonitorWorkArea, PhysicalPoint, ScaleFactor, ViewportSnapshot,
 };
 #[cfg(feature = "native-multiview")]
 use dockspace_os::{NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState};
@@ -79,6 +78,11 @@ pub trait NativeViewportHandles {
         viewport: ViewportId,
         f: impl FnOnce(WindowHandle<'_>) -> R,
     ) -> Option<R>;
+
+    /// Identifies additional application windows, such as a settings dialog, by native identity.
+    fn is_own_window(&self, _key: NativeWindowKey) -> bool {
+        false
+    }
 
     /// Reports whether desktop sampling is available for this mounted viewport.
     fn can_sample_desktop(&self, viewport: ViewportId) -> bool {
@@ -180,7 +184,9 @@ pub struct NativeWindowGeometry {
 pub enum NativeWindowHit {
     /// The pointer lies over the desktop.
     Desktop,
-    /// The pointer lies over a window not tracked by the workspace.
+    /// An application window with no docking surface owns the pointer.
+    OwnChrome,
+    /// A window belonging to another application owns the pointer.
     Foreign,
     /// The pointer lies over this tracked viewport, including its decorations.
     Viewport(ViewportId),
@@ -687,7 +693,9 @@ fn sample_native_desktop(
     }
 
     let top_key = dockspace_os::window_at_desktop_point(cursor, &excluded);
-    let mut hit = if top_key.is_some() {
+    let mut hit = if top_key.is_some_and(|key| handles.is_own_window(key)) {
+        NativeWindowHit::OwnChrome
+    } else if top_key.is_some() {
         NativeWindowHit::Foreign
     } else {
         NativeWindowHit::Desktop
@@ -741,7 +749,10 @@ pub(crate) fn sample_desktop_drag(
     } = handles.desktop_snapshot(&ids, provisional_viewport)?;
     let mut hovered_surface = None;
     let mut hovered_local_pos = None;
-    let mut matched_own_window = false;
+    let matched_own_window = matches!(
+        hit,
+        NativeWindowHit::OwnChrome | NativeWindowHit::Viewport(_)
+    );
     let mut viewports = Vec::with_capacity(surfaces.len());
 
     for (&surface, tracked) in surfaces {
@@ -752,49 +763,42 @@ pub(crate) fn sample_desktop_drag(
         else {
             continue;
         };
-        let scale = ScaleFactor::new(f64::from(tracked.pixels_per_point))
-            .unwrap_or_else(|_| ScaleFactor::new(1.0).expect("1.0"));
-        let unit_scale = if coordinates_are_logical {
-            tracked
-                .native_pixels_per_point
-                .filter(|native| native.is_finite() && *native > 0.0)
-                .map_or(1.0, |native| scale.get() / f64::from(native))
+        let ppp = f64::from(tracked.pixels_per_point);
+        let scale = tracked
+            .native_pixels_per_point
+            .and_then(|v| ScaleFactor::new(f64::from(v)).ok())
+            .unwrap_or(ScaleFactor::new(ppp).ok()?);
+        let units = if coordinates_are_logical {
+            ppp / scale.get()
         } else {
-            scale.get()
+            ppp
         };
         let r = tracked.widget_rect;
-        let elem_w = f64::from(r.width()).max(1.0);
-        let elem_h = f64::from(r.height()).max(1.0);
-        let client_desktop_origin = PhysicalPoint::new(
-            client_origin.x() + f64::from(r.min.x) * unit_scale,
-            client_origin.y() + f64::from(r.min.y) * unit_scale,
+        let logical =
+            LogicalRect::new(0.0, 0.0, f64::from(r.width()), f64::from(r.height())).ok()?;
+        let work = PhysicalRect::new(
+            client_origin.x() + f64::from(r.min.x) * units,
+            client_origin.y() + f64::from(r.min.y) * units,
+            logical.width() * units,
+            logical.height() * units,
         )
-        .unwrap_or(client_origin);
-        let client_desktop_size = PhysicalSize::new(elem_w * unit_scale, elem_h * unit_scale)
-            .unwrap_or_else(|_| outer_bounds.size());
-        let client_bounds = PhysicalRect::from_min_size(client_desktop_origin, client_desktop_size)
-            .unwrap_or(outer_bounds);
-        let logical_bounds = LogicalRect::new(0.0, 0.0, elem_w, elem_h)
-            .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 800.0, 600.0).expect("valid"));
-
-        viewports.push(ViewportSnapshot {
+        .ok()?;
+        let viewport = ViewportSnapshot::from_element_bounds(
             surface,
             outer_bounds,
-            client_bounds,
-            logical_bounds,
-            scale_factor: scale,
-            is_focused: tracked.is_focused,
-        });
-
-        if hit == NativeWindowHit::Viewport(tracked.viewport_id) {
-            matched_own_window = true;
-            if client_bounds.contains(cursor) {
-                hovered_surface = Some(surface);
-                let lx = (cursor.x() - client_desktop_origin.x()) / unit_scale;
-                let ly = (cursor.y() - client_desktop_origin.y()) / unit_scale;
-                hovered_local_pos = LogicalPoint::new(lx, ly).ok();
-            }
+            work,
+            logical,
+            ScaleFactor::new(units).ok()?,
+            scale,
+            tracked.is_focused,
+        );
+        if hit == NativeWindowHit::Viewport(tracked.viewport_id)
+            && viewport.contains_desktop_point(cursor)
+        {
+            hovered_surface = Some(surface);
+            hovered_local_pos = viewport.desktop_to_local(cursor).ok();
         }
+        viewports.push(viewport);
     }
 
     let over_foreign_window = hit == NativeWindowHit::Foreign;
@@ -944,10 +948,22 @@ mod tests {
                 &backend,
             )
             .unwrap();
+            let snapshot = input.viewport(destination).unwrap();
+            assert_eq!(snapshot.desktop_unit_scale.get(), units_per_point);
+            assert_eq!(
+                snapshot.scale_factor.get(),
+                f64::from(native_scale.unwrap_or(3.0))
+            );
+            assert_eq!(
+                snapshot
+                    .local_to_desktop(input.hovered_local_pos.unwrap())
+                    .unwrap(),
+                input.cursor
+            );
             assert_eq!(input.hovered_surface, Some(destination));
             assert_eq!(
                 input.hovered_local_pos,
-                Some(LogicalPoint::new(100.0, 50.0).unwrap())
+                Some(dockspace::LogicalPoint::new(100.0, 50.0).unwrap())
             );
             assert!(!input.over_foreign_window && !input.over_own_chrome);
             assert_eq!(

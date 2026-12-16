@@ -3,7 +3,7 @@
 use super::EguiDockWorkspace;
 use super::paint::{logical_bounds, to_egui_pos, to_local_point};
 use super::surface::ViewerMetrics;
-use super::tab_bar::{TabBar, collapsible_drawer};
+use super::tab_bar::{TabBar, drawer_for_tabs};
 use crate::multiview::invalidate_monitor_cache;
 #[cfg(feature = "native-multiview")]
 use crate::multiview::{NativeViewportHandles, TrackedSurfaceRect, sample_desktop_drag};
@@ -13,12 +13,14 @@ use crate::style::EguiDockStyle;
 use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragModifiers, DragSource, DragUpdate, ExternalDropTarget,
-    FloatingId, ItemId, LayoutDirection, LogicalPoint, NodeId, SolvedTabs, SurfaceId, TabDropSlot,
-    TabKey,
+    FloatingId, ItemId, LayoutDirection, LogicalPoint, NodeId, SurfaceId, TabDropSlot, TabKey,
 };
+use dockspace_chrome::TabStripDropHit;
 use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
 use std::collections::BTreeMap;
 use std::time::Duration;
+
+pub(super) struct Blocked;
 
 const DRAG_THRESHOLD_PT: f32 = 5.0;
 const DRAG_SCROLL_EDGE_PT: f64 = 24.0;
@@ -251,7 +253,7 @@ impl EguiDockWorkspace {
                 .pos
                 .and_then(|pos| self.dock_point(surface, pos, ctx))
                 .and_then(|local| {
-                    let slot = self.tab_slot_at(surface, local);
+                    let slot = self.tab_slot_at(surface, local).ok()?;
                     self.dockspace
                         .update_external_drag(
                             surface,
@@ -378,8 +380,15 @@ impl EguiDockWorkspace {
             };
             let target = desktop_target.or_else(|| local_target.map(|point| (surface, point)));
 
-            let tab_slot = target.and_then(|(s, lp)| self.tab_slot_at(s, lp));
+            let hit = target.map_or(Ok(None), |(s, lp)| self.tab_slot_at(s, lp));
+            let over_own_chrome = hit.is_err()
+                || desktop.as_ref().map_or_else(
+                    || local_target.is_none() && pointer.pos.is_some_and(|pos| avail.contains(pos)),
+                    |sample| sample.over_own_chrome,
+                );
+            let tab_slot = hit.ok().flatten();
             let mut update = DragUpdate {
+                over_own_chrome,
                 surface: local_target.map(|_| surface),
                 local_pos: local_target,
                 surface_bounds: local_target.map(|_| logical_bounds(avail)),
@@ -401,7 +410,9 @@ impl EguiDockWorkspace {
                 && self.scroll_tabs_during_drag(slot, local, bar, ui, style, viewer)
             {
                 // The insertion marker and the next release must use the strip we paint now.
-                update.tab_slot = self.tab_slot_at(surface, local);
+                let hit = self.tab_slot_at(surface, local);
+                update.over_own_chrome = hit.is_err();
+                update.tab_slot = hit.ok().flatten();
                 let _ = self
                     .dockspace
                     .update_drag(&update, &ViewerMetrics { viewer, style });
@@ -416,7 +427,10 @@ impl EguiDockWorkspace {
                 ctx.request_repaint_of(viewport);
             }
             if pointer.released {
-                let valid = updated.is_ok_and(|status| status.target.is_some());
+                let valid = updated.is_ok_and(|status| {
+                    status.hover_state == dockspace::DragHoverState::Target
+                        && status.target.is_some()
+                });
                 if valid
                     && let Some((surface, point)) = desktop_target
                     && self
@@ -465,13 +479,7 @@ impl EguiDockWorkspace {
         {
             return Some((sid, point));
         }
-        if sample.hovered_surface.is_some()
-            || (sample.over_foreign_window
-                && sample
-                    .viewports
-                    .iter()
-                    .any(|vp| vp.outer_bounds.contains(sample.cursor)))
-        {
+        if !sample.over_foreign_window && sample.hovered_surface.is_some() {
             sample.over_own_chrome = true;
         }
         sample.hovered_surface = None;
@@ -521,55 +529,54 @@ impl EguiDockWorkspace {
         None
     }
 
-    fn tab_slot_at(&self, surface: SurfaceId, local: LogicalPoint) -> Option<TabDropSlot> {
-        let layout = self.last_layouts.get(&surface)?;
-        let tabs_iter: Vec<&SolvedTabs> = if let Some(frame) = self.visible_float_at(layout, local)
-        {
-            frame.tree.tabs.iter().collect()
-        } else {
-            layout
-                .main
-                .iter()
-                .flat_map(|t| t.tabs.iter())
-                .chain(
-                    layout
-                        .edge_docks
-                        .iter()
-                        .filter_map(|d| d.tree.as_ref())
-                        .flat_map(|t| t.tabs.iter()),
-                )
-                .collect()
+    // A blocked header consumes the sample. Only Outside may fall back to a body drop.
+    pub(super) fn tab_slot_at(
+        &self,
+        surface: SurfaceId,
+        local: LogicalPoint,
+    ) -> Result<Option<TabDropSlot>, Blocked> {
+        let Some(layout) = self.last_layouts.get(&surface) else {
+            return Ok(None);
         };
-        for tabs in tabs_iter {
+        let avail = self.surface_mounts[&surface].rect;
+        if !matches!(
+            layout.topmost_hit_owner(local),
+            Some(dockspace::SurfaceHitOwner::Floating(_))
+        ) && layout.edge_docks.iter().any(|dock| {
+            self.drawer_toggle_rect(surface, dock, avail)
+                .is_some_and(|r| r.contains(to_egui_pos(local, avail)))
+                || (dock.is_island() && dock.resize_handle.is_some_and(|r| r.contains(local)))
+        }) {
+            return Err(Blocked);
+        }
+        let Some(tree) = self.hit_tree(layout, local) else {
+            return Ok(None);
+        };
+        for tabs in tree.tabs.iter().rev() {
             let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) else {
                 continue;
             };
-            if !strip.header_bounds.contains(local) {
-                continue;
-            }
-            if strip.scroll_backward.is_some_and(|r| r.contains(local))
-                || strip.scroll_forward.is_some_and(|r| r.contains(local))
-                || strip.overflow_menu.is_some_and(|r| r.contains(local))
-                || self
-                    .used_tab_suffixes
-                    .get(&(surface, tabs.node))
-                    .is_some_and(|r| r.contains(local))
+            if self
+                .used_tab_suffixes
+                .get(&(surface, tabs.node))
+                .is_some_and(|r| r.contains(local))
             {
-                return None;
+                return Err(Blocked);
             }
-            let hovered_tab = strip
-                .tabs
-                .iter()
-                .find(|t| t.visible_bounds.contains(local))
-                .and_then(|t| (!t.selected).then_some(t.key));
-            return Some(TabDropSlot {
-                surface,
-                tabs_node: tabs.node,
-                index: strip.drop_index_at(local),
-                hovered_tab,
-            });
+            match strip.drop_hit_at(local) {
+                TabStripDropHit::Outside => {}
+                TabStripDropHit::Blocked => return Err(Blocked),
+                TabStripDropHit::Gap { index, hovered } => {
+                    return Ok(Some(TabDropSlot {
+                        surface,
+                        tabs_node: tabs.node,
+                        index,
+                        hovered_tab: hovered.filter(|key| Some(*key) != tabs.selected),
+                    }));
+                }
+            }
         }
-        None
+        Ok(None)
     }
 
     fn scroll_tabs_during_drag(
@@ -610,7 +617,7 @@ impl EguiDockWorkspace {
             slot.surface,
             tabs,
             header,
-            collapsible_drawer(layout, tabs),
+            drawer_for_tabs(layout, tabs),
             ui,
             style,
             viewer,

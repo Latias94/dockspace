@@ -14,8 +14,8 @@ use crate::multiview::invalidate_monitor_cache;
 use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 use dockspace::{
-    CloseScope, DragSource, FloatingId, LayoutDirection, LogicalPoint, NodeId, ResizeEdge,
-    SolvedFloating, SurfaceId, SurfaceLayout, TabKey,
+    CloseScope, DockSide, DragSource, FloatingId, LayoutDirection, LogicalPoint, NodeId,
+    ResizeEdge, SolvedFloating, SurfaceId, SurfaceLayout, TabKey,
 };
 use egui::{
     Align2, Context, CursorIcon, FontId, LayerId, Order, PointerButton, Pos2, Rect, Sense, Stroke,
@@ -37,8 +37,9 @@ impl EguiDockWorkspace {
         )
     }
 
-    pub(super) fn clear_floating_layers(&mut self, surface: SurfaceId, ctx: &Context) {
-        for layer in self.floating_layers.remove(&surface).into_iter().flatten() {
+    pub(super) fn clear_elevated_layers(&mut self, surface: SurfaceId, ctx: &Context) {
+        for layer in self.elevated_layers.remove(&surface).into_iter().flatten() {
+            Self::clear_layer_paint(ctx, layer);
             Self::clear_area(ctx, layer);
         }
     }
@@ -59,20 +60,31 @@ impl EguiDockWorkspace {
             .find(|frame| !self.is_dragged_float(frame.id) && frame.clip_bounds.contains(point))
     }
 
-    pub(super) fn sync_floating_layers(&mut self, solved: &SurfaceLayout, ui: &Ui) {
+    pub(super) fn island_layer(
+        &self,
+        surface: SurfaceId,
+        side: DockSide,
+        parent: LayerId,
+    ) -> LayerId {
+        LayerId::new(
+            parent.order.max(Order::Middle),
+            self.widget_id(("island_layer", surface, side)),
+        )
+    }
+
+    pub(super) fn sync_elevated_layers(&mut self, solved: &SurfaceLayout, ui: &Ui) {
         let surface = solved.surface;
         let mount = self.surface_mounts[&surface];
-        let mut layers = Vec::with_capacity(solved.contained.len());
-        for (rank, floating) in solved.contained.iter().enumerate() {
-            let layer = self.floating_layer(surface, rank, mount.layer);
-            let rect = to_egui_rect(floating.clip_bounds, mount.rect).intersect(mount.clip);
+        let mut layers = Vec::new();
+        let mut register = |layer: LayerId, rect: Rect, enabled: bool| {
+            let rect = rect.intersect(mount.clip);
             ui.ctx().memory_mut(|mem| {
                 mem.areas_mut().set_state(
                     layer,
                     egui::AreaState {
                         pivot_pos: Some(rect.min),
                         size: Some(rect.size().max(Vec2::ZERO)),
-                        interactable: rect.is_positive() && !self.is_dragged_float(floating.id),
+                        interactable: rect.is_positive() && enabled,
                         ..Default::default()
                     },
                 );
@@ -81,12 +93,52 @@ impl EguiDockWorkspace {
                 ui.ctx().set_sublayer(mount.layer, layer);
             }
             layers.push(layer);
+        };
+        // egui preserves insertion order within an Order. Reserve all four ranks before
+        // the first float, even if an island is enabled later in the session.
+        if !solved.contained.is_empty()
+            || solved
+                .edge_docks
+                .iter()
+                .any(dockspace::SolvedEdgeDock::is_island)
+        {
+            for side in [
+                DockSide::Left,
+                DockSide::Right,
+                DockSide::Top,
+                DockSide::Bottom,
+            ] {
+                let layer = self.island_layer(surface, side, mount.layer);
+                let dock = solved.edge_docks.iter().find(|d| {
+                    d.side == side
+                        && d.is_island()
+                        && (d.open || d.collapsed_strip_bounds.is_some())
+                });
+                let rect = dock.map_or(Rect::ZERO, |d| {
+                    let bounds = to_egui_rect(d.bounds, mount.rect);
+                    d.resize_handle
+                        .filter(|_| d.open && !d.auto_collapsed)
+                        .map_or(bounds, |handle| {
+                            bounds.union(to_egui_rect(handle, mount.rect))
+                        })
+                });
+                register(layer, rect, dock.is_some());
+            }
         }
-        if let Some(previous) = self.floating_layers.insert(surface, layers) {
-            for layer in previous.into_iter().skip(solved.contained.len()) {
+        for (rank, floating) in solved.contained.iter().enumerate() {
+            let layer = self.floating_layer(surface, rank, mount.layer);
+            register(
+                layer,
+                to_egui_rect(floating.clip_bounds, mount.rect),
+                !self.is_dragged_float(floating.id),
+            );
+        }
+        if let Some(previous) = self.elevated_layers.get(&surface) {
+            for &layer in previous.iter().filter(|l| !layers.contains(l)) {
                 Self::clear_area(ui.ctx(), layer);
             }
         }
+        self.elevated_layers.insert(surface, layers);
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

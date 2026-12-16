@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/islands.rs"]
+mod islands;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1868,14 +1871,15 @@ fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
         over_foreign_window: false,
         over_own_chrome: false,
         monitors: Vec::new(),
-        viewports: vec![ViewportSnapshot {
-            surface: pop,
-            outer_bounds: bounds,
-            client_bounds: bounds,
-            logical_bounds: ws.last_layout(pop).unwrap().bounds,
-            scale_factor: ScaleFactor::new(1.0).unwrap(),
-            is_focused: false,
-        }],
+        viewports: vec![ViewportSnapshot::from_element_bounds(
+            pop,
+            bounds,
+            bounds,
+            ws.last_layout(pop).unwrap().bounds,
+            ScaleFactor::new(1.0).unwrap(),
+            ScaleFactor::new(1.0).unwrap(),
+            false,
+        )],
     };
     ws.set_desktop_drag_sampler(move || Some(sample.clone()));
     for (modal_before_release, modal_on_release) in [(true, true), (false, true), (false, false)] {
@@ -4085,22 +4089,17 @@ fn programmatic_pop_out_close_cascade_and_simulated_live_tear_off() {
 
     let full_mon = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
     let one = ScaleFactor::new(1.0).unwrap();
-    let monitor = MonitorWorkArea {
-        work_area: full_mon,
-        bounds: full_mon,
-        scale_factor: one,
-        desktop_unit_scale: one,
-        is_primary: true,
-    };
+    let monitor = MonitorWorkArea::physical(full_mon, full_mon, one, true);
     let primary_phys = PhysicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap();
-    let primary_snap = ViewportSnapshot {
-        surface: MAIN_SURFACE,
-        outer_bounds: primary_phys,
-        client_bounds: primary_phys,
-        logical_bounds: LogicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap(),
-        scale_factor: one,
-        is_focused: true,
-    };
+    let primary_snap = ViewportSnapshot::from_element_bounds(
+        MAIN_SURFACE,
+        primary_phys,
+        primary_phys,
+        LogicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap(),
+        one,
+        one,
+        true,
+    );
     // Cursor moves well outside primary window (`x = 1280, y = 240`).
     *drag_input_slot.lock().unwrap() = Some(DesktopDragInput {
         cursor: PhysicalPoint::new(1280.0, 240.0).unwrap(),
@@ -4324,13 +4323,12 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
         .find(|d| d.side == DockSide::Left)
         .expect("left edge dock");
     assert!(edge.open);
-    // Default trailing actions: Collapse, Zoom, and Panel Actions.
-    let edge_hdr = edge.tree.as_ref().unwrap().tabs[0]
-        .header_bounds
-        .expect("edge header");
-    let collapse_btn = Pos2::new(
-        (edge_hdr.max().x() - 50.0) as f32,
-        edge_hdr.center().y() as f32,
+    let edge_node = edge.tree.as_ref().unwrap().tabs[0].node;
+    let collapse_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, edge_node)
+            .unwrap()
+            .action_bounds(dockspace_chrome::HeaderActionId::CollapseDrawer)
+            .unwrap(),
     );
     h.click(&mut ws, &mut viewer, collapse_btn);
     h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
@@ -4369,13 +4367,12 @@ fn pop_out_dock_back_button_and_open_edge_dock_collapse_button() {
         Modifiers::NONE,
         0.016,
     );
-    let pop_hdr = ws.last_layout(pop_sid).unwrap().main.as_ref().unwrap().tabs[0]
-        .header_bounds
-        .expect("pop header");
-    // Single-tab pop-out trailing actions: Dock Back, Zoom, and Panel Actions.
-    let dock_back_btn = Pos2::new(
-        (pop_hdr.max().x() - 50.0) as f32,
-        pop_hdr.center().y() as f32,
+    let pop_node = ws.last_layout(pop_sid).unwrap().main.as_ref().unwrap().tabs[0].node;
+    let dock_back_btn = rect_center(
+        ws.last_tab_strip(pop_sid, pop_node)
+            .unwrap()
+            .action_bounds(dockspace_chrome::HeaderActionId::DockBack)
+            .unwrap(),
     );
     pop_h.step_surface(
         pop_sid,
@@ -5083,22 +5080,17 @@ fn provisional_tear_off_renders_live_single_pane_preview_and_group_fallback() {
 
     let full_mon = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
     let one = ScaleFactor::new(1.0).unwrap();
-    let monitor = MonitorWorkArea {
-        work_area: full_mon,
-        bounds: full_mon,
-        scale_factor: one,
-        desktop_unit_scale: one,
-        is_primary: true,
-    };
+    let monitor = MonitorWorkArea::physical(full_mon, full_mon, one, true);
     let primary_phys = PhysicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap();
-    let primary_snap = ViewportSnapshot {
-        surface: MAIN_SURFACE,
-        outer_bounds: primary_phys,
-        client_bounds: primary_phys,
-        logical_bounds: LogicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap(),
-        scale_factor: one,
-        is_focused: true,
-    };
+    let primary_snap = ViewportSnapshot::from_element_bounds(
+        MAIN_SURFACE,
+        primary_phys,
+        primary_phys,
+        LogicalRect::new(0.0, 0.0, 960.0, 640.0).unwrap(),
+        one,
+        one,
+        true,
+    );
     *drag_slot.lock().unwrap() = Some(DesktopDragInput {
         cursor: PhysicalPoint::new(1280.0, 240.0).unwrap(),
         hovered_surface: None,

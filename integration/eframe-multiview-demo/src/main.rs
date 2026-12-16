@@ -95,6 +95,7 @@ fn build_layout() -> DockLayout {
         DockRoot::new(RootId::const_new::<11>(), DockNode::tabs([ITEM_LOG])),
         150.0,
     )
+    .with_mode(dockspace::EdgeDockMode::Island)
     .with_collapsed_strip(24.0);
     let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main))
         .with_edge_dock(left)
@@ -111,6 +112,7 @@ impl MultiviewApp {
     fn new() -> Self {
         let mut workspace =
             EguiDockWorkspace::new(build_layout(), DockPolicy::default()).expect("workspace");
+        *workspace.dockspace_mut().config_mut() = dockspace::LayoutConfig::island();
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
         Self {
             workspace,
@@ -129,7 +131,7 @@ impl eframe::App for MultiviewApp {
         let handles = PatchedEframeHandles(frame);
         egui::Panel::top("multiview_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("dockspace v0.4.0 — Live OS Multiview").strong());
+                ui.label(RichText::new("dockspace — Live OS Multiview").strong());
                 ui.separator();
                 let live = self.workspace.supports_live_tear_off();
                 ui.label(format!(
@@ -151,7 +153,7 @@ impl eframe::App for MultiviewApp {
 fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("dockspace v0.4.0 — Patched eframe Live OS Multiview")
+            .with_title("dockspace — Patched eframe Live OS Multiview")
             .with_inner_size(Vec2::new(1180.0, 720.0)),
         ..Default::default()
     };
