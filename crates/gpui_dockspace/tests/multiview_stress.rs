@@ -1473,6 +1473,7 @@ fn background_float_tab_click_raises_and_selects_then_resizes_and_drags(cx: &mut
     assert_eq!(work.surface(B), POP_A);
     work.assert_painted_only(B, POP_A);
 
+    let committed = work.read(|ws| ws.dockspace().to_layout());
     work.double_click(main, work.tab(main, C));
     work.resize(main, SMALL);
     assert!(work.frame(main).zoomed.is_some());
@@ -1484,12 +1485,22 @@ fn background_float_tab_click_raises_and_selects_then_resizes_and_drags(cx: &mut
     let frame = work.frame(main);
     assert!(frame.zoomed.is_none());
     assert_eq!(frame.contained.len(), 3);
+    assert_eq!(work.read(|ws| ws.dockspace().to_layout()), committed);
     for float in &frame.contained {
         let title = float
             .title_bounds
             .intersect(frame.padded_bounds)
             .expect("reachable float title");
-        assert!(title.width() >= 50.0 && title.height() >= 12.0, "{float:?}");
+        // Core keeps 48 points of the frame reachable, including its border.
+        let border = float.title_bounds.x() - float.outer_bounds.x();
+        assert!(
+            title.width() + border >= 48.0 && title.height() >= 12.0,
+            "{float:?}"
+        );
+        assert_eq!(
+            float.clip_bounds,
+            float.outer_bounds.intersect(frame.padded_bounds).unwrap()
+        );
     }
     work.assert_idle();
 }

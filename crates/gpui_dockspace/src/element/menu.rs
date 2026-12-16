@@ -214,8 +214,10 @@ impl Menu {
                     .as_ref()
                     .is_some_and(|tree| tree.tabs.iter().any(|tabs| tabs.node == node))
             })
-        }) {
-            rows.push(Row::from_control(super::drawer_mode_control(ws, dock)));
+        }) && ws.core.can_change_edge_dock_mode(surface, dock.side)
+            && let Some(control) = super::drawer_mode_control(ws, dock)
+        {
+            rows.push(Row::from_control(control));
         }
         if members.is_some() {
             rows.extend([Row::command(

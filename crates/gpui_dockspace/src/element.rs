@@ -54,7 +54,7 @@ struct DropPlane {
     owner: SurfaceHitOwner,
 }
 
-struct GuideHit {
+struct LayerHit {
     bounds: LogicalRect,
     owner: SurfaceHitOwner,
 }
@@ -85,41 +85,52 @@ pub(crate) struct FrameGeometry {
     menu_anchors: Vec<(MenuKind, LogicalRect, Hitbox)>,
     surface: SurfaceId,
     planes: Vec<DropPlane>,
-    guides: Vec<GuideHit>,
+    guides: Vec<LayerHit>,
+    controls: Vec<LayerHit>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DropHit {
-    pub(crate) tab: Option<TabDropSlot>,
+pub(crate) enum DropHit {
+    Gap(TabDropSlot),
+    Blocked,
+    // Outside the header, eligible for content docking.
+    Outside,
 }
 
 impl FrameGeometry {
-    pub(crate) fn drop_at(&self, at: Point<Pixels>, window: &Window) -> Option<DropHit> {
-        let plane = self.planes.iter().rev().find(|plane| {
+    pub(crate) fn drop_at(&self, at: Point<Pixels>, window: &Window) -> DropHit {
+        let Some(plane) = self.planes.iter().rev().find(|plane| {
             plane.hitbox.bounds.contains(&at) && plane.hitbox.content_mask.bounds.contains(&at)
-        })?;
+        }) else {
+            return DropHit::Blocked;
+        };
         if !plane.hitbox.is_hovered_at(at, window) {
-            return None;
+            return DropHit::Blocked;
         }
-        let local = local_point(at, self.bounds.origin)?;
+        let Some(local) = local_point(at, self.bounds.origin) else {
+            return DropHit::Blocked;
+        };
+        let hit = |region: &LayerHit| region.owner == plane.owner && region.bounds.contains(local);
         // A guide painted over a tab strip is the drop affordance at that point.
-        if self
-            .guides
-            .iter()
-            .any(|guide| guide.owner == plane.owner && guide.bounds.contains(local))
-        {
-            return Some(DropHit { tab: None });
+        if self.guides.iter().any(hit) {
+            return DropHit::Outside;
         }
-        let bar = self.tabs.iter().rev().find(|bar| {
-            bar.owner == plane.owner
-                && bar.clip.contains(local)
-                && bar.hitbox.is_hovered_at(at, window)
-        });
-        let tab = if let Some(bar) = bar {
-            let TabStripDropHit::Gap { index, hovered } = bar.strip.drop_hit_at(local) else {
-                return None;
-            };
-            Some(TabDropSlot {
+        if self.controls.iter().any(hit) {
+            return DropHit::Blocked;
+        }
+        let Some(bar) = self
+            .tabs
+            .iter()
+            .rev()
+            .find(|bar| bar.owner == plane.owner && bar.clip.contains(local))
+        else {
+            return DropHit::Outside;
+        };
+        if !bar.hitbox.is_hovered_at(at, window) {
+            return DropHit::Blocked;
+        }
+        match bar.strip.drop_hit_at(local) {
+            TabStripDropHit::Gap { index, hovered } => DropHit::Gap(TabDropSlot {
                 surface: self.surface,
                 tabs_node: bar.node,
                 index,
@@ -129,11 +140,10 @@ impl FrameGeometry {
                         .iter()
                         .any(|tab| tab.key == *key && !tab.selected)
                 }),
-            })
-        } else {
-            None
-        };
-        Some(DropHit { tab })
+            }),
+            TabStripDropHit::Blocked => DropHit::Blocked,
+            TabStripDropHit::Outside => DropHit::Outside,
+        }
     }
 
     fn hovered_tab(
@@ -466,7 +476,14 @@ impl Painter<'_> {
                 ));
             }
             if let Ok(rect) = LogicalRect::new(0.0, 0.0, plane.width(), 32.0) {
-                self.header_controls(rect, plane, Vec::new(), buttons, "surface");
+                self.header_controls(
+                    rect,
+                    plane,
+                    SurfaceHitOwner::Main,
+                    Vec::new(),
+                    buttons,
+                    "surface",
+                );
             }
         }
         if let Some(menu) = self
@@ -663,6 +680,9 @@ impl Painter<'_> {
                 Action::Drawer(dock.side),
             );
             self.draw(strip_button, strip, clip);
+            if let Some(visible) = strip.intersect(clip) {
+                self.drawer_mode_pill(dock, visible);
+            }
         }
         if dock.open
             && !dock.tree.as_ref().is_some_and(|tree| {
@@ -698,6 +718,11 @@ impl Painter<'_> {
     }
 
     fn drawer_mode_pill(&mut self, dock: &SolvedEdgeDock, clip: LogicalRect) {
+        let Some((icon, label, enabled, action)) =
+            drawer_mode_control(self.workspace.read(self.cx), dock)
+        else {
+            return;
+        };
         let size = CONTROL_WIDTH.min(clip.width()).min(clip.height());
         let pad = 6.0_f64
             .min((clip.width() - size) * 0.5)
@@ -707,11 +732,17 @@ impl Painter<'_> {
         } else {
             clip.max().x() - size - pad
         };
-        let Ok(rect) = LogicalRect::new(x, clip.y() + pad, size, size) else {
+        // Keep the leading end of a vertical rail free for its expand icon.
+        let y = if dock.collapsed_strip_bounds.is_some()
+            && dock.physical_side.axis() == dockspace::Axis::Horizontal
+        {
+            clip.max().y() - size - pad
+        } else {
+            clip.y() + pad
+        };
+        let Ok(rect) = LogicalRect::new(x, y, size, size) else {
             return;
         };
-        let (icon, label, enabled, action) =
-            drawer_mode_control(self.workspace.read(self.cx), dock);
         self.hitbox(rect, HitboxBehavior::BlockMouse);
         let button = self.button(
             format!("drawer-mode-{:?}", dock.side).into(),
@@ -832,6 +863,7 @@ impl Painter<'_> {
             self.header_controls(
                 header,
                 header,
+                SurfaceHitOwner::Floating(floating.id),
                 status,
                 buttons,
                 &format!("floating-{}", floating.id.get()),
@@ -912,7 +944,7 @@ fn visible_floats(
     })
 }
 
-pub(crate) fn drawer_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
+fn drawer_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
     if dock.is_island() {
         SurfaceHitOwner::IslandEdge(dock.root)
     } else {
@@ -920,18 +952,37 @@ pub(crate) fn drawer_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
     }
 }
 
-fn drawer_mode_control(ws: &DockWorkspace, dock: &SolvedEdgeDock) -> Control {
+pub(crate) fn root_layer(
+    layout: &SurfaceLayout,
+    root: Option<dockspace::RootId>,
+) -> (SurfaceHitOwner, LogicalRect) {
+    if let Some(frame) = layout
+        .contained
+        .iter()
+        .find(|frame| Some(frame.root) == root)
+    {
+        (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds)
+    } else if let Some(dock) = layout
+        .edge_docks
+        .iter()
+        .find(|dock| Some(dock.root) == root)
+    {
+        (drawer_owner(dock), dock.bounds)
+    } else {
+        (SurfaceHitOwner::Main, layout.main_bounds)
+    }
+}
+
+fn drawer_mode_control(ws: &DockWorkspace, dock: &SolvedEdgeDock) -> Option<Control> {
+    if !dock.allow_mode_change {
+        return None;
+    }
     let (icon, label) = if dock.is_island() {
         (DockIcon::DockBack, ws.labels.dock_drawer.clone())
     } else {
         (DockIcon::Float, ws.labels.island_drawer.clone())
     };
-    (
-        icon,
-        label,
-        !ws.core.policy().locked,
-        Action::DrawerMode(dock.side),
-    )
+    Some((icon, label, true, Action::DrawerMode(dock.side)))
 }
 
 fn floating_panel(floating: &SolvedFloating) -> Option<(NodeId, TabKey)> {
@@ -1091,7 +1142,7 @@ impl Painter<'_> {
             ));
         }
         if let Some(dock) = drawer {
-            buttons.push(drawer_mode_control(ws, dock));
+            buttons.extend(drawer_mode_control(ws, dock));
         }
         if ws.is_pop_out(self.stamp.surface) {
             buttons.push((
@@ -1232,6 +1283,7 @@ impl Painter<'_> {
         self.header_controls(
             header,
             header_clip,
+            owner,
             toolbar,
             buttons,
             &format!("tabs-{}", tabs.node.get()),
@@ -1507,6 +1559,7 @@ impl Painter<'_> {
         &mut self,
         header: LogicalRect,
         clip: LogicalRect,
+        owner: SurfaceHitOwner,
         toolbar: Vec<AnyElement>,
         buttons: Vec<Control>,
         id: &str,
@@ -1518,6 +1571,17 @@ impl Painter<'_> {
         let content = self.header_content(header, count);
         let width = (header.width() - content.width()) / count as f64;
         let rtl = self.direction == LayoutDirection::Rtl;
+        // Include inter-button padding and disabled controls, even when the
+        // tab viewport itself is entirely clipped out of the frame.
+        if let Ok(band) = LogicalRect::new(
+            if rtl { header.x() } else { content.max().x() },
+            header.y(),
+            header.width() - content.width(),
+            header.height(),
+        ) && let Some(bounds) = band.intersect(clip)
+        {
+            self.frame.controls.push(LayerHit { bounds, owner });
+        }
         let rect_at = |index: usize| {
             let x = if rtl {
                 content.x() - width * (index + 1) as f64
@@ -1712,6 +1776,7 @@ impl Element for DockspaceElement {
                     menu_anchors: Vec::new(),
                     planes: Vec::new(),
                     guides: Vec::new(),
+                    controls: Vec::new(),
                 },
             };
             painter.compose(&layout);

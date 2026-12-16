@@ -8,7 +8,7 @@ use gpui::{
     TextRun, div, px,
 };
 
-use super::{GuideHit, Painter, one_line};
+use super::{LayerHit, Painter, one_line};
 use crate::DockIcon;
 
 impl Painter<'_> {
@@ -18,17 +18,17 @@ impl Painter<'_> {
         owner: SurfaceHitOwner,
         clip: LogicalRect,
     ) {
-        let Some(overlay) = layout
-            .overlay
-            .as_ref()
-            .filter(|overlay| overlay.target_owner == Some(owner))
-        else {
+        let Some(overlay) = &layout.overlay else {
             return;
         };
-        if let Some(preview) = overlay.drop_preview {
+        let targeted = overlay.target_owner == Some(owner);
+        if let Some(preview) = overlay.drop_preview.filter(|_| targeted) {
             self.draw(self.skin.render_drop_preview(self.theme), preview, clip);
         }
         for cluster in &overlay.guide_clusters {
+            if super::root_layer(layout, cluster.root).0 != owner {
+                continue;
+            }
             if let GuideClusterScope::LocalNode(node) = cluster.scope {
                 let blockers = self.nested_guide_blockers(layout, node);
                 self.guide_cluster(cluster, clip, owner, &blockers);
@@ -43,7 +43,7 @@ impl Painter<'_> {
                 self.guide_cluster(cluster, clip, owner, &blockers);
             }
         }
-        if let Some(gap) = overlay.tab_gap {
+        if let Some(gap) = overlay.tab_gap.filter(|_| targeted) {
             self.tab_caret(gap, owner, clip);
         }
     }
@@ -148,7 +148,7 @@ impl Painter<'_> {
             if button.enabled
                 && let Some(bounds) = button.bounds.intersect(clip)
             {
-                self.frame.guides.push(GuideHit { bounds, owner });
+                self.frame.guides.push(LayerHit { bounds, owner });
             }
             self.draw(
                 self.skin.render_drop_guide(button, cluster.scope, theme),
