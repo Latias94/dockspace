@@ -13,7 +13,8 @@ use crate::style::EguiDockStyle;
 use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragModifiers, DragSource, DragUpdate, ExternalDropTarget,
-    FloatingId, ItemId, LayoutDirection, LogicalPoint, NodeId, SurfaceId, TabDropSlot, TabKey,
+    FloatingId, ItemId, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SurfaceId, TabDropSlot,
+    TabKey,
 };
 use dockspace_chrome::TabStripDropHit;
 use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
@@ -25,6 +26,27 @@ pub(super) struct Blocked;
 const DRAG_THRESHOLD_PT: f32 = 5.0;
 const DRAG_SCROLL_EDGE_PT: f64 = 24.0;
 const DRAG_SCROLL_SPEED_PT: f64 = 1000.0;
+
+// Mounted layouts start at zero. Shift the point and work area together so their
+// desktop mapping stays unchanged, including points just outside the work area.
+fn normalize_desktop_sample(mut sample: DesktopDragInput) -> DesktopDragInput {
+    for viewport in &mut sample.viewports {
+        let origin = viewport.logical_bounds.min();
+        if origin == LogicalPoint::ZERO {
+            continue;
+        }
+        if sample.hovered_surface == Some(viewport.surface)
+            && let Some(point) = sample.hovered_local_pos
+        {
+            sample.hovered_local_pos =
+                LogicalPoint::new(point.x() - origin.x(), point.y() - origin.y()).ok();
+        }
+        viewport.logical_bounds =
+            LogicalRect::from_min_size(LogicalPoint::ZERO, viewport.logical_bounds.size())
+                .expect("a validated rectangle has finite dimensions");
+    }
+    sample
+}
 
 #[derive(Default)]
 pub(super) enum Gesture {
@@ -492,7 +514,7 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) -> Option<DesktopDragInput> {
         if let Some(sampler) = &mut self.desktop_drag_sampler {
-            return sampler();
+            return sampler().map(normalize_desktop_sample);
         }
         #[cfg(feature = "native-multiview")]
         if self.native_tear_off_available
@@ -769,4 +791,69 @@ pub(super) fn resize_drag_points(
             to_local_point(position, avail),
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{EdgeInsets, LogicalSize, PhysicalRect, ScaleFactor, ViewportSnapshot};
+
+    #[test]
+    fn normalization_preserves_desktop_mapping_and_all_window_metadata() {
+        let viewport = |surface, x, dpi, insets, focused| {
+            let window = PhysicalRect::new(x, 120.0, 800.0, 600.0).unwrap();
+            ViewportSnapshot::with_chrome_insets(
+                surface,
+                window,
+                window,
+                LogicalSize::new(800.0, 600.0).unwrap(),
+                insets,
+                ScaleFactor::new(1.0).unwrap(),
+                ScaleFactor::new(dpi).unwrap(),
+                focused,
+            )
+            .unwrap()
+        };
+        let source = viewport(
+            SurfaceId::const_new::<1>(),
+            -900.0,
+            1.5,
+            EdgeInsets::uniform(8.0),
+            true,
+        );
+        let target = viewport(
+            SurfaceId::const_new::<2>(),
+            100.0,
+            2.0,
+            EdgeInsets::new(48.0, 64.0, 0.0, 0.0),
+            false,
+        );
+        let point = LogicalPoint::new(58.0, 74.0).unwrap();
+        let cursor = target.local_to_desktop(point).unwrap();
+        let sample = normalize_desktop_sample(DesktopDragInput {
+            cursor,
+            hovered_surface: Some(target.surface),
+            hovered_local_pos: Some(point),
+            over_foreign_window: false,
+            over_own_chrome: false,
+            monitors: vec![],
+            viewports: vec![source, target],
+        });
+        let local = LogicalPoint::new(10.0, 10.0).unwrap();
+        assert_eq!(sample.hovered_local_pos, Some(local));
+        assert_eq!(sample.viewports[1].local_to_desktop(local).unwrap(), cursor);
+        assert_eq!(
+            sample.viewports,
+            [
+                ViewportSnapshot {
+                    logical_bounds: LogicalRect::new(0.0, 0.0, 784.0, 584.0).unwrap(),
+                    ..source
+                },
+                ViewportSnapshot {
+                    logical_bounds: LogicalRect::new(0.0, 0.0, 752.0, 536.0).unwrap(),
+                    ..target
+                },
+            ]
+        );
+    }
 }

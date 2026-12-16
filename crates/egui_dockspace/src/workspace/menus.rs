@@ -436,7 +436,9 @@ impl EguiDockWorkspace {
             drawer
                 .filter(|dock| dock.collapsible)
                 .map(|dock| PanelAction::CollapseDrawer(dock.side, dock.physical_side)),
-            drawer.map(|dock| PanelAction::ToggleMode(dock.side, dock.is_island())),
+            drawer
+                .filter(|dock| dock.allow_mode_change)
+                .map(|dock| PanelAction::ToggleMode(dock.side, dock.is_island())),
         ];
         let window_actions = [
             (floating.is_none() && self.dockspace.can_float(source).is_ok())

@@ -24,7 +24,9 @@ use dockspace::{
     DesktopDragInput, LogicalRect, MonitorWorkArea, PhysicalPoint, ScaleFactor, ViewportSnapshot,
 };
 #[cfg(feature = "native-multiview")]
-use dockspace_os::{NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState};
+pub use dockspace_os::NativeWindowKey;
+#[cfg(feature = "native-multiview")]
+use dockspace_os::{NativeWindowPlacementSnapshot, NativeWindowState};
 #[cfg(feature = "native-multiview")]
 use raw_window_handle::WindowHandle;
 
@@ -675,6 +677,18 @@ pub(crate) struct TrackedSurfaceRect {
 }
 
 #[cfg(feature = "native-multiview")]
+fn untracked_window_hit(
+    key: Option<NativeWindowKey>,
+    handles: &(impl NativeViewportHandles + ?Sized),
+) -> NativeWindowHit {
+    match key {
+        Some(key) if handles.is_own_window(key) => NativeWindowHit::OwnChrome,
+        Some(_) => NativeWindowHit::Foreign,
+        None => NativeWindowHit::Desktop,
+    }
+}
+
+#[cfg(feature = "native-multiview")]
 fn sample_native_desktop(
     viewports: &[ViewportId],
     provisional_viewport: Option<ViewportId>,
@@ -693,13 +707,7 @@ fn sample_native_desktop(
     }
 
     let top_key = dockspace_os::window_at_desktop_point(cursor, &excluded);
-    let mut hit = if top_key.is_some_and(|key| handles.is_own_window(key)) {
-        NativeWindowHit::OwnChrome
-    } else if top_key.is_some() {
-        NativeWindowHit::Foreign
-    } else {
-        NativeWindowHit::Desktop
-    };
+    let mut hit = None;
     let mut windows = BTreeMap::new();
     for &viewport in viewports {
         let Some(Some((native_key, geometry))) = handles.with_window_handle(viewport, |wh| {
@@ -717,12 +725,12 @@ fn sample_native_desktop(
         };
         windows.insert(viewport, geometry);
         if top_key.is_some() && native_key == top_key {
-            hit = NativeWindowHit::Viewport(viewport);
+            hit = Some(NativeWindowHit::Viewport(viewport));
         }
     }
     Some(NativeDesktopSnapshot {
         cursor,
-        hit,
+        hit: hit.unwrap_or_else(|| untracked_window_hit(top_key, handles)),
         monitors: cached_monitor_work_areas(),
         windows,
         coordinates_are_logical: caps.desktop_coordinates_are_logical,
@@ -868,6 +876,84 @@ mod tests {
             assert_eq!(size, Vec2::new(640.0, 480.0));
             assert!(host.contains_rect(Rect::from_min_size(pos, size)));
         }
+    }
+
+    #[cfg(feature = "native-multiview")]
+    #[test]
+    fn non_dock_application_window_suppresses_tear_off() {
+        use dockspace::{
+            DefaultMetrics, DockLayout, DockNode, DockPolicy, Dockspace, DragCommitOutcome,
+            DragHoverState, DragSource, DragUpdate, ItemId, LayoutDirection, LogicalPoint,
+            MAIN_SURFACE,
+        };
+
+        struct Backend {
+            settings: NativeWindowKey,
+        }
+        impl NativeViewportHandles for Backend {
+            fn with_window_handle<R>(
+                &self,
+                _: ViewportId,
+                _: impl FnOnce(WindowHandle<'_>) -> R,
+            ) -> Option<R> {
+                None
+            }
+
+            fn is_own_window(&self, key: NativeWindowKey) -> bool {
+                key == self.settings
+            }
+
+            fn desktop_snapshot(
+                &self,
+                _: &[ViewportId],
+                _: Option<ViewportId>,
+            ) -> Option<NativeDesktopSnapshot> {
+                let root = NativeWindowGeometry {
+                    outer_bounds: PhysicalRect::new(0.0, 0.0, 600.0, 400.0).unwrap(),
+                    client_origin: PhysicalPoint::new(0.0, 0.0).unwrap(),
+                };
+                Some(NativeDesktopSnapshot {
+                    cursor: PhysicalPoint::new(900.0, 100.0).unwrap(),
+                    hit: untracked_window_hit(Some(self.settings), self),
+                    monitors: vec![],
+                    windows: BTreeMap::from([(ViewportId::ROOT, root)]),
+                    coordinates_are_logical: false,
+                })
+            }
+        }
+
+        let backend = Backend {
+            settings: NativeWindowKey::from_raw(42),
+        };
+        assert_eq!(
+            untracked_window_hit(Some(NativeWindowKey::from_raw(43)), &backend),
+            NativeWindowHit::Foreign
+        );
+        let root = TrackedSurfaceRect {
+            viewport_id: ViewportId::ROOT,
+            widget_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)),
+            pixels_per_point: 1.0,
+            native_pixels_per_point: None,
+            is_focused: true,
+        };
+        let input =
+            sample_desktop_drag(&BTreeMap::from([(MAIN_SURFACE, root)]), None, &backend).unwrap();
+        assert!(input.over_own_chrome && !input.over_foreign_window);
+        assert_eq!(input.hovered_surface, None);
+
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::tabs([item, ItemId::const_new::<2>()]));
+        let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        let source = DragSource::Tab {
+            tabs: ds.item_location(item).unwrap().node,
+            key: item.into(),
+        };
+        ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
+        let update = DragUpdate::desktop(input, LayoutDirection::Ltr, Duration::ZERO);
+        let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+        assert_eq!(status.hover_state, DragHoverState::OwnChrome);
+        assert!(status.target.is_none() && status.effects.is_empty());
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
     }
 
     #[cfg(feature = "native-multiview")]

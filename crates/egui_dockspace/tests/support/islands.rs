@@ -107,6 +107,82 @@ fn panel_menu_survives_press_and_both_routes_toggle_a_noncollapsible_drawer() {
 }
 
 #[test]
+fn restricted_drawers_omit_mode_actions_without_reserving_header_space() {
+    for locked in [false, true] {
+        let (mut ws, mut viewer, mut h) = restricted_drawer(DockNode::tabs([D]), locked);
+        let node = drawer(&ws).tree.as_ref().unwrap().tabs[0].node;
+        let strip = ws.last_tab_strip(MAIN_SURFACE, node).unwrap();
+        assert!(strip.action_bounds(HeaderActionId::Pin).is_none());
+        assert!(!strip.hidden_actions.contains(&HeaderActionId::Pin));
+        assert_eq!(
+            strip
+                .action_bounds(HeaderActionId::CollapseDrawer)
+                .is_some(),
+            !locked
+        );
+        let used = strip.viewport.width()
+            + strip
+                .trailing_actions
+                .iter()
+                .map(|a| a.bounds.width())
+                .sum::<f64>();
+        assert!((strip.header_bounds.width() - used).abs() < 0.01);
+
+        let menu = action(&ws, HeaderActionId::PaneMenu);
+        h.click(&mut ws, &mut viewer, menu);
+        let output = h.step_idle(&mut ws, &mut viewer);
+        assert!(text_center(&output, "Float as Island").is_none());
+        assert!(text_center(&output, "Dock to Edge").is_none());
+        assert!(text_center(&output, "Zoom").is_some());
+        assert_eq!(text_center(&output, "Collapse drawer").is_some(), !locked);
+    }
+}
+
+#[test]
+fn restricted_bare_drawers_leave_the_mode_button_area_to_the_pane() {
+    for locked in [false, true] {
+        let (mut ws, mut viewer, mut h) = restricted_drawer(DockNode::pane(D), locked);
+        let output = h.step_idle(&mut ws, &mut viewer);
+        let bounds = drawer(&ws).bounds;
+        let center = Pos2::new(bounds.x() as f32 + 13.0, bounds.max().y() as f32 - 13.0);
+        assert!(!painted_rects(&output).any(|shape| shape.rect.center() == center));
+    }
+}
+
+fn restricted_drawer(
+    node: DockNode,
+    locked: bool,
+) -> (EguiDockWorkspace, TestViewer, HeadlessHarness) {
+    let edge = EdgeDockSpec::new(DockSide::Left, DockRoot::new(DRAWER, node), 140.0);
+    let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, DockNode::tabs([A])))
+        .with_edge_dock(edge);
+    let mut layout = DockLayout::new([surface]).unwrap();
+    if !locked {
+        let policy = dockspace::EdgeDockPolicy {
+            allow_mode_change: false,
+            ..dockspace::EdgeDockPolicy::default_for(DockSide::Left)
+        };
+        assert!(
+            layout
+                .apply_edge_dock_policy(MAIN_SURFACE, DockSide::Left, policy)
+                .unwrap()
+        );
+    }
+    let mut ws = EguiDockWorkspace::new(
+        layout,
+        DockPolicy {
+            locked,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(A, "Main"), (D, "Drawer")]);
+    let mut h = HeadlessHarness::new(480.0, 320.0);
+    h.step_idle(&mut ws, &mut viewer);
+    (ws, viewer, h)
+}
+
+#[test]
 fn mode_button_stays_reachable_on_bare_hidden_and_collapsed_drawers() {
     for (node, open) in [
         (DockNode::pane(D), true),
