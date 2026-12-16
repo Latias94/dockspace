@@ -13,6 +13,7 @@ use dockspace::{
     MAIN_ROOT, MAIN_SURFACE, RootId,
 };
 use egui::{RichText, Vec2, ViewportId, WidgetText};
+use egui_dockspace::multiview::NativeWindowKey;
 use egui_dockspace::{EguiDockWorkspace, NativeViewportHandles, PaneViewer, PopOutCloseBehavior};
 use raw_window_handle::{HasWindowHandle as _, WindowHandle};
 
@@ -23,7 +24,10 @@ const ITEM_INSPECTOR: ItemId = ItemId::const_new::<4>();
 const ITEM_LOG: ItemId = ItemId::const_new::<5>();
 
 /// Bridges patched `eframe::Frame::with_viewport_window` directly to `egui_dockspace::NativeViewportHandles`.
-struct PatchedEframeHandles<'a>(&'a eframe::Frame);
+struct PatchedEframeHandles<'a> {
+    frame: &'a eframe::Frame,
+    viewports: Vec<ViewportId>,
+}
 
 impl NativeViewportHandles for PatchedEframeHandles<'_> {
     fn with_window_handle<R>(
@@ -31,9 +35,17 @@ impl NativeViewportHandles for PatchedEframeHandles<'_> {
         viewport: ViewportId,
         f: impl FnOnce(WindowHandle<'_>) -> R,
     ) -> Option<R> {
-        self.0
+        self.frame
             .with_viewport_window(viewport, |window| window.window_handle().ok().map(f))
             .flatten()
+    }
+
+    fn is_own_window(&self, key: NativeWindowKey) -> bool {
+        self.viewports.iter().any(|&id| {
+            self.with_window_handle(id, NativeWindowKey::from_handle)
+                .flatten()
+                == Some(key)
+        })
     }
 }
 
@@ -128,7 +140,11 @@ impl eframe::App for MultiviewApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let handles = PatchedEframeHandles(frame);
+        let handles = PatchedEframeHandles {
+            frame,
+            // Include application windows without a docking surface, such as settings.
+            viewports: ui.input(|input| input.raw.viewports.keys().copied().collect()),
+        };
         egui::Panel::top("multiview_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("dockspace — Live OS Multiview").strong());

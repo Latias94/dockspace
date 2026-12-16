@@ -85,7 +85,7 @@ impl EguiDockWorkspace {
         if drawer.is_some_and(|dock| dock.collapsible) {
             add(HeaderActionId::CollapseDrawer, 90);
         }
-        if drawer.is_some() {
+        if drawer.is_some_and(|dock| dock.allow_mode_change) {
             add(HeaderActionId::Pin, 80);
         }
         if is_pop_out_surface && floating.is_none() && self.dockspace.can_dock_back(surface).is_ok()

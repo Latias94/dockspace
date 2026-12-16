@@ -299,7 +299,7 @@ impl EguiDockWorkspace {
         dock: &SolvedEdgeDock,
         avail: Rect,
     ) -> Option<Rect> {
-        if self.dockspace.policy().locked
+        if !dock.allow_mode_change
             || (!dock.open && dock.collapsed_strip_bounds.is_none())
             || dock.tree.iter().flat_map(|tree| &tree.tabs).any(|tabs| {
                 self.last_tab_strips

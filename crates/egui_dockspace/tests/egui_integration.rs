@@ -1812,6 +1812,104 @@ fn context_menu_press_cannot_switch_to_a_different_action_after_permissions_chan
 }
 
 #[test]
+fn inset_desktop_samples_resolve_mounted_tab_gaps_and_reject_host_chrome() {
+    use dockspace::{DragHoverState, EdgeInsets, LogicalPoint, LogicalSize};
+
+    let target = ItemId::const_new::<1>();
+    let moving = ItemId::const_new::<2>();
+    let staying = ItemId::const_new::<3>();
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([target]), DockNode::tabs([moving, staying])],
+        )
+        .unwrap(),
+    );
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer =
+        TestViewer::new(&[(target, "Destination"), (moving, "Move"), (staying, "Stay")]);
+    let mut h = HeadlessHarness::new(800.0, 520.0);
+    let mount = Rect::from_min_size(Pos2::new(48.0, 64.0), Vec2::new(720.0, 420.0));
+    let mut frame = |ws: &mut EguiDockWorkspace, events| {
+        h.frame(events, Modifiers::NONE, 0.016, |ui| {
+            ws.show(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(mount)),
+                &mut viewer,
+            );
+        });
+    };
+    frame(&mut ws, vec![]);
+    let tabs = main_tree(&ws).tabs[0].node;
+    let start = tab_body_center(
+        &ws,
+        MAIN_SURFACE,
+        main_tree(&ws).tabs[1].node,
+        moving.into(),
+    ) + mount.min.to_vec2();
+    frame(
+        &mut ws,
+        vec![
+            Event::PointerMoved(start),
+            primary_button(start, true, Modifiers::NONE),
+        ],
+    );
+
+    for (dpi, units) in [(1.5, 1.5), (2.0, 1.0)] {
+        let window = PhysicalRect::new(-1500.0, 120.0, 800.0 * units, 520.0 * units).unwrap();
+        let viewport = ViewportSnapshot::with_chrome_insets(
+            MAIN_SURFACE,
+            window,
+            window,
+            LogicalSize::new(800.0, 520.0).unwrap(),
+            EdgeInsets::new(48.0, 64.0, 32.0, 36.0),
+            ScaleFactor::new(units).unwrap(),
+            ScaleFactor::new(dpi).unwrap(),
+            true,
+        )
+        .unwrap();
+        for (x, y) in [
+            (10.0, 10.0),
+            (-0.001, 10.0),
+            (10.0, -0.001),
+            (720.0, 10.0),
+            (10.0, 420.0),
+        ] {
+            let point = LogicalPoint::new(48.0 + x, 64.0 + y).unwrap();
+            ws.set_desktop_drag_sampler(move || {
+                Some(DesktopDragInput {
+                    cursor: viewport.local_to_desktop(point).unwrap(),
+                    hovered_surface: Some(MAIN_SURFACE),
+                    hovered_local_pos: Some(point),
+                    over_foreign_window: false,
+                    over_own_chrome: false,
+                    monitors: vec![],
+                    viewports: vec![viewport],
+                })
+            });
+            frame(
+                &mut ws,
+                vec![Event::PointerMoved(start + Vec2::splat(100.0))],
+            );
+            let state = ws.dockspace().active_drag_hover_state();
+            if viewport.logical_bounds.contains(point) {
+                assert_eq!(state, Some(DragHoverState::Target));
+                let gap = ws
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .overlay
+                    .as_ref()
+                    .unwrap()
+                    .tab_gap
+                    .unwrap();
+                assert_eq!((gap.tabs_node, gap.index), (tabs, 0));
+            } else {
+                assert_eq!(state, Some(DragHoverState::OwnChrome), "{point:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
     let moving = ItemId::const_new::<1>();
     let staying = ItemId::const_new::<2>();
