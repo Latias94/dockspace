@@ -109,6 +109,8 @@ enum FuzzOp {
         approve: bool,
     },
     DocumentRoundTrip,
+    ToggleEdgeDockMode(u8),
+    RebaseFloats(u16, u16, bool),
     SolveWithMotion {
         ts_ms: u32,
         width: u16,
@@ -217,14 +219,16 @@ fn desktop_input(
             .unwrap();
             let physical =
                 PhysicalRect::new(x, y, logical.width() * scale, logical.height() * scale).unwrap();
-            ViewportSnapshot {
+            let units = ScaleFactor::new(scale).unwrap();
+            ViewportSnapshot::from_element_bounds(
                 surface,
-                outer_bounds: physical,
-                client_bounds: physical,
-                logical_bounds: logical,
-                scale_factor: ScaleFactor::new(scale).unwrap(),
-                is_focused: index == 0,
-            }
+                physical,
+                physical,
+                logical,
+                units,
+                units,
+                index == 0,
+            )
         })
         .collect();
     let hovered = if over_foreign {
@@ -236,14 +240,7 @@ fn desktop_input(
             .find(|viewport| viewport.client_bounds.contains(cursor))
     };
     let hovered_surface = hovered.map(|viewport| viewport.surface);
-    let hovered_local_pos = hovered.map(|viewport| {
-        let scale = viewport.scale_factor.get();
-        LogicalPoint::new(
-            (cursor.x() - viewport.client_bounds.x()) / scale,
-            (cursor.y() - viewport.client_bounds.y()) / scale,
-        )
-        .unwrap()
-    });
+    let hovered_local_pos = hovered.map(|viewport| viewport.desktop_to_local(cursor).unwrap());
     let monitors = [
         (-1920.0, -600.0, 1920.0, 1440.0, 1.5),
         (0.0, 0.0, 1920.0, 1080.0, 1.0),
@@ -668,6 +665,40 @@ fuzz_target!(|input: FuzzInput| {
                     expected_items.insert(new_item);
                 }
             }
+            FuzzOp::RebaseFloats(width, height, proportional) => {
+                let work = LogicalRect::new(
+                    24.0,
+                    32.0,
+                    f64::from(width.max(1)),
+                    f64::from(height.max(1)),
+                )
+                .unwrap();
+                let mode = if proportional {
+                    FloatingRebaseMode::Proportional
+                } else {
+                    FloatingRebaseMode::PreserveOriginOffset
+                };
+                let ids = ds.contained_floatings(MAIN_SURFACE);
+                if ds
+                    .rebase_floating_bounds(MAIN_SURFACE, bounds, work, mode)
+                    .is_ok()
+                {
+                    assert_eq!(ds.contained_floatings(MAIN_SURFACE), ids);
+                    assert_eq!(
+                        ds.rebase_floating_bounds(MAIN_SURFACE, work, work, mode),
+                        Ok(0)
+                    );
+                }
+            }
+            FuzzOp::ToggleEdgeDockMode(side) => {
+                let side = side_from_u8(side);
+                let previous = ds.edge_dock_mode(MAIN_SURFACE, side);
+                if let Ok(mode) = ds.toggle_edge_dock_mode(MAIN_SURFACE, side) {
+                    assert_ne!(previous, Some(mode));
+                    assert_eq!(ds.edge_dock_mode(MAIN_SURFACE, side), Some(mode));
+                    assert_eq!(ds.set_edge_dock_mode(MAIN_SURFACE, side, mode), Ok(false));
+                }
+            }
             FuzzOp::ToggleEdgeDock(side) => {
                 let _ = ds.toggle_edge_dock(MAIN_SURFACE, side_from_u8(side));
             }
@@ -857,6 +888,7 @@ fuzz_target!(|input: FuzzInput| {
                             preserve_group_as_layout_tab: alt,
                         },
                         now,
+                        over_own_chrome: false,
                         desktop: None,
                     };
                     let surfaces = ds.surfaces();
@@ -897,10 +929,19 @@ fuzz_target!(|input: FuzzInput| {
                             update.local_pos = LogicalPoint::new(x, y).ok();
                             update.surface_bounds = Some(bounds);
                         }
+                        update.over_own_chrome = !use_desktop && foreign;
                         let status = ds.update_drag(&update, &m);
                         let effects = ds.drain_effects();
                         if let Ok(status) = status {
                             assert_eq!(status.effects, effects);
+                            assert_eq!(
+                                status.target.is_some(),
+                                status.hover_state == DragHoverState::Target
+                            );
+                            if update.over_own_chrome {
+                                assert_eq!(status.hover_state, DragHoverState::OwnChrome);
+                                assert!(status.next_timer.is_none());
+                            }
                             preview.observe(&ds, effects);
                             let native =
                                 matches!(status.target, Some(DragTarget::NativeTearOff { .. }));

@@ -13,7 +13,9 @@ use dockspace::{
     MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceLayout, TabDropSlot, TabKey,
     TabMemberInfo,
 };
-use dockspace_chrome::{SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripHit};
+use dockspace_chrome::{
+    SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripDropHit, TabStripHit,
+};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::crossterm::event::{
@@ -82,6 +84,7 @@ pub fn terminal_tab_strip_config() -> TabStripConfig {
         reserve_close_slot: false,
         overflow_button_extent: CELL_WIDTH,
         spacing: CELL_WIDTH,
+        action_spacing: 0.0,
     }
 }
 
@@ -527,43 +530,29 @@ impl RatatuiDockApp {
             let mut dock_hit = available;
             let mut tab_slot = None;
             if available && let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
-                match strip.hit_test(pos) {
-                    Some(
-                        TabStripHit::ScrollBackward
-                        | TabStripHit::ScrollForward
-                        | TabStripHit::OverflowMenu,
-                    ) => {
-                        dock_hit = false;
-                    }
-                    hit => {
+                match strip.drop_hit_at(pos) {
+                    TabStripDropHit::Gap { index, hovered } => {
                         tab_slot = Some(TabDropSlot {
                             surface,
                             tabs_node: node,
-                            index: strip.drop_index_at(pos),
-                            hovered_tab: match hit {
-                                Some(TabStripHit::TabBody(key)) => Some(key),
-                                _ => None,
-                            },
+                            index,
+                            hovered_tab: hovered,
                         });
                     }
+                    TabStripDropHit::Blocked => dock_hit = false,
+                    TabStripDropHit::Outside => {}
                 }
             }
             // An occluded observation clears both the core drop target and the dwell timer.
-            self.dockspace.update_drag(
-                &DragUpdate {
-                    surface: dock_hit.then_some(surface),
-                    local_pos: Some(pos),
-                    surface_bounds: Some(rect_to_logical(self.last_dock_area)),
-                    direction: LayoutDirection::Ltr,
-                    tab_slot,
-                    modifiers: DragModifiers {
-                        suppress_docking: modifiers.contains(KeyModifiers::SHIFT),
-                        preserve_group_as_layout_tab: modifiers.contains(KeyModifiers::ALT),
-                    },
-                    now,
-                },
-                &TerminalMetrics,
-            )?;
+            let bounds = rect_to_logical(self.last_dock_area);
+            let mut update = DragUpdate::local(surface, pos, bounds, LayoutDirection::Ltr, now);
+            update.over_own_chrome = !dock_hit && bounds.contains(pos);
+            update.tab_slot = tab_slot;
+            update.modifiers = DragModifiers {
+                suppress_docking: modifiers.contains(KeyModifiers::SHIFT),
+                preserve_group_as_layout_tab: modifiers.contains(KeyModifiers::ALT),
+            };
+            self.dockspace.update_drag(&update, &TerminalMetrics)?;
             self.redraw_requested = true;
         }
         Ok(())
@@ -748,7 +737,7 @@ impl RatatuiDockApp {
                     self.redraw_requested = true;
                     return true;
                 }
-                TabStripHit::EmptySpace => return true,
+                TabStripHit::Action(_) | TabStripHit::EmptySpace => return true,
             }
         }
 

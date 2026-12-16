@@ -279,17 +279,11 @@ impl Desktop {
     fn sample(&self) -> Option<DesktopDragInput> {
         let cursor = self.cursor.get()?;
         let viewports = self.viewports.borrow().clone();
-        let hit = viewports.iter().find(|v| v.client_bounds.contains(cursor));
+        let hit = viewports.iter().find(|v| v.contains_desktop_point(cursor));
         Some(DesktopDragInput {
             cursor,
             hovered_surface: hit.map(|v| v.surface),
-            hovered_local_pos: hit.map(|v| {
-                LogicalPoint::new(
-                    cursor.x() - v.client_bounds.x(),
-                    cursor.y() - v.client_bounds.y(),
-                )
-                .unwrap()
-            }),
+            hovered_local_pos: hit.map(|v| v.desktop_to_local(cursor).unwrap()),
             over_foreign_window: false,
             over_own_chrome: false,
             monitors: Vec::new(),
@@ -419,16 +413,16 @@ impl<'a> Workbench<'a> {
                 let client =
                     PhysicalRect::new(index as f64 * 1500.0, 80.0, bounds.width(), bounds.height())
                         .unwrap();
-                ViewportSnapshot {
+                ViewportSnapshot::from_element_bounds(
                     surface,
-                    outer_bounds: client,
-                    client_bounds: client,
-                    logical_bounds: bounds,
-                    scale_factor: ScaleFactor::new(1.0).unwrap(),
-                    is_focused: self
-                        .ui(surface)
+                    client,
+                    client,
+                    bounds,
+                    ScaleFactor::new(1.0).unwrap(),
+                    ScaleFactor::new(if index % 2 == 0 { 1.0 } else { 2.0 }).unwrap(),
+                    self.ui(surface)
                         .update(|window, _| window.is_window_active()),
-                }
+                )
             })
             .collect();
     }
@@ -1090,6 +1084,40 @@ fn platform_close_veto_approval_and_forced_orphan_recovery(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn orphaned_island_preserves_its_mode_and_panels_on_the_primary_surface(cx: &mut TestAppContext) {
+    use dockspace::{DockSide, EdgeDockMode, EdgeDockSpec};
+    let dock = EdgeDockSpec::new(
+        DockSide::Right,
+        DockRoot::new(RootId::const_new::<30>(), DockNode::tabs([D])),
+        200.0,
+    )
+    .with_mode(EdgeDockMode::Island);
+    let mut work = Workbench::new(
+        cx,
+        layout([
+            primary(DockNode::central_tabs([A])),
+            pop(POP_A, DockNode::tabs([C]), "Inspector").with_edge_dock(dock),
+        ]),
+        LayoutDirection::Ltr,
+    );
+    let retiring = work.handle(POP_A);
+    work.assert_painted_only(D, POP_A);
+    work.ui(POP_A).update(|window, _| window.remove_window());
+    work.draw();
+    work.assert_retired(POP_A, retiring);
+    work.assert_painted_only(D, MAIN_SURFACE);
+    let frame = work.frame(MAIN_SURFACE);
+    assert_eq!(frame.main_bounds, frame.padded_bounds);
+    assert!(
+        frame
+            .edge_docks
+            .iter()
+            .any(|dock| dock.side == DockSide::Right && dock.is_island())
+    );
+    work.assert_idle();
+}
+
+#[gpui::test]
 fn immediate_platform_close_retires_the_window_after_the_close_callback(cx: &mut TestAppContext) {
     let mut work = Workbench::new(
         cx,
@@ -1459,7 +1487,7 @@ fn background_float_tab_click_raises_and_selects_then_resizes_and_drags(cx: &mut
     for float in &frame.contained {
         let title = float
             .title_bounds
-            .intersect(frame.bounds)
+            .intersect(frame.padded_bounds)
             .expect("reachable float title");
         assert!(title.width() >= 50.0 && title.height() >= 12.0, "{float:?}");
     }

@@ -594,6 +594,10 @@ fn entering_modal_clears_hover_dwell_without_ending_drag() {
     app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), covered), now)
         .unwrap();
     assert!(app.dockspace().is_dragging());
+    assert_eq!(
+        app.dockspace().active_drag_hover_state(),
+        Some(dockspace::DragHoverState::OwnChrome)
+    );
     assert!(app.dockspace().next_timer_deadline().is_none());
     assert!(!app.poll_timers_at(now + Duration::from_secs(2)));
     assert!(!app.dockspace().item_location(outline_id).unwrap().active);
@@ -636,6 +640,10 @@ fn tab_navigation_controls_clear_drop_targets_and_consume_wheel_during_drag() {
             control.center(),
         );
         assert!(app.dockspace().is_dragging());
+        assert_eq!(
+            app.dockspace().active_drag_hover_state(),
+            Some(dockspace::DragHoverState::OwnChrome)
+        );
         assert!(app.solve(area).unwrap().overlay.is_none());
     }
     send(

@@ -208,6 +208,15 @@ impl Menu {
             DropZone::Right
         };
         let mut rows = Vec::new();
+        if let Some(dock) = ws.last_layout(surface).and_then(|layout| {
+            layout.edge_docks.iter().find(|dock| {
+                dock.tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.tabs.iter().any(|tabs| tabs.node == node))
+            })
+        }) {
+            rows.push(Row::from_control(super::drawer_mode_control(ws, dock)));
+        }
         if members.is_some() {
             rows.extend([Row::command(
                 &labels.split_right,

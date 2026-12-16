@@ -35,6 +35,10 @@ let surface = cx.new(|cx| DockSurfaceView::new(workspace.clone(), cx));
 
 ## Desktop interactions
 
+Use **Show as Island** in an edge drawer's header or tab menu to overlay the main workspace. **Dock Drawer** restores the reserved space. A drawer without a tab bar has the same control in its upper corner. Contained windows stay above both modes.
+
+For rounded pane cards with wider gutters, start with `LayoutConfig::island()`. The pane spacing and each drawer's `EdgeDockMode` are independent. A zero `splitter_thickness` hides the divider while keeping its resize area.
+
 Click a pane to make it the target of **Ctrl+Tab** / **Ctrl+Shift+Tab** (cycle) and **Ctrl+W** (close the selected tab). Middle-click also requests a tab close. Both honor the panel's close policy. Double-click a tab or empty tab-bar space to toggle zoom.
 
 Scroll the mouse wheel over an overflowing tab bar, or use its tab list to jump directly to a tab. Use **Up** / **Down**, **Enter**, and **Esc** in the tab list and action menus. Split, float, and pop-out commands live in the panel actions menu and the tab's context menu.

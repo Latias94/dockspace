@@ -898,7 +898,7 @@ impl DockWorkspace {
         )
         .ok()?;
         let mut layout = self.solve_layout(stamp.surface, rect, cx)?;
-        if self.recover_offscreen_floats(stamp.surface, rect) {
+        if self.recover_offscreen_floats(&layout) {
             layout = self.solve_layout(stamp.surface, rect, cx)?;
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -925,16 +925,21 @@ impl DockWorkspace {
 
     fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
         let is_visible = |root, bounds: LogicalRect| {
-            let clip = layout
-                .contained
-                .iter()
-                .find(|floating| floating.root == root)
-                .map_or(layout.bounds, |floating| floating.clip_bounds);
-            bounds.intersect(clip).is_some()
-                && !layout
-                    .edge_docks
-                    .iter()
-                    .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+            use dockspace::SurfaceHitOwner;
+            let (owner, clip) =
+                if let Some(frame) = layout.contained.iter().find(|frame| frame.root == root) {
+                    (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds)
+                } else if let Some(dock) = layout.edge_docks.iter().find(|dock| dock.root == root) {
+                    if !dock.open || dock.auto_collapsed {
+                        return false;
+                    }
+                    (crate::element::drawer_owner(dock), dock.bounds)
+                } else {
+                    (SurfaceHitOwner::Main, layout.main_bounds)
+                };
+            bounds
+                .intersect(clip)
+                .is_some_and(|rect| !layout.is_rect_fully_occluded_by_upper_layers(rect, owner))
         };
         let enclosing_tabs = |item, root| {
             layout
@@ -1014,14 +1019,17 @@ impl DockWorkspace {
         layout.ok()
     }
 
-    fn recover_offscreen_floats(&mut self, surface: SurfaceId, viewport: LogicalRect) -> bool {
+    fn recover_offscreen_floats(&mut self, layout: &SurfaceLayout) -> bool {
+        let viewport = layout.padded_bounds;
         if self.core.has_active_gesture() || viewport.width() <= 0.0 || viewport.height() <= 0.0 {
             return false;
         }
+        let surface = layout.surface;
+        // Core rebase preserves a reachable title. Only rescue fully lost titles,
+        // including frames hidden by zoom, without moving any other frame.
         let border = self.core.config().floating_border_width.max(0.0);
         let title_height = f64::from(self.skin.floating_title_height()).max(0.0);
         let mut changed = false;
-        // Zoom hides floats from the solved frame. Their saved bounds still need to follow the viewport.
         for floating in self.core.contained_floatings(surface) {
             let Some(outer) = self.core.floating_bounds(surface, floating) else {
                 continue;

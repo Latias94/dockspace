@@ -668,6 +668,7 @@ enum CaptureScene {
     Drag,
     FloatPreview,
     ContextMenu,
+    Island,
     Collapsed,
 }
 
@@ -684,6 +685,21 @@ impl CaptureScene {
         cx: &mut App,
     ) -> Option<()> {
         match self {
+            Self::Island => {
+                workspace
+                    .update(cx, |ws, cx| {
+                        ws.edit(cx, |core| {
+                            *core.config_mut() = dockspace::LayoutConfig::island();
+                            core.set_edge_dock_size(MAIN_SURFACE, DockSide::Left, 280.0)?;
+                            core.set_edge_dock_mode(
+                                MAIN_SURFACE,
+                                DockSide::Left,
+                                dockspace::EdgeDockMode::Island,
+                            )
+                        })
+                    })
+                    .ok()?;
+            }
             Self::ContextMenu => {
                 let at = workspace
                     .read(cx)
@@ -881,6 +897,7 @@ impl Options {
                 Some("--demo-drag") => options.set_capture(CaptureScene::Drag)?,
                 Some("--demo-float-preview") => options.set_capture(CaptureScene::FloatPreview)?,
                 Some("--demo-context-menu") => options.set_capture(CaptureScene::ContextMenu)?,
+                Some("--demo-island") => options.set_capture(CaptureScene::Island)?,
                 Some("--demo-collapsed") => options.set_capture(CaptureScene::Collapsed)?,
                 _ => return Err(format!("Unknown option {}", flag.to_string_lossy())),
             }
@@ -962,6 +979,67 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui::test]
+    fn island_scene_keeps_explorer_above_main_and_below_the_palette(cx: &mut TestAppContext) {
+        let main = cx.open_window(size(px(1260.0), px(800.0)), |window, cx| {
+            Workbench::new(
+                workbench_core().unwrap(),
+                PathBuf::from("relay-layout.json"),
+                Theme::Dark,
+                Some(CaptureScene::Island),
+                window,
+                cx,
+            )
+        });
+        let mut ui = VisualTestContext::from_window(main.into(), cx);
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+        });
+        ui.run_until_parked();
+        ui.update(|window, cx| window.draw(cx).clear(cx));
+        main.update(cx, |this, window, cx| {
+            let layout = this.workspace.read(cx).last_layout(MAIN_SURFACE).unwrap();
+            let explorer = layout
+                .edge_docks
+                .iter()
+                .find(|dock| dock.side == DockSide::Left)
+                .unwrap();
+            assert!(explorer.is_island());
+            assert_eq!(layout.main_bounds.x(), layout.padded_bounds.x());
+            assert_eq!(
+                layout.topmost_hit_owner(explorer.bounds.center()),
+                Some(dockspace::SurfaceHitOwner::IslandEdge(explorer.root))
+            );
+            let palette = &layout.contained[0];
+            let overlap = palette.clip_bounds.intersect(explorer.bounds).unwrap();
+            assert_eq!(
+                layout.topmost_hit_owner(overlap.center()),
+                Some(dockspace::SurfaceHitOwner::Floating(palette.id))
+            );
+            let quads = window.painted_quads();
+            let scale = window.scale_factor();
+            let card_index = |bounds: LogicalRect| {
+                quads
+                    .iter()
+                    .position(|quad| {
+                        quad.corner_radii.top_left.as_f32() > 0.0
+                            && (quad.bounds.size.width.as_f32() - bounds.width() as f32 * scale)
+                                .abs()
+                                <= 1.0
+                            && (quad.bounds.size.height.as_f32() - bounds.height() as f32 * scale)
+                                .abs()
+                                <= 1.0
+                    })
+                    .expect("rounded card painted at its solved size")
+            };
+            let island = card_index(explorer.bounds);
+            assert!(card_index(layout.main.as_ref().unwrap().tabs[0].bounds) < island);
+            assert!(island < card_index(palette.outer_bounds));
+        })
+        .unwrap();
+    }
 
     #[gpui::test]
     fn main_window_close_uses_the_runbook_confirmation_in_a_pop_out(cx: &mut TestAppContext) {
@@ -1073,6 +1151,7 @@ mod tests {
             ("--demo-drag", CaptureScene::Drag),
             ("--demo-float-preview", CaptureScene::FloatPreview),
             ("--demo-context-menu", CaptureScene::ContextMenu),
+            ("--demo-island", CaptureScene::Island),
             ("--demo-collapsed", CaptureScene::Collapsed),
         ] {
             let options = parse(&["--theme", "light", flag, "--exit-after-ms", "4500"])

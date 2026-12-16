@@ -353,7 +353,7 @@ pub trait DockChromeSkin: 'static {
             .into_any_element()
     }
 
-    /// Renders a splitter within the full hit rectangle.
+    /// Renders a splitter within its solved draw bounds. The hit area can be wider.
     fn render_splitter(
         &self,
         axis: Axis,

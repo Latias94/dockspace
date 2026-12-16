@@ -25,13 +25,14 @@ cargo run --manifest-path integration/gpui-demo/Cargo.toml -- --theme light --de
 
 `--theme light|dark` selects the starting theme. The default is dark. `--smoke` closes the app about two seconds after the main window opens. `--exit-after-ms` sets a custom delay for visual capture.
 
-Choose one capture flag per launch. Each scene sends GPUI pointer events after the docking surface paints and runs with layout motion disabled.
+Choose one capture flag per launch. Each scene starts after the docking surface paints and runs with layout motion disabled.
 
 | Flag | State left on screen |
 | --- | --- |
 | `--demo-drag` | `relay.rs` is held over the center drop guide on Throughput. |
 | `--demo-float-preview` | A Shift-drag holds `relay.rs` in a contained floating preview without dropping it. |
 | `--demo-context-menu` | The `runbook.md` tab context menu is open. |
+| `--demo-island` | Explorer overlays the spaced workspace. Use Dock Drawer in its header or tab menu to reserve space again. |
 | `--demo-collapsed` | Explorer and Diagnostics are collapsed to their rails. |
 
 Keep the pointer still during captures that hold a drag. Press **Esc** to cancel a held drag or dismiss the context menu.
