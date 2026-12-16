@@ -1,8 +1,8 @@
 use dockspace::{
-    Axis, DockError, DockSide, DragHoverState, DragModifiers, DragSource, DragUpdate,
-    ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId, LogicalPoint, LogicalRect,
-    NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId, TabDropSlot,
-    TabKey,
+    Axis, DesktopDragInput, DockError, DockSide, DragHoverState, DragModifiers, DragSource,
+    DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId, LogicalPoint,
+    LogicalRect, NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId,
+    TabDropSlot, TabKey,
 };
 use gpui::{
     App, Context, CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -10,11 +10,31 @@ use gpui::{
 };
 
 use super::{DockWorkspace, Metrics, offset_in};
-use crate::element::{FrameGeometry, local_point};
+use crate::element::{DropHit, FrameGeometry, local_point};
 use crate::multiview_bridge::{Stamp, sample_desktop};
 
 const CHROME_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(130);
 const DRAG_SCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+// GPUI records each mounted element in zero-origin logical coordinates.
+// The desktop rectangles already include host chrome and must stay unchanged.
+fn normalize_desktop(mut desktop: DesktopDragInput) -> DesktopDragInput {
+    for viewport in &mut desktop.viewports {
+        let bounds = viewport.logical_bounds;
+        if bounds.min() == LogicalPoint::ZERO {
+            continue;
+        }
+        if desktop.hovered_surface == Some(viewport.surface)
+            && let Some(pos) = desktop.hovered_local_pos
+        {
+            desktop.hovered_local_pos =
+                LogicalPoint::new(pos.x() - bounds.x(), pos.y() - bounds.y()).ok();
+        }
+        viewport.logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, bounds.size())
+            .expect("valid viewport size at the origin");
+    }
+    desktop
+}
 
 #[derive(Clone)]
 pub(crate) enum ResizeControl {
@@ -734,7 +754,8 @@ impl DockWorkspace {
             sampler(window, cx)
         } else {
             sample_desktop(&self.windows, window, cx)
-        };
+        }
+        .map(normalize_desktop);
         let desktop_hit = desktop
             .as_ref()
             .filter(|d| !d.over_foreign_window && !d.over_own_chrome)
@@ -802,7 +823,7 @@ impl DockWorkspace {
     fn drag_update(
         &self,
         hover: Option<DragHover>,
-        desktop: Option<dockspace::DesktopDragInput>,
+        desktop: Option<DesktopDragInput>,
         blocked: bool,
         modifiers: Modifiers,
         cx: &App,
@@ -842,8 +863,11 @@ impl DockWorkspace {
         if slot.closing {
             return None;
         }
-        let hits = |window: &Window| self.mounted_frame(stamp, window)?.drop_at(at, window);
-        let tab = if handle == current.window_handle() {
+        let hits = |window: &Window| {
+            self.mounted_frame(stamp, window)
+                .map(|frame| frame.drop_at(at, window))
+        };
+        let hit = if handle == current.window_handle() {
             hits(current)
         } else {
             handle
@@ -855,7 +879,11 @@ impl DockWorkspace {
             stamp,
             at,
             local: local_point(at, frame.bounds.origin)?,
-            tab: tab.tab,
+            tab: match hit {
+                DropHit::Gap(slot) => Some(slot),
+                DropHit::Blocked => return None,
+                DropHit::Outside => None,
+            },
             external,
             gpui_drag: external && cx.has_active_drag(),
             modifiers: current.modifiers(),
@@ -932,9 +960,9 @@ impl DockWorkspace {
                 if weak.upgrade().is_some_and(|workspace| {
                     let ws = workspace.read(cx);
                     ws.window_stamp(window) == Some(stamp)
-                        && ws
-                            .frame(stamp)
-                            .is_some_and(|frame| frame.drop_at(position, window).is_some())
+                        && ws.frame(stamp).is_some_and(|frame| {
+                            frame.drop_at(position, window) != DropHit::Blocked
+                        })
                 }) {
                     handler(target, window, cx);
                 }
@@ -1027,7 +1055,9 @@ impl DockWorkspace {
         };
         if let Ok(Some((delta, limit))) = handle.update(cx, |_, window, _| {
             let frame = self.mounted_frame(hover.stamp, window)?;
-            (frame.drop_at(hover.at, window)?.tab?.tabs_node == node).then_some(())?;
+            if !matches!(frame.drop_at(hover.at, window), DropHit::Gap(slot) if slot.tabs_node == node) {
+                return None;
+            }
             let (bar, delta) = frame.drag_scroll(hover.local, node)?;
             Some((delta, bar.strip.max_scroll_offset))
         }) {
@@ -1083,9 +1113,8 @@ impl DockWorkspace {
             };
             handle
                 .update(cx, |_, window, _| {
-                    frame
-                        .drop_at(hover.at, window)
-                        .is_some_and(|hit| hit.tab == hover.tab)
+                    frame.drop_at(hover.at, window)
+                        == hover.tab.map_or(DropHit::Outside, DropHit::Gap)
                 })
                 .unwrap_or(false)
         });

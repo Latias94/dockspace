@@ -31,6 +31,8 @@ use gpui_dockspace::{
 
 #[path = "gpui_integration/islands.rs"]
 mod islands;
+#[path = "gpui_integration/regressions.rs"]
+mod regressions;
 
 const A: ItemId = ItemId::const_new::<1>();
 const B: ItemId = ItemId::const_new::<2>();
@@ -288,6 +290,7 @@ impl DockPanel for Panel {
 struct Root {
     surface: Entity<DockSurfaceView>,
     surface_visible: bool,
+    mount_origin: Point<Pixels>,
     modal: FocusHandle,
     modal_visible: bool,
 }
@@ -296,6 +299,8 @@ impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .pl(self.mount_origin.x)
+            .pt(self.mount_origin.y)
             .children(self.surface_visible.then(|| self.surface.clone()))
             .children(self.modal_visible.then(|| {
                 div()
@@ -323,6 +328,7 @@ impl Fixture {
         let window = cx.open_window(size(px(1000.0), px(740.0)), |_, cx| Root {
             surface: cx.new(|cx| DockSurfaceView::new(ws.clone(), cx)),
             surface_visible: true,
+            mount_origin: Point::default(),
             modal: cx.focus_handle(),
             modal_visible: false,
         });

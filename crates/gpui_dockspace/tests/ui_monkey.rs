@@ -2106,6 +2106,32 @@ fn drag_tab(
     work.start_tab_drag(tab, from, hover, shift);
     match kind {
         Kind::ShiftFloat => {
+            // The main center can land on a floating header action. Move off
+            // that chrome before checking the actual Shift-float transaction.
+            let hover = if work.read(|ws| ws.dockspace().active_drag_hover_state())
+                == Some(dockspace::DragHoverState::OwnChrome)
+            {
+                assert!(work.layout().overlay.is_none());
+                let frame = work.frame();
+                assert!(
+                    frame.painted.iter().any(|paint| {
+                        matches!(paint.chrome, Chrome::Control(..))
+                            && paint
+                                .visible()
+                                .is_some_and(|bounds| bounds.distance_to_point(local(hover)) <= 4.0)
+                    }),
+                    "unexpected blocked Shift-float destination: {hover:?}"
+                );
+                let body = frame
+                    .layout
+                    .all_tabs()
+                    .find_map(|tabs| frame.drop_body(tabs.node))
+                    .expect("exposed drag destination");
+                work.move_drag(tab.source(), body, SHIFT);
+                body
+            } else {
+                hover
+            };
             assert!(
                 work.layout()
                     .overlay
