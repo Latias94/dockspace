@@ -13,7 +13,7 @@ Official pure [`gpui 0.3`](https://crates.io/crates/gpui) adapter for [`dockspac
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.6", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.7", features = ["motion", "serde", "native-multiview"] }
 ```
 
 Implement `DockPanel` on your GPUI `Render` types, register their entities under the `ItemId`s in your layout, and mount `DockSurfaceView` inside your application window:
@@ -27,7 +27,7 @@ let surface = cx.new(|cx| DockSurfaceView::new(workspace.clone(), cx));
 ## Highlights
 
 - **Pure official `gpui 0.3`**: depends directly on crates.io `gpui` + `dockspace` + `dockspace_chrome` (+ optional `dockspace_os`), keeping your dependency graph lean.
-- **Built-in dark/light skin + full customization**: ships with `DefaultGpuiDockSkin`, `DockTheme::dark()` / `DockTheme::light()`, localizable `DockSkinLabels`, RTL support (`set_direction`), and a pluggable `DockChromeSkin` trait.
+- **Layered theming & customization**: ships with 13-color `DockPalette` seeds, 7 semantic token groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`, `popups`), `DockChromeMetrics` (tab shapes, `Top`/`Bottom`/`None` indicators, `ActiveTab`/`TabBar` scopes, radii, shadows, focus borders), localizable `DockSkinLabels`, optional `serde` typed sparse patches (`DockStylePatch`), transparent canvas support, RTL (`set_direction`), and a pluggable `DockChromeSkin` trait (`DefaultGpuiDockSkin`). See [`docs/THEMING.md`](../../docs/THEMING.md).
 - **IDE-style chrome with no asset setup**: `DockIcon` uses native GPUI vector paths. Panels can supply a dirty indicator, tooltip, toolbar buttons, and custom entries in the tab context and panel actions menus.
 - **Complete editor docking**: bare panes, tab strips with overflow scrolling & context menus, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers, contained floating windows, 5-way drop guides, and temporary container/item zoom.
 - **Instance-guarded async pop-outs & exclusive live tear-off**: `SurfaceInstanceId`-guarded `cx.open_window`, `PopOutWindowCustomizer` for custom `WindowOptions`/root wrappers, distinct `close_all_pop_out_windows` (recovers panels to primary) vs `shutdown_pop_out_windows` (app exit), and exclusive single-panel live preview in transparent passthrough ghost windows (or custom `DockPanel::render_drag_preview`).
@@ -48,7 +48,7 @@ Scroll the mouse wheel over an overflowing tab bar, or use its tab list to jump 
 | Feature | Default | Behavior |
 | --- | --- | --- |
 | `motion` | Yes | Smooth analytic spring/bezier layout & overlay transitions. |
-| `serde` | No | Save and load Schema v4 flat-arena `DockDocument` JSON with stable item keys. |
+| `serde` | No | Save and load Schema v4 flat-arena `DockDocument` JSON and serialize/patch `DockStyle` / `DockStylePatch` (`[h, s, l, a]` + CSS hex). |
 | `x11` | No | Forwards Linux X11 support to `dockspace_os` and `gpui`. |
 | `native-multiview` | No | Enables desktop-coordinate pop-out placement and live OS tear-off previews via `dockspace_os` (programmatic GPUI pop-outs work even with this feature disabled). |
 

@@ -7,7 +7,7 @@
 
 Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and multiview engine for Rust editor UIs, shipping with official adapters for standalone **`gpui 0.3`** ([`gpui_dockspace`](crates/gpui_dockspace)), **`gpui-kit`** ([`gpui_kit_dockspace`](crates/gpui_kit_dockspace)), **`egui` / `eframe`** ([`egui_dockspace`](crates/egui_dockspace)), and a terminal **`ratatui`** integration.
 
-[Docs](docs/README.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
+[Docs](docs/README.md) · [Theming](docs/THEMING.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [Architecture ADR-0009](docs/adr/0009-v030-architecture.md) · [Changelog](CHANGELOG.md)
 
 `Rust 1.88+ Core / 1.95+ gpui, gpui-kit & egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui 0.3` · `gpui-kit 1.0` · `egui / eframe 0.38`
 
@@ -27,15 +27,15 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 ## Architecture
 
-Dockspace `0.6` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, and multi-viewport capabilities across Rust UI toolkits:
+Dockspace `0.7` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, three-layer customizable theming, and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
 | [`dockspace`](crates/dockspace) | Renderer-neutral layout solver, gesture engine, panic-free `NonZeroU64` IDs, atomic `try_transaction` & `can_*` prechecks, deferred close plans, analytic spring/bezier `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol | `#![forbid(unsafe_code)]`, only `thiserror` (+ optional `serde`/`serde_json`) |
-| [`gpui_dockspace`](crates/gpui_dockspace) | Official pure **`gpui 0.3`** adapter: built-in dark/light `DefaultGpuiDockSkin` + pluggable `DockChromeSkin`, 0-frame-lag `Element::prepaint`, occlusion-safe drop hit-testing, exclusive live ghost preview, and `SurfaceInstanceId`-guarded async multi-window pop-outs | `#![forbid(unsafe_code)]`, `gpui 0.3` + `dockspace_chrome` + optional `dockspace_os` |
-| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 1.0`) adapter: dual backend (`gpui-pre` over official `gpui 0.3` by default, or opt-in `gpui-fast 0.1.23`), native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit 1.0` + optional `dockspace_os` |
-| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: multi-workspace isolation, single-window docking + `Area`-ordered contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
-| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `gpui`, `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` |
+| [`gpui_dockspace`](crates/gpui_dockspace) | Official pure **`gpui 0.3`** adapter: 7-group semantic theming & sparse `serde` patches, `DefaultGpuiDockSkin` + pluggable `DockChromeSkin`, 0-frame-lag `Element::prepaint`, occlusion-safe drop hit-testing, exclusive live ghost preview, and `SurfaceInstanceId`-guarded async multi-window pop-outs | `#![forbid(unsafe_code)]`, `gpui 0.3` + `dockspace_chrome` + optional `dockspace_os` |
+| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 1.0`) adapter: dual backend (`gpui-pre` over official `gpui 0.3` by default, or opt-in `gpui-fast 0.1.23`), 6-group semantic theming & `DockThemeSource` host-following/fixed modes, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit 1.0` + optional `dockspace_os` |
+| [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: 7-group semantic theming & dynamic `Visuals`-following customizers, multi-workspace isolation, single-window docking + `Area`-ordered contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
+| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `gpui`, `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` (+ optional `serde`) |
 | [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, window state control, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 
 ## Capabilities
@@ -45,6 +45,7 @@ Dockspace `0.6` is a clean, sharply layered 6-crate architecture providing Dear 
 - **Collapsible `EdgeDock` drawers, Native Island ↔ Docked & transient `Zoom`**: IDE-style `Left` / `Right` / `Top` / `Bottom` drawers switchable between `EdgeDockMode::Docked` (carving reserved space) and `EdgeDockMode::Island` (elevated overlay above `main` with strict Z-order occlusion and continuous overlap-free motion), spaced workspace presets (`LayoutConfig::island()` / `docked()`), snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and temporary container/root zoom with auto-unzoom on close or detach.
 - **Contained floating windows, normalized rebasing & native OS Multiview**: In-window floating frames (move, 8-way edge/corner resize, Z-order, `Alt`-drag to redock, safe `DockReturnAnchor`, `FloatingRebaseMode::{PreserveOriginOffset, Proportional}` coordinate rebasing across work-area changes), non-zero work-area `ViewportSnapshot` transforms, programmatic OS window Pop-Out & Dock-Back, plus optional live desktop tear-off (`native-multiview`) with live panel preview inside non-activating passthrough ghost windows.
 - **Intent-driven docking, `DragHoverState` & external data drag**: 5-way local + 4-way outer `DropGuides` with release hysteresis, explicit `DragHoverState` (`Target`, `OwnChrome`, `ForeignWindow`, `PolicyRejected`, `OutsideWorkspace`), `Shift`-to-float, `Alt` group-as-layout-tab, dwell-to-activate-tab, and `AnyDrag` external data targeting without mutating topology.
+- **Layered theming & customization ([`docs/THEMING.md`](docs/THEMING.md))**: 13-color palette seeds → zero-dead-token semantic groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`, `popups`) → chrome metrics & localized labels → optional `serde` typed sparse patches (`{}` when empty, `deny_unknown_fields`), dynamic host theme tracking, transparent 3D canvas support, configurable tab indicators (`Top`/`Bottom`/`None`, `ActiveTab`/`TabBar`), and pluggable `DockChromeSkin`s.
 - **Application-owned content & Schema v4 flat-arena persistence**: Panels stay native to your UI toolkit (`Entity<P: DockPanel>` in GPUI, `PaneViewer` in `egui`); deferred async `ClosePlan`/`CloseToken` approval prevents accidental data loss; flat-arena Schema v4 `DockDocument` JSON persistence serializes iteratively (zero recursion limits, compact flat node table), maps session `ItemId`s via durable `ExternalKey`s, preserves unloaded plugin placeholders, and restores DPI-aware `ViewportPlacement`s safely across monitor changes.
 
 ---
@@ -82,7 +83,7 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.6", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.7", features = ["motion", "serde", "native-multiview"] }
 ```
 
 ```rust
@@ -125,10 +126,10 @@ fn build_workspace(cx: &mut App) -> gpui::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.6", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.7", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.6", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.7", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -170,7 +171,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.6" # egui 0.38 + eframe 0.38 (Rust 1.95+)
+egui_dockspace = "0.7" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust

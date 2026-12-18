@@ -48,7 +48,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ```toml
 [dependencies]
-dockspace = { version = "0.6", features = ["motion", "multiview", "serde"] }
+dockspace = { version = "0.7", features = ["motion", "multiview", "serde"] }
 ```
 
 ```rust

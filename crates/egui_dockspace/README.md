@@ -21,7 +21,7 @@ Official [`egui`](https://crates.io/crates/egui) / `eframe` adapter for [`docksp
 
 ```toml
 [dependencies]
-egui_dockspace = "0.6"
+egui_dockspace = "0.7"
 ```
 
 ```sh
@@ -60,14 +60,14 @@ impl PaneViewer for MyViewer {
 - **Pop-Out lifecycle.** Call `handle_primary_viewport_close_request` from the primary viewport's `eframe::App::logic`. With `PopOutCloseBehavior::CloseWithMain` (default), the workspace collects close approvals for the primary surface and every pop-out together. Pending confirmations and vetoes cancel the OS close request. Present `pending_close_plans()` and call `resolve_close` for deferred decisions. The final approval commits the close cascade and resumes root shutdown. Pop-out tab bars and embedded window headers offer **Dock Back** (`dock_surface_back`). `DockEffect::ActivateSurface` and `FocusItem` focus the native viewport or raise the embedded window. `PaneViewer::on_focus` can give the affected pane's keyboard focus to a widget after it mounts. `on_primary_viewport_closing` remains available for already accepted shutdowns.
 - **Custom drag & external data drops**: call `arm_pane_drag` from custom bare-pane headers, or bracket external drag-and-drop gestures with `begin_external_drag` / `last_external_drop_target` / `finish_external_drag` to project live 5-way docking guides without mutating workspace topology.
 - **Tabs and focus.** Only one workspace per viewport owns the keyboard and shows the focused accent. A pointer press or programmatic item activation can transfer ownership. Double-click a tab or empty tab-bar space to zoom or restore. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the focused container. `Ctrl+W` (or `⌘W` on macOS) closes the active tab when egui does not need keyboard input.
-- **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Use `↑` and `↓` to navigate, `Enter` to apply an action, and `Esc` to return focus. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockStyle::show_inline_float_buttons` to add quick Float and Pop Out buttons.
+- **Panel actions.** Right-click a tab or open the `⋯` menu for split, zoom, float, pop-out, dock-back, and batch-close commands. Use `↑` and `↓` to navigate, `Enter` to apply an action, and `Esc` to return focus. Close actions respect `ClosePolicy` and `PaneViewer::closable`. Set `EguiDockMetrics::show_inline_float_buttons` to add quick Float and Pop Out buttons.
 - **Tab metadata.** Implement `PaneViewer::is_dirty` for an unsaved-changes dot and `PaneViewer::tab_tooltip` for additional hover details.
-- **Full style customization (`EguiDockStyle`).** All colors, tab/header/splitter dimensions, corner radii (`container_corner_radius` defaults to `CornerRadius::ZERO` for flat IDE splits while `floating_corner_radius` defaults to `CornerRadius::same(8)`), and focus chrome (`show_docked_focus_border`, default `false`) are public fields on `EguiDockStyle` alongside `EguiDockStyle::dark()` / `light()` presets and `set_style`.
+- **Layered theming & customization (`EguiDockStyle`).** Build from 13-color `EguiDockPalette` seeds or `egui::Visuals` into 7 semantic token groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`, `popups`), `EguiDockMetrics` (`TabShape`, `TabIndicatorPlacement`/`TabIndicatorScope`, per-corner `CornerRadius`, focus borders, tab-strip dimensions), and localizable `EguiDockLabels`. Follow live host `Visuals` via `set_style_customizer`, freeze a snapshot via `set_style`, or apply validated `serde` `EguiDockStylePatch` overrides (CSS hex, premultiplied `Color32`, and scalar/corner `CornerRadius`). See [`docs/THEMING.md`](../../docs/THEMING.md).
 
 ## Feature flags
 
 - `motion` *(default)*: spring/bezier layout & overlay animations from `dockspace/motion`.
-- `serde` *(default)*: Schema v4 flat-arena `DockDocument` save/load helpers.
+- `serde` *(default)*: Schema v4 flat-arena `DockDocument` save/load helpers plus `EguiDockStyle` / `EguiDockStylePatch` serialization (without enabling `egui/serde`).
 - `eframe`: optional `EframeRootHandles` bridge when paired with `native-multiview`.
 - `x11`: forwards Linux X11 support to `dockspace_os` and `eframe`.
 - `native-multiview`: enables `dockspace_os` + `NativeViewportHandles` for live OS drag tear-off across desktop viewports.

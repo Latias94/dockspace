@@ -1,4 +1,4 @@
-# `dockspace-ratatui-demo` (`v0.6.0`)
+# `dockspace-ratatui-demo` (`v0.7.0`)
 
 Standalone `#![forbid(unsafe_code)]` third-party UI framework integration built on `dockspace` (`Dockspace`, `SurfaceLayout`, `LayoutMetrics`) and `dockspace_chrome` (`SolvedTabStrip`, `SolvedPopupMenu`) with [`ratatui`](https://ratatui.rs/).
 

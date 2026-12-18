@@ -2,12 +2,13 @@
 
 ## Start here
 
-- [Project overview](../README.md): what Dockspace `v0.6.0` does, the 6-crate architecture, and quickstart snippets (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`).
+- [Project overview](../README.md): what Dockspace `v0.7.0` does, the 6-crate architecture, and quickstart snippets (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`).
+- [Theming & Chrome Customization](THEMING.md): three-layer palette/token/metrics architecture, typed sparse patches (`serde`), dynamic host-following vs fixed snapshots, and custom adapter guidance.
 - [Examples](EXAMPLES.md): runnable `gpui-demo` (Relay Workbench), `gpui_kit_dockspace` desktop workbench (`gpui-pre` & `gpui-fast`), `eframe_workbench`, optional patched `eframe-multiview-demo`, and `ratatui` terminal workbench commands.
 - [Core crate (`dockspace`)](../crates/dockspace/README.md): renderer-neutral layout solver, gesture engine, policies, deferred close plans, analytic motion, and Schema v4 flat-arena persistence.
-- [GPUI adapter (`gpui_dockspace`)](../crates/gpui_dockspace/README.md): standalone `gpui 0.3` adapter with built-in vector icons, dark/light `DefaultGpuiDockSkin`, pluggable `DockChromeSkin`, and native multi-window pop-outs.
-- [GPUI Kit adapter (`gpui_kit_dockspace`)](../crates/gpui_kit_dockspace/README.md): dual-backend (`gpui-pre` -> official `gpui 0.3` / `gpui-fast`, `gpui-kit 1.0`) adapter with `gpui-component` chrome, custom skinning, and native multiview.
-- [egui adapter (`egui_dockspace`)](../crates/egui_dockspace/README.md): `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `dockspace_os` live OS tear-off).
+- [GPUI adapter (`gpui_dockspace`)](../crates/gpui_dockspace/README.md): standalone `gpui 0.3` adapter with 7-group semantic theming, sparse `serde` patches, `DefaultGpuiDockSkin` / `DockChromeSkin`, vector icons, and native multi-window pop-outs.
+- [GPUI Kit adapter (`gpui_kit_dockspace`)](../crates/gpui_kit_dockspace/README.md): dual-backend (`gpui-pre` -> official `gpui 0.3` / `gpui-fast`, `gpui-kit 1.0`) adapter with 6-group semantic theming, `DockThemeSource` host-following/fixed modes, `gpui-component` chrome, and native multiview.
+- [egui adapter (`egui_dockspace`)](../crates/egui_dockspace/README.md): `egui 0.38` / `eframe 0.38` adapter with 7-group semantic theming, dynamic `Visuals`-following customizers, `wasm32` support, `show_viewport_immediate` pop-outs, and opt-in `dockspace_os` live OS tear-off.
 - [Chrome solver (`dockspace_chrome`)](../crates/dockspace_chrome/README.md): opt-in horizontal tab-strip and overflow-menu geometry solver for non-native tab bar toolkits.
 - [OS bridge (`dockspace_os`)](../crates/dockspace_os/README.md): minimal lifetime-bound `raw-window-handle` desktop probing and window control for live OS tear-off.
 - [Patched `eframe` live-tear-off demo](../integration/eframe-multiview-demo/README.md): optional local ~85-line `eframe 0.38` patch demo for full live OS drag tear-off.

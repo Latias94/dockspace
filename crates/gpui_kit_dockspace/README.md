@@ -18,7 +18,7 @@ Flagship GPUI + [`gpui-kit 1.0`](https://github.com/longbridge/gpui-kit) adapter
 
 - **Dual GPUI backend (`gpui-kit 1.0`)**: supports both official `gpui 0.3.0` (`gpui-pre` default feature) and `gpui-fast 0.1.23` transparently via `gpui-kit`.
 - **Zero-frame resize lag**: solves `dockspace::SurfaceLayout` directly inside `gpui::Element::prepaint` using exact current frame `Bounds<Pixels>`.
-- **Native `gpui-component` chrome & custom skins**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin` with localizable `DockSkinLabels`, optional zoom/actions toggles, `cx.theme().shadow` respect, per-container `tab_bar_height_for`, `render_empty_central` / `render_empty_surface` muted hints, `render_missing_panel`, and `render_edge_dock_handle`).
+- **Native `gpui-component` chrome & layered theming**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin`) with `DockPalette`, 6 zero-dead-token semantic groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`), `DockThemeSource::{FollowKit, FollowKitWith, Fixed}`, `DockChromeMetrics`, localizable `DockSkinLabels`, optional `serde` typed sparse patches (`DockStylePatch`), `ActiveTab`/`TabBar` indicators across all 6 native `TabVariant`s, transparent canvas support, and custom empty/missing/handle hooks. See [`docs/THEMING.md`](../../docs/THEMING.md).
 - **Real measured tab slots & modal safety**: measures exact prepainted tab & suffix rects via `TabSlotRecorder`, clips panes and floating frames with `Window::with_content_mask`, blocks `ScrollEvent`/`PinchEvent` during drag/resize, cancels gestures on `Escape`/blur/right-click/lost-button, and exposes `surface_origin` + `occlusion_bounds` for host canvas overlays.
 - **Async pop-outs**: automatically restores saved windows, keeps placement and titles synchronized with the current window instance, and offers one-click **Dock Back to Main Window**.
 - **Live OS tear-off**: with `native-multiview`, a visible single-panel ghost temporarily hosts the live panel and the source shows “Dragging out…”. Implement `DockPanel::render_drag_preview` to supply independent content and leave the source pane mounted. The custom preview must not mount the panel's live view.
@@ -52,10 +52,10 @@ With `native-multiview`, restored placement includes the last normal bounds and 
 
 ```toml
 # Default (gpui-pre -> official gpui 0.3.0 + motion)
-gpui_kit_dockspace = { version = "0.6", features = ["motion", "serde", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.7", features = ["motion", "serde", "native-multiview"] }
 
 # gpui-fast consumer (IMPORTANT: disable default features so gpui-pre is NOT pulled in!)
-gpui_kit_dockspace = { version = "0.6", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+gpui_kit_dockspace = { version = "0.7", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 | Feature | Default | Description |
@@ -63,7 +63,7 @@ gpui_kit_dockspace = { version = "0.6", default-features = false, features = ["g
 | `gpui-pre` | Yes | Official standalone GPUI backend (`gpui 0.3.0` + `gpui_platform 0.3.0`) via `gpui-kit/gpui-pre` |
 | `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.23`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
 | `motion` | Yes | Smooth analytic spring/bezier transitions synced with `cx.reduce_motion()` |
-| `serde` | No | Schema v4 flat-arena `DockWorkspace::save_document`, `load_document`, and `load_document_with_policy` |
+| `serde` | No | Schema v4 flat-arena `DockWorkspace::save_document` / `load_document` and `DockStyle` / `DockStylePatch` (`[h, s, l, a]` + CSS hex) |
 | `x11` | No | Forwards X11 support to `dockspace_os` and `gpui-kit` on Linux |
 | `native-multiview` | No | Enables live desktop tear-off via `dockspace_os` (includes `x11` on Linux) |
 | `test-support` | No | Enables `gpui_kit::TestSupportExt::test_support()` hooks across interactive chrome elements |

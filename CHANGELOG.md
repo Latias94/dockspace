@@ -6,6 +6,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
+Major lockstep **Theming & Chrome Customization** release introducing a unified three-layer theming architecture (`Palette Seeds → Semantic Component Token Groups → Metrics & Labels → Typed Sparse Patches`) with optional format-agnostic `serde` support across all three official desktop adapters (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`), optional `serde` on `dockspace_chrome::TabStripConfig`, and core floating title-bar clamp alignment in `dockspace`. See [docs/THEMING.md](docs/THEMING.md) for the complete guide.
+
+### Breaking Changes & Migration from `0.6.x`
+
+- **Three-layer semantic theming (`gpui_dockspace`)**:
+  - Replaced flat `DockTheme` fields with 7 semantic token groups (`surfaces: SurfaceTokens`, `tabs: TabBarTokens`, `splitters: SplitterTokens`, `drawers: DrawerTokens`, `floating: FloatingTokens`, `overlays: OverlayTokens`, `popups: PopupTokens`), derived from 13-color `DockPalette` seeds and bundled with `DockChromeMetrics` + `DockSkinLabels` inside `DockStyle`.
+  - Updated `DockChromeSkin` hook signatures to receive `&DockStyle` directly (replacing separate `&DockTheme` / `&DockSkinLabels` arguments and removing redundant `tab_bar_height`, `floating_title_height`, `tab_strip_config`, `container_radius`, and `floating_radius` trait getters); added composable `render_container_frame`, `render_focus_border`, and `render_drag_pill` hooks.
+- **Three-layer semantic theming & dynamic host tracking (`egui_dockspace`)**:
+  - Replaced flat `EguiDockStyle` color/geometry fields with nested `EguiDockStyle { theme: EguiDockTheme, metrics: EguiDockMetrics, labels: EguiDockLabels }`, with 7 semantic token groups (`EguiSurfaceTokens`, `EguiTabBarTokens`, `EguiSplitterTokens`, `EguiDrawerTokens`, `EguiFloatingTokens`, `EguiOverlayTokens`, `EguiPopupTokens`) derived from `EguiDockPalette`.
+  - Added `EguiDockWorkspace::set_style_customizer` and `clear_style_override` so workspaces can follow live `egui::Visuals` Dark/Light switches while layering brand overrides, alongside `set_style` for fixed snapshots.
+- **Honest 6-group semantic theming & `DockThemeSource` (`gpui_kit_dockspace`)**:
+  - Added `DockPalette`, 6 zero-dead-token semantic groups (`SurfaceTokens`, `TabBarTokens`, `SplitterTokens`, `DrawerTokens`, `FloatingTokens`, `OverlayTokens`), `DockTheme`, `DockChromeMetrics`, `DockStyle`, and `DockThemeSource::{FollowKit, FollowKitWith, Fixed(Box<DockTheme>)}` (`GpuiKitDockSkin::with_theme`, `with_theme_source`, `with_theme_customizer`, `with_theme_patch`, `with_metrics`, `customize_metrics`, `with_style`).
+  - Added `std::any::Any` as a supertrait on `DockChromeSkin` (blanket-implemented for all `'static` concrete skins, preventing `frame_style` collisions in delegating wrapper skins).
+
+### Added
+
+- **Typed sparse patches & format-agnostic `serde` (`dockspace_chrome`, `gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`)**:
+  - Added optional `serde` feature to `dockspace_chrome` (`TabStripConfig` serialization/deserialization, guarded by `scripts/check_core_dependencies.py`).
+  - Added `DockStylePatch` / `DockThemePatch` / `DockChromeMetricsPatch` / `DockSkinLabelsPatch` (`gpui_dockspace`, `gpui_kit_dockspace`) and `EguiDockStylePatch` / `EguiDockThemePatch` / `EguiDockMetricsPatch` / `EguiDockLabelsPatch` (`egui_dockspace`) with `#[serde(default, deny_unknown_fields)]`, `is_empty()` / `skip_serializing_if` empty-object serialization (`"{}"`), `with_patch` / `apply_patch` builders, and cross-adapter label aliases (`tab_list` / `list_tabs` / `show_all_tabs`, `zoom` / `maximize_panel` / `zoom_container`, `unzoom` / `restore_layout` / `restore_container`).
+  - Added lossless color & corner-radius wire adapters: `[h, s, l, a]` + CSS hex for GPUI `Hsla`, CSS hex + `{"premultiplied":[r,g,b,a]}` for egui `Color32`, and scalar/corner object for egui `CornerRadius` (zero `egui/serde` dependency bloat).
+- **Rich tab indicators, shapes, transparent canvases & focus chrome across all 3 desktop adapters**:
+  - Configurable `TabIndicatorPlacement::{None, Top, Bottom}`, `TabIndicatorScope::{ActiveTab, TabBar}`, `tab_indicator_thickness`, `tab_indicator_inset_x`, `show_unfocused_tab_indicator`, independent `active_ink` / `unfocused_active_ink` / `inactive_ink`, and `TabShape::{Flat, TopRounded, Pill}` (`gpui_dockspace`, `egui_dockspace`) or native `TabVariant` (`gpui_kit_dockspace`).
+  - Transparent backdrop/pane/empty-central support for 3D canvases, suppressible empty-area hints via `""`, unclipped splitter hover pills, and independent `show_docked_focus_border` (default `false`) vs `show_headerless_focus_border` (default `true`).
+- **Core floating title-height clamp alignment (`dockspace`)**:
+  - Unified effective per-float title-bar height resolution (`sanitize_floating_title_height`) across `solve_surface_with_title_heights`, `FloatingMove`, `FloatingResize`, `set_floating_bounds`, `rebase_floating_bounds`, and `ContainedFloat` drag previews/commits.
+- **Documentation**: Added [docs/THEMING.md](docs/THEMING.md) covering the three-layer theming architecture, serde wire formats, metric sanitization guarantees, and custom adapter guidance.
+
+### Changed & Fixed
+
+- **Core (`dockspace`)**:
+  - Invalidated cached floating title heights on `config_mut()`, switched resize title-height lookup to pure `&self` queries (preventing cache pollution on `cancel_resize`), and replaced per-frame quadratic pruning with `BTreeSet`-backed `O(N log N)` structural pruning.
+- **`egui_dockspace`**:
+  - Fixed dynamic metric changes on a pointer-press frame (e.g. tab width changing mid-click) by resolving `presented_press` against previously presented geometry before `prepare_metrics` clears stale caches, preventing clicks from mis-targeting shifted tabs.
+  - Fixed `translucent()` double-premultiplication, aligned full-style `EguiDockMetrics::tab_strip` serde defaults with adapter defaults (`76/210/22`), gated `node_has_focus` on OS viewport focus, tracked direct bare-pane focus inside nested `TabKey::Layout` tabs, clipped bare-pane fills and borders strictly to `pane.clip_bounds`, preserved explicit `CornerRadius::ZERO` in island mode, and froze dynamic metrics during cross-window drags.
+- **`gpui_dockspace`**:
+  - Migrated tab headers to `dockspace_chrome::SolvedTabStrip::solve_with_actions`, fixed bare-pane card and focus-border clipping under `PaneOverflowPolicy::Clip`, preserved custom `floating_title_height` drag grab offsets and preview capping, and sanitized negative/extreme `tab_bar_height` & `floating_title_height` while keeping explicit `0.0` headerless frames.
+- **`gpui_kit_dockspace`**:
+  - Fixed `TabVariant::Pill` selected tab contrast on dark `gpui-component` themes (`primary_foreground` before user overrides), styled dock-owned ghost buttons via `ButtonCustomVariant` so `Fixed` skins remain readable regardless of host Light/Dark mode, added one-shot post-init RTL reveal for initially selected logical-last tabs, mounted tab focus indicators above wide-gutter card and docked focus borders, eliminated double-compositing of translucent `surfaces.pane`, clipped bare-pane card/focus borders to `pane.clip_bounds`, aligned drag grab offset and preview title height with resolved `floating_title_height`, and scoped `frame_style` by `(address, TypeId)` so delegating wrapper skins never collide on zero-offset fields.
+
 ## [0.6.0] - 2026-12-16
 
 Major lockstep feature and architecture release adding **Native Island ↔ Docked overlay drawers & spaced Island workspace geometry**, **non-zero work-area `ViewportSnapshot` & mixed-DPI desktop transforms**, **normalized floating-window coordinate rebasing & safe `DockReturnAnchor`**, **`dockspace_chrome` header action slots & non-zero anti-occlusion popup clamping**, and **explicit `DragHoverState` feedback** across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`).
