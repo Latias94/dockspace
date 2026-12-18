@@ -74,5 +74,5 @@ pub use multiview::EframeRootHandles;
 pub use multiview::{NativeViewportHandles, NoNativeHandles};
 pub use multiview::{PopOutCloseBehavior, surface_viewport_id, surface_viewport_id_for};
 pub use pane::PaneViewer;
-pub use style::EguiDockStyle;
+pub use style::*;
 pub use workspace::{EguiDockWorkspace, main_surface};

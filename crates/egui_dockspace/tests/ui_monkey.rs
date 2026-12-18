@@ -293,11 +293,11 @@ impl<'a> Workbench<'a> {
             mode: dockspace::MotionMode::Off,
             ..dockspace::MotionSettings::default()
         });
-        let style = EguiDockStyle {
-            accent: Color32::from_rgb(197, 63, 174),
-            focused_border_color: Color32::from_rgb(77, 166, 209),
-            ..EguiDockStyle::default()
-        };
+        let style = EguiDockStyle::default().customize(|style| {
+            style.theme.tabs.active_indicator = Color32::from_rgb(197, 63, 174);
+            style.theme.surfaces.focused_border = Color32::from_rgb(77, 166, 209);
+            style.theme.surfaces.focus_ring = style.theme.surfaces.focused_border;
+        });
         ws.set_style(style.clone());
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
@@ -747,7 +747,7 @@ impl<'a> Workbench<'a> {
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
                     if shape.fill == Color32::TRANSPARENT
-                        && shape.stroke.color == self.style.focused_border_color
+                        && shape.stroke.color == self.style.theme.surfaces.focused_border
                         && shape.rect.intersect(clipped.clip_rect).is_positive() =>
                 {
                     Some(shape.rect)
@@ -768,8 +768,11 @@ impl<'a> Workbench<'a> {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
-                    if [self.style.accent, self.style.accent.gamma_multiply(0.42)]
-                        .contains(&shape.fill)
+                    if [
+                        self.style.theme.tabs.active_indicator,
+                        self.style.theme.tabs.active_indicator.gamma_multiply(0.42),
+                    ]
+                    .contains(&shape.fill)
                         && shape.rect.height() <= 2.01 =>
                 {
                     let visible = shape.rect.intersect(clipped.clip_rect);
@@ -1003,7 +1006,7 @@ impl Workbench<'_> {
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
-                    if shape.fill == self.style.floating_title_bg
+                    if shape.fill == self.style.theme.floating.title_bg_frontmost
                         && window.contains_rect(shape.rect)
                         && shape.rect.min.y < window.min.y + 24.0 =>
                 {
@@ -1239,7 +1242,7 @@ impl Workbench<'_> {
                     .iter()
                     .any(|clipped| match &clipped.shape {
                         Shape::Rect(shape) => {
-                            shape.fill == self.style.tab_hover_bg
+                            shape.fill == self.style.theme.tabs.hover_bg
                                 && shape.rect.intersect(clipped.clip_rect).contains(point)
                         }
                         _ => false,

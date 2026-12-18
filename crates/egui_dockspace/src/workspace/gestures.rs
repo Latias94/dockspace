@@ -282,7 +282,7 @@ impl EguiDockWorkspace {
             *target = None;
             let metrics = ViewerMetrics {
                 viewer: &*viewer,
-                style,
+                metrics: &style.metrics,
             };
             let mut desktop = self.sample_desktop(
                 #[cfg(feature = "native-multiview")]
@@ -292,6 +292,12 @@ impl EguiDockWorkspace {
                 let desktop_target = desktop
                     .as_mut()
                     .and_then(|sample| self.desktop_drop_target(sample, ctx));
+                let metrics = ViewerMetrics {
+                    viewer: &*viewer,
+                    metrics: desktop_target
+                        .and_then(|(sid, _)| self.surface_metrics.get(&sid))
+                        .map_or(&style.metrics, |resolved| &resolved.0),
+                };
                 let hit = desktop_target.map_or(Ok(None), |(s, lp)| self.tab_slot_at(s, lp));
                 let over_own_chrome = hit.is_err()
                     || desktop
@@ -391,7 +397,7 @@ impl EguiDockWorkspace {
                 {
                     self.gesture = Gesture::Drag {
                         surface,
-                        title: self.title_for_floating(fid, viewer),
+                        title: self.title_for_floating(fid, viewer, style),
                     };
                     invalidate_monitor_cache();
                 }
@@ -399,7 +405,7 @@ impl EguiDockWorkspace {
             if matches!(self.gesture, Gesture::Resize { .. }) {
                 let metrics = ViewerMetrics {
                     viewer: &*viewer,
-                    style,
+                    metrics: &style.metrics,
                 };
                 if let Some(local) = local {
                     let _ = self.dockspace.update_resize(local, &metrics);
@@ -463,7 +469,12 @@ impl EguiDockWorkspace {
                 now,
                 desktop,
             };
-            let metrics = ViewerMetrics { viewer, style };
+            let metrics = ViewerMetrics {
+                viewer,
+                metrics: target
+                    .and_then(|(sid, _)| self.surface_metrics.get(&sid))
+                    .map_or(&style.metrics, |resolved| &resolved.0),
+            };
             let updated = self.dockspace.update_drag(&update, &metrics);
             if !pointer.released
                 && updated.as_ref().is_ok_and(|status| {
@@ -478,9 +489,13 @@ impl EguiDockWorkspace {
                 let hit = self.tab_slot_at(surface, local);
                 update.over_own_chrome = hit.is_err();
                 update.tab_slot = hit.ok().flatten();
-                let _ = self
-                    .dockspace
-                    .update_drag(&update, &ViewerMetrics { viewer, style });
+                let _ = self.dockspace.update_drag(
+                    &update,
+                    &ViewerMetrics {
+                        viewer,
+                        metrics: &style.metrics,
+                    },
+                );
             }
             if let Some((target_surf, _)) = desktop_target
                 && target_surf != surface
@@ -748,11 +763,15 @@ impl EguiDockWorkspace {
                 r.height().clamp(200.0, 480.0),
             )
         });
+        let title_height = self
+            .surface_metrics
+            .get(&surface)
+            .map_or(28.0, |resolved| f64::from(resolved.0.floating_title_height));
         let grab = bounds.map_or_else(
-            || LogicalPoint::new(24.0, 14.0).unwrap_or(LogicalPoint::ZERO),
+            || LogicalPoint::new(24.0, title_height * 0.5).unwrap_or(LogicalPoint::ZERO),
             |r| {
                 let gx = (local_pos.x() - r.x()).clamp(16.0, (w - 16.0).max(16.0));
-                let gy = (local_pos.y() - r.y()).clamp(8.0, 28.0);
+                let gy = (local_pos.y() - r.y()).clamp(title_height.min(8.0), title_height);
                 LogicalPoint::new(gx, gy).unwrap_or(LogicalPoint::ZERO)
             },
         );

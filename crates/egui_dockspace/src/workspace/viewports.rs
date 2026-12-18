@@ -84,7 +84,13 @@ impl EguiDockWorkspace {
                     .next()
                     .map(|item| viewer.title(item).text().to_owned())
             })
-            .unwrap_or_else(|| format!("Window {}", sid.get()));
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| {
+                self.resolve_style(sid, ui.visuals())
+                    .labels
+                    .window_title
+                    .replace("{id}", &sid.get().to_string())
+            });
         let initial_placement = self.initial_pop_out_placements.remove(&sid);
         let content = ctx.content_rect();
         let offset = 56.0 + (index % 8) as f32 * 28.0;
@@ -287,23 +293,24 @@ impl EguiDockWorkspace {
         {
             return;
         }
-        let style = self.resolve_style(ui.visuals());
+        let style = self.resolve_style(prov.surface, ui.visuals());
         let rect = ui.available_rect_before_wrap();
         let fill = if prov.preview_item.is_some() {
-            style.pane_bg
+            style.theme.surfaces.pane
         } else {
-            style.float_preview_fill
+            style.theme.overlays.floating_preview_fill
         };
         ui.painter().rect(
             rect.shrink(1.0),
-            style.floating_corner_radius,
+            style.metrics.floating_radius,
             fill,
-            Stroke::new(2.0, style.float_preview_stroke),
+            Stroke::new(2.0, style.theme.overlays.floating_preview_border),
             StrokeKind::Inside,
         );
         let inner = rect.shrink(2.0);
         let mut content = ui.new_child(
             UiBuilder::new()
+                .ui_stack_info(crate::pane::hint(&style.labels.provisional_footer, &style))
                 .id_salt(self.widget_id(("provisional", prov.surface)))
                 .max_rect(inner)
                 .layout(Layout::top_down(egui::Align::Min)),
@@ -320,20 +327,23 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
     ) -> Vec2 {
         let scope = CloseScope::Surface(surface);
-        let style = self.resolve_style(ui.visuals());
+        let style = self.resolve_style(surface, ui.visuals());
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), style.floating_title_height),
+            Vec2::new(ui.available_width(), style.metrics.floating_title_height),
             Sense::hover(),
         );
         let painter = ui.painter_at(rect);
         painter.rect_filled(
             rect,
-            top_corners(style.floating_corner_radius),
-            style.floating_title_bg,
+            top_corners(style.metrics.floating_radius),
+            style.theme.floating.title_bg_frontmost,
         );
         painter.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            style.border_stroke(),
+            Stroke::new(
+                style.metrics.border_width,
+                style.theme.floating.title_border,
+            ),
         );
         let close = Rect::from_min_size(
             rect.right_top() - Vec2::X * ACTION_BUTTON_WIDTH,
@@ -346,7 +356,7 @@ impl EguiDockWorkspace {
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(13.0),
-            style.text_active,
+            style.theme.floating.title_ink_frontmost,
         );
         let id = self.widget_id(("embedded_header", surface));
         let drag = ui
@@ -365,7 +375,7 @@ impl EguiDockWorkspace {
             dock_back,
             id,
             ActionIcon::DockBack,
-            "Dock Back",
+            &style.labels.dock_back,
             interactive && self.dockspace.can_dock_back(surface).is_ok(),
             &style,
         ) {
@@ -375,7 +385,7 @@ impl EguiDockWorkspace {
             close,
             id,
             ActionIcon::Close,
-            "Close window",
+            &style.labels.close_window,
             interactive && self.can_close_scope(scope, viewer),
             &style,
         ) {
@@ -421,6 +431,7 @@ impl EguiDockWorkspace {
                     self.middle_tab_press
                         .take_if(|press| press.surface == surface);
                     self.last_layouts.remove(&surface);
+                    self.surface_metrics.remove(&surface);
                     if let Some(viewport) = self
                         .surface_mounts
                         .remove(&surface)

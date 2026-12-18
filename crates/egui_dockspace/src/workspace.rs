@@ -25,7 +25,7 @@ use crate::multiview::{
 #[cfg(feature = "native-multiview")]
 use crate::multiview::{NativeViewportHandles, NoNativeHandles};
 use crate::pane::PaneViewer;
-use crate::style::EguiDockStyle;
+use crate::style::{EguiDockStyle, ResolvedMetrics};
 use dockspace::{
     DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, Dockspace, ItemId,
     LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind, SurfaceLayout,
@@ -41,6 +41,14 @@ use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+type StyleCustomizer = dyn Fn(&egui::Visuals, &mut EguiDockStyle);
+
+enum StyleSource {
+    FollowVisuals,
+    Fixed(Box<EguiDockStyle>),
+    Custom(Box<StyleCustomizer>),
+}
+
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Complete `egui` docking workspace owning a [`Dockspace`] controller, theme-adaptive
@@ -50,7 +58,8 @@ pub struct EguiDockWorkspace {
     dockspace: Dockspace,
     instance_id: u64,
     id_salt: Option<Id>,
-    style_override: Option<EguiDockStyle>,
+    style_source: StyleSource,
+    surface_metrics: BTreeMap<SurfaceId, ResolvedMetrics>,
     direction: LayoutDirection,
     docking_with_shift: bool,
     pop_out_close_behavior: PopOutCloseBehavior,
@@ -101,7 +110,8 @@ impl EguiDockWorkspace {
             dockspace,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             id_salt: None,
-            style_override: None,
+            style_source: StyleSource::FollowVisuals,
+            surface_metrics: BTreeMap::new(),
             direction: LayoutDirection::Ltr,
             docking_with_shift: false,
             pop_out_close_behavior: PopOutCloseBehavior::CloseWithMain,
@@ -192,12 +202,20 @@ impl EguiDockWorkspace {
 
     /// Installs an explicit custom [`EguiDockStyle`] overriding automatic `egui::Visuals` adaptation.
     pub fn set_style(&mut self, style: EguiDockStyle) {
-        self.style_override = Some(style);
+        self.style_source = StyleSource::Fixed(Box::new(style));
+    }
+
+    /// Rebuilds the style from each viewport's host visuals before applying overrides.
+    pub fn set_style_customizer(
+        &mut self,
+        customize: impl Fn(&egui::Visuals, &mut EguiDockStyle) + 'static,
+    ) {
+        self.style_source = StyleSource::Custom(Box::new(customize));
     }
 
     /// Clears any explicit style override so the workspace follows `ui.visuals()` automatically.
     pub fn clear_style_override(&mut self) {
-        self.style_override = None;
+        self.style_source = StyleSource::FollowVisuals;
     }
 
     /// Sets the workspace layout direction (`Ltr` or `Rtl`).
@@ -340,6 +358,7 @@ impl EguiDockWorkspace {
         self.last_overflow_menu_rect = None;
         self.context_menu = None;
         self.last_context_menu_rect = None;
+        self.surface_metrics.clear();
         self.last_layouts.clear();
         self.last_tab_strips.clear();
         self.tab_scroll_offsets.clear();
@@ -539,10 +558,57 @@ impl EguiDockWorkspace {
             .map_or_else(Vec::new, std::mem::take)
     }
 
-    fn resolve_style(&self, visuals: &egui::Visuals) -> EguiDockStyle {
-        self.style_override
-            .clone()
-            .unwrap_or_else(|| EguiDockStyle::from_visuals(visuals))
+    fn resolve_style(&self, surface: SurfaceId, visuals: &egui::Visuals) -> EguiDockStyle {
+        let mut style = match &self.style_source {
+            StyleSource::Fixed(style) => (**style).clone(),
+            StyleSource::FollowVisuals => EguiDockStyle::from_visuals(visuals),
+            StyleSource::Custom(customize) => {
+                let mut style = EguiDockStyle::from_visuals(visuals);
+                customize(visuals, &mut style);
+                style
+            }
+        };
+        let opacity = &mut style.theme.tabs.dragging_opacity;
+        *opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.42
+        };
+        style.metrics = if (self.dockspace.is_dragging()
+            || self.is_external_dragging()
+            || self.pending_cross_viewport_drop.is_some())
+            && let Some(frozen) = self.surface_metrics.get(&surface)
+        {
+            frozen.0.clone()
+        } else {
+            ResolvedMetrics::new(style.metrics).0
+        };
+        style
+    }
+
+    fn prepare_metrics(&mut self, surface: SurfaceId, style: &EguiDockStyle) {
+        if self
+            .surface_metrics
+            .get(&surface)
+            .is_some_and(|prior| prior.0 == style.metrics)
+        {
+            return;
+        }
+        self.surface_metrics
+            .insert(surface, ResolvedMetrics(style.metrics.clone()));
+        if let Some(previous) = self.last_layouts.remove(&surface) {
+            self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
+            self.pending_tab_reveals
+                .retain(|(sid, _), _| *sid != surface);
+            self.revealed_closes.retain(|(sid, _), _| *sid != surface);
+            for tabs in previous.all_tabs() {
+                self.tab_scroll_offsets.remove(&tabs.node);
+                if let Some(selected) = tabs.selected {
+                    self.pending_tab_reveals
+                        .insert((surface, tabs.node), selected);
+                }
+            }
+        }
     }
 }
 

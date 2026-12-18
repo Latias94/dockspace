@@ -249,11 +249,11 @@ impl Harness {
             ..MotionSettings::snappy_spring()
         });
         ws.set_motion_preference(MotionPreference::Full);
-        let style = EguiDockStyle {
-            accent: Color32::from_rgb(197, 63, 174),
-            focused_border_color: Color32::from_rgb(77, 166, 209),
-            ..Default::default()
-        };
+        let style = EguiDockStyle::default().customize(|style| {
+            style.theme.tabs.active_indicator = Color32::from_rgb(197, 63, 174);
+            style.theme.surfaces.focused_border = Color32::from_rgb(77, 166, 209);
+            style.theme.surfaces.focus_ring = style.theme.surfaces.focused_border;
+        });
         ws.set_style(style.clone());
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
@@ -609,7 +609,7 @@ impl Harness {
                 if self.text(label).is_some_and(|point| {
                     self.output.shapes.iter().any(|clipped| {
                         matches!(&clipped.shape, Shape::Rect(shape)
-                            if shape.fill == self.style.tab_hover_bg
+                            if shape.fill == self.style.theme.tabs.hover_bg
                                 && shape.rect.intersect(clipped.clip_rect).contains(point))
                     })
                 }) {
@@ -630,7 +630,7 @@ impl Harness {
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
-                    if shape.fill == self.style.floating_title_bg
+                    if shape.fill == self.style.theme.floating.title_bg_frontmost
                         && area.rect().contains_rect(shape.rect)
                         && shape.rect.min.y < area.rect().min.y + 24.0 =>
                 {
@@ -678,7 +678,7 @@ impl Harness {
         assert!(
             self.output.shapes.iter().any(|clipped| {
                 matches!(&clipped.shape, Shape::Rect(shape)
-                if shape.fill == self.style.accent && shape.rect.height() <= 2.01
+                if shape.fill == self.style.theme.tabs.active_indicator && shape.rect.height() <= 2.01
                     && shape.rect.intersect(clipped.clip_rect).is_positive()
                     && header.expand(0.01).contains_rect(shape.rect))
             }),
@@ -687,7 +687,7 @@ impl Harness {
                 .shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
-                    Shape::Rect(shape) if shape.fill == self.style.accent => Some(shape.rect),
+                    Shape::Rect(shape) if shape.fill == self.style.theme.tabs.active_indicator => Some(shape.rect),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -756,11 +756,9 @@ impl Harness {
         {
             let title = rect(palette.title_bounds, self.origin);
             let fill = if palette.is_frontmost {
-                self.style.floating_title_bg
+                self.style.theme.floating.title_bg_frontmost
             } else {
-                self.style
-                    .floating_title_bg
-                    .lerp_to_gamma(self.style.tab_bar_bg, 0.48)
+                self.style.theme.floating.title_bg_inactive
             };
             assert!(
                 self.output.shapes.iter().any(|clipped| {

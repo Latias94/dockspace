@@ -3,6 +3,46 @@
 use dockspace::{CloseDecision, CloseToken, ItemId, NodeId, PaneSizing, SurfaceId};
 use egui::{Id, Ui, WidgetText};
 
+const HINT: &str = "egui_dockspace.hint";
+
+#[derive(Clone)]
+struct Hint {
+    text: String,
+    ink: egui::Color32,
+    stroke: egui::Stroke,
+}
+
+pub(crate) fn hint(text: &str, style: &crate::EguiDockStyle) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value(
+        HINT,
+        Hint {
+            text: text.to_owned(),
+            ink: style.theme.surfaces.empty_hint_ink,
+            stroke: style.border_stroke(),
+        },
+    )
+}
+
+fn default_hint(ui: &Ui, fallback: impl FnOnce(crate::EguiDockLabels) -> String) -> Hint {
+    ui.stack()
+        .tags()
+        .get_downcast::<Hint>(HINT)
+        .cloned()
+        .unwrap_or_else(|| Hint {
+            text: fallback(crate::EguiDockLabels::default()),
+            ink: ui.visuals().weak_text_color(),
+            stroke: ui.visuals().widgets.noninteractive.bg_stroke,
+        })
+}
+
+fn show_hint(ui: &mut Ui, hint: Hint) {
+    if !hint.text.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.colored_label(hint.ink, hint.text);
+        });
+    }
+}
+
 /// Application callback interface rendering docked panes and providing per-item metadata.
 ///
 /// Implement this trait on your application state (or a lightweight borrow wrapper) and pass
@@ -71,16 +111,12 @@ pub trait PaneViewer {
     /// Hosts building a 3D viewport or pass-through canvas may override this with an empty body
     /// (similar to Dear `ImGui` `ImGuiDockNodeFlags_PassthruCentralNode`).
     fn empty_central_ui(&mut self, ui: &mut Ui, _surface: SurfaceId, _tabs_node: NodeId) {
-        ui.centered_and_justified(|ui| {
-            ui.weak("Central Area — drag a tab here");
-        });
+        show_hint(ui, default_hint(ui, |labels| labels.empty_central));
     }
 
     /// Optional hook rendered when a surface has no docked main root.
     fn empty_surface_ui(&mut self, ui: &mut Ui, _surface: SurfaceId) {
-        ui.centered_and_justified(|ui| {
-            ui.weak("Drag a panel here to dock");
-        });
+        show_hint(ui, default_hint(ui, |labels| labels.empty_surface));
     }
 
     /// Optional hook to customize the translucent ghost content painted inside a live OS tear-off
@@ -103,7 +139,12 @@ pub trait PaneViewer {
         if let Some(item) = item {
             let full = ui.available_rect_before_wrap();
             let header_h = 26.0_f32.min(full.height() * 0.25);
-            let footer_h = 22.0_f32.min((full.height() - header_h).max(0.0) * 0.25);
+            let footer = default_hint(ui, |labels| labels.provisional_footer);
+            let footer_h = if footer.text.is_empty() {
+                0.0
+            } else {
+                22.0_f32.min((full.height() - header_h).max(0.0) * 0.25)
+            };
             let header_rect =
                 egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, full.min.y + header_h));
             let footer_rect =
@@ -113,7 +154,7 @@ pub trait PaneViewer {
                 egui::pos2(full.max.x, footer_rect.min.y.max(header_rect.max.y)),
             );
 
-            let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            let stroke = footer.stroke;
             ui.painter().line_segment(
                 [
                     egui::pos2(header_rect.min.x, header_rect.max.y),
@@ -159,7 +200,7 @@ pub trait PaneViewer {
                         )),
                 );
                 footer_ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
-                footer_ui.weak("Release to pop out or hover any window to dock");
+                footer_ui.colored_label(footer.ink, footer.text);
             }
         } else {
             self.provisional_ghost_ui(ui, title);

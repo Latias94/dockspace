@@ -1,7 +1,7 @@
 //! Contained floating frames and their layer stack.
 
 use super::EguiDockWorkspace;
-use super::focus::{allows_workspace_interaction, paint_keyboard_accent};
+use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press, resize_drag_points};
 use super::menus::TabContextMenuState;
 use super::paint::{
@@ -175,9 +175,15 @@ impl EguiDockWorkspace {
                 fl.tree
                     .panes
                     .first()
-                    .map(|p| viewer.title(p.item).text().to_owned())
+                    .map(|pane| viewer.title(pane.item).text().to_owned())
+                    .filter(|title| !title.is_empty())
             })
-            .unwrap_or_else(|| format!("Floating #{}", fl.id.get()));
+            .unwrap_or_else(|| {
+                style
+                    .labels
+                    .floating_title
+                    .replace("{id}", &fl.id.get().to_string())
+            });
 
         let source = DragSource::Floating(fl.id);
         let can_dock_back = self.dockspace.can_drag(source).is_ok();
@@ -283,7 +289,10 @@ impl EguiDockWorkspace {
                     .begin_floating_move(surface, fl.id, start_local)
                     .is_ok()
                 {
-                    let metrics = ViewerMetrics { viewer, style };
+                    let metrics = ViewerMetrics {
+                        viewer,
+                        metrics: &style.metrics,
+                    };
                     let _ = self.dockspace.update_resize(cur_local, &metrics);
                     self.gesture = Gesture::Resize {
                         surface,
@@ -299,18 +308,30 @@ impl EguiDockWorkspace {
         let float_painter = fl_ui
             .painter()
             .with_clip_rect(avail.intersect(ui.clip_rect()));
-        paint_floating_shadow(&float_painter, outer, fl.is_frontmost, style);
-        float_painter.rect_filled(outer, style.floating_corner_radius, style.pane_bg);
+        paint_floating_shadow(
+            &float_painter,
+            outer,
+            fl.is_frontmost,
+            style.metrics.floating_radius,
+            style,
+        );
+        float_painter.rect_filled(
+            outer,
+            crate::ResolvedMetrics::radius(style.metrics.floating_radius, outer, 0.0),
+            style.theme.floating.bg,
+        );
         let title_bg = if fl.is_frontmost {
-            style.floating_title_bg
+            style.theme.floating.title_bg_frontmost
         } else {
-            style
-                .floating_title_bg
-                .lerp_to_gamma(style.tab_bar_bg, 0.48)
+            style.theme.floating.title_bg_inactive
         };
         float_painter.rect_filled(
             title_rect,
-            top_corners(style.floating_corner_radius),
+            top_corners(crate::ResolvedMetrics::radius(
+                style.metrics.floating_radius,
+                outer,
+                title_rect.min.x - outer.min.x,
+            )),
             title_bg,
         );
         if drag_rect.is_positive() {
@@ -324,7 +345,7 @@ impl EguiDockWorkspace {
                 title_painter.circle_filled(
                     Pos2::new(text_x + 3.0 * advance, drag_rect.center().y),
                     3.2,
-                    style.dirty_indicator_color,
+                    style.theme.tabs.dirty_dot,
                 );
                 text_x += 13.0 * advance;
             }
@@ -334,9 +355,9 @@ impl EguiDockWorkspace {
                 &title,
                 FontId::proportional(13.0),
                 if fl.is_frontmost {
-                    style.text_active
+                    style.theme.floating.title_ink_frontmost
                 } else {
-                    style.text_inactive
+                    style.theme.floating.title_ink_inactive
                 },
             );
         }
@@ -367,7 +388,7 @@ impl EguiDockWorkspace {
                 next_button_rect(ACTION_BUTTON_WIDTH),
                 floating_id,
                 ActionIcon::DockBack,
-                "Dock back into main workspace",
+                style.labels.dock_back_tooltip.as_str(),
                 interactive,
                 style,
             )
@@ -382,7 +403,7 @@ impl EguiDockWorkspace {
                 next_button_rect(ACTION_BUTTON_WIDTH),
                 floating_id,
                 ActionIcon::PopOut,
-                "Pop out to OS window",
+                style.labels.pop_out_tooltip.as_str(),
                 interactive,
                 style,
             )
@@ -400,7 +421,7 @@ impl EguiDockWorkspace {
                 rect,
                 floating_id,
                 ActionIcon::Ellipsis,
-                "Panel actions",
+                style.labels.panel_actions.as_str(),
                 interactive,
                 None,
                 style,
@@ -414,7 +435,7 @@ impl EguiDockWorkspace {
                 next_button_rect(ACTION_BUTTON_WIDTH),
                 floating_id,
                 ActionIcon::Close,
-                "Close floating window",
+                style.labels.close_floating.as_str(),
                 interactive,
                 style,
             )
@@ -481,7 +502,10 @@ impl EguiDockWorkspace {
                         .begin_floating_resize(surface, fl.id, slot.edge, start_local)
                         .is_ok()
                     {
-                        let metrics = ViewerMetrics { viewer, style };
+                        let metrics = ViewerMetrics {
+                            viewer,
+                            metrics: &style.metrics,
+                        };
                         let _ = self.dockspace.update_resize(cur_local, &metrics);
                         self.gesture = Gesture::Resize {
                             surface,
@@ -524,38 +548,29 @@ impl EguiDockWorkspace {
         let title_rect = to_egui_rect(floating.title_bounds, avail);
         float_painter.line_segment(
             [title_rect.left_bottom(), title_rect.right_bottom()],
-            style.border_stroke(),
+            Stroke::new(
+                style.metrics.border_width,
+                style.theme.floating.title_border,
+            ),
         );
+        let border = if floating.is_frontmost {
+            style.theme.floating.border_frontmost
+        } else {
+            style.theme.floating.border_inactive
+        };
         float_painter.rect_stroke(
             outer,
-            style.floating_corner_radius,
-            style.border_stroke(),
+            crate::ResolvedMetrics::radius(style.metrics.floating_radius, outer, 0.0),
+            Stroke::new(style.metrics.border_width, border),
             StrokeKind::Inside,
         );
-        if floating
-            .tree
-            .tabs
-            .iter()
-            .map(|tabs| tabs.node)
-            .chain(floating.tree.panes.iter().map(|pane| pane.node))
-            .any(|node| self.node_has_focus(surface, node, &content))
-        {
-            paint_keyboard_accent(
-                &float_painter,
-                egui::epaint::RectShape::stroke(
-                    outer,
-                    style.floating_corner_radius,
-                    Stroke::new(style.border_width, style.focused_border_color),
-                    StrokeKind::Inside,
-                ),
-            );
-        }
     }
 
     pub(super) fn title_for_floating(
         &self,
         fid: FloatingId,
         viewer: &mut impl PaneViewer,
+        style: &EguiDockStyle,
     ) -> String {
         for layout in self.last_layouts.values() {
             if let Some(fl) = layout.contained.iter().find(|f| f.id == fid) {
@@ -563,10 +578,16 @@ impl EguiDockWorkspace {
                     return t.to_owned();
                 }
                 if let Some(pane) = fl.tree.panes.first() {
-                    return viewer.title(pane.item).text().to_owned();
+                    let title = viewer.title(pane.item);
+                    if !title.text().is_empty() {
+                        return title.text().to_owned();
+                    }
                 }
             }
         }
-        format!("Floating #{}", fid.get())
+        style
+            .labels
+            .floating_title
+            .replace("{id}", &fid.get().to_string())
     }
 }

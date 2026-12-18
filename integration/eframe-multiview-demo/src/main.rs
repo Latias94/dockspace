@@ -125,6 +125,10 @@ impl MultiviewApp {
         let mut workspace =
             EguiDockWorkspace::new(build_layout(), DockPolicy::default()).expect("workspace");
         *workspace.dockspace_mut().config_mut() = dockspace::LayoutConfig::island();
+        workspace.set_style_customizer(|_, style| {
+            style.metrics.show_inline_float_buttons = true;
+            style.metrics.tab_indicator_placement = egui_dockspace::TabIndicatorPlacement::Bottom;
+        });
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
         Self {
             workspace,
