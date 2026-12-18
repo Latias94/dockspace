@@ -6,6 +6,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+Major lockstep **Chrome Geometry, Core Query & Multiview Placement Unification** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), eliminating duplicated pure-math geometry and adapter workarounds while upgrading OS and desktop dependencies (`windows-sys 0.101`, `x11rb 0.14`, `egui` / `eframe 0.38.1`, `serde_json 1.0.157`).
+
+### Breaking Changes & Migration from `0.7.x`
+
+- **First-class per-tab & popup content slots (`dockspace_chrome`)**:
+  - Added `SolvedSlot { layout_bounds, visible_bounds }` (separating unclipped layout geometry from viewport-clipped visibility to eliminate icon scroll drift, with `center()`, `center_visible()`, `is_center_visible_in(clip)`, and `hit_bounds()`) and `SolvedContentSlots { leading, text, status, trailing }` via `solve_content_slots(...)`.
+  - Refactored `SolvedTabItem` (`#[non_exhaustive]`) to hold `slots: SolvedContentSlots` + `closable: bool` with convenience accessors (`leading_slot()`, `label_slot()`, `status_slot()`, `trailing_slot()`, `close_slot()`, `text_layout_bounds()`, `text_bounds()`, `close_bounds()`). `close_bounds()` and `TabStripHit::TabClose` now require the unclipped close button center to remain inside the visible clip (no accidental closes on 1–4pt clipped slivers).
+  - Added `leading_slot_spacing` and `status_slot_spacing` (both default `4.0`, applied only when corresponding slot extent `> 0.0`) to `TabStripConfig`, plus shared `TabStripConfigPatch` (optional `serde` with `deny_unknown_fields` and `is_empty()` / `skip_serializing_if`).
+  - Added `TabMeasurement` + `TabStripRequest` builder (`solve` and `solve_with_actions` remain as zero-extent-equivalent forwarding entry points).
+  - Extended `HeaderActionId` with `Close` and `TabList`; refactored `SolvedPopupRow` (`#[non_exhaustive]`) to distinguish `member_ordinal` (original slice index) from `row_index` (visible row index `0..len`) and expose `slots: SolvedContentSlots` + `closable`.
+- **Single-channel effects & derived overlay owner (`dockspace`)**:
+  - Removed duplicate `DragStatus::effects` field; `Dockspace::drain_effects()` is now the sole canonical effect consumption channel, preventing double execution in custom hosts.
+  - Replaced `SolvedOverlay::target_floating` field with `SolvedOverlay::target_floating(&self) -> Option<FloatingId>` derived directly from `target_owner`, and added `SolvedOverlay::{rejected, external_rejected, for_tab_gap}` constructors.
+  - Pure-egui `ViewportPlacement` persistence in `egui_dockspace` now normalizes non-1.0 egui zoom into system desktop units (`pixels_per_point` on Win32/X11, `pixels_per_point / native_pixels_per_point` on AppKit); migrate pre-v0.8.0 pure-egui records explicitly with `egui_dockspace::migrate_legacy_egui_placement(placement, legacy_zoom, native_scale)`.
+- **Major dependency upgrades**:
+  - Upgraded `dockspace_os` dependencies to `windows-sys 0.101` (from `0.61`) and `x11rb 0.14` (from `0.13`), workspace `egui` / `eframe` to `0.38.1` (including `scripts/apply_eframe_patch.py` and `integration/eframe-multiview-demo`), and `serde_json` to `1.0.157`.
+
+### Added
+
+- **Symmetric `dockspace_chrome` solvers & helpers**:
+  - `SolvedTabStrip::{gap_x, gap_bounds, drop_slot_at, leading_band, trailing_band, visible_action_bounds, edge_scroll_factor, edge_scroll_factor_clipped}` + `TabDropHit::{Outside, Blocked, Gap(TabDropSlot)}`.
+  - Standalone `SolvedHeader` (reusing `HeaderBand` priority overflow for floating titles, embedded pop-out headers, and headerless action bars) and `SolvedEdgeStrip` (preserving a 16pt minimum expand region and LTR/RTL horizontal mirroring).
+  - Standalone `solve_popup_placement(PopupPlacementRequest)` (with `PopupHorizontalAlign::{Trailing, Leading}`, `anchor_gap`, and anti-occlusion scrolling), `PopupMenuConfig` / `PopupMenuRequest` / `PopupRowMeasurement`, `SolvedPopupMenu::{hit_test, ensure_row_visible, row, visible_rows}`, `PopupMenuHit::{RowBody, RowClose}`, and shared `reveal_scroll_offset`.
+- **First-class `dockspace` Core queries & unified placement math**:
+  - `SurfaceLayout::{owner_for_root, owner_tree, owner_clip, hit_owner_excluding, tabs, pane, drag_source_bounds, is_pane_content_visible, is_pane_focusable, is_tabs_focusable, has_visible_tab_header, has_visible_tab_header_excluding}`, `SurfaceHitOwner::floating()`, `SolvedTree::{splitter_at, junction_at}`, `SolvedFloating::{visible_title_bounds, resize_edge_at, title_target}` (`FloatingTitleTarget::{Tab, Pane}`), and `SolvedEdgeDock::{owner, can_expand, can_collapse, can_toggle}`.
+  - `From<TabKey> for CloseScope` / `TabKey::close_scope()`, `TabMemberInfo::new()`, `Dockspace::{close_scope_items, can_close_scope, items_in_drag_source, enclosing_tabs, cyclable_tabs_node}`, `TabSelection::{All, Others, RightOf}` / `select_tab_keys` / `SolvedTabs::{visible_members, is_switchable, adjacent_visible_key, matching_keys}`, and `dockspace::resolve_tab_gap_index` for hidden-member-aware full-ordinal gap indexing across both `dockspace_chrome` and native-TabBar adapters.
+  - `PhysicalRect::center()`, `ViewportPlacement::resolve_for_monitors` (`PlacementOptions`, `ResolvedPlacement`, `feature = "multiview"`), and `ViewportSnapshot::from_client_origin_and_element`.
+- **`dockspace_os` API parity**:
+  - Added `NativeWindowGeometry` + `window_geometry(handle)` and `X11Display::{window_geometry, monitor_work_areas, window_placement}`.
+
+### Changed & Fixed
+
+- **Core (`dockspace`)**:
+  - Rejected invalid, stale, closed-drawer, or out-of-range same-surface `TabDropSlot` samples cleanly (`InvalidTabSlot`) without falling back to magnetic drops or contained floats.
+  - Filtered upper-layer-occluded local and `EmptySurface` drop-guide buttons directly in Core while preserving magnetic fallback for space-omitted unoccluded panes; fixed excluded-layer header visibility and animated header ancestor content-clipping; rejected empty no-op `Layout` tabs in `can_close_scope`; unified `ViewportPlacement::resolve_for_monitors` using full `monitor.bounds` ownership + per-candidate cross-space center projection before `work_area` clamping.
+- **`egui_dockspace` & `scripts/apply_eframe_patch.py`**:
+  - Fixed RTL tab leading icons, text alignment, horizontal scroll wheel direction, popup row layout, Top/Bottom collapsed edge strips, embedded pop-out headers, and floating/provisional previews.
+  - Eliminated close/dirty icon scroll drift, prevented invisible 1–4pt close slivers from closing tabs, wired independent `status_slot` when `close_button_extent == 0.0`, preserved dirty indicators on compact non-closable tabs, fixed 48–54pt narrow popup and `<40pt` embedded pop-out inversions, fixed locked-workspace collapsed strip re-expansion, eliminated floating corner/edge resize dead pixels, prioritized enabled actions on narrow embedded pop-outs, and allowed `apply_eframe_patch.py --force` to safely upgrade marked `0.38.0` outputs to `0.38.1`.
+- **`gpui_dockspace`**:
+  - Eliminated icon-width smuggling, `closable` spoofing for dirty tabs, magic `Custom(u32::MAX)` tab-list IDs, and manual unclipped close-rect reconstruction; wired independent `status_slot` when `close_button_extent == 0.0` and `edge_scroll_factor_clipped` for partially offscreen floats.
+  - Fixed zero-width viewport pending tab reveal loss, narrow-header duplicate fallback controls, `select_tab` re-reveal on already-selected scrolled tabs, popup anchor occlusion + initial selected-row reveal + narrow-popup label protection, `44–46pt` ultra-narrow floating menu/right-click reachability + `112–134pt` dirty floating title retention, cross-coordinate wrong-monitor placement, and empty-OS-monitor fallback preservation.
+- **`gpui_kit_dockspace` & `integration/ratatui-demo`**:
+  - Fixed hidden-member and offscreen-tab trailing drop gap index mismatch (`[A, B, Hidden]` and `[1, 3, 5]` of 7), RTL tab inner flex direction, RTL Top/Bottom collapsed edge strips, RTL floating/provisional previews, suffix full-height drop blocking, separation of measured vs estimated `measured_tab_gap_x`, parent guide preservation when dragging a selected nested `Layout` tab, and macOS non-native programmatic pop-out `DisplayId` retention.
+  - Fixed `ratatui-demo` end-of-strip drop marker overflow, narrow 4–8 column popup legibility, short-plane popup borders, initial popup selected-row reveal, and live-policy keyboard drawer toggling.
+
 ## [0.7.0] - 2026-12-18
 
 Major lockstep **Theming & Chrome Customization** release introducing a unified three-layer theming architecture (`Palette Seeds → Semantic Component Token Groups → Metrics & Labels → Typed Sparse Patches`) with optional format-agnostic `serde` support across all three official desktop adapters (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`), optional `serde` on `dockspace_chrome::TabStripConfig`, and core floating title-bar clamp alignment in `dockspace`. See [docs/THEMING.md](docs/THEMING.md) for the complete guide.

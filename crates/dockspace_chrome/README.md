@@ -8,14 +8,14 @@ Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu
 
 ```toml
 [dependencies]
-dockspace_chrome = "0.7"
+dockspace_chrome = "0.8"
 ```
 
 ## Highlights
 
-- **Zero extra dependencies**: depends strictly on `dockspace` (plus optional `serde` for `TabStripConfig` serialization).
-- **Deterministic tab strip & header action geometry**: solves variable-width tab spans, leading/trailing `HeaderActionSlot`s (`solve_with_actions`, priority + input-order overflow), clamped scroll offsets, clipped vs. unclipped text origins (`text_layout_bounds` / `text_bounds`), per-tab close buttons, `<` / `>` / `v` overflow controls, trailing group-drag space, hit-testing (`TabStripHit`), three-state drop-hit blocking (`TabStripDropHit::{Gap, Blocked, Outside}`), and full per-ID `LayoutDirection::Rtl` mirroring.
-- **Scrollable overflow popup menus**: `SolvedPopupMenu::solve_in_direction` clamps anchor-relative popups strictly inside non-zero-origin `popup_plane` rects with anti-occlusion flip/shrink and exact row clipping.
+- **Zero extra dependencies**: depends strictly on `dockspace` (plus optional `serde` for `TabStripConfig` / `TabStripConfigPatch` serialization).
+- **First-class per-tab & popup content slots**: `SolvedSlot { layout_bounds, visible_bounds }` and `SolvedContentSlots { leading, text, status, trailing }` keep unclipped layout origins stable during horizontal scrolling (zero icon drift), gate `close_bounds()` / `TabStripHit::TabClose` on center visibility (no invisible sliver clicks), separate close capability from dirty/status reservation via `TabMeasurement`, and mirror strictly across `LayoutDirection::Ltr` / `LayoutDirection::Rtl`.
+- **Deterministic tab strips, headers, edge strips & popups**: `TabStripRequest`, bidirectional drop-gap projection (`drop_slot_at`, `gap_x`, `gap_bounds`, `edge_scroll_factor_clipped`), standalone `SolvedHeader` action bands, `SolvedEdgeStrip` collapsed drawers, reusable `solve_popup_placement` / `PopupMenuRequest` (`hit_test`, `ensure_row_visible`), and shared `reveal_scroll_offset`.
 - **Used in production**: powers [`gpui_dockspace`](../gpui_dockspace), [`egui_dockspace`](../egui_dockspace), and [`integration/ratatui-demo`](../../integration/ratatui-demo), while native-chrome toolkits such as [`gpui_kit_dockspace`](../gpui_kit_dockspace) skip it entirely and render native `gpui-component` `TabBar`s.
 
 ## License

@@ -1,6 +1,6 @@
-# UI Adapter Integration and Testing (`v0.7.0`)
+# UI Adapter Integration and Testing (`v0.8.0`)
 
-`dockspace` v0.7.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
+`dockspace` v0.8.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
 
 Four reference adapters live in this repository:
 

@@ -1,4 +1,4 @@
-# Maintaining Dockspace (`v0.7.0`)
+# Maintaining Dockspace (`v0.8.0`)
 
 ## Workspace layout and crate ownership
 

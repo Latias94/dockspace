@@ -18,7 +18,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -31,9 +31,9 @@ lto = "thin"
 codegen-units = 1
 
 [workspace.dependencies]
-dockspace = { version = "0.7.0", path = "crates/dockspace", default-features = false }
-dockspace_chrome = { version = "0.7.0", path = "crates/dockspace_chrome" }
-dockspace_os = { version = "0.7.0", path = "crates/dockspace_os", default-features = false }
+dockspace = { version = "0.8.0", path = "crates/dockspace", default-features = false }
+dockspace_chrome = { version = "0.8.0", path = "crates/dockspace_chrome" }
+dockspace_os = { version = "0.8.0", path = "crates/dockspace_os", default-features = false }
 eframe = { version = "0.38.1", default-features = false }
 egui = { version = "0.38.1", default-features = false }
 gpui = { version = "0.3.0", default-features = false }

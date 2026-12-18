@@ -17,8 +17,8 @@ Zero changes are made to `egui`, `egui-winit`, or `winit`, and both `glow` and `
 
 ## Running locally
 
-1. Ensure `eframe 0.38.0` is in your local Cargo registry cache (`cargo fetch` from the repository root).
-2. Run the patch script from the repository root. It defaults to the ignored `.patched-eframe` directory in this demo and prints the matching Cargo command. Cargo's global cache and the root `Cargo.lock` are left unchanged.
+1. Ensure `eframe 0.38.1` is in your local Cargo registry cache (`cargo fetch` from the repository root).
+2. Run the patch script from the repository root. It defaults to the ignored `.patched-eframe` directory in this demo, prints the matching Cargo command, and `--force` cleanly upgrades previously generated `0.38.0` patch outputs to `0.38.1`. Cargo's global cache and the root `Cargo.lock` are left unchanged.
 
 ```sh
 python3 scripts/apply_eframe_patch.py --force

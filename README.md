@@ -27,7 +27,7 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 ## Architecture
 
-Dockspace `0.7` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, three-layer customizable theming, and multi-viewport capabilities across Rust UI toolkits:
+Dockspace `0.8` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, three-layer customizable theming, first-class chrome slot geometry, and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Dockspace `0.7` is a clean, sharply layered 6-crate architecture providing Dear 
 | [`gpui_dockspace`](crates/gpui_dockspace) | Official pure **`gpui 0.3`** adapter: 7-group semantic theming & sparse `serde` patches, `DefaultGpuiDockSkin` + pluggable `DockChromeSkin`, 0-frame-lag `Element::prepaint`, occlusion-safe drop hit-testing, exclusive live ghost preview, and `SurfaceInstanceId`-guarded async multi-window pop-outs | `#![forbid(unsafe_code)]`, `gpui 0.3` + `dockspace_chrome` + optional `dockspace_os` |
 | [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 1.0`) adapter: dual backend (`gpui-pre` over official `gpui 0.3` by default, or opt-in `gpui-fast 0.1.23`), 6-group semantic theming & `DockThemeSource` host-following/fixed modes, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit 1.0` + optional `dockspace_os` |
 | [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: 7-group semantic theming & dynamic `Visuals`-following customizers, multi-workspace isolation, single-window docking + `Area`-ordered contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + optional `eframe`/`dockspace_os` |
-| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `gpui`, `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` (+ optional `serde`) |
+| [`dockspace_chrome`](crates/dockspace_chrome) | Opt-in pure-math horizontal tab strip (`TabStripRequest` / `SolvedTabStrip`), first-class per-tab/row content slots (`SolvedSlot` / `SolvedContentSlots`), standalone `SolvedHeader` / `SolvedEdgeStrip`, and overflow popup menu (`solve_popup_placement` / `SolvedPopupMenu`) solver for frameworks without native tab bars (e.g., `gpui`, `egui`, `ratatui`, custom WGPU UIs) | `#![forbid(unsafe_code)]`, only `dockspace` (+ optional `serde`) |
 | [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, monitor DPI, Z-order hit-testing, window state control, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 
 ## Capabilities
@@ -83,7 +83,7 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.7", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.8", features = ["motion", "serde", "native-multiview"] }
 ```
 
 ```rust
@@ -126,10 +126,10 @@ fn build_workspace(cx: &mut App) -> gpui::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.7", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.8", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.7", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.8", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -171,7 +171,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.7" # egui 0.38 + eframe 0.38 (Rust 1.95+)
+egui_dockspace = "0.8" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust
