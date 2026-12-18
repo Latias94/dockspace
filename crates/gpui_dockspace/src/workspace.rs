@@ -541,6 +541,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<bool, DockError> {
         let changed = self.core.select_tab(node, key)?;
+        self.reveal_selected_tab(node);
         self.flush_effects(cx);
         if let Some(surface) = self.surface_for_tabs(node, key) {
             self.focus_node(surface, node, cx);

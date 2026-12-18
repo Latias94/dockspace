@@ -20,6 +20,12 @@ use crate::{DockIcon, DockWorkspace, PanelMenuItem};
 const ROW_HEIGHT: f64 = 28.0;
 const RULE_HEIGHT: f64 = 9.0;
 const INSET: f64 = 5.0;
+const MIN_LABEL: f64 = 20.0;
+const ROW_PADDING: f64 = 8.0;
+const ICON_WIDTH: f64 = 16.0;
+const CLOSE_WIDTH: f64 = 22.0;
+const CLOSE_MARGIN: f64 = 3.0;
+const CLOSE_SPACE: f64 = CLOSE_WIDTH + 2.0 * CLOSE_MARGIN;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuKind {
@@ -27,13 +33,14 @@ pub(super) enum MenuKind {
     Context(NodeId, TabKey),
     Actions(NodeId, TabKey),
     Floating(FloatingId),
+    FloatingGrip(FloatingId),
 }
 
 impl MenuKind {
     const fn id(self) -> u64 {
         match self {
             Self::Tabs(node) | Self::Context(node, _) | Self::Actions(node, _) => node.get(),
-            Self::Floating(id) => id.get(),
+            Self::Floating(id) | Self::FloatingGrip(id) => id.get(),
         }
     }
 }
@@ -97,7 +104,7 @@ impl Menu {
     }
 
     pub(super) fn on_trigger(&self, frame: &FrameGeometry, at: LogicalPoint) -> bool {
-        !matches!(self.kind, MenuKind::Context(..))
+        !matches!(self.kind, MenuKind::Context(..) | MenuKind::FloatingGrip(_))
             && self.anchor(frame).is_some_and(|bounds| bounds.contains(at))
     }
 
@@ -107,6 +114,10 @@ impl Menu {
                 let bar = frame.tabs.iter().find(|bar| bar.node == node)?;
                 bar.is_tab_visible(key).then_some(self.anchor)
             }
+            MenuKind::FloatingGrip(id) => frame
+                .floating_grips
+                .iter()
+                .find_map(|(owner, grip)| (*owner == id).then_some(*grip)),
             _ => frame
                 .menu_anchors
                 .iter()
@@ -118,7 +129,7 @@ impl Menu {
         let surface = self.stamp.surface;
         let node = match self.kind {
             MenuKind::Tabs(node) | MenuKind::Context(node, _) | MenuKind::Actions(node, _) => node,
-            MenuKind::Floating(id) => {
+            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => {
                 let Some(floating) = ws
                     .last_layout(surface)
                     .and_then(|layout| layout.contained.iter().find(|floating| floating.id == id))
@@ -170,7 +181,7 @@ impl Menu {
                     .collect();
             }
             MenuKind::Context(_, key) | MenuKind::Actions(_, key) => key,
-            MenuKind::Floating(_) => unreachable!(),
+            MenuKind::Floating(_) | MenuKind::FloatingGrip(_) => unreachable!(),
         };
         let location = key.item().and_then(|item| ws.core.item_location(item));
         let source = if let Some(members) = &members {
@@ -692,21 +703,27 @@ impl Painter<'_> {
                 color
             };
             let rtl = self.direction == LayoutDirection::Rtl;
+            let show_close = row.close.is_some() && inner.width() >= MIN_LABEL + CLOSE_SPACE;
+            let label_space = inner.width() - if show_close { CLOSE_SPACE } else { 0.0 };
+            let padded = label_space >= MIN_LABEL + 2.0 * ROW_PADDING;
+            let show_icon = label_space >= MIN_LABEL + 3.0 * ROW_PADDING + ICON_WIDTH;
+            let padding = px(ROW_PADDING as f32);
             let content = div()
                 .size_full()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
+                .when(padded, |el| el.px(padding).gap(padding))
                 .when(rtl, Styled::flex_row_reverse)
                 .text_color(color)
                 .text_size(px(12.0))
-                .child(
-                    div()
-                        .w(px(16.0))
-                        .flex_none()
-                        .children(row.icon.map(|icon| icon.render(icon_color))),
-                )
+                .when(show_icon, |el| {
+                    el.child(
+                        div()
+                            .w(px(ICON_WIDTH as f32))
+                            .flex_none()
+                            .children(row.icon.map(|icon| icon.render(icon_color))),
+                    )
+                })
                 .child(div().min_w_0().truncate().child(row.label));
             let focused = menu.focused.as_ref() == Some(&row.command);
             let invoke = |close| {
@@ -724,7 +741,7 @@ impl Painter<'_> {
                 row.enabled,
                 invoke(false),
             );
-            let close = row.close.map(|_| {
+            let close = show_close.then(|| {
                 let close = self.click_button(
                     format!("{group}-close").into(),
                     None,
@@ -733,9 +750,9 @@ impl Painter<'_> {
                     invoke(true),
                 );
                 div()
-                    .m(px(3.0))
-                    .w(px(22.0))
-                    .h(px(22.0))
+                    .m(px(CLOSE_MARGIN as f32))
+                    .w(px(CLOSE_WIDTH as f32))
+                    .h(px(CLOSE_WIDTH as f32))
                     .flex_none()
                     .opacity(0.0)
                     .group_hover(group.clone(), |style| style.opacity(1.0))

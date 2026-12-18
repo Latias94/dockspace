@@ -26,7 +26,7 @@ pub struct TabChrome {
     pub hovered: bool,
     /// Direction of the surrounding tab strip.
     pub direction: LayoutDirection,
-    /// Space reserved for the close affordance at the trailing edge.
+    /// Trailing space reserved for the close affordance or dirty indicator and its gap.
     pub close_extent: Pixels,
 }
 

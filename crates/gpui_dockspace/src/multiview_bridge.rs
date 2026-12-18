@@ -1033,12 +1033,14 @@ fn apply_native_bounds(handle: raw_window_handle::WindowHandle<'_>, update: &Win
     if let Some(desired) = update.placement {
         use dockspace_os::NativeWindowState::{Maximized, Normal};
         let caps = dockspace_os::capabilities();
-        let Some(bounds) = native_target(
+        let bounds = match native_target(
             desired.placement,
             caps.desktop_coordinates_are_logical,
             &dockspace_os::monitor_work_areas(),
-        ) else {
-            return false;
+        ) {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) => return true,
+            Err(_) => return false,
         };
         let state = dockspace_os::window_placement_snapshot(handle).map(|snapshot| snapshot.state);
         if state.is_some_and(|state| state != Normal)
@@ -1234,15 +1236,20 @@ fn native_target(
     placement: ViewportPlacement,
     logical_desktop: bool,
     monitors: &[dockspace::MonitorWorkArea],
-) -> Option<PhysicalRect> {
+) -> Result<Option<PhysicalRect>, dockspace::DockError> {
+    // Keep GPUI's display-checked origin. An unconstrained resolve would restore a
+    // saved origin on a disconnected monitor, overriding the fallback in window_bounds.
+    if monitors.is_empty() {
+        return Ok(None);
+    }
     let space = if logical_desktop {
         ViewportCoordinateSpace::Logical
     } else {
         ViewportCoordinateSpace::Physical
     };
     let options = dockspace::PlacementOptions::new(space).with_min_size(1.0, 1.0);
-    let resolved = placement.resolve_for_monitors(monitors, options).ok()?;
-    Some(resolved.bounds)
+    let resolved = placement.resolve_for_monitors(monitors, options)?;
+    Ok(Some(resolved.bounds))
 }
 
 #[cfg(not(feature = "native-multiview"))]

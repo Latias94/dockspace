@@ -38,6 +38,7 @@ use menu::MenuKind;
 pub(crate) use menu::{Menu, intercept_menu_key};
 
 const CONTROL_WIDTH: f64 = 26.0;
+const MIN_TITLE_BUTTON_WIDTH: f64 = 22.0;
 
 pub(crate) fn bounds_at(rect: LogicalRect, origin: Point<Pixels>) -> Bounds<Pixels> {
     Bounds::new(
@@ -86,6 +87,7 @@ pub(crate) struct FrameGeometry {
     pub(crate) tabs: Vec<TabBar>,
     has_tab_header: bool,
     menu_anchors: Vec<(MenuKind, LogicalRect, Hitbox)>,
+    floating_grips: Vec<(FloatingId, LogicalRect)>,
     surface: SurfaceId,
     planes: Vec<DropPlane>,
     guides: Vec<LayerHit>,
@@ -163,7 +165,7 @@ impl FrameGeometry {
             .iter()
             .rev()
             .find(|bar| bar.node == node && bar.clip.contains(at))?;
-        let step = bar.strip.edge_scroll_factor(at, 24.0) * 14.0;
+        let step = bar.strip.edge_scroll_factor_clipped(at, bar.clip, 24.0) * 14.0;
         ((step < 0.0 && bar.strip.can_scroll_backward)
             || (step > 0.0 && bar.strip.can_scroll_forward))
             .then_some((bar, step))
@@ -229,7 +231,6 @@ impl Action {
         }
         match *self {
             Self::Select(node, key) => {
-                ws.reveal_selected_tab(node);
                 let _ = ws.select_tab(node, key, cx);
             }
             Self::Close(scope) => {
@@ -876,16 +877,17 @@ impl Painter<'_> {
                     ),
                 )
             };
-            let mut menu = panel.map(|(node, key)| MenuKind::Actions(node, key));
-            if let Some(kind) = menu {
-                buttons.insert(0, menu_button(kind));
+            if let Some((node, key)) = panel {
+                buttons.insert(0, menu_button(MenuKind::Actions(node, key)));
             }
-            let mut solved = solve_title(header, self.direction, &buttons, dirty, 24.0);
-            if solved.hidden_actions.iter().any(|id| *id != DIRTY_STATUS) {
-                let kind = MenuKind::Floating(floating.id);
-                menu = Some(kind);
-                buttons = vec![menu_button(kind)];
-                solved = solve_title(header, self.direction, &buttons, dirty, 24.0);
+            // Keep some label space beyond the title's padding before adding a full
+            // row of controls alongside an unsaved indicator.
+            let min_grip = if dirty { 48.0 } else { 24.0 };
+            let mut solved = solve_title(header, self.direction, &buttons, dirty, min_grip);
+            if !solved.hidden_actions.is_empty() {
+                buttons = vec![menu_button(MenuKind::Floating(floating.id))];
+                let min_grip = (header.width() - MIN_TITLE_BUTTON_WIDTH).clamp(20.0, 24.0);
+                solved = solve_title(header, self.direction, &buttons, dirty, min_grip);
             }
             let grip = solved.content_bounds;
             self.draw(
@@ -900,7 +902,10 @@ impl Painter<'_> {
                 header,
             );
             self.resize_hit(ResizeControl::FloatingMove(floating.id), grip);
-            if let Some(kind) = menu {
+            if grip.width() > 0.0 {
+                // A context trigger must survive even when no inline control fits.
+                self.frame.floating_grips.push((floating.id, grip));
+                let kind = MenuKind::FloatingGrip(floating.id);
                 let workspace = self.workspace.clone();
                 let stamp = self.stamp;
                 self.draw(
@@ -1072,7 +1077,13 @@ fn dirty_dot(style: &DockStyle) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(DockIcon::DirtyDot.render(style.theme.tabs.dirty_dot))
+        // Keep the same diameter in both an 8pt status slot and a full close slot.
+        .child(
+            div()
+                .size(px(4.0))
+                .rounded_full()
+                .bg(style.theme.tabs.dirty_dot),
+        )
         .into_any_element()
 }
 
@@ -1143,10 +1154,11 @@ fn solve_title(
     dirty: bool,
     grip: f64,
 ) -> SolvedHeader {
-    let count = buttons.len() + usize::from(dirty);
-    let width = ((header.width() - grip) / count.max(1) as f64).clamp(22.0, CONTROL_WIDTH);
+    let status_width = if dirty { 16.0 } else { 0.0 };
+    let width = ((header.width() - grip - status_width) / buttons.len().max(1) as f64)
+        .clamp(MIN_TITLE_BUTTON_WIDTH, CONTROL_WIDTH);
     let slots = dirty
-        .then_some(HeaderActionSlot::new(DIRTY_STATUS, width, 0))
+        .then_some(HeaderActionSlot::new(DIRTY_STATUS, status_width, 0))
         .into_iter()
         .chain(
             buttons
@@ -1355,10 +1367,14 @@ impl Painter<'_> {
                 .trailing_actions(slots)
                 .solve(|member| {
                     let detail = &details[&member.key];
-                    TabMeasurement::new(detail.label_width)
+                    let measurement = TabMeasurement::new(detail.label_width)
                         .with_leading(if detail.icon.is_some() { 16.0 } else { 0.0 })
-                        .with_closable(detail.close)
-                        .with_reserve_trailing_slot(detail.dirty)
+                        .with_closable(detail.close);
+                    if detail.dirty && config.close_button_extent <= 0.0 {
+                        measurement.with_status(8.0)
+                    } else {
+                        measurement.with_reserve_trailing_slot(detail.dirty)
+                    }
                 })
         };
         let list = (
@@ -1604,6 +1620,13 @@ impl Painter<'_> {
         } else {
             1.0
         };
+        let status = tab.status_slot();
+        let trailing = if let Some(slot) = status {
+            slot.layout_bounds.width() + self.style.metrics.tab_strip.status_slot_spacing
+        } else {
+            tab.trailing_slot()
+                .map_or(0.0, |slot| slot.layout_bounds.width())
+        };
         let content = self.skin.render_tab(
             TabChrome {
                 title: detail.title,
@@ -1612,10 +1635,7 @@ impl Painter<'_> {
                 focused,
                 hovered,
                 direction: self.direction,
-                close_extent: px(tab
-                    .trailing_slot()
-                    .map_or(0.0, |slot| slot.layout_bounds.width())
-                    as f32),
+                close_extent: px(trailing as f32),
             },
             &self.style,
         );
@@ -1665,6 +1685,12 @@ impl Painter<'_> {
             });
         self.draw(element.into_any_element(), tab.full_bounds, visible);
 
+        if let Some(slot) = status {
+            if let Some(clip) = slot.clipped_to(visible) {
+                self.draw(dirty_dot(&self.style), slot.layout_bounds, clip);
+            }
+            return;
+        }
         let show_dirty = detail.dirty && (!hovered || !detail.close);
         let show_close = detail.close && (tab.selected || hovered) && !show_dirty;
         let slot = if show_close {
@@ -1694,6 +1720,9 @@ impl Painter<'_> {
         };
         let id = format!("tab-slot-{node:?}-{key:?}");
         let slot = if show_close {
+            if !slot.is_center_visible_in(clip) {
+                return;
+            }
             self.tab_target(node, TabPressPart::Close(key), clip);
             self.button(
                 id.clone().into(),
@@ -1936,6 +1965,7 @@ impl Element for DockspaceElement {
                     tabs: Vec::new(),
                     has_tab_header: false,
                     menu_anchors: Vec::new(),
+                    floating_grips: Vec::new(),
                     planes: Vec::new(),
                     guides: Vec::new(),
                     controls: Vec::new(),

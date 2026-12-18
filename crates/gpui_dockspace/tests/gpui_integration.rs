@@ -28,6 +28,8 @@ use gpui_dockspace::{
     DockWorkspace, EdgeDockStripContext, PanelMenuItem, TabChrome, TabStripConfig,
 };
 
+#[path = "gpui_integration/chrome_edges.rs"]
+mod chrome_edges;
 #[path = "gpui_integration/islands.rs"]
 mod islands;
 #[path = "gpui_integration/regressions.rs"]
