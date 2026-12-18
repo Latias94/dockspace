@@ -94,8 +94,8 @@ fuzz_target!(|input: Input| {
     for tab in &strip.tabs {
         assert_eq!(members[tab.ordinal].key, tab.key);
         assert_inside(tab.visible_bounds, strip.viewport);
-        assert_inside(tab.text_bounds, tab.visible_bounds);
-        if let Some(close) = tab.close_bounds {
+        assert_inside(tab.text_bounds(), tab.visible_bounds);
+        if let Some(close) = tab.close_bounds() {
             assert_inside(close, tab.visible_bounds);
             assert_eq!(
                 strip.hit_test(close.center()),
