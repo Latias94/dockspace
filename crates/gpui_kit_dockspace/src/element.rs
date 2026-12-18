@@ -375,6 +375,7 @@ fn build_tree_layers(
         None
     };
 
+    let mut tab_indicators: Vec<(Bounds<Pixels>, AnyElement)> = Vec::new();
     // 1. Tabs containers (background + native TabBar headers with real prepaint tab measurement).
     for tabs in &tree.tabs {
         let Some(visible) = tabs.bounds.intersect(clip) else {
@@ -383,13 +384,13 @@ fn build_tree_layers(
         let outer = logical_to_bounds(tabs.bounds, origin);
         let visible_count = tabs.members.iter().filter(|m| m.visible).count();
         let fill = if tabs.is_central && visible_count == 0 {
-            surfaces.empty_central
+            Some(surfaces.empty_central)
         } else if chrome.wide_gutters {
-            surfaces.card
+            Some(surfaces.card)
         } else {
-            surfaces.pane
+            None
         };
-        if fill.a > 0.0 {
+        if let Some(fill) = fill.filter(|color| color.a > 0.0) {
             let bg = div()
                 .size_full()
                 .rounded(ResolvedMetrics::radius_for(
@@ -473,6 +474,8 @@ fn build_tree_layers(
                 .update(cx, |ws, _| ws.tab_scroll_handle(tabs.node));
             let recorder = TabSlotRecorder::new();
 
+            let had_layout = scroll_handle.bounds().size.width > px(0.0);
+            let offset_before = scroll_handle.offset().x;
             let bar = skin.render_tab_bar(
                 TabBarRenderContext {
                     workspace: chrome.workspace.clone(),
@@ -501,24 +504,40 @@ fn build_tree_layers(
                         .filter(|d| d.collapsible)
                         .map(|d| (d.side, d.physical_side)),
                     edge_mode,
-                    scroll_handle,
+                    scroll_handle: scroll_handle.clone(),
                     tab_slot_recorder: recorder.clone(),
                 },
                 window,
                 cx,
             );
-            chrome.workspace.read(cx).reveal_selected_tab_for_prepaint(
-                chrome.surface,
-                tabs,
-                recorder.scroll_order(),
-            );
+            let new_order = recorder.scroll_order();
+            chrome.workspace.update(cx, |ws, _| {
+                ws.reveal_selected_tab_for_prepaint(chrome.surface, tabs, new_order);
+            });
             let handle = chrome.workspace.update(cx, |ws, cx| {
                 ws.ownership_focus_handle(chrome.surface, FocusOwner::TabBar(tabs.node), cx)
             });
             let bar = PassiveFocusScope { handle, child: bar }.into_any_element();
             layers.mount(bar, header_bounds, header_bounds, window, cx);
+            chrome.workspace.update(cx, |ws, _| {
+                ws.finish_rtl_initial_reveal(
+                    tabs,
+                    new_order,
+                    had_layout,
+                    offset_before,
+                    &scroll_handle,
+                    window,
+                );
+            });
 
-            let (raw_tabs, raw_suffix, rendered_rtl, rtl_leading_children) = recorder.take();
+            let measured = recorder.take();
+            let raw_tabs = measured.tabs;
+            let raw_suffix = measured.suffix_bounds;
+            let rendered_rtl = measured.rendered_rtl;
+            let rtl_leading_children = measured.rtl_leading_children;
+            if let Some(indicator) = measured.indicator {
+                tab_indicators.push((header_bounds, indicator));
+            }
             let local_tabs: Vec<MeasuredLocalTab> = raw_tabs
                 .into_iter()
                 .filter_map(|slot| {
@@ -582,6 +601,8 @@ fn build_tree_layers(
                 cx,
             );
         }
+        let paint_pane_bg =
+            surfaces.pane.a > 0.0 && (!chrome.wide_gutters || surfaces.pane != surfaces.card);
         let pane_el = if let Some(handle) = chrome.panels.get(&pane.item) {
             let view = handle.view();
             if chrome.detached_panel == Some(view.entity_id()) {
@@ -589,13 +610,18 @@ fn build_tree_layers(
             } else {
                 div()
                     .size_full()
-                    .bg(surfaces.pane)
+                    .when(paint_pane_bg, |d| d.bg(surfaces.pane))
                     .rounded(pane_radius)
                     .child(view)
                     .into_any_element()
             }
         } else {
-            skin.render_missing_panel(pane.item, cx)
+            div()
+                .size_full()
+                .when(paint_pane_bg, |d| d.bg(surfaces.pane))
+                .rounded(pane_radius)
+                .child(skin.render_missing_panel(pane.item, cx))
+                .into_any_element()
         };
         let (node, focus_scope) = chrome.workspace.update(cx, |ws, cx| {
             (
@@ -620,14 +646,19 @@ fn build_tree_layers(
     }
 
     if chrome.wide_gutters {
-        for bounds in tree.tabs.iter().map(|tabs| tabs.bounds).chain(
-            tree.panes
-                .iter()
-                .filter(|pane| pane.tabs_node.is_none())
-                .map(|pane| pane.layout_bounds),
-        ) {
+        for (bounds, clip_source) in tree
+            .tabs
+            .iter()
+            .map(|tabs| (tabs.bounds, tabs.bounds))
+            .chain(
+                tree.panes
+                    .iter()
+                    .filter(|pane| pane.tabs_node.is_none())
+                    .map(|pane| (pane.layout_bounds, pane.clip_bounds)),
+            )
+        {
             if dock.is_none_or(|dock| !dock.is_island() || dock.bounds != bounds)
-                && let Some(visible) = bounds.intersect(clip)
+                && let Some(visible) = clip_source.intersect(clip)
             {
                 mount_card_border(
                     layers,
@@ -653,17 +684,17 @@ fn build_tree_layers(
                         && (pane.tabs_node.is_none()
                             || container.is_some_and(|tabs| tabs.header_bounds.is_none()))
                 })
-                .map(|pane| pane.layout_bounds)
+                .map(|pane| (pane.layout_bounds, pane.clip_bounds))
         } else {
             None
         };
         let target = target.or_else(|| {
             container
                 .filter(|tabs| metrics.show_docked_focus_border && tabs.header_bounds.is_some())
-                .map(|tabs| tabs.bounds)
+                .map(|tabs| (tabs.bounds, tabs.bounds))
         });
-        if let Some(rect) = target
-            && let Some(visible) = rect.intersect(clip)
+        if let Some((rect, clip_source)) = target
+            && let Some(visible) = clip_source.intersect(clip)
         {
             let bounds = logical_to_bounds(rect, origin);
             let width =
@@ -690,6 +721,12 @@ fn build_tree_layers(
                 cx,
             );
         }
+    }
+
+    // Paint tab focus indicators above card and focus borders so thin 1px top indicators
+    // remain crisp even when wide-gutter cards or docked focus borders are enabled.
+    for (header_bounds, indicator) in tab_indicators {
+        layers.mount(indicator, header_bounds, header_bounds, window, cx);
     }
 
     // 3. Split / Grid dividers.

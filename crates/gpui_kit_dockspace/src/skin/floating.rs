@@ -8,7 +8,7 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
@@ -19,6 +19,7 @@ use crate::workspace::DockWorkspace;
 use super::tab_bar::tab_plain_title;
 use super::{
     DOCK_BACK_SVG, DockSkinLabels, FloatingChromeContext, ProvisionalGhostContext, ResolvedMetrics,
+    ghost_button_variant,
 };
 
 pub(super) fn render_frame(
@@ -109,6 +110,17 @@ pub(super) fn render_title_bar(
     } else {
         format!("{}{}", skin.labels.default_floating_prefix, fl_id.get()).into()
     };
+    let title_fg = if ctx.floating.is_frontmost {
+        theme.title_ink_frontmost
+    } else {
+        theme.title_ink_inactive
+    };
+    let button_variant = ghost_button_variant(
+        title_fg,
+        theme.title_ink_frontmost,
+        title_fg.opacity(0.14),
+        cx,
+    );
     let actions = FloatingActions {
         workspace: ctx.workspace.clone(),
         surface,
@@ -121,6 +133,7 @@ pub(super) fn render_title_bar(
             (FloatingAction::Close, ctx.can_close),
         ],
         labels: skin.labels.clone(),
+        button_variant,
     };
     let individual = actions
         .controls
@@ -193,7 +206,7 @@ pub(super) fn render_title_bar(
         let actions = actions.clone();
         controls = controls.child(
             Button::new(("dockspace-float-more", fl_id.get()))
-                .ghost()
+                .custom(button_variant)
                 .xsmall()
                 .compact()
                 .w(control_width)
@@ -265,6 +278,7 @@ struct FloatingActions {
     panel: Option<(TabKey, ZoomTarget)>,
     controls: [(FloatingAction, bool); 3],
     labels: DockSkinLabels,
+    button_variant: ButtonCustomVariant,
 }
 
 impl FloatingActions {
@@ -285,7 +299,7 @@ impl FloatingActions {
         let (id, label, icon) = action.appearance(&self.labels);
         let actions = self.clone();
         Button::new((id, self.id.get()))
-            .ghost()
+            .custom(self.button_variant)
             .xsmall()
             .compact()
             .w(width)
@@ -351,29 +365,35 @@ pub(super) fn render_provisional_ghost(
         .bg(theme.bg.opacity(0.92))
         .when(use_shadow, gpui::Styled::shadow_lg)
         .overflow_hidden()
-        .child(
-            h_flex()
-                .h(px(skin.metrics.floating_title_height))
-                .px_3()
-                .gap_2()
-                .items_center()
-                .bg(theme.title_bg_frontmost.opacity(0.94))
-                .border_b_1()
-                .border_color(theme.title_border)
-                .child(Icon::new(IconName::ExternalLink).xsmall())
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.title_ink_frontmost)
-                        .truncate()
-                        .child(if ctx.title.is_empty() {
-                            skin.labels.floating_window_fallback.clone()
-                        } else {
-                            ctx.title.to_owned().into()
-                        }),
-                ),
-        );
+        .when(skin.metrics.floating_title_height > 0.0, |root| {
+            root.child(
+                h_flex()
+                    .h(px(skin.metrics.floating_title_height))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .bg(theme.title_bg_frontmost.opacity(0.94))
+                    .border_b_1()
+                    .border_color(theme.title_border)
+                    .child(
+                        Icon::new(IconName::ExternalLink)
+                            .xsmall()
+                            .text_color(theme.title_ink_frontmost),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.title_ink_frontmost)
+                            .truncate()
+                            .child(if ctx.title.is_empty() {
+                                skin.labels.floating_window_fallback.clone()
+                            } else {
+                                ctx.title.to_owned().into()
+                            }),
+                    ),
+            )
+        });
 
     if let Some(preview) = ctx.preview {
         root = root

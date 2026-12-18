@@ -132,7 +132,7 @@ impl DockWorkspace {
         let local = point_to_logical(window_pos, origin);
         if modifiers.alt {
             let (grab_offset, size) =
-                self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
+                self.drag_geometry_for_source(surface, DragSource::Floating(floating), local, cx);
             self.active_drag_title = self.title_for_floating(floating, cx);
             if let Ok(source_surface) =
                 self.dockspace
@@ -377,6 +377,7 @@ impl DockWorkspace {
         surface: SurfaceId,
         source: DragSource,
         local_pos: LogicalPoint,
+        cx: &gpui::App,
     ) -> (LogicalPoint, (f64, f64)) {
         let bounds = self
             .last_layouts
@@ -399,11 +400,16 @@ impl DockWorkspace {
                 r.height().clamp(200.0, 480.0),
             )
         });
+        let title_h = f64::from(self.skin.floating_title_bar_height(cx)).clamp(0.0, h);
         let grab = bounds.map_or_else(
-            || LogicalPoint::new(24.0, 14.0).unwrap_or(LogicalPoint::ZERO),
+            || LogicalPoint::new(24.0, (title_h * 0.5).clamp(0.0, h)).unwrap_or(LogicalPoint::ZERO),
             |r| {
                 let gx = (local_pos.x() - r.x()).clamp(16.0, (w - 16.0).max(16.0));
-                let gy = (local_pos.y() - r.y()).clamp(8.0, 28.0);
+                let gy = if title_h > 0.0 {
+                    (local_pos.y() - r.y()).clamp(8.0_f64.min(title_h), title_h)
+                } else {
+                    0.0
+                };
                 LogicalPoint::new(gx, gy).unwrap_or(LogicalPoint::ZERO)
             },
         );
@@ -645,7 +651,7 @@ impl DockWorkspace {
             let (_, origin) = self.surface_logical_bounds(pending.surface);
             let start_local = point_to_logical(pending.start_pos, origin);
             let (grab_offset, size) =
-                self.drag_geometry_for_source(pending.surface, pending.source, start_local);
+                self.drag_geometry_for_source(pending.surface, pending.source, start_local, cx);
             self.active_drag_title = pending.title;
             if let Ok(source_surface) =
                 self.dockspace
@@ -740,7 +746,7 @@ impl DockWorkspace {
         let (_, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         let (grab_offset, size) =
-            self.drag_geometry_for_source(surface, DragSource::Floating(floating), local);
+            self.drag_geometry_for_source(surface, DragSource::Floating(floating), local, cx);
         if let Ok(source_surface) = self
             .dockspace
             .transition_floating_move_to_drag(grab_offset, Some(size))

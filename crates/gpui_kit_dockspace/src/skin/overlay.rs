@@ -53,6 +53,8 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
         } else {
             ctx.drag_title.clone()
         };
+        let title_height =
+            px(skin.metrics.floating_title_height).min(px(preview.height() as f32).max(px(0.0)));
         root = root.child(
             v_flex()
                 .id("dockspace-drop-preview")
@@ -72,48 +74,54 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
                 .when(use_shadow, gpui::Styled::shadow_lg)
                 .overflow_hidden()
                 .test_support()
-                .child(
-                    h_flex()
-                        .h(px(28.0))
-                        .px_2p5()
-                        .gap_1p5()
-                        .items_center()
-                        .justify_between()
-                        .bg(colors.floating_preview_title_bg)
-                        .border_b_1()
-                        .border_color(colors.floating_preview_border)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    Icon::default()
-                                        .data(FLOAT_WINDOW_SVG)
-                                        .xsmall()
-                                        .text_color(colors.floating_preview_badge_ink),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(colors.floating_preview_title_ink)
-                                        .truncate()
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(skin.radius)
-                                .bg(colors.floating_preview_badge_bg)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(colors.floating_preview_badge_ink)
-                                .child(labels.float_badge.clone()),
-                        ),
-                )
+                .when(title_height > px(0.0), |frame| {
+                    frame.child(
+                        h_flex()
+                            .id("dockspace-floating-preview-title")
+                            .w_full()
+                            .h(title_height)
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .bg(colors.floating_preview_title_bg)
+                            .border_b_1()
+                            .border_color(colors.floating_preview_border)
+                            .test_support()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::default()
+                                            .data(FLOAT_WINDOW_SVG)
+                                            .xsmall()
+                                            .text_color(colors.floating_preview_badge_ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(colors.floating_preview_title_ink)
+                                            .truncate()
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(skin.radius)
+                                    .bg(colors.floating_preview_badge_bg)
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(colors.floating_preview_badge_ink)
+                                    .child(labels.float_badge.clone()),
+                            ),
+                    )
+                })
                 .child(div().flex_1().w_full()),
         );
     }

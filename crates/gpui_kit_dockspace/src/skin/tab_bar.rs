@@ -24,7 +24,7 @@ use crate::workspace::TabPressPart;
 
 use super::{
     DOCK_BACK_SVG, MeasuredTabSlot, ResolvedMetrics, TabBarRenderContext, TabBarTrailingSlot,
-    TabIndicatorPlacement, TabIndicatorScope, TabSlotRecorder,
+    TabIndicatorPlacement, TabIndicatorScope, TabSlotRecorder, ghost_button_variant,
 };
 
 mod menu;
@@ -92,6 +92,14 @@ pub(super) fn render(
             )
         })
         .collect();
+    let suffix_fg = colors.inactive_ink;
+    let suffix_hover_fg = skin.theme.drawers.strip_ink;
+    let suffix_button_variant = ghost_button_variant(
+        suffix_fg,
+        suffix_hover_fg,
+        suffix_hover_fg.opacity(0.12),
+        cx,
+    );
     let actions = TabActions {
         workspace: ctx.workspace.clone(),
         surface,
@@ -99,6 +107,7 @@ pub(super) fn render(
         dock_back: ctx.can_dock_surface_back,
         edge_mode: ctx.edge_mode,
         labels: skin.labels.clone(),
+        button_variant: suffix_button_variant,
     };
     // Keep Kit's keyboard and touch entry points. Mouse menus follow the dock tab
     // identity because its native trigger can move away from the opening point.
@@ -212,9 +221,18 @@ pub(super) fn render(
                     })
                     .when(show_close_button, |slot| {
                         let ws_press = ws_close.clone();
+                        let tab_fg = if !is_selected {
+                            colors.inactive_ink
+                        } else if focused {
+                            colors.active_ink
+                        } else {
+                            colors.unfocused_active_ink
+                        };
+                        let close_variant =
+                            ghost_button_variant(tab_fg, tab_fg, tab_fg.opacity(0.16), cx);
                         slot.child(
                             Button::new(("dockspace-tab-close", item_uid))
-                                .ghost()
+                                .custom(close_variant)
                                 .xsmall()
                                 .compact()
                                 .icon(IconName::Close)
@@ -350,7 +368,7 @@ pub(super) fn render(
             .collect();
         suffix = suffix.child(
             Button::new(("dockspace-tab-list", node_id.get()))
-                .ghost()
+                .custom(suffix_button_variant)
                 .xsmall()
                 .compact()
                 .icon(Icon::default().data(CHEVRONS_UP_DOWN_SVG))
@@ -385,7 +403,7 @@ pub(super) fn render(
         let ws_dock_back = ctx.workspace.clone();
         suffix = suffix.child(
             Button::new(("dockspace-surface-dockback", node_id.get()))
-                .ghost()
+                .custom(suffix_button_variant)
                 .xsmall()
                 .compact()
                 .icon(Icon::default().data(DOCK_BACK_SVG))
@@ -405,6 +423,7 @@ pub(super) fn render(
             surface,
             edge_mode,
             node_id.get(),
+            suffix_button_variant,
         ));
     }
     if let Some((logical_side, physical_side)) = ctx.collapsible_edge_dock {
@@ -417,7 +436,7 @@ pub(super) fn render(
         };
         suffix = suffix.child(
             Button::new(("dockspace-collapse-dock", node_id.get()))
-                .ghost()
+                .custom(suffix_button_variant)
                 .xsmall()
                 .compact()
                 .icon(collapse_icon)
@@ -440,7 +459,7 @@ pub(super) fn render(
         };
         suffix = suffix.child(
             Button::new(("dockspace-zoom", node_id.get()))
-                .ghost()
+                .custom(suffix_button_variant)
                 .xsmall()
                 .compact()
                 .icon(if is_zoomed {
@@ -501,6 +520,72 @@ pub(super) fn render(
     }
 
     bar = bar.suffix(ctx.tab_slot_recorder.record_suffix(suffix));
+    if (focused || metrics.show_unfocused_tab_indicator)
+        && metrics.tab_indicator_placement != TabIndicatorPlacement::None
+        && !(metrics.tab_variant == TabVariant::Underline
+            && metrics.tab_indicator_placement == TabIndicatorPlacement::Bottom)
+    {
+        let ink = if focused {
+            colors.active_indicator
+        } else {
+            colors.unfocused_indicator
+        };
+        let scroll = ctx.scroll_handle.clone();
+        let placement = metrics.tab_indicator_placement;
+        let inset = px(metrics.tab_indicator_inset_x);
+        let thickness = px(metrics.tab_indicator_thickness);
+        let active_only = metrics.tab_indicator_scope == TabIndicatorScope::ActiveTab;
+        let (rendered_rtl, leading_children) =
+            ctx.tab_slot_recorder.scroll_order().unwrap_or_default();
+        let count = visible_members.len();
+        ctx.tab_slot_recorder.set_indicator(
+            gpui::canvas(
+                |_, _, _| (),
+                move |header, (), window, _| {
+                    let (left, right) = if active_only {
+                        if count == 0 {
+                            return;
+                        }
+                        let child = leading_children
+                            + if rendered_rtl {
+                                count - 1 - selected_idx
+                            } else {
+                                selected_idx
+                            };
+                        let Some(tab) = scroll.bounds_for_item(child) else {
+                            return;
+                        };
+                        let viewport = scroll.bounds();
+                        let offset = scroll.offset().x;
+                        (
+                            (tab.left() + offset + inset)
+                                .max(viewport.left())
+                                .max(header.left()),
+                            (tab.right() + offset - inset)
+                                .min(viewport.right())
+                                .min(header.right()),
+                        )
+                    } else {
+                        (header.left() + inset, header.right() - inset)
+                    };
+                    let height = thickness.min(header.size.height);
+                    if right > left && height > px(0.) {
+                        let top = if placement == TabIndicatorPlacement::Top {
+                            header.top()
+                        } else {
+                            header.bottom() - height
+                        };
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(left, top), size(right - left, height)),
+                            ink,
+                        ));
+                    }
+                },
+            )
+            .size_full()
+            .into_any_element(),
+        );
+    }
     div()
         .id(("dockspace-tabbar-wrap", node_id.get()))
         .relative()
@@ -508,75 +593,6 @@ pub(super) fn render(
         .h_full()
         .test_support()
         .child(bar)
-        .when(
-            (focused || metrics.show_unfocused_tab_indicator)
-                && metrics.tab_indicator_placement != TabIndicatorPlacement::None
-                && !(metrics.tab_variant == TabVariant::Underline
-                    && metrics.tab_indicator_placement == TabIndicatorPlacement::Bottom),
-            |wrap| {
-                let ink = if focused {
-                    colors.active_indicator
-                } else {
-                    colors.unfocused_indicator
-                };
-                let scroll = ctx.scroll_handle.clone();
-                let placement = metrics.tab_indicator_placement;
-                let inset = px(metrics.tab_indicator_inset_x);
-                let thickness = px(metrics.tab_indicator_thickness);
-                let active_only = metrics.tab_indicator_scope == TabIndicatorScope::ActiveTab;
-                let (rendered_rtl, leading_children) =
-                    ctx.tab_slot_recorder.scroll_order().unwrap_or_default();
-                let count = visible_members.len();
-                wrap.child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |header, (), window, _| {
-                            let (left, right) = if active_only {
-                                if count == 0 {
-                                    return;
-                                }
-                                let child = leading_children
-                                    + if rendered_rtl {
-                                        count - 1 - selected_idx
-                                    } else {
-                                        selected_idx
-                                    };
-                                let Some(tab) = scroll.bounds_for_item(child) else {
-                                    return;
-                                };
-                                let viewport = scroll.bounds();
-                                let offset = scroll.offset().x;
-                                (
-                                    (tab.left() + offset + inset)
-                                        .max(viewport.left())
-                                        .max(header.left()),
-                                    (tab.right() + offset - inset)
-                                        .min(viewport.right())
-                                        .min(header.right()),
-                                )
-                            } else {
-                                (header.left() + inset, header.right() - inset)
-                            };
-                            let height = thickness.min(header.size.height);
-                            if right > left && height > px(0.) {
-                                let top = if placement == TabIndicatorPlacement::Top {
-                                    header.top()
-                                } else {
-                                    header.bottom() - height
-                                };
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(left, top), size(right - left, height)),
-                                    ink,
-                                ));
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-                )
-            },
-        )
         .into_any_element()
 }
 
@@ -664,25 +680,17 @@ impl TabSlotRecorder {
         Some((bar.rendered_rtl?, bar.rtl_leading_children))
     }
 
-    pub(crate) fn take(
-        &self,
-    ) -> (
-        Vec<MeasuredTabSlot>,
-        Option<Bounds<Pixels>>,
-        Option<bool>,
-        usize,
-    ) {
+    pub(crate) fn set_indicator(&self, element: AnyElement) {
+        self.inner.borrow_mut().indicator = Some(element);
+    }
+
+    pub(crate) fn take(&self) -> super::RecordedTabBar {
         let mut guard = self.inner.borrow_mut();
-        let mut tabs = std::mem::take(&mut guard.tabs);
+        let mut taken = std::mem::take(&mut *guard);
         // `TabBar` may prepaint tabs in physical (reversed) order under RTL; normalize to logical
         // ordinal order so `MeasuredTabBar::physically_rtl` and slot/gap resolution always agree.
-        tabs.sort_by_key(|t| t.ordinal);
-        (
-            tabs,
-            guard.suffix_bounds.take(),
-            guard.rendered_rtl.take(),
-            std::mem::take(&mut guard.rtl_leading_children),
-        )
+        taken.tabs.sort_by_key(|t| t.ordinal);
+        taken
     }
 }
 

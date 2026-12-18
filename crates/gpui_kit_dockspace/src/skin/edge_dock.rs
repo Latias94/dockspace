@@ -12,13 +12,13 @@ use gpui::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     tooltip::Tooltip,
     v_flex,
 };
 
-use super::{EdgeDockStripContext, ResolvedMetrics};
+use super::{EdgeDockStripContext, ResolvedMetrics, ghost_button_variant};
 
 pub(super) fn mode_action(
     labels: &super::DockSkinLabels,
@@ -42,10 +42,11 @@ pub(super) fn mode_button(
     surface: SurfaceId,
     (side, mode): (DockSide, EdgeDockMode),
     id: u64,
+    variant: ButtonCustomVariant,
 ) -> Button {
     let (label, icon) = mode_action(labels, mode);
     Button::new(("dockspace-edge-mode", id))
-        .ghost()
+        .custom(variant)
         .xsmall()
         .compact()
         .icon(icon)
@@ -69,6 +70,8 @@ pub(super) fn mode_pill(
         .dockspace()
         .edge_dock_mode(surface, dock.side)
         .unwrap_or(dock.mode);
+    let ink = skin.theme.drawers.strip_ink;
+    let variant = ghost_button_variant(ink, ink, ink.opacity(0.12), cx);
     div()
         .size_full()
         .occlude()
@@ -86,6 +89,7 @@ pub(super) fn mode_pill(
             surface,
             (dock.side, committed_mode),
             dock.root.get(),
+            variant,
         ))
         .into_any_element()
 }
@@ -169,6 +173,12 @@ pub(super) fn render_strip(
             let _ = ws.toggle_edge_dock(surface, side, window, cx);
         });
     };
+    let strip_button_variant = ghost_button_variant(
+        theme.strip_ink,
+        theme.strip_ink,
+        theme.strip_ink.opacity(0.12),
+        cx,
+    );
     container
         .bg(theme.strip_bg)
         .border_color(theme.strip_border)
@@ -177,7 +187,7 @@ pub(super) fn render_strip(
         .when(is_horizontal, |container| {
             container.child(
                 Button::new(("dockspace-edge-strip", side as u64))
-                    .ghost()
+                    .custom(strip_button_variant)
                     .xsmall()
                     .icon(Icon::new(icon.clone()).text_color(theme.strip_ink))
                     .text_color(theme.strip_ink)

@@ -166,6 +166,7 @@ pub struct DockWorkspace {
     focused_nodes: BTreeMap<SurfaceId, SurfaceFocus>,
     hovered_tab: Option<(NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
+    rtl_initial_reveal: BTreeMap<NodeId, TabKey>,
     pending_drag: Option<PendingDrag>,
     tab_press: Option<TabPress>,
     last_tab_click: Option<TabPress>,
@@ -287,6 +288,7 @@ impl DockWorkspace {
                 focused_nodes: BTreeMap::new(),
                 hovered_tab: None,
                 tab_scroll_handles: BTreeMap::new(),
+                rtl_initial_reveal: BTreeMap::new(),
                 pending_drag: None,
                 tab_press: None,
                 last_tab_click: None,
@@ -602,6 +604,8 @@ impl DockWorkspace {
                 .map(|t| t.node)
                 .collect();
             self.tab_scroll_handles
+                .retain(|node, _| live_tabs.contains(node));
+            self.rtl_initial_reveal
                 .retain(|node, _| live_tabs.contains(node));
         }
         if let Some(handler) = &self.layout_solved_handler {

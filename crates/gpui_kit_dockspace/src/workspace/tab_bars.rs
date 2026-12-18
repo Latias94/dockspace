@@ -209,24 +209,62 @@ impl DockWorkspace {
     }
 
     pub(crate) fn reveal_selected_tab_for_prepaint(
-        &self,
+        &mut self,
         surface: SurfaceId,
         tabs: &SolvedTabs,
         new_order: Option<(bool, usize)>,
     ) {
-        let previous = self.measured_tab_bar(surface, tabs.node);
-        let old_order = previous.map(|bar| (bar.physically_rtl(), bar.rtl_leading_children));
-        if let Some(key) = tabs.selected
-            && previous.is_none_or(|bar| {
+        let Some(key) = tabs.selected else {
+            return;
+        };
+        let (old_order, arm_rtl, clear_rtl, should_reveal) = {
+            let previous = self.measured_tab_bar(surface, tabs.node);
+            let old_order = previous.map(|bar| (bar.physically_rtl(), bar.rtl_leading_children));
+            let arm_rtl = new_order.is_some_and(|(rtl, _)| rtl)
+                && previous.is_none_or(|bar| !bar.physically_rtl());
+            let clear_rtl = new_order.is_some_and(|(rtl, _)| !rtl);
+            let should_reveal = previous.is_none_or(|bar| {
                 bar.selected != Some(key)
                     || bar.direction != self.direction
                     || (new_order.is_some() && new_order != old_order)
                     || tabs
                         .header_bounds
                         .is_some_and(|bounds| bounds.width() + 0.5 < bar.header_local.width())
-            })
-        {
+            });
+            (old_order, arm_rtl, clear_rtl, should_reveal)
+        };
+        if arm_rtl {
+            self.rtl_initial_reveal.insert(tabs.node, key);
+        } else if clear_rtl {
+            self.rtl_initial_reveal.remove(&tabs.node);
+        }
+        if should_reveal {
             self.scroll_to_tab(tabs, key, new_order.or(old_order));
+        }
+    }
+
+    pub(crate) fn finish_rtl_initial_reveal(
+        &mut self,
+        tabs: &SolvedTabs,
+        new_order: Option<(bool, usize)>,
+        had_layout: bool,
+        offset_before: Pixels,
+        scroll_handle: &ScrollHandle,
+        window: &mut Window,
+    ) {
+        if !had_layout {
+            return;
+        }
+        let Some(initial_key) = self.rtl_initial_reveal.remove(&tabs.node) else {
+            return;
+        };
+        if tabs.selected == Some(initial_key)
+            && new_order.is_some_and(|(rtl, _)| rtl)
+            && offset_before == px(0.0)
+            && scroll_handle.offset().x != offset_before
+        {
+            self.scroll_to_tab(tabs, initial_key, new_order);
+            window.refresh();
         }
     }
 

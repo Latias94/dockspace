@@ -42,11 +42,12 @@ pub struct MeasuredTabSlot {
 }
 
 #[derive(Default)]
-struct RecordedTabBar {
-    tabs: Vec<MeasuredTabSlot>,
-    suffix_bounds: Option<Bounds<Pixels>>,
-    rendered_rtl: Option<bool>,
-    rtl_leading_children: usize,
+pub(crate) struct RecordedTabBar {
+    pub(crate) tabs: Vec<MeasuredTabSlot>,
+    pub(crate) suffix_bounds: Option<Bounds<Pixels>>,
+    pub(crate) rendered_rtl: Option<bool>,
+    pub(crate) rtl_leading_children: usize,
+    pub(crate) indicator: Option<AnyElement>,
 }
 
 /// Zero-overhead recorder passed inside [`TabBarRenderContext`] so skins can report exact
@@ -196,7 +197,7 @@ pub struct ProvisionalGhostContext<'a> {
 ///
 /// Override just the metrics or renderers relevant to your skin. The remaining
 /// methods inherit the `gpui-component` chrome and interaction behavior.
-pub trait DockChromeSkin: 'static {
+pub trait DockChromeSkin: std::any::Any + 'static {
     /// Resolve the current surface style. The default renderers share this snapshot during prepaint.
     fn resolve_style(&self, cx: &App) -> DockStyle {
         DockStyle::from_kit_theme(cx.theme())
@@ -421,7 +422,7 @@ impl GpuiKitDockSkin {
     /// Select a fixed set of tokens.
     #[must_use]
     pub fn with_theme(self, theme: DockTheme) -> Self {
-        self.with_theme_source(DockThemeSource::Fixed(theme))
+        self.with_theme_source(DockThemeSource::Fixed(Box::new(theme)))
     }
     /// Replace the current color source.
     #[must_use]
@@ -458,7 +459,7 @@ impl GpuiKitDockSkin {
     /// Install a complete snapshot, retaining the trailing slot.
     #[must_use]
     pub fn with_style(mut self, style: DockStyle) -> Self {
-        self.theme_source = DockThemeSource::Fixed(style.theme);
+        self.theme_source = DockThemeSource::Fixed(Box::new(style.theme));
         self.metrics = style.metrics;
         self.labels = style.labels;
         self.accent_color = None;
@@ -559,7 +560,7 @@ impl GpuiKitDockSkin {
 impl DockChromeSkin for GpuiKitDockSkin {
     fn resolve_style(&self, cx: &App) -> DockStyle {
         let theme = match &self.theme_source {
-            DockThemeSource::Fixed(theme) => theme.clone(),
+            DockThemeSource::Fixed(theme) => (**theme).clone(),
             source => {
                 let host = cx.theme();
                 let mut palette = DockPalette::from_kit_theme(host);
@@ -568,6 +569,10 @@ impl DockChromeSkin for GpuiKitDockSkin {
                     palette.on_accent = style::contrast_foreground_for(accent, palette.elevated);
                 }
                 let mut theme = DockTheme::from_palette(palette);
+                if self.metrics.tab_variant == TabVariant::Pill {
+                    theme.tabs.active_ink = host.primary_foreground;
+                    theme.tabs.unfocused_active_ink = host.primary_foreground.opacity(0.78);
+                }
                 if let DockThemeSource::FollowKitWith(edit) = source {
                     edit(host, &mut theme);
                 }
@@ -626,7 +631,10 @@ pub(crate) fn frame_style(skin: &(impl DockChromeSkin + ?Sized), cx: &App) -> Rc
         .with_borrow(|frame| {
             frame
                 .as_ref()
-                .filter(|frame| std::ptr::addr_eq(Arc::as_ptr(&frame.skin), skin))
+                .filter(|frame| {
+                    std::ptr::addr_eq(Arc::as_ptr(&frame.skin), skin)
+                        && frame.skin.as_ref().type_id() == skin.type_id()
+                })
                 .map(|frame| Rc::clone(&frame.style))
         })
         .unwrap_or_else(|| Rc::new(ResolvedMetrics::new(skin.resolve_style(cx), cx.theme())))

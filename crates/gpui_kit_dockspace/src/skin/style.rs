@@ -1,8 +1,59 @@
 //! Palette derivation and typed overrides for the dock-owned parts of the chrome.
 
-use gpui::{Hsla, Pixels, SharedString, px};
-use gpui_kit::component::{Theme, tab::TabVariant};
+use gpui::{App, Hsla, Pixels, SharedString, px};
+use gpui_kit::component::{Theme, button::ButtonCustomVariant, tab::TabVariant};
 use std::sync::Arc;
+
+#[cfg(feature = "serde")]
+mod color {
+    use gpui::Hsla;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Color {
+        Channels([f32; 4]),
+        Css(Hsla),
+    }
+
+    impl Color {
+        fn resolve(self) -> Hsla {
+            match self {
+                Self::Channels([h, s, l, a]) => Hsla { h, s, l, a },
+                Self::Css(value) => value,
+            }
+        }
+    }
+
+    fn channels(value: Hsla) -> [f32; 4] {
+        [value.h, value.s, value.l, value.a]
+    }
+
+    pub fn serialize<S: Serializer>(value: &Hsla, serializer: S) -> Result<S::Ok, S::Error> {
+        channels(*value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hsla, D::Error> {
+        Color::deserialize(deserializer).map(Color::resolve)
+    }
+
+    #[allow(
+        clippy::ref_option,
+        reason = "serde passes a reference to the entire field"
+    )]
+    pub fn serialize_option<S: Serializer>(
+        value: &Option<Hsla>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(channels).serialize(serializer)
+    }
+
+    pub fn deserialize_option<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Hsla>, D::Error> {
+        Option::<Color>::deserialize(deserializer).map(|value| value.map(Color::resolve))
+    }
+}
 
 /// Seed colors for deriving all six groups. Set `on_accent` when changing the accent manually.
 #[non_exhaustive]
@@ -14,30 +65,43 @@ use std::sync::Arc;
 )]
 pub struct DockPalette {
     /// Backdrop color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub backdrop: Hsla,
     /// Surface color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub surface: Hsla,
     /// Chrome color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub chrome: Hsla,
     /// Elevated color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub elevated: Hsla,
     /// Selected color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub selected: Hsla,
     /// Hover color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub hover: Hsla,
     /// Text color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub text: Hsla,
     /// Muted color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub muted: Hsla,
     /// Border color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub border: Hsla,
     /// Accent color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub accent: Hsla,
     /// Contrasting ink for the accent fill.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub on_accent: Hsla,
     /// Warning color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub warning: Hsla,
     /// Danger color.
+    #[cfg_attr(feature = "serde", serde(with = "color"))]
     pub danger: Hsla,
 }
 
@@ -152,15 +216,45 @@ pub(super) fn contrast_foreground_for(bg: Hsla, backdrop: Hsla) -> Hsla {
     }
 }
 
+/// Builds a transparent ghost-style button variant whose foreground and hover fills
+/// come strictly from the resolved [`DockStyle`] rather than the global host theme.
+pub(super) fn ghost_button_variant(
+    ink: Hsla,
+    hover_ink: Hsla,
+    hover_fill: Hsla,
+    cx: &App,
+) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(gpui::transparent_black())
+        .foreground(ink)
+        .hover_foreground(hover_ink)
+        .hover(hover_fill)
+        .active(hover_fill.opacity((hover_fill.a * 1.35).min(1.0)))
+        .shadow(false)
+}
+
+#[cfg(feature = "serde")]
+trait IsEmptyPatch {
+    fn is_empty_patch(&self) -> bool;
+}
+
+#[cfg(feature = "serde")]
+fn is_empty_patch<T: IsEmptyPatch>(value: &T) -> bool {
+    value.is_empty_patch()
+}
+
 macro_rules! token_group {
-    ($doc:literal, $name:ident, $patch:ident, |$palette:ident| { $($field:ident: $ty:ty = $value:expr,)* }) => {
+    ($doc:literal, $name:ident, $patch:ident, |$palette:ident| { $($field:ident: Hsla = $value:expr,)* } $(opacity: $opacity:ident = $opacity_default:expr)?) => {
         #[doc = $doc]
         #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq)]
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(default))]
         pub struct $name {
             $(#[doc = concat!("Value for `", stringify!($field), "`.")]
-            pub $field: $ty,)*
+            #[cfg_attr(feature = "serde", serde(with = "color"))]
+            pub $field: Hsla,)*
+            $(#[doc = concat!("Value for `", stringify!($opacity), "`.")]
+            pub $opacity: f32,)?
         }
 
         impl Default for $name {
@@ -172,15 +266,32 @@ macro_rules! token_group {
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(default, deny_unknown_fields))]
         pub struct $patch {
             $(#[doc = concat!("Override `", stringify!($field), "`.")]
+            #[cfg_attr(feature = "serde", serde(serialize_with = "color::serialize_option", deserialize_with = "color::deserialize_option", skip_serializing_if = "Option::is_none"))]
+            pub $field: Option<Hsla>,)*
+            $(#[doc = concat!("Override `", stringify!($opacity), "`.")]
             #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-            pub $field: Option<$ty>,)*
+            pub $opacity: Option<f32>,)?
+        }
+
+        impl $patch {
+            /// Returns `true` when no token in this group is overridden.
+            pub fn is_empty(&self) -> bool {
+                $(self.$field.is_none() &&)* $(self.$opacity.is_none() &&)? true
+            }
+        }
+        #[cfg(feature = "serde")]
+        impl IsEmptyPatch for $patch {
+            fn is_empty_patch(&self) -> bool {
+                self.is_empty()
+            }
         }
 
         impl $name {
-            fn from_palette($palette: DockPalette) -> Self { Self { $($field: $value,)* } }
+            fn from_palette($palette: DockPalette) -> Self { Self { $($field: $value,)* $($opacity: $opacity_default,)? } }
             /// Replace only explicitly specified values.
             pub fn apply_patch(&mut self, patch: &$patch) {
                 $(if let Some(value) = patch.$field { self.$field = value; })*
+                $(if let Some(value) = patch.$opacity { self.$opacity = value; })?
             }
         }
     };
@@ -206,8 +317,7 @@ token_group!("Native strip chrome. Ink applies to default titles and custom [`cr
     active_indicator: Hsla = palette.accent,
     unfocused_indicator: Hsla = palette.accent.opacity(0.45),
     dirty_dot: Hsla = palette.warning,
-    dragging_opacity: f32 = 0.45,
-});
+} opacity: dragging_opacity = 0.45);
 
 token_group!("Divider hairlines, resize grips and junctions.", SplitterTokens, SplitterTokensPatch, |palette| {
     idle: Hsla = palette.border,
@@ -285,7 +395,20 @@ macro_rules! grouped_style {
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(default, deny_unknown_fields))]
         pub struct $patch {
             $(#[doc = concat!("Updates to `", stringify!($field), "`.")]
+            #[cfg_attr(feature = "serde", serde(skip_serializing_if = "is_empty_patch"))]
             pub $field: $changes,)*
+        }
+        impl $patch {
+            /// Returns `true` when no nested group contains any override.
+            pub fn is_empty(&self) -> bool {
+                $(self.$field.is_empty() &&)* true
+            }
+        }
+        #[cfg(feature = "serde")]
+        impl IsEmptyPatch for $patch {
+            fn is_empty_patch(&self) -> bool {
+                self.is_empty()
+            }
         }
         impl $name {
             /// Apply a validated patch in place, preserving untouched values exactly.
@@ -348,7 +471,6 @@ pub type DockThemeCustomizer = dyn Fn(&Theme, &mut DockTheme) + Send + Sync;
 
 /// Determines how a skin tracks changes to the host theme.
 #[derive(Clone, Default)]
-#[allow(clippy::large_enum_variant)]
 pub enum DockThemeSource {
     /// Derive tokens on each surface frame.
     #[default]
@@ -356,7 +478,7 @@ pub enum DockThemeSource {
     /// Derive tokens and then run a brand customization.
     FollowKitWith(Arc<DockThemeCustomizer>),
     /// Use an explicit snapshot independently of host colors.
-    Fixed(DockTheme),
+    Fixed(Box<DockTheme>),
 }
 
 impl std::fmt::Debug for DockThemeSource {
@@ -452,7 +574,7 @@ mod wire {
 
 macro_rules! settings {
     ($doc:literal, $name:ident, $patch:ident {
-        $(#[doc = $help:literal] $field:ident: $ty:ty $(=> $adapter:literal)? $(; patch($($serde_patch:tt)+))? = $default:expr,)*
+        $(#[doc = $help:literal] $field:ident $(($($alias:literal),+))?: $ty:ty $(=> $adapter:literal)? $(; patch($($serde_patch:tt)+))? = $default:expr,)*
     } $(width: $width:ident = $cap:expr)?) => {
         #[doc = $doc]
         #[non_exhaustive]
@@ -460,6 +582,7 @@ macro_rules! settings {
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(default))]
         pub struct $name {
             $(#[doc = $help]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             $(#[cfg_attr(feature = "serde", serde(with = $adapter))])?
             pub $field: $ty,)*
             $(/// Maximum logical width per tab. Use `None` to remove the cap.
@@ -473,12 +596,25 @@ macro_rules! settings {
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(default, deny_unknown_fields))]
         pub struct $patch {
             $(#[doc = $help]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
             $(#[cfg_attr(feature = "serde", serde($($serde_patch)+))])?
             pub $field: Option<$ty>,)*
             $(/// Explicit change to the native width cap.
             #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
             pub $width: Option<TabMaxWidthPatch>,)?
+        }
+        impl $patch {
+            /// Returns `true` when no setting in this patch is overridden.
+            pub fn is_empty(&self) -> bool {
+                $(self.$field.is_none() &&)* $(self.$width.is_none() &&)? true
+            }
+        }
+        #[cfg(feature = "serde")]
+        impl IsEmptyPatch for $patch {
+            fn is_empty_patch(&self) -> bool {
+                self.is_empty()
+            }
         }
         impl $name {
             /// Apply only the supplied settings.
@@ -545,9 +681,9 @@ settings!(
     DockSkinLabels,
     DockSkinLabelsPatch {
         /// Tooltip when a container is maximized (`Restore Layout`).
-        restore_layout: SharedString = "Restore Layout".into(),
+        restore_layout("unzoom", "restore_container"): SharedString = "Restore Layout".into(),
         /// Tooltip to maximize a container (`Maximize Panel`).
-        maximize_panel: SharedString = "Maximize Panel".into(),
+        maximize_panel("zoom", "zoom_container"): SharedString = "Maximize Panel".into(),
         /// Tooltip for the overflow actions menu button (`Panel Actions`).
         panel_actions: SharedString = "Panel Actions".into(),
         /// Menu action to float the active tab inside the window (`Float in Window`).
@@ -569,7 +705,7 @@ settings!(
         /// Label for closing tabs visually to the right of the current tab.
         close_tabs_to_right: SharedString = "Close Tabs to the Right".into(),
         /// Tooltip for the overflow tab-list dropdown (`List Tabs`).
-        list_tabs: SharedString = "List Tabs".into(),
+        list_tabs("tab_list", "show_all_tabs"): SharedString = "List Tabs".into(),
         /// Tooltip to dock a contained floating window back into layout (`Dock into Layout (or Alt+Drag)`).
         dock_back: SharedString = "Dock into Layout (or Alt+Drag)".into(),
         /// Tooltip & menu action to dock a pop-out OS window back into the main window (`Dock Back to Main Window`).
@@ -681,13 +817,21 @@ impl ResolvedMetrics {
                 fallback
             }
         }
+        fn non_negative_or_default(value: f32, fallback: f32, max: f32) -> f32 {
+            if value.is_finite() && value >= 0.0 {
+                value.min(max)
+            } else {
+                fallback
+            }
+        }
         let metrics = &mut style.metrics;
         let defaults = DockChromeMetrics::default();
-        metrics.tab_bar_height = finite(metrics.tab_bar_height, defaults.tab_bar_height, 512.0);
-        metrics.floating_title_height = finite(
+        metrics.tab_bar_height =
+            non_negative_or_default(metrics.tab_bar_height, defaults.tab_bar_height, 96.0);
+        metrics.floating_title_height = non_negative_or_default(
             metrics.floating_title_height,
             defaults.floating_title_height,
-            512.0,
+            96.0,
         );
         metrics.tab_max_width = metrics
             .tab_max_width
@@ -903,6 +1047,105 @@ mod tests {
                     assert!((0.0..=8192.0).contains(&value));
                 }
             }
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn lossless_hsla_round_trip_css_input_empty_patch_and_label_aliases() {
+        let exact = gpui::hsla(0.291_317, 0.372_654, 0.876_543, 0.832_519);
+        let mut style = DockStyle::dark();
+        style.theme.tabs.active_ink = exact;
+        let json = serde_json::to_string(&style).unwrap();
+        let decoded: DockStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.theme.tabs.active_ink, exact);
+
+        let css_patch: DockStylePatch = serde_json::from_str(
+            r##"{"theme":{"tabs":{"active_ink":"#112233"}},"labels":{"tab_list":"All","zoom":"Fill","unzoom":"Back"}}"##,
+        )
+        .unwrap();
+        assert!(!css_patch.is_empty());
+        let patched = DockStyle::dark().with_patch(&css_patch);
+        assert_eq!(patched.theme.tabs.active_ink, gpui::rgb(0x11_22_33).into());
+        assert_eq!(patched.labels.list_tabs.as_ref(), "All");
+        assert_eq!(patched.labels.maximize_panel.as_ref(), "Fill");
+        assert_eq!(patched.labels.restore_layout.as_ref(), "Back");
+
+        let alt_patch: DockStylePatch = serde_json::from_str(
+            r#"{"labels":{"show_all_tabs":"Every","zoom_container":"Max","restore_container":"Restore"}}"#,
+        )
+        .unwrap();
+        let alt = DockStyle::dark().with_patch(&alt_patch);
+        assert_eq!(alt.labels.list_tabs.as_ref(), "Every");
+        assert_eq!(alt.labels.maximize_panel.as_ref(), "Max");
+        assert_eq!(alt.labels.restore_layout.as_ref(), "Restore");
+
+        let empty = DockStylePatch::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+    }
+
+    #[gpui_kit::test]
+    fn negative_and_extreme_title_heights_sanitize_while_zero_stays_headerless(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let defaults = DockChromeMetrics::default();
+            let mut neg = DockStyle::dark();
+            neg.metrics.tab_bar_height = -12.0;
+            neg.metrics.floating_title_height = -8.0;
+            let resolved = ResolvedMetrics::new(neg, cx.theme());
+            assert_eq!(resolved.metrics.tab_bar_height, defaults.tab_bar_height);
+            assert_eq!(
+                resolved.metrics.floating_title_height,
+                defaults.floating_title_height
+            );
+
+            let mut huge = DockStyle::dark();
+            huge.metrics.floating_title_height = 512.0;
+            assert_eq!(
+                ResolvedMetrics::new(huge, cx.theme())
+                    .metrics
+                    .floating_title_height,
+                96.0
+            );
+
+            let mut zero = DockStyle::dark();
+            zero.metrics.floating_title_height = 0.0;
+            assert_eq!(
+                ResolvedMetrics::new(zero, cx.theme())
+                    .metrics
+                    .floating_title_height,
+                0.0
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pill_variant_derives_contrasting_primary_foreground_and_allows_explicit_override(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            let host = cx.theme();
+            let skin = GpuiKitDockSkin::default().with_tab_variant(TabVariant::Pill);
+            let resolved = skin.resolve_style(cx);
+            assert_eq!(resolved.theme.tabs.active_ink, host.primary_foreground);
+            assert_ne!(resolved.theme.tabs.active_ink, host.primary);
+
+            let custom = gpui::hsla(0.15, 0.9, 0.5, 1.0);
+            let mut patch = DockThemePatch::default();
+            patch.tabs.active_ink = Some(custom);
+            let overridden = skin.clone().with_theme_patch(patch).resolve_style(cx);
+            assert_eq!(overridden.theme.tabs.active_ink, custom);
+
+            let customizer_ink = gpui::hsla(0.75, 0.85, 0.6, 1.0);
+            let customized = skin
+                .with_theme_customizer(move |_, theme| theme.tabs.active_ink = customizer_ink)
+                .resolve_style(cx);
+            assert_eq!(customized.theme.tabs.active_ink, customizer_ink);
         });
     }
 }

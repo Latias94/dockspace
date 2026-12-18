@@ -7,7 +7,7 @@ use dockspace::{
 use gpui::{App, Entity, IntoElement, Pixels, Point, Window};
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 
@@ -58,6 +58,7 @@ pub(super) struct TabActions {
     pub(super) dock_back: bool,
     pub(super) edge_mode: Option<(DockSide, EdgeDockMode)>,
     pub(super) labels: DockSkinLabels,
+    pub(super) button_variant: ButtonCustomVariant,
 }
 
 impl TabActions {
@@ -77,8 +78,9 @@ impl TabActions {
     }
 
     pub(super) fn button(self, key: TabKey) -> impl IntoElement {
+        let button_variant = self.button_variant;
         Button::new(("dockspace-more", self.node.get()))
-            .ghost()
+            .custom(button_variant)
             .xsmall()
             .compact()
             .icon(IconName::Ellipsis)
@@ -101,6 +103,7 @@ impl TabActions {
             dock_back,
             edge_mode,
             labels,
+            button_variant: _,
         } = self;
         let (surface, node) = (*surface, *node);
         let mut menu = menu.scrollable(true);

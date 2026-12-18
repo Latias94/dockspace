@@ -340,7 +340,7 @@ fn named_layout_tab_keeps_its_title_in_floating_and_os_windows(cx: &mut TestAppC
 
 mod themed_chrome {
     use super::*;
-    use gpui_kit::component::tab::TabVariant;
+    use gpui_kit::component::{ActiveTheme as _, tab::TabVariant};
     use gpui_kit_dockspace::{
         DockStyle, GpuiKitDockSkin, TabBarRenderContext, TabIndicatorPlacement, TabIndicatorScope,
     };
@@ -652,6 +652,418 @@ mod themed_chrome {
                     .painted_quads()
                     .iter()
                     .any(|quad| quad.border_color == ink)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn overflowing_bare_pane_clips_card_and_focus_outline_to_pane_clip_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        struct WidePanel(f64);
+        impl Render for WidePanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+        impl DockPanel for WidePanel {
+            fn title_text(&self, _: &App) -> SharedString {
+                "Wide".into()
+            }
+            fn sizing(&self, _: &App) -> dockspace::PaneSizing {
+                dockspace::PaneSizing::builder()
+                    .min_width(self.0)
+                    .build()
+                    .unwrap()
+            }
+        }
+
+        let [first, second] = [1, 2].map(|id| ItemId::try_new(id).unwrap());
+        let split = DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::pane(first), DockNode::pane(second)],
+        )
+        .unwrap();
+        let card_border = gpui::hsla(0.11, 0.88, 0.52, 1.0);
+        let focus_border = gpui::hsla(0.95, 0.90, 0.56, 1.0);
+        let style = DockStyle::dark().customize(|style| {
+            style.theme.surfaces.border = card_border;
+            style.theme.surfaces.focused_border = focus_border;
+            style.metrics.show_headerless_focus_border = true;
+        });
+        let (workspace, mut ui) = mount(cx, split, GpuiKitDockSkin::default().with_style(style));
+        ui.update(|_, cx| {
+            let p1 = cx.new(|_| WidePanel(180.0));
+            let p2 = cx.new(|_| WidePanel(180.0));
+            workspace.update(cx, |ws, cx| {
+                ws.register_panel(first, p1, cx);
+                ws.register_panel(second, p2, cx);
+                ws.dockspace_mut().config_mut().pane_gap = 20.0;
+                cx.notify();
+            });
+        });
+        ui.simulate_resize(gpui::size(px(300.0), px(220.0)));
+        redraw(&mut ui);
+
+        let (pane, origin) = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let pane = ws
+                .last_layout(MAIN_SURFACE)
+                .unwrap()
+                .main
+                .as_ref()
+                .unwrap()
+                .panes[1];
+            (pane, ws.surface_origin(MAIN_SURFACE).unwrap())
+        });
+        assert!(
+            pane.layout_bounds.width() > pane.clip_bounds.width(),
+            "expected bare pane overflow under PaneOverflowPolicy::Clip"
+        );
+        let click_pt = logical_center(pane.clip_bounds, origin);
+        ui.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+        ui.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+        redraw(&mut ui);
+
+        ui.update(|window, _| {
+            let scale = window.scale_factor();
+            let clip_left = (origin.x + px(pane.clip_bounds.x() as f32)).scale(scale);
+            let clip_right = (origin.x + px(pane.clip_bounds.max().x() as f32)).scale(scale);
+            let eps = px(0.6).scale(scale);
+            let mut saw_border = false;
+            let mut saw_focus = false;
+            for quad in window.painted_quads() {
+                if quad.bounds.left() >= clip_left - px(2.0).scale(scale)
+                    && quad.border_color == card_border
+                {
+                    saw_border = true;
+                    assert!(
+                        quad.content_mask.bounds.left() >= clip_left - eps
+                            && quad.content_mask.bounds.right() <= clip_right + eps,
+                        "card border leaked past pane clip_bounds: mask={:?} clip=[{:?}, {:?}]",
+                        quad.content_mask.bounds,
+                        clip_left,
+                        clip_right
+                    );
+                }
+                if quad.border_color == focus_border {
+                    saw_focus = true;
+                    assert!(
+                        quad.content_mask.bounds.left() >= clip_left - eps
+                            && quad.content_mask.bounds.right() <= clip_right + eps,
+                        "focus border leaked past pane clip_bounds: mask={:?} clip=[{:?}, {:?}]",
+                        quad.content_mask.bounds,
+                        clip_left,
+                        clip_right
+                    );
+                }
+            }
+            assert!(saw_border, "expected bare-pane card border quad");
+            assert!(saw_focus, "expected bare-pane focus border quad");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn thin_top_tab_indicator_paints_above_wide_gutter_card_and_focus_borders(
+        cx: &mut TestAppContext,
+    ) {
+        let item = ItemId::const_new::<1>();
+        let indicator = gpui::hsla(0.32, 0.92, 0.48, 1.0);
+        let card_border = gpui::hsla(0.62, 0.25, 0.42, 1.0);
+        let focus_border = gpui::hsla(0.88, 0.85, 0.55, 1.0);
+        let style = DockStyle::dark().customize(|style| {
+            style.theme.tabs.active_indicator = indicator;
+            style.theme.surfaces.border = card_border;
+            style.theme.surfaces.focused_border = focus_border;
+            style.metrics.tab_indicator_placement = TabIndicatorPlacement::Top;
+            style.metrics.tab_indicator_thickness = 1.0;
+            style.metrics.show_docked_focus_border = true;
+            style.metrics.focus_border_width = 1.0;
+        });
+        let (workspace, mut ui) = mount(
+            cx,
+            DockNode::central_tabs([item]),
+            GpuiKitDockSkin::default().with_style(style),
+        );
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut().config_mut().pane_gap = 16.0;
+                ws.activate_item(item, cx).unwrap();
+                cx.notify();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, _| {
+            let quads = window.painted_quads();
+            let card_idx = quads
+                .iter()
+                .rposition(|q| q.border_color == card_border)
+                .expect("card border quad");
+            let focus_idx = quads
+                .iter()
+                .rposition(|q| q.border_color == focus_border)
+                .expect("focus border quad");
+            let indicator_idx = quads
+                .iter()
+                .rposition(|q| q.background == indicator.into())
+                .expect("1px top indicator quad");
+            assert!(
+                indicator_idx > card_idx && indicator_idx > focus_idx,
+                "1px top tab indicator must paint above card ({card_idx}) and focus ({focus_idx}) borders, got {indicator_idx}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn translucent_pane_background_paints_once_without_double_compositing(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let translucent = gpui::hsla(0.55, 0.60, 0.40, 0.5);
+        let style = DockStyle::dark().customize(|style| {
+            style.theme.surfaces.backdrop = gpui::transparent_black();
+            style.theme.surfaces.pane = translucent;
+        });
+        let (workspace, mut ui) = mount(
+            cx,
+            DockNode::central_tabs([item]),
+            GpuiKitDockSkin::default().with_style(style),
+        );
+        ui.update(|_, cx| {
+            let p = cx.new(|cx| DemoPanel::new("Glass", "", cx));
+            workspace.update(cx, |ws, cx| ws.register_panel(item, p, cx));
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+            let pane = ws.last_layout(MAIN_SURFACE).unwrap().main.as_ref().unwrap().panes[0];
+            let sample = logical_center(pane.clip_bounds, origin).scale(window.scale_factor());
+            let count = window
+                .painted_quads()
+                .iter()
+                .filter(|quad| {
+                    quad.background == translucent.into()
+                        && quad.bounds.contains(&sample)
+                        && quad.content_mask.bounds.contains(&sample)
+                })
+                .count();
+            assert_eq!(
+                count, 1,
+                "non-wide-gutter tabs + active pane must paint translucent surfaces.pane exactly once"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rtl_first_mount_keeps_initially_selected_last_tab_visible_and_respects_manual_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let items = [1, 2, 3, 4, 5, 6, 7, 8].map(|id| ItemId::try_new(id).unwrap());
+        let last = items[7];
+        let mut layout = DockLayout::single(DockNode::central_tabs(items));
+        let mut core =
+            dockspace::Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let node = core.item_location(last).unwrap().node;
+        core.select_tab(node, TabKey::Item(last)).unwrap();
+        layout = core.to_layout();
+
+        let handle = Rc::new(RefCell::new(None));
+        let indicator = gpui::hsla(0.28, 0.90, 0.45, 1.0);
+        let style = DockStyle::dark().customize(|style| {
+            style.theme.tabs.active_indicator = indicator;
+            style.metrics.tab_indicator_scope = TabIndicatorScope::ActiveTab;
+        });
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui::base::LayoutDirection::Rtl.set_global(cx);
+            let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            workspace.update(cx, |ws, cx| {
+                ws.set_direction(LayoutDirection::Rtl, cx);
+                ws.set_skin(
+                    ObserveStrip {
+                        handle: handle.clone(),
+                        skin: GpuiKitDockSkin::default().with_style(style),
+                    },
+                    cx,
+                );
+            });
+            workspace
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(260.0), px(240.0)));
+        ui.update(|window, _| window.activate_window());
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate_item(last, cx).unwrap();
+            });
+        });
+        redraw(&mut ui);
+        redraw(&mut ui);
+        redraw(&mut ui);
+
+        ui.update(|window, _| {
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == indicator.into()),
+                "initially selected logical-last tab in overflowing RTL bar must remain revealed after RTL init"
+            );
+        });
+
+        let scroll = handle.borrow().clone().unwrap();
+        let max = scroll.max_offset().x;
+        assert!(max > px(0.0), "expected overflowing RTL tab strip");
+        let manual = point(-max, px(0.0));
+        scroll.set_offset(manual);
+        redraw(&mut ui);
+        assert!(
+            (scroll.offset().x - manual.x).abs() < px(1.0),
+            "subsequent manual scroll must not be overridden after one-shot RTL initial reveal"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn custom_64px_floating_title_height_updates_drag_grab_and_preview_title_bar(
+        cx: &mut TestAppContext,
+    ) {
+        let [a, b] = [1, 2].map(|id| ItemId::try_new(id).unwrap());
+        let preview_title_bg = gpui::hsla(0.58, 0.72, 0.34, 0.96);
+        let style = DockStyle::dark().customize(|style| {
+            style.metrics.floating_title_height = 64.0;
+            style.theme.overlays.floating_preview_title_bg = preview_title_bg;
+        });
+        let layout = DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a])),
+        )
+        .with_floating(FloatingSpec::new(
+            FloatingId::const_new::<1>(),
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(b)),
+            LogicalRect::new(40.0, 40.0, 280.0, 220.0).unwrap(),
+        ))])
+        .unwrap();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.set_skin(GpuiKitDockSkin::default().with_style(style), cx);
+            });
+            ws
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.update(|window, _| window.activate_window());
+        redraw(&mut ui);
+
+        let (title_bounds, origin) = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let fl = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+            assert_eq!(fl.title_bounds.height(), 64.0);
+            (fl.title_bounds, ws.surface_origin(MAIN_SURFACE).unwrap())
+        });
+        let start = origin
+            + point(
+                px(title_bounds.x() as f32 + 40.0),
+                px(title_bounds.y() as f32 + 48.0),
+            );
+        let target = point(start.x + px(40.0), start.y + px(110.0));
+        ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::alt());
+        ui.simulate_mouse_move(
+            target,
+            MouseButton::Left,
+            Modifiers::alt() | Modifiers::shift(),
+        );
+        redraw(&mut ui);
+
+        ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let preview = ws
+                .last_layout(MAIN_SURFACE)
+                .unwrap()
+                .overlay
+                .as_ref()
+                .unwrap()
+                .floating_preview
+                .expect("floating preview bounds");
+            let expected_top = f64::from(target.y - origin.y) - 48.0;
+            assert!(
+                (preview.y() - expected_top).abs() < 2.0,
+                "expected grab offset near 48px (top ~{expected_top}), got preview={preview:?}"
+            );
+            let title_bounds =
+                test_support::find(window, &[], &"dockspace-floating-preview-title".into())
+                    .expect("floating preview title bar bounds")
+                    .bounds();
+            assert!(
+                (f64::from(title_bounds.size.height) - 64.0).abs() < 1.0,
+                "expected floating preview title height 64px, got {:?}",
+                title_bounds.size.height
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fixed_dark_skin_on_light_host_renders_floating_controls_without_host_bleed(
+        cx: &mut TestAppContext,
+    ) {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let layout = DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a])),
+        )
+        .with_floating(FloatingSpec::new(
+            FloatingId::const_new::<1>(),
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(b)),
+            LogicalRect::new(60.0, 60.0, 260.0, 180.0).unwrap(),
+        ))])
+        .unwrap();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx);
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.set_skin(GpuiKitDockSkin::default().with_style(DockStyle::dark()), cx);
+            });
+            ws
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.update(|window, _| window.activate_window());
+        redraw(&mut ui);
+        let close_center = control_bounds(&mut ui, ("dockspace-float-close", 1u64)).center();
+        ui.simulate_mouse_move(close_center, None, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let dark_floating = DockStyle::dark().theme.floating;
+            let expected_hover = dark_floating.title_ink_frontmost.opacity(0.14);
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|q| q.background == dark_floating.title_bg_frontmost.into()),
+                "fixed dark skin must paint dark floating title bar even under Light host theme"
+            );
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|q| q.background == expected_hover.into()),
+                "hovered floating button must use fixed dark skin hover fill rather than Light host theme"
+            );
+            assert!(
+                !cx.theme().mode.is_dark(),
+                "host theme must remain Light during fixed dark skin verification"
             );
         });
     }
