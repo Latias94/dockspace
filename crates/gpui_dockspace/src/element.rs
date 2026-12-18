@@ -552,22 +552,24 @@ impl Painter<'_> {
             self.tabs(tabs, clip, owner, drawer, overlay);
         }
         for pane in &tree.panes {
-            let outer_clip = clip;
+            let Some(pane_clip) = pane.clip_bounds.intersect(clip) else {
+                continue;
+            };
+            if pane_clip.width() <= 0.0 || pane_clip.height() <= 0.0 {
+                continue;
+            }
             let clip = if cards {
                 if let Some(tabs) = tree
                     .tabs
                     .iter()
                     .find(|tabs| Some(tabs.node) == pane.tabs_node)
                 {
-                    card_clip(tabs.bounds, clip)
+                    card_clip(tabs.bounds, pane_clip)
                 } else {
-                    self.card(pane.layout_bounds, clip, false)
+                    self.card(pane.layout_bounds, pane_clip, false)
                 }
             } else {
-                clip
-            };
-            let Some(clip) = pane.clip_bounds.intersect(clip) else {
-                continue;
+                pane_clip
             };
             if clip.width() <= 0.0 || clip.height() <= 0.0 {
                 continue;
@@ -621,7 +623,7 @@ impl Painter<'_> {
                         item == pane.item
                     })
             {
-                self.focus_border(pane.layout_bounds, outer_clip, cards);
+                self.focus_border(pane.layout_bounds, pane_clip, cards);
             }
             let hitbox = self.hitbox(clip, HitboxBehavior::Normal);
             self.painting.panes.push((focus_node, pane.item, hitbox));

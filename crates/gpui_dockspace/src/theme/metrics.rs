@@ -44,23 +44,43 @@ pub enum TabShape {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct TabStripConfigPatch {
     /// Override for `min_tab_width`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub min_tab_width: Option<f64>,
     /// Override for `max_tab_width`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub max_tab_width: Option<f64>,
     /// Override for `tab_horizontal_padding`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub tab_horizontal_padding: Option<f64>,
     /// Override for `close_button_extent`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub close_button_extent: Option<f64>,
     /// Override for `reserve_close_slot`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub reserve_close_slot: Option<bool>,
     /// Override for `overflow_button_extent`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub overflow_button_extent: Option<f64>,
     /// Override for `spacing`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub spacing: Option<f64>,
     /// Override for `action_spacing`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub action_spacing: Option<f64>,
 }
 impl TabStripConfigPatch {
+    /// Returns `true` when no tab-strip field is overridden.
+    pub fn is_empty(&self) -> bool {
+        self.min_tab_width.is_none()
+            && self.max_tab_width.is_none()
+            && self.tab_horizontal_padding.is_none()
+            && self.close_button_extent.is_none()
+            && self.reserve_close_slot.is_none()
+            && self.overflow_button_extent.is_none()
+            && self.spacing.is_none()
+            && self.action_spacing.is_none()
+    }
+
     fn apply_to(&self, strip: &mut TabStripConfig) {
         if let Some(value) = self.min_tab_width {
             strip.min_tab_width = value;
@@ -114,10 +134,20 @@ macro_rules! metrics {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
         pub struct DockChromeMetricsPatch {
             /// Changes to strip sizing.
+            #[cfg_attr(
+                feature = "serde",
+                serde(skip_serializing_if = "TabStripConfigPatch::is_empty")
+            )]
             pub tab_strip: TabStripConfigPatch,
             $(#[doc = concat!("Override for ", stringify!($field), ".")]
             #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
             pub $field: Option<$ty>,)*
+        }
+        impl DockChromeMetricsPatch {
+            /// Returns `true` when no metric field is overridden.
+            pub fn is_empty(&self) -> bool {
+                self.tab_strip.is_empty() $(&& self.$field.is_none())*
+            }
         }
         impl DockChromeMetrics {
             /// Updates only the specified settings.
@@ -177,13 +207,21 @@ impl ResolvedMetrics {
                 fallback
             }
         }
+        fn non_negative_or_default(value: f32, fallback: f32, maximum: f32) -> f32 {
+            if value.is_finite() && value >= 0.0 {
+                value.min(maximum)
+            } else {
+                fallback
+            }
+        }
         let metrics = &mut style.metrics;
         let defaults = DockChromeMetrics::default();
-        metrics.tab_bar_height = bounded(metrics.tab_bar_height, defaults.tab_bar_height, 512.0);
-        metrics.floating_title_height = bounded(
+        metrics.tab_bar_height =
+            non_negative_or_default(metrics.tab_bar_height, defaults.tab_bar_height, 96.0);
+        metrics.floating_title_height = non_negative_or_default(
             metrics.floating_title_height,
             defaults.floating_title_height,
-            512.0,
+            96.0,
         );
         metrics.tab_indicator_thickness = bounded(
             metrics.tab_indicator_thickness,

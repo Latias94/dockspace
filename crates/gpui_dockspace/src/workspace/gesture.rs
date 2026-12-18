@@ -635,9 +635,13 @@ impl DockWorkspace {
                     rect.height().clamp(180.0, 420.0),
                 );
                 let grab = offset_in(rect, origin);
-                let grab =
-                    LogicalPoint::new(grab.x().clamp(0.0, size.0), grab.y().clamp(0.0, 28.0))
-                        .unwrap_or(LogicalPoint::ZERO);
+                let title_height =
+                    f64::from(self.style.metrics.floating_title_height).clamp(0.0, size.1);
+                let grab = LogicalPoint::new(
+                    grab.x().clamp(0.0, size.0),
+                    grab.y().clamp(0.0, title_height),
+                )
+                .unwrap_or(LogicalPoint::ZERO);
                 if self.core.begin_drag(source, grab, Some(size)).is_err() {
                     self.cancel_active_gestures(cx);
                     return;

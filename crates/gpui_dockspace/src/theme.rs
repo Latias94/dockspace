@@ -176,7 +176,14 @@ macro_rules! tokens {
             #[cfg_attr(feature = "serde", serde(serialize_with = "color::serialize_option", deserialize_with = "color::deserialize_option", skip_serializing_if = "Option::is_none"))]
             pub $field: Option<Hsla>,)*
             $(/// Opacity override for dragged tabs.
+            #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
             pub $opacity: Option<f32>,)?
+        }
+        impl $patch {
+            /// Returns `true` when no token in this group is overridden.
+            pub fn is_empty(&self) -> bool {
+                $(self.$field.is_none() &&)* $(self.$opacity.is_none() &&)? true
+            }
         }
         impl $name {
             /// Applies only the supplied overrides.
@@ -354,19 +361,60 @@ pub struct DockTheme {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct DockThemePatch {
     /// Overrides for surfaces.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "SurfaceTokensPatch::is_empty")
+    )]
     pub surfaces: SurfaceTokensPatch,
     /// Overrides for tabs.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "TabBarTokensPatch::is_empty")
+    )]
     pub tabs: TabBarTokensPatch,
     /// Overrides for splitters.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "SplitterTokensPatch::is_empty")
+    )]
     pub splitters: SplitterTokensPatch,
     /// Overrides for drawers.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "DrawerTokensPatch::is_empty")
+    )]
     pub drawers: DrawerTokensPatch,
     /// Overrides for floating.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "FloatingTokensPatch::is_empty")
+    )]
     pub floating: FloatingTokensPatch,
     /// Overrides for overlays.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "OverlayTokensPatch::is_empty")
+    )]
     pub overlays: OverlayTokensPatch,
     /// Overrides for popups.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "PopupTokensPatch::is_empty")
+    )]
     pub popups: PopupTokensPatch,
+}
+
+impl DockThemePatch {
+    /// Returns `true` when no token group has any override.
+    pub fn is_empty(&self) -> bool {
+        self.surfaces.is_empty()
+            && self.tabs.is_empty()
+            && self.splitters.is_empty()
+            && self.drawers.is_empty()
+            && self.floating.is_empty()
+            && self.overlays.is_empty()
+            && self.popups.is_empty()
+    }
 }
 
 impl Default for DockTheme {
@@ -534,7 +582,7 @@ impl DockTheme {
 }
 
 macro_rules! labels {
-    ($(#[doc = $doc:literal] $field:ident: $default:literal,)*) => {
+    ($(#[doc = $doc:literal] $field:ident $(($($alias:literal),+))?: $default:literal,)*) => {
         /// User-facing labels for the built-in skin and native window titles.
         #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -542,6 +590,7 @@ macro_rules! labels {
 #[cfg_attr(feature = "serde", serde(default))]
         pub struct DockSkinLabels {
             $(#[doc = $doc]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             pub $field: SharedString,)*
         }
 
@@ -558,8 +607,15 @@ macro_rules! labels {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
         pub struct DockSkinLabelsPatch {
             $(#[doc = $doc]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
             pub $field: Option<SharedString>,)*
+        }
+        impl DockSkinLabelsPatch {
+            /// Returns `true` when no label is overridden.
+            pub fn is_empty(&self) -> bool {
+                $(self.$field.is_none() &&)* true
+            }
         }
         impl DockSkinLabels {
             /// Replaces the specified labels, including empty strings.
@@ -590,9 +646,9 @@ labels! {
     /// Move a panel into a contained floating frame.
     float: "Float",
     /// Expand the current container to fill the docking area.
-    zoom: "Zoom",
+    zoom("maximize_panel", "zoom_container"): "Zoom",
     /// Restore the unzoomed layout.
-    unzoom: "Restore",
+    unzoom("restore_layout", "restore_container"): "Restore",
     /// Return a floating frame to the dock.
     dock_back: "Dock Back",
     /// Return a pop-out to the primary window.
@@ -602,7 +658,7 @@ labels! {
     /// Scroll the strip toward its last tab.
     scroll_forward: "More Tabs",
     /// Open the scrollable tab list.
-    tab_list: "All Tabs",
+    tab_list("list_tabs", "show_all_tabs"): "All Tabs",
     /// Open a collapsed drawer.
     open_drawer: "Open Drawer",
     /// Collapse an open drawer.
@@ -658,11 +714,30 @@ pub struct DockStyle {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct DockStylePatch {
     /// Color overrides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "DockThemePatch::is_empty")
+    )]
     pub theme: DockThemePatch,
     /// Geometry overrides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "DockChromeMetricsPatch::is_empty")
+    )]
     pub metrics: DockChromeMetricsPatch,
     /// Label overrides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "DockSkinLabelsPatch::is_empty")
+    )]
     pub labels: DockSkinLabelsPatch,
+}
+
+impl DockStylePatch {
+    /// Returns `true` when no style override is set.
+    pub fn is_empty(&self) -> bool {
+        self.theme.is_empty() && self.metrics.is_empty() && self.labels.is_empty()
+    }
 }
 
 impl DockStyle {
@@ -692,5 +767,11 @@ impl DockStyle {
         self.theme.apply_patch(&patch.theme);
         self.metrics.apply_patch(&patch.metrics);
         self.labels.apply_patch(&patch.labels);
+    }
+    /// Returns the style with the supplied overrides applied.
+    #[must_use]
+    pub fn with_patch(mut self, patch: &DockStylePatch) -> Self {
+        self.apply_patch(patch);
+        self
     }
 }

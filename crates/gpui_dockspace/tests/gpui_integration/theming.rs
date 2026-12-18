@@ -376,3 +376,189 @@ fn malformed_metrics_remain_finite_and_preserve_floating_content(cx: &mut TestAp
         );
     });
 }
+
+#[gpui::test]
+fn negative_and_extreme_title_heights_sanitize_while_zero_stays_headerless(
+    cx: &mut TestAppContext,
+) {
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A])).with_floating(
+        FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(B)),
+            rect(40.0, 40.0, 220.0, 140.0),
+        ),
+    )])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let defaults = gpui_dockspace::DockChromeMetrics::default();
+
+    work.update(|ws, _, cx| {
+        ws.customize_style(
+            |style| {
+                style.metrics.tab_bar_height = -12.0;
+                style.metrics.floating_title_height = -8.0;
+            },
+            cx,
+        );
+    });
+    work.frame();
+    work.read(|ws| {
+        assert_eq!(ws.metrics().tab_bar_height, defaults.tab_bar_height);
+        assert_eq!(
+            ws.metrics().floating_title_height,
+            defaults.floating_title_height
+        );
+    });
+
+    work.update(|ws, _, cx| {
+        ws.customize_style(
+            |style| {
+                style.metrics.floating_title_height = 512.0;
+            },
+            cx,
+        );
+    });
+    work.frame();
+    work.read(|ws| assert_eq!(ws.metrics().floating_title_height, 96.0));
+    assert!(work.layout().contained[0].content_bounds.height() > 0.0);
+
+    work.update(|ws, _, cx| {
+        ws.customize_style(
+            |style| {
+                style.metrics.floating_title_height = 0.0;
+            },
+            cx,
+        );
+    });
+    work.frame();
+    work.read(|ws| assert_eq!(ws.metrics().floating_title_height, 0.0));
+    assert_eq!(work.layout().contained[0].title_bounds.height(), 0.0);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn empty_patch_serializes_as_empty_object_and_accepts_label_aliases() {
+    use gpui_dockspace::DockStylePatch;
+
+    let empty = DockStylePatch::default();
+    assert!(empty.is_empty());
+    assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+    let patch: DockStylePatch = serde_json::from_str(
+        r#"{"labels":{"list_tabs":"Tabs List","maximize_panel":"Expand","restore_layout":"Reset"}}"#,
+    )
+    .unwrap();
+    assert!(!patch.is_empty());
+    let styled = DockStyle::dark().with_patch(&patch);
+    assert_eq!(styled.labels.tab_list.as_ref(), "Tabs List");
+    assert_eq!(styled.labels.zoom.as_ref(), "Expand");
+    assert_eq!(styled.labels.unzoom.as_ref(), "Reset");
+
+    let alt_patch: DockStylePatch = serde_json::from_str(
+        r#"{"labels":{"show_all_tabs":"Every Tab","zoom_container":"Fill","restore_container":"Back"}}"#,
+    )
+    .unwrap();
+    let alt = DockStyle::dark().with_patch(&alt_patch);
+    assert_eq!(alt.labels.tab_list.as_ref(), "Every Tab");
+    assert_eq!(alt.labels.zoom.as_ref(), "Fill");
+    assert_eq!(alt.labels.unzoom.as_ref(), "Back");
+}
+
+#[gpui::test]
+fn overflowing_bare_pane_clips_card_and_focus_border_to_pane_clip_bounds(cx: &mut TestAppContext) {
+    let split = DockNode::equal_split(Axis::Horizontal, [A, B].map(DockNode::pane)).unwrap();
+    let mut work = Fixture::new(cx, DockLayout::single(split), DockPolicy::default());
+    let card_color = gpui::Hsla::from(gpui::rgb(0x21_88_55));
+    let focus_color = gpui::Hsla::from(gpui::rgb(0xee_33_44));
+    let (_, state_a) = work.panel(A, "WideA");
+    state_a.min_width.set(180.0);
+    let (_, state_b) = work.panel(B, "WideB");
+    state_b.min_width.set(180.0);
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.config_mut().pane_gap = 20.0;
+        });
+        ws.customize_style(
+            |style| {
+                style.theme.surfaces.card = card_color;
+                style.theme.surfaces.focused_border = focus_color;
+            },
+            cx,
+        );
+    });
+    work.ui.simulate_resize(size(px(300.0), px(220.0)));
+    work.ui.update(|window, _| window.activate_window());
+    work.frame();
+
+    let second = work.layout().main.unwrap().panes[1];
+    assert!(
+        second.layout_bounds.width() > second.clip_bounds.width(),
+        "expected bare pane to overflow under PaneOverflowPolicy::Clip: second={second:?}"
+    );
+    work.click(center(second.clip_bounds));
+    work.frame();
+
+    let scale = work.ui.update(|window, _| window.scale_factor());
+    let clip_left = px(second.clip_bounds.x() as f32).scale(scale);
+    let clip_right = px(second.clip_bounds.max().x() as f32).scale(scale);
+    let eps = px(0.5).scale(scale);
+    work.ui.update(|window, _| {
+        let mut saw_card = false;
+        let mut saw_focus = false;
+        for quad in window.painted_quads() {
+            if quad.bounds.left() >= clip_left - px(2.0).scale(scale)
+                && quad.background == card_color.into()
+            {
+                saw_card = true;
+                assert!(
+                    quad.content_mask.bounds.left() >= clip_left - eps
+                        && quad.content_mask.bounds.right() <= clip_right + eps,
+                    "card decoration leaked past pane clip_bounds: mask={:?} clip=[{:?}, {:?}]",
+                    quad.content_mask.bounds,
+                    clip_left,
+                    clip_right
+                );
+            }
+            if quad.border_color == focus_color {
+                saw_focus = true;
+                assert!(
+                    quad.content_mask.bounds.left() >= clip_left - eps
+                        && quad.content_mask.bounds.right() <= clip_right + eps,
+                    "focus border leaked past pane clip_bounds: mask={:?} clip=[{:?}, {:?}]",
+                    quad.content_mask.bounds,
+                    clip_left,
+                    clip_right
+                );
+            }
+        }
+        assert!(saw_card, "expected bare-pane card decoration quad");
+        assert!(saw_focus, "expected bare-pane focus border quad");
+    });
+}
+
+#[gpui::test]
+fn floating_drag_grab_offset_respects_tall_floating_title_height(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    work.update(|ws, _, cx| {
+        ws.customize_style(
+            |style| {
+                style.metrics.tab_bar_height = 64.0;
+                style.metrics.floating_title_height = 64.0;
+            },
+            cx,
+        );
+    });
+    work.frame();
+
+    let tab = work.tab(A);
+    let start = point(tab.center().x, tab.top() + px(50.0));
+    let target = start + point(px(40.0), px(90.0));
+    work.press(start);
+    work.drag_to(target, Modifiers::shift());
+    let preview = work.layout().overlay.unwrap().floating_preview.unwrap();
+    let expected_top = f64::from(target.y) - 50.0;
+    assert!(
+        (preview.y() - expected_top).abs() < 2.0,
+        "expected grab offset near 50px (top ~{expected_top}), got preview={preview:?}"
+    );
+}

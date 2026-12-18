@@ -561,6 +561,7 @@ pub trait DockChromeSkin: 'static {
         badge: SharedString,
         style: &DockStyle,
     ) -> AnyElement {
+        let title_height = style.metrics.floating_title_height;
         div()
             .size_full()
             .overflow_hidden()
@@ -569,30 +570,35 @@ pub trait DockChromeSkin: 'static {
             .border_color(style.theme.overlays.floating_preview_border)
             .bg(style.theme.overlays.floating_preview_fill)
             .when(style.metrics.shadows_enabled, Styled::shadow_lg)
-            .child(
-                div()
-                    .h(px(style.metrics.floating_title_height))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .bg(style.theme.overlays.floating_preview_title_bg)
-                    .border_b_1()
-                    .border_color(style.theme.overlays.floating_preview_border.opacity(0.55))
-                    .text_size(px(12.0))
-                    .text_color(style.theme.overlays.floating_preview_title_ink)
-                    .child(DockIcon::Float.render(style.theme.overlays.floating_preview_badge_ink))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(style.theme.overlays.floating_preview_badge_bg)
-                            .text_color(style.theme.overlays.floating_preview_badge_ink)
-                            .text_size(px(10.0))
-                            .child(badge),
-                    ),
-            )
+            .when(title_height > 0.0, |el| {
+                el.child(
+                    div()
+                        .h(px(title_height))
+                        .max_h_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .bg(style.theme.overlays.floating_preview_title_bg)
+                        .border_b_1()
+                        .border_color(style.theme.overlays.floating_preview_border.opacity(0.55))
+                        .text_size(px(12.0))
+                        .text_color(style.theme.overlays.floating_preview_title_ink)
+                        .child(
+                            DockIcon::Float.render(style.theme.overlays.floating_preview_badge_ink),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(style.theme.overlays.floating_preview_badge_bg)
+                                .text_color(style.theme.overlays.floating_preview_badge_ink)
+                                .text_size(px(10.0))
+                                .child(badge),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

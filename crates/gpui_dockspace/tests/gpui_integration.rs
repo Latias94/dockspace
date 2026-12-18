@@ -73,6 +73,7 @@ struct PanelState {
     activations: Cell<usize>,
     toolbar_scrolls: Cell<usize>,
     has_toolbar: Cell<bool>,
+    min_width: Cell<f64>,
 }
 
 struct Panel {
@@ -225,6 +226,16 @@ impl DockPanel for Panel {
     }
     fn zoomable(&self, _: &App) -> bool {
         !self.state.zoom_disabled.get()
+    }
+    fn sizing(&self, _: &App) -> dockspace::PaneSizing {
+        if self.state.min_width.get() > 0.0 {
+            dockspace::PaneSizing::builder()
+                .min_width(self.state.min_width.get())
+                .build()
+                .unwrap()
+        } else {
+            dockspace::PaneSizing::default()
+        }
     }
 
     fn context_menu_actions(&self, cx: &App) -> Vec<PanelMenuItem> {

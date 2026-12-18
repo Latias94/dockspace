@@ -1,7 +1,7 @@
 use dockspace::SurfaceId;
 use gpui::{
     AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window, WindowId, div, px,
+    Styled as _, Subscription, Window, WindowId, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::element::DockspaceElement;
@@ -212,13 +212,15 @@ impl Render for ProvisionalDragView {
                 .rounded(px(style.metrics.floating_radius))
                 .p(px(1.0))
                 .bg(style.theme.floating.bg)
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(style.metrics.floating_title_height))
-                        .flex_none()
-                        .child(skin.render_title_bar(title, true, direction, px(0.0), &style)),
-                )
+                .when(style.metrics.floating_title_height > 0.0, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(style.metrics.floating_title_height))
+                            .flex_none()
+                            .child(skin.render_title_bar(title, true, direction, px(0.0), &style)),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
