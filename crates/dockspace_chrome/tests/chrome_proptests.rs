@@ -2,8 +2,8 @@
 
 use dockspace::{ItemId, LayoutDirection, LogicalPoint, LogicalRect, TabKey, TabMemberInfo};
 use dockspace_chrome::{
-    HeaderActionId, HeaderActionSlot, SolvedPopupMenu, SolvedTabStrip, TabStripConfig,
-    TabStripDropHit, TabStripHit, effective_close_inset,
+    ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedPopupMenu, SolvedTabStrip,
+    TabStripConfig, TabStripDropHit, TabStripHit, effective_close_inset, solve_content_slots,
 };
 use proptest::prelude::*;
 
@@ -42,7 +42,7 @@ fn lone_pop_out_tab_keeps_its_body_and_close_hit_targets_after_shrink() {
             let tab = &strip.tabs[0];
             assert_eq!(tab.ordinal, 1);
             let close = tab
-                .close_bounds
+                .close_bounds()
                 .expect("the tab must remain closeable without scrolling");
             let body_x = if direction == LayoutDirection::Ltr {
                 tab.visible_bounds.x() + 2.0
@@ -62,7 +62,41 @@ fn lone_pop_out_tab_keeps_its_body_and_close_hit_targets_after_shrink() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #[test]
+    fn slot_layout_is_disjoint_mirrored_and_independent_of_clipping(
+        width in 0u16..1024,
+        sizes in prop::array::uniform8(0u16..160),
+        clip_start in 0u16..1024,
+        clip_width in 0u16..1024,
+    ) {
+        // Binary fractions make exact mirror assertions possible without an epsilon.
+        let [before,after,icon,gap,badge,space,button,inset] = sizes.map(|v| f64::from(v)*0.25);
+        let full = LogicalRect::new(-17.5, 10.0, f64::from(width)*0.25, 24.0).unwrap();
+        let clip = LogicalRect::new(full.x()+f64::from(clip_start)*0.25, 11.0, f64::from(clip_width)*0.25, 20.0).unwrap();
+        let mirror = |r:LogicalRect| LogicalRect::new(full.x()+full.max().x()-r.max().x(),r.y(),r.width(),r.height()).unwrap();
+        let spec = ContentSlotSpec::default().with_padding(before,after).with_leading(icon,gap)
+            .with_status(badge,space).with_trailing(button,inset);
+        let solve = |clip,dir| {
+            let slots = solve_content_slots(full,clip,dir,spec);
+            [slots.leading,Some(slots.text),slots.status,slots.trailing]
+        };
+        let ltr=solve(clip,LayoutDirection::Ltr);
+        let rtl=solve(mirror(clip),LayoutDirection::Rtl);
+        let original=solve(full,LayoutDirection::Ltr);
+        for (i, slot) in ltr.iter().enumerate() {
+            prop_assert_eq!(slot.map(|s|s.layout_bounds), original[i].map(|s|s.layout_bounds));
+            prop_assert_eq!(slot.map(|s|mirror(s.layout_bounds)), rtl[i].map(|s|s.layout_bounds));
+            prop_assert_eq!(slot.and_then(|s|s.visible_bounds.map(mirror)),rtl[i].and_then(|s|s.visible_bounds));
+            if let Some(slot)=slot {
+                let layout=slot.layout_bounds;
+                prop_assert_eq!(layout,layout.clamp_to(full));
+                prop_assert_eq!(slot.visible_bounds,layout.intersect(clip));
+                for other in ltr[..i].iter().flatten() {
+                    prop_assert_eq!(layout.intersect(other.layout_bounds),None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn tab_strip_geometry_controls_and_hit_testing_stay_in_bounds_and_consistent(
@@ -149,12 +183,12 @@ proptest! {
                 };
                 LogicalRect::new(x, header.y(), config.close_button_extent, header.height()).unwrap()
             }).and_then(|close| close.intersect(tab.visible_bounds));
-            prop_assert_eq!(tab.trailing_slot_bounds, expected_slot);
+            prop_assert_eq!(tab.trailing_slot_bounds(), expected_slot);
             if let Some(slot) = expected_slot {
-                prop_assert_eq!(slot.intersect(tab.text_layout_bounds), None);
+                prop_assert_eq!(slot.intersect(tab.text_layout_bounds()), None);
             }
             let expected_close = expected_slot.filter(|_| closable[tab.ordinal]);
-            prop_assert_eq!(tab.close_bounds, expected_close);
+            prop_assert_eq!(tab.close_bounds(), expected_close);
 
             // Probe the half-open close interval and its adjacent body cells, including clipping.
             let visible = tab.visible_bounds;
@@ -195,6 +229,7 @@ proptest! {
                 start += width + config.spacing;
             }
         }
+        let ordinals: Vec<_> = midpoints.iter().map(|&(i,_)|i).collect();
         for step in 0..=16 {
             let x = header.x() + header.width() * f64::from(step) / 16.0;
             let pt = LogicalPoint::new(x, header.center().y()).expect("point");
@@ -207,6 +242,7 @@ proptest! {
             let expected = midpoints.iter()
                 .find(|&&(_, midpoint)| midpoint > unscrolled_x)
                 .map_or(members.len(), |&(ordinal, _)| ordinal);
+            prop_assert_eq!(strip.drop_index_at(pt), dockspace::resolve_tab_gap_index(members.len(), &ordinals, &midpoints, unscrolled_x));
             prop_assert_eq!(strip.drop_index_at(pt), expected, "wrong full-member gap at {:?}", pt);
         }
     }

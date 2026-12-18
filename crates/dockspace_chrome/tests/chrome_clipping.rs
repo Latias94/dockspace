@@ -45,8 +45,8 @@ fn assert_scrolled_label_clipping(direction: LayoutDirection) {
     let partially_clipped = solve(40.0);
     let tab = &partially_clipped.tabs[0];
     assert_eq!(
-        Some(tab.text_bounds),
-        tab.text_layout_bounds.intersect(tab.visible_bounds)
+        Some(tab.text_bounds()),
+        tab.text_layout_bounds().intersect(tab.visible_bounds)
     );
 
     // Only the first tab's trailing edge and the second tab's leading padding are visible.
@@ -57,8 +57,8 @@ fn assert_scrolled_label_clipping(direction: LayoutDirection) {
         LayoutDirection::Rtl => [(-4.0, -24.0), (-86.0, -40.0)],
     };
     for (tab, (layout_x, clip_x)) in fully_clipped.tabs.iter().zip(expected) {
-        assert_eq!(tab.text_layout_bounds, rect(layout_x, 16.0, 42.0, 24.0));
-        assert_eq!(tab.text_bounds, rect(clip_x, 16.0, 0.0, 24.0));
+        assert_eq!(tab.text_layout_bounds(), rect(layout_x, 16.0, 42.0, 24.0));
+        assert_eq!(tab.text_bounds(), rect(clip_x, 16.0, 0.0, 24.0));
     }
 }
 
@@ -255,10 +255,10 @@ fn compact_label_ends_at_or_before_the_reserved_slot_in_both_directions() {
                     |_| 100.0,
                 );
                 let tab = &strip.tabs[0];
-                let slot = tab.trailing_slot_bounds.unwrap();
-                assert_eq!(tab.close_bounds, closable.then_some(slot));
-                assert!(tab.text_layout_bounds.width() > 0.0);
-                assert_eq!(tab.text_layout_bounds.intersect(slot), None);
+                let slot = tab.trailing_slot_bounds().unwrap();
+                assert_eq!(tab.close_bounds(), closable.then_some(slot));
+                assert!(tab.text_layout_bounds().width() > 0.0);
+                assert_eq!(tab.text_layout_bounds().intersect(slot), None);
                 let actual = match direction {
                     LayoutDirection::Ltr => tab.full_bounds.max().x() - slot.max().x(),
                     LayoutDirection::Rtl => slot.x() - tab.full_bounds.x(),
@@ -301,8 +301,8 @@ fn wide_cjk_label_never_uses_the_visible_close_slot_as_text() {
         let width = solve(0.0).tabs[0].full_bounds.width();
         let clipped = solve(width - 10.0);
         let tab = &clipped.tabs[0];
-        assert_eq!(tab.text_bounds.width().to_bits(), 0.0_f64.to_bits());
-        assert!(tab.close_bounds.is_some());
+        assert_eq!(tab.text_bounds().width().to_bits(), 0.0_f64.to_bits());
+        assert!(tab.close_bounds().is_some());
     }
 }
 
@@ -323,8 +323,8 @@ fn narrow_tab_keeps_an_empty_clip_when_no_label_space_fits() {
             let tab = &strip.tabs[0];
             assert_eq!(tab.visible_bounds, header);
             let empty = rect(x, 16.0, 0.0, 24.0);
-            assert_eq!(tab.text_bounds, empty);
-            assert_eq!(tab.text_layout_bounds, empty);
+            assert_eq!(tab.text_bounds(), empty);
+            assert_eq!(tab.text_layout_bounds(), empty);
         }
     }
 }
