@@ -208,7 +208,7 @@ fn drag_feedback_distinguishes_own_chrome_policy_foreign_and_outside(cx: &mut Te
 struct DividerProbe(Rc<RefCell<Vec<Bounds<Pixels>>>>);
 
 impl DockChromeSkin for DividerProbe {
-    fn render_splitter(&self, _: Axis, _: bool, _: bool, _: DockTheme) -> AnyElement {
+    fn render_splitter(&self, _: Axis, _: bool, _: bool, _: &DockStyle) -> AnyElement {
         let paints = self.0.clone();
         canvas(
             |_, _, _| (),
@@ -266,6 +266,7 @@ fn compact_close_control_stays_centered_in_the_solved_slot(cx: &mut TestAppConte
         ..TabStripConfig::default()
     };
     let probe = ChromeProbe(Rc::default(), config);
+    work.update(|ws, _, cx| ws.customize_style(|style| style.metrics.tab_strip = probe.1, cx));
     work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
     for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
         work.update(|ws, _, cx| ws.set_direction(direction, cx));

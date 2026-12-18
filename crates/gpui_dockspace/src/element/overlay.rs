@@ -3,13 +3,9 @@ use dockspace::{
     LogicalRect, NodeId, SolvedOverlay, SurfaceHitOwner, SurfaceLayout, TabGapIndicator, TabKey,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    TextRun, div, px,
-};
+use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
 
 use super::{LayerHit, Painter, one_line};
-use crate::DockIcon;
 
 impl Painter<'_> {
     pub(super) fn layer_overlays(
@@ -23,7 +19,7 @@ impl Painter<'_> {
         };
         let targeted = overlay.target_owner == Some(owner);
         if let Some(preview) = overlay.drop_preview.filter(|_| targeted) {
-            self.draw(self.skin.render_drop_preview(self.theme), preview, clip);
+            self.draw(self.skin.render_drop_preview(&self.style), preview, clip);
         }
         for cluster in &overlay.guide_clusters {
             if super::root_layer(layout, cluster.root).0 != owner {
@@ -53,7 +49,7 @@ impl Painter<'_> {
             return;
         };
         let plane = layout.padded_bounds;
-        let theme = self.theme;
+
         let ws = self.workspace.read(self.cx);
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
@@ -64,9 +60,9 @@ impl Painter<'_> {
             let frame = self.skin.render_floating_preview(
                 title
                     .clone()
-                    .unwrap_or_else(|| self.labels.floating.clone()),
-                self.labels.float.clone(),
-                theme,
+                    .unwrap_or_else(|| self.style.labels.floating.clone()),
+                self.style.labels.float.clone(),
+                &self.style,
             );
             self.draw(frame, bounds, plane);
         }
@@ -86,9 +82,9 @@ impl Painter<'_> {
                 None => !overlay.drop_allowed,
             };
             let label = if invalid {
-                Some(self.labels.drop_not_allowed.clone())
+                Some(self.style.labels.drop_not_allowed.clone())
             } else if dragging_group {
-                Some(self.labels.group.clone())
+                Some(self.style.labels.group.clone())
             } else {
                 title
             };
@@ -101,10 +97,10 @@ impl Painter<'_> {
                     }))
                 .then(|| {
                     match (docking_with_shift, modifiers.shift) {
-                        (false, false) => &self.labels.float_hint,
-                        (false, true) => &self.labels.float,
-                        (true, false) => &self.labels.dock_hint,
-                        (true, true) => &self.labels.release_shift_to_float_hint,
+                        (false, false) => &self.style.labels.float_hint,
+                        (false, true) => &self.style.labels.float,
+                        (true, false) => &self.style.labels.dock_hint,
+                        (true, true) => &self.style.labels.release_shift_to_float_hint,
                     }
                     .clone()
                 });
@@ -120,7 +116,8 @@ impl Painter<'_> {
         owner: SurfaceHitOwner,
         blockers: &[LogicalRect],
     ) {
-        let theme = self.theme;
+        let style = self.style.clone();
+        let theme = &style.theme.overlays;
         let buttons = || {
             cluster.buttons.iter().filter(|button| {
                 !blockers
@@ -134,11 +131,11 @@ impl Painter<'_> {
             self.draw(
                 div()
                     .size_full()
-                    .rounded_lg()
+                    .rounded(px(style.metrics.guide_radius))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.chrome.opacity(0.95))
-                    .shadow_lg()
+                    .border_color(theme.compass_plate_border)
+                    .bg(theme.compass_plate_bg)
+                    .when(style.metrics.shadows_enabled, gpui::Styled::shadow_lg)
                     .into_any_element(),
                 plate,
                 clip,
@@ -151,7 +148,7 @@ impl Painter<'_> {
                 self.frame.guides.push(LayerHit { bounds, owner });
             }
             self.draw(
-                self.skin.render_drop_guide(button, cluster.scope, theme),
+                self.skin.render_drop_guide(button, cluster.scope, &style),
                 button.bounds,
                 clip,
             );
@@ -246,11 +243,12 @@ impl Painter<'_> {
                 },
                 |tab| edge(tab.visible_bounds, false),
             );
-        let theme = self.theme;
+        let style = self.style.clone();
+        let theme = &style.theme.overlays;
         self.draw(
             div()
                 .size_full()
-                .bg(theme.accent.opacity(0.08))
+                .bg(theme.tab_header_wash)
                 .into_any_element(),
             viewport,
             clip,
@@ -268,7 +266,7 @@ impl Painter<'_> {
                     .left_0()
                     .size(px(6.0))
                     .rounded_full()
-                    .bg(theme.accent)
+                    .bg(theme.tab_caret)
             };
             self.draw(
                 div()
@@ -281,7 +279,7 @@ impl Painter<'_> {
                             .bottom_1()
                             .left(px(2.0))
                             .w(px(2.0))
-                            .bg(theme.accent),
+                            .bg(theme.tab_caret),
                     )
                     .child(cap().top_0())
                     .child(cap().bottom_0())
@@ -300,8 +298,13 @@ impl Painter<'_> {
         hint: Option<SharedString>,
         invalid: bool,
     ) {
-        let theme = self.theme;
-        let color = if invalid { theme.danger } else { theme.text };
+        let style = self.style.clone();
+        let theme = &style.theme.overlays;
+        let color = if invalid {
+            theme.rejected_ink
+        } else {
+            theme.drag_pill_ink
+        };
         let label = one_line(label);
         let hint = hint.map(one_line);
         let font = self.window.text_style().font();
@@ -348,38 +351,10 @@ impl Painter<'_> {
         ) else {
             return;
         };
-        let pill = div()
-            .size_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .overflow_hidden()
-            .rounded_full()
-            .border_1()
-            .shadow_md()
-            .border_color(if invalid {
-                color.opacity(0.6)
-            } else {
-                theme.border
-            })
-            .bg(theme.chrome.opacity(0.98))
-            .text_color(color)
-            .text_size(font_size)
-            .when(invalid, |el| {
-                el.debug_selector(|| "dock-drop-rejected".into())
-                    .child(DockIcon::Ban.render(color))
-            })
-            .child(div().min_w_0().truncate().child(label))
-            .when_some(hint, |el, hint| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .text_color(theme.muted)
-                        .child(format!("·  {hint}")),
-                )
-            });
-        self.draw(pill.into_any_element(), bounds, plane);
+        let pill = self
+            .skin
+            .render_drag_pill(label, hint, invalid, &self.style);
+        self.draw(pill, bounds, plane);
     }
 }
 

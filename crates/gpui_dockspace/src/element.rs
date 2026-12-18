@@ -9,7 +9,8 @@ use dockspace::{
     TabKey, TabMemberInfo,
 };
 use dockspace_chrome::{
-    SolvedTabItem, SolvedTabStrip, TabStripDropHit, TabStripHit, effective_close_inset,
+    HeaderActionId, HeaderActionSlot, SolvedTabItem, SolvedTabStrip, TabStripDropHit, TabStripHit,
+    effective_close_inset,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -26,8 +27,9 @@ use crate::multiview_bridge::Stamp;
 use crate::skin::edge_icon;
 use crate::workspace::{ResizeControl, ResizeHover, TabPress, TabPressPart, TabTarget, tab_scope};
 use crate::{
-    DockChromeSkin, DockHint, DockIcon, DockSkinLabels, DockTheme, DockWorkspace,
-    EdgeDockStripContext, TabChrome,
+    ContainerFrameKind, DockChromeSkin, DockHint, DockIcon, DockSkinLabels, DockStyle,
+    DockWorkspace, EdgeDockStripContext, ResolvedMetrics, TabChrome, TabIndicatorPlacement,
+    TabIndicatorScope,
 };
 
 mod menu;
@@ -232,6 +234,7 @@ enum Action {
     DockBack(Option<FloatingId>),
     ToggleZoom(NodeId),
     Unzoom,
+    Scroll(NodeId, f64, f64),
     Drawer(DockSide),
     DrawerMode(DockSide),
     Menu(MenuKind, LogicalRect),
@@ -288,6 +291,9 @@ impl Action {
             Self::ToggleZoom(node) => ws.toggle_zoom(stamp.surface, node, cx),
             Self::Unzoom => {
                 let _ = ws.edit(cx, |core| core.unzoom(stamp.surface));
+            }
+            Self::Scroll(node, delta, limit) => {
+                ws.scroll_tabs(node, delta, limit, cx);
             }
             Self::Drawer(side) => ws.move_over_drawer(stamp.surface, side, cx),
             Self::DrawerMode(side) => {
@@ -353,8 +359,9 @@ struct Painter<'a> {
     painting: Painting,
     frame: FrameGeometry,
     skin: Rc<dyn DockChromeSkin>,
-    theme: DockTheme,
-    labels: DockSkinLabels,
+    style: Rc<DockStyle>,
+    focused_node: Option<NodeId>,
+    focused_item: Option<ItemId>,
     direction: LayoutDirection,
 }
 
@@ -415,15 +422,17 @@ impl Painter<'_> {
         self.painting.tab_targets.push((target, hitbox));
     }
 
+    fn fill(&mut self, color: gpui::Hsla, bounds: LogicalRect, clip: LogicalRect) {
+        if color.a > 0.0 {
+            self.draw(div().size_full().bg(color).into_any_element(), bounds, clip);
+        }
+    }
+
     fn compose(&mut self, layout: &SurfaceLayout) {
         let plane = layout.bounds;
         // Each layer's drop hitbox goes behind its own panes as well as layers drawn above it.
         let dragging = self.workspace.read(self.cx).core.active_drag_source();
-        self.draw(
-            div().size_full().bg(self.theme.surface).into_any_element(),
-            plane,
-            plane,
-        );
+        self.fill(self.style.theme.surfaces.backdrop, plane, plane);
         self.drop_plane(plane, SurfaceHitOwner::Main, HitboxBehavior::Normal);
         for dock in visible_drawers(layout, dragging, false) {
             self.drawer(dock, layout);
@@ -437,12 +446,18 @@ impl Painter<'_> {
                 layout.overlay.as_ref(),
             );
         } else {
-            self.draw(
-                self.skin
-                    .render_hint(DockHint::EmptySurface, &self.labels, self.theme),
+            self.fill(
+                self.style.theme.surfaces.empty_surface,
                 layout.main_bounds,
                 plane,
             );
+            if !self.style.labels.empty_surface.is_empty() {
+                self.draw(
+                    self.skin.render_hint(DockHint::EmptySurface, &self.style),
+                    layout.main_bounds,
+                    plane,
+                );
+            }
         }
         self.layer_overlays(layout, SurfaceHitOwner::Main, layout.main_bounds);
         for dock in visible_drawers(layout, dragging, true) {
@@ -462,7 +477,7 @@ impl Painter<'_> {
             if ws.is_pop_out(self.stamp.surface) {
                 buttons.push((
                     DockIcon::DockBack,
-                    self.labels.dock_back_to_main.clone(),
+                    self.style.labels.dock_back_to_main.clone(),
                     ws.core.can_dock_back(self.stamp.surface).is_ok(),
                     Action::DockBack(None),
                 ));
@@ -470,12 +485,17 @@ impl Painter<'_> {
             if layout.zoomed.is_some() {
                 buttons.push((
                     DockIcon::Minimize,
-                    self.labels.unzoom.clone(),
+                    self.style.labels.unzoom.clone(),
                     true,
                     Action::Unzoom,
                 ));
             }
-            if let Ok(rect) = LogicalRect::new(0.0, 0.0, plane.width(), 32.0) {
+            if let Ok(rect) = LogicalRect::new(
+                0.0,
+                0.0,
+                plane.width(),
+                f64::from(self.style.metrics.tab_bar_height),
+            ) {
                 self.header_controls(
                     rect,
                     plane,
@@ -509,22 +529,30 @@ impl Painter<'_> {
         let config = self.workspace.read(self.cx).core.config();
         let cards = config.pane_gap > config.splitter_thickness;
         for tabs in &tree.tabs {
-            let clip = if cards {
+            let empty = tabs.is_central && tabs.selected.is_none();
+            let clip = if empty {
+                self.fill(
+                    self.style.theme.surfaces.empty_central,
+                    tabs.content_bounds,
+                    clip,
+                );
+                if !self.style.labels.empty_central.is_empty() {
+                    self.draw(
+                        self.skin.render_hint(DockHint::EmptyCentral, &self.style),
+                        tabs.content_bounds,
+                        clip,
+                    );
+                }
+                clip
+            } else if cards {
                 self.card(tabs.bounds, clip, false)
             } else {
                 clip
             };
-            if tabs.is_central && tabs.selected.is_none() {
-                self.draw(
-                    self.skin
-                        .render_hint(DockHint::EmptyCentral, &self.labels, self.theme),
-                    tabs.content_bounds,
-                    clip,
-                );
-            }
             self.tabs(tabs, clip, owner, drawer, overlay);
         }
         for pane in &tree.panes {
+            let outer_clip = clip;
             let clip = if cards {
                 if let Some(tabs) = tree
                     .tabs
@@ -546,20 +574,26 @@ impl Painter<'_> {
             }
             let ws = self.workspace.read(self.cx);
             let element = if ws.windows.reserves_panel(pane.item) {
-                self.skin
-                    .render_hint(DockHint::DraggingOut, &self.labels, self.theme)
+                self.skin.render_hint(DockHint::DraggingOut, &self.style)
             } else if let Some(panel) = ws.panel(pane.item) {
                 self.frame.mounted.insert(pane.item);
                 panel.view().into_any_element()
             } else {
                 self.skin
-                    .render_hint(DockHint::MissingPanel(pane.item), &self.labels, self.theme)
+                    .render_hint(DockHint::MissingPanel(pane.item), &self.style)
             };
+            if !cards {
+                self.draw(
+                    self.skin
+                        .render_container_frame(ContainerFrameKind::Docked, &self.style),
+                    pane.layout_bounds,
+                    clip,
+                );
+            }
             self.draw(
                 div()
                     .size_full()
                     .overflow_hidden()
-                    .bg(self.theme.surface)
                     .child(element)
                     .into_any_element(),
                 pane.layout_bounds,
@@ -579,8 +613,28 @@ impl Painter<'_> {
                         .map(|tabs| tabs.node)
                 })
                 .unwrap_or(pane.node);
+            if pane.tabs_node.is_none()
+                && self.style.metrics.show_headerless_focus_border
+                && self
+                    .focused_item
+                    .map_or(self.focused_node == Some(pane.node), |item| {
+                        item == pane.item
+                    })
+            {
+                self.focus_border(pane.layout_bounds, outer_clip, cards);
+            }
             let hitbox = self.hitbox(clip, HitboxBehavior::Normal);
             self.painting.panes.push((focus_node, pane.item, hitbox));
+        }
+        for tabs in &tree.tabs {
+            let show = if tabs.header_bounds.is_none() {
+                self.style.metrics.show_headerless_focus_border
+            } else {
+                self.style.metrics.show_docked_focus_border
+            };
+            if show && self.focused_node == Some(tabs.node) {
+                self.focus_border(tabs.bounds, clip, cards);
+            }
         }
         for splitter in &tree.splitters {
             if splitter.operable
@@ -600,9 +654,19 @@ impl Painter<'_> {
             {
                 self.draw(
                     self.skin
-                        .render_splitter(splitter.axis, hovered, active, self.theme),
+                        .render_splitter(splitter.axis, false, false, &self.style),
                     line,
                     visible,
+                );
+            }
+            if (hovered || active)
+                && let Some(hit) = splitter.hit_bounds.intersect(clip)
+            {
+                self.draw(
+                    self.skin
+                        .render_splitter(splitter.axis, hovered, active, &self.style),
+                    splitter.hit_bounds,
+                    hit,
                 );
             }
         }
@@ -626,7 +690,7 @@ impl Painter<'_> {
                     if let Ok(marker) =
                         LogicalRect::new(center.x() - 6.0, center.y() - 6.0, 12.0, 12.0)
                     {
-                        self.draw(self.skin.render_junction(active, self.theme), marker, clip);
+                        self.draw(self.skin.render_junction(active, &self.style), marker, clip);
                     }
                 }
             }
@@ -655,7 +719,7 @@ impl Painter<'_> {
                 .map(|panel| panel.title(self.cx))
                 .collect();
             let tooltip = if panel_titles.is_empty() {
-                self.labels.open_drawer.clone()
+                self.style.labels.open_drawer.clone()
             } else {
                 panel_titles
                     .iter()
@@ -670,7 +734,7 @@ impl Painter<'_> {
                     panel_titles: &panel_titles,
                     direction: self.direction,
                 },
-                self.theme,
+                &self.style,
             );
             let strip_button = self.button(
                 format!("drawer-{:?}", dock.side).into(),
@@ -695,7 +759,7 @@ impl Painter<'_> {
                 let hovered = ws.resize_hovered(self.stamp, &ResizeHover::EdgeDock(dock.side));
                 self.draw(
                     self.skin
-                        .render_edge_dock_handle(dock, hovered, active, self.theme),
+                        .render_edge_dock_handle(dock, hovered, active, &self.style),
                     handle,
                     handle,
                 );
@@ -752,10 +816,10 @@ impl Painter<'_> {
             div()
                 .size_full()
                 .rounded_full()
-                .bg(self.theme.chrome)
+                .bg(self.style.theme.drawers.mode_pill_bg)
                 .border_1()
-                .border_color(self.theme.border)
-                .child(self.skin.render_control(icon, enabled, self.theme))
+                .border_color(self.style.theme.drawers.mode_pill_border)
+                .child(self.skin.render_control(icon, enabled, &self.style))
                 .into_any_element(),
             enabled,
             action,
@@ -763,18 +827,29 @@ impl Painter<'_> {
         self.draw(button, rect, clip);
     }
 
-    // GPUI's content masks are rectangular. Keep panel backgrounds inside the
-    // rounded rim without changing the panel's layout or splitter hit geometry.
-    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect, elevated: bool) -> LogicalRect {
+    fn focus_border(&mut self, bounds: LogicalRect, clip: LogicalRect, cards: bool) {
+        let metrics = &self.style.metrics;
+        let radius = if cards {
+            metrics.card_radius
+        } else {
+            metrics.container_radius
+        };
+        let radius = ResolvedMetrics::radius(radius, bounds);
         self.draw(
-            div()
-                .size_full()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(self.theme.border)
-                .bg(self.theme.surface)
-                .when(elevated, gpui::Styled::shadow_lg)
-                .into_any_element(),
+            self.skin.render_focus_border(px(radius), &self.style),
+            bounds,
+            clip,
+        );
+    }
+
+    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect, elevated: bool) -> LogicalRect {
+        let kind = if elevated {
+            ContainerFrameKind::Island
+        } else {
+            ContainerFrameKind::Card
+        };
+        self.draw(
+            self.skin.render_container_frame(kind, &self.style),
             bounds,
             clip,
         );
@@ -794,7 +869,7 @@ impl Painter<'_> {
             HitboxBehavior::BlockMouse,
         );
         self.draw(
-            self.skin.render_floating_frame(floating, self.theme),
+            self.skin.render_floating_frame(floating, &self.style),
             floating.outer_bounds,
             plane,
         );
@@ -805,7 +880,7 @@ impl Painter<'_> {
             |title| title.clone().into(),
         );
         if let Some(header) = floating.title_bounds.intersect(clip) {
-            let mut buttons = floating_controls(ws, floating, &self.labels, self.cx).to_vec();
+            let mut buttons = floating_controls(ws, floating, &self.style.labels, self.cx).to_vec();
             let panel = floating_panel(floating);
             let mut dirty = panel.is_some_and(|(_, key)| ws.tab_is_dirty(key, self.cx));
             let count = buttons.len() + usize::from(panel.is_some()) + usize::from(dirty);
@@ -822,14 +897,14 @@ impl Painter<'_> {
                     0,
                     (
                         DockIcon::Ellipsis,
-                        self.labels.panel_actions.clone(),
+                        self.style.labels.panel_actions.clone(),
                         true,
                         Action::Menu(kind, header),
                     ),
                 );
             }
             let status = dirty
-                .then(|| dirty_dot(self.theme))
+                .then(|| dirty_dot(&self.style))
                 .into_iter()
                 .collect::<Vec<_>>();
             let grip = self.header_content(header, buttons.len() + status.len());
@@ -839,7 +914,7 @@ impl Painter<'_> {
                     floating.is_frontmost,
                     self.direction,
                     px((header.width() - grip.width()) as f32),
-                    self.theme,
+                    &self.style,
                 ),
                 header,
                 header,
@@ -871,8 +946,12 @@ impl Painter<'_> {
                 &format!("floating-{}", floating.id.get()),
             );
         }
-        let bottom =
-            floating.outer_bounds.max().y() - f64::from(self.skin.floating_corner_radius());
+        let radius =
+            ResolvedMetrics::radius(self.style.metrics.floating_radius, floating.outer_bounds);
+        let rim = floating.outer_bounds.max().y() - floating.content_bounds.max().y();
+        let inset = ResolvedMetrics::inner(radius, rim as f32);
+        let bottom = floating.content_bounds.max().y()
+            - f64::from(inset).min(floating.content_bounds.height() * 0.5);
         let body_clip = LogicalRect::new(
             clip.x(),
             clip.y(),
@@ -896,7 +975,7 @@ impl Painter<'_> {
             .max(0.0) as f32);
         if let Some(border) = self
             .skin
-            .render_floating_border(floating, border_width, self.theme)
+            .render_floating_border(floating, border_width, &self.style)
         {
             self.draw(border, floating.outer_bounds, plane);
         }
@@ -988,9 +1067,9 @@ fn drawer_mode_control(
         .edge_dock_mode(surface, dock.side)
         .unwrap_or(dock.mode);
     let (icon, label) = if committed == dockspace::EdgeDockMode::Island {
-        (DockIcon::DockBack, ws.labels.dock_drawer.clone())
+        (DockIcon::DockBack, ws.labels().dock_drawer.clone())
     } else {
-        (DockIcon::Float, ws.labels.island_drawer.clone())
+        (DockIcon::Float, ws.labels().island_drawer.clone())
     };
     Some((icon, label, true, Action::DrawerMode(dock.side)))
 }
@@ -1042,19 +1121,19 @@ fn floating_controls(
     ]
 }
 
-fn dirty_dot(theme: DockTheme) -> AnyElement {
+fn dirty_dot(style: &DockStyle) -> AnyElement {
     div()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(DockIcon::DirtyDot.render(theme.warning))
+        .child(DockIcon::DirtyDot.render(style.theme.tabs.dirty_dot))
         .into_any_element()
 }
 
 struct Tip {
     label: SharedString,
-    theme: DockTheme,
+    style: Rc<DockStyle>,
 }
 
 impl Render for Tip {
@@ -1063,14 +1142,49 @@ impl Render for Tip {
             .debug_selector(|| self.label.to_string())
             .px_2()
             .py_1()
-            .rounded_md()
-            .bg(self.theme.chrome)
+            .rounded(px(self.style.metrics.popup_radius))
+            .bg(self.style.theme.popups.tooltip_bg)
             .border_1()
-            .border_color(self.theme.border)
-            .text_color(self.theme.text)
+            .border_color(self.style.theme.popups.tooltip_border)
+            .text_color(self.style.theme.popups.tooltip_ink)
             .text_size(px(12.0))
             .child(self.label.clone())
     }
+}
+
+fn indicator_rect(
+    metrics: &crate::DockChromeMetrics,
+    bounds: LogicalRect,
+    visible: LogicalRect,
+) -> Option<LogicalRect> {
+    let inset = f64::from(metrics.tab_indicator_inset_x);
+    let height = f64::from(metrics.tab_indicator_thickness).min(bounds.height());
+    let top = match metrics.tab_indicator_placement {
+        TabIndicatorPlacement::None => return None,
+        TabIndicatorPlacement::Top => bounds.y(),
+        TabIndicatorPlacement::Bottom => bounds.max().y() - height,
+    };
+    LogicalRect::new(
+        bounds.x() + inset,
+        top,
+        bounds.width() - 2.0 * inset,
+        height,
+    )
+    .ok()?
+    .intersect(visible)
+}
+
+fn control_bounds(bounds: LogicalRect, clip: LogicalRect) -> Option<(LogicalRect, LogicalRect)> {
+    let inset_x = 1.0_f64.min(bounds.width() * 0.2);
+    let inset_y = 3.0_f64.min(bounds.height() * 0.2);
+    let rect = LogicalRect::new(
+        bounds.x() + inset_x,
+        bounds.y() + inset_y,
+        bounds.width() - 2.0 * inset_x,
+        bounds.height() - 2.0 * inset_y,
+    )
+    .ok()?;
+    Some((rect, rect.intersect(clip)?))
 }
 
 type Control = (DockIcon, SharedString, bool, Action);
@@ -1133,9 +1247,9 @@ impl Painter<'_> {
         let Some(header_clip) = header.intersect(clip) else {
             return;
         };
-        self.draw(self.skin.render_tab_bar(self.theme), header, header_clip);
+        self.draw(self.skin.render_tab_bar(&self.style), header, header_clip);
         let ws = self.workspace.read(self.cx);
-        let focused = ws.focused_node(self.stamp.surface) == Some(tabs.node);
+        let focused = self.focused_node == Some(tabs.node);
         let hovered = ws.hovered_tab(self.stamp);
         let source = ws.core.active_drag_source();
         let active = tabs
@@ -1146,7 +1260,7 @@ impl Painter<'_> {
         if let Some(dock) = drawer.filter(|dock| dock.collapsible) {
             buttons.push((
                 edge_icon(dock.physical_side, true),
-                self.labels.collapse_drawer.clone(),
+                self.style.labels.collapse_drawer.clone(),
                 true,
                 Action::Drawer(dock.side),
             ));
@@ -1157,7 +1271,7 @@ impl Painter<'_> {
         if ws.is_pop_out(self.stamp.surface) {
             buttons.push((
                 DockIcon::DockBack,
-                self.labels.dock_back_to_main.clone(),
+                self.style.labels.dock_back_to_main.clone(),
                 ws.core.can_dock_back(self.stamp.surface).is_ok(),
                 Action::DockBack(None),
             ));
@@ -1165,14 +1279,14 @@ impl Painter<'_> {
         if ws.core.can_unzoom(self.stamp.surface) {
             buttons.push((
                 DockIcon::Minimize,
-                self.labels.unzoom.clone(),
+                self.style.labels.unzoom.clone(),
                 true,
                 Action::Unzoom,
             ));
         } else if ws.can_zoom(self.stamp.surface, tabs.node, self.cx) {
             buttons.push((
                 DockIcon::Maximize,
-                self.labels.zoom.clone(),
+                self.style.labels.zoom.clone(),
                 true,
                 Action::ToggleZoom(tabs.node),
             ));
@@ -1180,15 +1294,15 @@ impl Painter<'_> {
         if let Some(key) = tabs.selected {
             buttons.push((
                 DockIcon::Ellipsis,
-                self.labels.panel_actions.clone(),
+                self.style.labels.panel_actions.clone(),
                 true,
                 Action::Menu(MenuKind::Actions(tabs.node, key), header),
             ));
         }
         let font = self.window.text_style().font();
         let text = self.window.text_system();
-        let font_size = self.skin.tab_text_size();
-        let theme = self.theme;
+        let style = self.style.clone();
+        let font_size = px(style.metrics.tab_font_size);
         let mut details: BTreeMap<_, _> = tabs
             .members
             .iter()
@@ -1197,13 +1311,18 @@ impl Painter<'_> {
                 let panel = member.key.item().and_then(|item| ws.panel(item));
                 let icon = match member.key {
                     TabKey::Item(_) => panel.as_ref().and_then(|panel| panel.tab_icon(self.cx)),
-                    TabKey::Layout(_) => Some(DockIcon::LayoutGrid.render(self.theme.muted)),
+                    TabKey::Layout(_) => {
+                        Some(DockIcon::LayoutGrid.render(style.theme.tabs.inactive_ink))
+                    }
                 };
-                let title = tab_title(ws, member, &self.labels, self.cx);
+                let title = tab_title(ws, member, &self.style.labels, self.cx);
                 let run = TextRun {
                     len: title.len(),
-                    font: font.clone(),
-                    color: theme.text,
+                    font: gpui::Font {
+                        weight: style.metrics.tab_weight(member.selected),
+                        ..font.clone()
+                    },
+                    color: style.theme.tabs.active_ink,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -1237,21 +1356,39 @@ impl Painter<'_> {
         let toolbar = active.map_or_else(Vec::new, |panel| {
             panel.toolbar_buttons(self.window, self.cx)
         });
-        let config = crate::TabStripConfig {
-            overflow_button_extent: 0.0,
-            ..self.skin.tab_strip_config()
-        };
+        let config = style.metrics.tab_strip;
+        let mut toolbar: Vec<_> = toolbar.into_iter().map(Some).collect();
+        let mut slots: Vec<_> = (0..toolbar.len())
+            .map(|index| {
+                HeaderActionSlot::new(HeaderActionId::Custom(index as u32), CONTROL_WIDTH, 10)
+            })
+            .collect();
+        let mut controls = BTreeMap::new();
+        for button in buttons {
+            let (id, priority) = match button.3 {
+                Action::Drawer(_) => (HeaderActionId::CollapseDrawer, 90),
+                Action::DrawerMode(_) => (HeaderActionId::Pin, 80),
+                Action::DockBack(_) => (HeaderActionId::DockBack, 70),
+                Action::Unzoom | Action::ToggleZoom(_) => (HeaderActionId::Zoom, 50),
+                Action::Menu(..) => (HeaderActionId::PaneMenu, 255),
+                _ => unreachable!("unsupported tab header action"),
+            };
+            slots.push(HeaderActionSlot::new(id, CONTROL_WIDTH, priority));
+            controls.insert(id, button);
+        }
         let (offset, reveal) = self
             .workspace
             .update(self.cx, |ws, _| ws.tab_scroll(tabs.node, &tabs.members));
         let direction = self.direction;
-        let solve = |bounds, offset| {
-            SolvedTabStrip::solve(
-                bounds,
+        let solve = |slots: &[HeaderActionSlot], offset| {
+            SolvedTabStrip::solve_with_actions(
+                header,
                 &tabs.members,
                 offset,
                 direction,
                 config,
+                &[],
+                slots,
                 |member| {
                     details
                         .get(&member.key)
@@ -1264,41 +1401,91 @@ impl Painter<'_> {
                 },
             )
         };
-        let base_count = buttons.len() + toolbar.len();
-        let has_tab_list = details.len() >= 2
-            || (details.len() == 1
-                && solve(self.header_content(header, base_count), offset).max_scroll_offset > 0.0);
-        if has_tab_list {
-            buttons.insert(
-                0,
-                (
-                    DockIcon::ChevronsUpDown,
-                    self.labels.tab_list.clone(),
-                    true,
-                    Action::Menu(MenuKind::Tabs(tabs.node), header),
-                ),
-            );
-        }
-        let strip_bounds = self.header_content(header, buttons.len() + toolbar.len());
-        let strip = strip_bounds.intersect(header_clip).map(|clip| {
-            let mut strip = solve(strip_bounds, offset);
-            if reveal && let Some(key) = tabs.selected {
-                let next = strip.ensure_tab_visible(key);
-                if (next - strip.scroll_offset).abs() > f64::EPSILON {
-                    strip = solve(strip_bounds, next);
-                }
-            }
-            (clip, strip)
-        });
-        self.header_controls(
-            header,
-            header_clip,
-            owner,
-            toolbar,
-            buttons,
-            &format!("tabs-{}", tabs.node.get()),
+        let list = (
+            DockIcon::ChevronsUpDown,
+            style.labels.tab_list.clone(),
+            true,
+            Action::Menu(MenuKind::Tabs(tabs.node), header),
         );
-        let Some((strip_clip, mut strip)) = strip else {
+        let mut strip = solve(&slots, offset);
+        if details.len() >= 2 && strip.max_scroll_offset == 0.0 {
+            let id = HeaderActionId::Custom(u32::MAX);
+            slots.insert(toolbar.len(), HeaderActionSlot::new(id, CONTROL_WIDTH, 1));
+            let wide = solve(&slots, offset);
+            if wide.max_scroll_offset == 0.0 && wide.action_bounds(id).is_some() {
+                controls.insert(id, list.clone());
+                strip = wide;
+            } else {
+                slots.remove(toolbar.len());
+            }
+        }
+        if reveal && let Some(key) = tabs.selected {
+            let next = strip.ensure_tab_visible(key);
+            if (next - strip.scroll_offset).abs() > f64::EPSILON {
+                strip = solve(&slots, next);
+            }
+        }
+        let viewport = strip.viewport;
+        let rtl = direction == LayoutDirection::Rtl;
+        let band_start = if rtl { header.x() } else { viewport.max().x() };
+        if let Ok(band) = LogicalRect::new(
+            band_start,
+            header.y(),
+            header.width() - viewport.width(),
+            header.height(),
+        ) && let Some(bounds) = band.intersect(header_clip)
+        {
+            self.frame.controls.push(LayerHit { bounds, owner });
+        }
+        let id = format!("tabs-{}", tabs.node.get());
+        for slot in &strip.trailing_actions {
+            let key = format!("{id}-{:?}", slot.id);
+            if let Some(control) = controls.remove(&slot.id) {
+                self.header_button(key, control, slot.bounds, header_clip);
+            } else if let HeaderActionId::Custom(index) = slot.id
+                && let Some(element) = toolbar[index as usize].take()
+            {
+                self.header_toolbar(key, element, slot.bounds, header_clip);
+            }
+        }
+        if let Some(bounds) = strip.overflow_menu {
+            self.header_button(format!("{id}-list"), list, bounds, header_clip);
+        }
+        for (backward, bounds, enabled, label) in [
+            (
+                true,
+                strip.scroll_backward,
+                strip.can_scroll_backward,
+                &style.labels.scroll_backward,
+            ),
+            (
+                false,
+                strip.scroll_forward,
+                strip.can_scroll_forward,
+                &style.labels.scroll_forward,
+            ),
+        ] {
+            if let Some(bounds) = bounds {
+                let icon = if backward == rtl {
+                    DockIcon::ChevronRight
+                } else {
+                    DockIcon::ChevronLeft
+                };
+                let delta = viewport.width() * if backward { -0.8 } else { 0.8 };
+                self.header_button(
+                    format!("{id}-scroll-{backward}"),
+                    (
+                        icon,
+                        label.clone(),
+                        enabled,
+                        Action::Scroll(tabs.node, delta, strip.max_scroll_offset),
+                    ),
+                    bounds,
+                    header_clip,
+                );
+            }
+        }
+        let Some(strip_clip) = viewport.intersect(header_clip) else {
             return;
         };
         self.workspace.update(self.cx, |ws, _| {
@@ -1360,14 +1547,14 @@ impl Painter<'_> {
                 };
                 if let Ok(divider) = LogicalRect::new(
                     leading,
-                    header.y() + 7.0,
+                    header.y() + f64::from(style.metrics.tab_divider_inset_y),
                     1.0,
-                    (header.height() - 14.0).max(0.0),
+                    (header.height() - 2.0 * f64::from(style.metrics.tab_divider_inset_y)).max(0.0),
                 ) {
                     self.draw(
                         div()
                             .size_full()
-                            .bg(theme.border.opacity(0.7))
+                            .bg(style.theme.tabs.divider)
                             .into_any_element(),
                         divider,
                         visible,
@@ -1388,11 +1575,34 @@ impl Painter<'_> {
                 };
                 if let Ok(mark) = LogicalRect::new(x, visible.max().y() - 2.0, width, 2.0) {
                     self.draw(
-                        div().size_full().bg(theme.accent).into_any_element(),
+                        div()
+                            .size_full()
+                            .bg(style.theme.overlays.tab_dwell_bar)
+                            .into_any_element(),
                         mark,
                         visible,
                     );
                 }
+            }
+        }
+        if tabs.selected.is_some() && (focused || style.metrics.show_unfocused_tab_indicator) {
+            let span = match style.metrics.tab_indicator_scope {
+                TabIndicatorScope::ActiveTab => strip
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.selected)
+                    .map(|tab| (tab.full_bounds, tab.visible_bounds)),
+                TabIndicatorScope::TabBar => Some((header, header_clip)),
+            };
+            if let Some((bounds, visible)) = span
+                && let Some(rect) = indicator_rect(&style.metrics, bounds, visible)
+            {
+                let color = if focused {
+                    style.theme.tabs.active_indicator
+                } else {
+                    style.theme.tabs.unfocused_indicator
+                };
+                self.fill(color, rect, header_clip);
             }
         }
         if let Some(space) = strip
@@ -1436,7 +1646,11 @@ impl Painter<'_> {
         } = appearance;
         let stamp = self.stamp;
         let key = tab.key;
-        let opacity = if dragging { 0.42 } else { 1.0 };
+        let opacity = if dragging {
+            self.style.theme.tabs.dragging_opacity
+        } else {
+            1.0
+        };
         let content = self.skin.render_tab(
             TabChrome {
                 title: detail.title,
@@ -1447,7 +1661,7 @@ impl Painter<'_> {
                 direction: self.direction,
                 close_extent: px(close_extent as f32),
             },
-            self.theme,
+            &self.style,
         );
         self.tab_target(node, TabPressPart::Body(key), visible);
         let open_menu = self.workspace.clone();
@@ -1484,11 +1698,11 @@ impl Painter<'_> {
                 }
             })
             .when_some(detail.tooltip, |el, tooltip| {
-                let theme = self.theme;
+                let style = self.style.clone();
                 el.tooltip(move |_, cx| {
                     cx.new(|_| Tip {
                         label: tooltip.clone(),
-                        theme,
+                        style: style.clone(),
                     })
                     .into()
                 })
@@ -1528,13 +1742,13 @@ impl Painter<'_> {
             self.tab_target(node, TabPressPart::Close(key), clip);
             self.button(
                 id.clone().into(),
-                Some(self.labels.close.clone()),
-                self.skin.render_control(DockIcon::Close, true, self.theme),
+                Some(self.style.labels.close.clone()),
+                self.skin.render_control(DockIcon::Close, true, &self.style),
                 true,
                 Action::Close(tab_scope(key)),
             )
         } else {
-            dirty_dot(self.theme)
+            dirty_dot(&self.style)
         };
         let slot = div().size_full().child(slot);
         let slot = if detail.dirty {
@@ -1598,56 +1812,64 @@ impl Painter<'_> {
             } else {
                 content.max().x() + width * index as f64
             };
-            let inset_x = 1.0_f64.min(width * 0.2);
-            let inset_y = 3.0_f64.min(header.height() * 0.2);
-            LogicalRect::new(
-                x + inset_x,
-                header.y() + inset_y,
-                width - 2.0 * inset_x,
-                header.height() - 2.0 * inset_y,
-            )
-            .ok()
+            LogicalRect::new(x, header.y(), width, header.height()).ok()
         };
         let toolbar_len = toolbar.len();
         for (index, el) in toolbar.into_iter().enumerate() {
-            if let Some(rect) = rect_at(index)
-                && let Some(clip) = clip.intersect(rect)
-            {
-                self.draw(
-                    div()
-                        .id(SharedString::from(format!(
-                            "dock-toolbar-{}-{id}-{index}",
-                            self.stamp.surface.get()
-                        )))
-                        .size_full()
-                        .overflow_hidden()
-                        .child(el)
-                        .into_any_element(),
-                    rect,
-                    clip,
-                );
+            if let Some(bounds) = rect_at(index) {
+                self.header_toolbar(format!("{id}-toolbar-{index}"), el, bounds, clip);
             }
         }
-        for (index, (icon, label, enabled, action)) in buttons.into_iter().enumerate() {
-            if let Some(rect) = rect_at(index + toolbar_len)
-                && let Some(clip) = clip.intersect(rect)
-            {
-                let action = if let Action::Menu(kind, _) = action {
-                    let hit = self.hitbox(clip, HitboxBehavior::Normal);
-                    self.frame.menu_anchors.push((kind, clip, hit));
-                    Action::Menu(kind, clip)
-                } else {
-                    action
-                };
-                let el = self.button(
-                    format!("{id}-control-{index}").into(),
-                    Some(label),
-                    self.skin.render_control(icon, enabled, self.theme),
-                    enabled,
-                    action,
-                );
-                self.draw(el, rect, clip);
+        for (index, control) in buttons.into_iter().enumerate() {
+            if let Some(bounds) = rect_at(index + toolbar_len) {
+                self.header_button(format!("{id}-control-{index}"), control, bounds, clip);
             }
+        }
+    }
+
+    fn header_toolbar(
+        &mut self,
+        id: String,
+        element: AnyElement,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+    ) {
+        if let Some((rect, clip)) = control_bounds(bounds, clip) {
+            self.draw(
+                div()
+                    .id(SharedString::from(id))
+                    .size_full()
+                    .overflow_hidden()
+                    .child(element)
+                    .into_any_element(),
+                rect,
+                clip,
+            );
+        }
+    }
+
+    fn header_button(
+        &mut self,
+        id: String,
+        control: Control,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+    ) {
+        if let Some((rect, clip)) = control_bounds(bounds, clip) {
+            let (icon, label, enabled, mut action) = control;
+            if let Action::Menu(kind, _) = action {
+                let hit = self.hitbox(clip, HitboxBehavior::Normal);
+                self.frame.menu_anchors.push((kind, clip, hit));
+                action = Action::Menu(kind, clip);
+            }
+            let el = self.button(
+                id.into(),
+                Some(label),
+                self.skin.render_control(icon, enabled, &self.style),
+                enabled,
+                action,
+            );
+            self.draw(el, rect, clip);
         }
     }
 
@@ -1674,7 +1896,8 @@ impl Painter<'_> {
         enabled: bool,
         activate: impl Fn(&mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let theme = self.theme;
+        let style = self.style.clone();
+        let ring = style.theme.surfaces.focus_ring;
         let mut control = div()
             .id(id)
             .role(Role::Button)
@@ -1687,7 +1910,7 @@ impl Painter<'_> {
                 .when(label.is_some(), |el| {
                     el.focusable()
                         .tab_stop(true)
-                        .focus_visible(move |style| style.bg(theme.accent.opacity(0.18)))
+                        .focus_visible(move |style| style.bg(ring.opacity(0.18)))
                 })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1701,7 +1924,7 @@ impl Painter<'_> {
                 el.tooltip(move |_, cx| {
                     cx.new(|_| Tip {
                         label: label.clone(),
-                        theme,
+                        style: style.clone(),
                     })
                     .into()
                 })
@@ -1753,16 +1976,29 @@ impl Element for DockspaceElement {
         };
         window.set_focus_handle(&self.focus, cx);
         let ws = self.workspace.read(cx);
-        let (skin, theme, labels, direction) =
-            (ws.skin.clone(), ws.theme, ws.labels.clone(), ws.direction);
+        let (skin, style, direction) = (ws.skin.clone(), ws.style.clone(), ws.direction);
+        let surface = self.stamp.surface;
+        let (focused_node, focused_item) = if window.is_window_active() {
+            let item = ws
+                .focused_item(window, cx)
+                .or_else(|| ws.focused_pane(surface));
+            let node = item
+                .and_then(|item| layout.all_panes().find(|pane| pane.item == item))
+                .and_then(|pane| pane.tabs_node)
+                .or_else(|| ws.focused_node(surface));
+            (node, item)
+        } else {
+            (None, None)
+        };
         let scale = window.scale_factor();
         let (painting, frame) = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let mut painter = Painter {
                 window,
                 cx,
                 skin,
-                theme,
-                labels,
+                style,
+                focused_node,
+                focused_item,
                 direction,
                 workspace: &self.workspace,
                 stamp: self.stamp,
@@ -1924,7 +2160,7 @@ impl DockspaceElement {
                         } else {
                             focus_surface_if_needed(ws, stamp, window, cx);
                         }
-                        ws.focus_node(stamp.surface, *node, cx);
+                        ws.focus_pane(stamp.surface, *node, *item, cx);
                     }
                     if let Some((floating, _)) = floats
                         .iter()

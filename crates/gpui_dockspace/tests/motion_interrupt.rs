@@ -20,7 +20,7 @@ use gpui::{
 };
 use gpui_dockspace::DockWorkspace;
 use gpui_dockspace::{
-    DefaultGpuiDockSkin, DockChromeSkin, DockIcon, DockPanel, DockSurfaceView, DockTheme,
+    DefaultGpuiDockSkin, DockChromeSkin, DockIcon, DockPanel, DockStyle, DockSurfaceView,
     EdgeDockStripContext, TabChrome,
 };
 
@@ -133,7 +133,7 @@ impl PaintProbe {
 }
 
 impl DockChromeSkin for PaintProbe {
-    fn render_tab(&self, tab: TabChrome, theme: DockTheme) -> AnyElement {
+    fn render_tab(&self, tab: TabChrome, theme: &DockStyle) -> AnyElement {
         self.record(
             Mark::Tab(tab.title.clone()),
             DefaultGpuiDockSkin.render_tab(tab, theme),
@@ -141,7 +141,7 @@ impl DockChromeSkin for PaintProbe {
         )
     }
 
-    fn render_control(&self, icon: DockIcon, enabled: bool, theme: DockTheme) -> AnyElement {
+    fn render_control(&self, icon: DockIcon, enabled: bool, theme: &DockStyle) -> AnyElement {
         let content = DefaultGpuiDockSkin.render_control(icon, enabled, theme);
         if enabled {
             self.record(Mark::Control(icon), content, None)
@@ -153,7 +153,7 @@ impl DockChromeSkin for PaintProbe {
     fn render_edge_dock_strip(
         &self,
         context: EdgeDockStripContext<'_>,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.record(
             Mark::Rail,
@@ -168,7 +168,7 @@ impl DockChromeSkin for PaintProbe {
         frontmost: bool,
         direction: LayoutDirection,
         actions: Pixels,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.record(
             Mark::Title,
@@ -181,7 +181,7 @@ impl DockChromeSkin for PaintProbe {
         &self,
         button: &DropGuideButton,
         scope: GuideClusterScope,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.record(
             Mark::Guide(scope, button.zone),

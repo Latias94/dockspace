@@ -121,7 +121,7 @@ impl Menu {
                 else {
                     return Vec::new();
                 };
-                let [dock_back, pop_out, close] = floating_controls(ws, floating, &ws.labels, cx);
+                let [dock_back, pop_out, close] = floating_controls(ws, floating, ws.labels(), cx);
                 let mut rows = vec![Row::from_control(dock_back), Row::from_control(pop_out)];
                 if let Some((_, key)) = floating_panel(floating) {
                     rows.extend(panel_rows(ws, key, cx));
@@ -153,7 +153,7 @@ impl Menu {
                     .map(|member| {
                         let scope = tab_scope(member.key);
                         Row {
-                            label: tab_title(ws, &member, &ws.labels, cx),
+                            label: tab_title(ws, &member, ws.labels(), cx),
                             icon: member.selected.then_some(DockIcon::Check),
                             enabled: true,
                             command: Command::Dock(Action::Select(node, member.key)),
@@ -201,7 +201,7 @@ impl Menu {
                 .find(|floating| floating.tree.node_bounds.contains_key(&node))
                 .map(|floating| floating.id)
         });
-        let labels = &ws.labels;
+        let labels = ws.labels();
         let right = if ws.direction == LayoutDirection::Rtl {
             DropZone::Left
         } else {
@@ -637,12 +637,14 @@ impl Painter<'_> {
                 .id("dock-menu-focus")
                 .track_focus(&menu.focus)
                 .size_full()
-                .child(self.skin.render_popup(self.theme))
+                .child(self.skin.render_popup(&self.style))
                 .into_any_element(),
             bounds,
             plane,
         );
-        let theme = self.theme;
+        let style = self.style.clone();
+        let theme = &style.theme.popups;
+        let hover = theme.item_hover_bg;
         let inner = geometry.inner;
         for (index, (row, top)) in rows.into_iter().zip(geometry.tops).enumerate() {
             let y = inner.y() + top - menu.scroll.clamp(0.0, geometry.max_scroll);
@@ -656,7 +658,7 @@ impl Painter<'_> {
                 && let Some(clip) = rect.intersect(inner)
             {
                 self.draw(
-                    div().size_full().bg(theme.border).into_any_element(),
+                    div().size_full().bg(theme.separator).into_any_element(),
                     rect,
                     clip,
                 );
@@ -669,14 +671,14 @@ impl Painter<'_> {
             };
             let group: SharedString = format!("menu-{}-{index}", menu.kind.id()).into();
             let color = if row.enabled {
-                theme.text
+                theme.item_ink
             } else {
-                theme.muted.opacity(0.6)
+                theme.item_disabled_ink
             };
             let icon_color = if row.selected {
-                theme.accent
+                style.theme.surfaces.focus_ring
             } else if row.enabled {
-                theme.muted
+                theme.item_ink
             } else {
                 color
             };
@@ -717,7 +719,7 @@ impl Painter<'_> {
                 let close = self.click_button(
                     format!("{group}-close").into(),
                     None,
-                    self.skin.render_control(DockIcon::Close, true, theme),
+                    self.skin.render_control(DockIcon::Close, true, &style),
                     true,
                     invoke(true),
                 );
@@ -737,11 +739,9 @@ impl Painter<'_> {
                 .items_center()
                 .rounded_sm()
                 .when(rtl, Styled::flex_row_reverse)
-                .when(row.selected, |el| el.bg(theme.accent.opacity(0.08)))
-                .when(focused, |el| el.bg(theme.hover))
-                .when(row.enabled, |el| {
-                    el.hover(move |style| style.bg(theme.hover))
-                })
+                .when(row.selected, |el| el.bg(theme.item_selected_bg))
+                .when(focused, |el| el.bg(hover))
+                .when(row.enabled, |el| el.hover(move |style| style.bg(hover)))
                 .child(div().flex_1().min_w_0().h_full().child(main))
                 .children(close);
             self.draw(row.into_any_element(), rect, clip);

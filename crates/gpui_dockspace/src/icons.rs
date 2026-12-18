@@ -86,10 +86,19 @@ impl DockIcon {
     /// The canvas requests 16 × 16 logical pixels. The artwork stays centered
     /// in its allocation and scales uniformly if either dimension is smaller.
     pub fn render(self, color: Hsla) -> AnyElement {
+        self.canvas(Some(color))
+    }
+
+    pub(crate) fn inherited(self) -> AnyElement {
+        self.canvas(None)
+    }
+
+    fn canvas(self, color: Option<Hsla>) -> AnyElement {
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
                 if let Some(viewport) = IconViewport::fit(bounds) {
+                    let color = color.unwrap_or_else(|| window.text_style().color);
                     self.draw(viewport, |path| window.paint_path(path, color));
                 }
             },

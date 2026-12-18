@@ -2,7 +2,7 @@
 
 mod panels;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use gpui::{
     Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
     WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
-use gpui_dockspace::{DockIcon, DockSurfaceView, DockTheme, DockWorkspace};
+use gpui_dockspace::{DockIcon, DockPalette, DockStyle, DockSurfaceView, DockWorkspace};
 
 use panels::{Panel, PanelKind};
 
@@ -116,7 +116,7 @@ struct Workbench {
     pending_pop_out: Option<SurfaceId>,
     keep_open: FocusHandle,
     discard: FocusHandle,
-    theme: Theme,
+    palette: Rc<Cell<DockPalette>>,
     direction: LayoutDirection,
     capture_on_paint: Option<CaptureScene>,
     synthetic_tab_drag: bool,
@@ -133,6 +133,7 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let palette = Rc::new(Cell::new(theme.colors()));
         let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
         let close = workspace.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -147,7 +148,7 @@ impl Workbench {
         let confirmation_focus = keep_open.clone();
         let workbench = cx.weak_entity();
         workspace.update(cx, |ws, cx| {
-            ws.set_theme(theme.colors(), cx);
+            ws.set_style(DockStyle::from_palette(palette.get()), cx);
             let workbench_for_errors = workbench.clone();
             ws.on_window_error(move |surface, message, cx| {
                 let _ = workbench_for_errors.update(cx, |this, cx| {
@@ -212,7 +213,8 @@ impl Workbench {
         let mut keys = ItemKeyMap::new();
         for (item, title, kind) in PANELS {
             keys.bind(item, title).expect("distinct demo panel keys");
-            let panel = cx.new(|cx| Panel::new(title, kind, workspace.downgrade(), cx));
+            let panel =
+                cx.new(|cx| Panel::new(title, kind, workspace.downgrade(), palette.clone(), cx));
             workspace.update(cx, |ws, cx| ws.register_panel(item, panel, cx));
         }
         let surface = cx.new(|cx| DockSurfaceView::new(workspace.clone(), cx));
@@ -225,7 +227,7 @@ impl Workbench {
             pending_pop_out: None,
             keep_open,
             discard,
-            theme,
+            palette,
             direction: LayoutDirection::Ltr,
             capture_on_paint: capture,
             synthetic_tab_drag,
@@ -257,12 +259,15 @@ impl Workbench {
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let result = match command {
             Command::Theme => {
-                self.theme = match self.theme {
-                    Theme::Dark => Theme::Light,
-                    Theme::Light => Theme::Dark,
+                let next = if self.palette.get().is_dark() {
+                    Theme::Light
+                } else {
+                    Theme::Dark
                 };
-                self.workspace
-                    .update(cx, |ws, cx| ws.set_theme(self.theme.colors(), cx));
+                self.palette.set(next.colors());
+                self.workspace.update(cx, |ws, cx| {
+                    ws.set_style(DockStyle::from_palette(self.palette.get()), cx)
+                });
                 cx.notify();
                 return;
             }
@@ -376,7 +381,7 @@ enum Command {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
-        let theme = ws.theme();
+        let theme = self.palette.get();
         let pending_close = ws.pending_close_plans().into_iter().find_map(|plan| {
             plan.pending_items
                 .into_iter()
@@ -408,9 +413,10 @@ impl Render for Workbench {
             ("restore", "Restore", Command::Restore),
             (
                 "theme",
-                match self.theme {
-                    Theme::Light => "Dark mode",
-                    Theme::Dark => "Light mode",
+                if theme.is_dark() {
+                    "Light mode"
+                } else {
+                    "Dark mode"
                 },
                 Command::Theme,
             ),
@@ -541,7 +547,7 @@ impl Render for Workbench {
     }
 }
 
-fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> Stateful<Div> {
+fn chrome_button(id: &'static str, theme: DockPalette, highlighted: bool) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -571,7 +577,7 @@ fn chrome_button(id: &'static str, theme: DockTheme, highlighted: bool) -> State
 fn close_banner(
     scope: CloseScope,
     token: CloseToken,
-    theme: DockTheme,
+    theme: DockPalette,
     keep_open: &FocusHandle,
     discard: &FocusHandle,
     cx: &Context<Workbench>,
@@ -655,10 +661,10 @@ enum Theme {
 }
 
 impl Theme {
-    fn colors(self) -> DockTheme {
+    fn colors(self) -> DockPalette {
         match self {
-            Self::Dark => DockTheme::dark(),
-            Self::Light => DockTheme::light(),
+            Self::Dark => DockPalette::dark(),
+            Self::Light => DockPalette::light(),
         }
     }
 }

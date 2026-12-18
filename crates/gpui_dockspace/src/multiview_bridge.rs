@@ -490,7 +490,7 @@ impl DockWorkspace {
                 return panel.title(cx);
             }
         }
-        self.labels.window.clone()
+        self.labels().window.clone()
     }
 
     pub(crate) fn activate_surface_window(&mut self, surface: SurfaceId, cx: &mut Context<Self>) {
@@ -555,7 +555,7 @@ impl DockWorkspace {
         }
         #[cfg(feature = "native-multiview")]
         if slot.ghost.is_none() {
-            sync_dark_titlebar(window, self.theme.is_dark());
+            sync_dark_titlebar(window, self.style.theme.is_dark());
         }
         slot.handle = Some(handle);
         let weak = cx.weak_entity();
@@ -575,7 +575,7 @@ impl DockWorkspace {
                 return;
             };
             let ws = workspace.read(cx);
-            let is_dark = ws.theme.is_dark();
+            let is_dark = ws.theme().is_dark();
             let handles: Vec<_> = ws
                 .windows
                 .slots

@@ -4,7 +4,9 @@ use gpui::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, px, rgb,
 };
-use gpui_dockspace::{DockIcon, DockPanel, DockTheme, DockWorkspace, PanelMenuItem};
+use gpui_dockspace::{DockIcon, DockPalette, DockPanel, DockWorkspace, PanelMenuItem};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::{EDITOR, RUNBOOK};
 
@@ -27,6 +29,7 @@ pub(crate) struct Panel {
     title: SharedString,
     kind: PanelKind,
     workspace: WeakEntity<DockWorkspace>,
+    palette: Rc<Cell<DockPalette>>,
     focus: FocusHandle,
 }
 
@@ -35,20 +38,16 @@ impl Panel {
         title: &str,
         kind: PanelKind,
         workspace: WeakEntity<DockWorkspace>,
+        palette: Rc<Cell<DockPalette>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             title: title.to_owned().into(),
             kind,
             workspace,
+            palette,
             focus: cx.focus_handle(),
         }
-    }
-
-    fn theme(&self, cx: &App) -> DockTheme {
-        self.workspace
-            .upgrade()
-            .map_or_else(DockTheme::dark, |ws| ws.read(cx).theme())
     }
 
     fn companion(&self, cx: &App) -> Option<(ItemId, &'static str, &'static str)> {
@@ -70,7 +69,7 @@ impl Panel {
         id: &'static str,
         title: &'static str,
         item: ItemId,
-        theme: DockTheme,
+        theme: DockPalette,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
         div()
@@ -103,10 +102,10 @@ impl DockPanel for Panel {
         self.title.clone()
     }
 
-    fn tab_icon(&self, cx: &App) -> Option<AnyElement> {
+    fn tab_icon(&self, _: &App) -> Option<AnyElement> {
         let color = match self.kind {
             PanelKind::Editor => rgb(0xeca970).into(),
-            PanelKind::Runbook => self.theme(cx).accent,
+            PanelKind::Runbook => self.palette.get().accent,
             _ => return None,
         };
         Some(
@@ -136,7 +135,7 @@ impl DockPanel for Panel {
             return Vec::new();
         };
         let workspace = self.workspace.clone();
-        let theme = self.theme(cx);
+        let theme = self.palette.get();
         vec![
             div()
                 .id(("companion-file", item.get()))
@@ -189,7 +188,7 @@ impl DockPanel for Panel {
 
 struct FileShortcutTip {
     label: &'static str,
-    theme: DockTheme,
+    theme: DockPalette,
 }
 
 impl Render for FileShortcutTip {
@@ -208,8 +207,8 @@ impl Render for FileShortcutTip {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme(cx);
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.palette.get();
         let panel =
             match self.kind {
                 PanelKind::Editor => editor(theme),
@@ -319,7 +318,7 @@ impl Render for Panel {
     }
 }
 
-fn editor(theme: DockTheme) -> AnyElement {
+fn editor(theme: DockPalette) -> AnyElement {
     let lines = [
         "// Relay ingress configuration",
         "use relay::{Batch, Pipeline, Result};",
@@ -392,7 +391,7 @@ fn editor(theme: DockTheme) -> AnyElement {
         .into_any_element()
 }
 
-fn runbook(theme: DockTheme) -> AnyElement {
+fn runbook(theme: DockPalette) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -432,7 +431,7 @@ fn runbook(theme: DockTheme) -> AnyElement {
 }
 
 fn configuration(
-    theme: DockTheme,
+    theme: DockPalette,
     title: &'static str,
     revision: &'static str,
     batch: &'static str,
@@ -492,7 +491,7 @@ fn configuration(
 }
 
 fn metric(
-    theme: DockTheme,
+    theme: DockPalette,
     label: &'static str,
     value: &'static str,
     note: &'static str,

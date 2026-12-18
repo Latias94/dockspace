@@ -26,8 +26,9 @@ pub use icons::DockIcon;
 pub use multiview_bridge::{DesiredPlacement, PopOutWindowCustomizer, SurfaceInstanceId};
 pub use panel::{AnyDockPanel, DockPanel, PanelMenuItem};
 pub use skin::{
-    DefaultGpuiDockSkin, DockChromeSkin, DockHint, EdgeDockStripContext, TabChrome, TabStripConfig,
+    ContainerFrameKind, DefaultGpuiDockSkin, DockChromeSkin, DockHint, EdgeDockStripContext,
+    TabChrome, TabStripConfig,
 };
-pub use theme::{DockSkinLabels, DockTheme};
+pub use theme::*;
 pub use view::DockSurfaceView;
 pub use workspace::DockWorkspace;

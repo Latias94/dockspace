@@ -24,8 +24,8 @@ use gpui::{
     size,
 };
 use gpui_dockspace::{
-    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockSkinLabels,
-    DockSurfaceView, DockTheme, DockWorkspace, TabChrome,
+    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockStyle, DockSurfaceView,
+    DockTheme, DockWorkspace, TabChrome,
 };
 
 const A: ItemId = ItemId::const_new::<1>();
@@ -111,7 +111,7 @@ fn title(item: ItemId) -> SharedString {
 #[derive(Clone, Debug)]
 enum Mark {
     Pane(ItemId),
-    Tab(SharedString, bool, LayoutDirection, DockTheme),
+    Tab(SharedString, bool, LayoutDirection, Box<DockTheme>),
     Control(DockIcon, bool),
     Hint(DockHint, SharedString),
     Guide(GuideClusterScope, DropZone),
@@ -157,21 +157,27 @@ impl Probe {
 }
 
 impl DockChromeSkin for Probe {
-    fn render_tab(&self, tab: TabChrome, theme: DockTheme) -> AnyElement {
+    fn render_tab(&self, tab: TabChrome, theme: &DockStyle) -> AnyElement {
         self.observe(
-            Mark::Tab(tab.title.clone(), tab.selected, tab.direction, theme),
+            Mark::Tab(
+                tab.title.clone(),
+                tab.selected,
+                tab.direction,
+                Box::new(theme.theme.clone()),
+            ),
             DefaultGpuiDockSkin.render_tab(tab, theme),
         )
     }
 
-    fn render_control(&self, icon: DockIcon, enabled: bool, theme: DockTheme) -> AnyElement {
+    fn render_control(&self, icon: DockIcon, enabled: bool, theme: &DockStyle) -> AnyElement {
         self.observe(
             Mark::Control(icon, enabled),
             DefaultGpuiDockSkin.render_control(icon, enabled, theme),
         )
     }
 
-    fn render_hint(&self, hint: DockHint, labels: &DockSkinLabels, theme: DockTheme) -> AnyElement {
+    fn render_hint(&self, hint: DockHint, theme: &DockStyle) -> AnyElement {
+        let labels = &theme.labels;
         let label = match hint {
             DockHint::DraggingOut => labels.dragging_out.clone(),
             DockHint::EmptyCentral => labels.empty_central.clone(),
@@ -180,7 +186,7 @@ impl DockChromeSkin for Probe {
         };
         self.observe(
             Mark::Hint(hint, label),
-            DefaultGpuiDockSkin.render_hint(hint, labels, theme),
+            DefaultGpuiDockSkin.render_hint(hint, theme),
         )
     }
 
@@ -188,7 +194,7 @@ impl DockChromeSkin for Probe {
         &self,
         button: &dockspace::DropGuideButton,
         scope: GuideClusterScope,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.observe(
             Mark::Guide(scope, button.zone),
@@ -196,7 +202,7 @@ impl DockChromeSkin for Probe {
         )
     }
 
-    fn render_popup(&self, theme: DockTheme) -> AnyElement {
+    fn render_popup(&self, theme: &DockStyle) -> AnyElement {
         self.observe(Mark::Popup, DefaultGpuiDockSkin.render_popup(theme))
     }
 }
@@ -1185,7 +1191,7 @@ fn live_pop_outs_repaint_theme_and_mirror_tab_order(cx: &mut TestAppContext) {
         (DockTheme::dark(), LayoutDirection::Ltr),
     ] {
         work.update(|ws, cx| {
-            ws.set_theme(theme, cx);
+            ws.set_theme(theme.clone(), cx);
             ws.set_direction(direction, cx);
         });
         work.draw();
@@ -1194,7 +1200,7 @@ fn live_pop_outs_repaint_theme_and_mirror_tab_order(cx: &mut TestAppContext) {
             assert_eq!(work.frame(surface).direction, direction);
             for (item, selected) in [(first, true), (second, false)] {
                 work.hit(surface, |m| matches!(m, Mark::Tab(label, active, dir, colors)
-                    if *label == title(item) && *active == selected && *dir == direction && *colors == theme));
+                    if *label == title(item) && *active == selected && *dir == direction && **colors == theme));
             }
             let (a, b) = (work.tab(surface, first).x, work.tab(surface, second).x);
             assert_eq!(a < b, direction == LayoutDirection::Ltr);
@@ -1993,7 +1999,7 @@ fn play(work: &mut Workbench<'_>, event: Event, rng: &mut Random) {
 
 fn assert_all_surfaces(work: &Workbench<'_>, direction: LayoutDirection) {
     work.assert_idle();
-    let theme = work.read(DockWorkspace::theme);
+    let theme = work.read(|ws| ws.theme().clone());
     let mut mounted = BTreeSet::new();
     for surface in work.windows() {
         let frame = work.frame(surface);
@@ -2021,9 +2027,9 @@ fn assert_all_surfaces(work: &Workbench<'_>, direction: LayoutDirection) {
                     assert!(paint.bounds.intersect(paint.clip).is_some());
                     painted.insert(item);
                 }
-                Mark::Tab(_, _, tab_direction, tab_theme) => {
+                Mark::Tab(_, _, tab_direction, ref tab_theme) => {
                     assert_eq!(tab_direction, direction);
-                    assert_eq!(tab_theme, theme);
+                    assert_eq!(**tab_theme, theme);
                 }
                 Mark::Hint(DockHint::DraggingOut | DockHint::MissingPanel(_), _) | Mark::Popup => {
                     panic!("stranded {:?} on {surface:?}", paint.mark);
@@ -2129,10 +2135,10 @@ fn seeded_multi_window_chaos_rechecks_every_live_surface_after_each_event(cx: &m
                         "{step:02} {direction:?} {event:?} on {:?}",
                         work.windows()
                     ));
-                    let before = work.read(DockWorkspace::theme);
+                    let before = work.read(|ws| ws.theme().clone());
                     play(&mut work, event, &mut rng);
                     if kind == Family::Theme {
-                        assert_ne!(before, work.read(DockWorkspace::theme));
+                        assert_ne!(before, work.read(|ws| ws.theme().clone()));
                     }
                     if kind == Family::Direction {
                         direction = flip(direction);

@@ -23,8 +23,8 @@ use gpui::{
     div, point, px, size,
 };
 use gpui_dockspace::{
-    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockSkinLabels,
-    DockSurfaceView, DockTheme, DockWorkspace, PanelMenuItem,
+    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockStyle, DockSurfaceView,
+    DockWorkspace, PanelMenuItem,
 };
 
 const RELAY: ItemId = ItemId::const_new::<1>();
@@ -378,11 +378,11 @@ impl ChromeProbe {
 }
 
 impl DockChromeSkin for ChromeProbe {
-    fn render_tab_bar(&self, theme: DockTheme) -> AnyElement {
+    fn render_tab_bar(&self, theme: &DockStyle) -> AnyElement {
         self.observe(Chrome::TabBar, DefaultGpuiDockSkin.render_tab_bar(theme))
     }
 
-    fn render_control(&self, icon: DockIcon, enabled: bool, theme: DockTheme) -> AnyElement {
+    fn render_control(&self, icon: DockIcon, enabled: bool, theme: &DockStyle) -> AnyElement {
         self.observe(
             Chrome::Control(icon, enabled),
             DefaultGpuiDockSkin.render_control(icon, enabled, theme),
@@ -395,7 +395,7 @@ impl DockChromeSkin for ChromeProbe {
         frontmost: bool,
         direction: LayoutDirection,
         actions: Pixels,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.observe(
             Chrome::TitleGrip { direction, actions },
@@ -407,7 +407,7 @@ impl DockChromeSkin for ChromeProbe {
         &self,
         button: &DropGuideButton,
         scope: GuideClusterScope,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         self.observe(
             Chrome::Guide(scope, *button),
@@ -415,14 +415,14 @@ impl DockChromeSkin for ChromeProbe {
         )
     }
 
-    fn render_hint(&self, hint: DockHint, labels: &DockSkinLabels, theme: DockTheme) -> AnyElement {
+    fn render_hint(&self, hint: DockHint, theme: &DockStyle) -> AnyElement {
         self.observe(
             Chrome::Hint(hint),
-            DefaultGpuiDockSkin.render_hint(hint, labels, theme),
+            DefaultGpuiDockSkin.render_hint(hint, theme),
         )
     }
 
-    fn render_popup(&self, theme: DockTheme) -> AnyElement {
+    fn render_popup(&self, theme: &DockStyle) -> AnyElement {
         self.observe(Chrome::Popup, DefaultGpuiDockSkin.render_popup(theme))
     }
 }

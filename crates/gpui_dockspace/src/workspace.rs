@@ -17,8 +17,9 @@ use gpui::{
 use crate::element::{FrameGeometry, Menu, intercept_menu_key};
 use crate::multiview_bridge::{Stamp, WindowRegistry, relative_pop_out};
 use crate::{
-    AnyDockPanel, DefaultGpuiDockSkin, DesiredPlacement, DockChromeSkin, DockPanel, DockSkinLabels,
-    DockTheme, PopOutWindowCustomizer, SurfaceInstanceId,
+    AnyDockPanel, DefaultGpuiDockSkin, DesiredPlacement, DockChromeMetrics, DockChromeSkin,
+    DockPanel, DockSkinLabels, DockStyle, DockStylePatch, DockTheme, DockThemePatch,
+    PopOutWindowCustomizer, ResolvedMetrics, SurfaceInstanceId,
 };
 
 mod gesture;
@@ -59,7 +60,7 @@ impl<'a> FocusTargets<'a> {
 }
 
 pub(crate) struct Metrics<'a> {
-    skin: &'a dyn DockChromeSkin,
+    chrome: &'a DockChromeMetrics,
     panels: &'a BTreeMap<ItemId, AnyDockPanel>,
     cx: &'a App,
 }
@@ -74,7 +75,7 @@ impl LayoutMetrics for Metrics<'_> {
     fn chrome_insets(&self, query: ContainerChromeQuery, config: &LayoutConfig) -> ChromeInsets {
         if query.kind == ContainerChromeKind::TabsWithBar {
             ChromeInsets {
-                header_height: f64::from(self.skin.tab_bar_height()),
+                header_height: f64::from(self.chrome.tab_bar_height),
                 ..config.tabs_chrome
             }
         } else {
@@ -87,7 +88,7 @@ impl LayoutMetrics for Metrics<'_> {
         _query: FloatingChromeQuery<'_>,
         _config: &LayoutConfig,
     ) -> f64 {
-        f64::from(self.skin.floating_title_height())
+        f64::from(self.chrome.floating_title_height)
     }
 }
 
@@ -106,8 +107,8 @@ pub struct DockWorkspace {
     pub(crate) windows: WindowRegistry,
     pub(crate) panels: BTreeMap<ItemId, AnyDockPanel>,
     pub(crate) skin: Rc<dyn DockChromeSkin>,
-    pub(crate) theme: DockTheme,
-    pub(crate) labels: DockSkinLabels,
+    pub(crate) style: Rc<DockStyle>,
+    focused_panes: BTreeMap<SurfaceId, ItemId>,
     pub(crate) direction: LayoutDirection,
     pub(crate) docking_with_shift: bool,
     pub(crate) customizer: Option<Rc<dyn PopOutWindowCustomizer>>,
@@ -150,6 +151,8 @@ impl DockWorkspace {
             ws.shutdown_pop_out_windows(cx);
             std::future::ready(())
         });
+        let style = DockStyle::default();
+        core.config_mut().floating_title_height = f64::from(style.metrics.floating_title_height);
         core.emit_open_pop_out_effects();
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
@@ -160,8 +163,8 @@ impl DockWorkspace {
             core,
             panels: BTreeMap::new(),
             skin: Rc::new(DefaultGpuiDockSkin),
-            theme: DockTheme::default(),
-            labels: DockSkinLabels::default(),
+            style: Rc::new(style),
+            focused_panes: BTreeMap::new(),
             direction: LayoutDirection::Ltr,
             docking_with_shift: false,
             customizer: None,
@@ -304,26 +307,79 @@ impl DockWorkspace {
         self.panels.get(&item).cloned()
     }
 
-    /// Replaces the workspace colors and redraws any open pop-outs.
-    pub fn set_theme(&mut self, theme: DockTheme, cx: &mut Context<Self>) {
-        self.theme = theme;
+    /// Current resolved style shared by all windows.
+    pub fn style(&self) -> &DockStyle {
+        &self.style
+    }
+    /// Current semantic colors.
+    pub fn theme(&self) -> &DockTheme {
+        &self.style.theme
+    }
+    /// Resolved geometry used by both gestures and rendering.
+    pub fn metrics(&self) -> &DockChromeMetrics {
+        &self.style.metrics
+    }
+    /// Localized built-in labels.
+    pub fn labels(&self) -> &DockSkinLabels {
+        &self.style.labels
+    }
+
+    /// Installs a style. Geometry changes cancel pending drops and invalidate every surface.
+    pub fn set_style(&mut self, style: DockStyle, cx: &mut Context<Self>) {
+        let style = ResolvedMetrics::resolve(style);
+        let geometry_changed = self.style.metrics != style.metrics;
         #[cfg(feature = "native-multiview")]
-        Self::sync_native_theme(cx);
-        cx.notify();
+        let appearance_changed = self.theme().is_dark() != style.theme.is_dark();
+        self.style = Rc::new(style);
+        if geometry_changed {
+            self.clear_interaction(cx);
+            self.scroll.clear();
+            self.core.config_mut().floating_title_height =
+                f64::from(self.style.metrics.floating_title_height);
+            for slot in self.windows.slots.values_mut() {
+                slot.layout = None;
+                slot.frame = None;
+            }
+            self.flush_effects(cx);
+        } else {
+            cx.notify();
+        }
+        #[cfg(feature = "native-multiview")]
+        if appearance_changed {
+            Self::sync_native_theme(cx);
+        }
     }
 
-    /// Returns the current workspace colors.
-    pub const fn theme(&self) -> DockTheme {
-        self.theme
+    /// Edits a copy of the current style and installs it atomically.
+    pub fn customize_style(&mut self, edit: impl FnOnce(&mut DockStyle), cx: &mut Context<Self>) {
+        self.set_style(self.style.as_ref().clone().customize(edit), cx);
     }
-
+    /// Replaces the workspace colors and redraws open pop-outs.
+    pub fn set_theme(&mut self, theme: DockTheme, cx: &mut Context<Self>) {
+        self.customize_style(|style| style.theme = theme, cx);
+    }
+    /// Updates component colors during interaction.
+    pub fn customize_theme(&mut self, edit: impl FnOnce(&mut DockTheme), cx: &mut Context<Self>) {
+        self.customize_style(|style| edit(&mut style.theme), cx);
+    }
+    /// Replaces chrome dimensions and typography.
+    pub fn set_metrics(&mut self, metrics: DockChromeMetrics, cx: &mut Context<Self>) {
+        self.customize_style(|style| style.metrics = metrics, cx);
+    }
     /// Replaces all built-in chrome labels.
     pub fn set_labels(&mut self, labels: DockSkinLabels, cx: &mut Context<Self>) {
-        self.labels = labels;
-        cx.notify();
+        self.customize_style(|style| style.labels = labels, cx);
+    }
+    /// Applies overrides to the current style.
+    pub fn apply_style_patch(&mut self, patch: &DockStylePatch, cx: &mut Context<Self>) {
+        self.customize_style(|style| style.apply_patch(patch), cx);
+    }
+    /// Applies color overrides during interaction.
+    pub fn apply_theme_patch(&mut self, patch: &DockThemePatch, cx: &mut Context<Self>) {
+        self.customize_theme(|theme| theme.apply_patch(patch), cx);
     }
 
-    /// Replaces the chrome renderer and its layout metrics.
+    /// Replaces the chrome renderer.
     pub fn set_skin(&mut self, skin: impl DockChromeSkin, cx: &mut Context<Self>) {
         self.clear_interaction(cx);
         self.skin = Rc::new(skin);
@@ -451,6 +507,7 @@ impl DockWorkspace {
         self.core.reset_layout(layout)?;
         self.clear_interaction(cx);
         self.focused_nodes.clear();
+        self.focused_panes.clear();
         self.flush_effects(cx);
         Ok(())
     }
@@ -498,6 +555,7 @@ impl DockWorkspace {
             .load_document_with_policy(document, keys, policy, is_known)?;
         self.clear_interaction(cx);
         self.focused_nodes.clear();
+        self.focused_panes.clear();
         self.flush_effects(cx);
         Ok(report)
     }
@@ -792,7 +850,10 @@ impl DockWorkspace {
         self.source_items(source)
             .first()
             .and_then(|&item| self.panel(item))
-            .map_or_else(|| self.labels.floating.clone(), |panel| panel.title(cx))
+            .map_or_else(
+                || self.style.labels.floating.clone(),
+                |panel| panel.title(cx),
+            )
     }
 
     pub(crate) fn require_floatable(&self, source: DragSource, cx: &App) -> Result<(), DockError> {
@@ -842,9 +903,29 @@ impl DockWorkspace {
     }
 
     pub(crate) fn focus_node(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
-        if self.focused_nodes.insert(surface, node) != Some(node) {
+        if self.focused_nodes.insert(surface, node) != Some(node)
+            || self.focused_panes.contains_key(&surface)
+        {
+            self.focused_panes.remove(&surface);
             cx.notify();
         }
+    }
+
+    pub(crate) fn focus_pane(
+        &mut self,
+        surface: SurfaceId,
+        node: NodeId,
+        item: ItemId,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.focused_nodes.insert(surface, node) != Some(node);
+        if self.focused_panes.insert(surface, item) != Some(item) || changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn focused_pane(&self, surface: SurfaceId) -> Option<ItemId> {
+        self.focused_panes.get(&surface).copied()
     }
 
     pub(crate) fn now(&self, cx: &App) -> Duration {
@@ -945,6 +1026,13 @@ impl DockWorkspace {
 
     fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
         let visible = FocusTargets::new(layout);
+        if self.focused_panes.get(&layout.surface).is_some_and(|item| {
+            !layout
+                .all_panes()
+                .any(|pane| pane.item == *item && visible.pane(pane))
+        }) {
+            self.focused_panes.remove(&layout.surface);
+        }
         let current = self.focused_node(layout.surface).and_then(|node| {
             if visible.tabs.contains(&node) {
                 return Some(node);
@@ -995,7 +1083,7 @@ impl DockWorkspace {
                 preference,
             });
         let metrics = Metrics {
-            skin: self.skin.as_ref(),
+            chrome: &self.style.metrics,
             panels: &self.panels,
             cx,
         };

@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Styled, div, px,
 };
 
-use crate::{DockIcon, DockSkinLabels, DockTheme};
+use crate::{DockIcon, DockStyle, ResolvedMetrics, TabShape};
 
 pub use dockspace_chrome::TabStripConfig;
 
@@ -53,81 +53,159 @@ pub enum DockHint {
     DraggingOut,
 }
 
-/// Visuals and metrics for the docking chrome.
+/// Container behind a docked tree or an elevated drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerFrameKind {
+    /// Standalone panel separated by wide gutters.
+    Card,
+    /// Elevated drawer.
+    Island,
+    /// Contiguous docked pane.
+    Docked,
+}
+
+/// Visuals for the docking chrome.
 ///
 /// The workspace composes these elements and owns the interaction targets. Override individual
 /// methods to restyle chrome while keeping the built-in layout and gestures. Elements should fill
 /// their offered bounds. An occluding element intentionally blocks targeting behind it.
 pub trait DockChromeSkin: 'static {
-    /// Height reserved by each visible tab bar.
-    fn tab_bar_height(&self) -> Pixels {
-        px(32.0)
+    /// Renders the container underneath a docked pane, card or drawer.
+    fn render_container_frame(&self, kind: ContainerFrameKind, style: &DockStyle) -> AnyElement {
+        let surfaces = &style.theme.surfaces;
+        let drawers = &style.theme.drawers;
+        let metrics = &style.metrics;
+        let frame = div().size_full();
+        match kind {
+            ContainerFrameKind::Docked => frame
+                .bg(surfaces.pane)
+                .rounded(px(metrics.container_radius)),
+            ContainerFrameKind::Card => frame
+                .bg(surfaces.card)
+                .border_1()
+                .border_color(surfaces.border)
+                .rounded(px(metrics.card_radius)),
+            ContainerFrameKind::Island => frame
+                .bg(drawers.island_bg)
+                .border_1()
+                .border_color(drawers.island_border)
+                .rounded(px(metrics.island_radius))
+                .when(metrics.shadows_enabled, Styled::shadow_lg),
+        }
+        .into_any_element()
     }
 
-    /// Height of a floating frame title bar.
-    fn floating_title_height(&self) -> Pixels {
-        px(32.0)
+    /// Renders the keyboard focus outline above content.
+    fn render_focus_border(&self, radius: Pixels, style: &DockStyle) -> AnyElement {
+        div()
+            .size_full()
+            .rounded(radius)
+            .border(px(style.metrics.focus_border_width))
+            .border_color(style.theme.surfaces.focused_border)
+            .into_any_element()
     }
 
-    /// Lower corner radius kept clear of rectangular floating pane content.
-    fn floating_corner_radius(&self) -> Pixels {
-        px(6.0)
-    }
-
-    /// Geometry settings for tabs and overflow controls.
-    fn tab_strip_config(&self) -> TabStripConfig {
-        TabStripConfig::default()
-    }
-
-    /// Text size used for tab rendering and label measurement.
-    fn tab_text_size(&self) -> Pixels {
-        px(12.0)
+    /// Renders feedback at the drag cursor.
+    fn render_drag_pill(
+        &self,
+        label: SharedString,
+        hint: Option<SharedString>,
+        rejected: bool,
+        style: &DockStyle,
+    ) -> AnyElement {
+        let theme = &style.theme.overlays;
+        let color = if rejected {
+            theme.rejected_ink
+        } else {
+            theme.drag_pill_ink
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .overflow_hidden()
+            .rounded_full()
+            .border_1()
+            .when(style.metrics.shadows_enabled, Styled::shadow_md)
+            .border_color(if rejected {
+                theme.rejected_border
+            } else {
+                theme.drag_pill_border
+            })
+            .bg(if rejected {
+                theme.rejected_bg
+            } else {
+                theme.drag_pill_bg
+            })
+            .text_color(color)
+            .text_size(px(12.0))
+            .when(rejected, |el| {
+                el.debug_selector(|| "dock-drop-rejected".into())
+                    .child(DockIcon::Ban.render(color))
+            })
+            .child(div().min_w_0().truncate().child(label))
+            .when_some(hint, |el, hint| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.drag_pill_hint_ink)
+                        .child(format!("·  {hint}")),
+                )
+            })
+            .into_any_element()
     }
 
     /// Renders a tab bar background.
-    fn render_tab_bar(&self, theme: DockTheme) -> AnyElement {
+    fn render_tab_bar(&self, style: &DockStyle) -> AnyElement {
         div()
             .size_full()
-            .bg(theme.chrome)
+            .bg(style.theme.tabs.bar_bg)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(style.theme.tabs.bar_border)
             .into_any_element()
     }
 
     /// Renders a tab within its full, possibly clipped allocation.
-    fn render_tab(&self, tab: TabChrome, theme: DockTheme) -> AnyElement {
-        let leading = px(self.tab_strip_config().tab_horizontal_padding as f32 * 0.5);
+    fn render_tab(&self, tab: TabChrome, style: &DockStyle) -> AnyElement {
+        let leading = px(style.metrics.tab_strip.tab_horizontal_padding as f32 * 0.5);
         let trailing = leading + tab.close_extent;
         let (left, right) = match tab.direction {
             LayoutDirection::Ltr => (leading, trailing),
             LayoutDirection::Rtl => (trailing, leading),
         };
-        let focus_accent = tab.selected && tab.focused;
+        let colors = &style.theme.tabs;
+        let (bg, ink) = match (tab.selected, tab.focused, tab.hovered) {
+            (true, true, _) => (colors.active_bg, colors.active_ink),
+            (true, false, _) => (colors.unfocused_active_bg, colors.unfocused_active_ink),
+            (false, _, true) => (colors.hover_bg, colors.hover_ink),
+            _ => (colors.inactive_bg, colors.inactive_ink),
+        };
+        let radius = px(style
+            .metrics
+            .tab_radius
+            .min(style.metrics.tab_bar_height * 0.5));
         div()
             .size_full()
-            .relative()
             .when(tab.selected, |el| {
-                el.rounded_t_sm()
-                    .border_x_1()
-                    .border_color(theme.border.opacity(0.6))
-            })
-            .bg(if tab.selected {
-                if tab.focused {
-                    theme.selected
+                el.border_x_1().border_color(if tab.focused {
+                    colors.active_border
                 } else {
-                    theme.surface
-                }
-            } else if tab.hovered {
-                theme.hover
-            } else {
-                theme.chrome
+                    colors.unfocused_active_border
+                })
             })
-            .text_size(self.tab_text_size())
-            .text_color(if focus_accent {
-                theme.text
-            } else {
-                theme.muted
+            .when(style.metrics.tab_shape == TabShape::TopRounded, |el| {
+                el.rounded_t(radius)
             })
+            .when(
+                style.metrics.tab_shape == TabShape::Pill,
+                Styled::rounded_full,
+            )
+            .bg(bg)
+            .text_size(px(style.metrics.tab_font_size))
+            .font_weight(style.metrics.tab_weight(tab.selected))
+            .text_color(ink)
             .child(
                 div()
                     .size_full()
@@ -151,32 +229,16 @@ pub trait DockChromeSkin: 'static {
                             .child(div().min_w_0().truncate().child(tab.title)),
                     ),
             )
-            .when(focus_accent, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .rounded_t_sm()
-                        .bg(theme.accent),
-                )
-            })
             .into_any_element()
     }
 
     /// Renders a vector-icon button. Its accessible label and tooltip are supplied by the host.
-    fn render_control(&self, icon: DockIcon, enabled: bool, theme: DockTheme) -> AnyElement {
-        let color = if enabled {
-            theme.text
+    fn render_control(&self, icon: DockIcon, enabled: bool, style: &DockStyle) -> AnyElement {
+        let tabs = &style.theme.tabs;
+        let (ink, hover, hover_ink) = if icon == DockIcon::Close {
+            (tabs.close_ink, tabs.close_hover_bg, tabs.close_hover_ink)
         } else {
-            theme.muted.opacity(0.48)
-        };
-        let hover = if icon == DockIcon::Close {
-            theme.danger.opacity(0.17)
-        } else {
-            theme.hover
+            (tabs.control_ink, tabs.control_hover_bg, tabs.control_ink)
         };
         div()
             .size_full()
@@ -185,19 +247,35 @@ pub trait DockChromeSkin: 'static {
             .justify_center()
             .overflow_hidden()
             .rounded_sm()
-            .when(enabled, |el| el.hover(move |style| style.bg(hover)))
-            .child(icon.render(color))
+            .text_color(if enabled {
+                ink
+            } else {
+                tabs.control_disabled_ink
+            })
+            .when(enabled, |el| {
+                el.hover(move |style| style.bg(hover).text_color(hover_ink))
+            })
+            .child(icon.inherited())
             .into_any_element()
     }
 
     /// Renders the frame behind a contained floating tree.
-    fn render_floating_frame(&self, floating: &SolvedFloating, theme: DockTheme) -> AnyElement {
+    fn render_floating_frame(&self, floating: &SolvedFloating, style: &DockStyle) -> AnyElement {
         div()
             .size_full()
-            .rounded(self.floating_corner_radius())
-            .bg(theme.surface)
-            .when(floating.is_frontmost, Styled::shadow_lg)
-            .when(!floating.is_frontmost, Styled::shadow_md)
+            .rounded(px(ResolvedMetrics::radius(
+                style.metrics.floating_radius,
+                floating.outer_bounds,
+            )))
+            .bg(style.theme.floating.bg)
+            .when(
+                style.metrics.shadows_enabled && floating.is_frontmost,
+                Styled::shadow_lg,
+            )
+            .when(
+                style.metrics.shadows_enabled && !floating.is_frontmost,
+                Styled::shadow_md,
+            )
             .into_any_element()
     }
 
@@ -210,7 +288,7 @@ pub trait DockChromeSkin: 'static {
         &self,
         floating: &SolvedFloating,
         border_width: Pixels,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> Option<AnyElement> {
         if border_width <= px(0.0) {
             return None;
@@ -218,12 +296,15 @@ pub trait DockChromeSkin: 'static {
         Some(
             div()
                 .size_full()
-                .rounded(self.floating_corner_radius())
+                .rounded(px(ResolvedMetrics::radius(
+                    style.metrics.floating_radius,
+                    floating.outer_bounds,
+                )))
                 .border(border_width)
                 .border_color(if floating.is_frontmost {
-                    theme.accent.opacity(0.65)
+                    style.theme.floating.border_frontmost
                 } else {
-                    theme.border
+                    style.theme.floating.border_inactive
                 })
                 .into_any_element(),
         )
@@ -236,7 +317,7 @@ pub trait DockChromeSkin: 'static {
         frontmost: bool,
         direction: LayoutDirection,
         actions_extent: Pixels,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
         let rtl = direction == LayoutDirection::Rtl;
         div()
@@ -248,14 +329,21 @@ pub trait DockChromeSkin: 'static {
             .when(rtl, |el| el.pl(px(12.0) + actions_extent))
             .when(!rtl, |el| el.pr(px(12.0) + actions_extent))
             .bg(if frontmost {
-                theme.chrome
+                style.theme.floating.title_bg_frontmost
             } else {
-                theme.surface
+                style.theme.floating.title_bg_inactive
             })
-            .rounded_t_md()
+            .rounded_t(px(ResolvedMetrics::inner(
+                style.metrics.floating_radius,
+                1.0,
+            )))
             .border_b_1()
-            .border_color(theme.border)
-            .text_color(if frontmost { theme.text } else { theme.muted })
+            .border_color(style.theme.floating.title_border)
+            .text_color(if frontmost {
+                style.theme.floating.title_ink_frontmost
+            } else {
+                style.theme.floating.title_ink_inactive
+            })
             .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().truncate().child(title))
@@ -266,8 +354,10 @@ pub trait DockChromeSkin: 'static {
     fn render_edge_dock_strip(
         &self,
         ctx: EdgeDockStripContext<'_>,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
+        let colors = &style.theme.drawers;
+        let hover = colors.strip_hover_bg;
         let side = ctx.dock.physical_side;
         let vertical = side.axis() == Axis::Horizontal;
         let labels = ctx
@@ -294,18 +384,18 @@ pub trait DockChromeSkin: 'static {
                     Styled::flex_row_reverse,
                 )
             })
-            .bg(theme.chrome)
-            .border_color(theme.border)
+            .bg(colors.strip_bg)
+            .border_color(colors.strip_border)
             .when(side == DockSide::Left, Styled::border_r_1)
             .when(side == DockSide::Right, Styled::border_l_1)
             .when(side == DockSide::Top, Styled::border_b_1)
             .when(side == DockSide::Bottom, Styled::border_t_1)
-            .text_color(theme.muted)
+            .text_color(colors.strip_ink)
             .overflow_hidden()
             .when(ctx.dock.collapsible && !ctx.dock.auto_collapsed, |el| {
-                el.hover(move |style| style.bg(theme.hover))
+                el.hover(move |style| style.bg(hover))
             })
-            .child(edge_icon(side, false).render(theme.muted))
+            .child(edge_icon(side, false).render(colors.strip_icon_ink))
             .when(!labels.is_empty(), |el| {
                 el.child(
                     div()
@@ -313,7 +403,12 @@ pub trait DockChromeSkin: 'static {
                         .truncate()
                         .text_size(px(if vertical { 9.0 } else { 11.0 }))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .when(vertical, |el| el.px_1().rounded_sm().bg(theme.selected))
+                        .when(vertical, |el| {
+                            el.px_1()
+                                .rounded_sm()
+                                .bg(colors.strip_badge_bg)
+                                .text_color(colors.strip_badge_ink)
+                        })
                         .child(if vertical { badge } else { labels }),
                 )
             })
@@ -326,13 +421,14 @@ pub trait DockChromeSkin: 'static {
         dock: &SolvedEdgeDock,
         hovered: bool,
         active: bool,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
-        divider(dock.physical_side.axis(), hovered, active, theme)
+        divider(dock.physical_side.axis(), hovered, active, style)
     }
 
     /// Renders an empty, unavailable, or temporarily reserved content slot.
-    fn render_hint(&self, hint: DockHint, labels: &DockSkinLabels, theme: DockTheme) -> AnyElement {
+    fn render_hint(&self, hint: DockHint, style: &DockStyle) -> AnyElement {
+        let labels = &style.labels;
         let text = match hint {
             DockHint::EmptyCentral => labels.empty_central.clone(),
             DockHint::EmptySurface => labels.empty_surface.clone(),
@@ -348,24 +444,29 @@ pub trait DockChromeSkin: 'static {
             .justify_center()
             .p_2()
             .text_size(px(12.0))
-            .text_color(theme.muted)
-            .child(text)
+            .text_color(style.theme.surfaces.empty_hint_ink)
+            .when(!text.is_empty(), |el| el.child(text))
             .into_any_element()
     }
 
-    /// Renders a splitter within its solved draw bounds. The hit area can be wider.
+    /// Renders a splitter hairline in draw bounds or its interactive pill in hit bounds.
     fn render_splitter(
         &self,
         axis: Axis,
         hovered: bool,
         active: bool,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
-        divider(axis, hovered, active, theme)
+        divider(axis, hovered, active, style)
     }
 
     /// Renders the intersection of orthogonal splitters.
-    fn render_junction(&self, active: bool, theme: DockTheme) -> AnyElement {
+    fn render_junction(&self, active: bool, style: &DockStyle) -> AnyElement {
+        let color = if active {
+            style.theme.splitters.junction_active
+        } else {
+            style.theme.splitters.junction_hover
+        };
         let extent = px(if active { 12.0 } else { 10.0 });
         div()
             .size_full()
@@ -379,7 +480,7 @@ pub trait DockChromeSkin: 'static {
                     .w(extent)
                     .h(px(2.0))
                     .rounded_full()
-                    .bg(theme.accent),
+                    .bg(color),
             )
             .child(
                 div()
@@ -387,7 +488,7 @@ pub trait DockChromeSkin: 'static {
                     .w(px(2.0))
                     .h(extent)
                     .rounded_full()
-                    .bg(theme.accent),
+                    .bg(color),
             )
             .into_any_element()
     }
@@ -397,7 +498,7 @@ pub trait DockChromeSkin: 'static {
         &self,
         button: &DropGuideButton,
         scope: GuideClusterScope,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
         let outer = matches!(scope, GuideClusterScope::OuterRoot(_));
         let icon = match (outer, button.physical_side) {
@@ -411,42 +512,45 @@ pub trait DockChromeSkin: 'static {
             (true, Some(DockSide::Top)) => DockIcon::GuideOuterTop,
             (true, Some(DockSide::Bottom)) => DockIcon::GuideOuterBottom,
         };
+        let colors = &style.theme.overlays;
         let color = if button.active {
-            theme.on_accent
-        } else if button.enabled {
-            theme.text
+            colors.guide_active_ink
         } else {
-            theme.muted
+            colors.guide_ink
+        };
+        let (bg, border) = if button.active {
+            (colors.guide_active_bg, colors.guide_active_border)
+        } else if outer {
+            (colors.guide_outer_bg, colors.guide_outer_border)
+        } else {
+            (colors.guide_bg, colors.guide_border)
         };
         div()
             .size_full()
             .flex()
             .justify_center()
             .items_center()
-            .rounded_md()
-            .when(outer, |el| {
-                el.border_1().border_color(theme.border).shadow_md()
-            })
-            .bg(if button.active {
-                theme.accent
-            } else if outer {
-                theme.chrome
-            } else {
-                theme.selected
-            })
+            .rounded(px(ResolvedMetrics::radius(
+                style.metrics.guide_radius,
+                button.bounds,
+            )))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .when(outer && style.metrics.shadows_enabled, Styled::shadow_md)
             .opacity(if button.enabled { 1.0 } else { 0.55 })
             .child(icon.render(color))
             .into_any_element()
     }
 
     /// Renders the translucent preview of a docked drop.
-    fn render_drop_preview(&self, theme: DockTheme) -> AnyElement {
+    fn render_drop_preview(&self, style: &DockStyle) -> AnyElement {
         div()
             .size_full()
             .rounded_sm()
             .border_1()
-            .border_color(theme.accent)
-            .bg(theme.accent.opacity(0.19))
+            .border_color(style.theme.overlays.drop_preview_border)
+            .bg(style.theme.overlays.drop_preview_fill)
             .into_any_element()
     }
 
@@ -455,36 +559,36 @@ pub trait DockChromeSkin: 'static {
         &self,
         title: SharedString,
         badge: SharedString,
-        theme: DockTheme,
+        style: &DockStyle,
     ) -> AnyElement {
         div()
             .size_full()
             .overflow_hidden()
-            .rounded_md()
+            .rounded(px(style.metrics.floating_radius))
             .border_1()
-            .border_color(theme.accent)
-            .bg(theme.surface.opacity(0.76))
-            .shadow_lg()
+            .border_color(style.theme.overlays.floating_preview_border)
+            .bg(style.theme.overlays.floating_preview_fill)
+            .when(style.metrics.shadows_enabled, Styled::shadow_lg)
             .child(
                 div()
-                    .h(px(29.0))
+                    .h(px(style.metrics.floating_title_height))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .bg(theme.chrome.opacity(0.92))
+                    .bg(style.theme.overlays.floating_preview_title_bg)
                     .border_b_1()
-                    .border_color(theme.accent.opacity(0.55))
+                    .border_color(style.theme.overlays.floating_preview_border.opacity(0.55))
                     .text_size(px(12.0))
-                    .text_color(theme.text)
-                    .child(DockIcon::Float.render(theme.accent))
+                    .text_color(style.theme.overlays.floating_preview_title_ink)
+                    .child(DockIcon::Float.render(style.theme.overlays.floating_preview_badge_ink))
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
                         div()
                             .px_1()
                             .rounded_sm()
-                            .bg(theme.accent.opacity(0.18))
-                            .text_color(theme.accent)
+                            .bg(style.theme.overlays.floating_preview_badge_bg)
+                            .text_color(style.theme.overlays.floating_preview_badge_ink)
                             .text_size(px(10.0))
                             .child(badge),
                     ),
@@ -493,14 +597,14 @@ pub trait DockChromeSkin: 'static {
     }
 
     /// Renders the popup background behind tab and action rows.
-    fn render_popup(&self, theme: DockTheme) -> AnyElement {
+    fn render_popup(&self, style: &DockStyle) -> AnyElement {
         div()
             .size_full()
-            .bg(theme.chrome)
+            .bg(style.theme.popups.bg)
             .border_1()
-            .border_color(theme.border)
-            .rounded_md()
-            .shadow_lg()
+            .border_color(style.theme.popups.border)
+            .rounded(px(style.metrics.popup_radius))
+            .when(style.metrics.shadows_enabled, Styled::shadow_lg)
             .into_any_element()
     }
 }
@@ -524,29 +628,38 @@ pub(crate) const fn edge_icon(side: DockSide, open: bool) -> DockIcon {
     }
 }
 
-fn divider(axis: Axis, hovered: bool, active: bool, theme: DockTheme) -> AnyElement {
+fn divider(axis: Axis, hovered: bool, active: bool, style: &DockStyle) -> AnyElement {
     let vertical = axis == Axis::Horizontal;
+    let metrics = &style.metrics;
+    let colors = &style.theme.splitters;
+    let (length, color) = if active {
+        (metrics.splitter_pill_active_length, colors.active)
+    } else {
+        (metrics.splitter_pill_hover_length, colors.hover)
+    };
+    let thickness = px(metrics.splitter_pill_thickness);
     div()
-        .relative()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .bg(theme.border)
-                .when(vertical, |el| el.w(px(1.0)).h_full())
-                .when(!vertical, |el| el.w_full().h(px(1.0))),
-        )
-        .when(hovered || active, |el| {
-            let length = px(if active { 44.0 } else { 28.0 });
+        .when(!hovered && !active, |el| {
             el.child(
                 div()
-                    .absolute()
+                    .bg(colors.idle)
+                    .when(vertical, |el| el.w(px(1.0)).h_full())
+                    .when(!vertical, |el| el.w_full().h(px(1.0))),
+            )
+        })
+        .when(hovered || active, |el| {
+            el.child(
+                div()
                     .rounded_full()
-                    .bg(theme.accent)
-                    .when(vertical, |el| el.w(px(3.0)).h(length).max_h_full())
-                    .when(!vertical, |el| el.w(length).max_w_full().h(px(3.0))),
+                    .bg(color)
+                    .max_w_full()
+                    .max_h_full()
+                    .when(vertical, |el| el.w(thickness).h(px(length)))
+                    .when(!vertical, |el| el.w(px(length)).h(thickness)),
             )
         })
         .into_any_element()

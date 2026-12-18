@@ -24,15 +24,16 @@ use gpui::{
     size,
 };
 use gpui_dockspace::{
-    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockSkinLabels,
-    DockSurfaceView, DockTheme, DockWorkspace, EdgeDockStripContext, PanelMenuItem, TabChrome,
-    TabStripConfig,
+    DefaultGpuiDockSkin, DockChromeSkin, DockHint, DockIcon, DockPanel, DockStyle, DockSurfaceView,
+    DockWorkspace, EdgeDockStripContext, PanelMenuItem, TabChrome, TabStripConfig,
 };
 
 #[path = "gpui_integration/islands.rs"]
 mod islands;
 #[path = "gpui_integration/regressions.rs"]
 mod regressions;
+#[path = "gpui_integration/theming.rs"]
+mod theming;
 
 const A: ItemId = ItemId::const_new::<1>();
 const B: ItemId = ItemId::const_new::<2>();
@@ -504,11 +505,7 @@ impl ChromeProbe {
 }
 
 impl DockChromeSkin for ChromeProbe {
-    fn tab_strip_config(&self) -> TabStripConfig {
-        self.1
-    }
-
-    fn render_tab(&self, tab: TabChrome, theme: DockTheme) -> AnyElement {
+    fn render_tab(&self, tab: TabChrome, theme: &DockStyle) -> AnyElement {
         let slot = tab.selected.then_some(tab.close_extent);
         div()
             .size_full()
@@ -523,7 +520,7 @@ impl DockChromeSkin for ChromeProbe {
             .into_any_element()
     }
 
-    fn render_control(&self, icon: DockIcon, enabled: bool, theme: DockTheme) -> AnyElement {
+    fn render_control(&self, icon: DockIcon, enabled: bool, theme: &DockStyle) -> AnyElement {
         div()
             .size_full()
             .relative()
@@ -540,7 +537,7 @@ impl DockChromeSkin for ChromeProbe {
     fn render_floating_frame(
         &self,
         floating: &dockspace::SolvedFloating,
-        _: DockTheme,
+        _: &DockStyle,
     ) -> AnyElement {
         let id = floating.id;
         self.record(move |_| ChromePaint::Frame(id))
@@ -552,7 +549,7 @@ impl DockChromeSkin for ChromeProbe {
         frontmost: bool,
         direction: LayoutDirection,
         actions: Pixels,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         div()
             .size_full()
@@ -575,7 +572,7 @@ impl DockChromeSkin for ChromeProbe {
             .into_any_element()
     }
 
-    fn render_drop_preview(&self, _: DockTheme) -> AnyElement {
+    fn render_drop_preview(&self, _: &DockStyle) -> AnyElement {
         self.record(|_| ChromePaint::Preview)
     }
 
@@ -583,7 +580,7 @@ impl DockChromeSkin for ChromeProbe {
         &self,
         button: &dockspace::DropGuideButton,
         scope: dockspace::GuideClusterScope,
-        theme: DockTheme,
+        theme: &DockStyle,
     ) -> AnyElement {
         if matches!(scope, dockspace::GuideClusterScope::LocalNode(_)) {
             self.record(|_| ChromePaint::LocalGuide)
@@ -592,7 +589,7 @@ impl DockChromeSkin for ChromeProbe {
         }
     }
 
-    fn render_edge_dock_strip(&self, _: EdgeDockStripContext<'_>, _: DockTheme) -> AnyElement {
+    fn render_edge_dock_strip(&self, _: EdgeDockStripContext<'_>, _: &DockStyle) -> AnyElement {
         self.record(|_| ChromePaint::Strip)
     }
 
@@ -601,16 +598,16 @@ impl DockChromeSkin for ChromeProbe {
         _: &dockspace::SolvedEdgeDock,
         hovered: bool,
         active: bool,
-        _: DockTheme,
+        _: &DockStyle,
     ) -> AnyElement {
         self.record(move |_| ChromePaint::Handle { hovered, active })
     }
 
-    fn render_splitter(&self, _: Axis, hovered: bool, active: bool, _: DockTheme) -> AnyElement {
+    fn render_splitter(&self, _: Axis, hovered: bool, active: bool, _: &DockStyle) -> AnyElement {
         self.record(move |_| ChromePaint::Splitter { hovered, active })
     }
 
-    fn render_junction(&self, active: bool, _: DockTheme) -> AnyElement {
+    fn render_junction(&self, active: bool, _: &DockStyle) -> AnyElement {
         self.record(move |_| ChromePaint::Junction { active })
     }
 }
@@ -966,6 +963,7 @@ fn stationary_double_click_zooms_when_the_same_tab_scrolls_its_close_slot_under_
             ..TabStripConfig::default()
         },
     );
+    work.update(|ws, _, cx| ws.customize_style(|style| style.metrics.tab_strip = probe.1, cx));
     work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
     work.ui.simulate_resize(size(px(440.0), px(400.0)));
     work.frame();
@@ -1207,8 +1205,9 @@ fn drag_near_an_overflow_edge_scrolls_and_guards_scroll_and_pinch(cx: &mut TestA
     work.ui.simulate_event(pinch.clone());
     assert_eq!((editor.scrolls.get(), editor.pinches.get()), (1, 1));
     let start = work.tab(A);
+    let edge = work.tab(B).right() - px(4.0);
     work.press(start.center());
-    work.drag_to(point(px(358.0), start.center().y), Modifiers::none());
+    work.drag_to(point(edge, start.center().y), Modifiers::none());
     for _ in 0..4 {
         cx.executor().advance_clock(Duration::from_millis(16));
         work.frame();
@@ -1498,6 +1497,7 @@ fn dirty_pinned_tab_reserves_a_status_slot_in_a_compact_strip(cx: &mut TestAppCo
             ..TabStripConfig::default()
         },
     );
+    work.update(|ws, _, cx| ws.customize_style(|style| style.metrics.tab_strip = probe.1, cx));
     work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
     work.frame();
     assert!(
@@ -1932,7 +1932,7 @@ fn fractional_floating_border_paints_above_content_and_preserves_input(cx: &mut 
             &self,
             floating: &dockspace::SolvedFloating,
             border_width: Pixels,
-            theme: DockTheme,
+            theme: &DockStyle,
         ) -> Option<AnyElement> {
             self.width.set(Some(border_width));
             if self.show_border {
@@ -1979,11 +1979,11 @@ fn fractional_floating_border_paints_above_content_and_preserves_input(cx: &mut 
         assert_eq!(width.replace(None), Some(px(1.0)));
         work.ui.update(|window, cx| {
             let theme = work.ws.read(cx).theme();
-            let border_color = theme.accent.opacity(0.65);
+            let border_color = theme.floating.border_frontmost;
             let quads = window.painted_quads();
             for (inner, fill) in [
-                (floating.title_bounds, theme.chrome),
-                (floating.content_bounds, theme.surface),
+                (floating.title_bounds, theme.floating.title_bg_frontmost),
+                (floating.content_bounds, theme.floating.bg),
             ] {
                 let sample =
                     point(px((inner.max().x() - 1.0) as f32), center(inner).y).scale(scale);
@@ -2012,7 +2012,7 @@ fn fractional_floating_border_paints_above_content_and_preserves_input(cx: &mut 
 
     set_border(&mut work, false);
     work.ui.update(|window, cx| {
-        let accent = work.ws.read(cx).theme().accent.opacity(0.65);
+        let accent = work.ws.read(cx).theme().floating.border_frontmost;
         assert!(
             !window
                 .painted_quads()
@@ -2546,7 +2546,7 @@ fn deferred_close_approval_veto_stale_and_live_policy(cx: &mut TestAppContext) {
 struct HintSkin(Rc<RefCell<Vec<WindowId>>>);
 
 impl DockChromeSkin for HintSkin {
-    fn render_hint(&self, hint: DockHint, labels: &DockSkinLabels, theme: DockTheme) -> AnyElement {
+    fn render_hint(&self, hint: DockHint, theme: &DockStyle) -> AnyElement {
         if hint == DockHint::DraggingOut {
             let hints = self.0.clone();
             canvas(
@@ -2558,7 +2558,7 @@ impl DockChromeSkin for HintSkin {
             .size_full()
             .into_any_element()
         } else {
-            gpui_dockspace::DefaultGpuiDockSkin.render_hint(hint, labels, theme)
+            gpui_dockspace::DefaultGpuiDockSkin.render_hint(hint, theme)
         }
     }
 }
@@ -3134,6 +3134,7 @@ fn truncated_layout_tab_exposes_its_full_title_and_aggregates_dirty_status(
             ..TabStripConfig::default()
         },
     );
+    work.update(|ws, _, cx| ws.customize_style(|style| style.metrics.tab_strip = probe.1, cx));
     work.update(|ws, _, cx| {
         ws.set_skin(probe.clone(), cx);
         ws.select_tab(tabs, key, cx).unwrap();

@@ -427,7 +427,7 @@ impl DockWorkspace {
             .ok_or(DockError::UnknownSurface(stamp.surface))?
             .bounds;
         let metrics = Metrics {
-            skin: self.skin.as_ref(),
+            chrome: &self.style.metrics,
             panels: &self.panels,
             cx,
         };
@@ -650,7 +650,7 @@ impl DockWorkspace {
             }
             Gesture::Resize { moving, .. } => {
                 let metrics = Metrics {
-                    skin: self.skin.as_ref(),
+                    chrome: &self.style.metrics,
                     panels: &self.panels,
                     cx,
                 };
@@ -695,7 +695,7 @@ impl DockWorkspace {
                         .and_then(|frame| local_point(event.position, frame.bounds.origin))
                     {
                         let metrics = Metrics {
-                            skin: self.skin.as_ref(),
+                            chrome: &self.style.metrics,
                             panels: &self.panels,
                             cx,
                         };
@@ -828,7 +828,7 @@ impl DockWorkspace {
             self.core.policy_mut().allow_multiview = false;
         }
         let metrics = Metrics {
-            skin: self.skin.as_ref(),
+            chrome: &self.style.metrics,
             panels: &self.panels,
             cx,
         };
@@ -950,7 +950,7 @@ impl DockWorkspace {
             .ok_or(DockError::UnknownSurface(surface))?
             .bounds;
         let metrics = Metrics {
-            skin: self.skin.as_ref(),
+            chrome: &self.style.metrics,
             panels: &self.panels,
             cx,
         };
@@ -1156,7 +1156,7 @@ impl DockWorkspace {
             } else if self.core.is_dragging() {
                 let update = self.drag_update(None, None, true, hover.modifiers, cx);
                 let metrics = Metrics {
-                    skin: self.skin.as_ref(),
+                    chrome: &self.style.metrics,
                     panels: &self.panels,
                     cx,
                 };

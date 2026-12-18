@@ -188,8 +188,7 @@ impl Render for ProvisionalDragView {
             return div().size_full();
         };
         let skin = ws.skin.clone();
-        let theme = ws.theme;
-        let labels = ws.labels.clone();
+        let style = ws.style.clone();
         let title = slot.title.clone();
         let item = ghost.item;
         let direction = ghost.direction;
@@ -201,7 +200,7 @@ impl Render for ProvisionalDragView {
                 .render_drag_preview(window, cx)
                 .unwrap_or_else(|| panel.view().into_any_element())
         } else {
-            skin.render_hint(DockHint::DraggingOut, &labels, theme)
+            skin.render_hint(DockHint::DraggingOut, &style)
         };
         div().size_full().p(px(2.0)).child(
             div()
@@ -210,15 +209,15 @@ impl Render for ProvisionalDragView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded_md()
+                .rounded(px(style.metrics.floating_radius))
                 .p(px(1.0))
-                .bg(theme.surface)
+                .bg(style.theme.floating.bg)
                 .child(
                     div()
                         .w_full()
-                        .h(skin.floating_title_height())
+                        .h(px(style.metrics.floating_title_height))
                         .flex_none()
-                        .child(skin.render_title_bar(title, true, direction, px(0.0), theme)),
+                        .child(skin.render_title_bar(title, true, direction, px(0.0), &style)),
                 )
                 .child(
                     div()
@@ -232,9 +231,9 @@ impl Render for ProvisionalDragView {
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded_md()
+                        .rounded(px(style.metrics.floating_radius))
                         .border_1()
-                        .border_color(theme.accent),
+                        .border_color(style.theme.floating.border_frontmost),
                 ),
         )
     }
