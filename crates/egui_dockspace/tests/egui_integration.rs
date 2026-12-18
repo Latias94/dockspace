@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/chrome.rs"]
+mod chrome;
 #[path = "support/islands.rs"]
 mod islands;
 #[path = "support/theme.rs"]
@@ -446,7 +448,7 @@ fn tab_body_center(
         .iter()
         .find(|t| t.key == key)
         .expect("tab item must exist");
-    rect_center(item.text_bounds)
+    rect_center(item.text_bounds())
 }
 
 fn tab_close_center(
@@ -463,7 +465,7 @@ fn tab_close_center(
         .iter()
         .find(|t| t.key == key)
         .expect("tab item must exist");
-    rect_center(item.close_bounds.expect("tab close button must exist"))
+    rect_center(item.close_bounds().expect("tab close button must exist"))
 }
 
 fn key_press(key: Key, modifiers: Modifiers) -> Event {
@@ -2384,7 +2386,7 @@ fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
         .overlay
         .as_ref()
         .unwrap();
-    assert_eq!(overlay.target_floating, None);
+    assert_eq!(overlay.target_floating(), None);
     assert!(
         overlay
             .drop_preview
@@ -2445,7 +2447,7 @@ fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
         .overlay
         .as_ref()
         .unwrap();
-    assert_eq!(overlay.target_floating, Some(floating));
+    assert_eq!(overlay.target_floating(), Some(floating));
     let (preview, float_frame) = paint_order(&foreground);
     assert!(
         preview > float_frame,
@@ -5939,7 +5941,7 @@ mod native_placement {
             if let Some(monitor) = self
                 .monitors
                 .iter()
-                .find(|monitor| monitor.bounds.contains(bounds.min()))
+                .find(|monitor| monitor.bounds.contains(bounds.center()))
             {
                 window.backing_scale = monitor.scale_factor.get() as f32;
             }

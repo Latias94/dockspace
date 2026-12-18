@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Apply the eframe 0.38.0 viewport handles patch to a local crate copy (Python 3.11+).
+"""Apply the eframe 0.38.1 viewport handles patch to a local crate copy (Python 3.11+).
 
 Usage:
     python3 scripts/apply_eframe_patch.py --output <dir>
-    python3 scripts/apply_eframe_patch.py --source <eframe-0.38.0-dir> --output <dir>
+    python3 scripts/apply_eframe_patch.py --source <eframe-0.38.1-dir> --output <dir>
     python3 scripts/apply_eframe_patch.py --self-test
 
 This script never modifies Cargo's global registry cache or the root workspace Cargo.lock.
@@ -26,7 +26,7 @@ import tomllib
 from pathlib import Path
 
 CRATE_NAME = "eframe"
-CRATE_VERSION = "0.38.0"
+CRATE_VERSION = "0.38.1"
 EFRAME_DIR_NAME = f"{CRATE_NAME}-{CRATE_VERSION}"
 MARKER_FILE = ".dockspace-eframe-patch.json"
 MARKER_IDENTITY = {
@@ -86,28 +86,32 @@ def regular_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def check_eframe_manifest(directory: Path) -> None:
+def check_eframe_manifest(directory: Path, version: str = CRATE_VERSION) -> None:
     manifest = directory / "Cargo.toml"
     package = tomllib.loads(regular_text(manifest)).get("package")
     if not isinstance(package, dict) or (
         package.get("name"), package.get("version")
-    ) != (CRATE_NAME, CRATE_VERSION):
-        raise ValueError(f"expected package {CRATE_NAME} {CRATE_VERSION} in {manifest}")
+    ) != (CRATE_NAME, version):
+        raise ValueError(f"expected package {CRATE_NAME} {version} in {manifest}")
 
 
 def check_generated_crate(directory: Path) -> None:
     marker = directory / MARKER_FILE
     try:
         data = json.loads(regular_text(marker))
-        if not isinstance(data, dict) or any(
-            data.get(key) != value for key, value in MARKER_IDENTITY.items()
+        version = data.get("version") if isinstance(data, dict) else None
+        if (
+            not isinstance(version, str)
+            or not re.fullmatch(r"0\.38\.[0-9]+", version)
+            or data.get("generator") != MARKER_IDENTITY["generator"]
+            or data.get("crate") != CRATE_NAME
         ):
             raise ValueError(f"invalid generator, crate or version in {marker}")
         digest = data.get("patch_sha256")
         # Allow earlier revisions of the patch so --force can upgrade them.
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             raise ValueError(f"invalid patch SHA-256 in {marker}")
-        check_eframe_manifest(directory)
+        check_eframe_manifest(directory, version)
     except (OSError, ValueError) as exc:
         raise ValueError(f"refusing to replace {directory} without a valid {MARKER_FILE} "
                          f"and matching Cargo.toml ({exc})") from exc
@@ -234,7 +238,7 @@ def self_test() -> int:
             self.patch_file = self.root / "fixture.patch"
             self.source.mkdir()
             (self.source / "Cargo.toml").write_text(
-                '[package]\nname = "eframe"\nversion = "0.38.0"\n', encoding="utf-8",
+                '[package]\nname = "eframe"\nversion = "0.38.1"\n', encoding="utf-8",
             )
             diff = []
             for name, expected in PATCH_MARKERS.items():
@@ -294,14 +298,29 @@ def self_test() -> int:
         def test_requires_package_identity_in_manifest(self):
             old_file = self.mark_old_output()
             manifest = self.output / "Cargo.toml"
-            for content in ('[package]\nname = "other"\nversion = "0.38.0"\n[metadata]\nname = "eframe"',
+            for content in ('[package]\nname = "other"\nversion = "0.38.1"\n[metadata]\nname = "eframe"',
                             '[package]\nname = "eframe"\nversion = "0.37.0"',
-                            '[package]\nname = "eframe"\nversion = "0.38.0"\ninvalid'):
+                            '[package]\nname = "eframe"\nversion = "0.38.1"\ninvalid'):
                 with self.subTest(content=content):
                     manifest.write_text(content, encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "matching Cargo.toml"):
                         self.run_patch(force=True)
                     self.assertEqual(old_file.read_text(), "working output")
+
+        def test_force_upgrades_0380_output(self):
+            old_file = self.mark_old_output()
+            marker = self.output / MARKER_FILE
+            data = json.loads(marker.read_text())
+            marker.write_text(json.dumps({**data, "version": "0.38.0"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "matching Cargo.toml"):
+                self.run_patch(force=True)
+            manifest = self.output / "Cargo.toml"
+            manifest.write_text(manifest.read_text().replace("0.38.1", "0.38.0"), encoding="utf-8")
+            self.run_patch(force=True)
+            self.assertFalse(old_file.exists())
+            self.assertEqual(json.loads(marker.read_text())["version"], "0.38.1")
+            check_eframe_manifest(self.output)
+            self.assert_no_staging_files()
 
         def test_requires_force_for_marked_output(self):
             old_file = self.mark_old_output()
@@ -416,11 +435,11 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     patch_file = repo_root / "patches" / "eframe-0.38-viewport-handles.patch"
     parser = argparse.ArgumentParser(
-        description="Copy crates.io eframe 0.38.0 and apply the secondary viewport handle patch."
+        description="Copy crates.io eframe 0.38.1 and apply the secondary viewport handle patch."
     )
     parser.add_argument(
         "--source", type=Path,
-        help="Path to an unpacked eframe-0.38.0 directory (defaults to Cargo registry cache).",
+        help="Path to an unpacked eframe-0.38.1 directory (defaults to Cargo registry cache).",
     )
     parser.add_argument(
         "--output", type=Path,
@@ -436,8 +455,8 @@ def main() -> int:
     source = args.source or find_cached_eframe()
     if source is None:
         print(
-            "error: could not locate eframe-0.38.0 in Cargo registry cache.\n"
-            "Run `cargo fetch` in the workspace first or pass --source <path-to-eframe-0.38.0>.",
+            "error: could not locate eframe-0.38.1 in Cargo registry cache.\n"
+            "Run `cargo fetch` in the workspace first or pass --source <path-to-eframe-0.38.1>.",
             file=sys.stderr,
         )
         return 1

@@ -316,8 +316,7 @@ impl EguiDockWorkspace {
         );
         let end = paint_end();
         for dock in solved.edge_docks.iter().filter(|dock| dock.is_island()) {
-            let blocked =
-                occluded || (elevated && owner != Some(SurfaceHitOwner::IslandEdge(dock.root)));
+            let blocked = occluded || (elevated && owner != Some(dock.owner()));
             self.render_edge_dock(
                 surface,
                 avail,
@@ -372,7 +371,10 @@ impl EguiDockWorkspace {
             let bars = self.prepare_surface(&current, ui, &style, viewer);
             // A restore or mode switch can move the same focused header to another
             // layer within this pass. Retire the old paint before drawing its new owner.
-            if solved.zoomed != current.zoomed || solved.main_bounds != current.main_bounds {
+            if solved.zoomed != current.zoomed
+                || solved.main_bounds != current.main_bounds
+                || solved.main != current.main
+            {
                 ctx.graphics_mut(|graphics| {
                     let list = graphics.entry(base);
                     for index in start..end {
@@ -416,13 +418,13 @@ impl EguiDockWorkspace {
             solved = current;
         }
         self.render_surface_contents(&solved, avail, ui, &style, viewer);
+        if interactive && let Some(overlay) = &solved.overlay {
+            self.render_overlay(&solved, avail, overlay, ui, &style);
+        }
         match self.gesture {
             Gesture::Drag { .. } => self.render_drag_feedback(&solved, avail, ui, &style),
             Gesture::Resize { cursor, .. } => ctx.set_cursor_icon(cursor),
             _ => {}
-        }
-        if interactive && let Some(overlay) = &solved.overlay {
-            self.render_overlay(&solved, avail, overlay, ui, &style);
         }
         if !ctx.input(|input| input.pointer.button_down(PointerButton::Middle)) {
             self.middle_tab_press
@@ -700,7 +702,10 @@ impl EguiDockWorkspace {
                 .is_some_and(|bounds| bounds.contains(point))
         {
             let hit = if strip
-                .action_bounds(HeaderActionId::PaneMenu)
+                .visible_action_bounds(
+                    HeaderActionId::PaneMenu,
+                    layout.owner_clip(layout.owner_for_root(tabs.root)?)?,
+                )
                 .is_some_and(|bounds| bounds.contains(point))
             {
                 Some(TabStripHit::Action(HeaderActionId::PaneMenu))
@@ -758,7 +763,7 @@ fn interaction_owner(layout: &SurfaceLayout, point: LogicalPoint) -> Option<Surf
                 && d.resize_handle.is_some_and(|r| r.contains(point))
         })
     {
-        return Some(SurfaceHitOwner::IslandEdge(dock.root));
+        return Some(dock.owner());
     }
     owner
 }

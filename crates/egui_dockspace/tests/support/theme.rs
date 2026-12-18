@@ -566,6 +566,21 @@ fn full_style_partial_tab_strip_matches_sparse_patch_and_label_aliases() {
     assert_eq!(full.metrics.tab_strip.max_tab_width, 210.0);
     assert_eq!(full.metrics.tab_strip.overflow_button_extent, 22.0);
     assert_eq!(full.metrics.tab_strip.spacing, 3.5);
+    assert_eq!(full.metrics.tab_strip.leading_slot_spacing, 4.0);
+    assert_eq!(full.metrics.tab_strip.status_slot_spacing, 4.0);
+    let spacing =
+        json!({"metrics":{"tab_strip":{"leading_slot_spacing":7.0,"status_slot_spacing":9.0}}});
+    let custom: EguiDockStyle = serde_json::from_value(spacing.clone()).unwrap();
+    let patch: EguiDockStylePatch = serde_json::from_value(spacing).unwrap();
+    assert_eq!(
+        custom.metrics.tab_strip,
+        EguiDockStyle::default()
+            .with_patch(&patch)
+            .metrics
+            .tab_strip
+    );
+    assert_eq!(custom.metrics.tab_strip.leading_slot_spacing, 7.0);
+    assert_eq!(custom.metrics.tab_strip.status_slot_spacing, 9.0);
 
     let aliased_patch: EguiDockStylePatch = serde_json::from_value(json!({
         "labels": {

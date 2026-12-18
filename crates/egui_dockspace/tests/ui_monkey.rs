@@ -894,12 +894,12 @@ fn check_strip(strip: &SolvedTabStrip) {
             [
                 tab.full_bounds,
                 tab.visible_bounds,
-                tab.text_bounds,
-                tab.text_layout_bounds,
+                tab.text_bounds(),
+                tab.text_layout_bounds(),
             ]
             .into_iter()
-            .chain(tab.close_bounds)
-            .chain(tab.trailing_slot_bounds),
+            .chain(tab.close_bounds())
+            .chain(tab.trailing_slot_bounds()),
         );
     }
 }
@@ -1052,7 +1052,13 @@ impl Workbench<'_> {
     fn dock_back_point(&self, surface: SurfaceId) -> Pos2 {
         let header = self.embedded_header(surface);
         // Dock Back is the penultimate titlebar action, immediately before Close.
-        pos2(header.max.x - 30.0, header.center().y)
+        pos2(
+            match self.ws.direction() {
+                LayoutDirection::Ltr => header.max.x - 30.0,
+                LayoutDirection::Rtl => header.min.x + 30.0,
+            },
+            header.center().y,
+        )
     }
 
     fn elevated_owner(&self, root: RootId) -> Option<SurfaceHitOwner> {
@@ -1132,7 +1138,7 @@ impl Workbench<'_> {
                             node: tabs.node,
                             key: tab.key,
                             pos,
-                            close: tab.close_bounds.and_then(|bounds| {
+                            close: tab.close_bounds().and_then(|bounds| {
                                 self.hit_point(bounds, owner, |p| {
                                     strip.hit_test(p) == Some(TabStripHit::TabClose(tab.key))
                                 })
@@ -2448,12 +2454,26 @@ impl Workbench<'_> {
                     return Kind::EscapeDrag;
                 }
                 let before = self.ws.dockspace().to_layout();
-                self.drop_on(rng.pick(&guides));
-                assert_ne!(
-                    self.ws.dockspace().to_layout(),
-                    before,
-                    "drop guide activated without docking"
-                );
+                let guide = rng.pick(&guides);
+                // A center drop appends the tab. An already selected last tab in
+                // the same group must stay there without disturbing its siblings.
+                let same_end = guide.scope == GuideClusterScope::LocalNode(tab.node)
+                    && guide.zone == DropZone::Center
+                    && self.layout().tabs(tab.node).is_some_and(|tabs| {
+                        tabs.selected == Some(tab.key)
+                            && tabs.members.last().is_some_and(|last| last.key == tab.key)
+                    });
+                self.drop_on(guide);
+                if same_end {
+                    assert_eq!(self.ws.dockspace().to_layout(), before);
+                    assert!(!self.ws.dockspace().is_dragging());
+                } else {
+                    assert_ne!(
+                        self.ws.dockspace().to_layout(),
+                        before,
+                        "drop guide activated without docking"
+                    );
+                }
             }
             _ => unreachable!("unexpected drag operation {kind:?}"),
         }
@@ -2464,11 +2484,12 @@ impl Workbench<'_> {
 #[test]
 fn semantic_ui_monkey_ltr_and_rtl_real_events() {
     // Keep failing seeds here so the full sequence remains part of the regression suite.
-    const SEEDS: [u64; 5] = [
+    const SEEDS: [u64; 6] = [
         0x1234_5678_9abc_def1,
         0x5eed_aaaa,
         0xd0c5_ace4, // Batched move and press from the host toolbar to a divider.
         0xf10a_71e5,
+        0x0800_f10a, // Exercise floating frame resizing after the slot layout change.
         0x2bad_cafe, // Overlapping divider hitboxes in the RTL replay.
     ];
     const STEPS: usize = 50;

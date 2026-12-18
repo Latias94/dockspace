@@ -3,6 +3,7 @@
 use dockspace::{CloseDecision, CloseToken, ItemId, NodeId, PaneSizing, SurfaceId};
 use egui::{Id, Ui, WidgetText};
 
+pub(crate) const PREVIEW_DIRECTION: &str = "egui_dockspace.preview_direction";
 const HINT: &str = "egui_dockspace.hint";
 
 #[derive(Clone)]
@@ -170,14 +171,42 @@ pub trait PaneViewer {
                 stroke,
             );
 
-            let mut header_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(("dockspace_provisional_header", item.get()))
-                    .max_rect(header_rect.shrink2(egui::vec2(10.0, 2.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            header_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
-            header_ui.strong(title);
+            let direction = ui
+                .stack()
+                .tags()
+                .get_downcast::<dockspace::LayoutDirection>(PREVIEW_DIRECTION)
+                .copied()
+                .unwrap_or(dockspace::LayoutDirection::Ltr);
+            let bounds =
+                dockspace::LogicalRect::new(0.0, 0.0, f64::from(full.width()), f64::from(header_h));
+            if let Ok(bounds) = bounds {
+                let slots = dockspace_chrome::solve_content_slots(
+                    bounds,
+                    bounds,
+                    direction,
+                    dockspace_chrome::ContentSlotSpec::default().with_padding(10.0, 10.0),
+                );
+                if slots.text.is_visible() {
+                    let r = slots.text.layout_bounds;
+                    let layout = if direction == dockspace::LayoutDirection::Rtl {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    let rect = egui::Rect::from_min_size(
+                        header_rect.min + egui::vec2(r.x() as f32, 0.0),
+                        egui::vec2(r.width() as f32, header_h),
+                    );
+                    let mut header_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("dockspace_provisional_header", item.get()))
+                            .max_rect(rect)
+                            .layout(layout),
+                    );
+                    header_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    header_ui.strong(title);
+                }
+            }
 
             if body_rect.height() >= 8.0 && body_rect.width() >= 8.0 {
                 let mut body_ui = ui.new_child(
@@ -190,7 +219,7 @@ pub trait PaneViewer {
                 self.ui(&mut body_ui, item);
             }
 
-            if footer_h >= 12.0 {
+            if footer_h >= 12.0 && footer_rect.width() > 16.0 {
                 let mut footer_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("dockspace_provisional_footer", item.get()))

@@ -287,26 +287,69 @@ pub(crate) fn viewport_placement_from_egui(
         return None;
     }
     let outer = info.outer_rect.or(info.inner_rect)?;
-    let scale = f64::from(info.native_pixels_per_point.unwrap_or(pixels_per_point)).max(0.25);
-    let bounds = PhysicalRect::new(
-        f64::from(outer.min.x),
-        f64::from(outer.min.y),
-        f64::from(outer.width()).max(1.0),
-        f64::from(outer.height()).max(1.0),
-    )
-    .ok()?;
     let state = if info.maximized == Some(true) || info.fullscreen == Some(true) {
         ViewportWindowState::Maximized
     } else {
         ViewportWindowState::Normal
     };
-    // `egui::ViewportInfo::outer_rect` is always expressed in egui logical points.
-    Some(ViewportPlacement {
-        bounds,
-        coordinate_space: ViewportCoordinateSpace::Logical,
-        scale_factor: scale,
-        state,
-    })
+    EguiScale::new(pixels_per_point, info.native_pixels_per_point).placement(outer, state)
+}
+
+/// Desktop coordinates count physical pixels on Win32/X11 and logical points on `AppKit`.
+/// In both cases the backing scale stored in a placement excludes egui zoom.
+#[derive(Clone, Copy)]
+pub(crate) struct EguiScale {
+    native: f64,
+    pixels_per_point: f64,
+}
+
+impl EguiScale {
+    fn new(ppp: f32, native: Option<f32>) -> Self {
+        Self {
+            native: f64::from(native.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0)),
+            pixels_per_point: f64::from(ppp),
+        }
+    }
+    pub(crate) fn current(ctx: &egui::Context) -> Self {
+        Self::new(ctx.pixels_per_point(), ctx.native_pixels_per_point())
+    }
+
+    fn zoom(self) -> f64 {
+        self.pixels_per_point / self.native
+    }
+
+    pub(crate) fn units(self) -> f64 {
+        if cfg!(target_os = "macos") {
+            self.zoom()
+        } else {
+            self.pixels_per_point
+        }
+    }
+    pub(crate) fn placement(
+        self,
+        outer: Rect,
+        state: ViewportWindowState,
+    ) -> Option<ViewportPlacement> {
+        let scale = self.units();
+        let bounds = PhysicalRect::new(
+            f64::from(outer.min.x) * scale,
+            f64::from(outer.min.y) * scale,
+            (f64::from(outer.width()) * scale).max(1.0),
+            (f64::from(outer.height()) * scale).max(1.0),
+        )
+        .ok()?;
+        let coordinate_space = if cfg!(target_os = "macos") {
+            ViewportCoordinateSpace::Logical
+        } else {
+            ViewportCoordinateSpace::Physical
+        };
+        Some(ViewportPlacement {
+            bounds,
+            coordinate_space,
+            scale_factor: self.native,
+            state,
+        })
+    }
 }
 
 /// Best available bounds for the host monitor using egui-only geometry. When the host is on a
@@ -334,14 +377,20 @@ pub(crate) fn fallback_monitor_bounds(info: &ViewportInfo) -> Option<Rect> {
 #[must_use]
 pub(crate) fn placement_to_egui_rect(
     placement: ViewportPlacement,
-    fallback_scale: f64,
+    scale: EguiScale,
     monitor_bounds: Option<Rect>,
 ) -> (Pos2, Vec2, bool) {
-    let (position_scale, size_scale) = match placement.coordinate_space {
-        ViewportCoordinateSpace::Logical => (1.0, 1.0),
-        ViewportCoordinateSpace::Physical => {
-            (fallback_scale.max(0.25), placement.scale_factor.max(0.25))
-        }
+    let size_scale = scale.zoom()
+        * match placement.coordinate_space {
+            ViewportCoordinateSpace::Logical => 1.0,
+            ViewportCoordinateSpace::Physical => placement.scale_factor,
+        };
+    let position_scale = if placement.coordinate_space == ViewportCoordinateSpace::Physical
+        && !cfg!(target_os = "macos")
+    {
+        scale.units()
+    } else {
+        size_scale
     };
     let mut pos = Pos2::new(
         (placement.bounds.x() / position_scale) as f32,
@@ -370,7 +419,7 @@ pub(crate) enum InitialPopOutPlacement {
 pub(crate) fn pop_out_viewport_builder(
     title: &str,
     initial_placement: Option<InitialPopOutPlacement>,
-    pixels_per_point: f32,
+    scale: EguiScale,
     monitor_bounds: Option<Rect>,
 ) -> ViewportBuilder {
     let mut builder = ViewportBuilder::default()
@@ -381,8 +430,7 @@ pub(crate) fn pop_out_viewport_builder(
         Some(InitialPopOutPlacement::Saved(placement)) => {
             // The initial size is a hint. Once the viewport is realized, restore the saved
             // outer frame and presentation state using its actual decoration insets or native access.
-            let (pos, size, _) =
-                placement_to_egui_rect(placement, f64::from(pixels_per_point), monitor_bounds);
+            let (pos, size, _) = placement_to_egui_rect(placement, scale, monitor_bounds);
             builder = builder.with_position(pos).with_inner_size(size);
         }
         Some(InitialPopOutPlacement::DefaultSize) => {
@@ -400,7 +448,7 @@ pub(crate) fn provisional_viewport_builder(
     bounds: PhysicalRect,
     title: &str,
     visible: bool,
-    pixels_per_point: f32,
+    unit_scale: f64,
     native_managed: bool,
 ) -> ViewportBuilder {
     let builder = ViewportBuilder::default()
@@ -415,16 +463,6 @@ pub(crate) fn provisional_viewport_builder(
     if native_managed {
         return builder;
     }
-    let scale = f64::from(pixels_per_point).max(0.25);
-    #[cfg(feature = "native-multiview")]
-    let unit_scale = if dockspace_os::capabilities().desktop_coordinates_are_logical {
-        1.0
-    } else {
-        scale
-    };
-    #[cfg(not(feature = "native-multiview"))]
-    let unit_scale = scale;
-
     builder
         .with_position(Pos2::new(
             (bounds.x() / unit_scale) as f32,
@@ -464,121 +502,6 @@ fn cached_monitor_work_areas() -> Vec<MonitorWorkArea> {
         *guard = Some((now, fresh.clone()));
     }
     fresh
-}
-
-#[cfg(feature = "native-multiview")]
-fn rect_center(rect: PhysicalRect) -> PhysicalPoint {
-    PhysicalPoint::new(
-        rect.x() + rect.width() * 0.5,
-        rect.y() + rect.height() * 0.5,
-    )
-    .unwrap_or_else(|_| rect.min())
-}
-
-#[cfg(feature = "native-multiview")]
-fn monitor_at(monitors: &[MonitorWorkArea], point: PhysicalPoint) -> Option<&MonitorWorkArea> {
-    monitors
-        .iter()
-        .find(|m| m.bounds.contains(point))
-        .or_else(|| {
-            monitors.iter().min_by(|a, b| {
-                let dist = |m: &MonitorWorkArea| {
-                    let b = m.bounds;
-                    let dx = if point.x() < b.x() {
-                        b.x() - point.x()
-                    } else if point.x() > b.max().x() {
-                        point.x() - b.max().x()
-                    } else {
-                        0.0
-                    };
-                    let dy = if point.y() < b.y() {
-                        b.y() - point.y()
-                    } else if point.y() > b.max().y() {
-                        point.y() - b.max().y()
-                    } else {
-                        0.0
-                    };
-                    dx * dx + dy * dy
-                };
-                dist(a).total_cmp(&dist(b))
-            })
-        })
-}
-
-#[cfg(feature = "native-multiview")]
-fn clamp_to_work_area(
-    rect: PhysicalRect,
-    work_area: PhysicalRect,
-    min_w: f64,
-    min_h: f64,
-) -> PhysicalRect {
-    let max_w = work_area.width().max(1.0);
-    let max_h = work_area.height().max(1.0);
-    let w = rect.width().max(min_w).min(max_w);
-    let h = rect.height().max(min_h).min(max_h);
-    let max_x = (work_area.max().x() - w).max(work_area.x());
-    let max_y = (work_area.max().y() - h).max(work_area.y());
-    let x = rect.x().clamp(work_area.x(), max_x);
-    let y = rect.y().clamp(work_area.y(), max_y);
-    PhysicalRect::new(x, y, w, h).unwrap_or(work_area)
-}
-
-#[cfg(feature = "native-multiview")]
-pub(crate) fn convert_and_clamp_placement(
-    placement: ViewportPlacement,
-    desktop_logical: bool,
-    monitors: &[MonitorWorkArea],
-    min_logical_w: f64,
-    min_logical_h: f64,
-) -> (PhysicalRect, Option<&MonitorWorkArea>) {
-    let saved_logical = placement.coordinate_space == ViewportCoordinateSpace::Logical;
-    let saved_unit_scale = if saved_logical {
-        1.0
-    } else {
-        placement.scale_factor.max(0.25)
-    };
-    let same_space = saved_logical == desktop_logical;
-    let probe = if same_space {
-        placement.bounds
-    } else {
-        let primary_unit = monitors
-            .iter()
-            .find(|m| m.is_primary)
-            .or_else(|| monitors.first())
-            .map_or(1.0, |m| m.desktop_unit_scale.get());
-        let ratio = primary_unit / saved_unit_scale;
-        PhysicalRect::new(
-            placement.bounds.x() * ratio,
-            placement.bounds.y() * ratio,
-            placement.bounds.width() * ratio,
-            placement.bounds.height() * ratio,
-        )
-        .unwrap_or(placement.bounds)
-    };
-    let Some(monitor) = monitor_at(monitors, rect_center(probe)) else {
-        return (probe, None);
-    };
-    let target_unit = monitor.desktop_unit_scale.get();
-    let ratio = target_unit / saved_unit_scale;
-    let (x, y) = if same_space {
-        (placement.bounds.x(), placement.bounds.y())
-    } else {
-        (placement.bounds.x() * ratio, placement.bounds.y() * ratio)
-    };
-    let unclipped = PhysicalRect::new(
-        x,
-        y,
-        placement.bounds.width() * ratio,
-        placement.bounds.height() * ratio,
-    )
-    .unwrap_or(probe);
-    let clamped = clamp_to_work_area(
-        unclipped,
-        monitor.work_area,
-        min_logical_w * target_unit,
-        min_logical_h * target_unit,
-    );
-    (clamped, Some(monitor))
 }
 
 /// Outcome of querying durable native window placement via `dockspace_os`.
@@ -645,19 +568,23 @@ pub(crate) fn apply_native_viewport_placement(
         |snapshot| snapshot.desktop_coordinates_are_logical,
     );
     let monitors = handles.placement_monitor_work_areas();
-    let (bounds, monitor) =
-        convert_and_clamp_placement(placement, desktop_logical, &monitors, 1.0, 1.0);
-    match handles.set_window_placement(viewport, bounds, placement.state) {
+    let space = if desktop_logical {
+        ViewportCoordinateSpace::Logical
+    } else {
+        ViewportCoordinateSpace::Physical
+    };
+    let options = dockspace::PlacementOptions::new(space)
+        .with_min_size(1.0, 1.0)
+        .with_default_scale(ScaleFactor::new(placement.scale_factor).unwrap_or(ScaleFactor::ONE));
+    let Ok(resolved) = placement.resolve_for_monitors(&monitors, options) else {
+        return NativePlacementUpdate::Unavailable;
+    };
+    match handles.set_window_placement(viewport, resolved.bounds, resolved.state) {
         Some(true) => NativePlacementUpdate::Applied(ViewportPlacement {
-            bounds,
-            coordinate_space: if desktop_logical {
-                ViewportCoordinateSpace::Logical
-            } else {
-                ViewportCoordinateSpace::Physical
-            },
-            scale_factor: monitor
-                .map_or(placement.scale_factor, |monitor| monitor.scale_factor.get()),
-            state: placement.state,
+            bounds: resolved.bounds,
+            coordinate_space: resolved.coordinate_space,
+            scale_factor: resolved.scale_factor.get(),
+            state: resolved.state,
         }),
         Some(false) => NativePlacementUpdate::Retry,
         None => NativePlacementUpdate::Unavailable,
@@ -711,6 +638,16 @@ fn sample_native_desktop(
     let mut windows = BTreeMap::new();
     for &viewport in viewports {
         let Some(Some((native_key, geometry))) = handles.with_window_handle(viewport, |wh| {
+            if let Some(g) = dockspace_os::window_geometry(wh) {
+                return Some((
+                    Some(g.key),
+                    NativeWindowGeometry {
+                        outer_bounds: g.outer_bounds,
+                        client_origin: g.client_origin,
+                    },
+                ));
+            }
+            // An incomplete sample can still participate using the frame origin.
             let outer_bounds = dockspace_os::window_outer_bounds(wh)?;
             Some((
                 NativeWindowKey::from_handle(wh),
@@ -871,8 +808,11 @@ mod tests {
                 monitor_size,
                 ..Default::default()
             };
-            let (pos, size, _) =
-                placement_to_egui_rect(placement, 1.0, fallback_monitor_bounds(&info));
+            let (pos, size, _) = placement_to_egui_rect(
+                placement,
+                EguiScale::new(1.0, None),
+                fallback_monitor_bounds(&info),
+            );
             assert_eq!(size, Vec2::new(640.0, 480.0));
             assert!(host.contains_rect(Rect::from_min_size(pos, size)));
         }
@@ -952,7 +892,7 @@ mod tests {
         let update = DragUpdate::desktop(input, LayoutDirection::Ltr, Duration::ZERO);
         let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
         assert_eq!(status.hover_state, DragHoverState::OwnChrome);
-        assert!(status.target.is_none() && status.effects.is_empty());
+        assert!(status.target.is_none() && ds.drain_effects().is_empty());
         assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
     }
 

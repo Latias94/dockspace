@@ -4,8 +4,9 @@ use super::EguiDockWorkspace;
 use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use super::paint::{ACTION_BUTTON_WIDTH, ActionIcon, action_button, top_corners};
+use super::paint::{label_anchor, logical_bounds, paint_slot, to_egui_rect};
 use crate::multiview::{
-    InitialPopOutPlacement, fallback_monitor_bounds, placement_to_egui_rect,
+    EguiScale, InitialPopOutPlacement, fallback_monitor_bounds, placement_to_egui_rect,
     pop_out_viewport_builder, provisional_viewport_builder, viewport_placement_from_egui,
 };
 #[cfg(feature = "native-multiview")]
@@ -18,9 +19,10 @@ use dockspace::{
     CloseScope, DockEffect, DragSource, ItemId, PhysicalRect, SurfaceId, SurfaceKind, TabKey,
     ViewportPlacement, ViewportWindowState,
 };
+use dockspace_chrome::{ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedHeader};
 use egui::{
-    Align2, Context, CursorIcon, FontId, Id, LayerId, Layout, Order, PointerButton, Pos2, Rect,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand, ViewportId,
+    Context, CursorIcon, FontId, Id, LayerId, Layout, Order, PointerButton, Rect, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand, ViewportId,
 };
 #[cfg(feature = "native-multiview")]
 use std::time::Duration;
@@ -96,7 +98,7 @@ impl EguiDockWorkspace {
         let offset = 56.0 + (index % 8) as f32 * 28.0;
         let position = content.min + Vec2::splat(offset);
         let embed = ctx.embed_viewports();
-        let host_scale = ctx.pixels_per_point();
+        let host_scale = EguiScale::current(ctx);
         let host_reports_frames = ctx.input(|input| {
             input.viewport().outer_rect.is_some() || input.viewport().inner_rect.is_some()
         });
@@ -139,11 +141,8 @@ impl EguiDockWorkspace {
                 .enabled(ui.is_enabled())
                 .default_pos(position);
             if let Some(pending) = self.pending_placement_updates.remove(&sid) {
-                let (pos, size, maximized) = placement_to_egui_rect(
-                    pending.placement,
-                    f64::from(host_scale),
-                    fallback_bounds,
-                );
+                let (pos, size, maximized) =
+                    placement_to_egui_rect(pending.placement, host_scale, fallback_bounds);
                 let (pos, size) = if maximized {
                     (content.min, content.size())
                 } else {
@@ -179,8 +178,9 @@ impl EguiDockWorkspace {
         } else {
             ctx.show_viewport_immediate(vid, builder, |pop_ui, _| {
                 self.handle_pop_out_close_request(sid, pop_ui.ctx(), viewer);
-                let monitor = fallback_bounds
-                    .map(|rect| rect / (pop_ui.ctx().pixels_per_point() / host_scale));
+                let monitor = fallback_bounds.map(|rect| {
+                    rect / (EguiScale::current(pop_ui.ctx()).units() / host_scale.units()) as f32
+                });
                 if !self.apply_pending_pop_out_placement(
                     sid,
                     vid,
@@ -242,7 +242,7 @@ impl EguiDockWorkspace {
                             prov.bounds,
                             &prov.title,
                             true,
-                            ctx.pixels_per_point(),
+                            EguiScale::current(ctx).units(),
                             false,
                         ),
                         |ghost_ui, _| self.render_provisional(&prov, ghost_ui, viewer),
@@ -257,7 +257,7 @@ impl EguiDockWorkspace {
                     prov.bounds,
                     &prov.title,
                     prov.visible,
-                    ctx.pixels_per_point(),
+                    EguiScale::current(ctx).units(),
                     native_managed,
                 );
                 ctx.show_viewport_immediate(prov_vid, builder, |ghost_ui, class| {
@@ -295,6 +295,9 @@ impl EguiDockWorkspace {
         }
         let style = self.resolve_style(prov.surface, ui.visuals());
         let rect = ui.available_rect_before_wrap();
+        if rect.width() <= 4.0 || rect.height() <= 4.0 {
+            return;
+        }
         let fill = if prov.preview_item.is_some() {
             style.theme.surfaces.pane
         } else {
@@ -310,7 +313,10 @@ impl EguiDockWorkspace {
         let inner = rect.shrink(2.0);
         let mut content = ui.new_child(
             UiBuilder::new()
-                .ui_stack_info(crate::pane::hint(&style.labels.provisional_footer, &style))
+                .ui_stack_info(
+                    crate::pane::hint(&style.labels.provisional_footer, &style)
+                        .with_tag_value(crate::pane::PREVIEW_DIRECTION, self.direction),
+                )
                 .id_salt(self.widget_id(("provisional", prov.surface)))
                 .max_rect(inner)
                 .layout(Layout::top_down(egui::Align::Min)),
@@ -345,19 +351,26 @@ impl EguiDockWorkspace {
                 style.theme.floating.title_border,
             ),
         );
-        let close = Rect::from_min_size(
-            rect.right_top() - Vec2::X * ACTION_BUTTON_WIDTH,
-            Vec2::new(ACTION_BUTTON_WIDTH, rect.height()),
-        );
-        let dock_back = close.translate(-Vec2::X * ACTION_BUTTON_WIDTH);
-        let label_rect = Rect::from_min_max(rect.min, Pos2::new(dock_back.min.x, rect.max.y));
-        painter.with_clip_rect(label_rect).text(
-            Pos2::new(rect.min.x + 10.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(13.0),
-            style.theme.floating.title_ink_frontmost,
-        );
+        let bounds = logical_bounds(rect);
+        let width = f64::from(ACTION_BUTTON_WIDTH);
+        let actions = [
+            HeaderActionSlot::new(HeaderActionId::DockBack, width, 2),
+            HeaderActionSlot::new(HeaderActionId::Close, width, 1),
+        ];
+        let header = SolvedHeader::solve(bounds, self.direction, 0.0, 8.0, &[], &actions);
+        let label_rect = to_egui_rect(header.content_bounds, rect);
+        let slots =
+            header.content_slots(bounds, ContentSlotSpec::default().with_padding(10.0, 0.0));
+        if let Some((p, r)) = paint_slot(&painter, slots.text, rect) {
+            let (pos, align) = label_anchor(r, self.direction);
+            p.text(
+                pos,
+                align,
+                title,
+                FontId::proportional(13.0),
+                style.theme.floating.title_ink_frontmost,
+            );
+        }
         let id = self.widget_id(("embedded_header", surface));
         let drag = ui
             .interact(label_rect, id.with("drag"), Sense::DRAG)
@@ -370,25 +383,29 @@ impl EguiDockWorkspace {
         {
             self.claim_keyboard(surface, ui.ctx());
         }
-        if action_button(
-            ui,
-            dock_back,
-            id,
-            ActionIcon::DockBack,
-            &style.labels.dock_back,
-            interactive && self.dockspace.can_dock_back(surface).is_ok(),
-            &style,
-        ) {
+        if let Some(button) = header.action_bounds(HeaderActionId::DockBack)
+            && action_button(
+                ui,
+                to_egui_rect(button, rect),
+                id,
+                ActionIcon::DockBack,
+                &style.labels.dock_back,
+                interactive && self.dockspace.can_dock_back(surface).is_ok(),
+                &style,
+            )
+        {
             let _ = self.dock_surface_back(surface);
-        } else if action_button(
-            ui,
-            close,
-            id,
-            ActionIcon::Close,
-            &style.labels.close_window,
-            interactive && self.can_close_scope(scope, viewer),
-            &style,
-        ) {
+        } else if let Some(button) = header.action_bounds(HeaderActionId::Close)
+            && action_button(
+                ui,
+                to_egui_rect(button, rect),
+                id,
+                ActionIcon::Close,
+                &style.labels.close_window,
+                interactive && self.can_close_scope(scope, viewer),
+                &style,
+            )
+        {
             let _ = self.request_close(scope, viewer);
         }
         if interactive && drag.dragged_by(PointerButton::Primary) {
@@ -610,11 +627,8 @@ impl EguiDockWorkspace {
             None if !host_reports_frames && !minimized => Vec2::ZERO,
             None => return true,
         };
-        let (pos, size, maximized) = placement_to_egui_rect(
-            placement,
-            f64::from(ctx.pixels_per_point()),
-            fallback_bounds,
-        );
+        let (pos, size, maximized) =
+            placement_to_egui_rect(placement, EguiScale::current(ctx), fallback_bounds);
         ctx.send_viewport_cmd_to(vid, ViewportCommand::OuterPosition(pos));
         ctx.send_viewport_cmd_to(
             vid,
@@ -622,24 +636,11 @@ impl EguiDockWorkspace {
         );
         ctx.send_viewport_cmd_to(vid, ViewportCommand::Maximized(maximized));
         self.pending_placement_updates.remove(&surface);
-        if let Ok(bounds) = PhysicalRect::new(
-            f64::from(pos.x),
-            f64::from(pos.y),
-            f64::from(size.x),
-            f64::from(size.y),
-        ) {
-            let ppp = ctx.pixels_per_point();
-            let scale_factor =
-                ctx.input(|input| input.viewport().native_pixels_per_point.unwrap_or(ppp));
-            let _ = self.dockspace.record_viewport_placement(
-                surface,
-                ViewportPlacement {
-                    bounds,
-                    coordinate_space: dockspace::ViewportCoordinateSpace::Logical,
-                    scale_factor: f64::from(scale_factor).max(0.25),
-                    state: placement.state,
-                },
-            );
+        if host_reports_frames
+            && let Some(corrected) =
+                EguiScale::current(ctx).placement(Rect::from_min_size(pos, size), placement.state)
+        {
+            let _ = self.dockspace.record_viewport_placement(surface, corrected);
         }
         true
     }

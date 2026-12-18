@@ -1,9 +1,9 @@
 //! Overflow, context, and panel action menus.
 
 use super::EguiDockWorkspace;
-use super::close::tab_close_scope;
 use super::gestures::any_pointer_press;
 use super::paint::{ActionIcon, paint_action_icon, to_egui_rect, to_local_point};
+use super::paint::{label_anchor, logical_bounds, paint_slot};
 use super::tab_bar::{drawer_for_tabs, tab_source};
 use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
@@ -11,7 +11,10 @@ use dockspace::{
     CloseScope, DockSide, DragSource, DropZone, FloatingId, LayoutDirection, LogicalRect, NodeId,
     SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
-use dockspace_chrome::SolvedPopupMenu;
+use dockspace_chrome::{
+    ContentSlotSpec, PopupMenuConfig, PopupMenuHit, PopupMenuRequest, PopupRowMeasurement,
+    solve_content_slots,
+};
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Modifiers, Order, Pos2,
     Rect, Role, Sense, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -131,7 +134,7 @@ impl EguiDockWorkspace {
             return;
         };
         let ctx = ui.ctx();
-        let Some(tabs) = solved.all_tabs().find(|tabs| tabs.node == state.tabs_node) else {
+        let Some(tabs) = solved.tabs(state.tabs_node) else {
             self.dismiss_overflow_menu(ctx);
             return;
         };
@@ -146,17 +149,25 @@ impl EguiDockWorkspace {
         )
         .expect("visible popup plane");
         let solve_menu = |offset| {
-            SolvedPopupMenu::solve_in_direction(
-                state.anchor,
-                plane,
-                &tabs.members,
-                26.0,
-                220.0,
-                260.0,
-                4.0,
-                offset,
-                self.direction,
-            )
+            PopupMenuRequest::new(state.anchor, plane, &tabs.members)
+                .direction(self.direction)
+                .scroll_offset(offset)
+                .config(PopupMenuConfig {
+                    row_horizontal_padding: 4.0,
+                    trailing_inset: 0.0,
+                    ..Default::default()
+                })
+                .solve_with(|m| {
+                    // Preserve a readable body before spending space on optional controls.
+                    let closable =
+                        plane.width() >= 56.0 && self.can_close_scope(m.key.close_scope(), viewer);
+                    PopupRowMeasurement {
+                        leading_extent: if plane.width() >= 72.0 { 18.0 } else { 0.0 },
+                        trailing_extent: if closable { 24.0 } else { 0.0 },
+                        closable,
+                        ..Default::default()
+                    }
+                })
         };
         let mut menu = solve_menu(state.scroll_offset);
         let bounds = to_egui_rect(menu.bounds, avail);
@@ -214,9 +225,7 @@ impl EguiDockWorkspace {
                 if !state.just_opened || navigation.is_some() {
                     state.highlighted = Some(row.key);
                 }
-                offset = menu.scroll_offset
-                    + (row.bounds.y() - menu.viewport.y()).min(0.0)
-                    + (row.bounds.max().y() - menu.viewport.max().y()).max(0.0);
+                offset = menu.ensure_row_visible(row.key);
             }
         }
         state.scroll_offset = offset.clamp(0.0, menu.max_scroll_offset);
@@ -241,25 +250,23 @@ impl EguiDockWorkspace {
                     egui::Stroke::new(style.metrics.border_width, style.theme.popups.border),
                     StrokeKind::Inside,
                 );
-                for row in &menu.rows {
-                    let Some(vis) = row.visible_bounds else {
-                        continue;
-                    };
+                let hit = popup_ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .and_then(|pos| menu.hit_test(to_local_point(pos, avail)));
+                for row in menu.visible_rows() {
                     let rect = to_egui_rect(row.bounds, avail);
-                    let visible = to_egui_rect(vis, avail);
-                    let can_close = visible.width() >= 48.0
-                        && self.can_close_scope(tab_close_scope(row.key), viewer);
-                    let close_rect = Rect::from_min_max(
-                        Pos2::new((rect.max.x - 24.0).max(rect.min.x), rect.min.y),
-                        rect.max,
-                    );
-                    let body = if can_close {
-                        Rect::from_min_max(rect.min, Pos2::new(close_rect.min.x, rect.max.y))
-                    } else {
-                        rect
-                    };
+                    let visible = to_egui_rect(row.visible_bounds.unwrap(), avail);
+                    let mut body = visible;
+                    if let Some(close) = row.close_bounds() {
+                        let close = to_egui_rect(close, avail);
+                        match self.direction {
+                            LayoutDirection::Ltr => body.max.x = close.min.x,
+                            LayoutDirection::Rtl => body.min.x = close.max.x,
+                        }
+                    }
                     let response = popup_ui.interact(
-                        body.intersect(visible),
+                        body,
                         self.widget_id(("overflow_row", surface, tabs.node, row.key)),
                         Sense::click(),
                     );
@@ -267,45 +274,46 @@ impl EguiDockWorkspace {
                     response.widget_info(|| {
                         WidgetInfo::labeled(Role::MenuItem, response.enabled(), &label)
                     });
-                    let row_hovered = popup_ui.rect_contains_pointer(visible);
+                    let row_hovered = matches!(hit,
+                        Some(PopupMenuHit::RowBody(k) | PopupMenuHit::RowClose(k)) if k == row.key
+                    ) && popup_ui.rect_contains_pointer(visible);
                     let row_painter = popup_ui.painter_at(visible);
-                    if row_hovered || state.highlighted == Some(row.key) {
-                        row_painter.rect_filled(
-                            rect.shrink(2.0),
-                            CornerRadius::same(4),
-                            style.theme.popups.item_hover_bg,
-                        );
-                    } else if row.selected {
-                        popup_ui.painter().rect_filled(
-                            visible.shrink(2.0),
-                            CornerRadius::same(4),
-                            style.theme.popups.item_selected_bg,
-                        );
+                    let highlight = row_hovered || state.highlighted == Some(row.key);
+                    if (highlight || row.selected) && rect.width() > 4.0 {
+                        let fill = if highlight {
+                            style.theme.popups.item_hover_bg
+                        } else {
+                            style.theme.popups.item_selected_bg
+                        };
+                        row_painter.rect_filled(rect.shrink(2.0), CornerRadius::same(4), fill);
                     }
-                    if row.selected && rect.width() >= 48.0 {
+                    let paint_row_slot = |slot| paint_slot(&row_painter, slot, avail);
+                    if row.selected
+                        && let Some((painter, bounds)) = row.slots.leading.and_then(paint_row_slot)
+                    {
                         paint_action_icon(
-                            &row_painter,
-                            Pos2::new(rect.min.x + 13.0, rect.center().y),
+                            &painter,
+                            bounds.center(),
                             ActionIcon::Check,
                             style.theme.tabs.active_indicator,
                         );
                     }
-                    row_painter
-                        .with_clip_rect(body.shrink2(Vec2::new(4.0, 0.0)))
-                        .text(
-                            Pos2::new(
-                                rect.min.x + if rect.width() >= 48.0 { 26.0 } else { 4.0 },
-                                rect.center().y,
-                            ),
-                            Align2::LEFT_CENTER,
+                    if let Some((painter, bounds)) = paint_row_slot(row.slots.text) {
+                        let (pos, align) = label_anchor(bounds, self.direction);
+                        painter.text(
+                            pos,
+                            align,
                             &label,
                             FontId::proportional(13.0),
                             style.theme.popups.item_ink,
                         );
+                    }
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         clicked_row = Some(row.key);
                     }
-                    if can_close {
+                    if let Some((close_painter, close_rect)) =
+                        row.close_slot().and_then(paint_row_slot)
+                    {
                         let close_response = popup_ui
                             .interact(
                                 close_rect.intersect(visible),
@@ -322,7 +330,7 @@ impl EguiDockWorkspace {
                         });
                         if row_hovered || close_response.has_focus() {
                             paint_action_icon(
-                                &row_painter,
+                                &close_painter,
                                 close_rect.center(),
                                 ActionIcon::Close,
                                 style.theme.popups.item_ink,
@@ -336,7 +344,7 @@ impl EguiDockWorkspace {
             });
         state.just_opened = false;
         if let Some(key) = clicked_close {
-            let _ = self.request_close(tab_close_scope(key), viewer);
+            let _ = self.request_close(key.close_scope(), viewer);
             self.overflow_menu = Some(state);
             ctx.request_repaint();
         } else if let Some(key) = clicked_row {
@@ -376,14 +384,11 @@ impl EguiDockWorkspace {
             self.dismiss_context_menu(ctx);
             return;
         }
-        let tabs = solved
-            .all_tabs()
-            .find(|tabs| tabs.node == menu.tabs_node)
-            .filter(|tabs| {
-                tabs.members
-                    .iter()
-                    .any(|member| member.key == menu.key && member.visible)
-            });
+        let tabs = solved.tabs(menu.tabs_node).filter(|tabs| {
+            tabs.members
+                .iter()
+                .any(|member| member.key == menu.key && member.visible)
+        });
         let frame = menu
             .floating_root
             .and_then(|id| solved.contained.iter().find(|frame| frame.id == id));
@@ -402,7 +407,7 @@ impl EguiDockWorkspace {
             |frame| DragSource::Floating(frame.id),
         );
         let scope = frame.map_or_else(
-            || tab_close_scope(menu.key),
+            || menu.key.close_scope(),
             |frame| CloseScope::Root(frame.root),
         );
         let policy = self.dockspace.policy();
@@ -435,7 +440,7 @@ impl EguiDockWorkspace {
             can_split.then_some(PanelAction::SplitDown),
             zoom.map(PanelAction::Zoom),
             drawer
-                .filter(|dock| dock.collapsible)
+                .filter(|dock| dock.can_collapse())
                 .map(|dock| PanelAction::CollapseDrawer(dock.side, dock.physical_side)),
             drawer.filter(|dock| dock.allow_mode_change).map(|dock| {
                 let is_island = self
@@ -556,6 +561,7 @@ impl EguiDockWorkspace {
                                             row_id.with(action),
                                             action,
                                             highlighted,
+                                            self.direction,
                                             style,
                                         );
                                         if highlighted && scroll_to_highlight {
@@ -627,7 +633,7 @@ impl EguiDockWorkspace {
                 }
                 PanelAction::CloseTabs(batch) => {
                     for key in self.batch_close_keys(&menu, batch, viewer) {
-                        let _ = self.request_close(tab_close_scope(key), viewer);
+                        let _ = self.request_close(key.close_scope(), viewer);
                     }
                 }
             }
@@ -761,30 +767,14 @@ impl EguiDockWorkspace {
         let Some(members) = self.dockspace.tabs_members(menu.tabs_node) else {
             return Vec::new();
         };
-        let Some(anchor) = members
-            .iter()
-            .position(|member| member.visible && member.key == menu.key)
-        else {
-            return Vec::new();
+        let selection = match batch {
+            CloseTabs::Others => dockspace::TabSelection::Others(menu.key),
+            CloseTabs::Right => dockspace::TabSelection::RightOf(menu.key),
+            CloseTabs::All => dockspace::TabSelection::All,
         };
-        members
-            .iter()
-            .enumerate()
-            .filter_map(|(index, member)| {
-                let on_right = match self.direction {
-                    LayoutDirection::Ltr => index > anchor,
-                    LayoutDirection::Rtl => index < anchor,
-                };
-                let included = match batch {
-                    CloseTabs::Others => index != anchor,
-                    CloseTabs::Right => on_right,
-                    CloseTabs::All => true,
-                };
-                (member.visible
-                    && included
-                    && self.can_close_scope(tab_close_scope(member.key), viewer))
-                .then_some(member.key)
-            })
+        dockspace::select_tab_keys(&members, selection, self.direction)
+            .into_iter()
+            .filter(|key| self.can_close_scope(key.close_scope(), viewer))
             .collect()
     }
 
@@ -836,6 +826,7 @@ fn panel_menu_row(
     id: Id,
     action: PanelAction,
     highlighted: bool,
+    direction: LayoutDirection,
     style: &EguiDockStyle,
 ) -> egui::Response {
     let (label, icon) = action.presentation(&style.labels);
@@ -852,20 +843,29 @@ fn panel_menu_row(
             style.theme.popups.item_hover_bg,
         );
     }
-    if let Some(icon) = icon {
-        paint_action_icon(
-            &painter,
-            Pos2::new(rect.min.x + 13.0, rect.center().y),
-            icon,
+    let bounds = logical_bounds(rect);
+    let slots = solve_content_slots(
+        bounds,
+        bounds,
+        direction,
+        ContentSlotSpec::default()
+            .with_padding(4.0, 4.0)
+            .with_leading(18.0, 5.0),
+    );
+    if let Some(icon) = icon
+        && let Some((p, r)) = slots.leading.and_then(|s| paint_slot(&painter, s, rect))
+    {
+        paint_action_icon(&p, r.center(), icon, style.theme.popups.item_ink);
+    }
+    if let Some((p, r)) = paint_slot(&painter, slots.text, rect) {
+        let (pos, align) = label_anchor(r, direction);
+        p.text(
+            pos,
+            align,
+            label,
+            FontId::proportional(13.0),
             style.theme.popups.item_ink,
         );
     }
-    painter.text(
-        Pos2::new(rect.min.x + 27.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        style.theme.popups.item_ink,
-    );
     response
 }

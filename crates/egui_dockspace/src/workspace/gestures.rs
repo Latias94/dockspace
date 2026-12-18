@@ -13,10 +13,9 @@ use crate::style::EguiDockStyle;
 use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragModifiers, DragSource, DragUpdate, ExternalDropTarget,
-    FloatingId, ItemId, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SurfaceId, TabDropSlot,
-    TabKey,
+    FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceId, TabDropSlot, TabKey,
 };
-use dockspace_chrome::TabStripDropHit;
+use dockspace_chrome::TabDropHit;
 use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -635,7 +634,10 @@ impl EguiDockWorkspace {
         ) && layout.edge_docks.iter().any(|dock| {
             self.drawer_toggle_rect(surface, dock, avail)
                 .is_some_and(|r| r.contains(to_egui_pos(local, avail)))
-                || (dock.is_island() && dock.resize_handle.is_some_and(|r| r.contains(local)))
+                || (dock.is_island()
+                    && dock.open
+                    && !dock.auto_collapsed
+                    && dock.resize_handle.is_some_and(|r| r.contains(local)))
         }) {
             return Err(Blocked);
         }
@@ -653,16 +655,22 @@ impl EguiDockWorkspace {
             {
                 return Err(Blocked);
             }
-            match strip.drop_hit_at(local) {
-                TabStripDropHit::Outside => {}
-                TabStripDropHit::Blocked => return Err(Blocked),
-                TabStripDropHit::Gap { index, hovered } => {
-                    return Ok(Some(TabDropSlot {
-                        surface,
-                        tabs_node: tabs.node,
-                        index,
-                        hovered_tab: hovered.filter(|key| Some(*key) != tabs.selected),
-                    }));
+            match strip.drop_slot_at(surface, tabs.node, local) {
+                TabDropHit::Outside => {}
+                TabDropHit::Blocked => return Err(Blocked),
+                TabDropHit::Gap(slot) => {
+                    // In a short group the painted compass can overlap its own strip.
+                    // Let core resolve a direct hit on the guide above the insertion gap.
+                    let guide_hit = layout.overlay.as_ref().is_some_and(|overlay| {
+                        overlay.guide_clusters.iter().any(|cluster| {
+                            cluster.scope == dockspace::GuideClusterScope::LocalNode(tabs.node)
+                                && cluster
+                                    .buttons
+                                    .iter()
+                                    .any(|button| button.enabled && button.bounds.contains(local))
+                        })
+                    });
+                    return Ok((!guide_hit).then_some(slot));
                 }
             }
         }
@@ -679,24 +687,15 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
     ) -> bool {
         let strip = &bar.strip;
-        if strip.max_scroll_offset == 0.0 || !strip.viewport.contains(point) {
-            return false;
-        }
-        let edge = DRAG_SCROLL_EDGE_PT.min(strip.viewport.width() * 0.25);
-        let x = match strip.direction {
-            LayoutDirection::Ltr => point.x() - strip.viewport.x(),
-            LayoutDirection::Rtl => strip.viewport.max().x() - point.x(),
-        };
-        let backward = (1.0 - x / edge).clamp(0.0, 1.0);
-        let forward = (1.0 - (strip.viewport.width() - x) / edge).clamp(0.0, 1.0);
+        let factor = strip.edge_scroll_factor(point, DRAG_SCROLL_EDGE_PT);
         let dt = f64::from(ui.input(|input| input.stable_dt)).clamp(0.0, 0.05);
-        let offset = (strip.scroll_offset + (forward - backward) * DRAG_SCROLL_SPEED_PT * dt)
+        let offset = (strip.scroll_offset + factor * DRAG_SCROLL_SPEED_PT * dt)
             .clamp(0.0, strip.max_scroll_offset);
         if (offset - strip.scroll_offset).abs() <= f64::EPSILON {
             return false;
         }
         let layout = &self.last_layouts[&slot.surface];
-        let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
+        let Some(tabs) = layout.tabs(slot.tabs_node) else {
             return false;
         };
         let Some(header) = tabs.header_bounds else {
@@ -745,18 +744,7 @@ impl EguiDockWorkspace {
         let bounds = self
             .last_layouts
             .get(&surface)
-            .and_then(|layout| match source {
-                DragSource::Floating(id) => layout
-                    .contained
-                    .iter()
-                    .find(|f| f.id == id)
-                    .map(|f| f.outer_bounds),
-                DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
-                    layout.all_tabs().find(|t| t.node == tabs).map(|t| t.bounds)
-                }
-                DragSource::Pane(node) => layout.node_bounds(node),
-                DragSource::Root(_) => None,
-            });
+            .and_then(|layout| layout.drag_source_bounds(source));
         let (w, h) = bounds.map_or((440.0, 320.0), |r| {
             (
                 r.width().clamp(280.0, 640.0),
@@ -782,24 +770,9 @@ impl EguiDockWorkspace {
         let Some(source) = self.dockspace.active_drag_source() else {
             return Vec::new();
         };
-        match source {
-            DragSource::Tab {
-                key: TabKey::Item(item),
-                ..
-            } => vec![item],
-            DragSource::Pane(node)
-            | DragSource::Tabs(node)
-            | DragSource::Tab {
-                key: TabKey::Layout(node),
-                ..
-            } => self.dockspace.items_in_node(node),
-            DragSource::Root(root) => self.dockspace.items_in_root(root),
-            DragSource::Floating(floating) => self
-                .gesture
-                .surface()
-                .and_then(|surface| self.dockspace.floating_root(surface, floating))
-                .map_or_else(Vec::new, |root| self.dockspace.items_in_root(root)),
-        }
+        self.dockspace
+            .items_in_drag_source(source)
+            .unwrap_or_default()
     }
 }
 

@@ -36,6 +36,8 @@ pub enum TabShape {
     Pill,
 }
 
+pub use dockspace_chrome::TabStripConfigPatch as EguiTabStripPatch;
+
 macro_rules! metrics {
     ( $( $field:ident: $ty:ty $(=> $adapter:literal, $optional:literal)? = $value:expr, )* @strip { $( $slot:ident: $slot_ty:ty = $size:expr, )* } ) => {
         /// Dock chrome dimensions in logical points and rendering options.
@@ -66,21 +68,12 @@ macro_rules! metrics {
             #[cfg_attr(feature="serde", serde(skip_serializing_if="Option::is_none"))]
             pub tab_strip: Option<EguiTabStripPatch>,
         }
-        /// Sparse tab-strip sizing.
-        #[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
-#[cfg_attr(feature="serde", derive(serde::Serialize, serde::Deserialize), serde(default, deny_unknown_fields))]
-        pub struct EguiTabStripPatch {
-            $(#[doc = stringify!($slot)]
-            #[cfg_attr(feature="serde", serde(skip_serializing_if="Option::is_none"))]
-            pub $slot: Option<$slot_ty>,)*
-        }
         impl EguiDockMetrics {
             /// Updates individual options and solver dimensions.
             pub fn apply_patch(&mut self, patch: &EguiDockMetricsPatch) {
                 $(if let Some(value) = patch.$field { self.$field = value; })*
                 if let Some(strip) = &patch.tab_strip {
-                    $(if let Some(value) = strip.$slot { self.tab_strip.$slot = value; })*
+                    self.tab_strip.apply_patch(strip);
                 }
             }
         }
@@ -122,6 +115,8 @@ metrics! {
         overflow_button_extent: f64 = 22.0,
         spacing: f64 = 2.0,
         action_spacing: f64 = 0.0,
+        leading_slot_spacing: f64 = 4.0,
+        status_slot_spacing: f64 = 4.0,
     }
 }
 
@@ -177,6 +172,8 @@ impl ResolvedMetrics {
         dimension!(overflow_button_extent, 256.0);
         dimension!(spacing, 256.0);
         dimension!(action_spacing, 256.0);
+        dimension!(leading_slot_spacing, 256.0);
+        dimension!(status_slot_spacing, 256.0);
         strip.max_tab_width = strip.max_tab_width.max(strip.min_tab_width);
         Self(metrics)
     }
