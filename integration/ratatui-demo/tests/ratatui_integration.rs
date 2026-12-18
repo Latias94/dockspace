@@ -562,6 +562,54 @@ fn short_overflow_menus_leave_the_text_row_borderless() {
 }
 
 #[test]
+fn narrow_overflow_menus_keep_tab_labels_visible_inside_the_border() {
+    for (width, labels) in [(4, ["Ta", "Ta"]), (8, ["Tab 1", "Tab 2"])] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        let ids = [1, 2, 3, 4].map(|id| ItemId::try_from(id).unwrap());
+        let mut app = RatatuiDockApp::from_layout(
+            DockLayout::single(DockNode::central_tabs(ids)),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        render(&mut terminal, &mut app);
+        let button = app
+            .last_strips()
+            .values()
+            .next()
+            .unwrap()
+            .overflow_menu
+            .unwrap();
+        click(&mut app, button.center());
+        let screen = render(&mut terminal, &mut app);
+        let (_, popup) = app.overflow_popup().unwrap();
+        let buffer = terminal.backend().buffer();
+        for (item, label) in ids.into_iter().zip(labels) {
+            let row = popup.row(TabKey::Item(item)).unwrap();
+            let rect = logical_to_rect(row.visible_bounds.unwrap(), buffer.area).unwrap();
+            let text: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect();
+            assert_eq!(text.trim(), label, "{screen}");
+        }
+    }
+}
+
+#[test]
+fn keyboard_toggle_uses_policy_changes_before_the_next_solve() {
+    let mut app = RatatuiDockApp::demo().unwrap();
+    app.dockspace_mut().policy_mut().allow_edge_dock_toggle = false;
+    let layout = app.solve(Rect::new(0, 0, 60, 24)).unwrap();
+    assert!(!layout.edge_docks[0].can_expand());
+    assert!(!layout.edge_docks[0].open);
+    app.dockspace_mut().policy_mut().allow_edge_dock_toggle = true;
+    app.toggle_bottom_dock();
+    assert!(
+        app.dockspace()
+            .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+    );
+}
+
+#[test]
 fn closed_non_collapsible_drawer_expands_only_when_toggle_is_allowed() {
     for mode in [EdgeDockMode::Docked, EdgeDockMode::Island] {
         let root = DockRoot::new(

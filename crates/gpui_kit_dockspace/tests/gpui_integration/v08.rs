@@ -98,8 +98,13 @@ impl DockChromeSkin for Strip {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        if matches!(self, Self::OverlayFallback) {
-            ctx.measured_tab_gap_x = None;
+        if ctx.overlay.tab_gap.is_some() && matches!(self, Self::Estimated | Self::OverlayFallback)
+        {
+            assert_eq!(ctx.measured_tab_gap_x, None, "suffix-only strip");
+            assert!(ctx.estimated_tab_gap_x.is_some());
+            if matches!(self, Self::OverlayFallback) {
+                ctx.estimated_tab_gap_x = None;
+            }
         }
         GpuiKitDockSkin::default().render_overlay(ctx, window, cx)
     }
@@ -175,6 +180,83 @@ fn gaps_preserve_hidden_members_and_project_to_the_mounted_edge(cx: &mut TestApp
             }
         }
     }
+}
+
+#[gpui_kit::test]
+fn dragging_selected_layout_tab_keeps_parent_split_guides(cx: &mut TestAppContext) {
+    use dockspace::{DragSource, GuideClusterScope};
+
+    let [a, b, c] = [1, 2, 3].map(|id| ItemId::try_new(id).unwrap());
+    let split = DockNode::equal_split(Axis::Horizontal, [a, b].map(DockNode::pane)).unwrap();
+    let layout = DockLayout::single(DockNode::central_composed_tabs([
+        split.named_tab("Split"),
+        c.into(),
+    ]));
+    let (workspace, mut ui) = mount(
+        cx,
+        layout,
+        DockPolicy::default(),
+        LayoutDirection::Ltr,
+        GpuiKitDockSkin::default(),
+    );
+    let (tabs, key, start, target) = ui.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let tabs = ws.dockspace().item_location(c).unwrap().node;
+        let parent = ws.last_layout(MAIN_SURFACE).unwrap().tabs(tabs).unwrap();
+        let key = parent.selected.unwrap();
+        assert!(matches!(key, TabKey::Layout(_)));
+        let start = ws
+            .measured_tab_bounds(MAIN_SURFACE, tabs, key)
+            .unwrap()
+            .center();
+        let target = logical_center(
+            parent.content_bounds,
+            ws.surface_origin(MAIN_SURFACE).unwrap(),
+        );
+        (tabs, key, start, target)
+    });
+    ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    redraw(&mut ui);
+    ui.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.dockspace().active_drag_source(),
+            Some(DragSource::Tab { tabs, key })
+        );
+        let overlay = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .overlay
+            .as_ref()
+            .unwrap();
+        let parent = overlay
+            .guide_clusters
+            .iter()
+            .find(|cluster| cluster.scope == GuideClusterScope::LocalNode(tabs))
+            .expect("reachable parent compass");
+        let painted = test_support::snapshots(window);
+        for side in [
+            DockSide::Left,
+            DockSide::Right,
+            DockSide::Top,
+            DockSide::Bottom,
+        ] {
+            let button = parent
+                .buttons
+                .iter()
+                .find(|b| b.enabled && b.physical_side == Some(side))
+                .expect("enabled split guide");
+            let center = logical_center(button.bounds, ws.surface_origin(MAIN_SURFACE).unwrap());
+            assert!(painted.iter().any(|element| {
+                element.visible()
+                    && element.bounds().contains(&center)
+                    && matches!(element.path().last(), Some(gpui::ElementId::NamedInteger(name, _))
+                        if name.as_ref() == "dockspace-drop-guide")
+            }));
+        }
+    });
+    ui.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
 }
 
 #[gpui_kit::test]

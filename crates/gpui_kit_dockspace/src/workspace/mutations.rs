@@ -212,6 +212,12 @@ impl DockWorkspace {
                 .or_else(|| active_item(&self.dockspace))
                 .and_then(|item| self.dockspace.item_location(item))
             {
+                // A selected layout's old pane positions can lie entirely outside its new
+                // wrapper. Start at the new geometry so the first frame keeps keyboard focus.
+                #[cfg(feature = "motion")]
+                if matches!(key, TabKey::Layout(_)) && item.is_some() {
+                    self.dockspace.settle_surface_motion(loc.surface);
+                }
                 self.focused_nodes.entry(loc.surface).or_default().node = Some(loc.node);
             }
             self.sync_and_notify(cx);
@@ -504,7 +510,7 @@ impl DockWorkspace {
             .map(|h| h.sizing(cx));
         let logical =
             Self::preferred_pop_out_logical_rect(None, min_sizing, (140.0, 120.0), (560.0, 420.0));
-        let preferred = programmatic_pop_out_placement(logical, window, cx);
+        let (preferred, origin_display) = programmatic_pop_out_placement(logical, window, cx);
         let surface = self.dockspace.pop_out_with_placement(
             DragSource::Tab {
                 tabs: tabs_node,
@@ -513,7 +519,7 @@ impl DockWorkspace {
             preferred,
             title,
         )?;
-        self.sync_and_notify(cx);
+        self.sync_programmatic_pop_out(surface, origin_display, cx);
         Ok(surface)
     }
 
@@ -537,13 +543,13 @@ impl DockWorkspace {
             (160.0, 140.0),
             (580.0, 440.0),
         );
-        let preferred = programmatic_pop_out_placement(logical, window, cx);
+        let (preferred, origin_display) = programmatic_pop_out_placement(logical, window, cx);
         let surface = self.dockspace.pop_out_with_placement(
             DragSource::Floating(floating),
             preferred,
             Some(title.to_string()),
         )?;
-        self.sync_and_notify(cx);
+        self.sync_programmatic_pop_out(surface, origin_display, cx);
         Ok(surface)
     }
 

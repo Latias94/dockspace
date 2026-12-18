@@ -569,7 +569,7 @@ impl DockWorkspace {
             .contained
             .retain(|frame| !self.is_dragged_floating(frame.id));
         if let Some(mut overlay) = solved.overlay.take() {
-            clip_unreachable_guides(&mut overlay, &solved);
+            clip_unreachable_guides(&mut overlay, &solved, self.dockspace.active_drag_source());
             solved.overlay = Some(overlay);
         }
 

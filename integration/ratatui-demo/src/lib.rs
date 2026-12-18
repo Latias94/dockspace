@@ -319,16 +319,6 @@ impl RatatuiDockApp {
 
     /// Toggles the bottom collapsible edge dock.
     pub fn toggle_bottom_dock(&mut self) {
-        if let Some(dock) = self.last_layout.as_ref().and_then(|layout| {
-            layout
-                .edge_docks
-                .iter()
-                .find(|dock| dock.side == DockSide::Bottom)
-        }) && !dock.can_expand()
-            && !dock.can_collapse()
-        {
-            return;
-        }
         let _ = self
             .dockspace
             .toggle_edge_dock(self.dockspace.primary_surface(), DockSide::Bottom);
@@ -789,7 +779,11 @@ impl RatatuiDockApp {
                 width: (label_columns as f64 + 4.0) * CELL_WIDTH,
                 max_height: CELL_HEIGHT * 10.0,
                 padding: CELL_HEIGHT,
-                row_horizontal_padding: CELL_WIDTH,
+                row_horizontal_padding: if layout.bounds.width() <= 12.0 * CELL_WIDTH {
+                    0.0
+                } else {
+                    CELL_WIDTH
+                },
                 ..PopupMenuConfig::default()
             });
         let mut menu = request

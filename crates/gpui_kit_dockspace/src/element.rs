@@ -241,13 +241,6 @@ impl Layers {
         if guide_clusters.is_empty() && tab_gap.is_none() {
             return;
         }
-        let measured_tab_gap_x = tab_gap.and_then(|gap| {
-            self.geometry
-                .tab_bars
-                .iter()
-                .find(|bar| bar.owner == owner && bar.node == gap.tabs_node)
-                .map(|bar| bar.measured_gap_x(gap.index))
-        });
         let feedback = SolvedOverlay {
             guide_clusters,
             tab_gap,
@@ -256,16 +249,26 @@ impl Layers {
             drop_allowed: overlay.drop_allowed,
             ..SolvedOverlay::default()
         };
-        let feedback = skin.render_overlay(
-            OverlayRenderContext {
-                pointer_pos: None,
-                overlay: &feedback,
-                measured_tab_gap_x,
-                ..context.clone()
-            },
-            window,
-            cx,
-        );
+        let mut feedback_context = OverlayRenderContext {
+            pointer_pos: None,
+            overlay: &feedback,
+            ..context.clone()
+        };
+        if let Some(gap) = tab_gap
+            && let Some(bar) = self
+                .geometry
+                .tab_bars
+                .iter()
+                .find(|bar| bar.owner == owner && bar.node == gap.tabs_node)
+        {
+            let x = bar.gap_x(gap.index);
+            if bar.tabs.is_empty() {
+                feedback_context.estimated_tab_gap_x = Some(x);
+            } else {
+                feedback_context.measured_tab_gap_x = Some(x);
+            }
+        }
+        let feedback = skin.render_overlay(feedback_context, window, cx);
         self.mount(feedback, bounds, clip, window, cx);
     }
 }

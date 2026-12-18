@@ -137,17 +137,20 @@ pub(super) fn render(
     // 2. Clean tab-bar insertion caret (subtle wash + capped vertical accent bar, zero heavy box).
     if let Some(gap) = overlay.tab_gap {
         let header = gap.header_bounds;
-        let gap_x = ctx.measured_tab_gap_x.map_or_else(
-            || {
-                let distance = gap.index as f64 * 110.0;
-                if rtl {
-                    header.max().x() - distance
-                } else {
-                    header.x() + distance
-                }
-            },
-            f64::from,
-        );
+        let gap_x = ctx
+            .measured_tab_gap_x
+            .or(ctx.estimated_tab_gap_x)
+            .map_or_else(
+                || {
+                    let distance = gap.index as f64 * 110.0;
+                    if rtl {
+                        header.max().x() - distance
+                    } else {
+                        header.x() + distance
+                    }
+                },
+                f64::from,
+            );
         let half_width = 3.0_f64.min(header.width() * 0.5);
         let left = header.x() + half_width;
         let clamped_x = gap_x.clamp(left, (header.max().x() - half_width).max(left));
@@ -464,6 +467,7 @@ mod tests {
             can_float: true,
             overlay: &overlay,
             measured_tab_gap_x: None,
+            estimated_tab_gap_x: None,
         };
         for (state, expected) in [
             (DragHoverState::ForeignWindow, "其他窗口"),
