@@ -1,7 +1,7 @@
 //! Unified synchronous docking controller ([`Dockspace`]).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::close::CloseManager;
 use crate::error::DockError;
@@ -10,8 +10,12 @@ use crate::geometry::{DockSide, LayoutDirection, LogicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId};
 #[cfg(feature = "motion")]
 use crate::interaction::DragTarget;
-use crate::interaction::{ActiveDrag, DragViewport, ExternalDragState};
-use crate::layout::{FloatingChromeQuery, LayoutMetrics, SurfaceLayout, solve_surface};
+use crate::interaction::{
+    ActiveDrag, DragViewport, ExternalDragState, sanitize_floating_title_height,
+};
+use crate::layout::{
+    FloatingChromeQuery, LayoutMetrics, SurfaceLayout, solve_surface_with_title_heights,
+};
 use crate::model::{DockLayout, ItemLocation, SurfaceKind, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::resize::ActiveResize;
@@ -46,6 +50,7 @@ pub struct Dockspace {
     motion: MotionTracker,
     last_surface_bounds: BTreeMap<SurfaceId, LogicalRect>,
     last_floating_title_heights: BTreeMap<FloatingId, f64>,
+    last_surface_floating_title_heights: BTreeMap<SurfaceId, f64>,
     events: Vec<DockEvent>,
     effects: Vec<DockEffect>,
 }
@@ -76,6 +81,7 @@ impl Dockspace {
             motion: MotionTracker::default(),
             last_surface_bounds: BTreeMap::new(),
             last_floating_title_heights: BTreeMap::new(),
+            last_surface_floating_title_heights: BTreeMap::new(),
             events: Vec::new(),
             effects: Vec::new(),
         })
@@ -115,6 +121,8 @@ impl Dockspace {
 
     /// Mutably borrows [`LayoutConfig`].
     pub fn config_mut(&mut self) -> &mut LayoutConfig {
+        self.last_floating_title_heights.clear();
+        self.last_surface_floating_title_heights.clear();
         &mut self.config
     }
 
@@ -358,9 +366,20 @@ impl Dockspace {
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
     ) -> Result<SurfaceLayout, DockError> {
+        self.solve_internal(surface, bounds, direction, metrics)
+            .map(|(layout, _)| layout)
+    }
+
+    fn solve_internal(
+        &self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<(SurfaceLayout, Vec<(FloatingId, f64)>), DockError> {
         let empty = crate::layout::FrozenLayout::default();
         let frozen = self.active_frozen_layout(surface).unwrap_or(&empty);
-        let mut layout = solve_surface(
+        let (mut layout, title_heights) = solve_surface_with_title_heights(
             &self.tree,
             &self.policy,
             &self.config,
@@ -371,7 +390,7 @@ impl Dockspace {
             frozen,
         )?;
         layout.overlay = self.overlay_for_surface(&layout);
-        Ok(layout)
+        Ok((layout, title_heights))
     }
 
     /// Solves and records a static frame for `surface`, settling any in-flight surface motion.
@@ -384,8 +403,8 @@ impl Dockspace {
     ) -> Result<SurfaceLayout, DockError> {
         #[cfg(feature = "motion")]
         self.settle_surface_motion(surface);
-        let layout = self.solve(surface, bounds, direction, metrics)?;
-        self.record_frame(&layout, metrics);
+        let (layout, title_heights) = self.solve_internal(surface, bounds, direction, metrics)?;
+        self.record_frame(&layout, &title_heights);
         Ok(layout)
     }
 
@@ -409,8 +428,8 @@ impl Dockspace {
         };
         self.sample_dwell_timers(frame.now);
         let solved =
-            self.solve(surface, bounds, direction, metrics)
-                .and_then(|mut layout| {
+            self.solve_internal(surface, bounds, direction, metrics)
+                .and_then(|(mut layout, title_heights)| {
                     let direct = self
                         .active_resize
                         .as_ref()
@@ -431,7 +450,7 @@ impl Dockspace {
                         }) if target == surface => Some(GuideClusterScope::OuterRoot(root)),
                         _ => None,
                     });
-                    self.record_frame(&layout, metrics);
+                    self.record_frame(&layout, &title_heights);
                     self.motion.animate(
                         &mut layout,
                         &self.tree,
@@ -450,25 +469,16 @@ impl Dockspace {
         solved
     }
 
-    fn record_frame(&mut self, layout: &SurfaceLayout, metrics: &dyn LayoutMetrics) {
+    fn record_frame(&mut self, layout: &SurfaceLayout, title_heights: &[(FloatingId, f64)]) {
         self.last_surface_bounds
             .insert(layout.surface, layout.bounds);
-        for frame in &layout.contained {
-            let requested = metrics.floating_title_height(
-                FloatingChromeQuery {
-                    surface: layout.surface,
-                    floating: frame.id,
-                    root: frame.root,
-                    title: frame.title.as_deref(),
-                },
-                &self.config,
-            );
-            if requested.is_finite() {
-                self.last_floating_title_heights
-                    .insert(frame.id, requested.max(0.0));
-            }
+        for &(id, height) in title_heights {
+            self.last_floating_title_heights.insert(id, height);
         }
-        self.prune_floating_title_heights();
+        if let Some(&(_, height)) = title_heights.last() {
+            self.last_surface_floating_title_heights
+                .insert(layout.surface, height);
+        }
         let viewport = DragViewport::new(layout, &self.config, self.version);
         if let Some(drag) = &mut self.active_drag
             && drag
@@ -539,6 +549,7 @@ impl Dockspace {
             .retain(|_, surface| surface.kind != SurfaceKind::Provisional);
         self.close.discard_stale(&staged, &self.policy);
         self.tree = staged;
+        self.prune_floating_title_heights();
     }
 
     fn commit_structural_edit(&mut self, mut staged: WorkspaceTree) -> Result<(), DockError> {
@@ -581,6 +592,7 @@ impl Dockspace {
 
     fn emit_surface_closed(&mut self, surface: SurfaceId) {
         self.last_surface_bounds.remove(&surface);
+        self.last_surface_floating_title_heights.remove(&surface);
         self.prune_floating_title_heights();
         #[cfg(feature = "motion")]
         self.settle_surface_motion(surface);
@@ -589,12 +601,24 @@ impl Dockspace {
     }
 
     pub(super) fn prune_floating_title_heights(&mut self) {
-        self.last_floating_title_heights.retain(|id, _| {
-            self.tree
-                .surfaces
-                .values()
-                .any(|surface| surface.contained.iter().any(|frame| frame.id == *id))
-        });
+        if self.last_floating_title_heights.is_empty() {
+            return;
+        }
+        let live: BTreeSet<FloatingId> = self
+            .tree
+            .surfaces
+            .values()
+            .flat_map(|surface| surface.contained.iter().map(|frame| frame.id))
+            .collect();
+        self.last_floating_title_heights
+            .retain(|id, _| live.contains(id));
+    }
+
+    pub(super) fn effective_surface_floating_title_height(&self, surface: SurfaceId) -> f64 {
+        self.last_surface_floating_title_heights
+            .get(&surface)
+            .copied()
+            .unwrap_or(self.config.floating_title_height)
     }
 
     pub(super) fn effective_floating_title_height(&self, floating: FloatingId) -> f64 {
@@ -605,7 +629,7 @@ impl Dockspace {
     }
 
     pub(super) fn query_floating_title_height(
-        &mut self,
+        &self,
         surface: SurfaceId,
         floating: FloatingId,
         metrics: &dyn LayoutMetrics,
@@ -632,13 +656,7 @@ impl Dockspace {
             },
             &self.config,
         );
-        if requested.is_finite() {
-            let clamped = requested.max(0.0);
-            self.last_floating_title_heights.insert(floating, clamped);
-            clamped
-        } else {
-            self.effective_floating_title_height(floating)
-        }
+        sanitize_floating_title_height(requested, &self.config)
     }
 
     fn bump_revalidated_layout_version(&mut self) {

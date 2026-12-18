@@ -44,6 +44,7 @@ impl Dockspace {
         self.cancel_all_gestures();
         self.last_surface_bounds.clear();
         self.last_floating_title_heights.clear();
+        self.last_surface_floating_title_heights.clear();
         self.close.clear();
         #[cfg(feature = "motion")]
         {

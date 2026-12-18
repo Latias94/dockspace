@@ -849,6 +849,17 @@ fn custom_floating_title_height_clamps_solve_drag_and_set_bounds_consistently() 
             self.0
         }
     }
+    struct CountingMetrics<'a>(&'a std::cell::Cell<usize>, f64);
+    impl LayoutMetrics for CountingMetrics<'_> {
+        fn floating_title_height(
+            &self,
+            _query: FloatingChromeQuery<'_>,
+            _config: &LayoutConfig,
+        ) -> f64 {
+            self.0.set(self.0.get() + 1);
+            self.1
+        }
+    }
 
     let surface = rect(800.0, 500.0);
     let mut ds = Dockspace::from_layout(DockLayout::single(pane(1)), DockPolicy::new()).unwrap();
@@ -897,4 +908,69 @@ fn custom_floating_title_height_clamps_solve_drag_and_set_bounds_consistently() 
     .unwrap();
     let after_set = ds.floating_bounds(MAIN_SURFACE, fl).unwrap();
     close_to(after_set.y(), expected_max_y);
+
+    // P2-2: solve_frame must query floating_title_height exactly once per float.
+    let queries = std::cell::Cell::new(0usize);
+    ds.solve_frame(
+        MAIN_SURFACE,
+        surface,
+        LayoutDirection::Ltr,
+        &CountingMetrics(&queries, 56.0),
+    )
+    .unwrap();
+    assert_eq!(queries.get(), 1);
+
+    // P2-5: cancel_resize must not pollute the cached title height with temporary drag metrics.
+    ds.begin_floating_move(MAIN_SURFACE, fl, LogicalPoint::new(150.0, 450.0).unwrap())
+        .unwrap();
+    ds.update_resize(
+        LogicalPoint::new(150.0, 900.0).unwrap(),
+        &TallTitleMetrics(80.0),
+    )
+    .unwrap();
+    assert!(ds.cancel_resize());
+    ds.set_floating_bounds(
+        MAIN_SURFACE,
+        fl,
+        LogicalRect::new(100.0, 900.0, 260.0, 180.0).unwrap(),
+    )
+    .unwrap();
+    close_to(
+        ds.floating_bounds(MAIN_SURFACE, fl).unwrap().y(),
+        expected_max_y,
+    );
+
+    // P2-1: transitioning from valid 56px to NaN overwrites the stale cache with config default.
+    ds.solve_frame(
+        MAIN_SURFACE,
+        surface,
+        LayoutDirection::Ltr,
+        &TallTitleMetrics(f64::NAN),
+    )
+    .unwrap();
+    ds.set_floating_bounds(
+        MAIN_SURFACE,
+        fl,
+        LogicalRect::new(100.0, 900.0, 260.0, 180.0).unwrap(),
+    )
+    .unwrap();
+    close_to(
+        ds.floating_bounds(MAIN_SURFACE, fl).unwrap().y(),
+        surface.max().y() - border - ds.config().floating_title_height,
+    );
+
+    // P2-3: config_mut invalidates stale cached title height immediately.
+    ds.solve_frame(MAIN_SURFACE, surface, LayoutDirection::Ltr, &metrics)
+        .unwrap();
+    ds.config_mut().floating_title_height = 80.0;
+    ds.set_floating_bounds(
+        MAIN_SURFACE,
+        fl,
+        LogicalRect::new(100.0, 900.0, 260.0, 180.0).unwrap(),
+    )
+    .unwrap();
+    close_to(
+        ds.floating_bounds(MAIN_SURFACE, fl).unwrap().y(),
+        surface.max().y() - border - 80.0,
+    );
 }

@@ -8,7 +8,7 @@ use crate::events::{DockEffect, DockEvent};
 use crate::geometry::{Axis, DockSide, DropZone, LogicalRect, PhysicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::interaction::{
-    ActiveDrag, DragSource, can_float_source, can_split_root, clamp_floating_bounds,
+    ActiveDrag, DragSource, can_float_source, can_split_root,
     clamp_floating_bounds_with_title_height, constrain_floating_position_with_title_height,
 };
 use crate::model::{DockNode, SurfaceKind, ViewportPlacement};
@@ -766,7 +766,12 @@ impl Dockspace {
         surface: SurfaceId,
         bounds: LogicalRect,
     ) -> Result<LogicalRect, DockError> {
-        clamp_floating_bounds(bounds, self.padded_surface_bounds(surface)?, &self.config)
+        clamp_floating_bounds_with_title_height(
+            bounds,
+            self.padded_surface_bounds(surface)?,
+            &self.config,
+            self.effective_surface_floating_title_height(surface),
+        )
     }
 
     pub(super) fn clamped_floating_bounds_for(

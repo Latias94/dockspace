@@ -371,7 +371,7 @@ impl Dockspace {
                 if let DragSource::Floating(floating) = source
                     && let Some(index) = target.contained.iter().position(|f| f.id == floating)
                 {
-                    let bounds = self.clamped_floating_bounds(surface, bounds)?;
+                    let bounds = self.clamped_floating_bounds_for(surface, floating, bounds)?;
                     let mut staged = self.committed_tree_clone();
                     let surf = staged
                         .surfaces

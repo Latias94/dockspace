@@ -17,7 +17,7 @@ use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::layout::{
     DropGuideCluster, GuideClusterScope, LayoutMetrics, LocalDropZones, RootChrome, SolvedOverlay,
     SurfaceHitOwner, SurfaceLayout, TabDwellIndicator, TabGapIndicator, build_local_drop_guides,
-    build_outer_root_guides, solve_surface,
+    build_outer_root_guides,
 };
 #[cfg(feature = "multiview")]
 use crate::multiview::{DesktopDragInput, ProvisionalTearOff, propose_tear_off_bounds};
@@ -1424,7 +1424,7 @@ pub(crate) fn step_active_drag(
     let mut effects = Vec::new();
     let next_timer = if let Ok((surface, point, bounds)) = local {
         tree.persistent_surface(surface)?;
-        let layout = solve_surface(
+        let (layout, solved_title_heights) = crate::layout::solve_surface_with_title_heights(
             tree,
             policy,
             config,
@@ -1455,12 +1455,43 @@ pub(crate) fn step_active_drag(
             && policy.allow_contained_floating
             && can_float_source(tree, policy, drag.source)
         {
+            let title_height = match drag.source {
+                DragSource::Floating(floating_id) => solved_title_heights
+                    .iter()
+                    .find_map(|&(id, height)| (id == floating_id).then_some(height))
+                    .or_else(|| {
+                        tree.surfaces.values().find_map(|surf| {
+                            let frame = surf.contained.iter().find(|f| f.id == floating_id)?;
+                            let title = tree
+                                .roots
+                                .get(&frame.root)
+                                .and_then(|root| root.title.as_deref());
+                            Some(sanitize_floating_title_height(
+                                metrics.floating_title_height(
+                                    crate::layout::FloatingChromeQuery {
+                                        surface,
+                                        floating: floating_id,
+                                        root: frame.root,
+                                        title,
+                                    },
+                                    config,
+                                ),
+                                config,
+                            ))
+                        })
+                    })
+                    .unwrap_or(config.floating_title_height),
+                _ => solved_title_heights
+                    .last()
+                    .map_or(config.floating_title_height, |&(_, height)| height),
+            };
             let bounds = compute_contained_float_rect(
                 point,
                 drag.grab_offset,
                 drag.floating_size,
                 layout.padded_bounds,
                 config,
+                title_height,
             );
             target = Some(DragTarget::ContainedFloat { surface, bounds });
             overlay.floating_preview = Some(bounds);
@@ -1636,22 +1667,6 @@ fn step_desktop_tear_off(
     })
 }
 
-/// Clamps a contained floating frame rectangle so its draggable titlebar remains reachable inside
-/// `surface_bounds` (leaving room past right-side titlebar action controls on the left edge, and
-/// keeping at least `min(48 px, surface_width * 0.5)` visible on the right edge).
-pub(crate) fn clamp_floating_bounds(
-    bounds: LogicalRect,
-    surface_bounds: Option<LogicalRect>,
-    config: &LayoutConfig,
-) -> Result<LogicalRect, DockError> {
-    clamp_floating_bounds_with_title_height(
-        bounds,
-        surface_bounds,
-        config,
-        config.floating_title_height,
-    )
-}
-
 /// Clamps a contained floating frame rectangle using an explicit effective title-bar height.
 pub(crate) fn clamp_floating_bounds_with_title_height(
     bounds: LogicalRect,
@@ -1666,6 +1681,17 @@ pub(crate) fn clamp_floating_bounds_with_title_height(
         bounds.height().max(config.minimum_floating_size.height()),
     )?;
     constrain_floating_position_with_title_height(sized, surface_bounds, config, title_height)
+}
+
+/// Normalizes a requested floating title-bar height consistently across solve, clamp, and cache paths.
+pub(crate) fn sanitize_floating_title_height(raw: f64, config: &LayoutConfig) -> f64 {
+    if raw.is_finite() {
+        raw.max(0.0)
+    } else if config.floating_title_height.is_finite() {
+        config.floating_title_height.max(0.0)
+    } else {
+        16.0
+    }
 }
 
 /// Projects a saved frame into the current viewport using an explicit effective title-bar height.
@@ -1690,13 +1716,7 @@ pub(crate) fn constrain_floating_position_with_title_height(
         } else {
             0.0
         };
-        let requested_title = if title_height.is_finite() {
-            title_height
-        } else if config.floating_title_height.is_finite() {
-            config.floating_title_height
-        } else {
-            16.0
-        };
+        let requested_title = sanitize_floating_title_height(title_height, config);
         let title_height = requested_title.max(16.0).min((h - border * 2.0).max(0.0));
         let max_y = (surface.max().y() - border - title_height).max(surface.y());
         return Ok(LogicalRect::new(
@@ -1715,6 +1735,7 @@ fn compute_contained_float_rect(
     size: (f64, f64),
     surface_bounds: LogicalRect,
     config: &LayoutConfig,
+    title_height: f64,
 ) -> LogicalRect {
     let w = size.0.max(config.minimum_floating_size.width());
     let h = size.1.max(config.minimum_floating_size.height());
@@ -1725,7 +1746,8 @@ fn compute_contained_float_rect(
         h,
     )
     .unwrap_or(surface_bounds);
-    clamp_floating_bounds(raw, Some(surface_bounds), config).unwrap_or(raw)
+    clamp_floating_bounds_with_title_height(raw, Some(surface_bounds), config, title_height)
+        .unwrap_or(raw)
 }
 
 /// Converts an internal [`DragTarget`] from an external drag query into [`ExternalDropTarget`].

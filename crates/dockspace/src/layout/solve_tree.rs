@@ -92,7 +92,7 @@ pub(super) fn solve_floating(
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
-) -> Result<SolvedFloating, DockError> {
+) -> Result<(SolvedFloating, f64), DockError> {
     let raw_title_h = metrics.floating_title_height(
         FloatingChromeQuery {
             surface: surface.id,
@@ -102,13 +102,7 @@ pub(super) fn solve_floating(
         },
         config,
     );
-    let requested_title_h = if raw_title_h.is_finite() {
-        raw_title_h.max(0.0)
-    } else if config.floating_title_height.is_finite() {
-        config.floating_title_height.max(0.0)
-    } else {
-        0.0
-    };
+    let requested_title_h = crate::interaction::sanitize_floating_title_height(raw_title_h, config);
     let outer = crate::interaction::constrain_floating_position_with_title_height(
         outer,
         Some(bounds),
@@ -145,19 +139,22 @@ pub(super) fn solve_floating(
         frozen_grids,
         &mut overflowed,
     )?;
-    Ok(SolvedFloating {
-        id,
-        root: root.id,
-        z_order,
-        is_frontmost,
-        title: root.title.clone(),
-        outer_bounds: outer,
-        clip_bounds: clip,
-        title_bounds,
-        content_bounds,
-        resize_edges: compute_floating_resize_edges(outer, config, policy.allow_resizing),
-        tree: solved,
-    })
+    Ok((
+        SolvedFloating {
+            id,
+            root: root.id,
+            z_order,
+            is_frontmost,
+            title: root.title.clone(),
+            outer_bounds: outer,
+            clip_bounds: clip,
+            title_bounds,
+            content_bounds,
+            resize_edges: compute_floating_resize_edges(outer, config, policy.allow_resizing),
+            tree: solved,
+        },
+        requested_title_h,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -431,7 +431,8 @@ impl Animator<'_> {
                     layout.direction,
                     self.metrics,
                     &floating.tree.grid_shapes,
-                )?;
+                )?
+                .0;
                 for slot in &mut floating.resize_edges {
                     slot.operable = false;
                 }

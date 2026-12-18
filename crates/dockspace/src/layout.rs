@@ -775,7 +775,7 @@ impl SurfaceLayout {
 }
 
 /// Solves a complete static [`SurfaceLayout`] without mutating the workspace.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_surface(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
@@ -786,6 +786,23 @@ pub(crate) fn solve_surface(
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
 ) -> Result<SurfaceLayout, DockError> {
+    solve_surface_with_title_heights(
+        tree, policy, config, surface_id, bounds, direction, metrics, frozen,
+    )
+    .map(|(layout, _)| layout)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_surface_with_title_heights(
+    tree: &WorkspaceTree,
+    policy: &DockPolicy,
+    config: &LayoutConfig,
+    surface_id: SurfaceId,
+    bounds: LogicalRect,
+    direction: LayoutDirection,
+    metrics: &dyn LayoutMetrics,
+    frozen: &FrozenLayout,
+) -> Result<(SurfaceLayout, Vec<(FloatingId, f64)>), DockError> {
     let frozen_grids = &frozen.grids;
     let surface = tree
         .surfaces
@@ -926,22 +943,25 @@ pub(crate) fn solve_surface(
             (req_h.max(0.0) + config.surface_padding.vertical()).min(f64::MAX),
         )
         .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
-        return Ok(SurfaceLayout {
-            surface: surface_id,
-            bounds: offered,
-            padded_bounds: bounds,
-            direction,
-            main_bounds: bounds,
-            zoomed: Some(zoom),
-            edge_docks: Vec::new(),
-            main: Some(solved_main),
-            contained: Vec::new(),
-            overlay: None,
-            motion_active: false,
-            overflowed,
-            min_required_size,
-            auto_collapsed_edge_docks: Vec::new(),
-        });
+        return Ok((
+            SurfaceLayout {
+                surface: surface_id,
+                bounds: offered,
+                padded_bounds: bounds,
+                direction,
+                main_bounds: bounds,
+                zoomed: Some(zoom),
+                edge_docks: Vec::new(),
+                main: Some(solved_main),
+                contained: Vec::new(),
+                overlay: None,
+                motion_active: false,
+                overflowed,
+                min_required_size,
+                auto_collapsed_edge_docks: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
 
     let budget = solve_edge_dock_budget(
@@ -1007,11 +1027,12 @@ pub(crate) fn solve_surface(
     // 4. Solve contained floating roots in back-to-front Z-order.
     let float_count = surface.contained.len();
     let mut contained = Vec::with_capacity(float_count);
+    let mut title_heights = Vec::with_capacity(float_count);
     for (z_order, fl) in surface.contained.iter().enumerate() {
         let Some(root) = tree.roots.get(&fl.root) else {
             continue;
         };
-        contained.push(solve_floating(
+        let (solved_fl, requested_title_h) = solve_floating(
             tree,
             policy,
             config,
@@ -1025,25 +1046,30 @@ pub(crate) fn solve_surface(
             direction,
             metrics,
             frozen_grids,
-        )?);
+        )?;
+        contained.push(solved_fl);
+        title_heights.push((fl.id, requested_title_h));
     }
 
-    Ok(SurfaceLayout {
-        surface: surface_id,
-        bounds: offered,
-        padded_bounds: bounds,
-        direction,
-        main_bounds,
-        zoomed: None,
-        edge_docks: solved_edge_docks,
-        main,
-        contained,
-        overlay: None,
-        motion_active: false,
-        overflowed,
-        min_required_size: budget.min_required_size,
-        auto_collapsed_edge_docks: budget.auto_collapsed,
-    })
+    Ok((
+        SurfaceLayout {
+            surface: surface_id,
+            bounds: offered,
+            padded_bounds: bounds,
+            direction,
+            main_bounds,
+            zoomed: None,
+            edge_docks: solved_edge_docks,
+            main,
+            contained,
+            overlay: None,
+            motion_active: false,
+            overflowed,
+            min_required_size: budget.min_required_size,
+            auto_collapsed_edge_docks: budget.auto_collapsed,
+        },
+        title_heights,
+    ))
 }
 
 /// Fast non-cryptographic hasher for short-lived solver-internal integer maps (`NodeId`, grid cells).
