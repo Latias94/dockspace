@@ -7,7 +7,7 @@ use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
     DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope,
-    LogicalPoint, SolvedOverlay, SurfaceHitOwner, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+    LogicalPoint, SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
 };
 use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
 
@@ -17,7 +17,7 @@ use crate::multiview_bridge::sample_desktop_drag;
 use crate::skin::OverlayRenderContext;
 
 use super::tab_bars::TabSlotHit;
-use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics, root_owner};
+use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics};
 
 // GPUI records layout and tab geometry relative to the mounted element, even when
 // the host reports work areas in window-local coordinates.
@@ -104,7 +104,7 @@ impl DockWorkspace {
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
         let slot_hit = if hit {
-            self.tab_slot_at(surface, local)
+            self.tab_slot_at(surface, local, None)
         } else {
             TabSlotHit::Blocked
         };
@@ -114,10 +114,12 @@ impl DockWorkspace {
                 let Some(layout) = self.last_layouts.get(&surface) else {
                     return false;
                 };
-                let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == slot.tabs_node) else {
+                let Some(tabs) = layout.tabs(slot.tabs_node) else {
                     return false;
                 };
-                let owner = root_owner(layout, Some(tabs.root));
+                let Some(owner) = layout.owner_for_root(tabs.root) else {
+                    return false;
+                };
                 // Prefer measured bar geometry when present; otherwise verify pointer sits inside
                 // that container's visible header on the topmost hit layer with a valid gap index.
                 let has_measured_bar = self
@@ -136,15 +138,7 @@ impl DockWorkspace {
                 self.dockspace.clear_external_drag();
                 return Ok(ExternalDragPreview {
                     target: None,
-                    overlay: SolvedOverlay {
-                        guide_clusters: Vec::new(),
-                        drop_preview: None,
-                        floating_preview: None,
-                        tab_gap: None,
-                        is_external_drag: true,
-                        drop_allowed: false,
-                        ..SolvedOverlay::default()
-                    },
+                    overlay: SolvedOverlay::external_rejected(),
                     next_timer: None,
                 });
             }
@@ -318,7 +312,7 @@ impl DockWorkspace {
         };
         self.active_drag_modifiers = drag_modifiers;
         let slot_hit = target.map_or(TabSlotHit::Outside, |(surface, pos)| {
-            self.tab_slot_at(surface, pos)
+            self.tab_slot_at(surface, pos, self.dockspace.active_drag_source())
         });
         let tab_slot = match slot_hit {
             TabSlotHit::Gap(slot) if !drag_modifiers.suppress_docking => Some(slot),
@@ -519,36 +513,16 @@ impl DockWorkspace {
 
 pub(super) fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &SurfaceLayout) {
     overlay.guide_clusters.retain_mut(|cluster| {
-        let owner = root_owner(layout, cluster.root);
-        let covering_frames = layout
-            .contained
-            .iter()
-            .rev()
-            .take_while(|frame| Some(frame.root) != cluster.root);
-        let layout_tab_content = match cluster.scope {
-            GuideClusterScope::LocalNode(node) => layout
-                .all_tabs()
-                .find(|tabs| tabs.node == node && matches!(tabs.selected, Some(TabKey::Layout(_))))
-                .map(|tabs| tabs.content_bounds),
-            _ => None,
-        };
-        // Moving into the child layout or a higher float changes the drop target's owner.
-        cluster.buttons.retain(|button| {
-            layout_tab_content.is_none_or(|content| button.bounds.intersect(content).is_none())
-                && (!matches!(
-                    owner,
-                    SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_)
-                ) || layout
-                    .edge_docks
-                    .iter()
-                    .filter(|dock| {
-                        dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some())
-                    })
-                    .all(|dock| button.bounds.intersect(dock.bounds).is_none()))
-                && covering_frames
-                    .clone()
-                    .all(|frame| button.bounds.intersect(frame.clip_bounds).is_none())
-        });
+        // Core handles upper layers. A nested layout also masks its parent's guides
+        // within the same layer when the pointer would hit the child instead.
+        if let GuideClusterScope::LocalNode(node) = cluster.scope
+            && let Some(tabs) = layout.tabs(node)
+            && matches!(tabs.selected, Some(TabKey::Layout(_)))
+        {
+            cluster
+                .buttons
+                .retain(|button| button.bounds.intersect(tabs.content_bounds).is_none());
+        }
         !cluster.buttons.is_empty()
     });
 }

@@ -147,8 +147,11 @@ pub(super) fn render_strip(
     };
     let is_horizontal = matches!(physical_side, DockSide::Top | DockSide::Bottom);
 
+    let rtl = workspace.read(cx).direction() == dockspace::LayoutDirection::Rtl;
     let container = if is_horizontal {
         h_flex()
+            .when(rtl, Styled::flex_row_reverse)
+            .overflow_hidden()
             .id(("dockspace-edge-strip-wrap", side as u64))
             .w_full()
             .h_full()
@@ -167,7 +170,7 @@ pub(super) fn render_strip(
             .when(physical_side == DockSide::Right, Styled::border_l_1)
     };
 
-    let auto_collapsed = dock.auto_collapsed;
+    let can_expand = dock.can_expand();
     let expand = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
         workspace.update(cx, |ws, cx| {
             let _ = ws.toggle_edge_dock(surface, side, window, cx);
@@ -193,7 +196,9 @@ pub(super) fn render_strip(
                     .text_color(theme.strip_ink)
                     .label(display_label)
                     .tooltip(tooltip.clone())
-                    .disabled(auto_collapsed)
+                    .min_w_0()
+                    .max_w_full()
+                    .disabled(!can_expand)
                     .on_click(expand.clone()),
             )
         })
@@ -232,7 +237,7 @@ pub(super) fn render_strip(
         .when(!is_horizontal, |container| {
             container.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         })
-        .when(!is_horizontal && !auto_collapsed, |container| {
+        .when(!is_horizontal && can_expand, |container| {
             container
                 .cursor_pointer()
                 .hover(move |style| style.bg(theme.strip_badge_bg.opacity(0.5)))

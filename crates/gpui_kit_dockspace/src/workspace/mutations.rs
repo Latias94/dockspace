@@ -12,7 +12,7 @@ use gpui::{App, Context, Entity, SharedString, Window};
 use crate::multiview_bridge::programmatic_pop_out_placement;
 use crate::panel::{DockPanel, DockPanelHandle};
 
-use super::{DockWorkspace, LivePreviewMount, tab_close_scope};
+use super::{DockWorkspace, LivePreviewMount};
 
 impl DockWorkspace {
     /// Registers a concrete GPUI panel entity under `item`.
@@ -72,7 +72,9 @@ impl DockWorkspace {
     }
 
     fn visible_items_in_tab(&self, key: TabKey) -> impl Iterator<Item = ItemId> + '_ {
-        self.close_scope_items(tab_close_scope(key))
+        self.dockspace
+            .close_scope_items(key.close_scope())
+            .unwrap_or_default()
             .into_iter()
             .filter(|&item| self.dockspace.is_item_open(item))
     }

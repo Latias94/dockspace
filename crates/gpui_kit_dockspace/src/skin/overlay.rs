@@ -22,7 +22,11 @@ const GUIDE_OUTER_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 const GUIDE_OUTER_TOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10"/><path d="M8 12V6.5"/><path d="M5.5 9 8 6.5 10.5 9"/></svg>"#;
 const GUIDE_OUTER_BOTTOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.5h10"/><path d="M8 4v5.5"/><path d="M5.5 7 8 9.5 10.5 7"/></svg>"#;
 
-pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> AnyElement {
+pub(super) fn render(
+    skin: &ResolvedMetrics,
+    ctx: &OverlayRenderContext<'_>,
+    rtl: bool,
+) -> AnyElement {
     let overlay = ctx.overlay;
     let colors = skin.theme.overlays;
     let labels = &skin.labels;
@@ -77,6 +81,7 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
                 .when(title_height > px(0.0), |frame| {
                     frame.child(
                         h_flex()
+                            .when(rtl, gpui::Styled::flex_row_reverse)
                             .id("dockspace-floating-preview-title")
                             .w_full()
                             .h(title_height)
@@ -91,6 +96,9 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
                             .test_support()
                             .child(
                                 h_flex()
+                                    .when(rtl, gpui::Styled::flex_row_reverse)
+                                    .id("dockspace-floating-preview-content")
+                                    .test_support()
                                     .items_center()
                                     .gap_1p5()
                                     .min_w_0()
@@ -128,15 +136,24 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
 
     // 2. Clean tab-bar insertion caret (subtle wash + capped vertical accent bar, zero heavy box).
     if let Some(gap) = overlay.tab_gap {
+        let header = gap.header_bounds;
         let gap_x = ctx.measured_tab_gap_x.map_or_else(
-            || gap.header_bounds.x() + (gap.index as f64) * 110.0,
+            || {
+                let distance = gap.index as f64 * 110.0;
+                if rtl {
+                    header.max().x() - distance
+                } else {
+                    header.x() + distance
+                }
+            },
             f64::from,
         );
-        let clamped_x = gap_x.clamp(
-            gap.header_bounds.x(),
-            (gap.header_bounds.max().x() - 3.0).max(gap.header_bounds.x()),
-        );
-        let bar_h = (gap.header_bounds.height() - 6.0).max(10.0);
+        let half_width = 3.0_f64.min(header.width() * 0.5);
+        let left = header.x() + half_width;
+        let clamped_x = gap_x.clamp(left, (header.max().x() - half_width).max(left));
+        let inset_y = 3.0_f64.min(header.height() * 0.25);
+        let bar_h = header.height() - 2.0 * inset_y;
+        let cap = px((2.0 * half_width).min(bar_h * 0.5) as f32);
         root = root
             .child(
                 div()
@@ -151,30 +168,19 @@ pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> 
                 div()
                     .id(("dockspace-tab-gap", gap.tabs_node.get()))
                     .absolute()
-                    .left(px((clamped_x - 2.0) as f32))
-                    .top(px((gap.header_bounds.y() + 3.0) as f32))
-                    .w(px(6.0))
+                    .left(px((clamped_x - half_width) as f32))
+                    .top(px((header.y() + inset_y) as f32))
+                    .w(px((2.0 * half_width) as f32))
                     .h(px(bar_h as f32))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_between()
                     .test_support()
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(colors.tab_caret),
-                    )
+                    .child(div().size(cap).rounded_full().bg(colors.tab_caret))
                     .child(div().w(px(2.5)).flex_1().bg(colors.tab_caret))
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(colors.tab_caret),
-                    ),
+                    .child(div().size(cap).rounded_full().bg(colors.tab_caret)),
             );
     }
 

@@ -382,18 +382,7 @@ impl DockWorkspace {
         let bounds = self
             .last_layouts
             .get(&surface)
-            .and_then(|layout| match source {
-                DragSource::Floating(id) => layout
-                    .contained
-                    .iter()
-                    .find(|f| f.id == id)
-                    .map(|f| f.outer_bounds),
-                DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
-                    layout.all_tabs().find(|t| t.node == tabs).map(|t| t.bounds)
-                }
-                DragSource::Pane(node) => layout.node_bounds(node),
-                DragSource::Root(_) => None,
-            });
+            .and_then(|layout| layout.drag_source_bounds(source));
         let (w, h) = bounds.map_or((440.0, 320.0), |r| {
             (
                 r.width().clamp(280.0, 640.0),
@@ -805,7 +794,8 @@ impl DockWorkspace {
             let moved = self
                 .dockspace
                 .active_drag_source()
-                .map_or_else(Vec::new, |source| self.drag_source_items(source, origin));
+                .and_then(|source| self.dockspace.items_in_drag_source(source).ok())
+                .unwrap_or_default();
             match updated.and_then(|_| self.dockspace.commit_drag()) {
                 Ok(DragCommitOutcome::NoOp) => {}
                 Ok(_) => {

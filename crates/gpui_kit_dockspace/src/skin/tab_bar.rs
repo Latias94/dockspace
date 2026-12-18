@@ -163,6 +163,7 @@ pub(super) fn render(
 
         let expand_tab_padding = !matches!(metrics.tab_variant, TabVariant::Underline);
         let tab_content = h_flex()
+            .when(gpui_rtl, Styled::flex_row_reverse)
             .id(("dockspace-tab-item", item_uid))
             .relative()
             .h_full()
@@ -353,8 +354,12 @@ pub(super) fn render(
         bar = bar.child(tab);
     }
 
-    // Right-side suffix: container trailing slot (e.g. `+` button) + named Tab List + panel toolbar + Edge Dock collapse + Zoom + Actions menu.
-    let mut suffix = h_flex().items_center().gap_0p5().pr_1p5();
+    // Trailing suffix: container trailing slot (e.g. `+` button) + named Tab List + panel toolbar + Edge Dock collapse + Zoom + Actions menu.
+    let mut suffix = h_flex()
+        .items_center()
+        .gap_0p5()
+        .when(gpui_rtl, |row| row.flex_row_reverse().pl_1p5())
+        .when(!gpui_rtl, Styled::pr_1p5);
     if let Some(trailing) = trailing
         && let Some(el) = (trailing.0)(ctx, window, cx)
     {
@@ -655,7 +660,7 @@ impl TabSlotRecorder {
         .into_any_element()
     }
 
-    /// Wraps the right-side toolbar suffix without adding a layout node so drag drops over
+    /// Wraps the trailing toolbar suffix without adding a layout node so drag drops over
     /// toolbar buttons clear the tab insertion slot cleanly.
     #[must_use]
     pub fn record_suffix(&self, element: impl IntoElement) -> AnyElement {

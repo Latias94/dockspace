@@ -1,8 +1,8 @@
 //! Tab strip geometry, drop slots, and scrolling for live surfaces.
 
 use dockspace::{
-    LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedTabs, SurfaceHitOwner, SurfaceId,
-    TabDropSlot, TabKey,
+    DragSource, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedTabs, SurfaceHitOwner,
+    SurfaceId, TabDropSlot, TabKey,
 };
 use gpui::{App, Bounds, Context, Hitbox, Pixels, ScrollHandle, Window, point, px};
 
@@ -27,6 +27,7 @@ pub(crate) struct MeasuredTabBar {
     pub(crate) header_local: LogicalRect,
     pub(crate) suffix_local: Option<LogicalRect>,
     pub(crate) tabs: Vec<MeasuredLocalTab>,
+    pub(crate) member_count: usize,
     pub(crate) visible_ordinals: Vec<usize>,
     pub(crate) direction: LayoutDirection,
     pub(crate) rendered_rtl: Option<bool>,
@@ -69,7 +70,7 @@ impl MeasuredTabBar {
         }
         if self
             .suffix_local
-            .is_some_and(|suffix| suffix.contains(local_pos))
+            .is_some_and(|suffix| (suffix.x()..suffix.max().x()).contains(&local_pos.x()))
         {
             return TabSlotHit::Blocked;
         }
@@ -81,19 +82,20 @@ impl MeasuredTabBar {
                 .find(|t| t.visible_bounds.contains(local_pos))
                 .and_then(|t| (!t.selected).then_some(t.key));
             let rtl = self.physically_rtl();
-            let mut index = self.tabs.last().map_or(0, |t| t.ordinal + 1);
-            for tab in &self.tabs {
-                let mid = tab.bounds.center().x();
-                let before = if rtl {
-                    local_pos.x() > mid
-                } else {
-                    local_pos.x() < mid
-                };
-                if before {
-                    index = tab.ordinal;
-                    break;
-                }
-            }
+            // Measured bounds are unclipped and sorted by model ordinal. Reflect the
+            // physical axis once so equality advances past the midpoint in either direction.
+            let logical = |x: f64| if rtl { -x } else { x };
+            let mounted_midpoints: Vec<_> = self
+                .tabs
+                .iter()
+                .map(|tab| (tab.ordinal, logical(tab.bounds.center().x())))
+                .collect();
+            let index = dockspace::resolve_tab_gap_index(
+                self.member_count,
+                &self.visible_ordinals,
+                &mounted_midpoints,
+                logical(local_pos.x()),
+            );
             return TabSlotHit::Gap(TabDropSlot {
                 surface,
                 tabs_node: self.node,
@@ -104,24 +106,21 @@ impl MeasuredTabBar {
 
         // The fallback estimates a gap in visible screen order, then translates it back to
         // the model's full member indices. Hidden tabs still occupy their original indices.
-        let Some(&last) = self.visible_ordinals.last() else {
+        if self.visible_ordinals.is_empty() {
             return TabSlotHit::Outside;
-        };
+        }
         let (min_x, max_x) = self.tab_viewport_x_range();
-        let available = max_x - min_x;
-        let width = if self.suffix_local.is_none() {
-            available * 0.75
-        } else {
-            available
-        };
-        let tab_width = (width / self.visible_ordinals.len() as f64).clamp(48.0, 180.0);
         let distance = if self.physically_rtl() {
             max_x - local_pos.x()
         } else {
             local_pos.x() - min_x
         };
-        let gap = (distance.max(0.0) / tab_width).round() as usize;
-        let index = self.visible_ordinals.get(gap).copied().unwrap_or(last + 1);
+        let gap = (distance.max(0.0) / self.estimated_tab_width()).round() as usize;
+        let index = self
+            .visible_ordinals
+            .get(gap)
+            .copied()
+            .unwrap_or(self.member_count);
         TabSlotHit::Gap(TabDropSlot {
             surface,
             tabs_node: self.node,
@@ -130,34 +129,45 @@ impl MeasuredTabBar {
         })
     }
 
-    pub(crate) fn measured_gap_x(&self, index: usize) -> Option<Pixels> {
-        if self.tabs.is_empty() {
-            return None;
-        }
+    fn estimated_tab_width(&self) -> f64 {
+        let (left, right) = self.tab_viewport_x_range();
+        let width = (right - left)
+            * if self.suffix_local.is_none() {
+                0.75
+            } else {
+                1.0
+            };
+        (width / self.visible_ordinals.len().max(1) as f64).clamp(48.0, 180.0)
+    }
+
+    pub(crate) fn measured_gap_x(&self, index: usize) -> Pixels {
+        let (left, right) = self.tab_viewport_x_range();
         let rtl = self.physically_rtl();
-        let x = self
-            .tabs
-            .iter()
-            .find(|t| t.ordinal == index)
-            .map(|t| {
-                if rtl {
-                    t.bounds.max().x()
-                } else {
-                    t.bounds.x()
-                }
-            })
-            .or_else(|| {
-                self.tabs.last().map(|t| {
-                    if rtl {
-                        t.bounds.x()
-                    } else {
-                        t.bounds.max().x()
-                    }
-                })
-            })?;
-        let (min_x, max_x) = self.tab_viewport_x_range();
-        let clamped = x.clamp(min_x, (max_x - 3.0).max(min_x));
-        Some(px(clamped as f32))
+        let x = if let Some(next) = self.tabs.iter().find(|t| t.ordinal >= index) {
+            if rtl {
+                next.bounds.max().x()
+            } else {
+                next.bounds.x()
+            }
+        } else if let Some(last) = self.tabs.last() {
+            if rtl {
+                last.bounds.x()
+            } else {
+                last.bounds.max().x()
+            }
+        } else {
+            let count = self
+                .visible_ordinals
+                .partition_point(|&ordinal| ordinal < index);
+            let distance = count as f64 * self.estimated_tab_width();
+            if rtl {
+                right - distance
+            } else {
+                left + distance
+            }
+        };
+        let inset = ((right - left) * 0.5).min(3.0);
+        px(x.clamp(left + inset, (right - inset).max(left + inset)) as f32)
     }
 }
 
@@ -183,12 +193,11 @@ impl DockWorkspace {
     }
 
     pub(super) fn reveal_tab_in_scroll(&self, tabs_node: NodeId, key: TabKey) {
-        let Some((surface, tabs)) = self.last_layouts.iter().find_map(|(&surface, frame)| {
-            frame
-                .all_tabs()
-                .find(|tabs| tabs.node == tabs_node)
-                .map(|tabs| (surface, tabs))
-        }) else {
+        let Some((surface, tabs)) = self
+            .last_layouts
+            .iter()
+            .find_map(|(&surface, frame)| frame.tabs(tabs_node).map(|tabs| (surface, tabs)))
+        else {
             return;
         };
         let order = self
@@ -272,7 +281,7 @@ impl DockWorkspace {
         let Some(handle) = self.tab_scroll_handles.get(&tabs.node) else {
             return;
         };
-        let mut visible = tabs.members.iter().filter(|member| member.visible);
+        let mut visible = tabs.visible_members();
         if let Some(index) = visible.position(|member| member.key == key) {
             let child = match order {
                 Some((true, leading)) => leading.saturating_add(visible.count()),
@@ -379,11 +388,19 @@ impl DockWorkspace {
         }
     }
 
-    pub(super) fn tab_slot_at(&self, surface: SurfaceId, local: LogicalPoint) -> TabSlotHit {
+    pub(super) fn tab_slot_at(
+        &self,
+        surface: SurfaceId,
+        local: LogicalPoint,
+        excluded: Option<DragSource>,
+    ) -> TabSlotHit {
         let Some(owner) = self
             .last_layouts
             .get(&surface)
-            .and_then(|layout| layout.topmost_hit_owner(local))
+            .and_then(|layout| match excluded {
+                Some(source) => layout.hit_owner_excluding(local, source),
+                None => layout.topmost_hit_owner(local),
+            })
         else {
             return TabSlotHit::Outside;
         };

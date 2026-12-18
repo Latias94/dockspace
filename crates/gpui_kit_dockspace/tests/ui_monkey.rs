@@ -1908,7 +1908,7 @@ mod monkey {
                 .layout
                 .edge_docks
                 .iter()
-                .filter(|dock| dock.collapsible && !dock.auto_collapsed)
+                .filter(|dock| dock.can_toggle())
             {
                 let bounds = if let Some(tree) = &dock.tree {
                     tree.tabs.iter().find_map(|tabs| {

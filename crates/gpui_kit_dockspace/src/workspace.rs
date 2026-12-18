@@ -13,8 +13,8 @@ use dockspace::{
     ActiveResizeTarget, ChromeInsets, ClosePlan, ContainerChromeQuery, DockError, DockEvent,
     DockLayout, DockPolicy, Dockspace, DragModifiers, DragSource, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, RootId, SolvedEdgeDock, SurfaceHitOwner,
-    SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot, TabKey,
+    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabDropSlot, TabKey,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -39,7 +39,6 @@ mod tab_bars;
 mod tab_context_menu;
 mod tab_press;
 
-pub(crate) use close::{TabBatchClose, tab_close_scope};
 use drag_targets::clip_unreachable_guides;
 pub(crate) use focus::FocusOwner;
 use focus::{SurfaceFocus, has_focus_area};
@@ -118,25 +117,6 @@ pub type SurfaceOpenErrorHandler = Rc<dyn Fn(SurfaceId, String, &mut App)>;
 
 #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
 type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
-
-pub(crate) fn edge_owner(dock: &SolvedEdgeDock) -> SurfaceHitOwner {
-    if dock.is_island() {
-        SurfaceHitOwner::IslandEdge(dock.root)
-    } else {
-        SurfaceHitOwner::DockedEdge(dock.root)
-    }
-}
-
-pub(crate) fn root_owner(layout: &SurfaceLayout, root: Option<RootId>) -> SurfaceHitOwner {
-    if let Some(frame) = layout.contained.iter().find(|f| Some(f.root) == root) {
-        return SurfaceHitOwner::Floating(frame.id);
-    }
-    layout
-        .edge_docks
-        .iter()
-        .find(|dock| Some(dock.root) == root)
-        .map_or(SurfaceHitOwner::Main, edge_owner)
-}
 
 /// Shared GPUI entity owning a `dockspace` workspace, registered [`DockPanel`](crate::DockPanel) views,
 /// chrome skin, active gestures, and all open OS windows (main + pop-outs).
