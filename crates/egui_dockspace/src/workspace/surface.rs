@@ -55,7 +55,7 @@ pub(super) struct ViewportPass {
 
 pub(super) struct ViewerMetrics<'a, V: PaneViewer> {
     pub(super) viewer: &'a V,
-    pub(super) style: &'a EguiDockStyle,
+    pub(super) metrics: &'a crate::EguiDockMetrics,
 }
 
 impl<V: PaneViewer> LayoutMetrics for ViewerMetrics<'_, V> {
@@ -65,11 +65,11 @@ impl<V: PaneViewer> LayoutMetrics for ViewerMetrics<'_, V> {
 
     fn chrome_insets(&self, query: ContainerChromeQuery, _config: &LayoutConfig) -> ChromeInsets {
         let header_height = if matches!(query.kind, ContainerChromeKind::TabsWithBar) {
-            f64::from(self.style.tab_bar_height)
+            f64::from(self.metrics.tab_bar_height)
         } else {
             0.0
         };
-        let b = f64::from(self.style.border_width);
+        let b = f64::from(self.metrics.border_width);
         ChromeInsets {
             header_height,
             top: b,
@@ -84,7 +84,7 @@ impl<V: PaneViewer> LayoutMetrics for ViewerMetrics<'_, V> {
         _query: FloatingChromeQuery<'_>,
         _config: &LayoutConfig,
     ) -> f64 {
-        f64::from(self.style.floating_title_height)
+        f64::from(self.metrics.floating_title_height)
     }
 }
 
@@ -98,7 +98,8 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
         let ctx = ui.ctx().clone();
-        let mut style = self.resolve_style(ui.visuals());
+        let style = self.resolve_style(surface, ui.visuals());
+        self.prepare_metrics(surface, &style);
         let avail = ui.available_rect_before_wrap();
         let interactive = allows_workspace_interaction(ui);
         let any_press = any_pointer_press(&ctx);
@@ -177,24 +178,17 @@ impl EguiDockWorkspace {
             return;
         }
         ui.allocate_rect(avail, Sense::hover());
-        ui.painter()
-            .rect_filled(avail, CornerRadius::ZERO, style.workspace_bg);
+        let backdrop = style.theme.surfaces.backdrop;
+        if backdrop.a() != 0 {
+            ui.painter()
+                .rect_filled(avail, CornerRadius::ZERO, backdrop);
+        }
 
         let now = Duration::from_secs_f64(ctx.input(|i| i.time.max(0.0)));
         let Some(mut solved) = self.solve_layout(surface, avail, now, &style, viewer) else {
             self.clear_elevated_layers(surface, &ctx);
             return;
         };
-        let config = self.dockspace.config();
-        if style.container_corner_radius == CornerRadius::ZERO
-            && (config.pane_gap > config.splitter_thickness
-                || solved
-                    .edge_docks
-                    .iter()
-                    .any(dockspace::SolvedEdgeDock::is_island))
-        {
-            style.container_corner_radius = CornerRadius::same(6);
-        }
         let mut tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
 
         let pressed_float = presented_press.map_or_else(
@@ -520,7 +514,10 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
     ) -> Option<SurfaceLayout> {
-        let metrics = ViewerMetrics { viewer, style };
+        let metrics = ViewerMetrics {
+            viewer,
+            metrics: &style.metrics,
+        };
         let bounds = logical_bounds(avail);
         #[cfg(feature = "motion")]
         let solved = self.dockspace.solve_frame_animated(

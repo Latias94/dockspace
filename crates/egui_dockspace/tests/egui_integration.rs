@@ -2,6 +2,8 @@
 
 #[path = "support/islands.rs"]
 mod islands;
+#[path = "support/theme.rs"]
+mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -557,12 +559,12 @@ fn regression_docked_tab_focus_outline_is_opt_in_and_paints_last() {
     let item = ItemId::const_new::<1>();
     for visuals in [Visuals::dark(), Visuals::light()] {
         let mut style = EguiDockStyle::from_visuals(&visuals);
-        assert_eq!(style.container_corner_radius, CornerRadius::ZERO);
-        assert_eq!(style.floating_corner_radius, CornerRadius::same(8));
-        assert!(!style.show_docked_focus_border);
+        assert_eq!(style.metrics.container_radius, CornerRadius::ZERO);
+        assert_eq!(style.metrics.floating_radius, CornerRadius::same(8));
+        assert!(!style.metrics.show_docked_focus_border);
 
         for outline in [false, true] {
-            style.show_docked_focus_border = outline;
+            style.metrics.show_docked_focus_border = outline;
             let (ws, output, origin) = docked_frame(
                 DockNode::central_tabs([item]),
                 &style,
@@ -581,12 +583,12 @@ fn regression_docked_tab_focus_outline_is_opt_in_and_paints_last() {
             );
             assert!(header.contains_rect(accent_rect));
             let header_index = painted_rects(&output)
-                .position(|shape| shape.rect == header && shape.fill == style.tab_bar_bg)
+                .position(|shape| shape.rect == header && shape.fill == style.theme.tabs.bar_bg)
                 .expect("tab header fill");
             let accent = painted_rects(&output)
                 .position(|shape| {
                     shape.rect == accent_rect
-                        && shape.fill == style.accent
+                        && shape.fill == style.theme.tabs.active_indicator
                         && shape.corner_radius == CornerRadius::ZERO
                         && shape.stroke.is_empty()
                 })
@@ -604,7 +606,10 @@ fn regression_docked_tab_focus_outline_is_opt_in_and_paints_last() {
             .expect("docked container border");
 
             assert!(header_index < accent && accent < pane && pane < border);
-            let focus_stroke = Stroke::new(style.border_width, style.focused_border_color);
+            let focus_stroke = Stroke::new(
+                style.metrics.border_width,
+                style.theme.surfaces.focused_border,
+            );
             let focus = outline_index(
                 &output,
                 tabs.bounds,
@@ -628,13 +633,12 @@ fn regression_docked_tab_focus_outline_is_opt_in_and_paints_last() {
 #[test]
 fn regression_rounded_docked_header_keeps_accent_inside_and_border_above_paint() {
     let item = ItemId::const_new::<1>();
-    let style = EguiDockStyle {
-        container_corner_radius: CornerRadius::same(6),
-        ..EguiDockStyle::default()
-    };
+    let style = EguiDockStyle::default().customize(|style| {
+        style.metrics.container_radius = CornerRadius::same(6);
+    });
     let header_radius = CornerRadius {
-        nw: 6,
-        ne: 6,
+        nw: 5,
+        ne: 5,
         ..CornerRadius::ZERO
     };
     for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
@@ -646,13 +650,13 @@ fn regression_rounded_docked_header_keeps_accent_inside_and_border_above_paint()
             let header = docked_rect(tabs.header_bounds.expect("docked header"), origin);
             assert!(
                 outer
-                    .shrink(style.border_width - 0.001)
+                    .shrink(style.metrics.border_width - 0.001)
                     .contains_rect(header)
             );
             let header_index = painted_rects(&output)
                 .position(|shape| {
                     shape.rect == header
-                        && shape.fill == style.tab_bar_bg
+                        && shape.fill == style.theme.tabs.bar_bg
                         && shape.corner_radius == header_radius
                 })
                 .expect("header uses only the container's top corner radii");
@@ -663,12 +667,12 @@ fn regression_rounded_docked_header_keeps_accent_inside_and_border_above_paint()
                 &output,
                 tabs.bounds,
                 origin,
-                style.container_corner_radius,
+                style.metrics.container_radius,
                 style.border_stroke(),
             )
             .expect("rounded docked container border");
             let accent = painted_rects(&output)
-                .find(|shape| shape.fill == style.accent)
+                .find(|shape| shape.fill == style.theme.tabs.active_indicator)
                 .expect("selected tab accent");
             let selected = &ws.last_tab_strip(MAIN_SURFACE, tabs.node).unwrap().tabs[0];
             assert!(selected.selected);
@@ -710,7 +714,7 @@ fn regression_bare_docked_pane_focus_outline_paints_over_content() {
         &output,
         pane.layout_bounds,
         origin,
-        style.container_corner_radius,
+        style.metrics.container_radius,
         style.border_stroke(),
     )
     .expect("bare pane border");
@@ -718,12 +722,15 @@ fn regression_bare_docked_pane_focus_outline_paints_over_content() {
         &output,
         pane.layout_bounds,
         origin,
-        style.container_corner_radius,
-        Stroke::new(style.border_width, style.focused_border_color),
+        style.metrics.container_radius,
+        Stroke::new(
+            style.metrics.border_width,
+            style.theme.surfaces.focused_border,
+        ),
     )
     .expect("bare pane focus outline");
     assert!(content < border && border < focus);
-    assert!(painted_rects(&output).all(|shape| shape.fill != style.accent));
+    assert!(painted_rects(&output).all(|shape| shape.fill != style.theme.tabs.active_indicator));
 }
 
 #[test]
@@ -742,7 +749,10 @@ fn only_the_focused_container_paints_a_bright_selected_indicator() {
     ws.set_style(style.clone());
     let highlighted = |frame: &FullOutput| {
         painted_rects(frame)
-            .filter(|shape| shape.fill == style.accent && (shape.rect.height() - 2.0).abs() < 0.01)
+            .filter(|shape| {
+                shape.fill == style.theme.tabs.active_indicator
+                    && (shape.rect.height() - 2.0).abs() < 0.01
+            })
             .map(|shape| shape.rect.center().x)
             .collect::<Vec<_>>()
     };
@@ -816,7 +826,7 @@ fn dirty_dot_morphs_to_close_on_hover_without_changing_tab_geometry() {
     let dirty_dot = |frame: &FullOutput| {
         frame.shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::Circle(circle)
-            if circle.center.distance(dirty_close) < 0.1 && circle.fill == style.dirty_indicator_color)
+            if circle.center.distance(dirty_close) < 0.1 && circle.fill == style.theme.tabs.dirty_dot)
     })
     };
     assert_eq!(close_lines(&first, active_close), 2);
@@ -986,7 +996,7 @@ fn regression_layout_tab_uses_descendant_dirty_state_and_full_truncated_title() 
         out.shapes
             .iter()
             .any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
-        if circle.center.distance(dot) < 0.1 && circle.fill == style.dirty_indicator_color))
+        if circle.center.distance(dot) < 0.1 && circle.fill == style.theme.tabs.dirty_dot))
     );
     h.step(
         &mut ws,
@@ -1171,7 +1181,10 @@ fn shared_viewport_has_one_keyboard_owner_for_pointer_and_programmatic_focus() {
     };
     let highlight = |frame: FullOutput, on_right: bool| {
         let accents: Vec<_> = painted_rects(&frame)
-            .filter(|shape| shape.fill == style.accent && (shape.rect.height() - 2.0).abs() < 0.01)
+            .filter(|shape| {
+                shape.fill == style.theme.tabs.active_indicator
+                    && (shape.rect.height() - 2.0).abs() < 0.01
+            })
             .map(|shape| shape.rect.center().x)
             .collect();
         assert_eq!(accents.len(), 1, "{accents:?}");
@@ -1437,11 +1450,16 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
                 })
                 .expect("floating outline")
         };
-        let border = outline_index(style.border_stroke());
-        let accent = outline_index(egui::Stroke::new(
-            style.border_width,
-            style.focused_border_color,
+        let border = outline_index(egui::Stroke::new(
+            style.metrics.border_width,
+            style.theme.floating.border_frontmost,
         ));
+        assert_eq!(
+            painted_rects(&output)
+                .filter(|shape| shape.rect == outer && !shape.stroke.is_empty())
+                .count(),
+            1
+        );
         let hairline = output
             .shapes
             .iter()
@@ -1452,11 +1470,14 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
             })
             .expect("title bar hairline");
         for (rect, color) in [
-            (outer, style.pane_bg),
-            (title, style.floating_title_bg),
-            (to_rect(tabs.bounds), style.pane_bg),
-            (to_rect(tabs.header_bounds.unwrap()), style.tab_bar_bg),
-            (to_rect(bare_pane.layout_bounds), style.pane_bg),
+            (outer, style.theme.floating.bg),
+            (title, style.theme.floating.title_bg_frontmost),
+            (to_rect(tabs.bounds), style.theme.surfaces.pane),
+            (
+                to_rect(tabs.header_bounds.unwrap()),
+                style.theme.tabs.bar_bg,
+            ),
+            (to_rect(bare_pane.layout_bounds), style.theme.surfaces.pane),
         ] {
             let fill = output
                 .shapes
@@ -1472,9 +1493,8 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
                 "fill {rect:?} covers the hairline at {scale}x"
             );
         }
-        assert!(hairline < border && border < accent, "at {scale}x");
+        assert!(hairline < border, "at {scale}x");
         assert_eq!(output.shapes[border].clip_rect, screen);
-        assert_eq!(output.shapes[accent].clip_rect, screen);
     }
 }
 
@@ -1591,7 +1611,7 @@ fn regression_bare_floating_pane_has_dirty_dot_menu_and_secondary_click() {
         });
         let dirty = dots
             .clone()
-            .find(|dot| dot.fill == style.dirty_indicator_color)
+            .find(|dot| dot.fill == style.theme.tabs.dirty_dot)
             .expect("dirty title dot");
         let ellipsis = dots
             .by_ref()
@@ -1936,6 +1956,15 @@ fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
     h.ctx.set_embed_viewports(false);
     let blocked = Arc::new(AtomicBool::new(false));
     let show_modal = Arc::clone(&blocked);
+    let resized = Arc::new(AtomicBool::new(false));
+    let change = Arc::clone(&resized);
+    ws.set_style_customizer(move |_, style| {
+        if change.load(Ordering::Relaxed) {
+            style.metrics.tab_bar_height = 52.0;
+            style.metrics.tab_strip.min_tab_width = 320.0;
+            style.metrics.tab_strip.max_tab_width = 320.0;
+        }
+    });
     Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 380.0));
         let mut input = RawInput {
@@ -2010,6 +2039,20 @@ fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
                 .tab_gap
                 .is_some()
         );
+        let gap = ws
+            .last_layout(pop)
+            .unwrap()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .tab_gap
+            .unwrap();
+        if !modal_on_release {
+            let original = ws.last_tab_strip(pop, node).unwrap().clone();
+            resized.store(true, Ordering::Relaxed);
+            h.step_idle(&mut ws, &mut viewer);
+            assert_eq!(ws.last_tab_strip(pop, node), Some(&original));
+        }
         blocked.store(modal_on_release, Ordering::Relaxed);
         if modal_before_release {
             h.step_idle(&mut ws, &mut viewer);
@@ -2032,6 +2075,17 @@ fn desktop_drop_verifies_modal_state_in_the_destination_viewport_on_release() {
         blocked.store(false, Ordering::Relaxed);
         h.step_idle(&mut ws, &mut viewer);
         h.step_idle(&mut ws, &mut viewer);
+        if !modal_on_release {
+            let location = ws.dockspace().item_location(moving).unwrap();
+            assert_eq!(location.tab_index, Some(gap.index));
+            assert_eq!(
+                ws.last_tab_strip(pop, node).unwrap().tabs[0]
+                    .full_bounds
+                    .width()
+                    .to_bits(),
+                320.0_f64.to_bits()
+            );
+        }
     }
 }
 
@@ -2302,11 +2356,11 @@ fn drop_preview_is_composited_below_floats_unless_a_float_is_the_target() {
 
     let paint_order = |frame: &FullOutput| {
         let preview = painted_rects(frame)
-            .position(|shape| shape.fill == style.drop_preview_fill)
+            .position(|shape| shape.fill == style.theme.overlays.drop_preview_fill)
             .unwrap();
         let frame_bg = painted_rects(frame)
             .position(|shape| {
-                shape.fill == style.pane_bg
+                shape.fill == style.theme.surfaces.pane
                     && shape.rect.center().distance(rect_center(float_bounds)) < 0.1
             })
             .unwrap();
@@ -2370,10 +2424,11 @@ fn splitter_delays_hover_but_shows_the_drag_pill_immediately() {
     )
     .unwrap();
     let mut ws = EguiDockWorkspace::new(DockLayout::single(model), DockPolicy::default()).unwrap();
-    let style = EguiDockStyle {
-        splitter_hover: egui::Color32::LIGHT_GREEN,
-        ..EguiDockStyle::default()
-    };
+    let style = EguiDockStyle::default().customize(|style| {
+        style.theme.splitters.hover = egui::Color32::LIGHT_GREEN;
+        style.theme.splitters.active = egui::Color32::YELLOW;
+        style.metrics.splitter_pill_active_length = 54.0;
+    });
     ws.set_style(style.clone());
     let mut viewer = TestViewer::new(&[]);
     let mut harness = HeadlessHarness::new(850.0, 570.0);
@@ -2381,7 +2436,7 @@ fn splitter_delays_hover_but_shows_the_drag_pill_immediately() {
     let divider = rect_center(main_tree(&ws).splitters[0].hit_bounds);
     let extent = |frame: &FullOutput| {
         painted_rects(frame)
-            .find(|shape| shape.fill == style.splitter_hover)
+            .find(|shape| shape.fill == style.theme.splitters.hover)
             .map(|shape| shape.rect.size())
     };
     let initial = harness.step(
@@ -2412,7 +2467,12 @@ fn splitter_delays_hover_but_shows_the_drag_pill_immediately() {
         0.016,
     );
     assert!(ws.dockspace().is_resizing());
-    assert_eq!(extent(&dragged), Some(Vec2::new(2.5, 44.0)));
+    assert_eq!(
+        painted_rects(&dragged)
+            .find(|shape| shape.fill == style.theme.splitters.active)
+            .map(|shape| shape.rect.size()),
+        Some(Vec2::new(2.5, 54.0))
+    );
 }
 
 #[test]
@@ -2461,7 +2521,7 @@ fn overflow_keyboard_selection_and_outside_button_dismissal() {
 
     let menu_visible = |frame: &FullOutput| {
         painted_rects(frame)
-            .any(|shape| shape.fill == style.tab_active_bg && shape.rect.height() > 180.0)
+            .any(|shape| shape.fill == style.theme.popups.bg && shape.rect.height() > 180.0)
     };
     let outside = Pos2::new(33.0, 455.0);
     for button in [PointerButton::Middle, PointerButton::Secondary] {
@@ -3492,7 +3552,7 @@ fn hover_tab_dwell_activates_inactive_tab_during_drag() {
         .unwrap();
     assert!(!tab.selected);
     assert!(painted_rects(&during_dwell).any(|shape| {
-        shape.fill == style.accent
+        shape.fill == style.theme.tabs.active_indicator
             && (shape.rect.max.y - tab.full_bounds.max().y() as f32).abs() < 0.01
             && (shape.rect.height() - 2.0).abs() < 0.01
             && (shape.rect.min.x - tab.full_bounds.x() as f32).abs() < 0.01
@@ -6190,10 +6250,9 @@ fn tab_close_and_pop_out_are_applied_before_pane_bodies() {
         DockPolicy::default(),
     )
     .unwrap();
-    ws.set_style(EguiDockStyle {
-        show_inline_float_buttons: true,
-        ..EguiDockStyle::default()
-    });
+    ws.set_style(EguiDockStyle::default().customize(|style| {
+        style.metrics.show_inline_float_buttons = true;
+    }));
     let mut viewer =
         TestViewer::new(&[(closed, "Close"), (detached, "Detach"), (remaining, "Stay")]);
     let mut h = HeadlessHarness::new(950.0, 650.0);
@@ -6627,7 +6686,9 @@ fn embedded_bare_panes_have_window_close_and_dock_back() {
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(shape) if shape.fill == style.floating_title_bg => {
+                egui::Shape::Rect(shape)
+                    if shape.fill == style.theme.floating.title_bg_frontmost =>
+                {
                     Some(shape.rect)
                 }
                 _ => None,

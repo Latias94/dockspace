@@ -33,6 +33,36 @@ pub(super) struct DividerHover {
 }
 
 impl EguiDockWorkspace {
+    pub(super) fn container_style(
+        &self,
+        surface: SurfaceId,
+        root: dockspace::RootId,
+        style: &EguiDockStyle,
+    ) -> (CornerRadius, egui::Color32, egui::Color32) {
+        let metrics = &style.metrics;
+        let colors = &style.theme.surfaces;
+        let config = self.dockspace.config();
+        let layout = self.last_layouts.get(&surface);
+        if layout.is_some_and(|layout| {
+            layout
+                .edge_docks
+                .iter()
+                .any(|dock| dock.root == root && dock.is_island())
+        }) {
+            (
+                metrics.island_radius,
+                style.theme.drawers.island_bg,
+                style.theme.drawers.island_border,
+            )
+        } else if config.pane_gap > config.splitter_thickness
+            && self.dockspace.floating_id_for_root(surface, root).is_none()
+        {
+            (metrics.card_radius, colors.card, colors.border)
+        } else {
+            (metrics.container_radius, colors.pane, colors.border)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_tree_chrome(
         &mut self,
@@ -49,13 +79,19 @@ impl EguiDockWorkspace {
         for tabs in &tree.tabs {
             let outer = to_egui_rect(tabs.bounds, avail);
             let is_empty_central = tabs.is_central && tabs.members.iter().all(|m| !m.visible);
+            let (radius, background, _) = self.container_style(surface, tabs.root, style);
             let fill = if is_empty_central {
-                style.workspace_bg
+                style.theme.surfaces.empty_central
             } else {
-                style.pane_bg
+                background
             };
-            ui.painter()
-                .rect_filled(outer, style.container_corner_radius, fill);
+            if fill.a() != 0 {
+                ui.painter().rect_filled(
+                    outer,
+                    crate::ResolvedMetrics::radius(radius, outer, 0.0),
+                    fill,
+                );
+            }
             if let Some(header) = tabs.header_bounds
                 && let Some(bar) = bars.get(&tabs.node)
             {
@@ -86,8 +122,14 @@ impl EguiDockWorkspace {
         let surface = solved.surface;
         if solved.main.is_none() {
             let empty_rect = to_egui_rect(solved.main_bounds, avail);
+            let background = style.theme.surfaces.empty_surface;
+            if background.a() != 0 {
+                ui.painter()
+                    .rect_filled(empty_rect, CornerRadius::ZERO, background);
+            }
             let mut child = ui.new_child(
                 UiBuilder::new()
+                    .ui_stack_info(crate::pane::hint(&style.labels.empty_surface, style))
                     .id_salt(self.widget_id(("empty", surface)))
                     .max_rect(empty_rect),
             );
@@ -128,12 +170,15 @@ impl EguiDockWorkspace {
                     .edge_dock_mode(surface, dock.side)
                     .unwrap_or(dock.mode)
                     == dockspace::EdgeDockMode::Island;
-                let (icon, label) = ActionIcon::drawer_mode(is_island);
+                let (icon, label) = ActionIcon::drawer_mode(is_island, &style.labels);
                 drawer_ui.painter().rect(
                     rect,
                     CornerRadius::same(5),
-                    style.tab_bar_bg,
-                    style.border_stroke(),
+                    style.theme.drawers.mode_pill_bg,
+                    Stroke::new(
+                        style.metrics.border_width,
+                        style.theme.drawers.mode_pill_border,
+                    ),
                     StrokeKind::Inside,
                 );
                 if action_button(
@@ -174,6 +219,7 @@ impl EguiDockWorkspace {
                 if clip_rect.width() >= 1.0 && clip_rect.height() >= 1.0 {
                     let mut empty_ui = ui.new_child(
                         UiBuilder::new()
+                            .ui_stack_info(crate::pane::hint(&style.labels.empty_central, style))
                             .id_salt(self.widget_id(("empty_central", surface, tabs.node)))
                             .max_rect(content_rect)
                             .layout(Layout::top_down(egui::Align::Min)),
@@ -191,8 +237,12 @@ impl EguiDockWorkspace {
                 continue;
             }
             if pane.tabs_node.is_none() {
-                ui.painter()
-                    .rect_filled(layout_rect, style.container_corner_radius, style.pane_bg);
+                let (radius, background, _) = self.container_style(surface, pane.root, style);
+                ui.painter().rect_filled(
+                    layout_rect,
+                    crate::ResolvedMetrics::radius(radius, layout_rect, 0.0),
+                    background,
+                );
             }
             if self
                 .provisional
@@ -202,9 +252,9 @@ impl EguiDockWorkspace {
                 ui.painter_at(clip_rect).text(
                     clip_rect.center(),
                     Align2::CENTER_CENTER,
-                    "Dragging out...",
+                    style.labels.dragging_out.as_str(),
                     FontId::proportional(14.0),
-                    style.text_inactive,
+                    style.theme.surfaces.empty_hint_ink,
                 );
                 continue;
             }
@@ -261,12 +311,14 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
     ) {
         let painter = ui.painter();
-        let paint_border = |bounds, focused| {
+        let paint_border = |root, bounds, focused| {
             let rect = to_egui_rect(bounds, avail);
+            let (radius, _, border) = self.container_style(surface, root, style);
+            let radius = crate::ResolvedMetrics::radius(radius, rect, 0.0);
             painter.rect_stroke(
                 rect,
-                style.container_corner_radius,
-                style.border_stroke(),
+                radius,
+                Stroke::new(style.metrics.border_width, border),
                 StrokeKind::Inside,
             );
             if focused {
@@ -274,26 +326,39 @@ impl EguiDockWorkspace {
                     painter,
                     egui::epaint::RectShape::stroke(
                         rect,
-                        style.container_corner_radius,
-                        Stroke::new(style.border_width, style.focused_border_color),
+                        radius,
+                        Stroke::new(
+                            style.metrics.focus_border_width,
+                            if is_floating {
+                                style.theme.surfaces.focus_ring
+                            } else {
+                                style.theme.surfaces.focused_border
+                            },
+                        ),
                         StrokeKind::Inside,
                     ),
                 );
             }
         };
         for tabs in &tree.tabs {
-            let focused = !tabs.is_floating
-                && tabs.selected.is_some()
-                && (style.show_docked_focus_border || tabs.header_bounds.is_none())
+            let show_outline = if tabs.header_bounds.is_none() {
+                style.metrics.show_headerless_focus_border
+            } else {
+                style.metrics.show_docked_focus_border
+            };
+            let focused = tabs.selected.is_some()
+                && show_outline
                 && self.node_has_focus(surface, tabs.node, ui);
-            paint_border(tabs.bounds, focused);
+            paint_border(tabs.root, tabs.bounds, focused);
         }
         for pane in tree.panes.iter().filter(|pane| pane.tabs_node.is_none()) {
             let clip = to_egui_rect(pane.clip_bounds, avail).intersect(ui.clip_rect());
             if clip.width() >= 1.0 && clip.height() >= 1.0 {
                 paint_border(
+                    pane.root,
                     pane.layout_bounds,
-                    !is_floating && self.node_has_focus(surface, pane.node, ui),
+                    style.metrics.show_headerless_focus_border
+                        && self.node_has_focus(surface, pane.node, ui),
                 );
             }
         }
@@ -376,8 +441,17 @@ impl EguiDockWorkspace {
                 .ctx()
                 .layer_painter(island_ui.layer_id())
                 .with_clip_rect(host_clip);
-            paint_floating_shadow(&painter, outer, true, style);
-            painter.rect_filled(outer, style.container_corner_radius, style.pane_bg);
+            paint_floating_shadow(&painter, outer, true, style.metrics.island_radius, style);
+            painter.rect(
+                outer,
+                crate::ResolvedMetrics::radius(style.metrics.island_radius, outer, 0.0),
+                style.theme.drawers.island_bg,
+                Stroke::new(
+                    style.metrics.border_width,
+                    style.theme.drawers.island_border,
+                ),
+                StrokeKind::Inside,
+            );
             &mut island_ui
         } else {
             ui
@@ -443,7 +517,10 @@ impl EguiDockWorkspace {
                     .as_ref()
                     .and_then(|resp| resize_drag_points(resp, avail))
                 {
-                    let metrics = ViewerMetrics { viewer, style };
+                    let metrics = ViewerMetrics {
+                        viewer,
+                        metrics: &style.metrics,
+                    };
                     if self
                         .dockspace
                         .begin_edge_dock_resize(
@@ -495,7 +572,7 @@ impl EguiDockWorkspace {
                 WidgetInfo::labeled(
                     Role::Button,
                     interactive && !dock.auto_collapsed,
-                    "Expand drawer",
+                    style.labels.expand_drawer.as_str(),
                 )
             });
             paint_edge_strip(
@@ -508,11 +585,11 @@ impl EguiDockWorkspace {
             );
             if hovered {
                 let tip = if dock.auto_collapsed {
-                    "Temporarily collapsed while window is narrow".to_owned()
+                    style.labels.temporarily_collapsed.clone()
                 } else if titles.is_empty() {
-                    "Expand drawer".to_owned()
+                    style.labels.expand_drawer.clone()
                 } else {
-                    format!("Expand drawer\n{}", titles.join("\n"))
+                    format!("{}\n{}", style.labels.expand_drawer, titles.join("\n"))
                 };
                 let _ = response
                     .clone()
@@ -654,7 +731,10 @@ impl EguiDockWorkspace {
                 .is_some_and(egui::Response::double_clicked)
             {
                 let target = pointer.and_then(nearest_splitter).unwrap_or(splitter);
-                let metrics = ViewerMetrics { viewer, style };
+                let metrics = ViewerMetrics {
+                    viewer,
+                    metrics: &style.metrics,
+                };
                 let _ = self.dockspace.adjust_splitter(
                     surface,
                     target.id,
@@ -669,7 +749,10 @@ impl EguiDockWorkspace {
                 .and_then(|resp| resize_drag_points(resp, avail))
             {
                 let target = nearest_splitter(start_local).unwrap_or(splitter);
-                let metrics = ViewerMetrics { viewer, style };
+                let metrics = ViewerMetrics {
+                    viewer,
+                    metrics: &style.metrics,
+                };
                 if self
                     .dockspace
                     .begin_splitter_resize(
@@ -709,18 +792,24 @@ impl EguiDockWorkspace {
             let response = (allows_interaction && !self.gesture.blocks_widgets())
                 .then(|| ui.interact(r, id, Sense::click_and_drag()))
                 .filter(|_| !occluded);
-            if let Some(length) = self.divider_highlight(
+            if let Some(active) = self.divider_highlight(
                 surface,
                 id,
                 response.as_ref(),
                 CursorIcon::AllScroll,
                 ui.ctx(),
             ) {
-                for size in [Vec2::new(length, 2.5), Vec2::new(2.5, length)] {
+                let length = style.metrics.pill_length(active);
+                let thickness = style.metrics.splitter_pill_thickness;
+                for size in [Vec2::new(length, thickness), Vec2::new(thickness, length)] {
                     ui.painter().rect_filled(
                         Rect::from_center_size(r.center(), size),
                         CornerRadius::same(2),
-                        style.splitter_hover,
+                        if active {
+                            style.theme.splitters.junction_active
+                        } else {
+                            style.theme.splitters.junction_hover
+                        },
                     );
                 }
             }
@@ -728,7 +817,10 @@ impl EguiDockWorkspace {
                 .as_ref()
                 .is_some_and(egui::Response::double_clicked)
             {
-                let metrics = ViewerMetrics { viewer, style };
+                let metrics = ViewerMetrics {
+                    viewer,
+                    metrics: &style.metrics,
+                };
                 for &arm in &junction.id.arms {
                     let _ = self.dockspace.adjust_splitter(
                         surface,
@@ -744,7 +836,10 @@ impl EguiDockWorkspace {
                 .as_ref()
                 .and_then(|resp| resize_drag_points(resp, avail))
             {
-                let metrics = ViewerMetrics { viewer, style };
+                let metrics = ViewerMetrics {
+                    viewer,
+                    metrics: &style.metrics,
+                };
                 if self
                     .dockspace
                     .begin_junction_resize(
@@ -777,11 +872,11 @@ impl EguiDockWorkspace {
         response: Option<&egui::Response>,
         cursor: CursorIcon,
         ctx: &Context,
-    ) -> Option<f32> {
+    ) -> Option<bool> {
         if matches!(self.gesture, Gesture::Resize { surface: owner, divider: Some(active), .. } if owner == surface && active == id)
             || response.is_some_and(|response| response.dragged_by(PointerButton::Primary))
         {
-            return Some(44.0);
+            return Some(true);
         }
         if !response.is_some_and(egui::Response::hovered) {
             return None;
@@ -807,7 +902,7 @@ impl EguiDockWorkspace {
             ctx.request_repaint_after(DIVIDER_HOVER_DELAY.saturating_sub(elapsed));
             None
         } else {
-            Some(28.0)
+            Some(false)
         }
     }
 }

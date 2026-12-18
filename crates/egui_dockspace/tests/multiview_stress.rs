@@ -720,7 +720,9 @@ impl Harness {
                     .unwrap()
                     .rect();
             let color = EguiDockStyle::from_visuals(&self.ctx.style_of(self.ctx.theme()).visuals)
-                .workspace_bg;
+                .theme
+                .surfaces
+                .backdrop;
             self.output_matches(surface, |shape| match &shape.shape {
                 Shape::Rect(r)
                     if r.fill == color
@@ -1103,7 +1105,10 @@ fn zoomed_shrink_recovers_float_title_and_routes_shortcuts_away_from_hidden_draw
         assert_eq!(h.layout(MAIN_SURFACE).zoomed, None);
         assert_eq!(h.layout(MAIN_SURFACE).contained.len(), 1);
         let title = rect(h.layout(MAIN_SURFACE).contained[0].title_bounds, h.origin);
-        let title_bg = EguiDockStyle::from_visuals(&egui::Visuals::dark()).floating_title_bg;
+        let title_bg = EguiDockStyle::from_visuals(&egui::Visuals::dark())
+            .theme
+            .floating
+            .title_bg_frontmost;
         assert!(
             h.output_matches(MAIN_SURFACE, |shape| match &shape.shape {
                 Shape::Rect(r) if r.rect == title && r.fill == title_bg => r
@@ -1138,8 +1143,10 @@ fn embedded_pop_outs_return_to_an_empty_and_a_zoomed_central() {
         let area = egui::AreaState::load(&h.ctx, egui::Id::unique(h.ws.viewport_id(surface)))
             .unwrap()
             .rect();
-        let fill =
-            EguiDockStyle::from_visuals(&h.ctx.style_of(h.ctx.theme()).visuals).floating_title_bg;
+        let fill = EguiDockStyle::from_visuals(&h.ctx.style_of(h.ctx.theme()).visuals)
+            .theme
+            .floating
+            .title_bg_frontmost;
         let header = h
             .output_matches(surface, |shape| match &shape.shape {
                 Shape::Rect(r)
@@ -1276,7 +1283,7 @@ fn immediate_compare_focus_split_resize_zoom_and_close() {
     assert!(
         h.output_matches(child, |shape| match &shape.shape {
             Shape::Rect(r)
-                if r.fill == style.accent
+                if r.fill == style.theme.tabs.active_indicator
                     && r.stroke.is_empty()
                     && r.rect == accent
                     && shape.clip_rect.contains_rect(accent) =>
@@ -1570,7 +1577,10 @@ fn light_and_dark_theme_repaint_all_pop_outs() {
                     );
                 }
             }
-            let bg = EguiDockStyle::from_visuals(&visuals).workspace_bg;
+            let bg = EguiDockStyle::from_visuals(&visuals)
+                .theme
+                .surfaces
+                .backdrop;
             for surface in [MAIN_SURFACE, first, second] {
                 let workspace = h.surface_rect(surface);
                 assert!(

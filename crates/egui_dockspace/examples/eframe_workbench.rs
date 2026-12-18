@@ -593,6 +593,13 @@ struct WorkbenchApp {
     dock_origin: Pos2,
 }
 
+fn configure_chrome(workspace: &mut EguiDockWorkspace) {
+    workspace.set_style_customizer(|_, style| {
+        style.metrics.tab_indicator_inset_x = 3.0;
+        style.metrics.show_unfocused_tab_indicator = true;
+    });
+}
+
 impl WorkbenchApp {
     fn new(opts: CliOptions) -> Self {
         let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
@@ -601,6 +608,7 @@ impl WorkbenchApp {
             policy,
         )
         .expect("workspace");
+        configure_chrome(&mut workspace);
         set_layout_preset(&mut workspace, opts.islands);
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
         #[cfg(feature = "motion")]
@@ -635,6 +643,7 @@ impl WorkbenchApp {
             build_demo_layout(self.central_anchor, false, self.collapsed),
             policy,
         ) {
+            configure_chrome(&mut fresh);
             fresh.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
             fresh.set_direction(self.workspace.direction());
             fresh.set_docking_with_shift(self.workspace.docking_with_shift());

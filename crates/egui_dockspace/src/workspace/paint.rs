@@ -46,11 +46,11 @@ pub(super) enum ActionIcon {
 }
 
 impl ActionIcon {
-    pub(super) const fn drawer_mode(island: bool) -> (Self, &'static str) {
+    pub(super) fn drawer_mode(island: bool, labels: &crate::EguiDockLabels) -> (Self, &str) {
         if island {
-            (Self::Pin, "Dock to Edge")
+            (Self::Pin, &labels.dock_to_edge)
         } else {
-            (Self::Unpin, "Float as Island")
+            (Self::Unpin, &labels.float_as_island)
         }
     }
 
@@ -118,8 +118,8 @@ impl EguiDockWorkspace {
             preview_painter.rect(
                 to_egui_rect(preview, avail).shrink(1.0),
                 CornerRadius::same(4),
-                style.drop_preview_fill,
-                Stroke::new(1.5, style.accent),
+                style.theme.overlays.drop_preview_fill,
+                Stroke::new(1.5, style.theme.overlays.drop_preview_border),
                 StrokeKind::Inside,
             );
         }
@@ -144,22 +144,25 @@ impl EguiDockWorkspace {
             preview_painter.rect_filled(
                 to_egui_rect(gap.header_bounds, avail),
                 CornerRadius::same(3),
-                style.accent.gamma_multiply(0.085),
+                style.theme.overlays.tab_header_wash,
             );
             let inset = 3.0_f32.min(viewport.width() * 0.5);
             let hat_x =
                 (avail.min.x + gap_x as f32).clamp(viewport.min.x + inset, viewport.max.x - inset);
             let top = Pos2::new(hat_x, viewport.min.y + 4.0);
             let bottom = Pos2::new(hat_x, viewport.max.y - 4.0);
-            preview_painter.line_segment([top, bottom], Stroke::new(2.0, style.accent));
-            preview_painter.circle_filled(top, 2.8, style.accent);
-            preview_painter.circle_filled(bottom, 2.8, style.accent);
+            preview_painter.line_segment(
+                [top, bottom],
+                Stroke::new(2.0, style.theme.overlays.tab_caret),
+            );
+            preview_painter.circle_filled(top, 2.8, style.theme.overlays.tab_caret);
+            preview_painter.circle_filled(bottom, 2.8, style.theme.overlays.tab_caret);
         }
 
         if let Some(float_bounds) = overlay.floating_preview {
             let title = match &self.gesture {
                 Gesture::Drag { title, .. } if !title.is_empty() => title.as_str(),
-                _ => "Floating Panel",
+                _ => style.labels.floating_panel.as_str(),
             };
             paint_float_preview(
                 &painter.with_clip_rect(to_egui_rect(solved.padded_bounds, avail)),
@@ -199,14 +202,12 @@ impl EguiDockWorkspace {
                 }
                 guide_painter.rect(
                     hull.expand(6.0),
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(
-                        style.tab_bar_bg.r(),
-                        style.tab_bar_bg.g(),
-                        style.tab_bar_bg.b(),
-                        200,
+                    style.metrics.guide_radius,
+                    style.theme.overlays.compass_plate_bg,
+                    Stroke::new(
+                        style.metrics.border_width,
+                        style.theme.overlays.compass_plate_border,
                     ),
-                    style.border_stroke(),
                     StrokeKind::Inside,
                 );
             }
@@ -259,47 +260,51 @@ impl EguiDockWorkspace {
             let float_mode = self.docking_with_shift != shift;
             let can_float = self.dockspace.can_float(source).is_ok();
             let dock_hint = if self.docking_with_shift {
-                "Hold Shift to dock"
+                style.labels.hold_shift_dock.as_str()
             } else {
-                "Release Shift to dock"
+                style.labels.release_shift_dock.as_str()
             };
             if state == DragHoverState::Target {
                 let hint = if self.provisional.as_ref().is_some_and(|p| p.visible) {
-                    "Tear off to a new window".to_owned()
+                    style.labels.tear_off.clone()
                 } else if float_mode {
-                    format!("Floating · {dock_hint}")
+                    style.labels.floating_hint.replace("{hint}", dock_hint)
                 } else if solved
                     .overlay
                     .as_ref()
                     .is_some_and(|o| o.floating_preview.is_some())
                 {
-                    "Floating · Move onto a dock target to dock".to_owned()
+                    style.labels.move_to_dock.clone()
                 } else if can_float {
                     if self.docking_with_shift {
-                        "Release Shift to float"
+                        style.labels.release_shift_float.as_str()
                     } else {
-                        "Shift: Float"
+                        style.labels.shift_float.as_str()
                     }
                     .to_owned()
                 } else {
-                    "Docking".to_owned()
+                    style.labels.docking.clone()
                 };
                 paint_drag_pill(
                     &pill,
                     clip,
                     pointer,
-                    &format!("{title} · {hint}"),
+                    &style
+                        .labels
+                        .drag_hint
+                        .replace("{hint}", &hint)
+                        .replace("{title}", title),
                     false,
                     style,
                 );
             } else {
                 let hint = match state {
-                    DragHoverState::OutsideWorkspace => "Outside workspace".to_owned(),
-                    DragHoverState::ForeignWindow => "Over another window".to_owned(),
+                    DragHoverState::OutsideWorkspace => style.labels.outside_workspace.clone(),
+                    DragHoverState::ForeignWindow => style.labels.foreign_window.clone(),
                     DragHoverState::PolicyRejected if float_mode && !can_float => {
-                        format!("Cannot float · {dock_hint}")
+                        style.labels.cannot_float.replace("{hint}", dock_hint)
                     }
-                    DragHoverState::PolicyRejected => "Drop rejected by policy".to_owned(),
+                    DragHoverState::PolicyRejected => style.labels.drop_rejected.clone(),
                     _ => return,
                 };
                 paint_drag_pill(
@@ -360,7 +365,7 @@ pub(super) fn paint_divider(
     painter: &Painter,
     rect: Rect,
     axis: Axis,
-    highlight: Option<f32>,
+    highlight: Option<bool>,
     style: &EguiDockStyle,
 ) {
     if !rect.is_positive() {
@@ -370,17 +375,22 @@ pub(super) fn paint_divider(
         Axis::Horizontal => rect.height(),
         Axis::Vertical => rect.width(),
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, style.border_color);
-    if let Some(extent) = highlight {
-        let extent = extent.min(length);
+    painter.rect_filled(rect, CornerRadius::ZERO, style.theme.splitters.idle);
+    if let Some(active) = highlight {
+        let extent = style.metrics.pill_length(active).min(length);
+        let thickness = style.metrics.splitter_pill_thickness;
         let size = match axis {
-            Axis::Horizontal => Vec2::new(2.5, extent),
-            Axis::Vertical => Vec2::new(extent, 2.5),
+            Axis::Horizontal => Vec2::new(thickness, extent),
+            Axis::Vertical => Vec2::new(extent, thickness),
         };
         painter.rect_filled(
             Rect::from_center_size(rect.center(), size),
             CornerRadius::same(2),
-            style.splitter_hover,
+            if active {
+                style.theme.splitters.active
+            } else {
+                style.theme.splitters.hover
+            },
         );
     }
 }
@@ -394,32 +404,45 @@ pub(super) fn paint_edge_strip(
     style: &EguiDockStyle,
 ) {
     let background = if hovered {
-        style.tab_hover_bg
+        style.theme.drawers.strip_hover_bg
     } else {
-        style.collapsed_strip_bg
+        style.theme.drawers.strip_bg
     };
-    painter.rect_filled(rect, style.container_corner_radius, background);
+    painter.rect_filled(rect, style.metrics.container_radius, background);
     let edge = match side {
         DockSide::Left => [rect.right_top(), rect.right_bottom()],
         DockSide::Right => [rect.left_top(), rect.left_bottom()],
         DockSide::Top => [rect.left_bottom(), rect.right_bottom()],
         DockSide::Bottom => [rect.left_top(), rect.right_top()],
     };
-    painter.line_segment(edge, style.border_stroke());
+    painter.line_segment(
+        edge,
+        Stroke::new(style.metrics.border_width, style.theme.drawers.strip_border),
+    );
     let icon = ActionIcon::panel(side, true);
     if matches!(side, DockSide::Top | DockSide::Bottom) {
         let icon_center = Pos2::new((rect.min.x + 15.0).min(rect.center().x), rect.center().y);
-        paint_action_icon(painter, icon_center, icon, style.text_active);
+        paint_action_icon(
+            painter,
+            icon_center,
+            icon,
+            style.theme.drawers.strip_icon_ink,
+        );
         painter.text(
             Pos2::new(icon_center.x + 14.0, rect.center().y),
             Align2::LEFT_CENTER,
             titles.join("  ·  "),
             FontId::proportional(12.0),
-            style.text_inactive,
+            style.theme.drawers.strip_ink,
         );
     } else {
         let icon_center = Pos2::new(rect.center().x, (rect.min.y + 15.0).min(rect.center().y));
-        paint_action_icon(painter, icon_center, icon, style.text_active);
+        paint_action_icon(
+            painter,
+            icon_center,
+            icon,
+            style.theme.drawers.strip_icon_ink,
+        );
         let width = (rect.width() - 6.0).clamp(0.0, 19.0);
         if width < 10.0 {
             return;
@@ -431,14 +454,18 @@ pub(super) fn paint_edge_strip(
             }
             let center = Pos2::new(icon_center.x, y);
             let badge = Rect::from_center_size(center, Vec2::new(width, 18.0));
-            painter.rect_filled(badge, CornerRadius::same(4), style.tab_active_bg);
+            painter.rect_filled(
+                badge,
+                CornerRadius::same(4),
+                style.theme.drawers.strip_badge_bg,
+            );
             if let Some(initial) = title.chars().find(|character| character.is_alphanumeric()) {
                 painter.text(
                     center,
                     Align2::CENTER_CENTER,
                     initial.to_uppercase().to_string(),
                     FontId::proportional(10.0),
-                    style.text_inactive,
+                    style.theme.drawers.strip_badge_ink,
                 );
             }
         }
@@ -449,8 +476,12 @@ pub(super) fn paint_floating_shadow(
     painter: &Painter,
     rect: Rect,
     frontmost: bool,
+    radius: CornerRadius,
     style: &EguiDockStyle,
 ) {
+    if !style.metrics.shadows_enabled {
+        return;
+    }
     let elevation = if frontmost { 1.0 } else { 0.58 };
     for (spread, offset, blur, alpha) in [
         (7.5, 6.0, 13.0, 0.24),
@@ -463,8 +494,12 @@ pub(super) fn paint_floating_shadow(
         painter.add(
             egui::epaint::RectShape::filled(
                 bounds,
-                style.floating_corner_radius,
-                style.floating_shadow.gamma_multiply(alpha * elevation),
+                radius,
+                style
+                    .theme
+                    .floating
+                    .shadow
+                    .gamma_multiply(alpha * elevation),
             )
             .with_blur_width(blur * elevation),
         );
@@ -472,18 +507,27 @@ pub(super) fn paint_floating_shadow(
 }
 
 fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiDockStyle) {
-    paint_floating_shadow(painter, rect, true, style);
-    painter.rect_filled(rect, style.floating_corner_radius, style.float_preview_fill);
-    let title_rect =
-        Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().min(29.0)));
+    let radius = crate::ResolvedMetrics::radius(style.metrics.floating_radius, rect, 0.0);
+    paint_floating_shadow(painter, rect, true, radius, style);
+    painter.rect_filled(rect, radius, style.theme.overlays.floating_preview_fill);
+    let title_rect = Rect::from_min_size(
+        rect.min,
+        Vec2::new(
+            rect.width(),
+            rect.height().min(style.metrics.floating_title_height),
+        ),
+    );
     painter.rect_filled(
         title_rect,
-        top_corners(style.floating_corner_radius),
-        style.floating_title_bg.gamma_multiply(0.94),
+        top_corners(radius),
+        style.theme.overlays.floating_preview_title_bg,
     );
     painter.line_segment(
         [title_rect.left_bottom(), title_rect.right_bottom()],
-        style.border_stroke(),
+        Stroke::new(
+            style.metrics.border_width,
+            style.theme.overlays.floating_preview_border,
+        ),
     );
     let badge = Rect::from_center_size(
         Pos2::new(title_rect.max.x - 29.0, title_rect.center().y),
@@ -492,14 +536,14 @@ fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiD
     painter.with_clip_rect(title_rect).rect_filled(
         badge,
         CornerRadius::same(5),
-        style.drop_preview_fill,
+        style.theme.overlays.floating_preview_badge_bg,
     );
     painter.with_clip_rect(title_rect).text(
         badge.center(),
         Align2::CENTER_CENTER,
-        "Float",
+        style.labels.float.as_str(),
         FontId::proportional(11.0),
-        style.text_active,
+        style.theme.overlays.floating_preview_badge_ink,
     );
     let label_clip = Rect::from_min_max(
         title_rect.min,
@@ -510,12 +554,12 @@ fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiD
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(13.0),
-        style.text_active,
+        style.theme.overlays.floating_preview_title_ink,
     );
     painter.rect_stroke(
         rect,
-        style.floating_corner_radius,
-        Stroke::new(1.5, style.float_preview_stroke),
+        radius,
+        Stroke::new(1.5, style.theme.overlays.floating_preview_border),
         StrokeKind::Inside,
     );
 }
@@ -528,8 +572,22 @@ fn paint_drag_pill(
     invalid: bool,
     style: &EguiDockStyle,
 ) {
+    let tokens = &style.theme.overlays;
+    let (background, ink, border) = if invalid {
+        (
+            tokens.rejected_bg,
+            tokens.rejected_ink,
+            tokens.rejected_border,
+        )
+    } else {
+        (
+            tokens.drag_pill_bg,
+            tokens.drag_pill_ink,
+            tokens.drag_pill_border,
+        )
+    };
     let font = FontId::proportional(12.0);
-    let text = painter.layout_no_wrap(label.to_owned(), font, style.text_active);
+    let text = painter.layout_no_wrap(label.to_owned(), font, ink);
     let icon_width = if invalid { 16.0 } else { 0.0 };
     let size = Vec2::new(
         (text.size().x + 20.0 + icon_width).min(clip.width()),
@@ -545,15 +603,11 @@ fn paint_drag_pill(
         Pos2::new(x, y.min(clip.max.y - size.y).max(clip.min.y)),
         size,
     );
-    let border = if invalid {
-        style.dirty_indicator_color
-    } else {
-        style.focused_border_color
-    };
+
     painter.rect(
         rect,
         CornerRadius::same(8),
-        style.tab_active_bg,
+        background,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
@@ -573,7 +627,7 @@ fn paint_drag_pill(
                 rect.center().y - text.size().y * 0.5,
             ),
             text,
-            style.text_active,
+            ink,
         );
 }
 
@@ -585,30 +639,37 @@ fn paint_guide_button(
     style: &EguiDockStyle,
 ) {
     let r = to_egui_rect(btn.bounds, avail);
-    let bg = if !btn.enabled {
-        style.guide_bg.gamma_multiply(0.63)
-    } else if btn.active {
-        style.guide_hover_bg
+    let tokens = &style.theme.overlays;
+    let outer = matches!(scope, GuideClusterScope::OuterRoot(_));
+    let (background, border, ink) = if btn.active && btn.enabled {
+        (
+            tokens.guide_active_bg,
+            tokens.guide_active_border,
+            tokens.guide_active_ink,
+        )
+    } else if outer {
+        (
+            tokens.guide_outer_bg,
+            tokens.guide_outer_border,
+            tokens.guide_ink,
+        )
     } else {
-        style.guide_bg
+        (tokens.guide_bg, tokens.guide_border, tokens.guide_ink)
     };
-    let stroke = if btn.active {
-        Stroke::new(1.5, Color32::WHITE)
-    } else {
-        Stroke::new(1.0, style.border_color)
-    };
-    painter.rect(r, CornerRadius::same(5), bg, stroke, StrokeKind::Inside);
-
-    let fg = if !btn.enabled {
-        style.text_inactive.gamma_multiply(0.55)
-    } else if btn.active {
-        Color32::WHITE
-    } else {
-        style.accent
-    };
-    if matches!(scope, GuideClusterScope::OuterRoot(_))
-        && let Some(side) = btn.physical_side
-    {
+    let opacity = if btn.enabled { 1.0 } else { 0.55 };
+    let stroke = Stroke::new(
+        if btn.active { 1.5 } else { 1.0 },
+        border.gamma_multiply(opacity),
+    );
+    painter.rect(
+        r,
+        crate::ResolvedMetrics::radius(style.metrics.guide_radius, r, 0.0),
+        background.gamma_multiply(opacity),
+        stroke,
+        StrokeKind::Inside,
+    );
+    let fg = ink.gamma_multiply(opacity);
+    if outer && let Some(side) = btn.physical_side {
         let outward = side_normal(side);
         let edge = r.center() + outward * 5.7;
         let tangent = outward.rot90() * 5.0;
@@ -671,12 +732,16 @@ pub(super) fn action_button(
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     let painter = ui.painter_at(rect);
     let color = if enabled && (response.hovered() || response.has_focus()) {
-        painter.rect_filled(rect.shrink(2.0), CornerRadius::same(4), style.tab_hover_bg);
-        style.text_active
+        painter.rect_filled(
+            rect.shrink(2.0),
+            CornerRadius::same(4),
+            style.theme.tabs.control_hover_bg,
+        );
+        style.theme.tabs.hover_ink
     } else if !enabled {
-        style.text_inactive.gamma_multiply(0.5)
+        style.theme.tabs.control_disabled_ink
     } else {
-        style.text_inactive
+        style.theme.tabs.control_ink
     };
     paint_action_icon(&painter, rect.center(), icon, color);
     enabled

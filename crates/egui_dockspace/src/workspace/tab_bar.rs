@@ -11,7 +11,9 @@ use super::paint::{
 };
 use super::surface::PresentedPress;
 use crate::pane::PaneViewer;
-use crate::style::EguiDockStyle;
+use crate::style::{
+    EguiDockStyle, ResolvedMetrics, TabIndicatorPlacement, TabIndicatorScope, TabShape,
+};
 use dockspace::{
     DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedEdgeDock, SolvedTabs,
     SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
@@ -92,7 +94,7 @@ impl EguiDockWorkspace {
         {
             add(HeaderActionId::DockBack, 70);
         }
-        if style.show_inline_float_buttons
+        if style.metrics.show_inline_float_buttons
             && floating.is_none()
             && let Some(source) = source
         {
@@ -110,7 +112,7 @@ impl EguiDockWorkspace {
             add(HeaderActionId::PaneMenu, u8::MAX);
         }
 
-        let font_id = FontId::proportional(13.0);
+        let font_id = FontId::proportional(style.metrics.tab_font_size);
         let mut labels: BTreeMap<TabKey, String> = BTreeMap::new();
         for member in tabs.members.iter().filter(|member| member.visible) {
             let text = match member.key {
@@ -118,7 +120,7 @@ impl EguiDockWorkspace {
                 TabKey::Layout(_) => member
                     .layout_title
                     .clone()
-                    .unwrap_or_else(|| "Layout".to_owned()),
+                    .unwrap_or_else(|| style.labels.layout.clone()),
             };
             labels.insert(member.key, text);
         }
@@ -134,7 +136,7 @@ impl EguiDockWorkspace {
                 &tabs.members,
                 offset,
                 self.direction,
-                style.tab_strip,
+                style.metrics.tab_strip,
                 &[],
                 &actions,
                 |m| self.can_close_scope(tab_close_scope(m.key), viewer),
@@ -197,11 +199,14 @@ impl EguiDockWorkspace {
         let TabBar { strip, labels, .. } = bar;
         let header_rect = to_egui_rect(header_logical, avail);
         let painter = ui.painter_at(header_rect.intersect(ui.clip_rect()));
-        let radius = if tabs.is_floating {
-            CornerRadius::ZERO
-        } else {
-            top_corners(style.container_corner_radius)
-        };
+        let tokens = &style.theme.tabs;
+        let metrics = &style.metrics;
+        let (outer_radius, _, _) = self.container_style(surface, tabs.root, style);
+        let radius = top_corners(ResolvedMetrics::radius(
+            outer_radius,
+            to_egui_rect(tabs.bounds, avail),
+            metrics.border_width,
+        ));
         // The solved header is already inset by the border. For a radius larger than
         // half the band height, keep the container's curve and clip it at the seam.
         let mut header_fill = header_rect;
@@ -209,10 +214,10 @@ impl EguiDockWorkspace {
         if max_radius > 0.0 && header_rect.height() <= 2.0 * max_radius + 1.0 {
             header_fill.max.y = to_egui_rect(tabs.bounds, avail).max.y;
         }
-        painter.rect_filled(header_fill, radius, style.tab_bar_bg);
+        painter.rect_filled(header_fill, radius, tokens.bar_bg);
         painter.line_segment(
             [header_rect.left_bottom(), header_rect.right_bottom()],
-            style.border_stroke(),
+            egui::Stroke::new(metrics.border_width, tokens.bar_border),
         );
         let corners = egui::epaint::RoundedRect::new(header_fill, radius).corner_radius();
         let corner_clearance = |radius| if radius > 0.0 { radius + 1.0 } else { 0.0 };
@@ -234,7 +239,47 @@ impl EguiDockWorkspace {
         let viewport_rect = to_egui_rect(strip.viewport, avail).intersect(ui.clip_rect());
         let strip_painter = ui.painter_at(viewport_rect);
         let focused = self.node_has_focus(surface, tabs.node, ui);
-        let (selected_bg, selected_text) = style.selected_tab_colors(focused);
+        let (selected_bg, selected_text, selected_border, indicator) = if focused {
+            (
+                tokens.active_bg,
+                tokens.active_ink,
+                tokens.active_border,
+                tokens.active_indicator,
+            )
+        } else {
+            (
+                tokens.unfocused_active_bg,
+                tokens.unfocused_active_ink,
+                tokens.unfocused_active_border,
+                tokens.unfocused_indicator,
+            )
+        };
+        let paint_indicator = |target: &egui::Painter, bounds: Rect, visible: Rect| {
+            if !focused && !metrics.show_unfocused_tab_indicator {
+                return;
+            }
+            let thickness = metrics.tab_indicator_thickness.min(bounds.height());
+            let top = match metrics.tab_indicator_placement {
+                TabIndicatorPlacement::None => return,
+                TabIndicatorPlacement::Top => bounds.top(),
+                TabIndicatorPlacement::Bottom => bounds.bottom() - thickness,
+            };
+            let inset = metrics.tab_indicator_inset_x;
+            let rect = Rect::from_min_max(
+                Pos2::new(bounds.left() + inset, top),
+                Pos2::new(bounds.right() - inset, top + thickness),
+            )
+            .intersect(visible)
+            .intersect(straight_header);
+            if rect.is_positive() {
+                let shape = egui::epaint::RectShape::filled(rect, CornerRadius::ZERO, indicator);
+                if focused {
+                    paint_keyboard_accent(target, shape);
+                } else {
+                    target.add(shape);
+                }
+            }
+        };
         let strip_key = (surface, tabs.node);
         let pass = ui.ctx().cumulative_pass_nr();
         let previously_revealed = self
@@ -259,10 +304,10 @@ impl EguiDockWorkspace {
                 LayoutDirection::Rtl => first.x().midpoint(second.max().x()),
             };
             let center = Pos2::new(avail.min.x + x as f32, header_rect.center().y);
-            let half = (header_rect.height() * 0.24).min(8.0);
+            let half = (header_rect.height() * 0.5 - metrics.tab_divider_inset_y).max(0.0);
             strip_painter.line_segment(
                 [center - Vec2::Y * half, center + Vec2::Y * half],
-                style.border_stroke(),
+                egui::Stroke::new(metrics.border_width, tokens.divider),
             );
         }
         for tab in &strip.tabs {
@@ -270,7 +315,11 @@ impl EguiDockWorkspace {
             let dragging = matches!(drag_source,
                 Some(DragSource::Tab { tabs: node, key }) if node == tabs.node && key == tab.key)
                 || drag_source == Some(DragSource::Tabs(tabs.node));
-            let opacity = if dragging { 0.42 } else { 1.0 };
+            let opacity = if dragging {
+                tokens.dragging_opacity
+            } else {
+                1.0
+            };
             let mut tab_painter = strip_painter.clone();
             tab_painter.multiply_opacity(opacity);
             let hovered = matches!(
@@ -280,38 +329,45 @@ impl EguiDockWorkspace {
             let bg = if tab.selected {
                 selected_bg
             } else if hovered {
-                style.tab_hover_bg
+                tokens.hover_bg
             } else {
-                Color32::TRANSPARENT
+                tokens.inactive_bg
             };
-            if bg != Color32::TRANSPARENT {
-                if straight_header.contains_rect(vis) {
-                    tab_painter.rect_filled(vis, CornerRadius::same(3), bg);
-                } else {
-                    // Tabs at the ends of the strip share the header's rounded silhouette.
-                    tab_painter
-                        .with_clip_rect(vis.intersect(header_rect))
-                        .rect_filled(header_fill, radius, bg);
+            let full = to_egui_rect(tab.full_bounds, avail);
+            let tab_radius = match metrics.tab_shape {
+                TabShape::Flat => CornerRadius::ZERO,
+                TabShape::TopRounded => {
+                    top_corners(ResolvedMetrics::radius(metrics.tab_radius, full, 0.0))
                 }
-            }
-            if tab.selected && focused {
-                let accent_rect = Rect::from_min_max(
-                    vis.min,
-                    Pos2::new(vis.max.x, (vis.min.y + 2.0).min(vis.max.y)),
-                )
-                .intersect(straight_header);
-                if accent_rect.is_positive() {
-                    paint_keyboard_accent(
-                        &tab_painter,
-                        egui::epaint::RectShape::filled(
-                            accent_rect,
-                            CornerRadius::ZERO,
-                            style.accent,
-                        ),
-                    );
+                TabShape::Pill => CornerRadius::same((full.width().min(full.height()) * 0.5) as u8),
+            };
+            let border = if tab.selected {
+                egui::Stroke::new(metrics.border_width, selected_border)
+            } else {
+                egui::Stroke::NONE
+            };
+            if bg != Color32::TRANSPARENT || !border.is_empty() {
+                let clip = vis.intersect(viewport_rect);
+                let mut corners = tab_radius;
+                if !straight_header.contains_rect(vis) {
+                    if full.left() <= straight_header.left() {
+                        corners.nw = corners.nw.max(radius.nw);
+                    }
+                    if full.right() >= straight_header.right() {
+                        corners.ne = corners.ne.max(radius.ne);
+                    }
                 }
+                tab_painter.with_clip_rect(clip).rect(
+                    full,
+                    corners,
+                    bg,
+                    border,
+                    egui::StrokeKind::Inside,
+                );
             }
-
+            if tab.selected && metrics.tab_indicator_scope == TabIndicatorScope::ActiveTab {
+                paint_indicator(&tab_painter, full, vis.intersect(viewport_rect));
+            }
             let text_clip = to_egui_rect(tab.text_bounds, avail).intersect(viewport_rect);
             let text_origin = to_egui_rect(tab.text_layout_bounds, avail);
             let label = labels.get(&tab.key).map_or("", String::as_str);
@@ -320,8 +376,10 @@ impl EguiDockWorkspace {
                 let text_painter = tab_painter.with_clip_rect(text_clip);
                 let color = if tab.selected {
                     selected_text
+                } else if hovered {
+                    tokens.hover_ink
                 } else {
-                    style.text_inactive
+                    tokens.inactive_ink
                 };
                 let mut label_x = text_origin.min.x;
                 if matches!(tab.key, TabKey::Layout(_)) {
@@ -337,7 +395,7 @@ impl EguiDockWorkspace {
                     Pos2::new(label_x, text_origin.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::proportional(13.0),
+                    FontId::proportional(style.metrics.tab_font_size),
                     color,
                 );
                 label_truncated = !text_clip.contains_rect(label_rect);
@@ -352,13 +410,13 @@ impl EguiDockWorkspace {
                     tab_painter.rect_filled(
                         close_rect.shrink(3.0),
                         CornerRadius::same(3),
-                        style.tab_hover_bg,
+                        tokens.close_hover_bg,
                     );
                 }
                 let color = if close_hovered {
-                    style.text_active
+                    tokens.close_hover_ink
                 } else {
-                    style.text_inactive
+                    tokens.close_ink
                 };
                 if self.tab_is_dirty(tab.key, viewer) {
                     let morph = ui.ctx().animate_bool_with_time(
@@ -370,7 +428,7 @@ impl EguiDockWorkspace {
                         tab_painter.circle_filled(
                             close_rect.center(),
                             3.2 - 1.6 * morph,
-                            style.dirty_indicator_color.gamma_multiply(1.0 - morph),
+                            tokens.dirty_dot.gamma_multiply(1.0 - morph),
                         );
                     }
                     if morph > 0.0 {
@@ -403,7 +461,7 @@ impl EguiDockWorkspace {
                 tab_painter.rect_filled(
                     Rect::from_min_size(Pos2::new(start, vis.max.y - 2.0), Vec2::new(width, 2.0)),
                     CornerRadius::ZERO,
-                    style.accent,
+                    style.theme.overlays.tab_dwell_bar,
                 );
             }
             if hovered && !self.gesture.blocks_widgets() {
@@ -426,6 +484,9 @@ impl EguiDockWorkspace {
             }
         }
 
+        if tabs.selected.is_some() && metrics.tab_indicator_scope == TabIndicatorScope::TabBar {
+            paint_indicator(&painter, header_rect, header_rect);
+        }
         let arrows = match strip.direction {
             LayoutDirection::Ltr => (ActionIcon::ChevronLeft, ActionIcon::ChevronRight),
             LayoutDirection::Rtl => (ActionIcon::ChevronRight, ActionIcon::ChevronLeft),
@@ -457,21 +518,21 @@ impl EguiDockWorkspace {
                 strip.scroll_backward,
                 TabStripHit::ScrollBackward,
                 arrows.0,
-                "Scroll to previous tabs",
+                style.labels.previous_tabs.as_str(),
                 strip.can_scroll_backward,
             ),
             (
                 strip.scroll_forward,
                 TabStripHit::ScrollForward,
                 arrows.1,
-                "Scroll to next tabs",
+                style.labels.next_tabs.as_str(),
                 strip.can_scroll_forward,
             ),
             (
                 strip.overflow_menu,
                 TabStripHit::OverflowMenu,
                 ActionIcon::ChevronDown,
-                "Show all tabs",
+                style.labels.show_all_tabs.as_str(),
                 true,
             ),
         ] {
@@ -545,19 +606,27 @@ impl EguiDockWorkspace {
             let (icon, tooltip) = match action.id {
                 HeaderActionId::CollapseDrawer => (
                     ActionIcon::panel(bar.drawer.as_ref().unwrap().physical_side, false),
-                    "Collapse drawer",
+                    style.labels.collapse_drawer.as_str(),
                 ),
-                HeaderActionId::Pin => ActionIcon::drawer_mode(bar.drawer.as_ref().unwrap().island),
+                HeaderActionId::Pin => {
+                    ActionIcon::drawer_mode(bar.drawer.as_ref().unwrap().island, &style.labels)
+                }
                 HeaderActionId::DockBack => {
-                    (ActionIcon::DockBack, "Dock window back into main workspace")
+                    (ActionIcon::DockBack, style.labels.dock_window.as_str())
                 }
-                HeaderActionId::Float => (ActionIcon::Float, "Float active tab in window"),
-                HeaderActionId::PopOut => (ActionIcon::PopOut, "Pop out active tab to OS window"),
+                HeaderActionId::Float => {
+                    (ActionIcon::Float, style.labels.float_active_tab.as_str())
+                }
+                HeaderActionId::PopOut => {
+                    (ActionIcon::PopOut, style.labels.pop_out_active_tab.as_str())
+                }
                 HeaderActionId::Zoom if bar.zoom == Some(ActionIcon::Unzoom) => {
-                    (ActionIcon::Unzoom, "Restore container")
+                    (ActionIcon::Unzoom, style.labels.restore_container.as_str())
                 }
-                HeaderActionId::Zoom => (ActionIcon::Zoom, "Zoom container"),
-                HeaderActionId::PaneMenu => (ActionIcon::Ellipsis, "Panel actions"),
+                HeaderActionId::Zoom => (ActionIcon::Zoom, style.labels.zoom_container.as_str()),
+                HeaderActionId::PaneMenu => {
+                    (ActionIcon::Ellipsis, style.labels.panel_actions.as_str())
+                }
                 HeaderActionId::Custom(_) => continue,
             };
             let rect = to_egui_rect(action.bounds, avail);
@@ -750,7 +819,7 @@ impl EguiDockWorkspace {
                     let title = tabs
                         .selected
                         .and_then(|key| labels.get(&key).cloned())
-                        .unwrap_or_else(|| "Tab Group".to_owned());
+                        .unwrap_or_else(|| style.labels.tab_group.clone());
                     self.arm_drag(surface, DragSource::Tabs(tabs.node), pos, title);
                 }
                 _ => {}
@@ -873,6 +942,7 @@ impl EguiDockWorkspace {
         tabs: &SolvedTabs,
         key: TabKey,
         viewer: &mut impl PaneViewer,
+        style: &EguiDockStyle,
     ) -> String {
         match key {
             TabKey::Item(id) => viewer.title(id).text().to_owned(),
@@ -881,7 +951,7 @@ impl EguiDockWorkspace {
                 .iter()
                 .find(|member| member.key == key)
                 .and_then(|member| member.layout_title.clone())
-                .unwrap_or_else(|| "Layout".to_owned()),
+                .unwrap_or_else(|| style.labels.layout.clone()),
         }
     }
 }

@@ -387,7 +387,7 @@ fn narrow_overflow_uses_visible_host_plane_and_selects_instead_of_closing() {
     frame(vec![primary_button(opener, false, Modifiers::NONE)]);
     let output = frame(vec![]);
     let popup = painted_rects(&output)
-        .find(|r| r.fill == style.tab_active_bg && r.rect.height() > 60.0)
+        .find(|r| r.fill == style.theme.popups.bg && r.rect.height() > 60.0)
         .expect("overflow popup")
         .rect;
     assert!(plane.contains_rect(popup), "{plane:?} {popup:?}");
@@ -409,7 +409,8 @@ fn wide_gutter_paints_only_the_centered_solved_divider() {
                 .unwrap(),
         );
         let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
-        let style = EguiDockStyle::default();
+        let style =
+            EguiDockStyle::default().customize(|style| style.theme.splitters.idle = Color32::GREEN);
         ws.set_style(style.clone());
         let config = ws.dockspace_mut().config_mut();
         config.pane_gap = 19.0;
@@ -421,7 +422,7 @@ fn wide_gutter_paints_only_the_centered_solved_divider() {
         assert_eq!(divider.center().x(), 360.5);
         assert_eq!(divider.width(), thickness);
         let lines = painted_rects(&frame)
-            .filter(|s| s.fill == style.border_color && s.rect.height() > 470.0)
+            .filter(|s| s.fill == style.theme.splitters.idle && s.rect.height() > 470.0)
             .map(|s| s.rect)
             .collect::<Vec<_>>();
         if thickness == 0.0 {
@@ -429,7 +430,10 @@ fn wide_gutter_paints_only_the_centered_solved_divider() {
         } else {
             assert_eq!(lines, [docked_rect(divider, Pos2::ZERO)]);
         }
-        assert!(painted_rects(&frame).any(|s| s.fill == style.pane_bg && s.corner_radius.nw > 0));
+        assert!(
+            painted_rects(&frame)
+                .any(|s| s.fill == style.theme.surfaces.pane && s.corner_radius.nw > 0)
+        );
     }
 }
 
@@ -748,4 +752,30 @@ fn programmatic_focus_skips_fully_occluded_pane() {
         !viewer.focused_items.contains(&A),
         "fully occluded main pane must not receive viewer.on_focus"
     );
+}
+
+#[test]
+fn square_cards_and_islands_preserve_explicit_zero() {
+    let (mut workspace, mut viewer, mut harness) = fixture(
+        DockNode::tabs([D, E]),
+        DockPolicy::default(),
+        EdgeDockMode::Island,
+        true,
+    );
+    workspace.dockspace_mut().config_mut().pane_gap = 17.0;
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.metrics.container_radius = CornerRadius::same(12);
+        style.metrics.card_radius = CornerRadius::ZERO;
+        style.metrics.island_radius = CornerRadius::ZERO;
+        style.theme.surfaces.card = Color32::GREEN;
+        style.theme.drawers.island_bg = Color32::YELLOW;
+    }));
+    let frame = harness.step_idle(&mut workspace, &mut viewer);
+    for color in [Color32::GREEN, Color32::YELLOW] {
+        let mut fills = painted_rects(&frame)
+            .filter(|shape| shape.fill == color)
+            .peekable();
+        assert!(fills.peek().is_some());
+        assert!(fills.all(|shape| shape.corner_radius == CornerRadius::ZERO));
+    }
 }

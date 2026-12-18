@@ -86,26 +86,27 @@ enum PanelAction {
 }
 
 impl PanelAction {
-    const fn presentation(self) -> (&'static str, Option<ActionIcon>) {
+    fn presentation(self, labels: &crate::EguiDockLabels) -> (&str, Option<ActionIcon>) {
         match self {
-            Self::SplitRight => ("Split Right", Some(ActionIcon::SplitRight)),
-            Self::SplitDown => ("Split Down", Some(ActionIcon::SplitDown)),
-            Self::Zoom(ActionIcon::Unzoom) => ("Restore", Some(ActionIcon::Unzoom)),
-            Self::Zoom(_) => ("Zoom", Some(ActionIcon::Zoom)),
-            Self::Float => ("Float in Window", Some(ActionIcon::Float)),
-            Self::PopOut => ("Pop Out to OS Window", Some(ActionIcon::PopOut)),
-            Self::DockBack(_) => ("Dock Back", Some(ActionIcon::DockBack)),
-            Self::CollapseDrawer(_, physical) => {
-                ("Collapse drawer", Some(ActionIcon::panel(physical, false)))
-            }
+            Self::SplitRight => (labels.split_right.as_str(), Some(ActionIcon::SplitRight)),
+            Self::SplitDown => (labels.split_down.as_str(), Some(ActionIcon::SplitDown)),
+            Self::Zoom(ActionIcon::Unzoom) => (labels.restore.as_str(), Some(ActionIcon::Unzoom)),
+            Self::Zoom(_) => (labels.zoom.as_str(), Some(ActionIcon::Zoom)),
+            Self::Float => (labels.float_in_window.as_str(), Some(ActionIcon::Float)),
+            Self::PopOut => (labels.pop_out_window.as_str(), Some(ActionIcon::PopOut)),
+            Self::DockBack(_) => (labels.dock_back.as_str(), Some(ActionIcon::DockBack)),
+            Self::CollapseDrawer(_, physical) => (
+                labels.collapse_drawer.as_str(),
+                Some(ActionIcon::panel(physical, false)),
+            ),
             Self::ToggleMode(_, island) => {
-                let (icon, label) = ActionIcon::drawer_mode(island);
+                let (icon, label) = ActionIcon::drawer_mode(island, labels);
                 (label, Some(icon))
             }
-            Self::Close => ("Close", Some(ActionIcon::Close)),
-            Self::CloseTabs(CloseTabs::Others) => ("Close Other Tabs", None),
-            Self::CloseTabs(CloseTabs::Right) => ("Close Tabs to the Right", None),
-            Self::CloseTabs(CloseTabs::All) => ("Close All Tabs", None),
+            Self::Close => (labels.close.as_str(), Some(ActionIcon::Close)),
+            Self::CloseTabs(CloseTabs::Others) => (labels.close_others.as_str(), None),
+            Self::CloseTabs(CloseTabs::Right) => (labels.close_right.as_str(), None),
+            Self::CloseTabs(CloseTabs::All) => (labels.close_all.as_str(), None),
         }
     }
 }
@@ -235,9 +236,9 @@ impl EguiDockWorkspace {
                 capture_menu_focus(popup_ui, layer, state.just_opened);
                 popup_ui.painter().rect(
                     bounds,
-                    CornerRadius::same(6),
-                    style.tab_active_bg,
-                    style.border_stroke(),
+                    style.metrics.popup_radius,
+                    style.theme.popups.bg,
+                    egui::Stroke::new(style.metrics.border_width, style.theme.popups.border),
                     StrokeKind::Inside,
                 );
                 for row in &menu.rows {
@@ -262,7 +263,7 @@ impl EguiDockWorkspace {
                         self.widget_id(("overflow_row", surface, tabs.node, row.key)),
                         Sense::click(),
                     );
-                    let label = Self::tab_label(tabs, row.key, viewer);
+                    let label = Self::tab_label(tabs, row.key, viewer, style);
                     response.widget_info(|| {
                         WidgetInfo::labeled(Role::MenuItem, response.enabled(), &label)
                     });
@@ -272,13 +273,13 @@ impl EguiDockWorkspace {
                         row_painter.rect_filled(
                             rect.shrink(2.0),
                             CornerRadius::same(4),
-                            style.tab_hover_bg,
+                            style.theme.popups.item_hover_bg,
                         );
                     } else if row.selected {
                         popup_ui.painter().rect_filled(
                             visible.shrink(2.0),
                             CornerRadius::same(4),
-                            style.tab_bar_bg,
+                            style.theme.popups.item_selected_bg,
                         );
                     }
                     if row.selected && rect.width() >= 48.0 {
@@ -286,7 +287,7 @@ impl EguiDockWorkspace {
                             &row_painter,
                             Pos2::new(rect.min.x + 13.0, rect.center().y),
                             ActionIcon::Check,
-                            style.accent,
+                            style.theme.tabs.active_indicator,
                         );
                     }
                     row_painter
@@ -299,7 +300,7 @@ impl EguiDockWorkspace {
                             Align2::LEFT_CENTER,
                             &label,
                             FontId::proportional(13.0),
-                            style.text_active,
+                            style.theme.popups.item_ink,
                         );
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         clicked_row = Some(row.key);
@@ -316,7 +317,7 @@ impl EguiDockWorkspace {
                             WidgetInfo::labeled(
                                 Role::Button,
                                 close_response.enabled(),
-                                format!("Close {label}"),
+                                style.labels.close_tab.replace("{label}", &label),
                             )
                         });
                         if row_hovered || close_response.has_focus() {
@@ -324,7 +325,7 @@ impl EguiDockWorkspace {
                                 &row_painter,
                                 close_rect.center(),
                                 ActionIcon::Close,
-                                style.text_inactive,
+                                style.theme.popups.item_ink,
                             );
                         }
                         if close_response.clicked() {
@@ -518,9 +519,17 @@ impl EguiDockWorkspace {
             .fixed_pos(menu.pos)
             .show(ctx, |ui| {
                 capture_menu_focus(ui, layer, menu.just_opened);
-                egui::Frame::popup(ui.style())
-                    .fill(style.tab_active_bg)
-                    .stroke(style.border_stroke())
+                let mut frame =
+                    egui::Frame::popup(ui.style()).corner_radius(style.metrics.popup_radius);
+                if !style.metrics.shadows_enabled {
+                    frame.shadow = egui::epaint::Shadow::NONE;
+                }
+                frame
+                    .fill(style.theme.popups.bg)
+                    .stroke(egui::Stroke::new(
+                        style.metrics.border_width,
+                        style.theme.popups.border,
+                    ))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt(row_id)
@@ -534,6 +543,8 @@ impl EguiDockWorkspace {
                                     }
                                     if !first {
                                         ui.add_space(3.0);
+                                        ui.visuals_mut().widgets.noninteractive.bg_stroke.color =
+                                            style.theme.popups.separator;
                                         ui.separator();
                                         ui.add_space(3.0);
                                     }
@@ -556,7 +567,10 @@ impl EguiDockWorkspace {
                                     }
                                 }
                                 if first {
-                                    ui.weak("No panel actions available");
+                                    ui.colored_label(
+                                        style.theme.popups.item_ink,
+                                        &style.labels.no_actions,
+                                    );
                                 }
                             });
                     });
@@ -578,13 +592,17 @@ impl EguiDockWorkspace {
                 PanelAction::Zoom(icon) => self.toggle_zoom(surface, menu.tabs_node, icon),
                 PanelAction::Float => {
                     if let Some(tabs) = tabs {
-                        self.float_tab(surface, source, Self::tab_label(tabs, menu.key, viewer));
+                        self.float_tab(
+                            surface,
+                            source,
+                            Self::tab_label(tabs, menu.key, viewer, style),
+                        );
                     }
                 }
                 PanelAction::PopOut => {
                     let title = frame
                         .and_then(|frame| frame.title.clone())
-                        .or_else(|| tabs.map(|tabs| Self::tab_label(tabs, menu.key, viewer)))
+                        .or_else(|| tabs.map(|tabs| Self::tab_label(tabs, menu.key, viewer, style)))
                         .or_else(|| {
                             menu.key
                                 .item()
@@ -818,7 +836,7 @@ fn panel_menu_row(
     highlighted: bool,
     style: &EguiDockStyle,
 ) -> egui::Response {
-    let (label, icon) = action.presentation();
+    let (label, icon) = action.presentation(&style.labels);
     let (_, rect) = ui.allocate_space(Vec2::new(205.0, 25.0));
     let response = ui
         .interact(rect, id, Sense::click())
@@ -826,14 +844,18 @@ fn panel_menu_row(
     response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, response.enabled(), label));
     let painter = ui.painter_at(rect);
     if highlighted || response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, CornerRadius::same(4), style.tab_hover_bg);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            style.theme.popups.item_hover_bg,
+        );
     }
     if let Some(icon) = icon {
         paint_action_icon(
             &painter,
             Pos2::new(rect.min.x + 13.0, rect.center().y),
             icon,
-            style.text_inactive,
+            style.theme.popups.item_ink,
         );
     }
     painter.text(
@@ -841,7 +863,7 @@ fn panel_menu_row(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        style.text_active,
+        style.theme.popups.item_ink,
     );
     response
 }
