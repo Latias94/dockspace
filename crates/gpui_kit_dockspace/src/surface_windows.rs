@@ -8,9 +8,9 @@ use dockspace::{
     ViewportPlacement,
 };
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, WeakEntity, Window,
-    WindowId, WindowOptions, div,
+    AnyView, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, EntityId,
+    FocusHandle, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task,
+    WeakEntity, Window, WindowId, WindowOptions, div,
 };
 
 use super::DockWorkspace;
@@ -33,6 +33,7 @@ pub(crate) struct SurfaceInstance {
 
 struct PendingSurfaceOpen {
     instance: SurfaceInstance,
+    origin_display: Option<DisplayId>,
     task: Option<Task<()>>,
 }
 
@@ -496,6 +497,22 @@ impl DockWorkspace {
         self.sync_and_notify(cx);
     }
 
+    pub(super) fn sync_programmatic_pop_out(
+        &mut self,
+        surface: SurfaceId,
+        origin_display: Option<DisplayId>,
+        cx: &mut Context<Self>,
+    ) {
+        // Sync creates the pending instance now and defers GPUI window creation.
+        self.sync_and_notify(cx);
+        if let Some(open) = self
+            .effect_state(surface)
+            .and_then(|state| state.pending.as_mut())
+        {
+            open.origin_display = origin_display;
+        }
+    }
+
     pub(super) fn queue_window_effects(
         &mut self,
         effects: Vec<DockEffect>,
@@ -666,6 +683,7 @@ impl DockWorkspace {
         let instance = self.allocate_surface_instance(surface, kind);
         self.surface_windows.get_mut(&surface)?.pending = Some(PendingSurfaceOpen {
             instance,
+            origin_display: None,
             task: None,
         });
         Some(instance)
@@ -862,7 +880,12 @@ fn draw_window(handle: AnyWindowHandle, cx: &mut App) -> bool {
         .is_ok()
 }
 
-fn start_open(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance, cx: &mut App) {
+fn start_open(
+    workspace: &Entity<DockWorkspace>,
+    instance: SurfaceInstance,
+    origin_display: Option<DisplayId>,
+    cx: &mut App,
+) {
     let (placement, initial_revision, initial_minimized, title, ghost, customizer) = workspace
         .update(cx, |ws, _| {
             let state = ws
@@ -882,7 +905,7 @@ fn start_open(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance, cx: 
     let mut options = if let Some(ghost) = &ghost {
         provisional_window_options(ghost.desired.bounds, cx)
     } else {
-        pop_out_window_options(placement, title.as_deref(), cx)
+        pop_out_window_options(placement, origin_display, title.as_deref(), cx)
     };
     if ghost.is_none()
         && let Some(customize) = &customizer.options
@@ -1026,7 +1049,7 @@ fn reconcile_window(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance
     let state = &workspace.read(cx).surface_windows[&instance.surface];
     if let Some(open) = &state.pending {
         if open.task.is_none() {
-            start_open(workspace, instance, cx);
+            start_open(workspace, instance, open.origin_display, cx);
         }
         return;
     }

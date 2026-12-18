@@ -159,7 +159,7 @@ impl DockWorkspace {
             self.now(cx),
         )?;
         if let Some(layout) = self.last_layouts.get(&surface) {
-            clip_unreachable_guides(&mut preview.overlay, layout);
+            clip_unreachable_guides(&mut preview.overlay, layout, None);
         }
         self.external_drop_allowed = preview.overlay.drop_allowed;
         Ok(preview)
@@ -232,6 +232,7 @@ impl DockWorkspace {
                 can_float: false,
                 overlay,
                 measured_tab_gap_x: None,
+                estimated_tab_gap_x: None,
             };
         }
         let pointer = self
@@ -268,6 +269,7 @@ impl DockWorkspace {
             can_float: source.is_some_and(|source| self.dockspace.can_float(source).is_ok()),
             overlay,
             measured_tab_gap_x: None,
+            estimated_tab_gap_x: None,
         }
     }
 
@@ -511,13 +513,29 @@ impl DockWorkspace {
     }
 }
 
-pub(super) fn clip_unreachable_guides(overlay: &mut SolvedOverlay, layout: &SurfaceLayout) {
+pub(super) fn clip_unreachable_guides(
+    overlay: &mut SolvedOverlay,
+    layout: &SurfaceLayout,
+    source: Option<DragSource>,
+) {
+    // Core excludes the dragged subtree from hit testing, exposing its parent.
+    let excluded = match source {
+        Some(
+            DragSource::Tab {
+                key: TabKey::Layout(node),
+                ..
+            }
+            | DragSource::Tabs(node),
+        ) => Some(node),
+        _ => None,
+    };
     overlay.guide_clusters.retain_mut(|cluster| {
         // Core handles upper layers. A nested layout also masks its parent's guides
         // within the same layer when the pointer would hit the child instead.
         if let GuideClusterScope::LocalNode(node) = cluster.scope
             && let Some(tabs) = layout.tabs(node)
-            && matches!(tabs.selected, Some(TabKey::Layout(_)))
+            && let Some(TabKey::Layout(child)) = tabs.selected
+            && Some(child) != excluded
         {
             cluster
                 .buttons

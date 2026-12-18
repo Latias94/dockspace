@@ -267,7 +267,7 @@ pub(crate) fn apply_window_placement(
         window.zoom_window();
     }
     if update_bounds && let Some(placement) = placement {
-        let (window_bounds, _) = desktop_placement_to_window_bounds(placement, min_size, cx);
+        let (window_bounds, _) = desktop_placement_to_window_bounds(placement, min_size, None, cx);
         window.resize(window_bounds.get_bounds().size);
     }
     if can_change_state {
@@ -472,9 +472,10 @@ fn resolve_window_placement_for_displays(
     monitors: &[NativeMonitor],
     displays: &[DisplayCandidate],
     primary_display: Option<DisplayId>,
+    origin_display: Option<DisplayId>,
 ) -> (WindowBounds, Option<DisplayId>) {
-    // GPUI display bounds are logical. Without native enumeration use them as
-    // work areas, preferring the primary when display coordinates overlap.
+    // GPUI can report identical zero-origin bounds for multiple macOS displays.
+    // Resolve ties in favor of the originating window, then the primary display.
     let mut fallback = Vec::new();
     if monitors.is_empty() {
         for display in displays {
@@ -496,7 +497,12 @@ fn resolve_window_placement_for_displays(
                 });
             }
         }
-        fallback.sort_by_key(|m| !m.work_area.is_primary);
+        fallback.sort_by_key(|m| {
+            (
+                Some(m.id) != origin_display.map(u64::from),
+                !m.work_area.is_primary,
+            )
+        });
     }
     let (rect, monitor) = convert_placement_to_desktop_rect(
         placement,
@@ -562,6 +568,7 @@ fn resolve_window_bounds_for_displays(
         monitors,
         displays,
         primary_display,
+        None,
     )
 }
 
@@ -577,6 +584,7 @@ fn native_monitors() -> Vec<NativeMonitor> {
 fn desktop_placement_to_window_bounds(
     placement: ViewportPlacement,
     minimum: Size<Pixels>,
+    origin_display: Option<DisplayId>,
     cx: &App,
 ) -> (WindowBounds, Option<DisplayId>) {
     let displays: Vec<DisplayCandidate> = cx
@@ -596,6 +604,7 @@ fn desktop_placement_to_window_bounds(
         &native_monitors(),
         &displays,
         primary_display,
+        origin_display,
     )
 }
 
@@ -603,15 +612,24 @@ fn desktop_placement_to_window_bounds(
 #[must_use]
 pub(crate) fn pop_out_window_options(
     placement: Option<ViewportPlacement>,
+    origin_display: Option<DisplayId>,
     title: Option<&str>,
     cx: &App,
 ) -> WindowOptions {
     let (window_bounds, display_id) = match placement {
         Some(p) => {
-            let (wb, did) = desktop_placement_to_window_bounds(p, size(px(320.0), px(220.0)), cx);
+            let (wb, did) = desktop_placement_to_window_bounds(
+                p,
+                size(px(320.0), px(220.0)),
+                origin_display,
+                cx,
+            );
             (Some(wb), did)
         }
-        None => (None, cx.primary_display().map(|d| d.id())),
+        None => (
+            None,
+            origin_display.or_else(|| cx.primary_display().map(|d| d.id())),
+        ),
     };
 
     WindowOptions {
@@ -648,7 +666,7 @@ pub(crate) fn provisional_window_options(outer_bounds: PhysicalRect, cx: &App) -
         state: ViewportWindowState::Normal,
     };
     let (window_bounds, display_id) =
-        desktop_placement_to_window_bounds(placement, size(px(240.0), px(160.0)), cx);
+        desktop_placement_to_window_bounds(placement, size(px(240.0), px(160.0)), None, cx);
     WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: None,
@@ -752,7 +770,7 @@ pub(crate) fn programmatic_pop_out_placement(
     logical: LogicalRect,
     window: &Window,
     cx: &App,
-) -> Option<ViewportPlacement> {
+) -> (Option<ViewportPlacement>, Option<DisplayId>) {
     let monitors = native_monitors();
     let display = window.display(cx);
     let monitor = display.as_ref().and_then(|d| {
@@ -765,8 +783,9 @@ pub(crate) fn programmatic_pop_out_placement(
         let handle = HasWindowHandle::window_handle(window).ok()?;
         monitor_for_rect(&monitors, dockspace_os::window_outer_bounds(handle)?)
     });
-    let fallback_origin = display.map_or_else(gpui::Point::default, |d| d.bounds().origin);
-    let rect = logical_pop_out_rect(logical, monitor, fallback_origin)?;
+    let fallback_origin = display
+        .as_ref()
+        .map_or_else(gpui::Point::default, |d| d.bounds().origin);
     let (coordinate_space, scale_factor) = monitor.map_or_else(
         || {
             // Without native monitor info, `logical_pop_out_rect` computes bounds directly in GPUI
@@ -788,12 +807,14 @@ pub(crate) fn programmatic_pop_out_placement(
             (space, m.work_area.scale_factor.get())
         },
     );
-    Some(ViewportPlacement {
-        bounds: rect,
-        coordinate_space,
-        scale_factor,
-        state: ViewportWindowState::Normal,
-    })
+    let placement =
+        logical_pop_out_rect(logical, monitor, fallback_origin).map(|bounds| ViewportPlacement {
+            bounds,
+            coordinate_space,
+            scale_factor,
+            state: ViewportWindowState::Normal,
+        });
+    (placement, display.map(|d| d.id()))
 }
 
 fn logical_pop_out_rect(
@@ -970,6 +991,7 @@ mod tests {
             &[left, right],
             &displays,
             Some(primary_id()),
+            None,
         );
         assert_eq!(id, Some(secondary_id()));
         assert_eq!(bounds.get_bounds(), displays[1].bounds);
@@ -992,12 +1014,45 @@ mod tests {
             &[],
             &[primary],
             Some(primary_id()),
+            None,
         );
         assert_eq!(id, Some(primary_id()));
         assert_eq!(
             bounds.get_bounds(),
             display(primary_id(), 320., 60., 480., 300.).bounds
         );
+    }
+
+    #[test]
+    fn macos_pop_out_prefers_the_origin_when_logical_displays_overlap() {
+        let displays = [primary_id(), secondary_id()].map(|id| display(id, 0., 0., 1440., 900.));
+        let placement = ViewportPlacement::new(
+            PhysicalRect::new(140., 120., 560., 420.).unwrap(),
+            ViewportCoordinateSpace::Logical,
+            2.,
+            ViewportWindowState::Normal,
+        )
+        .unwrap();
+        for (origin, expected) in [
+            (Some(secondary_id()), secondary_id()),
+            (None, primary_id()),
+            (Some(DisplayId::new(3)), primary_id()),
+        ] {
+            let (bounds, id) = resolve_window_placement_for_displays(
+                placement,
+                size(px(320.), px(220.)),
+                true,
+                &[],
+                &displays,
+                Some(primary_id()),
+                origin,
+            );
+            assert_eq!(id, Some(expected));
+            assert_eq!(
+                bounds.get_bounds(),
+                display(expected, 140., 120., 560., 420.).bounds
+            );
+        }
     }
 
     #[test]
@@ -1070,6 +1125,7 @@ mod tests {
                 &[primary],
                 &displays,
                 Some(primary_id()),
+                None,
             );
             assert_eq!(did, Some(primary_id()));
             let WindowBounds::Windowed(bounds) = wb else {
@@ -1106,6 +1162,7 @@ mod tests {
             &[win_2x],
             &win_displays,
             Some(primary_id()),
+            None,
         );
         let WindowBounds::Maximized(bounds) = wb else {
             panic!("expected maximized bounds");
@@ -1137,6 +1194,7 @@ mod tests {
             &[mac_2x],
             &mac_displays,
             Some(primary_id()),
+            None,
         );
         let WindowBounds::Windowed(bounds2) = wb2 else {
             panic!("expected windowed bounds");

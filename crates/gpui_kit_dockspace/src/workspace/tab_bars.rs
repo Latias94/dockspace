@@ -140,7 +140,7 @@ impl MeasuredTabBar {
         (width / self.visible_ordinals.len().max(1) as f64).clamp(48.0, 180.0)
     }
 
-    pub(crate) fn measured_gap_x(&self, index: usize) -> Pixels {
+    pub(crate) fn gap_x(&self, index: usize) -> Pixels {
         let (left, right) = self.tab_viewport_x_range();
         let rtl = self.physically_rtl();
         let x = if let Some(next) = self.tabs.iter().find(|t| t.ordinal >= index) {

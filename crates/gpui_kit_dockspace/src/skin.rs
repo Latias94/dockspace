@@ -175,8 +175,10 @@ pub struct OverlayRenderContext<'a> {
     pub can_float: bool,
     /// Solved feedback for the current pass. A drop rectangle indicates the preview pass.
     pub overlay: &'a SolvedOverlay,
-    /// Exact measured surface-local X offset for `overlay.tab_gap`, when available from prepaint.
+    /// Exact surface-local X offset for `overlay.tab_gap`. Recording only a suffix leaves this unset.
     pub measured_tab_gap_x: Option<Pixels>,
+    /// Direction-aware estimate for the default caret when no tab bounds were recorded.
+    pub estimated_tab_gap_x: Option<Pixels>,
 }
 
 /// Context for rendering a provisional tear-off preview.
