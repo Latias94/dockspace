@@ -1,6 +1,6 @@
 use dockspace::{
-    DragHoverState, DragSource, DropGuideCluster, GuideClusterScope, LayoutDirection, LogicalPoint,
-    LogicalRect, NodeId, SolvedOverlay, SurfaceHitOwner, SurfaceLayout, TabGapIndicator, TabKey,
+    DragHoverState, DragSource, DropGuideCluster, GuideClusterScope, LogicalPoint, LogicalRect,
+    SolvedOverlay, SurfaceHitOwner, SurfaceLayout, TabGapIndicator,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
@@ -8,13 +8,11 @@ use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, Text
 use super::{LayerHit, Painter, one_line};
 
 impl Painter<'_> {
-    pub(super) fn layer_overlays(
-        &mut self,
-        layout: &SurfaceLayout,
-        owner: SurfaceHitOwner,
-        clip: LogicalRect,
-    ) {
+    pub(super) fn layer_overlays(&mut self, layout: &SurfaceLayout, owner: SurfaceHitOwner) {
         let Some(overlay) = &layout.overlay else {
+            return;
+        };
+        let Some(clip) = layout.owner_clip(owner) else {
             return;
         };
         let targeted = overlay.target_owner == Some(owner);
@@ -22,22 +20,15 @@ impl Painter<'_> {
             self.draw(self.skin.render_drop_preview(&self.style), preview, clip);
         }
         for cluster in &overlay.guide_clusters {
-            if super::root_layer(layout, cluster.root).0 != owner {
+            if cluster
+                .root
+                .and_then(|root| layout.owner_for_root(root))
+                .unwrap_or(SurfaceHitOwner::Main)
+                != owner
+            {
                 continue;
             }
-            if let GuideClusterScope::LocalNode(node) = cluster.scope {
-                let blockers = self.nested_guide_blockers(layout, node);
-                self.guide_cluster(cluster, clip, owner, &blockers);
-            } else {
-                // Never offer a partially obscured outer pill. The dragged root is
-                // omitted from composition, just as it is from core hit testing.
-                let dragging = self.workspace.read(self.cx).core.active_drag_source();
-                let islands =
-                    super::visible_drawers(layout, dragging, true).map(|dock| dock.bounds);
-                let frames = super::visible_floats(layout, dragging).map(|frame| frame.clip_bounds);
-                let blockers: Vec<_> = islands.chain(frames).collect();
-                self.guide_cluster(cluster, clip, owner, &blockers);
-            }
+            self.guide_cluster(cluster, clip, owner);
         }
         if let Some(gap) = overlay.tab_gap.filter(|_| targeted) {
             self.tab_caret(gap, owner, clip);
@@ -62,6 +53,7 @@ impl Painter<'_> {
                     .clone()
                     .unwrap_or_else(|| self.style.labels.floating.clone()),
                 self.style.labels.float.clone(),
+                self.direction,
                 &self.style,
             );
             self.draw(frame, bounds, plane);
@@ -114,19 +106,11 @@ impl Painter<'_> {
         cluster: &DropGuideCluster,
         clip: LogicalRect,
         owner: SurfaceHitOwner,
-        blockers: &[LogicalRect],
     ) {
         let style = self.style.clone();
         let theme = &style.theme.overlays;
-        let buttons = || {
-            cluster.buttons.iter().filter(|button| {
-                !blockers
-                    .iter()
-                    .any(|bounds| bounds.intersect(button.bounds).is_some())
-            })
-        };
         if matches!(cluster.scope, GuideClusterScope::LocalNode(_))
-            && let Some(plate) = compass_plate(buttons().map(|button| button.bounds))
+            && let Some(plate) = compass_plate(cluster.buttons.iter().map(|button| button.bounds))
         {
             self.draw(
                 div()
@@ -141,7 +125,7 @@ impl Painter<'_> {
                 clip,
             );
         }
-        for button in buttons() {
+        for button in &cluster.buttons {
             if button.enabled
                 && let Some(bounds) = button.bounds.intersect(clip)
             {
@@ -155,57 +139,6 @@ impl Painter<'_> {
         }
     }
 
-    fn nested_guide_blockers(&self, layout: &SurfaceLayout, node: NodeId) -> Vec<LogicalRect> {
-        let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == node) else {
-            return Vec::new();
-        };
-        let Some(nested) = tabs.selected.and_then(TabKey::layout_node) else {
-            return Vec::new();
-        };
-        let ws = self.workspace.read(self.cx);
-        let items = ws.core.items_in_node(nested);
-        let excluded = ws
-            .core
-            .active_drag_source()
-            .filter(|source| {
-                !matches!(
-                    source,
-                    DragSource::Tab {
-                        key: TabKey::Item(_),
-                        ..
-                    }
-                )
-            })
-            .map_or_else(Vec::new, |source| ws.source_items(source));
-
-        // Hovering a seam can resolve to the enclosing layout tab. The engine will
-        // still target a deeper container when the pointer reaches that child's body.
-        layout
-            .all_panes()
-            .filter(|pane| {
-                pane.root == tabs.root
-                    && pane.tabs_node.is_none()
-                    && items.contains(&pane.item)
-                    && !excluded.contains(&pane.item)
-            })
-            .map(|pane| pane.layout_bounds)
-            .chain(
-                layout
-                    .all_tabs()
-                    .filter(|child| {
-                        if child.node == node || child.root != tabs.root {
-                            return false;
-                        }
-                        let children = ws.core.items_in_node(child.node);
-                        !children.is_empty()
-                            && children.iter().all(|item| items.contains(item))
-                            && children.iter().any(|item| !excluded.contains(item))
-                    })
-                    .map(|child| child.bounds),
-            )
-            .collect()
-    }
-
     fn tab_caret(&mut self, gap: TabGapIndicator, owner: SurfaceHitOwner, clip: LogicalRect) {
         let Some(bar) = self
             .frame
@@ -217,32 +150,13 @@ impl Painter<'_> {
         };
         let strip = &bar.strip;
         let viewport = strip.viewport;
+        let mark = strip.gap_bounds(gap.index, 6.0, 3.0);
         let Some(clip) = viewport
             .intersect(clip)
             .and_then(|rect| rect.intersect(bar.clip))
         else {
             return;
         };
-        let edge = |rect: LogicalRect, trailing| {
-            if trailing == (strip.direction == LayoutDirection::Ltr) {
-                rect.max().x()
-            } else {
-                rect.x()
-            }
-        };
-        let x = strip
-            .tabs
-            .iter()
-            .find(|tab| tab.ordinal >= gap.index)
-            .map_or_else(
-                || {
-                    strip.tabs.last().map_or_else(
-                        || edge(viewport, false),
-                        |tab| edge(tab.visible_bounds, true),
-                    )
-                },
-                |tab| edge(tab.visible_bounds, false),
-            );
         let style = self.style.clone();
         let theme = &style.theme.overlays;
         self.draw(
@@ -253,13 +167,7 @@ impl Painter<'_> {
             viewport,
             clip,
         );
-        let x = x.clamp(clip.x() + 3.0, (clip.max().x() - 3.0).max(clip.x() + 3.0));
-        if let Ok(mark) = LogicalRect::new(
-            x - 3.0,
-            viewport.y() + 3.0,
-            6.0,
-            (viewport.height() - 6.0).max(0.0),
-        ) {
+        if let Some(mark) = mark {
             let cap = || {
                 div()
                     .absolute()

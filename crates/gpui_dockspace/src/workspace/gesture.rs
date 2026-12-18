@@ -368,26 +368,9 @@ impl DockWorkspace {
         let layout = self
             .last_layout(surface)
             .ok_or(DockError::UnknownSurface(surface))?;
-        let node = match source {
-            DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) | DragSource::Pane(tabs) => {
-                Some(tabs)
-            }
-            _ => None,
-        };
         let local = local_point(position, frame.bounds.origin).unwrap_or(LogicalPoint::ZERO);
-        let rect = node
-            .and_then(|node| {
-                layout
-                    .all_tabs()
-                    .find(|t| t.node == node)
-                    .map(|t| t.bounds)
-                    .or_else(|| {
-                        layout
-                            .all_panes()
-                            .find(|pane| pane.node == node)
-                            .map(|pane| pane.layout_bounds)
-                    })
-            })
+        let rect = layout
+            .drag_source_bounds(source)
             .or_else(|| LogicalRect::new(local.x() - 70.0, local.y() - 14.0, 420.0, 280.0).ok())
             .unwrap_or(layout.bounds);
         self.core.can_drag(source)?;
@@ -500,6 +483,14 @@ impl DockWorkspace {
                 None
             }
             ResizeControl::FloatingEdge(id, edge) => {
+                if self
+                    .last_layout(surface)
+                    .and_then(|layout| layout.contained.iter().find(|f| f.id == *id))
+                    .and_then(|f| f.resize_edge_at(point))
+                    != Some(*edge)
+                {
+                    return Ok(());
+                }
                 self.core
                     .begin_floating_resize(surface, *id, *edge, point)?;
                 None
@@ -899,7 +890,7 @@ impl DockWorkspace {
         }
         let hits = |window: &Window| {
             self.mounted_frame(stamp, window)
-                .map(|frame| frame.drop_at(at, window))
+                .map(|frame| frame.drop_at(self, at, window))
         };
         let hit = if handle == current.window_handle() {
             hits(current)
@@ -995,7 +986,7 @@ impl DockWorkspace {
                     let ws = workspace.read(cx);
                     ws.window_stamp(window) == Some(stamp)
                         && ws.frame(stamp).is_some_and(|frame| {
-                            frame.drop_at(position, window) != DropHit::Blocked
+                            frame.drop_at(ws, position, window) != DropHit::Blocked
                         })
                 }) {
                     handler(target, window, cx);
@@ -1089,7 +1080,7 @@ impl DockWorkspace {
         };
         if let Ok(Some((delta, limit))) = handle.update(cx, |_, window, _| {
             let frame = self.mounted_frame(hover.stamp, window)?;
-            if !matches!(frame.drop_at(hover.at, window), DropHit::Gap(slot) if slot.tabs_node == node) {
+            if !matches!(frame.drop_at(self, hover.at, window), DropHit::Gap(slot) if slot.tabs_node == node) {
                 return None;
             }
             let (bar, delta) = frame.drag_scroll(hover.local, node)?;
@@ -1147,7 +1138,7 @@ impl DockWorkspace {
             };
             handle
                 .update(cx, |_, window, _| {
-                    frame.drop_at(hover.at, window)
+                    frame.drop_at(self, hover.at, window)
                         == hover.tab.map_or(DropHit::Outside, DropHit::Gap)
                 })
                 .unwrap_or(false)
@@ -1205,8 +1196,14 @@ impl DockWorkspace {
         side: DockSide,
         cx: &mut Context<Self>,
     ) {
-        self.edit(cx, |core| core.toggle_edge_dock(surface, side))
-            .ok();
+        if self.last_layout(surface).is_some_and(|layout| {
+            layout
+                .edge_docks
+                .iter()
+                .any(|dock| dock.side == side && dock.can_toggle())
+        }) {
+            let _ = self.edit(cx, |core| core.toggle_edge_dock(surface, side));
+        }
     }
 
     pub(crate) fn menu_anchor(&self, stamp: Stamp, at: Point<Pixels>) -> Option<LogicalRect> {

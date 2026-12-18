@@ -53,7 +53,7 @@ impl DockWorkspace {
         let surfaces = self.core.surfaces();
         if !surfaces
             .iter()
-            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx))
+            .all(|&surface| self.can_close_plan(CloseScope::Surface(surface), cx))
         {
             return false;
         }
@@ -101,7 +101,7 @@ impl DockWorkspace {
                     .iter()
                     .find(|approval| ws.is_close_token_pending(approval.token))
                     .map(|approval| approval.token);
-                let allowed = first.is_some() && ws.can_close_scope(plan.scope, cx);
+                let allowed = first.is_some() && ws.can_close_plan(plan.scope, cx);
                 (first, allowed)
             };
             let Some(first_token) = first_live.0 else {
@@ -180,7 +180,7 @@ impl DockWorkspace {
                 .is_some_and(|close| close.batch.is_current(&self.core, &expected))
                 && expected
                     .iter()
-                    .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx));
+                    .all(|&surface| self.can_close_plan(CloseScope::Surface(surface), cx));
             if !valid {
                 self.cancel_primary_close();
                 self.flush_effects(cx);
@@ -205,7 +205,7 @@ impl DockWorkspace {
             }
             return;
         }
-        let allowed = self.can_close_scope(scope, cx);
+        let allowed = self.can_close_plan(scope, cx);
         self.edit(cx, |core| {
             if allowed {
                 core.resolve_close_batch(
@@ -301,7 +301,7 @@ impl DockWorkspace {
         let expected = self.core.surfaces();
         let can_close_all = expected
             .iter()
-            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx));
+            .all(|&surface| self.can_close_plan(CloseScope::Surface(surface), cx));
         let close = self.windows.primary_close.as_mut()?;
         let resolution =
             close

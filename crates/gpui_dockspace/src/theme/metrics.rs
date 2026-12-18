@@ -37,77 +37,7 @@ pub enum TabShape {
     Pill,
 }
 
-/// Sparse overrides for tab strip geometry in logical pixels.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
-pub struct TabStripConfigPatch {
-    /// Override for `min_tab_width`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub min_tab_width: Option<f64>,
-    /// Override for `max_tab_width`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub max_tab_width: Option<f64>,
-    /// Override for `tab_horizontal_padding`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub tab_horizontal_padding: Option<f64>,
-    /// Override for `close_button_extent`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub close_button_extent: Option<f64>,
-    /// Override for `reserve_close_slot`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub reserve_close_slot: Option<bool>,
-    /// Override for `overflow_button_extent`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub overflow_button_extent: Option<f64>,
-    /// Override for `spacing`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub spacing: Option<f64>,
-    /// Override for `action_spacing`.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    pub action_spacing: Option<f64>,
-}
-impl TabStripConfigPatch {
-    /// Returns `true` when no tab-strip field is overridden.
-    pub fn is_empty(&self) -> bool {
-        self.min_tab_width.is_none()
-            && self.max_tab_width.is_none()
-            && self.tab_horizontal_padding.is_none()
-            && self.close_button_extent.is_none()
-            && self.reserve_close_slot.is_none()
-            && self.overflow_button_extent.is_none()
-            && self.spacing.is_none()
-            && self.action_spacing.is_none()
-    }
-
-    fn apply_to(&self, strip: &mut TabStripConfig) {
-        if let Some(value) = self.min_tab_width {
-            strip.min_tab_width = value;
-        }
-        if let Some(value) = self.max_tab_width {
-            strip.max_tab_width = value;
-        }
-        if let Some(value) = self.tab_horizontal_padding {
-            strip.tab_horizontal_padding = value;
-        }
-        if let Some(value) = self.close_button_extent {
-            strip.close_button_extent = value;
-        }
-        if let Some(value) = self.reserve_close_slot {
-            strip.reserve_close_slot = value;
-        }
-        if let Some(value) = self.overflow_button_extent {
-            strip.overflow_button_extent = value;
-        }
-        if let Some(value) = self.spacing {
-            strip.spacing = value;
-        }
-        if let Some(value) = self.action_spacing {
-            strip.action_spacing = value;
-        }
-    }
-}
+pub use dockspace_chrome::TabStripConfigPatch;
 
 macro_rules! metrics {
     ($($field:ident: $ty:ty = $default:expr,)*) => {
@@ -292,6 +222,14 @@ impl ResolvedMetrics {
             ),
             (&mut strip.spacing, defaults.tab_strip.spacing),
             (&mut strip.action_spacing, defaults.tab_strip.action_spacing),
+            (
+                &mut strip.leading_slot_spacing,
+                defaults.tab_strip.leading_slot_spacing,
+            ),
+            (
+                &mut strip.status_slot_spacing,
+                defaults.tab_strip.status_slot_spacing,
+            ),
         ] {
             *value = if value.is_finite() {
                 value.clamp(0.0, 4096.0)

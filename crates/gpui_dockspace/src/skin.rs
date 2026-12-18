@@ -169,7 +169,8 @@ pub trait DockChromeSkin: 'static {
 
     /// Renders a tab within its full, possibly clipped allocation.
     fn render_tab(&self, tab: TabChrome, style: &DockStyle) -> AnyElement {
-        let leading = px(style.metrics.tab_strip.tab_horizontal_padding as f32 * 0.5);
+        let config = style.metrics.tab_strip;
+        let leading = px((config.tab_horizontal_padding * 0.5).max(2.0) as f32);
         let trailing = leading + tab.close_extent;
         let (left, right) = match tab.direction {
             LayoutDirection::Ltr => (leading, trailing),
@@ -219,13 +220,21 @@ pub trait DockChromeSkin: 'static {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(config.leading_slot_spacing as f32))
                             .overflow_hidden()
                             .when(
                                 tab.direction == LayoutDirection::Rtl,
                                 Styled::flex_row_reverse,
                             )
-                            .children(tab.icon)
+                            .when_some(tab.icon, |el, icon| {
+                                el.child(
+                                    div()
+                                        .size(px(16.0))
+                                        .flex_none()
+                                        .overflow_hidden()
+                                        .child(icon),
+                                )
+                            })
                             .child(div().min_w_0().truncate().child(tab.title)),
                     ),
             )
@@ -392,7 +401,7 @@ pub trait DockChromeSkin: 'static {
             .when(side == DockSide::Bottom, Styled::border_t_1)
             .text_color(colors.strip_ink)
             .overflow_hidden()
-            .when(ctx.dock.collapsible && !ctx.dock.auto_collapsed, |el| {
+            .when(ctx.dock.can_expand(), |el| {
                 el.hover(move |style| style.bg(hover))
             })
             .child(edge_icon(side, false).render(colors.strip_icon_ink))
@@ -559,6 +568,7 @@ pub trait DockChromeSkin: 'static {
         &self,
         title: SharedString,
         badge: SharedString,
+        direction: LayoutDirection,
         style: &DockStyle,
     ) -> AnyElement {
         let title_height = style.metrics.floating_title_height;
@@ -574,6 +584,7 @@ pub trait DockChromeSkin: 'static {
                 el.child(
                     div()
                         .h(px(title_height))
+                        .when(direction == LayoutDirection::Rtl, Styled::flex_row_reverse)
                         .max_h_full()
                         .flex()
                         .items_center()

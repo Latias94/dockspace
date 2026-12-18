@@ -3,11 +3,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution, CloseScope,
-    CloseToken, ContainerChromeKind, ContainerChromeQuery, DesktopDragInput, DockError, DockEvent,
-    DockLayout, Dockspace, DragSource, FloatingChromeQuery, FloatingId, ItemId, LayoutConfig,
-    LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId,
-    SurfaceKind, SurfaceLayout, TabKey, TabMemberInfo, ZoomTarget,
+    ChromeInsets, CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope, CloseToken,
+    ContainerChromeKind, ContainerChromeQuery, DesktopDragInput, DockError, DockEvent, DockLayout,
+    Dockspace, DragSource, FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection,
+    LayoutMetrics, LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabKey, TabMemberInfo, TabSelection, ZoomTarget, select_tab_keys,
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Keystroke, Pixels,
@@ -31,33 +31,6 @@ pub(crate) type ExternalDropHandler =
     Rc<dyn Fn(dockspace::ExternalDropTarget, &mut Window, &mut App)>;
 pub(crate) type WindowErrorHandler = Rc<dyn Fn(SurfaceId, SharedString, &mut App)>;
 pub(crate) type DesktopSampler = Rc<dyn Fn(&Window, &App) -> Option<DesktopDragInput>>;
-
-struct FocusTargets<'a> {
-    layout: &'a SurfaceLayout,
-    tabs: Vec<NodeId>,
-}
-
-impl<'a> FocusTargets<'a> {
-    fn new(layout: &'a SurfaceLayout) -> Self {
-        Self {
-            layout,
-            tabs: layout.focusable_tabs_nodes(),
-        }
-    }
-
-    fn pane(&self, pane: &dockspace::SolvedPane) -> bool {
-        // A tab group remains interactive even if only its header is exposed.
-        if let Some(node) = pane.tabs_node {
-            return self.tabs.contains(&node);
-        }
-        let (owner, clip) = crate::element::root_layer(self.layout, Some(pane.root));
-        pane.clip_bounds.intersect(clip).is_some_and(|rect| {
-            !self
-                .layout
-                .is_rect_fully_occluded_by_upper_layers(rect, owner)
-        })
-    }
-}
 
 pub(crate) struct Metrics<'a> {
     chrome: &'a DockChromeMetrics,
@@ -671,7 +644,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<CloseOutcome, DockError> {
-        if self.primary_close_pending() || !self.can_close_scope(scope, cx) {
+        if self.primary_close_pending() || !self.can_close_plan(scope, cx) {
             return Ok(CloseOutcome::Vetoed);
         }
         let existing = self
@@ -706,7 +679,7 @@ impl DockWorkspace {
                 plan.pending_items
                     .iter()
                     .any(|approval| approval.token == token)
-                    && !self.can_close_scope(plan.scope, cx)
+                    && !self.can_close_plan(plan.scope, cx)
             });
         let decision = if blocked {
             CloseDecision::Veto
@@ -726,7 +699,7 @@ impl DockWorkspace {
     ) -> Vec<Result<CloseOutcome, DockError>> {
         self.batch_members(node, key, false)
             .into_iter()
-            .map(|key| self.request_close(tab_scope(key), window, cx))
+            .map(|key| self.request_close(key.close_scope(), window, cx))
             .collect()
     }
 
@@ -740,7 +713,7 @@ impl DockWorkspace {
     ) -> Vec<Result<CloseOutcome, DockError>> {
         self.batch_members(node, key, true)
             .into_iter()
-            .map(|key| self.request_close(tab_scope(key), window, cx))
+            .map(|key| self.request_close(key.close_scope(), window, cx))
             .collect()
     }
 
@@ -751,13 +724,14 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Result<CloseOutcome, DockError>> {
-        self.core
-            .tabs_members(node)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|tab| tab.visible)
-            .map(|tab| self.request_close(tab_scope(tab.key), window, cx))
-            .collect()
+        select_tab_keys(
+            &self.core.tabs_members(node).unwrap_or_default(),
+            TabSelection::All,
+            self.direction,
+        )
+        .into_iter()
+        .map(|key| self.request_close(key.close_scope(), window, cx))
+        .collect()
     }
 
     /// Receives an accepted application data drop after the workspace borrow ends.
@@ -772,65 +746,41 @@ impl DockWorkspace {
         let Some(members) = self.core.tabs_members(node) else {
             return Vec::new();
         };
-        let Some(index) = members.iter().position(|tab| tab.key == key) else {
-            return Vec::new();
+        let selection = if right_only {
+            TabSelection::RightOf(key)
+        } else {
+            TabSelection::Others(key)
         };
-        members
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, tab)| {
-                let right = match self.direction {
-                    LayoutDirection::Ltr => i > index,
-                    LayoutDirection::Rtl => i < index,
-                };
-                (tab.visible && i != index && (!right_only || right)).then_some(tab.key)
-            })
-            .collect()
+        select_tab_keys(&members, selection, self.direction)
     }
 
-    fn close_scope_items(&self, scope: CloseScope) -> Vec<ItemId> {
-        match scope {
-            CloseScope::Item(item) => self
-                .core
-                .item_location(item)
-                .is_some()
-                .then_some(item)
-                .into_iter()
-                .collect(),
-            CloseScope::Node(node) => self.core.items_in_node(node),
-            CloseScope::Root(root) => self.core.items_in_root(root),
-            CloseScope::Surface(surface) => self.core.items_in_surface(surface),
+    // Explicit surface requests and shutdown batches can close all primary items
+    // while retaining the surface itself. Interactive close excludes this scope.
+    pub(crate) fn can_close_plan(&self, scope: CloseScope, cx: &App) -> bool {
+        if scope != CloseScope::Surface(self.core.primary_surface()) {
+            return self.can_close_scope(scope, cx);
         }
+        let policy = self.core.policy();
+        !policy.locked
+            && self.core.close_scope_items(scope).is_ok_and(|items| {
+                items.iter().all(|item| {
+                    policy.effective_close(*item) != dockspace::ClosePolicy::Disabled
+                        && self.panels.get(item).is_none_or(|panel| panel.closable(cx))
+                })
+            })
     }
 
     pub(crate) fn can_close_scope(&self, scope: CloseScope, cx: &App) -> bool {
-        !self.core.policy().locked
-            && self.close_scope_items(scope).iter().all(|item| {
-                self.core.policy().effective_close(*item) != ClosePolicy::Disabled
-                    && self.panels.get(item).is_none_or(|panel| panel.closable(cx))
+        self.core.can_close_scope(scope).is_ok()
+            && self.core.close_scope_items(scope).is_ok_and(|items| {
+                items
+                    .iter()
+                    .all(|item| self.panels.get(item).is_none_or(|panel| panel.closable(cx)))
             })
     }
 
     pub(crate) fn source_items(&self, source: DragSource) -> Vec<ItemId> {
-        match source {
-            DragSource::Tab {
-                key: TabKey::Item(item),
-                ..
-            } => vec![item],
-            DragSource::Tab {
-                key: TabKey::Layout(node),
-                ..
-            }
-            | DragSource::Tabs(node)
-            | DragSource::Pane(node) => self.core.items_in_node(node),
-            DragSource::Root(root) => self.core.items_in_root(root),
-            DragSource::Floating(floating) => self
-                .core
-                .surfaces()
-                .into_iter()
-                .find_map(|surface| self.core.floating_root(surface, floating))
-                .map_or_else(Vec::new, |root| self.core.items_in_root(root)),
-        }
+        self.core.items_in_drag_source(source).unwrap_or_default()
     }
 
     pub(crate) fn source_title(&self, source: DragSource, cx: &App) -> SharedString {
@@ -857,7 +807,7 @@ impl DockWorkspace {
     }
 
     pub(crate) fn require_floatable(&self, source: DragSource, cx: &App) -> Result<(), DockError> {
-        if self.source_items(source).iter().all(|item| {
+        if self.core.items_in_drag_source(source)?.iter().all(|item| {
             self.panels
                 .get(item)
                 .is_none_or(|panel| panel.floatable(cx))
@@ -897,7 +847,7 @@ impl DockWorkspace {
         .or_else(|| {
             self.core.surfaces().into_iter().find(|&surface| {
                 self.last_layout(surface)
-                    .is_some_and(|layout| layout.all_tabs().any(|tabs| tabs.node == node))
+                    .is_some_and(|layout| layout.tabs(node).is_some())
             })
         })
     }
@@ -951,21 +901,32 @@ impl DockWorkspace {
         true
     }
 
-    pub(crate) fn tab_scroll(&mut self, node: NodeId, members: &[TabMemberInfo]) -> (f64, bool) {
+    pub(crate) fn tab_scroll(
+        &self,
+        node: NodeId,
+        members: &[TabMemberInfo],
+    ) -> (f64, Option<(TabKey, usize)>, bool) {
         // Closing or reordering preceding tabs can move a selection without changing its key.
         let selection = members
             .iter()
             .filter(|tab| tab.visible)
             .enumerate()
             .find_map(|(index, tab)| tab.selected.then_some((tab.key, index)));
-        let scroll = self.scroll.entry(node).or_default();
-        let reveal = scroll.selection != selection;
-        scroll.selection = selection;
-        (scroll.offset, reveal)
+        let scroll = self.scroll.get(&node);
+        (
+            scroll.map_or(0.0, |s| s.offset),
+            selection,
+            scroll.and_then(|s| s.selection) != selection,
+        )
     }
 
-    pub(crate) fn sync_scroll(&mut self, node: NodeId, offset: f64) {
-        self.scroll.entry(node).or_default().offset = offset;
+    pub(crate) fn sync_scroll(
+        &mut self,
+        node: NodeId,
+        offset: f64,
+        selection: Option<(TabKey, usize)>,
+    ) {
+        self.scroll.insert(node, TabScroll { offset, selection });
     }
 
     pub(crate) fn reveal_selected_tab(&mut self, node: NodeId) {
@@ -1025,23 +986,23 @@ impl DockWorkspace {
     }
 
     fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
-        let visible = FocusTargets::new(layout);
-        if self.focused_panes.get(&layout.surface).is_some_and(|item| {
-            !layout
-                .all_panes()
-                .any(|pane| pane.item == *item && visible.pane(pane))
-        }) {
+        let focusable = layout.focusable_tabs_nodes();
+        if self
+            .focused_panes
+            .get(&layout.surface)
+            .is_some_and(|item| !layout.is_pane_focusable(*item))
+        {
             self.focused_panes.remove(&layout.surface);
         }
         let current = self.focused_node(layout.surface).and_then(|node| {
-            if visible.tabs.contains(&node) {
+            if layout.is_tabs_focusable(node) {
                 return Some(node);
             }
             let pane = layout
                 .all_panes()
-                .find(|pane| pane.node == node && visible.pane(pane))?;
+                .find(|pane| pane.node == node && layout.is_pane_focusable(pane.item))?;
             Some(
-                self.enclosing_tabs(&visible, pane.item)
+                self.enclosing_tabs(layout, pane.item)
                     .first()
                     .copied()
                     .unwrap_or(node),
@@ -1051,14 +1012,14 @@ impl DockWorkspace {
             .or_else(|| {
                 layout
                     .all_tabs()
-                    .find(|tabs| tabs.is_central && visible.tabs.contains(&tabs.node))
+                    .find(|tabs| tabs.is_central && layout.is_tabs_focusable(tabs.node))
                     .map(|tabs| tabs.node)
             })
-            .or_else(|| visible.tabs.first().copied())
+            .or_else(|| focusable.first().copied())
             .or_else(|| {
                 layout
                     .all_panes()
-                    .find(|pane| visible.pane(pane))
+                    .find(|pane| layout.is_pane_focusable(pane.item))
                     .map(|pane| pane.node)
             });
         if let Some(node) = preferred {
@@ -1208,7 +1169,6 @@ impl DockWorkspace {
         let Some(layout) = self.last_layout(surface) else {
             return false;
         };
-        let visible = FocusTargets::new(layout);
         let item = zoomed.or(focused_item);
         // Native focus can remain on a covered child. Do not redirect its key to
         // the fallback container chosen during focus reconciliation either.
@@ -1217,30 +1177,32 @@ impl DockWorkspace {
                 .core
                 .item_location(item)
                 .is_some_and(|location| location.visible && location.surface == surface)
-                && layout
-                    .all_panes()
-                    .any(|pane| pane.item == item && visible.pane(pane)))
+                && layout.is_pane_focusable(item))
         {
             return false;
         }
         let focused = self.focused_node(surface);
         match key.key.as_str() {
             "tab" if ctrl => {
-                let mut candidates =
-                    item.map_or_else(Vec::new, |item| self.enclosing_tabs(&visible, item));
-                if let Some(focused) = focused
-                    && visible.tabs.contains(&focused)
-                    && !candidates.contains(&focused)
-                {
-                    candidates.push(focused);
-                }
-                let Some((node, members)) = candidates.into_iter().find_map(|node| {
-                    let mut members = self.core.tabs_members(node)?;
-                    members.retain(|member| member.visible);
-                    (members.len() >= 2).then_some((node, members))
-                }) else {
+                let Some(node) = item
+                    .and_then(|item| layout.pane(item))
+                    .and_then(|pane| {
+                        self.core
+                            .cyclable_tabs_node(layout, pane.tabs_node.unwrap_or(pane.node))
+                    })
+                    .or_else(|| {
+                        focused.and_then(|node| self.core.cyclable_tabs_node(layout, node))
+                    })
+                else {
                     return false;
                 };
+                let Some(mut members) = self.core.tabs_members(node) else {
+                    return false;
+                };
+                members.retain(|member| member.visible);
+                if members.len() < 2 {
+                    return false;
+                }
                 let current = item
                     .and_then(|item| members.iter().position(|tab| tab.key == item.into()))
                     .or_else(|| members.iter().position(|tab| tab.selected))
@@ -1258,18 +1220,18 @@ impl DockWorkspace {
                 let scope = if let Some(item) = zoomed {
                     Some(CloseScope::Item(item))
                 } else if let Some(item) = item {
-                    self.enclosing_tabs(&visible, item)
+                    self.enclosing_tabs(layout, item)
                         .into_iter()
                         .find_map(|node| self.selected_tab_scope(node))
                         .or(Some(CloseScope::Item(item)))
                 } else {
                     focused.and_then(|node| {
-                        if visible.tabs.contains(&node) {
+                        if layout.is_tabs_focusable(node) {
                             return self.selected_tab_scope(node);
                         }
                         layout
                             .all_panes()
-                            .find(|pane| pane.node == node && visible.pane(pane))
+                            .find(|pane| pane.node == node && layout.is_pane_focusable(pane.item))
                             .map(|pane| CloseScope::Item(pane.item))
                     })
                 };
@@ -1289,22 +1251,18 @@ impl DockWorkspace {
         }
     }
 
-    fn enclosing_tabs(&self, visible: &FocusTargets<'_>, item: ItemId) -> Vec<NodeId> {
-        let mut nodes: Vec<_> = visible
-            .layout
-            .all_tabs()
-            .filter(|tabs| {
-                visible.tabs.contains(&tabs.node)
-                    && (tabs.selected == Some(item.into())
-                        || tabs
-                            .selected
-                            .and_then(TabKey::layout_node)
-                            .is_some_and(|node| self.core.items_in_node(node).contains(&item)))
-            })
-            .map(|tabs| tabs.node)
-            .collect();
-        nodes.reverse();
-        nodes
+    fn enclosing_tabs(&self, layout: &SurfaceLayout, item: ItemId) -> Vec<NodeId> {
+        let Some(pane) = layout.pane(item) else {
+            return Vec::new();
+        };
+        pane.tabs_node
+            .into_iter()
+            .chain(
+                self.core
+                    .enclosing_tabs(layout, pane.tabs_node.unwrap_or(pane.node)),
+            )
+            .filter(|&node| layout.is_tabs_focusable(node))
+            .collect()
     }
 
     fn selected_tab_scope(&self, node: NodeId) -> Option<CloseScope> {
@@ -1312,7 +1270,7 @@ impl DockWorkspace {
             .tabs_members(node)?
             .into_iter()
             .find(|tab| tab.selected && tab.visible)
-            .map(|tab| tab_scope(tab.key))
+            .map(|tab| tab.key.close_scope())
     }
 
     pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
@@ -1365,11 +1323,10 @@ impl DockWorkspace {
             .is_some_and(|slot| !slot.closing && slot.handle == Some(window.window_handle()))
             && self.focused_within_surface(stamp, window, cx)
             && self.last_layout(stamp.surface).is_none_or(|layout| {
-                let visible = FocusTargets::new(layout);
-                if let Some(pane) = layout.all_panes().find(|pane| pane.item == item) {
-                    visible.pane(pane)
-                } else if layout.all_tabs().any(|tabs| tabs.node == location.node) {
-                    visible.tabs.contains(&location.node)
+                if layout.pane(item).is_some() {
+                    layout.is_pane_content_visible(item)
+                } else if layout.tabs(location.node).is_some() {
+                    layout.is_tabs_focusable(location.node)
                 } else {
                     true
                 }
@@ -1379,13 +1336,6 @@ impl DockWorkspace {
         } else {
             None
         }
-    }
-}
-
-pub(crate) const fn tab_scope(key: TabKey) -> CloseScope {
-    match key {
-        TabKey::Item(item) => CloseScope::Item(item),
-        TabKey::Layout(node) => CloseScope::Node(node),
     }
 }
 
